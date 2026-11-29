@@ -203,6 +203,29 @@ describe('node-confirmed stack stop', () => {
     expect(ports.execution.stopStackExecution).toHaveBeenCalledOnce();
     expect(ports.removeContainer).toHaveBeenCalledOnce();
   });
+  it('confirms the original stop when removal takes effect but its reply fails', async () => {
+    const { service, ports, store, replaceContainers } = fixture();
+    const plan = await service.prepare(scope);
+    ports.removeContainer.mockImplementationOnce(async () => {
+      replaceContainers([]);
+      throw new Error('Container inspection interrupted');
+    });
+    const receipt = await service.execute(plan);
+    expect(receipt).toMatchObject({ operationId: plan.operationId, outcome: 'stopped', removedContainers: [id] });
+    expect(await new NodeStackStop(store, ports).execute(plan)).toEqual(receipt);
+    expect(ports.execution.stopStackExecution).toHaveBeenCalledOnce();
+    expect(ports.removeContainer).toHaveBeenCalledOnce();
+  });
+  it('keeps a stop unconfirmed when both removal and the final inventory read fail', async () => {
+    const { service, ports } = fixture();
+    const plan = await service.prepare(scope);
+    ports.removeContainer.mockImplementationOnce(async () => {
+      ports.containers.mockRejectedValueOnce(new Error('Inventory unavailable'));
+      throw new Error('Container inspection interrupted');
+    });
+    await expect(service.execute(plan)).rejects.toThrow(/Container inspection interrupted.*Inventory unavailable/);
+    expect(() => service.assertMutable(scope)).toThrow('unconfirmed stop');
+  });
   it('retains failure and blocks deployment until a retry confirms every container', async () => {
     const { service, ports } = fixture();
     const plan = await service.prepare(scope);

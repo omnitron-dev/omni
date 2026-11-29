@@ -718,7 +718,8 @@ describe('prepared source of one registered remote release', () => {
     });
     const stopKey = 'stack:sample/test:last-stop';
     async function qualifiedSource(name: string, dir: string) {
-      const target = path.join(f.input.storeRoot, name);
+      const published = name === id ? f.input.storeRoot : path.join(root, 'store-' + name);
+      const target = path.join(published, name);
       fs.cpSync(path.join(storeRoot, id), target, { recursive: true });
       const file = path.join(target, 'manifest.json'), manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
       const commit = git(dir, 'rev-parse', 'HEAD');
@@ -740,8 +741,8 @@ describe('prepared source of one registered remote release', () => {
       manifest.artifacts[0].sha256 = sha(packed);
       const raw = JSON.stringify(manifest);
       fs.writeFileSync(file, raw);
-      const captured = await captureRemoteSource('sample', 'test', name, dir, f.input.storeRoot);
-      return { ...f.input, sourceRoot: dir, manifestSha256: sha(raw), declarationsSha256: captured.declarationsSha256 };
+      const captured = await captureRemoteSource('sample', 'test', name, dir, published);
+      return { ...f.input, storeRoot: published, sourceRoot: dir, manifestSha256: sha(raw), declarationsSha256: captured.declarationsSha256 };
     }
     const storeRoot = f.input.storeRoot;
     if (registrationMode === 'qualified') {
@@ -859,6 +860,13 @@ describe('prepared source of one registered remote release', () => {
       }
       if (registrationMode === 'qualified') {
         const scope = { project: 'sample', stack: 'test' }, rpc = new ProjectRpcService(service);
+        const history = vi.fn(async (action: string) =>
+          audit.mock.calls.map(([row]) => row).filter(row => row.action === action).reverse().slice(0, 1));
+        Object.assign(service, {
+          releaseStore: async () => path.join(root, 'empty-controller-store'),
+          releaseRunningOn: Reflect.get(ProjectService.prototype, 'releaseRunningOn'),
+          audit: { record: audit, latestPerResource: history },
+        });
         await service.startStack(scope.project, scope.stack, { source: 'operator', infrastructure: 'reconcile' });
         const name = 'schema-220', fallback = 'schema-220-return', added = ['apps/main/migrations/219.sql', 'apps/main/migrations/220.sql'];
         const dir = path.join(root, 'qualified-migrated');
@@ -877,6 +885,8 @@ describe('prepared source of one registered remote release', () => {
         git(registeredSource, 'update-ref', 'refs/heads/main', probeCommit);
         const next = await service.prepareRemoteReleaseSource(scope.project, scope.stack, name, await qualifiedSource(name, dir));
         const back = await service.prepareRemoteReleaseSource(scope.project, scope.stack, fallback, await qualifiedSource(fallback, dir));
+        history.mockResolvedValueOnce([{ resourceId: 'sample/test', details: { release: id, releaseManifestSha256: 'f'.repeat(64) } }]);
+        await expect(service.checkRemoteReleaseSource(scope.project, scope.stack, name, next.digest)).rejects.toThrow(/prior release/);
         const runId = '25de7711-0c0e-4c40-bf90-2e96844fd674', wrongRun = '25de7711-0c0e-4c40-bf90-2e96844fd675';
         const recovery = { runId, release: fallback, probeCommit };
         const request = { ...scope, release: name, recovery };

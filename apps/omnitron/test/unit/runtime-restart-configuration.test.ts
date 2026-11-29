@@ -93,7 +93,7 @@ async function fixture(bootstrap = false, ownInfrastructure = false) {
   const service: any = new ProjectService(createNullLogger(), owner as never, db);
   Object.assign(service, {
     registry: { get: () => registration, recoveryDigest: () => 'a'.repeat(64), setStackEnabled: vi.fn() },
-    releaseStore: async () => store, releaseRunningOn: async () => release.id, markPriorStopSuperseded: vi.fn(),
+    releaseStore: async () => store, releaseRunningOn: async () => release, markPriorStopSuperseded: vi.fn(),
     toStackInfo: () => ({ name: scope.stack, type: 'local', status: 'running', apps: [...handles.values()] }),
   });
   service.configRegistry.set(scope.project, { config, loadedAt: 1000 });

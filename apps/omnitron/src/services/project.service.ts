@@ -188,6 +188,7 @@ interface PreparedRemoteSourceRecord {
   registration: string;
   recipient: string;
 }
+type RecordedStackRelease = { id: string; manifestSha256?: string };
 type AdmittedRelease = LoadedRelease & {
   readonly remoteDefinitions?: Map<string, IAppDefinition>;
   readonly placement?: { root: string; nodeId: string; target: ReleaseRecipient; recheck: () => Promise<void>;
@@ -3443,7 +3444,7 @@ export class ProjectService extends EventEmitter {
   }
 
   /** Locate an administrator-prepared source on this recipient. Two different inputs require an explicit placement review. */
-  private async replacementSource(scope: StackExecutionScope, release: string, nodeId: string, registration: string, manifest?: string) {
+  private async findPreparedSource(scope: StackExecutionScope, release: string, nodeId: string, registration: string, manifest?: string) {
     const prefix = remoteReleaseSourcePrefix(scope.project, scope.stack);
     const matches: PreparedRemoteSourceRecord[] = [];
     for (const key of await this.daemonStateStore.kvKeys(prefix)) {
@@ -3455,9 +3456,14 @@ export class ProjectService extends EventEmitter {
     const latest = matches.filter(record => record.registration === registration);
     const records = latest.length ? latest : matches;
     const first = records[0];
-    if (!first) throw Error('Prepare the immutable release source for this recipient with stack prepare-release before deploying it');
-    if (records.some(record => !isDeepStrictEqual(first.input, record.input)))
+    if (first && records.some(record => !isDeepStrictEqual(first.input, record.input)))
       throw Error('Multiple prepared sources match this release. Review the intended digest with stack select-placement');
+    return first;
+  }
+
+  private async replacementSource(scope: StackExecutionScope, release: string, nodeId: string, registration: string, manifest?: string) {
+    const first = await this.findPreparedSource(scope, release, nodeId, registration, manifest);
+    if (!first) throw Error('Prepare the immutable release source for this recipient with stack prepare-release before deploying it');
     return this.inspectRemoteReleaseSource(scope.project, scope.stack, release, first.input);
   }
 
@@ -4686,7 +4692,7 @@ export class ProjectService extends EventEmitter {
    * (`stack.start`, `details.release`) — or null: no trail, no start, or a
    * start that was not a release.
    */
-  private async releaseRunningOn(projectName: string, stackName: string, requireHistory = false): Promise<string | null> {
+  private async releaseRunningOn(projectName: string, stackName: string, requireHistory = false): Promise<RecordedStackRelease | null> {
     if (!this.audit) {
       if (requireHistory) throw Error('The prior release history for this registered stack is unavailable');
       return null;
@@ -4695,7 +4701,11 @@ export class ProjectService extends EventEmitter {
       const rows = await this.audit.latestPerResource('stack.start');
       const row = rows.find((r) => r.resourceId === `${projectName}/${stackName}`);
       const release = row?.details?.['release'];
-      return typeof release === 'string' && release !== '[object]' ? release : null;
+      if (typeof release !== 'string' || release === '[object]') return null;
+      const digest = row?.details?.['releaseManifestSha256'];
+      if (digest === undefined) return { id: release };
+      if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw Error('Invalid recorded release manifest digest');
+      return { id: release, manifestSha256: digest };
     } catch (err) {
       if (requireHistory) throw Error('The prior release history for this registered stack is unavailable', { cause: err });
       this.logger.warn(
@@ -4834,6 +4844,33 @@ export class ProjectService extends EventEmitter {
     );
   }
 
+  private async loadMigrationPredecessor(scope: StackExecutionScope, running: RecordedStackRelease, candidateStore?: string) {
+    const { assertReleaseId, loadRelease } = await import('../release/load.js');
+    assertReleaseId(running.id);
+    let root = await this.releaseStore();
+    const placement = candidateStore ? this.placement(scope.project, scope.stack) : undefined;
+    const selected = placement?.selected;
+    const baseline = placement?.receipt.migrationBaseline;
+    const pinned = selected?.release === running.id ? selected :
+      baseline && 'release' in baseline && baseline.release === running.id ? baseline : undefined;
+    if (running.manifestSha256 && pinned && running.manifestSha256 !== pinned.manifestSha256)
+      throw Error('The recorded start and placement disagree on the previous release manifest');
+    const expected = running.manifestSha256 ?? pinned?.manifestSha256;
+    if (candidateStore && !fs.existsSync(path.join(root, running.id))) {
+      let record: PreparedRemoteSourceRecord | null | undefined;
+      if (selected?.release === running.id) {
+        record = this.daemonStateStore.kvGetSync<PreparedRemoteSourceRecord>(
+          remoteReleaseSourceKey(scope.project, scope.stack, selected.prepared), { strict: true });
+      } else if (placement && selected && expected) {
+        record = await this.findPreparedSource(scope, running.id, selected.nodeId, placement.registration, expected);
+      }
+      root = record?.input.storeRoot ?? candidateStore;
+    }
+    const prior = await loadRelease(running.id, root);
+    if (expected && prior.manifestSha256 !== expected) throw Error('The previous release manifest differs from the recorded start or placement');
+    return prior.manifest;
+  }
+
   private async admitRelease(
     projectName: string,
     stackName: string,
@@ -4876,23 +4913,20 @@ export class ProjectService extends EventEmitter {
     // here says which ran, and a file among them that changed since is
     // refused now — not at the migration step, after the build and the
     // transfer. See `release/migrations.ts`.
-    const running = await this.releaseRunningOn(projectName, stackName, !!source);
-    if (!running) {
+    const recorded = await this.releaseRunningOn(projectName, stackName, !!source);
+    if (!recorded) {
       this.logger.info(
         { project: projectName, stack: stackName },
         'No release is recorded as running on this stack — applied migrations are not compared',
       );
-    } else if (running !== release.id) {
+    } else if (recorded.id === release.id) {
+      if (recorded.manifestSha256 && recorded.manifestSha256 !== release.manifestSha256)
+        throw Error('The release ID is already recorded with a different manifest');
+    } else {
+      const running = recorded.id;
       let previous: import('../release/manifest.js').ReleaseManifest | undefined;
       try {
-        const liveStore = await this.releaseStore();
-        let priorStore = liveStore;
-        if (source && !fs.existsSync(path.join(liveStore, running))) {
-          const current = this.placement(projectName, stackName)?.selected;
-          const record = current?.release === running ? this.daemonStateStore.kvGetSync<PreparedRemoteSourceRecord>(remoteReleaseSourceKey(projectName, stackName, current.prepared), { strict: true }) : null;
-          priorStore = record?.input.storeRoot ?? store;
-        }
-        previous = (await loadRelease(running, priorStore)).manifest;
+        previous = await this.loadMigrationPredecessor({ project: projectName, stack: stackName }, recorded, source?.storeRoot);
       } catch (err) {
         if (source) throw Error('The prior release for this registered stack is unavailable for migration comparison', { cause: err });
         this.logger.warn(

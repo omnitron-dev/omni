@@ -310,13 +310,18 @@ export class NodeStackStop {
       const outcomes = await Promise.allSettled(plan.keepInfrastructure ? [] : current.map(container => this.ports.removeContainer(container.id)));
       const failures = outcomes.flatMap((outcome, index) => outcome.status === 'rejected'
         ? [`${current[index]!.name}: ${String(outcome.reason)}`] : []);
-      if (failures.length) throw new Error(`Container stop incomplete: ${failures.join('; ')}`);
       const receipt: NodeStackStopReceipt = { protocol: 1, project: scope.project, stack: scope.stack,
         operationId: plan.operationId, outcome: 'stopped', observedAt: new Date().toISOString(), applications,
         removedContainers: plan.keepInfrastructure ? [] : plan.containers.map(container => container.id),
         ...(plan.keepInfrastructure && { keepInfrastructure: true, keptContainers: plan.containers.map(container => container.id) }),
         ...(plan.audience && scope.permit && { authority: { ...plan.audience, epoch: scope.permit.epoch } }) };
-      await this.verifyStopped(receipt);
+      // Docker can lose a removal acknowledgement after the container has disappeared.
+      try {
+        await this.verifyStopped(receipt);
+      } catch (cause) {
+        if (!failures.length) throw cause;
+        throw new Error(`Container stop incomplete: ${failures.join('; ')}. Final observation: ${String(cause)}`, { cause });
+      }
       this.write(scope, currentRecord => {
         if (currentRecord?.plan.operationId !== plan.operationId) throw new Error('Stop authority changed');
         if (!plan.keepInfrastructure && definition.runtime) this.ports.forgetInfrastructureHold(definition.runtime);

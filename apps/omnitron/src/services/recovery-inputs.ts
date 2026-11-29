@@ -79,7 +79,7 @@ export async function stageRecoveryInputs(definitionFile: string, store: string,
     }
     seen.add(sha);
   };
-  const { stdout } = await exec('git', ['--no-replace-objects', 'show', spec.probe.commit + ':' + recoveryProbePath],
+  const { stdout } = await exec('git', ['--no-replace-objects', 'show', spec.probe.commit + ':' + recoveryProbePath(probe.runner)],
     { cwd: source, encoding: 'buffer', maxBuffer: 256 * 1024 });
   await retain(probe.sha256, stdout);
   for (const [i, release] of releases.entries()) {

@@ -24,6 +24,10 @@ async function localSocket() {
 /** Docker only receives fixed operations and resource names generated for this run. */
 export async function exercise(spec, roles, probe, docker, signal) {
   const image = spec.probe.image;
+  check(spec.probe.runner === undefined || spec.probe.runner === 'xec', 'Unsupported recovery probe runner');
+  const xec = spec.probe.runner === 'xec';
+  const probeFile = xec ? '/probe.ts' : '/probe.py';
+  const invocation = xec ? ['/usr/bin/node', '/opt/xec/bin/xec', '--quiet', 'run', probeFile] : ['/usr/bin/python3', '-I', '-B', probeFile];
   check(typeof image === 'string' && /^sha256:[0-9a-f]{64}$/.test(image), 'Expected pinned QA image digest');
   const info = parseStrict(await docker(['image', 'inspect', '--format', '{{json .}}', image]));
   check(info.Id === image && info.Os === 'linux' && !Object.keys(info.Config?.Volumes ?? {}).length,
@@ -69,9 +73,10 @@ export async function exercise(spec, roles, probe, docker, signal) {
         try {
           const raw = await docker(['run', '--rm', '--name', name, ...isolation, '--pids-limit=160', '--memory=3g', '--memory-swap=3g',
             '--cpus=2', '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m,mode=1777', '--mount', 'type=bind,readonly,src=' + roles[role].root + ',dst=/input',
-            '--mount', 'type=bind,readonly,src=' + probe + ',dst=/probe.py', '--mount', 'type=volume,src=' + volume + ',dst=/state,volume-nocopy',
+            '--mount', 'type=bind,readonly,src=' + probe + ',dst=' + probeFile, '--mount', 'type=volume,src=' + volume + ',dst=/state,volume-nocopy',
+            ...(xec ? ['--workdir=/tmp'] : []),
             '--env', 'HOME=/tmp', '--entrypoint=/usr/bin/timeout', '-i', image, '--signal=KILL', '155', ...clean, 'HOME=/tmp',
-            '/usr/bin/python3', '-I', '-B', '/probe.py'], { request, timeout: 165_000 });
+            ...invocation], { request, timeout: 165_000 });
           const observation = checkObservation(parseStrict(raw), request);
           values[scenario][phase] = observation;
           summaries.push({ phase: scenario + '/' + phase, sha256: digest(encoded(observation)) });

@@ -38,8 +38,14 @@ async function makeImage(root: string): Promise<string> {
       await copy(library, library);
     }
   }
-  for (const tool of ['env', 'timeout', 'sleep', 'python3']) await binary('/usr/bin/' + tool, '/usr/bin/' + tool);
+  for (const tool of ['env', 'timeout', 'sleep', 'python3', 'tar', 'gzip']) await binary('/usr/bin/' + tool, '/usr/bin/' + tool);
   await binary(process.execPath, '/usr/bin/node');
+  const { installedGraph, materializeGraph } = await import(pathToFileURL(path.join(app, 'dist/release/installed-graph.js')).href) as
+    typeof import('../../src/release/installed-graph.js');
+  const cli = await fs.realpath(path.join(repo, 'node_modules/@xec-sh/cli'));
+  const packages = await installedGraph(cli);
+  const xec = path.join(context, 'fs/opt/xec');
+  await materializeGraph(packages, packages.map((_, i) => i ? path.join(xec, 'node_modules/.omnitron', String(i)) : xec), { application: true });
 
   // Read the OS package inventory without importing modules or executing Python on the host.
   const version = path.basename(await fs.realpath('/usr/bin/python3'));
@@ -84,7 +90,7 @@ async function packedInstallation(root: string) {
   return installation;
 }
 
-async function inputs(root: string, image: string, runtime: TargetRuntime): Promise<RecoveryQualificationExpected> {
+async function inputs(root: string, image: string, runtime: TargetRuntime, runner?: 'xec'): Promise<RecoveryQualificationExpected> {
   const cas = path.join(root, '.omnitron/recovery-inputs');
   await fs.mkdir(cas, { recursive: true, mode: 0o700 });
   async function retain(bytes: Buffer) {
@@ -92,8 +98,8 @@ async function inputs(root: string, image: string, runtime: TargetRuntime): Prom
     await fs.writeFile(path.join(cas, key), bytes, { mode: 0o600 });
     return key;
   }
-  const addedMigrations = ['main/219.sql', 'main/220.sql'];
-  const probe = await fs.readFile(path.join(fixture, 'probe.py'));
+  const addedMigrations = runner ? ['main/219.sql'] : ['main/219.sql', 'main/220.sql'];
+  const probe = await fs.readFile(path.join(fixture, runner ? 'probe.ts' : 'probe.py'));
   const application = await fs.readFile(path.join(fixture, 'app.cjs'));
   async function release(role: string): Promise<RecoveryQualificationRelease> {
     const source = path.join(root, role);
@@ -118,7 +124,7 @@ async function inputs(root: string, image: string, runtime: TargetRuntime): Prom
       artifacts: { ledger: archiveSha }, staticsIndexSha256: await retain(encoded(index)) };
   }
   return { project: 'lab', stack: 'fixture', nodeId: 'production-fixture', addedMigrations,
-    probe: { commit: 'f'.repeat(40), sha256: await retain(probe), image, recordSets: ['awards'] },
+    probe: { commit: 'f'.repeat(40), sha256: await retain(probe), image, recordSets: ['awards'], ...(runner && { runner }) },
     incumbent: await release('incumbent'), candidate: await release('candidate'), recovery: await release('recovery') };
 }
 
@@ -139,35 +145,40 @@ await $.withTempDir(async root => {
     const { targetRuntime } = await import(fromDist('release/target-runtime.js'));
     const { recoveryQualificationDefinition } = await import(fromDist('services/recovery-qualification.js'));
     image = await makeImage(root);
-    const spec = await inputs(root, image, await targetRuntime());
+    const target = await targetRuntime();
     const nodes = {
       getNode: (id: string) => ({ id, host: id, sshPort: 22, sshUser: 'fixture', createdAt: '2020-01-01' }),
       nodeToSshTarget: async (n: {id: string; host: string; sshPort: number; sshUser: string}) => ({ host: n.host, port: n.sshPort, username: n.sshUser,
         expectedHostFingerprint: 'SHA256:' + (n.id === 'qa' ? 'Q' : 'P').repeat(43) }),
     };
-    const graph = await recoveryQualificationDefinition(spec, 'qa', nodes);
-    const args = graph.steps[0].run.trim().split(' ');
-    assert.equal(args.length, 6);
-    assert.deepEqual(args.slice(0, 4), ['omnitron', 'pipeline', 'qualify-recovery', '--json']);
-    assert.equal(args[4], await verifier(installed));
-    const execute = () => run(process.execPath, [fileURLToPath(fromDist('cli/omnitron.js')), ...args.slice(1)],
-      { envMode: 'replace', env: { HOME: root, PATH: '/usr/bin:/bin', LC_ALL: 'C' }, nothrow: true, timeout: 300_000 });
-    const ok = await execute();
-    assert.equal(ok.exitCode, 0, ok.stderr);
-    const reply = JSON.parse(ok.stdout);
-    assert.equal(reply.ok, true);
-    assert.equal(reply.data.protocol, 2);
-    assert.equal(reply.data.verifier, args[4]);
-    assert.equal(reply.data.phases.length, 10);
-    assert.equal(reply.data.inputs, hash(encoded(spec)));
-    const ledger = spec.candidate.artifacts['ledger'];
-    assert(ledger);
-    await fs.writeFile(path.join(root, '.omnitron/recovery-inputs', ledger), 'damaged');
-    const corrupt = await execute();
-    assert.notEqual(corrupt.exitCode, 0);
-    assert.equal(corrupt.stdout, '');
-    assert.match(corrupt.stderr, /admitted bytes/);
-    log.success('All ten recovery phases preserved SQLite history and new writes. The receiver rejected corrupt input.');
+    for (const runner of [undefined, 'xec'] as const) {
+      const home = path.join(root, runner ?? 'legacy');
+      await fs.ensureDir(home);
+      const spec = await inputs(home, image, target, runner);
+      const graph = await recoveryQualificationDefinition(spec, 'qa', nodes);
+      const args = graph.steps[0].run.trim().split(' ');
+      assert.equal(args.length, 6);
+      assert.deepEqual(args.slice(0, 4), ['omnitron', 'pipeline', 'qualify-recovery', '--json']);
+      assert.equal(args[4], await verifier(installed));
+      const execute = () => run(process.execPath, [fileURLToPath(fromDist('cli/omnitron.js')), ...args.slice(1)],
+        { envMode: 'replace', env: { HOME: home, PATH: '/usr/bin:/bin', LC_ALL: 'C' }, nothrow: true, timeout: 300_000 });
+      const ok = await execute();
+      assert.equal(ok.exitCode, 0, ok.stderr);
+      const reply = JSON.parse(ok.stdout);
+      assert.equal(reply.ok, true);
+      assert.equal(reply.data.protocol, 2);
+      assert.equal(reply.data.verifier, args[4]);
+      assert.equal(reply.data.phases.length, 10);
+      assert.equal(reply.data.inputs, hash(encoded(spec)));
+      const ledger = spec.candidate.artifacts['ledger'];
+      assert(ledger);
+      await fs.writeFile(path.join(home, '.omnitron/recovery-inputs', ledger), 'damaged');
+      const corrupt = await execute();
+      assert.notEqual(corrupt.exitCode, 0);
+      assert.equal(corrupt.stdout, '');
+      assert.match(corrupt.stderr, /admitted bytes/);
+      log.success(`All ten ${runner ?? 'legacy'} recovery phases preserved SQLite history and new writes. The receiver rejected corrupt input.`);
+    }
   } finally {
     if (image) await run('docker', ['image', 'rm', image]);
   }

@@ -33,7 +33,7 @@ export interface RecoveryQualificationExpected {
   candidate: RecoveryQualificationRelease;
   recovery: RecoveryQualificationRelease;
   addedMigrations: string[];
-  probe: { commit: string; sha256: string; image: string; recordSets: string[] };
+  probe: { commit: string; sha256: string; image: string; recordSets: string[]; runner?: 'xec' };
 }
 
 type Nodes = Pick<NodeManagerService, 'getNode' | 'nodeToSshTarget'>;
@@ -58,7 +58,9 @@ async function installedQualifier() {
     packages: packages.map(pkg => [pkg.name, pkg.sha256]) }));
   return { files, packages, verifier };
 }
-export const recoveryProbePath = 'scripts/rehearse-post-write.py';
+export function recoveryProbePath(runner?: 'xec') {
+  return runner === 'xec' ? '.xec/rehearse-post-write.ts' : 'scripts/rehearse-post-write.py';
+}
 export const recoveryPolicyPath = '.omnitron/recovery-qualification.json';
 const phases = ['full/baseline', 'full/candidate-write', 'full/recovery-read', 'full/recovery-write', 'full/recovery-replay',
   'full/recovery-restart', 'partial/baseline', 'partial/candidate-partial', 'partial/recovery-complete', 'partial/recovery-repeat'];
@@ -83,26 +85,30 @@ async function git(root: string, ...args: string[]): Promise<Buffer> {
 }
 
 /** All data here comes from a registered project's actual Git object store. */
-export async function readRecoveryQualificationProbe(root: string, candidateCommit: string, probeCommit: string) {
+export async function readRecoveryQualificationProbe(root: string, candidateCommit: string, probeCommit: string): Promise<RecoveryQualificationExpected['probe']> {
   requireProof(oid(candidateCommit) && oid(probeCommit), 'full candidate and probe commits required');
   for (const commit of new Set([candidateCommit, probeCommit])) requireProof((await git(root, 'cat-file', '-t', commit)).toString().trim() === 'commit',
     'probe and candidate must identify commit objects');
   await git(root, 'merge-base', '--is-ancestor', candidateCommit, probeCommit);
   const changes = await git(root, 'diff-tree', '--no-commit-id', '--no-renames', '-r', '--name-only', '-z', candidateCommit, probeCommit);
-  requireProof(changes.toString().split('\0').filter(Boolean).every(name => [recoveryProbePath, recoveryPolicyPath].includes(name)),
-    'the probe revision changes other project files');
   const blob = async (file: string) => {
     const listing = (await git(root, 'ls-tree', '--full-tree', '-z', probeCommit, '--', file)).toString();
     const row = /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0]+)\0$/.exec(listing);
     requireProof(row && row[3] === file, 'reviewed regular Git file is missing: ' + file);
     return git(root, 'cat-file', 'blob', row[2]!);
   };
-  const [policyBytes, probe] = await Promise.all([blob(recoveryPolicyPath), blob(recoveryProbePath)]);
+  const policyBytes = await blob(recoveryPolicyPath);
   const policy = JSON.parse(policyBytes.toString()) as Record<string, unknown>;
-  requireProof(policy && isDeepStrictEqual(Object.keys(policy).sort(), ['image', 'protocol', 'recordSets']) && policy['protocol'] === 1 &&
-    typeof policy['image'] === 'string' && /^sha256:[a-f0-9]{64}$/.test(policy['image']) && recordSets(policy['recordSets']) && probe.length,
+  requireProof(exactFields(policy, ['image', 'protocol', 'recordSets']) && (policy['protocol'] === 1 || policy['protocol'] === 2) &&
+    typeof policy['image'] === 'string' && /^sha256:[a-f0-9]{64}$/.test(policy['image']) && recordSets(policy['recordSets']),
     'invalid committed QA image or record coverage');
-  return { commit: probeCommit, sha256: hash(probe), image: policy['image'], recordSets: policy['recordSets'] };
+  const runner = policy['protocol'] === 2 ? 'xec' : undefined;
+  const file = recoveryProbePath(runner);
+  requireProof(changes.toString().split('\0').filter(Boolean).every(name => name === file || name === recoveryPolicyPath),
+    'the probe revision changes other project files');
+  const probe = await blob(file);
+  requireProof(probe.length > 0, 'empty committed QA probe');
+  return { commit: probeCommit, sha256: hash(probe), image: policy['image'], recordSets: policy['recordSets'], ...(runner && { runner }) };
 }
 
 /** The content index can be staged alongside the release's individual static files. */
@@ -162,7 +168,8 @@ function exactFields(value: unknown, fields: string[]) {
 
 export function validateRecoveryQualification(spec: RecoveryQualificationExpected) {
   requireProof(exactFields(spec, ['project', 'stack', 'nodeId', 'incumbent', 'candidate', 'recovery', 'addedMigrations', 'probe']) &&
-    exactFields(spec.probe, ['commit', 'sha256', 'image', 'recordSets']), 'unexpected qualification request fields');
+    exactFields(spec.probe, ['commit', 'sha256', 'image', 'recordSets', ...(spec.probe?.runner === 'xec' ? ['runner'] : [])]),
+    'unexpected qualification request fields');
   requireProof(label(spec.project) && label(spec.stack) && label(spec.nodeId) && spec.nodeId !== 'local', 'invalid production scope');
   requireProof(Array.isArray(spec.addedMigrations) && spec.addedMigrations.length > 0 && spec.addedMigrations.length <= 64 &&
     spec.addedMigrations.every(physicalPath) && new Set(spec.addedMigrations).size === spec.addedMigrations.length,

@@ -30,10 +30,13 @@ function fixture(): RecoveryQualificationExpected {
     probe: { commit: hex('probe').slice(0, 40), sha256: hex('probe'), image: 'sha256:' + hex('image'), recordSets: ['award'] } };
 }
 describe('native recovery qualification', () => {
-  it('admits a release with a single pending migration and refuses an empty change', () => {
+  it('admits a single pending migration and limits the runner to installed protocols', () => {
     const spec = fixture();
     expect(() => validateRecoveryQualification({ ...spec, addedMigrations: spec.addedMigrations.slice(0, 1) })).not.toThrow();
     expect(() => validateRecoveryQualification({ ...spec, addedMigrations: [] })).toThrow('ordered migration additions');
+    expect(() => validateRecoveryQualification({ ...spec, probe: { ...spec.probe, runner: 'xec' } })).not.toThrow();
+    expect(() => validateRecoveryQualification({ ...spec, probe: { ...spec.probe, runner: 'shell' } } as unknown as RecoveryQualificationExpected))
+      .toThrow('unexpected qualification request fields');
   });
   it('binds an admitted run to its pinned graph, host fingerprint and every release byte identity', async () => {
     const spec = fixture(), db = createPipelineTestDatabase();
@@ -140,7 +143,7 @@ describe('native recovery qualification', () => {
     } finally { await rm(home, { recursive: true, force: true }); }
   });
 
-  it('binds immutable probe-only descendants even in a detached checkout; rejects unrelated changes and symlinks', async () => {
+  it.each([1, 2])('stages the reviewed protocol %i Git probe in a detached checkout and rejects unrelated changes', async protocol => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'omni-probe-source-'));
     const git = async (...args: string[]) => (await exec('git', ['-c', 'user.name=Test', '-c', 'user.email=test@invalid', ...args], { cwd: root })).stdout.trim();
     try {
@@ -148,14 +151,18 @@ describe('native recovery qualification', () => {
       await git('commit', '--allow-empty', '-qm', 'candidate');
       const candidate = await git('rev-parse', 'HEAD');
       await git('checkout', '--detach', candidate);
-      await mkdir(path.join(root, '.omnitron')); await mkdir(path.join(root, 'scripts'));
-      await writeFile(path.join(root, recoveryPolicyPath), JSON.stringify({ protocol: 1, image: 'sha256:' + hex('image'), recordSets: ['award'] }));
-      await writeFile(path.join(root, recoveryProbePath), 'print("probe")');
+      const runner = protocol === 2 ? 'xec' : undefined;
+      const filePath = recoveryProbePath(runner);
+      const code = runner ? 'const result: string = "probe"; process.stdout.write(result);' : 'print("probe")';
+      await mkdir(path.join(root, '.omnitron')); await mkdir(path.dirname(path.join(root, filePath)));
+      await writeFile(path.join(root, recoveryPolicyPath), JSON.stringify({ protocol, image: 'sha256:' + hex('image'), recordSets: ['award'] }));
+      await writeFile(path.join(root, filePath), code);
       await git('add', '.'); await git('commit', '-qm', 'reviewed probe');
       const reviewed = await git('rev-parse', 'HEAD');
-      await writeFile(path.join(root, recoveryProbePath), 'working tree is deliberately different');
+      await writeFile(path.join(root, filePath), 'working tree is deliberately different');
       const probe = await readRecoveryQualificationProbe(root, candidate, reviewed);
-      expect(probe.sha256).toBe(hex('print("probe")'));
+      expect(probe.sha256).toBe(hex(code));
+      expect(probe.runner).toBe(runner);
       const store = path.join(await realpath(root), 'releases'), spec = fixture();
       spec.probe = probe;
       for (const role of ['incumbent', 'candidate', 'recovery'] as const) {
@@ -196,17 +203,20 @@ describe('native recovery qualification', () => {
       vi.stubEnv('HOME', home);
       try {
         const stage = await stageRecoveryInputs(file, store, root);
+        expect(await readFile(path.join(stage.root, probe.sha256), 'utf8')).toBe(code);
         expect(await stageRecoveryInputs(file, store, root)).toEqual(stage);
         const blob = path.join(stage.root, hex('recovery'));
         expect(await readFile(blob, 'utf8')).toBe('recovery');
         await chmod(blob, 0o600); await writeFile(blob, 'tampered');
         await expect(stageRecoveryInputs(file, store, root)).rejects.toThrow('damaged');
       } finally { vi.unstubAllEnvs(); }
-      await writeFile(path.join(root, 'app.js'), 'changed'); await git('add', 'app.js'); await git('commit', '-qm', 'other change');
+      const other = recoveryProbePath(runner ? undefined : 'xec');
+      await mkdir(path.dirname(path.join(root, other)), { recursive: true });
+      await writeFile(path.join(root, other), code); await git('add', other); await git('commit', '-qm', 'change a second executable');
       await expect(readRecoveryQualificationProbe(root, candidate, await git('rev-parse', 'HEAD'))).rejects.toThrow('other project files');
       const statics = path.join(root, 'public'); await mkdir(statics); await writeFile(path.join(statics, 'index.html'), 'hi');
       expect((await readRecoveryStaticIndex(statics)).index['index.html']).toEqual({ bytes: 2, sha256: hex('hi') });
-      await symlink(path.join(root, 'app.js'), path.join(statics, 'linked'));
+      await symlink(path.join(root, other), path.join(statics, 'linked'));
       await expect(readRecoveryStaticIndex(statics)).rejects.toThrow('symbolic link');
     } finally { await rm(root, { recursive: true, force: true }); }
   });

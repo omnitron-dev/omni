@@ -101,19 +101,28 @@ export function checkObservation(raw, request) {
   check(Array.isArray(history) && history.length > 0 && history.length <= 4096 &&
     history.every(row => hasKeys(row, ['name', 'sha256']) && validText(row.name, 1024) && hash(row.sha256)) &&
     new Set(history.map(r => r.name)).size === history.length, 'Invalid measured migration history');
-  check(hasKeys(verification, ['exitCode', 'historySha256', 'checkedMigrations']) && verification.exitCode === 0 &&
+  const interrupted = request.scenario === 'partial' && request.phase === 'candidate-partial' && request.addedMigrations?.length === 1;
+  const verificationKeys = ['exitCode', 'historySha256', 'checkedMigrations'];
+  if (interrupted) verificationKeys.push('interruptedMigration');
+  check(hasKeys(verification, verificationKeys) && verification.exitCode === 0 &&
     verification.checkedMigrations === history.length && verification.historySha256 === digest(encoded(history)),
   'Native migration verification did not confirm this measured history');
+  if (interrupted) {
+    const attempt = verification.interruptedMigration;
+    check(hasKeys(attempt, ['name', 'exitCode']) && attempt.name === request.addedMigrations[0] &&
+      Number.isInteger(attempt.exitCode) && attempt.exitCode > 0 && attempt.exitCode <= 255,
+    'Expected the unsuccessful native invocation of the single pending migration');
+  }
   check(hasKeys(records, request.recordSets), 'Incomplete record coverage');
   for (const group of Object.values(records)) {
     check(isObject(group) && Object.keys(group).length <= 512 && Object.entries(group).every(([key, sum]) =>
       validText(key, 256) && !/[\p{C}\p{Z}]/u.test(key.replaceAll(' ', '')) && hash(sum)), 'Invalid measured record identities or content digests');
   }
-  return { history, records };
+  return interrupted ? { history, records, interruptedMigration: verification.interruptedMigration } : { history, records };
 }
 
 export function checkObservations(values, added, prior) {
-  check(added.length >= 2, 'Partial qualification requires at least two new migrations');
+  check(added.length > 0, 'Partial qualification requires a new migration');
   const baseline = values.full.baseline.history;
   const names = new Set(baseline.map(row => row.name));
   const directories = new Set(added.map(name => posix.dirname(name)));
@@ -125,6 +134,8 @@ export function checkObservations(values, added, prior) {
   const additions = migrated.slice(baseline.length);
   check(isDeepStrictEqual(migrated.slice(0, baseline.length), baseline) && isDeepStrictEqual(additions.map(row => row.name), added),
     'Observed candidate migration sequence differs');
+  // A single transaction must be interrupted before its only new history row commits.
+  const interruptedPrefix = additions.length === 1 ? [] : additions.slice(0, 1);
 
   for (const [scenario, sequence] of Object.entries(phases)) {
     const seen = values[scenario];
@@ -134,7 +145,7 @@ export function checkObservations(values, added, prior) {
     let previous;
     for (const [phase] of sequence) {
       const item = seen[phase];
-      const extra = phase === 'baseline' ? [] : phase === 'candidate-partial' ? additions.slice(0, 1) : additions;
+      const extra = phase === 'baseline' ? [] : phase === 'candidate-partial' ? interruptedPrefix : additions;
       check(isDeepStrictEqual(item.history, [...baseline, ...extra]), scenario + '/' + phase + ': migration history changed');
       if (previous) {
         let grew = false;

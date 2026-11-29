@@ -8,19 +8,22 @@ const categories = ['orders', 'awards'];
 const challenge = 'neutral-run';
 type Observation = { history: typeof history; records: Record<string, Record<string, string>> };
 
-function fixture() {
+function fixture(migrations = added) {
   const values: Record<string, Record<string, Observation>> = {};
   for (const [scenario, sequence] of Object.entries(phases)) {
     let count = 1;
     const run: Record<string, Observation> = {};
     for (const [phase] of sequence) {
       if (['candidate-partial', 'candidate-write', 'recovery-write'].includes(phase!)) count++;
-      const rows = history.slice(0, phase === 'baseline' ? 1 : phase === 'candidate-partial' ? 2 : 3);
+      const singleInterruption = phase === 'candidate-partial' && migrations.length === 1;
+      const rows = phase === 'baseline' || singleInterruption ? history.slice(0, 1)
+        : history.slice(0, phase === 'candidate-partial' ? 2 : migrations.length + 1);
       const records = Object.fromEntries(categories.map(name => [name, Object.fromEntries(
         Array.from({ length: count }, (_, i) => [String(i), digest(name + i)]))]));
-      const verification = { exitCode: 0, checkedMigrations: rows.length, historySha256: digest(encoded(rows)) };
+      const verification = { exitCode: 0, checkedMigrations: rows.length, historySha256: digest(encoded(rows)),
+        ...(singleInterruption && { interruptedMigration: { name: migrations[0], exitCode: 1 } }) };
       const raw = parseStrict(encoded({ challenge, phase, records, history: rows, verification }));
-      run[phase!] = checkObservation(raw, { challenge, phase, recordSets: categories });
+      run[phase!] = checkObservation(raw, { challenge, scenario, phase, recordSets: categories, addedMigrations: migrations });
     }
     values[scenario] = run;
   }
@@ -48,6 +51,30 @@ it('accepts all ten observations, including different source and database migrat
   const values = fixture();
   expect(Object.values(values).flatMap(run => Object.values(run))).toHaveLength(10);
   expect(() => checkObservations(values, added, prior)).not.toThrow();
+});
+
+it('recovers before the only pending migration commits, then preserves the interrupted writer', () => {
+  const one = added.slice(0, 1);
+  const values = fixture(one);
+  expect(() => checkObservations(values, one, prior)).not.toThrow();
+  const partial = values['partial']!['candidate-partial']!;
+  partial.history = history.slice(0, 2);
+  expect(() => checkObservations(values, one, prior)).toThrow('migration history changed');
+  partial.history = history.slice(0, 1);
+  delete values['partial']!['recovery-complete']!.records['orders']!['1'];
+  expect(() => checkObservations(values, one, prior)).toThrow('protected record changed');
+});
+
+it('requires the failed invocation of the specific single migration in the interrupted phase', () => {
+  const one = added.slice(0, 1);
+  const request = { challenge, scenario: 'partial', phase: 'candidate-partial', recordSets: categories, addedMigrations: one };
+  const { records, history: rows } = fixture(one)['partial']!['candidate-partial']!;
+  const verification = { exitCode: 0, checkedMigrations: rows.length, historySha256: digest(encoded(rows)) };
+  const raw = { challenge, phase: request.phase, records, history: rows, verification };
+  expect(() => checkObservation(raw, request)).toThrow();
+  for (const attempt of [{ name: one[0], exitCode: 0 }, { name: added[1], exitCode: 1 }]) {
+    expect(() => checkObservation({ ...raw, verification: { ...verification, interruptedMigration: attempt } }, request)).toThrow('unsuccessful');
+  }
 });
 
 it('rejects a stale challenge, incorrect migrator report, missing coverage or unsafe identifiers', () => {

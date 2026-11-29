@@ -164,7 +164,7 @@ export function validateRecoveryQualification(spec: RecoveryQualificationExpecte
   requireProof(exactFields(spec, ['project', 'stack', 'nodeId', 'incumbent', 'candidate', 'recovery', 'addedMigrations', 'probe']) &&
     exactFields(spec.probe, ['commit', 'sha256', 'image', 'recordSets']), 'unexpected qualification request fields');
   requireProof(label(spec.project) && label(spec.stack) && label(spec.nodeId) && spec.nodeId !== 'local', 'invalid production scope');
-  requireProof(Array.isArray(spec.addedMigrations) && spec.addedMigrations.length >= 2 && spec.addedMigrations.length <= 64 &&
+  requireProof(Array.isArray(spec.addedMigrations) && spec.addedMigrations.length > 0 && spec.addedMigrations.length <= 64 &&
     spec.addedMigrations.every(physicalPath) && new Set(spec.addedMigrations).size === spec.addedMigrations.length,
     'exact ordered migration additions required');
   requireProof(oid(spec.probe.commit) && sha(spec.probe.sha256) && typeof spec.probe.image === 'string' && /^sha256:[a-f0-9]{64}$/.test(spec.probe.image) &&

@@ -13,7 +13,7 @@ import { stableJson } from '../../src/shared/canonical-json.js';
 import type { PipelineDef } from '../../src/shared/dto/pipelines.js';
 import { PipelineService } from '../../src/services/pipeline.service.js';
 import { installedRecoveryCommand, qualifyRecoveryOnHost, recoveryQualificationDefinition, recoveryPolicyPath, recoveryProbePath, readRecoveryQualificationProbe, readRecoveryStaticIndex,
-  type RecoveryQualificationExpected } from '../../src/services/recovery-qualification.js';
+  validateRecoveryQualification, type RecoveryQualificationExpected } from '../../src/services/recovery-qualification.js';
 import { createPipelineTestDatabase } from '../fixtures/pipeline-database.js';
 import { loadRelease } from '../../src/release/load.js';
 import { loadIssuedRecoverySources } from '../../src/project/recovery-sources.js';
@@ -30,6 +30,11 @@ function fixture(): RecoveryQualificationExpected {
     probe: { commit: hex('probe').slice(0, 40), sha256: hex('probe'), image: 'sha256:' + hex('image'), recordSets: ['award'] } };
 }
 describe('native recovery qualification', () => {
+  it('admits a release with a single pending migration and refuses an empty change', () => {
+    const spec = fixture();
+    expect(() => validateRecoveryQualification({ ...spec, addedMigrations: spec.addedMigrations.slice(0, 1) })).not.toThrow();
+    expect(() => validateRecoveryQualification({ ...spec, addedMigrations: [] })).toThrow('ordered migration additions');
+  });
   it('binds an admitted run to its pinned graph, host fingerprint and every release byte identity', async () => {
     const spec = fixture(), db = createPipelineTestDatabase();
     const phases = ['full/baseline', 'full/candidate-write', 'full/recovery-read', 'full/recovery-write', 'full/recovery-replay',

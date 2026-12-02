@@ -41,6 +41,7 @@ vi.mock('@xec-sh/core', async original => ({
     async listImages() { return ['nginx:alpine']; }
     async listContainers() { return [...containers.values()].map(item => item.Name.slice(1)); }
     async inspectContainer(name: string) { return inspect(name); }
+    async startContainer(id: string) { await execute(['container', 'start', '--', id]); }
     async removeContainer(id: string) { expect(containers.delete(id)).toBe(true); events.push('remove ' + id); }
   },
 }));
@@ -276,6 +277,38 @@ it('verifies a prepared named volume by Docker name and rejects a different volu
   await expect(preparedContainer(declaration, { operation: 'verify', creation, id })).resolves.toBe(id);
   Object.assign(inspect(id).Mounts[0]!, { Name: 'other-volume' });
   await expect(preparedContainer(declaration, { operation: 'verify', creation, id })).rejects.toThrow('native mounts differ');
+});
+
+it('resumes a late Console creation and reconciles a lost start response on the same ID', async () => {
+  containers.clear();
+  await fs.writeFile(configFile, generateNginxConfig('host.docker.internal', port + 1, port + 2));
+  const spec = consoleSpecification(home, dist(target), port, address);
+  const id = await preparedContainer(spec, { operation: 'allocate', creation: '092ce3c1-e042-4bb1-b543-5e9804a53d71' });
+  const service = new WebappService(createNullLogger(), { port, bindHost: async () => address }, path.dirname(dist(target)));
+  events.length = 0;
+  beforeStart = () => { throw refused('Start refused'); };
+  await expect(service.start()).rejects.toThrow('Start refused');
+  expect(inspect(id).State.Status).toBe('created');
+  beforeStart = () => {};
+  afterStart = () => { throw Error('Lost start response'); };
+  await expect(service.start()).resolves.toMatchObject({ running: true, healthy: true });
+  await expect(service.start()).resolves.toMatchObject({ running: true, healthy: true });
+  expect(events).toEqual(['start ' + id]);
+  expect(inspect(canonical).Id).toBe(id);
+  expect(await served()).toBe(target.commit);
+});
+
+it('preserves a late allocation with an unexpected native port binding and refuses its start', async () => {
+  containers.clear();
+  await fs.writeFile(configFile, generateNginxConfig('host.docker.internal', port + 1, port + 2));
+  const spec = consoleSpecification(home, dist(target), port, address);
+  const id = await preparedContainer(spec, { operation: 'allocate', creation: 'ed8c92db-ac73-4bc8-9124-f167dd9a74f2' });
+  inspect(id).HostConfig.PortBindings['80/tcp']![0]!.HostIp = '0.0.0.0';
+  const service = new WebappService(createNullLogger(), { port, bindHost: async () => address }, path.dirname(dist(target)));
+  events.length = 0;
+  await expect(service.start()).rejects.toThrow('configured Docker port bindings differ');
+  expect(events).toEqual([]);
+  expect(inspect(canonical).State.Status).toBe('created');
 });
 
 it('keeps both application PIDs and the old HTTP publication through a delayed refusal, before backup admission', async () => {

@@ -23,8 +23,10 @@ import { promisify } from 'node:util';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import {
   createContainer,
+  preparedContainer,
   removeContainer,
   getContainerState,
+  startContainer,
   stopContainer,
   waitForHealthy,
   ensureImage,
@@ -343,8 +345,20 @@ export class WebappService {
     if (allocation) {
       return { ...await confirm(await allocation.publish(spec, nginxConfig)), autoStart: readSavedDaemonConfig()?.webapp ?? null };
     }
-    if (!force && prior?.status === 'running' && prior.specHash === hash && appliedConfig === nginxConfig) {
-      const status = await confirm(priorId!);
+    const creation = prior?.status === 'created' ? prior.labels?.['omnitron.creation'] : undefined;
+    if (!force && priorId && prior?.specHash === hash && appliedConfig === nginxConfig && (prior.status === 'running' || creation)) {
+      if (creation) {
+        // A timed-out create can appear after the caller has left. Verify its native
+        // mounts and configured port bindings before starting that immutable ID.
+        await preparedContainer(spec, { operation: 'verify', id: priorId, creation });
+        try {
+          await startContainer(priorId);
+        } catch (error) {
+          const observed = await inspect();
+          if (observed?.status !== 'running' || assertConsoleOwnership(observed) !== priorId) throw error;
+        }
+      }
+      const status = await confirm(priorId);
       return { ...status, autoStart: persist ? saveConsoleBootPolicy(true) : readSavedDaemonConfig()?.webapp ?? null };
     }
     // The saved boot flag is also the durable operator intent if the process exits during the Docker operation.

@@ -215,7 +215,9 @@
     "data/operations/runtime-identity.d.ts",
     "data/operations/runtime-identity.js",
     "data/operations/stage-binaries.py",
-    "data/operations/stage-kernel.mjs"
+    "data/operations/stage-kernel.mjs",
+    "data/operations/tar-members.d.ts",
+    "data/operations/tar-members.js"
   ],
   "license": "MIT",
   "repository": {

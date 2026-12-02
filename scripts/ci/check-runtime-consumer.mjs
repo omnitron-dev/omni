@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { createReadStream, readFileSync, realpathSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -83,6 +83,17 @@ if (mode === '--expect-unsupported') {
   assert.throws(open, /SQLite requires Node-API 10/);
   console.log(`Node ${process.version}: unsupported SQLite runtime refused before native open`);
 } else {
+  // The installed SDK reader must authenticate its own tarball with its shipped operations.
+  const lock = JSON.parse(readFileSync(path.join(consumer, 'package-lock.json'), 'utf8'));
+  const locked = lock.packages['node_modules/' + manifest.name];
+  assert.match(locked.resolved, /^file:(?:\.\/)?archives\/[^/\\]+\.tgz$/);
+  const archive = path.join(consumer, 'archives', path.basename(locked.resolved));
+  const { inspectFrameworkArchive } = await import(pathToFileURL(path.join(pkg, 'dist/release/registry-framework.js')).href);
+  const inspected = await inspectFrameworkArchive({ name: manifest.name, version, integrity: locked.integrity }, createReadStream(archive));
+  assert.equal(inspected.commit, manifest.gitHead);
+  const recovery = await import(pathToFileURL(path.join(pkg, 'data/operations/recovery-qualification.js')).href);
+  assert.equal(typeof recovery.exercise, 'function');
+
   const journal = open();
   try {
     journal.put('consumer', { text: 'npm smoke' });

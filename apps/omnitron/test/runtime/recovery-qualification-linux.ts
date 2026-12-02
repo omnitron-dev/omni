@@ -1,7 +1,6 @@
 import '@xec-sh/cli/globals';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Command } from '@xec-sh/core';
 import type { RecoveryQualificationExpected, RecoveryQualificationRelease } from '../../src/services/recovery-qualification.js';
@@ -11,7 +10,6 @@ import * as tar from 'tar';
 const app = path.resolve(__dirname, '../..');
 const repo = path.resolve(app, '../..');
 const fixture = path.join(app, 'test/fixtures/recovery-qualification');
-const files = ['recovery-qualification.js', 'recovery-input-store.js', 'recovery-observations.js', 'runtime-identity.js'];
 const hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const encoded = (value: unknown) => Buffer.from(JSON.stringify(value, (_key, item) =>
   item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item));
@@ -128,14 +126,6 @@ async function inputs(root: string, image: string, runtime: TargetRuntime, runne
     incumbent: await release('incumbent'), candidate: await release('candidate'), recovery: await release('recovery') };
 }
 
-async function verifier(packageRoot: string) {
-  const resolve = createRequire(path.join(packageRoot, 'package.json')).resolve;
-  const fileHash = async (file: string) => hash(await fs.readFile(file));
-  return hash(encoded({ protocol: 3, receiver: await fileHash(path.join(packageRoot, 'dist/services/recovery-qualification.js')),
-    files: await Promise.all(files.map(file => fileHash(path.join(packageRoot, 'data/operations', file)))),
-    packages: await Promise.all(['@xec-sh/core', 'tar'].map(async name => [name, await fileHash(resolve(name + '/package.json'))])) }));
-}
-
 assert.equal(process.platform, 'linux', 'This qualification requires a disposable Linux Docker runner');
 await $.withTempDir(async root => {
   let image: string | undefined;
@@ -159,9 +149,21 @@ await $.withTempDir(async root => {
       const args = graph.steps[0].run.trim().split(' ');
       assert.equal(args.length, 6);
       assert.deepEqual(args.slice(0, 4), ['omnitron', 'pipeline', 'qualify-recovery', '--json']);
-      assert.equal(args[4], await verifier(installed));
+      assert.match(args[4], /^[a-f0-9]{64}$/);
       const execute = () => run(process.execPath, [fileURLToPath(fromDist('cli/omnitron.js')), ...args.slice(1)],
         { envMode: 'replace', env: { HOME: home, PATH: '/usr/bin:/bin', LC_ALL: 'C' }, nothrow: true, timeout: 300_000 });
+      // The receiver must bind the reviewed plan to its installed transitive worker dependencies.
+      const reader = path.join(installed, 'data/operations/tar-members.js');
+      const original = await fs.readFile(reader);
+      try {
+        await fs.appendFile(reader, '\n');
+        const changed = await execute();
+        assert.notEqual(changed.exitCode, 0);
+        assert.equal(changed.stdout, '');
+        assert.match(changed.stderr, /QA verifier differs from the controller/);
+      } finally {
+        await fs.writeFile(reader, original);
+      }
       const ok = await execute();
       assert.equal(ok.exitCode, 0, ok.stderr);
       const reply = JSON.parse(ok.stdout);

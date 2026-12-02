@@ -33,7 +33,7 @@ test('streams the admitted program and runtime and refuses aliases, duplicate me
     await assert.rejects(verifyPrograms(file, artifact, { ...runtime, arch: 'arm64' }, new AbortController().signal), /different runtime/);
     await assert.rejects(verifyPrograms(file, artifact, runtime, AbortSignal.abort()));
     await writeFile(file, gzipSync(archive(entries)));
-    await assert.rejects(verifyPrograms(file, artifact, runtime, new AbortController().signal), /decompression ratio/);
+    await assert.rejects(verifyPrograms(file, artifact, runtime, new AbortController().signal), { code: 'TAR_BAD_ARCHIVE' });
     for (const [rows, error] of [
       [[entries[0], entries[1]], /Missing compiled/],
       [[...entries, entries[1]], /duplicate compiled/],

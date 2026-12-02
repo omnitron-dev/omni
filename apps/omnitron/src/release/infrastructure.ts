@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { once } from 'node:events';
+import { finished } from 'node:stream/promises';
 import { list } from 'tar';
 import { parseDeclaredConfig, type DeclaredConfig } from '../project/declared-config.js';
 import type { LoadedRelease } from './load.js';
@@ -20,45 +20,36 @@ export async function readArchiveInfrastructure(release: LoadedRelease, app: str
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size !== file.bytes) throw Error('Infrastructure archive size changed for ' + app);
-    const chunks: Buffer[] = [];
+    let config = '';
     const seen = new Set<string>();
     let invalid = false;
-    const parser = list({
-      strict: true,
-      onReadEntry(entry) {
+    const hash = createHash('sha256');
+    const stream = handle.createReadStream({ autoClose: false });
+    const input = stream.map((chunk: Buffer) => { hash.update(chunk); return chunk; });
+    try {
+      await list({ input: input.iterator({ destroyOnReturn: false }), strict: true, async onEntry(entry) {
         const raw = entry.path.replace(/^\.\//, '').replace(/\/$/, '');
         const normalized = path.posix.normalize(raw).normalize('NFC').toLowerCase();
         if (normalized !== canonical && normalized !== 'config') return;
         const directory = normalized === 'config';
-        if (
-          normalized !== raw ||
-          seen.has(normalized) ||
-          entry.type !== (directory ? 'Directory' : 'File') ||
-          entry.size > 1_048_576 ||
-          entry.size < 0
-        ) {
+        if (normalized !== raw || seen.has(normalized) || entry.type !== (directory ? 'Directory' : 'File') ||
+            entry.size > 1_048_576 || entry.size < 0) {
           invalid = true;
           return;
         }
         seen.add(normalized);
-        if (!directory) entry.on('data', (part: Buffer) => chunks.push(part));
-      },
-    });
-    const finished = once(parser, 'end');
-    const input = handle.createReadStream({ autoClose: false });
-    const hash = createHash('sha256');
-    try {
-      input.on('data', (part) => hash.update(part));
-      input.on('error', (error) => parser.abort(error));
-      input.pipe(parser);
-      await finished;
+        if (!directory) config = Buffer.from(await entry.bytes()).toString('utf8');
+      } });
+      // Include any bytes after the last tar entry in the manifest digest.
+      await finished(input.resume(), { cleanup: true });
     } finally {
       input.destroy();
+      stream.destroy();
     }
     if (hash.digest('hex') !== file.sha256) throw Error('Infrastructure archive changed for ' + app);
     if (invalid) throw Error('Package ' + app + ' must supply config/default.json as a unique physical file of at most 1 MiB');
     if (!seen.has(canonical)) return { configPath: canonical };
-    const declaration = parseDeclaredConfig(Buffer.concat(chunks).toString('utf8'), canonical);
+    const declaration = parseDeclaredConfig(config, canonical);
     if (declaration.malformed) throw Error('Malformed archived ' + canonical + ' for ' + app);
     return { configPath: canonical, ...(declaration.omnitron && { omnitron: declaration.omnitron }) };
   } finally {

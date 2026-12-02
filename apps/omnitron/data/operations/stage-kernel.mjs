@@ -99,10 +99,15 @@ try {
       for await (const chunk of archive()) sum.update(chunk);
       if (sum.digest('hex') !== build.archive) throw Error('Kernel transfer SHA-256 mismatch');
       const tar = await loadRuntimeExtractor(pkg);
+      // The receiver supplies its sealed reader. tar 7 accepts a Node stream
+      // as the destination, tar 8 accepts the same descriptor as its input.
+      const readArchive = (command, options) => typeof tar.entries === 'function'
+        ? tar[command]({ ...options, input: archive() })
+        : pipeline(archive(), tar[command](options));
       progress('archive-inventory');
       let expanded = 0, invalid = false;
       const entries = new Map();
-      await pipeline(archive(), tar.list({ strict: true, onReadEntry(entry) {
+      await readArchive('list', { strict: true, onReadEntry(entry) {
         const name = entry.path.replace(/\/$/, '');
         if (!name || name.includes('\0') || name.startsWith('/') || name.split('/').some(s => !s || s === '.' || s === '..') ||
             !['File','Directory','SymbolicLink'].includes(entry.type) || entries.has(name) || entries.size >= 200_000) { invalid = true; return; }
@@ -113,7 +118,7 @@ try {
         }
         expanded += entry.size;
         entries.set(name, { type: entry.type, mode: entry.mode });
-      } }));
+      } });
       for (const name of entries.keys()) {
         const parent = path.dirname(name);
         if (parent !== '.' && entries.get(parent)?.type !== 'Directory') invalid = true;
@@ -123,8 +128,8 @@ try {
       const payload = path.join(inbox, 'payload');
       await fs.mkdir(payload, { mode: 0o700 });
       progress('extract');
-      await pipeline(archive(), tar.extract({ cwd: payload, strict: true, preserveOwner: false, preservePaths: false,
-        chmod: true, umask: 0o022, dmode: 0o700, fmode: 0o600 }));
+      await readArchive('extract', { cwd: payload, strict: true, preserveOwner: false, preservePaths: false,
+        chmod: true, umask: 0o022, dmode: 0o700, fmode: 0o600 });
       // tar's chmod option does not restore modes of newly created regular files.
       // A receiver running with umask 077 must retain the sealed executable bits.
       // Restore only validated regular entries inside the private transfer directory;

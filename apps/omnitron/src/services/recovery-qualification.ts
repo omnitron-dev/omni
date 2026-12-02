@@ -42,7 +42,7 @@ const oid = (v: unknown): v is string => typeof v === 'string' && /^(?:[0-9a-f]{
 const label = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(v);
 const hash = (v: string | Buffer) => createHash('sha256').update(v).digest('hex');
 const exec = promisify(execFile);
-const qualifierFiles = ['recovery-qualification.js', 'recovery-input-store.js', 'recovery-observations.js', 'runtime-identity.js'] as const;
+const qualifierFiles = ['recovery-qualification.js', 'recovery-input-store.js', 'recovery-observations.js', 'runtime-identity.js', 'tar-members.js'] as const;
 const qualifierPackages = ['@xec-sh/core', 'tar'] as const;
 const qualifierPrefix = 'omnitron pipeline qualify-recovery --json';
 const inputLimit = 96 * 1024;

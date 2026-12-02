@@ -3,11 +3,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /** Give the sealed receiver the same relative package links as an installed runtime. */
-export async function stageFixtureExtractor(dist, receiverPackage, destinations) {
+export async function stageFixtureExtractor(dist, receiverPackage, destinations, readerDist = dist) {
   const load = file => import(pathToFileURL(path.join(dist, 'release', file + '.js')).href);
   const { installedGraph, materializeGraph } = await load('installed-graph');
   const { resolveInstalledDependency } = await load('package-resolution');
-  const source = await resolveInstalledDependency(path.dirname(dist), 'tar');
+  const source = await resolveInstalledDependency(path.dirname(readerDist), 'tar');
   if (!source) throw Error('The Omnitron build has no installed tar dependency');
   const graph = await installedGraph(source), locations = graph.map((_, i) => destinations(i));
   await materializeGraph(graph, locations);

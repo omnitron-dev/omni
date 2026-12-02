@@ -6,7 +6,7 @@ import { createGunzip } from 'node:zlib';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { normalizePackedManifest, sha256File } from './portable-archive.js';
-import { list } from 'tar';
+import { inspectTarMembers } from '../../data/operations/tar-members.js';
 import { parseBuildStamp } from '../shared/build-stamp.js';
 import type { RegistryPackage } from './layout.js';
 import type { ReleaseSource } from './manifest.js';
@@ -158,30 +158,25 @@ export async function inspectFrameworkContents(pkg: RegistryPackage, input: Read
   const files = new Map<string, FileEvidence>();
   const records = new Map<string, Buffer>();
   const seen = new Set<string>();
-  const tar = list({ strict: true, onReadEntry(entry) {
-    if (entry.type === 'Directory') return;
+  const members = inspectTarMembers(entry => {
+    if (entry.type === 'Directory') return undefined;
     const relative = entry.path.slice('package/'.length);
     if (entry.type !== 'File' || !entry.path.startsWith('package/') || relative.includes('\\') ||
         relative.split('/').some(part => !part || part === '.' || part === '..') ||
         seen.has(relative) || seen.size >= 50_000) {
-      tar.abort(Error('Unexpected or duplicate npm archive entry in ' + label + ': ' + entry.path)); return;
+      throw Error('Unexpected or duplicate npm archive entry in ' + label + ': ' + entry.path);
     }
     seen.add(relative);
-    let surface: ReturnType<typeof archiveSurface>;
-    try { surface = archiveSurface(relative); }
-    catch (error) { tar.abort(error as Error); return; }
-    const hash = createHash('sha256');
+    const surface = archiveSurface(relative);
     const metadataEntry = surface.file === 'package.json' || relative === 'dist/BUILD.json';
-    if (metadataEntry && entry.size > 1024 * 1024) { tar.abort(Error('Oversized package metadata: ' + label)); return; }
-    const chunks: Buffer[] = [];
-    entry.on('data', (chunk: Buffer) => { hash.update(chunk); if (metadataEntry) chunks.push(chunk); });
-    entry.on('end', () => {
-      files.set(relative, { digest: hash.digest('hex'), size: entry.size, executable: Boolean((entry.mode ?? 0) & 0o111) });
-      if (metadataEntry) records.set(relative, Buffer.concat(chunks));
-    });
-  } });
+    if (metadataEntry && entry.size > 1024 * 1024) throw Error('Oversized package metadata: ' + label);
+    return { retain: metadataEntry, finish(digest, content) {
+      files.set(relative, { digest, size: entry.size, executable: Boolean((entry.mode ?? 0) & 0o111) });
+      if (content) records.set(relative, content);
+    } };
+  });
   await pipeline(input, limitedBytes(64 * 1024 * 1024, archiveHash), createGunzip(),
-    limitedBytes(256 * 1024 * 1024), tar, { signal });
+    limitedBytes(256 * 1024 * 1024), members, { signal });
   if ('sha512-' + archiveHash.digest('base64') !== pkg.integrity) throw Error('Framework archive differs from the committed SHA-512: ' + label);
   const metadata = archiveManifest(records.get('package.json'), label);
   if (metadata?.name !== pkg.name || metadata.version !== pkg.version)

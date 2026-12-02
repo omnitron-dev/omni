@@ -9,12 +9,14 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { stageFixtureExtractor } from './fixture-extractor.mjs';
 const dist = await fs.realpath(process.argv[2]);
+const priorReaderArg = process.argv.slice(3).find(arg => arg.startsWith('--previous-reader='));
+const priorReader = priorReaderArg ? await fs.realpath(priorReaderArg.slice('--previous-reader='.length)) : dist;
 const sdk = name => import(pathToFileURL(path.join(dist, name + '.js')).href);
 const { RuntimeInstallation } = await sdk('daemon/runtime-installation');
 const { runtimeArtifactDigest } = await sdk('shared/runtime-artifact');
 const { writePortableArchive, sha256File } = await sdk('release/portable-archive');
 const { importKernelBuild, resolveKernelBuild } = await sdk('services/kernel-catalog');
-const sshFixture = process.argv[3] === '--ssh-fixture';
+const sshFixture = process.argv.slice(3).includes('--ssh-fixture');
 if (sshFixture) {
   assert.equal(process.platform, 'linux');
   assert.ok(process.getuid() > 0);
@@ -26,7 +28,7 @@ const work = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'omnitron
 const home = sshFixture ? path.join(os.homedir(), '.omnitron') : path.join(work, 'instance');
 const { kernelReceiverSource } = await sdk('services/kernel-distribution');
 const receiver = kernelReceiverSource();
-async function fixture(name, commit) {
+async function fixture(name, commit, reader = dist) {
   const root = path.join(work, name), pkg = path.join(root, 'packages/0'), compiled = path.join(pkg, 'dist');
   await fs.mkdir(path.join(compiled, 'daemon'), { recursive: true, mode: 0o700 });
   await fs.mkdir(path.join(compiled, 'shared'));
@@ -55,7 +57,7 @@ async function fixture(name, commit) {
   await fs.copyFile(process.execPath, path.join(root, 'node'), constants.COPYFILE_FICLONE);
   await fs.chmod(path.join(root, 'node'), 0o500);
   await fs.symlink('packages/0', path.join(root, 'app'));
-  const dependencies = await stageFixtureExtractor(dist, pkg, i => path.join(root, 'packages', String(i + 1)));
+  const dependencies = await stageFixtureExtractor(dist, pkg, i => path.join(root, 'packages', String(i + 1)), reader);
   const sha256 = await runtimeArtifactDigest(root);
   const manifest = { protocol: 1, sha256, platform: process.platform, arch: process.arch, nodeVersion: process.version, packages: 1 + dependencies };
   await fs.writeFile(path.join(root, 'RUNTIME.json'), JSON.stringify(manifest), { mode: 0o600 });
@@ -63,7 +65,7 @@ async function fixture(name, commit) {
 }
 let installation;
 try {
-  const prior = await fixture('previous', 'a'.repeat(40)), next = await fixture('candidate', 'b'.repeat(40));
+  const prior = await fixture('previous', 'a'.repeat(40), priorReader), next = await fixture('candidate', 'b'.repeat(40));
   installation = await RuntimeInstallation.open(home);
   const selected = await installation.exclusive(async () => {
     const installed = await installation.install(prior.root);

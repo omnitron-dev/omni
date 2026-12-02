@@ -82,14 +82,14 @@ async function sync(filename: string) {
 async function verifyPackedBuild(archive: string, manifest: RuntimeArtifact) {
   const digest = createHash('sha256');
   let packedManifest = '', supported = true;
-  await list({ file: archive, strict: true, onReadEntry(entry) {
+  await list({ file: archive, strict: true, async onEntry(entry) {
     if (entry.path === 'RUNTIME.json') {
       if (entry.type !== 'File' || entry.size > 16384) { supported = false; return; }
-      entry.on('data', (chunk: Buffer) => { packedManifest += chunk.toString('utf8'); });
+      packedManifest = await entry.text();
     } else if (entry.type === 'File') {
       digest.update(runtimeDigestRecord(entry.path, { mode: entry.mode ?? 0 }));
-      entry.on('data', (chunk: Buffer) => digest.update(chunk));
-      entry.on('end', () => digest.update('\0'));
+      for await (const chunk of entry.body) digest.update(chunk);
+      digest.update('\0');
     } else if (entry.type === 'SymbolicLink') {
       digest.update(runtimeDigestRecord(entry.path, { link: entry.linkpath ?? '' }));
     } else if (entry.type !== 'Directory') supported = false;

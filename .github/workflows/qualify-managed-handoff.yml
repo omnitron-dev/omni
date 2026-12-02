@@ -131,6 +131,11 @@ jobs:
             "$RUNNER_TEMP/omnitron-handoff-$CANDIDATE/packages/0/dist" \
             --application-sdk "$RUNNER_TEMP/omnitron-handoff-$PREVIOUS/packages/0" \
             --next-application-sdk "$RUNNER_TEMP/omnitron-handoff-$CANDIDATE/packages/0"
+      - name: Stage the candidate using the archive reader installed on the previous receiver
+        run: |
+          node apps/omnitron/test/runtime/kernel-distribution.mjs \
+            "$RUNNER_TEMP/omnitron-handoff-$CANDIDATE/packages/0/dist" \
+            "--previous-reader=$RUNNER_TEMP/omnitron-handoff-$PREVIOUS/packages/0/dist"
       - name: Deliver an application on its own SDK through the previous execution owner
         run: |
           node apps/omnitron/test/runtime/installed-runtime-context.mjs \

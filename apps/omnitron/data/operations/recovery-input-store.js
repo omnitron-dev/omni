@@ -7,7 +7,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { createGunzip } from 'node:zlib';
-import { list } from 'tar';
+import { inspectTarMembers } from './tar-members.js';
 import { check, parseStrict } from './recovery-observations.js';
 
 const GiB = 1024 ** 3;
@@ -58,34 +58,27 @@ export async function verifyPrograms(archive, artifact, runtime, signal) {
     tarBytes += chunk.length;
     next(tarBytes > 5 * GiB + 256 * MiB ? Error('Expanded release exceeds limits') : null, chunk);
   } });
-  const tar = list({ strict: true, brotli: false, zstd: false, maxDecompressionRatio: 0, maxMetaEntrySize: MiB, onReadEntry(entry) {
-    try {
-      check(++count <= 160_000 && Number.isSafeInteger(entry.size) && entry.size >= 0 &&
-        (size += entry.size) <= 5 * GiB, 'Expanded release exceeds limits');
-      const relative = entry.path.replace(/^\.\//, '');
-      const name = entry.type === 'Directory' ? relative.replace(/\/$/, '') : relative;
-      if (!name || name === '.') { check(entry.type === 'Directory', 'Invalid archive root'); return; }
-      relativeFile(name);
-      if (parents.has(name)) check(entry.type === 'Directory', 'Non-directory on compiled migration path');
-      if (!expected.has(name)) return;
-      check(!found.has(name) && ['File', 'OldFile', 'ContiguousFile'].includes(entry.type) &&
-        entry.size > 0 && entry.size <= 16 * MiB, 'Unsafe or duplicate compiled entry');
-      found.add(name);
-      const hash = createHash('sha256'), chunks = [];
-      entry.on('data', chunk => { hash.update(chunk); if (name === closure) chunks.push(chunk); });
-      entry.on('end', () => {
-        try {
-          check(hash.digest('hex') === expected.get(name), 'Compiled entry differs from its release: ' + name);
-          if (name === closure) {
-            const data = parseStrict(Buffer.concat(chunks));
-            check(data.protocol === 1 && isDeepStrictEqual(data.runtime, runtime), 'Archive closure targets a different runtime');
-          }
-        } catch (error) { tar.abort(error); }
-      });
-    } catch (error) { tar.abort(error); }
-  } });
-  tar.on('ignoredEntry', () => tar.abort(Error('Unsupported or oversized release entry')));
-  await pipeline(createReadStream(archive), createGunzip(), expanded, tar, { signal });
+  const members = inspectTarMembers(entry => {
+    check(++count <= 160_000 && Number.isSafeInteger(entry.size) && entry.size >= 0 &&
+      (size += entry.size) <= 5 * GiB, 'Expanded release exceeds limits');
+    const relative = entry.path.replace(/^\.\//, '');
+    const name = entry.type === 'Directory' ? relative.replace(/\/$/, '') : relative;
+    if (!name || name === '.') { check(entry.type === 'Directory', 'Invalid archive root'); return undefined; }
+    relativeFile(name);
+    if (parents.has(name)) check(entry.type === 'Directory', 'Non-directory on compiled migration path');
+    if (!expected.has(name)) return undefined;
+    check(!found.has(name) && ['File', 'OldFile', 'ContiguousFile'].includes(entry.type) &&
+      entry.size > 0 && entry.size <= 16 * MiB, 'Unsafe or duplicate compiled entry');
+    found.add(name);
+    return { retain: name === closure, finish(hash, content) {
+      check(hash === expected.get(name), 'Compiled entry differs from its release: ' + name);
+      if (name === closure) {
+        const data = parseStrict(content);
+        check(data.protocol === 1 && isDeepStrictEqual(data.runtime, runtime), 'Archive closure targets a different runtime');
+      }
+    } };
+  });
+  await pipeline(createReadStream(archive), createGunzip(), expanded, members, { signal });
   check(found.size === expected.size, 'Missing compiled migration or application closure');
 }
 

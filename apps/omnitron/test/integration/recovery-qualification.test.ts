@@ -83,7 +83,8 @@ describe('native recovery qualification', () => {
       const { verifier, encoded } = requested;
       const packageFiles = await Promise.all(['../../src/services/recovery-qualification.ts',
         '../../data/operations/recovery-qualification.js', '../../data/operations/recovery-input-store.js',
-        '../../data/operations/recovery-observations.js', '../../data/operations/runtime-identity.js'].map(async file =>
+        '../../data/operations/recovery-observations.js', '../../data/operations/runtime-identity.js',
+        '../../data/operations/tar-members.js'].map(async file =>
         createHash('sha256').update(await readFile(new URL(file, import.meta.url))).digest('hex')));
       const packages = await Promise.all(['@xec-sh/core', 'tar'].map(async name => [name,
         createHash('sha256').update(await readFile(new URL(import.meta.resolve(name + '/package.json')))).digest('hex')]));

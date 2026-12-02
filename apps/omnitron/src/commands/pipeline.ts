@@ -209,7 +209,7 @@ export async function pipelineStatusCommand(runId: string, options: { output?: b
   }
 }
 
-function parseDefinition(source: string): PipelineDef {
+export function parseDefinition(source: string): PipelineDef {
   try {
     return JSON.parse(source);
   } catch {

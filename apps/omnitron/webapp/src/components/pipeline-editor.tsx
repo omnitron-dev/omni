@@ -74,7 +74,7 @@ export function PipelineEditor({
     setDirty(true);
   };
   const editSource = (patch: { run: string } | { kind: 'shell' | 'xec' }) => {
-    setSteps(current => current.map((item, i) => i === index && item.kind !== 'release' && item.kind !== 'deploy' ? { ...item, ...patch } : item));
+    setSteps(current => current.map((item, i) => i === index && !item.target ? { ...item, ...patch } : item));
     setDirty(true);
   };
   const close = () => {
@@ -244,22 +244,23 @@ export function PipelineEditor({
                   }}
                 >
                   <TextField
-                    label={(step.kind === 'release' || step.kind === 'deploy') ? 'Pinned release target' : step.kind === 'xec' ? 'Xec · TypeScript' : 'Shell command'}
+                    label={step.kind === 'build-issuer' ? 'Build issuer' : step.target ? 'Pinned release target' : step.kind === 'xec' ? 'Xec · TypeScript' : 'Shell command'}
                     multiline
                     minRows={13}
                     maxRows={26}
                     fullWidth
-                    value={(step.kind === 'release' || step.kind === 'deploy') ? JSON.stringify({ target: step.target, args: step.args ?? [] }, null, 2) : step.run}
+                    value={step.target ? JSON.stringify({ target: step.target, ...(step.kind === 'release' && { args: step.args ?? [] }) }, null, 2) : step.run}
                     onChange={(e) => editSource({ run: e.target.value })}
                     helperText={
-                      (step.kind === 'release' || step.kind === 'deploy')
+                      step.kind === 'build-issuer' ? 'The controller checks this SSH identity before dispatch. Edit the pinned values in Advanced JSON.'
+                        : step.target
                         ? 'Use Advanced JSON to edit the artifact identity, entry and arguments. The daemon resolves and verifies its installation before every attempt.'
                         : step.kind === 'xec'
                         ? '$ runs locally · $target uses the selected node · params contains run input'
                         : 'Parameters are JSON in OMNITRON_PARAMS; shell interpolation is disabled'
                     }
                     slotProps={{
-                      input: { readOnly: step.kind === 'release' || step.kind === 'deploy', sx: { fontFamily: 'monospace', fontSize: 13, lineHeight: 1.7 } },
+                      input: { readOnly: Boolean(step.target), sx: { fontFamily: 'monospace', fontSize: 13, lineHeight: 1.7 } },
                       htmlInput: { spellCheck: false, autoCapitalize: 'off', autoCorrect: 'off' },
                     }}
                   />
@@ -275,7 +276,7 @@ export function PipelineEditor({
                     <TextField
                       select
                       label="Executor"
-                      disabled={step.kind === 'release' || step.kind === 'deploy'}
+                      disabled={Boolean(step.target)}
                       size="small"
                       value={step.kind ?? 'shell'}
                       onChange={(e) => editSource({ kind: e.target.value as 'xec' | 'shell' })}
@@ -284,11 +285,12 @@ export function PipelineEditor({
                       <MenuItem value="shell">Shell</MenuItem>
                       {step.kind === 'release' && <MenuItem value="release">Verified release</MenuItem>}
                       {step.kind === 'deploy' && <MenuItem value="deploy">Reviewed deployment</MenuItem>}
+                      {step.kind === 'build-issuer' && <MenuItem value="build-issuer">Build issuer check</MenuItem>}
                     </TextField>
                     <TextField
                       select
                       label="Target"
-                      disabled={step.kind === 'release' || step.kind === 'deploy'}
+                      disabled={Boolean(step.target)}
                       size="small"
                       value={step.nodeId ?? 'local'}
                       onChange={(e) => edit({ nodeId: e.target.value })}
@@ -312,7 +314,7 @@ export function PipelineEditor({
                     )}
                     <TextField
                       label="Working directory"
-                      disabled={step.kind === 'deploy'}
+                      disabled={step.kind === 'deploy' || step.kind === 'build-issuer'}
                       size="small"
                       value={step.cwd ?? ''}
                       placeholder="Daemon working directory"
@@ -320,10 +322,10 @@ export function PipelineEditor({
                     />
                     <TextField
                       label="Timeout (seconds)"
-                      disabled={step.kind === 'deploy'}
+                      disabled={step.kind === 'deploy' || step.kind === 'build-issuer'}
                       type="number"
                       size="small"
-                      value={(step.timeout ?? 300_000) / 1000}
+                      value={step.kind === 'build-issuer' ? 5 : (step.timeout ?? 300_000) / 1000}
                       onChange={(e) => edit({ timeout: Number(e.target.value) * 1000 })}
                     />
                   </Stack>

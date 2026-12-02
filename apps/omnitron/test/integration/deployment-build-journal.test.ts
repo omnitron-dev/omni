@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { SSHClient } from '@xec-sh/ssh';
 import type { ExecutionService, SSHTarget } from '../../src/execution/execution.service.js';
 import { PipelineService } from '../../src/services/pipeline.service.js';
-import { deploymentBuildDefinition } from '../../src/services/deployment-build-pipeline.js';
+import { bindBuildIssuer, deploymentBuildDefinition } from '../../src/services/deployment-build-pipeline.js';
+import { checkPipelineDefinition } from '../../src/services/pipeline-definition.js';
 import { createPipelineTestDatabase } from '../fixtures/pipeline-database.js';
 
 it('reads the durable build by workspace before it runs and joins only its own issuer receipt', async () => {
@@ -58,4 +60,86 @@ it('reads the durable build by workspace before it runs and joins only its own i
     const unrelated = await service.prepareRun({ id: arbitrary.id, expectedRevision: arbitrary.revision, runId: randomUUID() }, 'admin');
     expect(unrelated.activity).toBeUndefined();
   } finally { await service.dispose(); await db.destroy(); }
+});
+
+const builder = { project: 'sample', stack: 'staging', issuer: 'builder', projectCommit: 'a'.repeat(40),
+  omniCommit: 'b'.repeat(40), host: '127.0.0.1' as const, port: 2234, fingerprint: 'SHA256:' + 'A'.repeat(43) };
+const workflow = bindBuildIssuer({ name: 'package', steps: [{ name: 'compile', kind: 'xec', run: 'console.log("compiled")' }] }, builder);
+
+it('retains the build and its revisions across an unavailable issuer, a changed host key, a restart and redelivery', async () => {
+  const db = createPipelineTestDatabase();
+  const probe = vi.spyOn(SSHClient, 'probeHostKey').mockRejectedValueOnce(Error('Connection timed out'))
+    .mockResolvedValueOnce('SHA256:' + 'B'.repeat(43)).mockResolvedValue(builder.fingerprint);
+  const execute = vi.fn(async () => ({ exitCode: 0, stdout: 'compiled', stderr: '', duration: 1 }));
+  const open = () => {
+    const service = new PipelineService(db, createNullLogger(), { execute } as unknown as ExecutionService);
+    service.configure({ getNode: () => null, nodeToSshTarget: async () => { throw Error('Unexpected node lookup'); } },
+      undefined, { assertLifecycle() {}, projects: { projectConfigurations: () => [],
+        resolvePipelineRelease: async () => { throw Error('Unexpected application execution'); } } });
+    return service;
+  };
+  let service = open();
+  try {
+    const graph = await service.createPipeline(workflow);
+    const runId = randomUUID();
+    const prepare = { id: graph.id, expectedRevision: graph.revision, runId };
+    const run = await service.prepareRun(prepare, 'admin');
+    expect(await service.prepareRun(prepare, 'admin')).toEqual(run);
+    expect(run.activity).toMatchObject({ kind: 'build-workflow', issuer: builder.issuer, projectCommit: builder.projectCommit });
+    const start = { runId, expectedDigest: run.review!.digest };
+    await service.startRun(start, 'admin');
+    await vi.waitFor(async () => expect((await service.getRunStatus(runId))?.status).toBe('failed'));
+    expect((await service.startRun(start, 'admin')).steps[0]?.issuerObservation?.status).toBe('unavailable');
+    const history = () => service.listWorkspace({ project: builder.project, stack: builder.stack, activityOnly: true });
+    expect((await history()).runs).toMatchObject([{ id: runId, issuerObservation: { status: 'unavailable' } }]);
+    expect((await service.listWorkspace({ project: 'other', activityOnly: true })).runs).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+    await service.dispose();
+    service = open();
+    const current = async () => (await service.getRunStatus(runId))!;
+    const first = await current();
+    expect(first.recovery).toMatchObject({ blocked: [], pending: ['check-build-issuer', 'compile'] });
+    await service.resumeRun({ runId, expectedDigest: first.recovery!.digest }, 'admin');
+    await vi.waitFor(async () => expect((await current()).steps[0]?.issuerObservation?.status).toBe('identity-mismatch'));
+    expect(execute).not.toHaveBeenCalled();
+    await vi.waitFor(async () => expect((await current()).status).toBe('failed'));
+    const resume = { runId, expectedDigest: (await current()).recovery!.digest };
+    await Promise.all([service.resumeRun(resume, 'admin'), service.resumeRun(resume, 'admin')]);
+    await vi.waitFor(async () => expect((await current()).status).toBe('success'));
+    expect((await service.resumeRun(resume, 'admin')).steps).toMatchObject([
+      { attempts: 3, issuerObservation: { status: 'reachable' }, lastIssuerFailure: { status: 'identity-mismatch' } },
+      { name: 'compile', status: 'success', attempts: 1 },
+    ]);
+    expect((await history()).runs[0]?.activity).not.toHaveProperty('manifestSha256');
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(execute).toHaveBeenCalledTimes(1);
+  } finally { probe.mockRestore(); await service.dispose(); await db.destroy(); }
+});
+
+it('keeps an uncertain command blocked when the issuer disappears after dispatch', async () => {
+  const db = createPipelineTestDatabase();
+  const probe = vi.spyOn(SSHClient, 'probeHostKey').mockResolvedValueOnce(builder.fingerprint).mockRejectedValue(Error('Connection lost'));
+  const execute = vi.fn(async () => { throw Error('Reply lost after dispatch'); });
+  const service = new PipelineService(db, createNullLogger(), { execute } as unknown as ExecutionService);
+  try {
+    const graph = await service.createPipeline(workflow);
+    const run = await service.prepareRun({ id: graph.id, expectedRevision: graph.revision, runId: randomUUID() }, 'admin');
+    await service.startRun({ runId: run.id, expectedDigest: run.review!.digest }, 'admin');
+    await vi.waitFor(async () => expect((await service.getRunStatus(run.id))?.status).toBe('failed'));
+    const checkpoint = (await service.getRunStatus(run.id))!;
+    expect(checkpoint.steps[0]?.issuerObservation?.status).toBe('unavailable');
+    expect(checkpoint.recovery?.blocked).toEqual(['compile']);
+    await expect(service.resumeRun({ runId: run.id, expectedDigest: checkpoint.recovery!.digest }, 'admin')).rejects.toThrow('block continuation');
+    expect(execute).toHaveBeenCalledTimes(1);
+  } finally { probe.mockRestore(); await service.dispose(); await db.destroy(); }
+});
+
+it('rejects graphs that bypass, override or retry the issuer check or its work', async () => {
+  await expect(checkPipelineDefinition(workflow)).resolves.toBeUndefined();
+  const [check, compile] = workflow.steps;
+  for (const steps of [
+    [check!, { ...compile!, dependsOn: [] }], [check!, { ...compile!, retries: 1 }],
+    [{ ...check!, run: 'exit 0' }, compile!], [{ ...check!, condition: 'params.skip' }, compile!],
+  ]) await expect(checkPipelineDefinition({ ...workflow, steps: steps as typeof workflow.steps })).rejects.toThrow();
+  expect(() => bindBuildIssuer(workflow, { ...builder, projectCommit: 'main' })).toThrow();
 });

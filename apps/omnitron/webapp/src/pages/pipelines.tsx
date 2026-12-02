@@ -309,7 +309,7 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
               <Box key={step.name} component="details">
                 <Box component="summary" sx={{ cursor: 'pointer', fontSize: 13 }}>
                   {step.name} · {step.kind ?? 'shell'} · {step.target ? `${step.target.project}/${step.target.stack}` : targetLabel(step.nodeId)}
-                  {step.kind !== 'deploy' && ` · ${(step.timeout ?? 300000) / 1000}s`}
+                  {step.kind === 'build-issuer' ? ' · 5s' : step.kind !== 'deploy' && ` · ${(step.timeout ?? 300000) / 1000}s`}
                 </Box>
                 <Box component="pre" sx={{ ...codeSx, mt: 1 }}>
                   {step.target ? JSON.stringify({ target: step.target, ...(step.kind === 'release' && { args: step.args ?? [] }) }, null, 2) : step.run}

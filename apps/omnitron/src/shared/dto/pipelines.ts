@@ -30,8 +30,26 @@ export interface PipelineWorkspaceHistory extends PipelineWorkspace {
 /** Scope recorded from a native, single-purpose Pipeline definition at admission. */
 export type DeploymentPipelineActivity = { project: string; stack: string; nodeId: string } & (
   | { kind: 'build'; projectCommit: string; omniCommit: string; releaseId?: string; manifestSha256?: string }
+  | { kind: 'build-workflow'; issuer: string; projectCommit: string; omniCommit: string; releaseId?: never; manifestSha256?: never }
   | { kind: 'rehearsal'; releaseId: string; manifestSha256: string; recoveryReleaseId: string; recoveryManifestSha256: string }
 );
+
+/** Expected identity of a builder reached through a controller-local SSH forward. */
+export interface PipelineBuildIssuer {
+  project: string;
+  stack: string;
+  projectCommit: string;
+  omniCommit: string;
+  issuer: string;
+  host: '127.0.0.1' | '::1';
+  port: number;
+  fingerprint: string;
+}
+
+export interface BuildIssuerObservation {
+  status: 'reachable' | 'unavailable' | 'identity-mismatch';
+  observedAt: string;
+}
 
 /** A review binds a durable command to one definition and parameter set. */
 export interface PipelineRunReview {
@@ -118,6 +136,11 @@ export type PipelineStep = PipelineStepOptions & ({
   args?: string[];
   run?: never;
 } | {
+  kind: 'build-issuer';
+  target: PipelineBuildIssuer;
+  run?: never;
+  args?: never;
+} | {
   kind: 'deploy';
   target: PipelineDeploymentTarget;
   run?: never;
@@ -176,7 +199,9 @@ export interface PipelineRunStepResult {
   stderr?: string;
   outputTruncated?: boolean;
   nodeId?: string;
-  kind?: 'shell' | 'xec' | 'release' | 'deploy';
+  kind?: PipelineStep['kind'];
+  issuerObservation?: BuildIssuerObservation;
+  lastIssuerFailure?: BuildIssuerObservation;
   executions?: PipelineReleaseExecution[];
   deployment?: PipelineDeploymentEvidence;
   /** Successful build on the issuer, bound to the approved project and framework revisions. */
@@ -201,6 +226,7 @@ export interface PipelineRun {
 
 /** History rows exclude potentially large step output; retrieve details only for the selected run. */
 export type PipelineRunSummary = Omit<PipelineRun, 'steps' | 'params'> & {
+  issuerObservation?: BuildIssuerObservation;
   /** Name from the admitted graph, when recorded by the controller. */
   pipelineName?: string;
 };

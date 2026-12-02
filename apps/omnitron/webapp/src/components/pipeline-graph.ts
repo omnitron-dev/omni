@@ -65,7 +65,7 @@ export function parsePipelineSteps(source: string): PipelineStep[] {
     if (step.dependsOn !== undefined && (!Array.isArray(step.dependsOn) ||
         !step.dependsOn.every((name: unknown) => typeof name === 'string' && validStepName(name))))
       throw Error(`Prerequisites for "${step.name}" must be an array of step names.`);
-    if (step.kind === 'release' || step.kind === 'deploy') {
+    if (step.kind === 'release' || step.kind === 'deploy' || step.kind === 'build-issuer') {
       if (!step.target || typeof step.target !== 'object' || Array.isArray(step.target) || step.run !== undefined)
         throw Error(`Check the target of "${step.name}".`);
     } else if ((step.kind !== undefined && step.kind !== 'xec' && step.kind !== 'shell') || typeof step.run !== 'string')

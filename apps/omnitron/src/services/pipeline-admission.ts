@@ -41,7 +41,7 @@ export function admitPipeline(runId: string, definition: Pipeline, params: Recor
     protocol: 1,
     digest: createHash('sha256').update(JSON.stringify({ runId, definition: definition.revision, actor, parameterCommitment })).digest('hex'),
     definitionRevision: definition.revision,
-    projects: [...new Set(definition.steps.flatMap(step => step.kind === 'release' || step.kind === 'deploy' ? [step.target.project] : []))].sort(),
+    projects: [...new Set(definition.steps.flatMap(step => step.target ? [step.target.project] : []))].sort(),
     parameterNames: Object.keys(params).sort(),
   };
   return { protocol: 1, review, parameterKey, parameterCommitment, definition: JSON.stringify(definition) };

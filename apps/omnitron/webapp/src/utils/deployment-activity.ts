@@ -38,7 +38,7 @@ export function deploymentActivityChoices(builds: BuildRecord[], runs: PipelineR
     const activity = run.activity;
     if (!activity) continue;
     const group = entry('run/' + run.id, run.completedAt ?? run.startedAt, activity.releaseId, activity.manifestSha256);
-    if (activity.kind === 'build') {
+    if (activity.kind !== 'rehearsal') {
       if (!group.producer || selected === 'run/' + run.id) group.producer = run;
     } else if (!group.rehearsal || operation?.recoveryRunId === run.id || selected === 'run/' + run.id) group.rehearsal = run;
   }

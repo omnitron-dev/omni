@@ -72,7 +72,7 @@ function DeploymentWorkspace() {
   const destination = fileNode?.nodeId ?? operation?.nodeId ?? preparations.data?.[0]?.nodeId;
   const choices = deploymentActivityChoices((builds.data ?? []).filter(record => record.request.forStack && visibleStackName(record.request.project, record.request.forStack)),
     (pipelineRuns.data?.runs ?? []).filter(run => run.activity && visibleStackName(run.activity.project, run.activity.stack) &&
-      (run.activity.kind === 'build' || !destination || run.activity.nodeId === destination)),
+      (run.activity.kind !== 'rehearsal' || !destination || run.activity.nodeId === destination)),
     (preparations.data ?? []).filter(attempt => visibleStackName(attempt.project, attempt.stack) && (!destination || destination === attempt.nodeId)), operation, activityId,
     destination && selectedStack?.launchConfirmation?.nodeId === destination ? selectedStack.launchConfirmation : undefined);
   const choice = activityId ? choices.find(item => item.key === activityId || item.aliases.has(activityId)) : choices[0];
@@ -164,7 +164,8 @@ function DeploymentWorkspace() {
         next.set('activity', event.target.value);
         setParams(next, { replace: true });
       }}>
-        {choices.map(item => <MenuItem key={item.key} value={item.key}>{item.releaseId ?? item.build?.buildId ?? item.producer?.id ?? item.key}
+        {choices.map(item => <MenuItem key={item.key} value={item.key}>{item.releaseId ?? item.build?.buildId ??
+          (item.producer?.activity?.kind === 'build-workflow' ? item.producer.activity.issuer + ' · ' + item.producer.activity.projectCommit.slice(0, 12) : item.producer?.id ?? item.key)}
           {item.manifestSha256 && ' · ' + item.manifestSha256.slice(0, 12)}</MenuItem>)}
       </TextField>}
       {loadingActivity ? <Typography role="status" variant="body2">Reading deployment activity…</Typography>

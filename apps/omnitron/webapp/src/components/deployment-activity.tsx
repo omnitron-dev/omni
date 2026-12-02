@@ -45,7 +45,7 @@ function RunJournal({ id, summary, complete, onPause }: { id: string; summary?: 
   const { can } = useAccess();
   const allowed = can('OmnitronPipelines.getRunStatus');
   const run = usePolledResource(() => pipelines.getRunStatus({ runId: id }), {
-    enabled: allowed, intervalMs: 2_000, resourceKey: id, paused: complete || Boolean(summary?.completedAt),
+    enabled: allowed, intervalMs: 2_000, resourceKey: JSON.stringify([id, summary?.completedAt]), paused: complete || Boolean(summary?.completedAt),
   });
   if (!allowed) return <Typography variant="body2">Run {id}. Reading its journal requires access to the Pipeline run.</Typography>;
   return <Stack spacing={1}>
@@ -114,8 +114,13 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
     : preparation ? 'register' : transfer ? 'transfer' : 'build';
   const selected = inspected ?? activeStage;
   const pause = () => inspect(selected);
-  const buildState = (build?.state === 'done' || producer?.status === 'success' || preparation?.producer) ? 'Built'
-    : build?.state ?? producer?.status ?? 'No report';
+  const workflow = producer?.activity?.kind === 'build-workflow' ? producer.activity : undefined;
+  const issuerStatus = workflow && producer?.issuerObservation?.status;
+  const issuerProblem = producer?.status === 'failed' && (issuerStatus === 'unavailable' ? 'Builder unavailable'
+    : issuerStatus === 'identity-mismatch' ? 'Builder identity changed' : undefined);
+  const buildState = issuerProblem || (workflow && producer?.status === 'success' ? 'Workflow completed' :
+    (build?.state === 'done' || producer?.status === 'success' || preparation?.producer) ? 'Built'
+    : build?.state ?? producer?.status ?? 'No report');
   const problem = confirmation ? undefined : operation?.error ?? failures[0]?.message ?? (!operation && failedPreparation ? preparation?.reason : undefined)
     ?? (!operation && activeStage === 'build' ? build?.error : undefined);
   const placement = runtime?.placements?.find(node => node.nodeKey === confirmation?.node);
@@ -128,6 +133,12 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
   const healthCount = health?.filter(status => status === 'healthy').length ?? 0;
   const steps: { id: string; title: string; status: string; detail: ReactNode }[] = [
     { id: 'build', title: 'Build', status: buildState, detail: <Stack spacing={1.5}>
+      {workflow && <Stack spacing={0.5}>
+        <Typography variant="body2">Builder · {workflow.issuer}</Typography>
+        <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>Project commit · {workflow.projectCommit}</Typography>
+        <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>SDK commit · {workflow.omniCommit}</Typography>
+        {issuerProblem && producer?.issuerObservation && <Alert severity="warning">{issuerProblem} · checked {formatDate(producer.issuerObservation.observedAt)}</Alert>}
+      </Stack>}
       {build && <ReleaseBuildPanel record={build} onPause={pause} />}
       {producer && <RunJournal id={producer.id} summary={producer} onPause={pause} />}
       {preparation?.producer && <ProducerArchive key={preparation.attemptId} preparation={preparation} project={project} stack={stack} />}
@@ -184,7 +195,7 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
     sx={{ minWidth: 0, overflowWrap: 'anywhere', p: { xs: 1.5, sm: 2.5 }, border: 1, borderColor: 'divider', borderRadius: 1.5, bgcolor: 'background.paper' }}>
     <Stack direction="row" useFlexGap sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
       <Typography component="h2" variant="h6">{nodeLabel ?? nodeId ?? (project + ' / ' + stack)}</Typography>
-      {hasOperation && <Chip size="small" role="status" color={problem ? 'error' : health?.length && live
+      {hasOperation && <Chip size="small" role="status" color={problem ? 'error' : issuerProblem && activeStage === 'build' ? 'warning' : health?.length && live
         ? (healthCount === health.length ? 'success' : 'warning') : 'default'}
         label={health?.length ? healthCount + '/' + health.length + ' healthy' + (live ? '' : ' at confirmation')
           : problem ? current.title + ' blocked' : current.title + ' · ' + labelStatus(current.status)} />}

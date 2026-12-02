@@ -6,11 +6,13 @@ import { MemoryRouter } from 'react-router-dom';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
 import '@testing-library/jest-dom/vitest';
 const mocks = vi.hoisted(() => ({ history: vi.fn(), starts: vi.fn(), progress: vi.fn(), deploy: vi.fn(), can: vi.fn(),
+  listWorkspace: vi.fn(), getRunStatus: vi.fn(),
   state: { activeProject: 'sample', activeStack: null as string | null,
     stacksByProject: {} as Record<string, Pick<IStackInfo, 'name' | 'deploymentOperation'>[]>,
     projects: [{ name: 'sample', configurations: [{ runtimeProject: 'sample-extra', stacks: { prodA: 'prod' } }] }] },
 }));
-vi.mock('src/netron/client', () => ({ deploy: { getHistory: mocks.history, deployApp: mocks.deploy }, project: { getDeployProgress: mocks.progress } }));
+vi.mock('src/netron/client', () => ({ deploy: { getHistory: mocks.history, deployApp: mocks.deploy }, project: { getDeployProgress: mocks.progress },
+  pipelines: { listWorkspace: mocks.listWorkspace, getRunStatus: mocks.getRunStatus } }));
 vi.mock('src/netron/release-wire', () => ({ releaseApi: { deployments: mocks.starts } }));
 vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: mocks.can }) }));
 vi.mock('src/stores/project.store', () => ({ useProjectStore: (select: (state: typeof mocks.state) => unknown) => select(mocks.state) }));
@@ -25,6 +27,24 @@ beforeEach(() => { vi.resetAllMocks(); mocks.state.activeProject = 'sample'; moc
 afterEach(cleanup);
 
 describe('deployment operations workspace', () => {
+  it('shows an offline workflow builder, the pinned revisions and the original journal in Deployments', async () => {
+    mocks.state.activeStack = 'prod';
+    mocks.can.mockImplementation(permission => ['OmnitronPipelines.listWorkspace', 'OmnitronPipelines.getRunStatus'].includes(permission));
+    const observedAt = '2026-01-02T03:04:05.000Z';
+    const activity = { kind: 'build-workflow', project: 'sample', stack: 'prod', nodeId: 'local', issuer: 'builder',
+      projectCommit: 'c'.repeat(40), omniCommit: 'd'.repeat(40) };
+    const run = { id: '6493669a-9596-45f2-adea-20fb5a4bbbdb', pipelineId: 'build', activity, status: 'failed',
+      triggeredBy: 'operator', startedAt: observedAt, completedAt: observedAt, issuerObservation: { status: 'unavailable', observedAt } };
+    mocks.listWorkspace.mockResolvedValue({ definitions: [], runs: [run] });
+    mocks.getRunStatus.mockResolvedValue({ ...run, steps: [{ name: 'check-issuer', kind: 'build-issuer', status: 'failed', duration: 5000,
+      issuerObservation: run.issuerObservation }, { name: 'compile', kind: 'xec', status: 'skipped', duration: 0 }] });
+    draw();
+    expect(await screen.findByRole('tab', { name: 'Build · Builder unavailable' })).toBeVisible();
+    expect(screen.getByText('Project commit · ' + activity.projectCommit)).toBeVisible();
+    expect(screen.getByText('SDK commit · ' + activity.omniCommit)).toBeVisible();
+    expect(await screen.findByText('No build step has completed.')).toBeVisible();
+    expect(screen.getByRole('link', { name: run.id })).toHaveAttribute('href', '/pipelines?view=runs&run=' + run.id);
+  });
   it('reads a saved stack receipt from the existing inventory for a viewer without Pipeline access', async () => {
     mocks.state.activeStack = 'prod';
     mocks.can.mockImplementation(permission => permission === 'OmnitronProject.listStacks');

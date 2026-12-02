@@ -41,6 +41,9 @@ export function PipelineRunDetail({
   children?: ReactNode;
   onPause?: () => void;
 }) {
+  const issuer = run.steps.find(step => step.kind === 'build-issuer');
+  const lastCompleted = issuer && run.steps.filter(step => step !== issuer && step.status === 'success' && step.completedAt)
+    .sort((a, b) => b.completedAt!.localeCompare(a.completedAt!))[0];
   return (
     <Stack spacing={2} sx={{ minWidth: 0 }}>
       <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1, alignItems: 'center' }}>
@@ -54,6 +57,12 @@ export function PipelineRunDetail({
         {run.id}
       </Typography>
       {activeRun(run) && <LinearProgress aria-label="Automation in progress" />}
+      {issuer && <Typography variant="body2">{lastCompleted
+        ? `Last completed build step · ${lastCompleted.name} · ${formatDate(lastCompleted.completedAt!)}`
+        : 'No build step has completed.'}</Typography>}
+      {issuer?.lastIssuerFailure && issuer.issuerObservation?.status === 'reachable' && <Typography variant="caption">
+        Previous builder check · {issuer.lastIssuerFailure.status} · {formatDate(issuer.lastIssuerFailure.observedAt)}
+      </Typography>}
       {run.status === 'interrupted' && (
         <Alert severity="warning" variant="outlined">
           The executor stopped before recording completion.

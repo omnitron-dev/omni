@@ -7,7 +7,8 @@ import { physicalRestoreRequest } from './physical-restore-graph.js';
 import { inspectPhysicalRestore, preparePhysicalRehearsal, runPhysicalMigrationTrial } from './physical-restore.js';
 import type { MigrationRehearsalPlan, MigrationRehearsalResult, RehearsalCopyPlan, RehearsalCopyReceipt } from '../shared/dto/first-write.js';
 import { pipelineWorkspaceQueries, pinnedPipelineDefinition } from './pipeline-workspace.js';
-import { buildIssuerDigest, buildJournalReceipt, deploymentBuildArgs, deploymentBuildInput, readActivity } from './deployment-build-pipeline.js';
+import { buildIssuerDigest, buildJournalReceipt, buildWorkflowActivity, deploymentBuildArgs, deploymentBuildInput,
+  observeBuildIssuer, readActivity } from './deployment-build-pipeline.js';
 import { RecoveryMutation } from '../daemon/recovery-state.js';
 /** Durable control-plane state over Xec's execution, graph and cancellation contracts. */
 import { randomUUID, createHash } from 'node:crypto';
@@ -37,6 +38,7 @@ import type {
   PipelineWorkspace,
   PipelineWorkspaceHistory,
   DeploymentPipelineActivity,
+  PipelineBuildIssuer,
   PipelineReleaseExecution,
   PreparePipelineRun,
   StartPipelineRun,
@@ -313,6 +315,8 @@ export class PipelineService {
       throw new Error('Pipeline changed after review. Reload and review the current definition');
     await checkPipelineDefinition(storedDefinition(definition));
     const admission = admitPipeline(request.runId, definition, params, actor);
+    const first = definition.steps[0]!;
+    if (first.kind === 'build-issuer') admission.activity = buildWorkflowActivity(first.target);
     const singleStep = definition.steps.length === 1 && definition.steps[0];
     if (singleStep && !Object.keys(params).length) {
       if (isRecoveryQaStep(singleStep)) {
@@ -413,8 +417,11 @@ export class PipelineService {
       if (admission.resumedFrom === request.expectedDigest) return checkpoint;
       if (!admission.definition || !['interrupted', 'failed'].includes(row.status) || recoveryReview(checkpoint).digest !== request.expectedDigest)
         throw Error('Review the current recoverable checkpoint before resuming');
-      if (checkpoint.steps.length !== pinned!.steps.length || pinned!.steps.some(step =>
-        checkpoint.steps.find(saved => saved.name === step.name)?.sourceHash !== createHash('sha256').update(JSON.stringify(step)).digest('hex')))
+      if (checkpoint.steps.length !== pinned!.steps.length || pinned!.steps.some(step => {
+        const saved = checkpoint.steps.find(item => item.name === step.name);
+        return !saved || (saved.kind === 'build-issuer') !== (step.kind === 'build-issuer') ||
+          saved.sourceHash !== createHash('sha256').update(JSON.stringify(step)).digest('hex');
+      }))
         throw Error('Checkpoint differs from its pinned graph');
       if (recoveryReview(checkpoint).blocked.length) throw Error('Unconfirmed or failed steps block continuation; reconcile receiver evidence first');
     } else if (admission.review.digest !== request.expectedDigest) throw Error('Review the exact pipeline admission before starting it');
@@ -469,13 +476,34 @@ export class PipelineService {
       delete run.recovery;
       const completed = new Set(recovering ? run.steps.filter(completedStep).map(step => step.name) : []);
       if (recovering) for (const step of run.steps) if (recoverableStep(step)) {
-        step.status = 'pending'; delete step.error; delete step.completedAt;
+        step.status = 'pending'; delete step.error; delete step.completedAt; delete step.exitCode;
+        if (step.kind === 'build-issuer') {
+          delete step.issuerObservation;
+          delete step.startedAt;
+        }
       }
       const deployments = new Map<string, DeploymentBinding>();
+      const first = definition.steps[0]!;
+      const issuer = first.kind === 'build-issuer' ? first : undefined;
       for (const step of definition.steps) {
         if (completed.has(step.name)) continue;
         abort.signal.throwIfAborted();
+        if (step.kind === 'build-issuer') {
+          graph.step(step.name, { run: async () => {
+            const journal = run.steps[0]!;
+            const observation = await observeBuildIssuer(step.target, abort.signal);
+            journal.issuerObservation = observation;
+            if (observation.status === 'reachable') return;
+            journal.lastIssuerFailure = observation;
+            throw Error(observation.status === 'identity-mismatch'
+              ? 'The builder presented a different SSH host key. Check its identity before resuming.'
+              : 'The builder did not respond to its SSH identity check. Restore it and resume this run.');
+          } });
+          continue;
+        }
         const dependencies = step.dependsOn?.filter(name => !completed.has(name));
+        // A completed intermediate dependency is omitted from the resumed graph.
+        if (recovering && issuer && dependencies && !dependencies.includes(issuer.name)) dependencies.push(issuer.name);
         const qualification = isRecoveryQaStep(step) ? await installedRecoveryCommand(step) : undefined;
         if (step.kind === 'deploy') {
           if (!this.projects?.resolvePipelineDeployment) throw Error('Native deployment admission is unavailable');
@@ -563,7 +591,7 @@ export class PipelineService {
             .map(([, value]) => value as string),
         ]),
       ].sort((a, b) => b.length - a.length);
-      handle.done = this.executeRun(run, executionAdmission, graph, abort.signal, secrets, prepared, commands, deployments).finally(() =>
+      handle.done = this.executeRun(run, executionAdmission, graph, abort.signal, secrets, prepared, commands, deployments, issuer?.target).finally(() =>
         this.activeRuns.delete(runId)
       );
       finishAdmission();
@@ -597,6 +625,7 @@ export class PipelineService {
     prepared: PreparedScript[],
     commands: Map<NonNullable<Command['onSpawn']>, ReleaseCommand | null>,
     deployments: Map<string, DeploymentBinding>,
+    issuer?: PipelineBuildIssuer,
   ): Promise<void> {
     const safeError = (error: unknown) => {
       const text = new PipelineOutput(secrets);
@@ -640,7 +669,7 @@ export class PipelineService {
       if (event.type === 'step-start') {
         step.status = 'running';
         step.startedAt ??= new Date(event.at).toISOString();
-        step.attempts = event.attempt;
+        step.attempts = step.kind === 'build-issuer' ? (step.attempts ?? 0) + 1 : event.attempt;
       } else if (event.type === 'step-output') {
         journal[event.stream].append(event.text);
         if (Date.now() - lastWrite < 250) return;
@@ -724,6 +753,12 @@ export class PipelineService {
           execute }
       );
       run.status = result.status;
+      if (issuer && run.status === 'failed' && run.steps[0]?.status === 'success' && !signal.aborted) {
+        // A second observation explains loss during execution. It never authorizes replay of a dispatched step.
+        const observation = await observeBuildIssuer(issuer, signal);
+        run.steps[0].issuerObservation = observation;
+        if (observation.status !== 'reachable') run.steps[0].lastIssuerFailure = observation;
+      }
     } catch (error) {
       run.status = signal.aborted ? 'cancelled' : 'failed';
       this.logger.error({ runId: run.id, error: safeError(error) }, 'Pipeline execution failed');
@@ -880,17 +915,19 @@ export class PipelineService {
       .select(name.as('pipelineName'))
       .select(sql<string | null>`admission ->> 'activity'`.as('activityJson'))
       .select(sql<string | null>`steps -> 0 ->> 'releaseBuild'`.as('buildReceipt'))
+      .select(sql<string | null>`steps -> 0 ->> 'issuerObservation'`.as('issuerCheck'))
       .$if(activityRunId !== undefined, q => q.orderBy(sql<boolean>`id = ${activityRunId}`, 'desc'))
       .orderBy('startedAt', 'desc')
       .orderBy('id', 'desc')
       .limit(limit);
     if (pipelineId) query = query.where('pipelineId', '=', pipelineId);
     if (workspace) query = query.where(workspace.runs);
-    return (await query.execute()).map(({ pipelineName, activityJson, buildReceipt, ...row }) => {
+    return (await query.execute()).map(({ pipelineName, activityJson, buildReceipt, issuerCheck, ...row }) => {
       const activity = readActivity(activityJson && JSON.parse(activityJson), buildReceipt && JSON.parse(buildReceipt)) ?? this.historicRehearsals.get(row.id);
       return {
         ...row,
         ...(activity && { activity }),
+        ...(activity?.kind === 'build-workflow' && issuerCheck && { issuerObservation: JSON.parse(issuerCheck) }),
         ...(pipelineName ? { pipelineName } : {}),
         status: row.status as PipelineRun['status'],
         startedAt: new Date(row.startedAt).toISOString(),
@@ -916,11 +953,11 @@ export class PipelineService {
       : row.steps) as unknown as PipelineRunStepResult[];
     if (row.status === 'interrupted')
       for (const step of steps) if (live.includes(step.status)) step.status = 'interrupted';
-    const activity = admission?.activity ?? this.historicRehearsals.get(row.id);
+    const activity = readActivity(admission?.activity, steps[0]?.releaseBuild) ?? this.historicRehearsals.get(row.id);
     return {
       id: row.id, pipelineId: row.pipelineId, triggeredBy: row.triggeredBy,
       ...(admission ? { review: admission.review } : {}),
-      ...(activity && { activity: { ...activity, ...steps[0]?.releaseBuild } }),
+      ...(activity && { activity }),
       ...(admission?.approvedBy ? { startedBy: admission.approvedBy } : {}),
       ...(admission?.definition && ['failed', 'interrupted'].includes(row.status) ? { recovery: recoveryReview({ id: row.id, status: row.status as PipelineRun['status'], steps }) } : {}),
       status: row.status as PipelineRun['status'],

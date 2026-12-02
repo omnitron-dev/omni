@@ -30,7 +30,7 @@ export function pipelineWorkspaceQueries(db: Kysely<OmnitronDatabase>, workspace
   const containsTarget = (steps: RawBuilder<unknown>) => {
     const entries = postgres ? sql`jsonb_array_elements(${steps}) AS step(value)` : sql`json_each(${steps}) AS step`;
     return sql<boolean>`EXISTS (SELECT 1 FROM ${entries}
-      WHERE step.value ->> 'kind' IN ('release', 'deploy') AND (${matches(sql`(step.value -> 'target')`)}))`;
+      WHERE step.value ->> 'kind' IN ('release', 'deploy', 'build-issuer') AND (${matches(sql`(step.value -> 'target')`)}))`;
   };
   const prior = [...priorRuns].filter(([, target]) => scopes.some(scope =>
     scope.project === target.project && (!scope.stacks || scope.stacks.includes(target.stack)))).map(([id]) => id);

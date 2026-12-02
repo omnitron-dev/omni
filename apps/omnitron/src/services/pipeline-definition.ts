@@ -1,6 +1,7 @@
 import type { Pipeline, PipelineDef, PipelineStep, PipelineTrigger } from '../shared/dto/pipelines.js';
 import { assertArtifactIdentity } from '../runtime/identity.js';
 import { assertReleaseLoaderEnvironment } from '../release/target-runtime.js';
+import { assertBuildIssuer } from './deployment-build-pipeline.js';
 
 export const PIPELINE_LIMITS = {
   steps: 32,
@@ -48,7 +49,7 @@ export async function checkPipelineDefinition(def: PipelineDef): Promise<void> {
   const { Pipeline } = await import('@xec-sh/ops/pipeline');
   const graph = Pipeline.create(def.name);
   for (const step of def.steps) {
-    graph.step(step.name, { run: step.kind === 'release' || step.kind === 'deploy' ? async () => {} : step.run,
+    graph.step(step.name, { run: step.target ? async () => {} : step.run,
       ...(step.dependsOn ? { dependsOn: step.dependsOn } : {}) });
   }
   graph.validate();
@@ -68,11 +69,19 @@ export function validatePipeline(def: PipelineDef): void {
   )
     throw new Error('Only manual triggers are currently supported');
   for (const trigger of def.triggers ?? []) checkFields(trigger, triggerFields, 'trigger');
+  const issuer = def.steps[0]?.kind === 'build-issuer' ? def.steps[0] : undefined;
   for (const step of def.steps) {
     if (!step || typeof step.name !== 'string' || !stepName.test(step.name))
       throw new Error('Invalid step name');
     checkFields(step, stepFields, `step ${step.name}`);
-    if (step.kind === 'deploy') {
+    if (issuer && step !== issuer && (step.kind !== 'xec' || !step.dependsOn?.length ||
+        (step.nodeId && step.nodeId !== 'local') || step.retries))
+      throw Error('A build workflow requires dependent local Xec steps with no automatic retries');
+    if (step.kind === 'build-issuer') {
+      if (step !== issuer || def.steps.length < 2 || Object.keys(step).some(key => !['kind', 'name', 'target'].includes(key)))
+        throw Error('The build issuer check must be the first step, with only its pinned target');
+      assertBuildIssuer(step.target);
+    } else if (step.kind === 'deploy') {
       const target = step.target;
       if (!target || Object.keys(target).sort().join(',') !== 'manifestSha256,project,releaseId,review,stack' ||
           [target.project, target.stack, target.releaseId].some(value => typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value) || value.includes('..')) ||

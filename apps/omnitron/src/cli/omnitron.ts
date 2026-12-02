@@ -1213,16 +1213,28 @@ const release = program
   .command('release')
   .description('Build and inspect project releases with verified framework inputs');
 
-release.command('plan-build <project> <stack>').description('Write a reviewable Pipeline for a build on a registered issuer')
-  .requiredOption('--issuer <node-id>', 'Registered build node')
+release.command('plan-build <project> <stack>').description('Write a reviewable Pipeline for a build on the selected issuer')
+  .requiredOption('--issuer <name>', 'Registered build node or the name of the builder used by --workflow')
   .requiredOption('--project-commit <sha>', 'Full project Git revision')
   .requiredOption('--omni-commit <sha>', 'Full framework Git revision')
   .requiredOption('--output <file>', 'New JSON definition for pipeline save')
-  .structuredAction(async (projectName: string, stackName: string, options: { issuer: string; projectCommit: string; omniCommit: string; output: string }) => {
-    const { deploymentBuildDefinition } = await import('../services/deployment-build-pipeline.js');
-    const { writeFile } = await import('node:fs/promises');
-    const definition = deploymentBuildDefinition({ project: projectName, stack: stackName, nodeId: options.issuer,
-      projectCommit: options.projectCommit, omniCommit: options.omniCommit });
+  .option('--workflow <file>', 'Existing controller-side Xec build definition')
+  .option('--issuer-port <port>', 'Loopback SSH port of the workflow builder')
+  .option('--issuer-host <address>', 'Loopback address of the workflow builder (default 127.0.0.1)')
+  .option('--issuer-fingerprint <sha256>', 'Independently verified SSH host fingerprint of the workflow builder')
+  .structuredAction(async (projectName: string, stackName: string, options: { issuer: string; projectCommit: string; omniCommit: string;
+    output: string; workflow?: string; issuerPort?: string; issuerHost?: '127.0.0.1' | '::1'; issuerFingerprint?: string }) => {
+    const { bindBuildIssuer, deploymentBuildDefinition } = await import('../services/deployment-build-pipeline.js');
+    const { checkPipelineDefinition } = await import('../services/pipeline-definition.js');
+    const { parseDefinition } = await import('../commands/pipeline.js');
+    const { readFile, writeFile } = await import('node:fs/promises');
+    const source = { project: projectName, stack: stackName, projectCommit: options.projectCommit, omniCommit: options.omniCommit };
+    if (!options.workflow && (options.issuerPort || options.issuerHost || options.issuerFingerprint))
+      throw Error('Issuer endpoint options require --workflow');
+    const definition = options.workflow ? bindBuildIssuer(parseDefinition(await readFile(options.workflow, 'utf8')), {
+      ...source, issuer: options.issuer, host: options.issuerHost ?? '127.0.0.1', port: Number(options.issuerPort), fingerprint: options.issuerFingerprint ?? '',
+    }) : deploymentBuildDefinition({ ...source, nodeId: options.issuer });
+    await checkPipelineDefinition(definition);
     await writeFile(options.output, JSON.stringify(definition, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     const { emitJson } = await import('../commands/output.js');
     if (!emitJson({ name: definition.name, file: options.output })) console.log(options.output);

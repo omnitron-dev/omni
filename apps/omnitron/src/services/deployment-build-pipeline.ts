@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { DeploymentPipelineActivity, PipelineDef, PipelineStep } from '../shared/dto/pipelines.js';
+import type { BuildIssuerObservation, DeploymentPipelineActivity, PipelineBuildIssuer, PipelineDef, PipelineStep } from '../shared/dto/pipelines.js';
+import { isSshHostFingerprint } from './node-host-key.js';
 import { isReleaseId } from '../release/load.js';
 import type { SSHTarget } from '../execution/execution.service.js';
 import type { INode } from '../shared/dto/nodes.js';
@@ -11,9 +12,48 @@ const name = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const gitOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const sum = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 
+function isName(value: unknown): value is string {
+  return typeof value === 'string' && name.test(value);
+}
+
+export function assertBuildIssuer(target: PipelineBuildIssuer): void {
+  if (!target || Object.keys(target).sort().join(',') !== 'fingerprint,host,issuer,omniCommit,port,project,projectCommit,stack' ||
+      ![target.project, target.stack, target.issuer].every(isName) ||
+      ![target.projectCommit, target.omniCommit].every(value => typeof value === 'string' && gitOid.test(value)) ||
+      !['127.0.0.1', '::1'].includes(target.host) || !Number.isInteger(target.port) || target.port < 1 || target.port > 65535 ||
+      !isSshHostFingerprint(target.fingerprint))
+    throw Error('A build workflow requires two full Git revisions and a named issuer with a pinned loopback SSH endpoint');
+}
+
+export function buildWorkflowActivity(target: PipelineBuildIssuer): Extract<DeploymentPipelineActivity, { kind: 'build-workflow' }> {
+  const { project, stack, issuer, projectCommit, omniCommit } = target;
+  return { kind: 'build-workflow', nodeId: 'local', project, stack, issuer, projectCommit, omniCommit };
+}
+
+/** Leave project-specific build steps intact. The saved definition binds the check and its dependents together. */
+export function bindBuildIssuer(definition: PipelineDef, target: PipelineBuildIssuer): PipelineDef {
+  assertBuildIssuer(target);
+  const check = 'check-build-issuer';
+  return { ...definition, steps: [{ name: check, kind: 'build-issuer', target },
+    ...definition.steps.map(step => step.dependsOn?.length ? step : { ...step, dependsOn: [check] })] };
+}
+
+export async function observeBuildIssuer(target: PipelineBuildIssuer, signal: AbortSignal): Promise<BuildIssuerObservation> {
+  const { SSHClient } = await import('@xec-sh/ssh');
+  let status: BuildIssuerObservation['status'];
+  try {
+    const observed = await SSHClient.probeHostKey({ host: target.host, port: target.port, timeoutMs: 5_000, signal });
+    status = observed === target.fingerprint ? 'reachable' : 'identity-mismatch';
+  } catch {
+    signal.throwIfAborted();
+    status = 'unavailable';
+  }
+  return { status, observedAt: new Date().toISOString() };
+}
+
 export function buildIssuerDigest(node: INode, ssh: SSHTarget): string {
   if (node.isLocal || !node.createdAt || node.host !== ssh.host || node.sshPort !== ssh.port || node.sshUser !== ssh.username ||
-      typeof ssh.expectedHostFingerprint !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(ssh.expectedHostFingerprint))
+      !isSshHostFingerprint(ssh.expectedHostFingerprint))
     throw Error('Release builds require the registered issuer and its pinned SSH fingerprint');
   return createHash('sha256').update(JSON.stringify([node.id, node.createdAt, ssh.host, ssh.port, ssh.username, ssh.expectedHostFingerprint])).digest('hex');
 }
@@ -68,8 +108,11 @@ export function readActivity(value: unknown, receipt?: unknown): DeploymentPipel
   if (kind === 'rehearsal' && typeof releaseId === 'string' && isReleaseId(releaseId) && sum(manifestSha256) &&
       typeof recoveryReleaseId === 'string' && isReleaseId(recoveryReleaseId) && sum(recoveryManifestSha256))
     return { kind, project, stack, nodeId, releaseId, manifestSha256, recoveryReleaseId, recoveryManifestSha256 };
-  if (kind !== 'build' || typeof projectCommit !== 'string' || !gitOid.test(projectCommit) || typeof omniCommit !== 'string' || !gitOid.test(omniCommit))
+  if (typeof projectCommit !== 'string' || !gitOid.test(projectCommit) || typeof omniCommit !== 'string' || !gitOid.test(omniCommit))
     return undefined;
+  if (kind === 'build-workflow' && nodeId === 'local' && isName(data['issuer']))
+    return { kind, project, stack, nodeId, issuer: data['issuer'], projectCommit, omniCommit };
+  if (kind !== 'build') return undefined;
   const bound = receipt && typeof receipt === 'object' ? receipt as Record<string, unknown> : undefined;
   return { kind, project, stack, nodeId, projectCommit, omniCommit,
     ...(bound && typeof bound['releaseId'] === 'string' && isReleaseId(bound['releaseId']) && sum(bound['manifestSha256']) &&

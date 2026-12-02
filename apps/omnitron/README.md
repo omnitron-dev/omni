@@ -141,6 +141,19 @@ The issuer and controller must support the journal option. The Pipeline runs the
 The final receipt identifies the exact manifest. The preparation, recovery check and launch can then refer to the same release.
 A standalone foreground build becomes visible when its verified manifest and logs reach the controller.
 
+An existing controller-side Xec Pipeline can build on a dedicated VM through its local SSH forward.
+Use the port assigned to that VM and the host fingerprint from its trusted inventory.
+
+```sh
+omnitron release plan-build <project> <stack> --workflow workflow.json --issuer <name> --issuer-port <port> --issuer-fingerprint <SHA256:fingerprint> --project-commit <full-sha> --omni-commit <full-sha> --output reviewed.json
+```
+
+Save the reviewed definition and prepare the run as usual. **Deployments → Build** shows the two Git revisions and the run journal.
+Before dispatch, the controller checks that the builder presents the pinned SSH key. If the check fails, restore the builder
+and use `omnitron pipeline resume` with the same run ID and the current recovery digest. The controller checks again and
+continues from its recorded steps. A lost response after a build command was dispatched requires evidence from that command
+before another attempt. The build workflow and the verified release manifest have separate records.
+
 Preview local release retention with `omnitron release prune --project sample --keep 5`.
 The command counts the newest five builds within that project and retains releases
 referenced by deployment history or an active build. Pass `--protect <id>` to retain

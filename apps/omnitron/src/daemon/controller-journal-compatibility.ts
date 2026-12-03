@@ -7,6 +7,8 @@ import { inspectRuntimeArtifact } from '../shared/runtime-artifact.js';
 
 type Database = ReturnType<typeof openSqliteDatabase>;
 
+export const missingJournalDestination = 'Studio or Flows requires a verified destination runtime. Use a manager that supplies the installed target identity.';
+
 /** Only presence and cardinality are needed. Prompts, provider handles and human session grants stay in SQLite. */
 export function controllerJournalNeeds(db: Database) {
   const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
@@ -99,9 +101,7 @@ export function sourceControllerJournalCheck(home: string, targetHash?: string) 
     }
     if (!needed(needs)) return;
     if (!targetHash || !/^[a-f0-9]{64}$/.test(targetHash))
-      throw Error(
-        'Studio or Flows requires a verified destination runtime. Use a manager that supplies the installed target identity.'
-      );
+      throw Error(missingJournalDestination);
     if (target) await target.assertUnchanged();
     else {
       const { RuntimeInstallation } = await import('./runtime-installation.js');

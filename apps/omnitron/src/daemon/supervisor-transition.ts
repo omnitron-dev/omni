@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { renderLaunchdPlist, renderSystemdUnit } from '../commands/service-units.js';
 import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
@@ -17,7 +17,9 @@ import type { BackendRpcService } from './backend.rpc-service.js';
 import type { BackendControlService } from './backend-control.js';
 import type { BackendSupervisorService } from './backend-supervisor.js';
 import { checkBackendCandidate } from './backend-candidate.js';
-import { checkpointInstanceHome, readBackendBootRecord } from './backend-handoff-types.js';
+import { assertBackendHandoffReview, checkpointInstanceHome, readBackendBootRecord, type BackendHandoffAdmission } from './backend-handoff-types.js';
+import { readRuntimeUpdateReceipt } from './runtime-update.js';
+import { missingJournalDestination, sourceControllerJournalCheck } from './controller-journal-compatibility.js';
 import { readPrivateRecord, writePrivateRecord } from './execution-journal.js';
 import { ExecutionClient } from './execution-client.js';
 import { PidManager } from './pid-manager.js';
@@ -43,6 +45,8 @@ export interface SupervisorTransition {
   selectionRevision?: number;
   linuxStop?: GuardianStopFence;
   checkpoint?: string;
+  /** Persisted before dispatch. An ambiguous full-admission request can never be replayed as a legacy refusal. */
+  prepareAdmission?: 'verified-destination';
   recovery?: ReviewedBackendRecoveryFence;
   result?: { backendPid: number; guardianPid: number; ownerPid: number };
 }
@@ -155,6 +159,7 @@ export async function readSupervisorTransition(file: string): Promise<Supervisor
         [plan.linuxStop.directoryId, plan.linuxStop.guardianProcess, plan.linuxStop.backendProcess].some(value => !/^[a-f0-9]{64}$/.test(value)))) ||
       (plan.selectionRevision !== undefined && (!Number.isSafeInteger(plan.selectionRevision) || plan.selectionRevision < 1)) ||
       (plan.checkpoint !== undefined && !path.isAbsolute(plan.checkpoint)) ||
+      (plan.prepareAdmission !== undefined && plan.prepareAdmission !== 'verified-destination') ||
       hash({ ...plan.before, backend: plan.after.backend }) !== hash(plan.after) ||
       plan.before.backend.label !== plan.after.backend.label || plan.before.backend.unit !== plan.after.backend.unit) {
     throw new Error('Invalid supervisor transition record');
@@ -191,11 +196,35 @@ async function guardianBackupReview(service: BackendControlService, owner: Super
   const observation = await service.runtimeRestartReview({ stacks: [] });
   if (observation.configuration.ownerId !== owner.id || observation.configuration.inventoryDigest !== owner.inventory)
     throw Error('Execution owner or application inventory changed during guardian backup review');
+  return guardianBackups(socket, observation.backups, reviewed);
+}
+
+async function guardianBackups(socket: string, active: OperationReceipt[], reviewed?: OperationReceipt[]) {
   const client = createDaemonClient(socket, 15_000);
   try {
-    return await retainReviewedBackups(observation.backups, reviewed, async id =>
+    return await retainReviewedBackups(active, reviewed, async id =>
       (await client.service<BackupRpcService>('OmnitronBackups')).getOperation({ id }));
   } finally { await client.disconnect(); }
+}
+
+/** Recover only a synchronous, pre-drain legacy rejection recorded by this exact cold rollback. */
+async function legacyGuardianRefusal(file: string, plan: SupervisorTransition) {
+  if (plan.prepareAdmission || plan.checkpoint || !plan.selectionRevision) return false;
+  const receipt = await readRuntimeUpdateReceipt(path.join(plan.before.instanceHome, 'runtime/local-updates'));
+  const bound = !!receipt && ['restoring', 'recovery-required'].includes(receipt.phase) && receipt.restoreAttempted === true &&
+    receipt.recoveryError === missingJournalDestination && receipt.restoreGuardian?.file === file &&
+    receipt.restoreGuardian.intentSha256 === supervisorTransitionIntentDigest(plan) &&
+    receipt.plan.instance === plan.before.instanceHome && receipt.plan.target.artifact === plan.before.backend.artifact &&
+    receipt.plan.before.guardian === plan.after.backend.artifact && receipt.plan.before.backend === plan.backend.runtime &&
+    receipt.plan.before.owner === plan.before.owner.artifact && receipt.plan.before.ownerId !== plan.owner.id;
+  if (!bound) return false;
+  // Even a late delivery of the original request must still be refused before drain.
+  try { await sourceControllerJournalCheck(plan.before.instanceHome)(); }
+  catch (error) {
+    if (error instanceof Error && error.message === missingJournalDestination) return true;
+    throw error;
+  }
+  return false;
 }
 
 /** Install a management artifact and save a reviewable plan; running services are untouched. */
@@ -311,14 +340,16 @@ export async function applySupervisorTransition(file: string, options: { checkOn
   let plan = await readSupervisorTransition(file);
   if (plan.phase === 'complete') return options.checkOnly ? { ...summarize(plan), checked: false } : summarize(plan);
   if (plan.before.scope === 'system') requireSystemGuardianOperator();
-  if (options.checkOnly && plan.phase !== 'prepared') throw Error('Guardian transition already started; reconcile its checkpoint before continuing');
+  const checkable = async (value: SupervisorTransition) => value.phase === 'prepared' ||
+    (value.phase === 'preparing' && !value.recovery && await legacyGuardianRefusal(file, value));
+  if (options.checkOnly && !await checkable(plan)) throw Error('Guardian transition already started; reconcile its checkpoint before continuing');
   const installation = options.checkOnly ? await RuntimeInstallation.openReadOnly(plan.before.instanceHome) :
     await RuntimeInstallation.open(plan.before.instanceHome, { existing: true });
   if (!installation) throw new Error('No permanent installation exists');
   try {
     const inspectOrApply = async () => {
       plan = await readSupervisorTransition(file);
-      if (options.checkOnly && plan.phase !== 'prepared') throw Error('Guardian transition changed during inspection; reconcile its checkpoint');
+      if (options.checkOnly && !await checkable(plan)) throw Error('Guardian transition changed during inspection; reconcile its checkpoint');
       if (plan.phase === 'complete') return;
       const active = await readManagedRuntime(plan.before.instanceHome);
       if (hash(active) !== hash(plan.before) && hash(active) !== hash(plan.after)) throw new Error('Supervision configuration changed since preparation');
@@ -329,7 +360,8 @@ export async function applySupervisorTransition(file: string, options: { checkOn
       const selected = options.checkOnly && !plan.recovery ? installation.settledSelection() : installation.selection();
       if (selected?.current !== plan.backend.runtime || (['prepared', 'preparing', 'retired'].includes(plan.phase) &&
           plan.selectionRevision !== undefined && selected.revision !== plan.selectionRevision)) throw new Error('Backend selection changed since preparation');
-      assertSameOwner(plan, await inventory(plan.before));
+      const owner = await inventory(plan.before);
+      assertSameOwner(plan, owner);
       if (plan.recovery && ['prepared', 'preparing', 'retired'].includes(plan.phase)) {
         await checkReviewedBackendRecovery(plan.recovery);
         const hold = installation.activation()?.reviewedRecovery;
@@ -361,14 +393,28 @@ export async function applySupervisorTransition(file: string, options: { checkOn
         const control = await privateControlClient<BackendControlService>(plan.backend.control, 'OmnitronBackendControl');
         try {
           const state = await control.service.status();
+          let admission: BackendHandoffAdmission | undefined;
           if (state.pid !== undefined && state.pid !== plan.backend.pid) throw new Error('The original backend changed');
+          if (options.checkOnly && plan.phase === 'preparing' && state.ticketId)
+            throw Error('Guardian transition already has a ticket; reconcile its checkpoint');
           if (plan.recovery) {
             const record = await readBackendBootRecord(plan.checkpoint);
             if (!state.retired || state.pid !== plan.backend.pid || state.ticketId !== record.state.ticket.id ||
                 state.instanceHome !== plan.before.instanceHome || record.previousPid !== plan.backend.pid) {
               throw Error('The checkpoint backend is not the verified retired controller');
             }
-          } else if (plan.phase === 'prepared') {
+          } else if (plan.phase === 'prepared' || !state.ticketId) {
+            const retry = plan.phase === 'preparing';
+            if (retry && (state.backendHandoffReviewProtocol !== 1 || intent || owner.status.phase !== 'active' ||
+                owner.status.inFlight !== 0 || !await legacyGuardianRefusal(file, plan)))
+              throw Error('Guardian handoff preparation is unconfirmed; reconcile the original backend before continuing');
+            const previous = owner.status.pending;
+            // The execution owner retains its last committed ticket to acknowledge retries of that commit.
+            if (retry && previous !== null && (!previous?.from || !previous.to || previous.ownerId !== plan.owner.id ||
+                previous.from.ownerId !== plan.owner.id || previous.to.controllerId === plan.id ||
+                previous.from.controllerId === previous.to.controllerId || previous.from.epoch + 1 !== previous.to.epoch ||
+                !isDeepStrictEqual(previous.to, owner.status.controller)))
+              throw Error('Guardian handoff preparation is unconfirmed; the owner has an unrelated ticket');
             if (intent || state.retired || state.ticketId) throw Error('Another backend transfer has started; reconcile its checkpoint');
             if (state.pid !== plan.backend.pid || state.instanceHome !== plan.before.instanceHome ||
                 state.runtime.owner?.id !== plan.owner.id || state.runtime.owner.pid !== plan.owner.pid ||
@@ -378,7 +424,20 @@ export async function applySupervisorTransition(file: string, options: { checkOn
             if (!plan.backupOperations) throw Error('Prepare a guardian plan with reviewed backup operations before a new handoff');
             if (guardianBackendSocket(state, plan.backend.pid, plan.before.instanceHome) !== plan.backend.socket)
               throw Error('Serving backend address changed since guardian preparation');
-            await guardianBackupReview(control.service, plan.owner, plan.backend.socket, plan.backupOperations);
+            if (state.backendHandoffReviewProtocol === 1) {
+              const entry = path.join(installation.releasePath(plan.backend.runtime), 'packages/0/dist/daemon/daemon-entry.js');
+              if (state.entry !== entry) throw Error('The serving backend entry differs from its selected installation');
+              const review = await control.service.handoffReview();
+              assertBackendHandoffReview(review, { pid: plan.backend.pid, entry, instanceHome: plan.before.instanceHome,
+                ownerId: plan.owner.id, epoch: state.runtime.epoch, inventory: plan.owner.inventory, runtimeHash: plan.backend.runtime });
+              if (retry && !isDeepStrictEqual(owner.status.controller, review.admission.backend.controller))
+                throw Error('The resident owner and serving backend disagree on the active controller grant');
+              admission = { ...review.admission, targetRuntimeHash: plan.backend.runtime,
+                backups: await guardianBackups(plan.backend.socket, review.admission.backups, plan.backupOperations) };
+            } else {
+              await guardianBackupReview(control.service, plan.owner, plan.backend.socket, plan.backupOperations);
+            }
+            await sourceControllerJournalCheck(plan.before.instanceHome, admission?.targetRuntimeHash)();
           }
           if (process.platform === 'linux') await verifyStopBoundary(plan, !!plan.recovery);
           if (options.checkOnly) {
@@ -396,11 +455,10 @@ export async function applySupervisorTransition(file: string, options: { checkOn
             plan.phase = 'retired';
             await writePrivateRecord(file, plan);
           } else {
-            if (plan.phase === 'preparing' && !state.ticketId)
-              throw Error('Guardian handoff preparation is unconfirmed; reconcile the original backend before continuing');
+            if (admission) plan.prepareAdmission = 'verified-destination';
             plan.phase = 'preparing'; await writePrivateRecord(file, plan);
             const prepared = state.ticketId ? { ticketId: state.ticketId, file: path.join(plan.before.directory, `handoff-${state.ticketId}.json`) }
-              : await control.service.prepare({ candidateId: plan.id, backups: plan.backupOperations! });
+              : await control.service.prepare({ candidateId: plan.id, ...(admission ? { admission } : { backups: plan.backupOperations! }) });
             try {
               if (!/^[0-9a-f-]{36}$/i.test(prepared.ticketId) ||
                   prepared.file !== path.join(plan.before.directory, `handoff-${prepared.ticketId}.json`)) {

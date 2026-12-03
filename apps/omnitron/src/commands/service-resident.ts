@@ -11,6 +11,7 @@ import { OMNITRON_HOME, DEFAULT_DAEMON_CONFIG } from '../config/defaults.js';
 import { RuntimeInstallation } from '../daemon/runtime-installation.js';
 import { assertExecutionCapabilities } from '../daemon/execution-capabilities.js';
 import { PidManager } from '../daemon/pid-manager.js';
+import { RuntimeObservationPending } from '../daemon/runtime-observation.js';
 import { executionDirectory } from '../daemon/execution-launcher.js';
 import { writePrivateRecord, writePrivateFile } from '../daemon/execution-journal.js';
 import { assertManagedRuntime, readManagedRuntimeRecord, managedRuntimeFile, type ManagedRuntime } from '../daemon/managed-runtime.js';
@@ -182,7 +183,7 @@ export function assertResidentServicesStopped(scope: UnitInputs['scope'], platfo
           line.startsWith(`Could not find service "${label}" in domain `))) continue;
         throw new Error('Cannot establish stopped native services; inspect launchd before installation', { cause: error });
       }
-      throw new Error(`Unload native service ${label} before installation; PID absence is insufficient`);
+      throw new RuntimeObservationPending('shutdown', `Unload native service ${label} before installation; PID absence is insufficient`);
     }
     return;
   }

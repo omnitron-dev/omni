@@ -44,11 +44,22 @@ import type { ManagedRuntime } from '../../src/daemon/managed-runtime.js';
 import { applySupervisorTransition, prepareSupervisorTransition, readSupervisorTransition, supervisorTransitionIntentDigest, type SupervisorTransition } from '../../src/daemon/supervisor-transition.js';
 import { writePrivateRecord } from '../../src/daemon/execution-journal.js';
 import { projectExecutionIdentity } from '../../src/shared/execution-identity.js';
+import { DEFAULT_DAEMON_CONFIG, DEFAULT_ECOSYSTEM } from '../../src/config/defaults.js';
+import { backendConfigurationDigest } from '../../src/daemon/backend-handoff-types.js';
+import { runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
+import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
+import { missingJournalDestination, sourceControllerJournalCheck } from '../../src/daemon/controller-journal-compatibility.js';
 import type { OperationReceipt } from '../../src/shared/dto/execution-operations.js';
+
+vi.mock('../../src/daemon/controller-journal-compatibility.js', async original => ({
+  ...await original<typeof import('../../src/daemon/controller-journal-compatibility.js')>(),
+  sourceControllerJournalCheck: vi.fn(),
+}));
 
 const roots: string[] = [];
 beforeEach(() => {
   vi.resetAllMocks(); fake.activation = null;
+  vi.mocked(sourceControllerJournalCheck).mockReturnValue(async () => {});
   fake.native.mockRejectedValue(Error('Unexpected native service action'));
   fake.opened.mockResolvedValue({ exclusive: vi.fn(async (fn: () => unknown) => fn()), close: vi.fn(), artifact: vi.fn(), settledSelection: () => fake.selection,
     selection: () => fake.selection, activation: () => fake.activation, holdReviewedRecovery: fake.hold });
@@ -175,6 +186,57 @@ it('cannot let an older unreviewed plan cancel current backups', async () => {
   await writePrivateRecord(file, { ...plan, backupOperations: undefined });
   await expect(applySupervisorTransition(file, { checkOnly: true })).rejects.toThrow('reviewed backup operations');
   expect(control.prepare).not.toHaveBeenCalled(); expect(control.retire).not.toHaveBeenCalled();
+});
+
+it('resumes only a proven legacy refusal and pins the serving backend when installing a different guardian', async () => {
+  const { file, plan, state, control } = await backupFixture();
+  const home = plan.before.instanceHome;
+  plan.phase = 'preparing';
+  Object.assign(plan, { selectionRevision: 7 });
+  fake.selection.revision = 7;
+  const installation = await fake.opened();
+  installation.releasePath = (hash: string) => path.join(home, 'runtime/releases', hash);
+  state.entry = path.join(installation.releasePath(plan.backend.runtime), 'packages/0/dist/daemon/daemon-entry.js');
+  const grant = { ownerId: plan.owner.id, controllerId: 'serving-controller', epoch: 5 };
+  Object.assign(state, { backendHandoffReviewProtocol: 1 });
+  Object.assign(state.runtime, { epoch: grant.epoch });
+  Object.assign(fake.snapshot.status, { phase: 'active', inFlight: 0, pending: null, controller: grant });
+  const record = { protocol: 1 as const, previousPid: plan.backend.pid, previousEntry: state.entry, environment: { OMNITRON_HOME: home },
+    cwd: home, createdAt: plan.createdAt, daemonConfig: { ...DEFAULT_DAEMON_CONFIG },
+    controller: grant, runtimeHash: plan.backend.runtime, registryDigest: 'a'.repeat(64),
+    state: { protocol: 1 as const, executionInventory: plan.owner.inventory, watchConfig: { ...DEFAULT_ECOSYSTEM, apps: [] },
+      projects: { projects: [], stacks: [], infrastructure: [], resumeBackoff: [], reconciling: false }, infrastructure: null } };
+  const admission = { backend: { pid: plan.backend.pid, controller: grant }, backups: [backup], configuration: {
+    sha256: backendConfigurationDigest(record, record.registryDigest), registryDigest: record.registryDigest } };
+  const review = vi.fn(async () => ({ record, admission }));
+  Object.assign(control, { handoffReview: review });
+  const cold = { protocol: 1, instance: home, configuration: {}, target: { artifact: plan.before.backend.artifact },
+    before: { guardian: plan.after.backend.artifact, backend: plan.backend.runtime, owner: plan.before.owner.artifact, ownerId: 'retired-owner' } } as RuntimeUpdatePlan;
+  const parent = { protocol: 1, updatedAt: new Date().toISOString(), plan: cold, digest: runtimeUpdatePlanDigest(cold), phase: 'recovery-required',
+    restoreAttempted: true, restoreGuardian: { file, intentSha256: supervisorTransitionIntentDigest(plan as SupervisorTransition) } };
+  const parentFile = path.join(home, 'runtime/local-updates/current.json');
+  await writePrivateRecord(file, plan);
+  await writePrivateRecord(parentFile, { ...parent, recoveryError: 'handoff acknowledgement lost' });
+  await expect(applySupervisorTransition(file)).rejects.toThrow('preparation is unconfirmed');
+  await writePrivateRecord(parentFile, { ...parent, recoveryError: missingJournalDestination });
+  await expect(applySupervisorTransition(file)).rejects.toThrow('preparation is unconfirmed');
+  vi.mocked(sourceControllerJournalCheck).mockImplementation((_home, runtime) => async () => {
+    if (!runtime) throw Error(missingJournalDestination);
+    expect(runtime).toBe(plan.backend.runtime);
+  });
+  fake.snapshot.status.pending = { id: randomUUID() };
+  await expect(applySupervisorTransition(file)).rejects.toThrow('preparation is unconfirmed');
+  fake.snapshot.status.pending = { id: randomUUID(), ownerId: plan.owner.id,
+    from: { ...grant, controllerId: 'earlier-controller', epoch: grant.epoch - 1 }, to: grant };
+  expect(review).not.toHaveBeenCalled();
+  await expect(applySupervisorTransition(file, { checkOnly: true })).resolves.toMatchObject({ checked: true });
+  expect(control.prepare).not.toHaveBeenCalled();
+  control.prepare.mockRejectedValue(Error('response lost after dispatch'));
+  await expect(applySupervisorTransition(file)).rejects.toThrow('response lost after dispatch');
+  expect(control.prepare).toHaveBeenCalledWith({ candidateId: plan.id, admission: { ...admission, targetRuntimeHash: plan.backend.runtime } });
+  expect((await readSupervisorTransition(file)).prepareAdmission).toBe('verified-destination');
+  await expect(applySupervisorTransition(file)).rejects.toThrow('preparation is unconfirmed');
+  expect(control.prepare).toHaveBeenCalledOnce();
 });
 
 it('a resumed preparation inspects its existing ticket and never cancels a foreign checkpoint', async () => {

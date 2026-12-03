@@ -361,6 +361,14 @@ it('refuses ambiguous launchd and systemd query errors even if their payload res
   expect(() => assertResidentServicesStopped('user', 'linux')).toThrow('Cannot establish');
 });
 
+it('waits for launchd to unregister a retired job and only accepts explicit absence for both roles', async () => {
+  const { assertResidentServicesStopped } = await import('../../src/commands/service-resident.js');
+  const { observeRuntimeUntil } = await import('../../src/daemon/runtime-observation.js');
+  vi.mocked(execFileSync).mockReturnValueOnce('state = waiting');
+  await expect(observeRuntimeUntil(async () => assertResidentServicesStopped('user', 'darwin'), 1000, 'shutdown', 1)).resolves.toBeUndefined();
+  expect(vi.mocked(execFileSync).mock.calls.filter(call => call[1]?.includes('print'))).toHaveLength(3);
+});
+
 
 it('passes explicit owner selection through the public prepare command without active writes', async () => {
   const { serviceInstall } = await import('../../src/commands/service.js');

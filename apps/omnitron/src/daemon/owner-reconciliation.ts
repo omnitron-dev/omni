@@ -8,6 +8,7 @@ import { readManagedRuntime, hostBootIdentity, type ManagedRuntime } from './man
 import { ExecutionJournal, readPrivateRecord, writePrivateRecord } from './execution-journal.js';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { readDarwinOwnerEvidence } from './darwin-owner-evidence.js';
+import { verifyColdUserServicesStopped, type ColdUserServices } from './user-service-recovery.js';
 import type { DarwinReconciliationScope } from '../shared/dto/runtime-update.js';
 
 interface ProcessIdentity { pid: number; lifetime: string | null }
@@ -60,10 +61,7 @@ async function groupPids(group: string): Promise<number[]> {
   return [...new Set(result)].sort((a, b) => a - b);
 }
 
-async function nativeEvidence(config: ManagedRuntime, identities: readonly ProcessIdentity[], native?: DarwinReconciliationScope): Promise<NativeEvidence> {
-  requireSupported(config);
-  if (process.platform === 'darwin') return readDarwinOwnerEvidence(config, identities, await hostBootIdentity(), native);
-  const pids = identities.map(identity => identity.pid);
+async function systemServiceEvidence(config: ManagedRuntime) {
   const jobs = [config.owner, config.backend];
   const units = await Promise.all(jobs.map(async job => {
     const output = (await promisify(execFile)('systemctl', ['show', job.unit, '--property=MainPID,ActiveState,ControlGroup,LoadState'],
@@ -75,14 +73,29 @@ async function nativeEvidence(config: ManagedRuntime, identities: readonly Proce
     return { mainPid, state: values['ActiveState'] ?? '' };
   }));
   const groups = await Promise.all(jobs.map(job => groupPids(unitGroup(job.unit))));
-  const processes = pids.map(pid => {
+  return { units, groups };
+}
+
+async function nativeEvidence(config: ManagedRuntime, identities: readonly ProcessIdentity[], native?: DarwinReconciliationScope,
+  userServices?: ColdUserServices): Promise<NativeEvidence> {
+  if (!userServices) requireSupported(config);
+  if (process.platform === 'darwin') return readDarwinOwnerEvidence(config, identities, await hostBootIdentity(), native);
+  let services;
+  if (userServices) {
+    if (process.platform !== 'linux' || config.scope !== 'user') throw Error('Unexpected user service scope');
+    verifyColdUserServicesStopped(userServices);
+    services = { units: userServices.services.map(() => ({ mainPid: 0, state: 'inactive' })), groups: [[], []] };
+  } else {
+    services = await systemServiceEvidence(config);
+  }
+  const processes = identities.map(({ pid }) => {
     const life = readProcessLifetime(pid);
     return { pid, lifetime: life.state === 'alive' ? life.identity : null, ...(life.state === 'unknown' && { unknown: true }) };
   });
   const socket = path.join(config.directory, 'owner.sock');
   const sockets = (await fs.readFile('/proc/net/unix', 'utf8')).split('\n')
     .filter(line => line.trim().split(/\s+/).at(-1) === socket).map(() => socket);
-  return { bootId: await hostBootIdentity(), units, groups, processes, sockets };
+  return { bootId: await hostBootIdentity(), ...services, processes, sockets };
 }
 
 /** Planning may observe a living guardian; only previous owners must already be gone. */
@@ -116,12 +129,13 @@ export function assertOwnerReconciliationEvidence(plan: Pick<OwnerReconciliation
 }
 
 /** An already-reviewed controller can be retired cold only after the same owner finished shutting down. */
-export async function assertCleanManagedShutdown(config: ManagedRuntime, owner: ProcessIdentity, retiredPids: number[], native?: DarwinReconciliationScope): Promise<void> {
+export async function assertCleanManagedShutdown(config: ManagedRuntime, owner: ProcessIdentity, retiredPids: number[],
+  native?: DarwinReconciliationScope, userServices?: ColdUserServices): Promise<void> {
   const receipt = await readPrivateRecord<{ clean: boolean; pid: number; bootId: string }>(receiptFile(config));
   if (!receipt || receipt.clean !== true || receipt.pid !== owner.pid || !isStableHostBootIdentity(receipt.bootId))
     throw new Error('Cold recovery requires the recorded owner to complete its normal shutdown on this boot');
   const processes = [owner, ...[...new Set(retiredPids)].filter(pid => pid !== owner.pid).map(pid => ({ pid, lifetime: null }))];
-  assertOwnerReconciliationEvidence({ bootId: receipt.bootId, processes, ...(native && { native }) }, await nativeEvidence(config, processes, native));
+  assertOwnerReconciliationEvidence({ bootId: receipt.bootId, processes, ...(native && { native }) }, await nativeEvidence(config, processes, native, userServices));
 }
 
 async function records(config: ManagedRuntime): Promise<{ receipt: CrashReceipt; journal: NonNullable<Awaited<ReturnType<ExecutionJournal['read']>>> }> {

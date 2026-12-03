@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { guardianControlGroup, guardianGroupIdentity, prepareGuardianFence, checkGuardianStopFence, verifyStoppedGuardian } from '../../src/daemon/system-guardian-cgroup.js';
+import { guardianControlGroup, guardianGroupIdentity, prepareGuardianFence, checkGuardianStopFence, verifyStoppedServiceGroup } from '../../src/daemon/system-guardian-cgroup.js';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 
 vi.mock('@omnitron-dev/common/process-identity', async importOriginal => ({ ...await importOriginal<typeof import('@omnitron-dev/common/process-identity')>(), readProcessLifetime: vi.fn() }));
@@ -135,11 +135,11 @@ it('allows a confirmed backend exit only during retirement, retaining the prepar
 it('requires a positively inactive native unit and empty cgroup to resume after both original processes exited', () => {
   mountFixture(); const fence = checkGuardianStopFence(group, guardian, backend);
   const inactive = { Id: unit, LoadState: 'loaded', ActiveState: 'inactive', MainPID: '0', ControlGroup: group };
-  expect(() => verifyStoppedGuardian(unit, fence, { ...inactive, MainPID: '12345' })).toThrow(/not verifiably stopped/);
-  expect(() => verifyStoppedGuardian(unit, fence, inactive)).toThrow(/process/);
-  domain(root, []); expect(() => verifyStoppedGuardian(unit, fence, inactive)).not.toThrow();
-  expect(() => verifyStoppedGuardian(unit, undefined, inactive)).not.toThrow();
-  expect(() => verifyStoppedGuardian(unit, undefined, { ...inactive, ControlGroup: '' })).not.toThrow();
-  expect(() => verifyStoppedGuardian(unit, undefined, { ...inactive, ControlGroup: '/system.slice/foreign.service' })).toThrow();
-  expect(() => verifyStoppedGuardian(unit, undefined, { ...inactive, MainPID: '777', ControlGroup: '' })).toThrow();
+  expect(() => verifyStoppedServiceGroup(unit, fence, { ...inactive, MainPID: '12345' })).toThrow(/not verifiably stopped/);
+  expect(() => verifyStoppedServiceGroup(unit, fence, inactive)).toThrow(/process/);
+  domain(root, []); expect(() => verifyStoppedServiceGroup(unit, fence, inactive)).not.toThrow();
+  expect(() => verifyStoppedServiceGroup(unit, undefined, inactive)).not.toThrow();
+  expect(() => verifyStoppedServiceGroup(unit, undefined, { ...inactive, ControlGroup: '' })).not.toThrow();
+  expect(() => verifyStoppedServiceGroup(unit, undefined, { ...inactive, ControlGroup: '/system.slice/foreign.service' })).toThrow();
+  expect(() => verifyStoppedServiceGroup(unit, undefined, { ...inactive, MainPID: '777', ControlGroup: '' })).toThrow();
 });

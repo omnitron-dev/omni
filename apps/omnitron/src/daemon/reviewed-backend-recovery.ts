@@ -14,6 +14,7 @@ import { describeError } from '../shared/describe-error.js';
 import type { InfrastructureHandoffState } from '../infrastructure/infrastructure.service.js';
 import { RuntimeInstallation, type ColdRecoveryDecision, type RuntimeActivation, type RuntimeSelection } from './runtime-installation.js';
 import { assertCleanManagedShutdown, withOwnerBootFence } from './owner-reconciliation.js';
+import { readColdUserServices, verifyColdUserServicesStopped } from './user-service-recovery.js';
 import { BackendRecoveryJournal, type BackendRecoveryRecord } from './backend-recovery-journal.js';
 import { RecoveryBusyError } from './recovery-state.js';
 import { readBackendBootRecord, checkpointInstanceHome, type BackendBootRecord } from './backend-handoff-types.js';
@@ -131,11 +132,11 @@ async function originalActivation(file: string, home: string) {
 }
 
 /** Inspect durable evidence only. Even a current certificate is never permission to start a writer. */
-export async function inspectHeldBackendRecovery(installation: RuntimeInstallation) {
-  return (await readHeldBackendRecovery(installation)).report;
+export async function inspectHeldBackendRecovery(installation: RuntimeInstallation, options: { forColdReview?: boolean } = {}) {
+  return (await readHeldBackendRecovery(installation, options)).report;
 }
 
-async function readHeldBackendRecovery(installation: RuntimeInstallation) {
+async function readHeldBackendRecovery(installation: RuntimeInstallation, options: { forColdReview?: boolean } = {}) {
   const { readSupervisorTransition, supervisorTransitionIntentDigest } = await import('./supervisor-transition.js');
   const activation = installation.activation();
   const hold = activation?.reviewedRecovery;
@@ -181,10 +182,18 @@ async function readHeldBackendRecovery(installation: RuntimeInstallation) {
     const observedAt = new Date().toISOString();
     const writerPidState = writerPid === null ? null : readProcessLifetime(writerPid).state;
     const recoveryReceiptSha256 = receipt ? digest(receipt) : null;
-    const currentStateReview = writerMatches && environmentMatches && durableGrantMatches && registryMatches &&
+    let userServices;
+    if (options.forColdReview) {
+      const managed = await readManagedRuntime(installation.home);
+      if (!managed || !same(managed, plan.after)) throw Error('The managed instance differs from the reviewed guardian transition');
+      userServices = await readColdUserServices(managed, plan);
+    }
+    const nativeVerified = process.platform !== 'linux' || plan.after.scope !== 'user' || !!userServices;
+    const currentStateReview = nativeVerified && writerMatches && environmentMatches && durableGrantMatches && registryMatches &&
       receipt && writerPidState === 'dead'
       ? digest({ instance: installation.home, intent: hold.planSha256, original: original.sha256, admitted: admitted.sha256,
-        selection: fence.selection, authority: owner, recoveryReceiptSha256, registryDigest, lifecycleDigest })
+        selection: fence.selection, authority: owner, recoveryReceiptSha256, registryDigest, lifecycleDigest,
+        ...(userServices && { userServiceBinding: userServices.binding }) })
       : null;
     const result = {
       observedAt, planId: plan.id, originalCheckpointSha256: original.sha256, admittedCheckpointSha256: admitted.sha256,
@@ -193,6 +202,7 @@ async function readHeldBackendRecovery(installation: RuntimeInstallation) {
       certificate: receipt?.status ?? 'missing', certificateAt: receipt?.at ?? null,
       previousCertifiedAt: receipt?.status === 'invalid' ? receipt.previousCertifiedAt ?? null : null,
       recoveryReceiptSha256, currentStateReview, lifecycleDigest,
+      ...(userServices && { userServiceBinding: userServices.binding }),
       writerMatches, writerPid, writerPidState, environmentMatches,
       projectState: receipt?.status === 'ready' && writerMatches && environmentMatches && durableGrantMatches && registryMatches
         ? 'certified' as const : 'unconfirmed' as const,
@@ -205,7 +215,7 @@ async function readHeldBackendRecovery(installation: RuntimeInstallation) {
         (await checkpoint(activation.checkpoint)).sha256 !== original.sha256 || (await checkpoint(hold.checkpoint)).sha256 !== admitted.sha256 ||
         !same(await readSupervisorTransition(hold.planFile), plan))
       throw Error('Recovery evidence changed during inspection');
-    return { report: result, activation, fence, original, admitted, receipt, plan, owner, registryFile };
+    return { report: result, activation, fence, original, admitted, receipt, plan, owner, registryFile, userServices };
   } finally { await journal.close(); }
 }
 
@@ -218,15 +228,16 @@ export async function acceptColdBackendRecovery(installation: RuntimeInstallatio
     const config = await readManagedRuntime(installation.home);
     if (!config) throw Error('Cold recovery requires the existing managed instance');
     return withOwnerBootFence(config, async () => {
-      const facts = await readHeldBackendRecovery(installation);
+      const facts = await readHeldBackendRecovery(installation, { forColdReview: true });
       const { report, fence, plan, activation, receipt, original, admitted, owner, registryFile } = facts;
       if (report.currentStateReview !== review || !report.writerPid || !receipt || !same(config, plan.after))
         throw Error('Current-state review differs from the recorded activation, receipt, managed instance or catalogue');
       await assertCleanManagedShutdown(config, { pid: fence.owner.pid, lifetime: fence.ownerLifetime },
-        [plan.guardianPid, original.record.previousPid, report.writerPid]);
-      const observed = await readHeldBackendRecovery(installation);
+        [plan.guardianPid, original.record.previousPid, report.writerPid], undefined, facts.userServices);
+      const observed = await readHeldBackendRecovery(installation, { forColdReview: true });
       if (observed.report.currentStateReview !== review || !same(await readManagedRuntime(installation.home), config))
         throw Error('Current-state evidence changed before cold recovery');
+      if (observed.userServices) verifyColdUserServicesStopped(observed.userServices);
       const decision: ColdRecoveryDecision = { review, planId: plan.id, acceptedAt: new Date().toISOString(),
         epoch: report.admittedEpoch, previousCertifiedAt: receipt.status === 'ready' ? receipt.at : receipt.previousCertifiedAt ?? null,
         receiptAt: receipt.at, historicalState: 'unverified', source: 'current-local-registration-and-lifecycle' };
@@ -446,9 +457,10 @@ export async function recoverReviewedBackend(config: ManagedRuntime, input: { pl
       const confirm = async () => {
         // The newly admitted controller legitimately replaces the recovery
         // certificate. Its new receipt must be proven, not compared to the old writer's bytes.
-        const until = Date.now() + 15_000;
+        const certificateDeadline = Date.now() + 15_000;
+        let ownerDeadline: number | undefined;
         for (;;) {
-          await assertRestoredCertificate(config.directory, fence, boot, result.pid, artifact.entry, until);
+          await assertRestoredCertificate(config.directory, fence, boot, result.pid, artifact.entry, ownerDeadline ?? certificateDeadline);
           await checkStatic(fence, false);
           try {
             await checkOwner(fence, config.directory, { ...fence, controller: ticket!.to, pending: ticket! });
@@ -456,8 +468,13 @@ export async function recoverReviewedBackend(config: ManagedRuntime, input: { pl
           } catch (error) {
             // A live backend can be processing ordinary owner operations already.
             // Re-read its certificate and every fence before accepting a quiet sample.
-            if (!(error instanceof RecoveryBusyError) || Date.now() >= until) throw error;
-            await delay(Math.min(250, until - Date.now()));
+            if (!(error instanceof RecoveryBusyError)) throw error;
+            // Certificate publication and the first full integrity check can consume
+            // the entire certificate window before the owner is sampled for the first time.
+            ownerDeadline ??= Date.now() + 15_000;
+            const remaining = ownerDeadline - Date.now();
+            if (remaining <= 0) throw error;
+            await delay(Math.min(250, remaining));
           }
         }
         const fresh = await readSupervisorTransition(input.plan);

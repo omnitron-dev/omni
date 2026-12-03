@@ -17,11 +17,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { prepareRecoveryTopology, managedReviewedRecovery } from './managed-reviewed-recovery.mjs';
+import { prepareRecoveryTopology, managedReviewedRecovery, qualifyColdUserRecovery } from './managed-reviewed-recovery.mjs';
 
 assert.ok(['darwin', 'linux'].includes(process.platform), 'This fixture requires native service supervision');
 const linux = process.platform === 'linux';
-if (linux) assert.equal(process.getuid(), 0, 'Linux fixture needs an isolated system service, independent of SSH login');
+const systemdUser = process.argv.includes('--systemd-user');
+if (systemdUser) assert.ok(linux && process.getuid() !== 0 && process.argv.includes('--writer-exit'),
+  'Use a separate non-root user manager for the admitted-writer exit scenario');
+else if (linux) assert.equal(process.getuid(), 0, 'Linux system fixture needs an isolated system service');
 const preparation = preparationOption(process.argv.slice(2));
 const masterFixture = await readMasterFixture(process.argv.slice(2), process.env);
 let dist = path.resolve(process.argv[2]);
@@ -108,14 +111,14 @@ const assertActive = () => { if (interrupted) throw new Error('Private native fi
 const run = (...args) => { assertActive(); return execute(...args); };
 const native = (args, cleanup = false) => {
   if (!cleanup) assertActive();
-  return execute(linux ? 'systemctl' : '/bin/launchctl', args, { timeout: 45_000, maxBuffer: 1024 * 1024 });
+  return execute(linux ? 'systemctl' : '/bin/launchctl', systemdUser ? ['--user', ...args] : args, { timeout: 45_000, maxBuffer: 1024 * 1024 });
 };
 const domain = `gui/${process.getuid()}`;
 const { httpPort: port, ports: [tcpPort, counterPort], release } = await reserveDaemonPorts(masterFixture ? 1 : 2, masterFixture?.requestedPorts);
 const readiness = { intervalMs: 1000, timeoutMs: 1000, probes: [
   { name: 'counter HTTP', type: 'http', url: `http://127.0.0.1:${counterPort}/health`, expect: { fixture: id, ready: true } },
 ] };
-const config = { protocol: 1, instanceHome: instance, directory: execution, scope: linux ? 'system' : 'user', cwd: root,
+const config = { protocol: 1, instanceHome: instance, directory: execution, scope: linux && !systemdUser ? 'system' : 'user', cwd: root,
   environment: { OMNITRON_HOME: instance, OMNITRON_NO_INFRA: '1', OMNITRON_NO_WATCH: applicationSdk ? '0' : '1', PATH: process.env.PATH,
     TMPDIR: applicationTemporary,
     ...(writerExit && { NODE_OPTIONS: '--require=' + path.join(root, 'writer-exit.cjs') }),
@@ -260,7 +263,8 @@ if (process.argv[2] === '--backend-handoff' && path.dirname(target) === ${JSON.s
     }
     const definitions = [];
     for (const mode of ['owner', 'backend']) {
-      const systemUnitDir = managementDist ? '/etc/systemd/system' : '/run/systemd/system';
+      const systemUnitDir = systemdUser ? path.join(os.homedir(), '.config/systemd/user') :
+        managementDist ? '/etc/systemd/system' : '/run/systemd/system';
       const file = linux ? path.join(systemUnitDir, config[mode].unit) : path.join(root, `${mode}.plist`);
       const render = linux ? renderSystemdUnit : renderLaunchdPlist;
       const serviceArtifact = mode === 'owner' ? artifact : initialGuardian;
@@ -268,12 +272,12 @@ if (process.argv[2] === '--backend-handoff' && path.dirname(target) === ${JSON.s
         entryPath: path.join(serviceArtifact.directory, 'daemon/managed-entry.js'), args: [mode], label: config[mode].label,
         nodeArgs: [],
         restart: mode === 'backend', ...(localSyncRoundtrip && mode === 'owner' && { forceKill: false }), workdir: path.dirname(serviceArtifact.directory), path: process.env.PATH,
-        identity: linux ? { user: 'root', home: os.homedir() } : undefined,
+        identity: config.scope === 'system' ? { user: 'root', home: os.homedir() } : undefined,
         environment: { OMNITRON_HOME: instance, TMPDIR: applicationTemporary }, stderrLog: path.join(root, `${mode}.log`) });
       definitions.push({ mode, file, job: linux ? config[mode].unit : `${domain}/${config[mode].label}`, contents });
     }
     await createFixtureUnitFiles(definitions, units, unit =>
-      run(linux ? 'systemd-analyze' : '/usr/bin/plutil', linux ? ['verify', unit.file] : ['-lint', unit.file]));
+      run(linux ? 'systemd-analyze' : '/usr/bin/plutil', linux ? [...(systemdUser ? ['--user'] : []), 'verify', unit.file] : ['-lint', unit.file]));
   })();
   await unitSetupPromise;
   assertActive();
@@ -420,6 +424,16 @@ if (process.argv[2] === '--backend-handoff' && path.dirname(target) === ${JSON.s
     clearInterval(sampler);
     while (inFlight) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(failures, 0, 'Reviewed recovery interrupted application HTTP or owner RPC');
+    if (systemdUser) {
+      await assertFixtureUnitFilesOwned(units);
+      const cold = await qualifyColdUserRecovery({ managementDist, root, run, units, native, until, probe, status,
+        startCounter: async () => {
+          const connection = createDaemonClient(socket, 30_000);
+          try { await connection.startApp({ name: 'counter' }); } finally { await connection.disconnect(); }
+        }, initialBackend, fault: result });
+      ownerRoundtripPids.add(cold.ownerPid); ownerRoundtripPids.add(cold.backendPid); ownerRoundtripPids.add(cold.applicationPid);
+      mark({ stage: 'user-domain-cold-recovery', ...cold });
+    }
     const verifiedLogs = result.outcome === 'unconfirmed' ? null :
       await verifyFixtureLogs({ root, instance, runtime: initialBackend.runtimeRoot, fixtureId: id, until });
     assertHistoryPreserved('reviewed-recovery');

@@ -24,7 +24,11 @@ import { prepareReviewedBackendRecovery, checkReviewedBackendRecovery, inspectHe
 
 const fake = vi.hoisted(() => ({ config: undefined as ManagedRuntime | undefined, artifact: undefined as BackendArtifact | undefined,
   snapshot: vi.fn(), prepare: vi.fn(), cancel: vi.fn(), launch: vi.fn(), daemon: vi.fn(), proof: vi.fn(), candidate: vi.fn(),
-  children: [] as ChildProcess[], native: vi.fn(), certificate: vi.fn(), verifyEntry: vi.fn(), unchanged: vi.fn(), shutdown: vi.fn() }));
+  children: [] as ChildProcess[], native: vi.fn(), certificate: vi.fn(), verifyEntry: vi.fn(), unchanged: vi.fn(), shutdown: vi.fn(),
+  userServices: vi.fn(), stoppedGroups: vi.fn() }));
+vi.mock('../../src/daemon/user-service-recovery.js', () => ({
+  readColdUserServices: fake.userServices, verifyColdUserServicesStopped: fake.stoppedGroups,
+}));
 vi.mock('../../src/daemon/owner-reconciliation.js', async original => ({
   ...await original<typeof import('../../src/daemon/owner-reconciliation.js')>(), assertCleanManagedShutdown: fake.shutdown,
 }));
@@ -61,6 +65,7 @@ const instances: RuntimeInstallation[] = [];
 const stores: DaemonStateStore[] = [];
 beforeEach(() => {
   vi.resetAllMocks(); fake.native.mockReturnValue({ state: 'dead' }); fake.certificate.mockImplementation(async record => record);
+  fake.userServices.mockResolvedValue({ binding: 'c'.repeat(64), services: [] });
   // This fixture substitutes artifact verification, including reuse of its proof.
   // runtime-installation.test.ts exercises the real sealed bytes and private proof.
   fake.unchanged.mockImplementation(async artifact => { expect(artifact).toBe(fake.artifact); });
@@ -358,7 +363,7 @@ it('preserves a committed grant after its writer exits with an invalidated SQLit
   } finally { await receipt.close(); }
   expect(f.handoff.status()).toMatchObject({ phase: 'active', controller: derived.state.ticket.to, pending: derived.state.ticket });
   expect(f.instance.selection()).toEqual(f.fence.selection);
-  const facts = await inspectHeldBackendRecovery(f.instance);
+  const facts = await inspectHeldBackendRecovery(f.instance, { forColdReview: true });
   expect(facts).toMatchObject({ admittedEpoch: derived.state.ticket.to.epoch, durableGrantMatches: true,
     registryMatches: true, writerMatches: true, environmentMatches: true, writerPid: fake.children[0]!.pid,
     certificate: 'invalid', projectState: 'unconfirmed', invalidation: { reason: 'loadProjectConfig' } });
@@ -402,9 +407,12 @@ it('archives the admitted evidence exactly once before allowing a cold start fro
   journal.invalidate('loadProjectConfig');
   const receipt = journal.read();
   try {
-    const report = await inspectHeldBackendRecovery(f.instance);
+    const report = await inspectHeldBackendRecovery(f.instance, { forColdReview: true });
     const review = report.currentStateReview!;
     expect(review).toBeTruthy();
+    fake.userServices.mockResolvedValueOnce({ binding: 'b'.repeat(64), services: [] });
+    await expect(acceptColdBackendRecovery(f.instance, review)).rejects.toThrow('Current-state review differs');
+    expect(f.instance.activation()).toEqual(held);
     const decision = await acceptColdBackendRecovery(f.instance, review);
     expect(decision).toMatchObject({ review, epoch: report.admittedEpoch, historicalState: 'unverified' });
     expect(f.instance.activation()).toBeNull();
@@ -428,6 +436,36 @@ it('does not treat a different owner or foreign controller as a reviewable basel
   const ticket = await f.handoff.prepare(f.handoff.status().controller, 'foreign'); await f.handoff.commit(ticket);
   await expect(prepareReviewedBackendRecovery(f.checkpoint, f.home)).rejects.toThrow('original activation candidate grant');
   expect(fake.prepare).not.toHaveBeenCalled(); expect(fake.children).toHaveLength(0);
+});
+
+it.each([false, true])('waits for a quiet owner after a slow first certified observation, persistent activity=%s', async persistent => {
+  const f = await fixture();
+  const snapshot = fake.snapshot.getMockImplementation()!;
+  const clock = Date.now.bind(Date);
+  let elapsed = 0, restoredReads = 0;
+  const now = vi.spyOn(Date, 'now').mockImplementation(() => clock() + elapsed);
+  try {
+    fake.snapshot.mockImplementation(async () => {
+      const current = await snapshot();
+      if (current.status.controller.epoch > f.fence.controller.epoch) {
+        restoredReads++;
+        if (restoredReads === 2 || (persistent && restoredReads > 2)) {
+          elapsed += 16_000;
+          current.status.inFlight = 1;
+        }
+      }
+      return current;
+    });
+    if (persistent) {
+      await expect(f.invoke()).rejects.toThrow('operations in flight');
+      expect(f.instance.activation()?.reviewedRecovery?.phase).toBe('unconfirmed');
+    } else {
+      await expect(f.invoke()).resolves.toMatchObject({ epoch: f.fence.controller.epoch + 1 });
+      expect(f.instance.activation()).toBeNull();
+    }
+    expect(fake.prepare).toHaveBeenCalledOnce();
+    expect(fake.children).toHaveLength(1);
+  } finally { now.mockRestore(); }
 });
 
 it.each(['watch configuration', 'project configuration'])('still rejects genuine %s drift despite independent certificate property order', async variant => {

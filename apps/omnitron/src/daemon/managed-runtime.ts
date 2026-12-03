@@ -6,7 +6,7 @@ import { OMNITRON_HOME } from '../config/defaults.js';
 import { readPrivateRecord } from './execution-journal.js';
 import type { ServiceScope } from '../shared/dto/runtime-update.js';
 import { checkGuardianStopEffects, guardianStopProperties } from './system-guardian-unit.js';
-import { checkGuardianStopFence, guardianControlGroup, prepareGuardianFence, verifyStoppedGuardian, type GuardianStopFence } from './system-guardian-cgroup.js';
+import { checkGuardianStopFence, guardianControlGroup, prepareGuardianFence, verifyStoppedServiceGroup, type GuardianStopFence } from './system-guardian-cgroup.js';
 import { readHostBootIdentity, isStableHostBootIdentity, provesDifferentHostBoot } from '@omnitron-dev/common/process-identity';
 
 export interface ManagedRuntime {
@@ -97,7 +97,7 @@ export async function verifyManagedIsolation(config: ManagedRuntime, ownerPid: n
   if (backendPid === process.pid && process.ppid !== guardianPid) throw new Error('The backend was not launched by its OS-supervised guardian');
 }
 
-export async function managedSystemdProperties(config: ManagedRuntime, unit: string, properties: readonly string[]): Promise<Record<string, string>> {
+export async function managedSystemdProperties(config: Pick<ManagedRuntime, 'scope'>, unit: string, properties: readonly string[]): Promise<Record<string, string>> {
   const output = await native('systemctl', [...(config.scope === 'user' ? ['--user'] : []), 'show', '--all', unit,
     '--property=' + properties.join(',')]);
   return Object.fromEntries(output.trim().split('\n').map(line => {
@@ -123,7 +123,7 @@ export async function managedGuardianStopFence(
 
 export async function assertGuardianStopped(config: ManagedRuntime, fence?: GuardianStopFence): Promise<void> {
   const facts = await managedSystemdProperties(config, config.backend.unit, ['Id', 'LoadState', 'ActiveState', 'MainPID', 'ControlGroup']);
-  verifyStoppedGuardian(config.backend.unit, fence, facts);
+  verifyStoppedServiceGroup(config.backend.unit, fence, facts);
 }
 
 export async function hostBootIdentity(): Promise<string> {

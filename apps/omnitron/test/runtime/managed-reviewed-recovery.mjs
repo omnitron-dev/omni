@@ -219,3 +219,43 @@ process.exit(55);
       historicalExecutionDelta: 'unknown', oldAutomaticRecoveryRefused: true, repeatedApplyPreservedBackend: true };
   } finally { await Promise.all([client.disconnect(), pool?.close(), control?.close()]); }
 }
+
+/** Run after continuous availability sampling ends and before disposing of the private native units. */
+export async function qualifyColdUserRecovery({ managementDist, root, run, units, native, until, probe, status,
+  startCounter, initialBackend, fault }) {
+  const command = (...args) => run(path.resolve(managementDist, '../../../node'),
+    [path.join(managementDist, 'cli/omnitron.js'), '--json', 'backend', 'recover', '--current-state', ...args],
+    { cwd: root, env: process.env, timeout: 120_000, maxBuffer: 1024 * 1024 });
+  const receipt = async (...args) => JSON.parse((await command(...args)).stdout).data;
+  assert.equal(fault.outcome, 'unconfirmed');
+  const live = await receipt('--check');
+  assert.match(live.userServiceBinding, /^[0-9a-f]{64}$/);
+  assert.equal(live.admittedEpoch, fault.epoch);
+  assert.match(live.currentStateReview, /^[0-9a-f]{64}$/);
+  await assert.rejects(command('--review', live.currentStateReview), error =>
+    error.code === 1 && /normal shutdown|verifiably stopped/.test(error.stderr));
+  assert.equal((await probe()).pid, fault.applicationPid);
+
+  for (const unit of units.toReversed()) await native(['stop', unit.job]);
+  const stopped = await receipt('--check');
+  assert.equal(stopped.userServiceBinding, live.userServiceBinding);
+  assert.equal(stopped.currentStateReview, live.currentStateReview);
+  const decision = await receipt('--review', live.currentStateReview);
+  assert.equal(decision.historicalState, 'unverified');
+  assert.equal(decision.epoch, fault.epoch);
+  assert.deepEqual(await receipt('--review', live.currentStateReview), decision);
+
+  for (const unit of units) await native(['start', unit.job]);
+  const resumed = await until(status, 'The previous selected backend did not resume after cold acceptance');
+  assert.equal(resumed.build.commit, initialBackend.build.commit);
+  assert.notEqual(resumed.execution.owner.pid, fault.ownerPid);
+  const alreadyRunning = await probe().catch(() => undefined);
+  if (alreadyRunning?.parent !== resumed.execution.owner.pid) await startCounter();
+  const counter = await until(async () => {
+    const observed = await probe();
+    return observed.parent === resumed.execution.owner.pid && observed;
+  }, 'The recovered owner did not serve the application');
+  assert.notEqual(counter.pid, fault.applicationPid);
+  return { review: decision.review, binding: live.userServiceBinding, epoch: decision.epoch,
+    backendPid: resumed.pid, ownerPid: resumed.execution.owner.pid, applicationPid: counter.pid };
+}

@@ -909,6 +909,12 @@ omnitron --json backend recover --current-state --check
 
 The preview returns `currentStateReview` only when the admitted writer has
 exited and the persisted grant, catalogue, checkpoints and writer agree.
+For Linux user services it also returns a `userServiceBinding`. Run the check
+as the installation account while the services are online. The binding
+identifies that account's user manager, both unit definitions and their cgroups.
+Once both services stop, the same binding and digest must still match. Omnitron
+checks the retained cgroup paths for surviving processes even when systemd has
+cleared the units' `ControlGroup` properties.
 Review the current declarations, data volumes, release pins and any pending
 application operations before scheduling a cold restart. During that window,
 stop the managed services normally. Use the preview's exact digest once the

@@ -166,13 +166,13 @@ export function checkGuardianStopFence(
 }
 
 /** systemd may remove the cgroup after stopping the unit. Never confuse another MainPID with an empty job. */
-export function verifyStoppedGuardian(unit: string, fence: GuardianStopFence | undefined, facts: Record<string, string>): void {
+export function verifyStoppedServiceGroup(unit: string, fence: Pick<GuardianStopFence, 'group'> | undefined, facts: Record<string, string>): void {
   const group = fence?.group ?? facts['ControlGroup'];
   if (facts['Id'] !== unit || facts['LoadState'] !== 'loaded' || facts['ActiveState'] !== 'inactive' ||
       facts['MainPID'] !== '0' || group === undefined ||
       (facts['ControlGroup'] !== '' && facts['ControlGroup'] !== group) ||
       (group !== '' && (!path.isAbsolute(group) || path.normalize(group) !== group || path.basename(group) !== unit))) {
-    throw Error('The previous guardian unit is not verifiably stopped; reconcile the native job');
+    throw Error('The managed unit is not verifiably stopped; reconcile the native job');
   }
   requireUnifiedHierarchy();
   // A pre-fence journal can resume without signalling anything when systemd

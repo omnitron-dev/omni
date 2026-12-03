@@ -143,6 +143,17 @@ jobs:
             "$RUNNER_TEMP/omnitron-handoff-$PREVIOUS/packages/0/dist" \
             "$RUNNER_TEMP/source-$CANDIDATE" \
             "--application-dist=$RUNNER_TEMP/source-$CANDIDATE/apps/omnitron/dist"
+      - name: Recover an exited writer through two private systemd user services
+        run: |
+          uid="$(id -u)"
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+          install -d -m 0700 "$HOME/.config/systemd/user"
+          systemctl --user show-environment > /dev/null
+          node apps/omnitron/test/runtime/managed-backend.mjs \
+            "$RUNNER_TEMP/omnitron-handoff-$PREVIOUS/packages/0/dist" \
+            "$RUNNER_TEMP/omnitron-handoff-$CANDIDATE/packages/0/dist" \
+            --systemd-user --reviewed-recovery --writer-exit
       - name: Recover, update and roll back while a supervised application serves requests
         run: |
           stage=/opt/omnitron-handoff-qualification

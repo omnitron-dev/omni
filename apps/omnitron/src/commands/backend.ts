@@ -310,7 +310,7 @@ export async function backendRecoverCommand(file?: string, options: { currentSta
       try {
         const { inspectHeldBackendRecovery, acceptColdBackendRecovery } = await import('../daemon/reviewed-backend-recovery.js');
         if (options.check) {
-          const state = await inspectHeldBackendRecovery(installation);
+          const state = await inspectHeldBackendRecovery(installation, { forColdReview: true });
           if (!state.currentStateReview) throw Error('A current-state review requires the admitted grant, matching catalogue and a provably dead backend');
           if (!emitJson(state)) emitInfo(`Current-state review ${state.currentStateReview}; controller epoch ${state.admittedEpoch}. Applying requires a clean, stopped owner and guardian. The historical interval remains unverified.`);
         } else {

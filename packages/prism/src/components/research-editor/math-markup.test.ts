@@ -1,6 +1,15 @@
 // @vitest-environment jsdom
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import purify from 'dompurify';
 import { sanitizeMathMarkup } from './math-markup.js';
+
+it('returns empty markup when the sanitizer cannot parse a fragment', () => {
+  const sanitizer: { sanitize(value: string, options: { RETURN_DOM_FRAGMENT: true }): DocumentFragment | null } = purify;
+  using empty = vi.spyOn(sanitizer, 'sanitize').mockReturnValueOnce(null);
+  expect(sanitizeMathMarkup('<span>1 + 1</span>')).toBe('');
+  expect(empty).toHaveBeenCalledOnce();
+});
+
 it('preserves editable input and local SVG icons while rejecting executable and external markup', () => {
   const host = document.createElement('div');
   host.innerHTML = sanitizeMathMarkup(

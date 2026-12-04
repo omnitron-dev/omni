@@ -56,6 +56,7 @@ export function sanitizeMathMarkup(html: string): string {
     FORBID_TAGS: ['style', 'link', 'iframe', 'object', 'embed', 'img', 'image', 'foreignObject'],
     RETURN_DOM_FRAGMENT: true,
   });
+  if (!fragment) return '';
   for (const element of fragment.querySelectorAll('*')) {
     for (const attribute of Array.from(element.attributes)) {
       if (

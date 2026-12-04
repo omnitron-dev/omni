@@ -1,9 +1,16 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import purify from 'dompurify';
 import { diagramImage, diagramLabelPolicy } from './diagram-image.js';
 
 describe('isolated SVG diagrams', () => {
+  it('reports an invalid diagram when the sanitizer cannot parse a fragment', () => {
+    const sanitizer: { sanitize(value: string, options: { RETURN_DOM_FRAGMENT: true }): DocumentFragment | null } = purify;
+    using empty = vi.spyOn(sanitizer, 'sanitize').mockReturnValueOnce(null);
+    expect(() => diagramImage('<svg viewBox="0 0 16 16"/>', purify)).toThrow('invalid_diagram_svg');
+    expect(empty).toHaveBeenCalledOnce();
+  });
+
   it('preserves the layout styles that place labels inside nodes', () => {
     const image = diagramImage(
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><style>.label text { text-anchor: middle; }</style><g class="label"><text x="100" style="font-size:16px">Evidence</text></g></svg>',

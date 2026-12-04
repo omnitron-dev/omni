@@ -82,7 +82,7 @@ export function diagramImage(source: string, purify: DOMPurify) {
     FORBID_ATTR: ['href', 'xlink:href'],
     RETURN_DOM_FRAGMENT: true,
   });
-  const svg = fragment.querySelector('svg');
+  const svg = fragment?.querySelector('svg');
   if (!svg || svg.namespaceURI !== svgNamespace || !svg.getAttribute('viewBox')) throw new Error('invalid_diagram_svg');
   for (const label of svg.querySelectorAll('foreignObject')) sanitizeLabel(label);
   const title = svg.querySelector('title')?.textContent?.trim();

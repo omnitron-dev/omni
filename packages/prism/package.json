@@ -270,7 +270,7 @@
     "clsx": "^2.1.1",
     "commander": "^15.1.0",
     "dayjs": "^1.11.23",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.1",
     "framer-motion": "^14.13.0",
     "immer": "^11.2.10",
     "katex": "^0.19.1",

@@ -85,15 +85,23 @@ function mountsMatch(volumes: ResolvedContainer['volumes'], mounts: Native[], ru
 
 /** Compare enforced settings, including image defaults. A historical label is not evidence of drift. */
 export function existingContainerMismatch(desired: ResolvedContainer, native: Native, image: Native): string | null {
+  return configurationMismatch(desired, native, image) ?? healthMismatch(desired, native, image);
+}
+
+function healthMismatch(desired: ResolvedContainer, native: Native, image: Native): string | null {
+  const health = native['State']?.Health;
+  const imageProbe = image['Config']?.Healthcheck;
+  const requiresHealth = health || desired.healthCheck || (imageProbe && imageProbe.Test?.[0] !== 'NONE');
+  return requiresHealth && health?.Status !== 'healthy' ? 'native health is not ready' : null;
+}
+
+function configurationMismatch(desired: ResolvedContainer, native: Native, image: Native): string | null {
   const config = native['Config'], runtime = native['HostConfig'];
   if (!config || !runtime || !image['Config'] || image['Id'] !== native['Image']) return 'native configuration is incomplete';
   if (!/^sha256:[a-f0-9]{64}$/.test(image['Id'] ?? '')) return 'native image identity is unavailable';
   if (!/^[a-f0-9]{64}$/.test(native['Id'] ?? '') || native['Name'] !== '/' + desired.name) return 'native container identity differs';
   if (typeof native['State']?.StartedAt !== 'string' || !Number.isFinite(Date.parse(native['State'].StartedAt))) return 'native restart generation is unavailable';
   if (native['State']?.Status !== 'running' || native['State']?.Running !== true) return 'container is not running';
-  if (native['State']?.Health && native['State'].Health.Status !== 'healthy') return 'native health is not ready';
-  if ((desired.healthCheck || (image['Config'].Healthcheck && image['Config'].Healthcheck.Test?.[0] !== 'NONE')) && native['State']?.Health?.Status !== 'healthy')
-    return 'native health is not ready';
   if (config['Image'] !== desired.image) return 'image reference differs';
   if ((config.User ?? '') !== (image['Config'].User ?? '') || (config.WorkingDir ?? '') !== (image['Config'].WorkingDir ?? '') ||
       (config.StopSignal ?? '') !== (image['Config'].StopSignal ?? '') || config.Tty === true || config.OpenStdin === true ||
@@ -238,12 +246,14 @@ export function preservationFailure(summary: string, observed: ExistingInfrastru
 
 /** Project the receipt and service states from a single complete Docker observation. */
 export async function inspectExistingInfrastructure(desired: readonly ResolvedContainer[], probes = existingContainerProbes,
-  scope?: { project: string; stack: string }): Promise<{ review: ExistingInfrastructureReview; state: InfrastructureState }> {
+  scope?: { project: string; stack: string }): Promise<{ review: ExistingInfrastructureReview; state: InfrastructureState;
+    verifiedContainers?: Array<{ name: string; id: string }> }> {
   const review: ExistingInfrastructureReview = { protocol: 1, mode: 'preserve', digest: null, checks: [], containers: [] };
   const state: InfrastructureState = { ready: false, lastReconciled: new Date().toISOString(),
     services: Object.fromEntries(desired.map(({ name, image }) => [name, {
       name, image, status: 'unknown', error: 'Native infrastructure has not been verified',
     } satisfies ContainerState])) };
+  const verifiedContainers: Array<{ name: string; id: string }> = [];
   try {
     if (new Set(desired.map(c => c.name)).size !== desired.length) throw Error('Duplicate infrastructure declaration');
     const project = scope?.project ?? desired[0]?.labels['omnitron.project'], stack = scope?.stack ?? desired[0]?.labels['omnitron.stack'];
@@ -270,8 +280,15 @@ export async function inspectExistingInfrastructure(desired: readonly ResolvedCo
       const candidate = candidates.length === 1 ? candidates[0] : undefined;
       const native = candidate && inventory.some(item => item.name === declaration.name && item.id === candidate['Id'])
         ? candidate : undefined;
-      const mismatch = native ? existingContainerMismatch(declaration, native, await probes.image(declaration.image))
-        : 'native container is missing, replaced or ambiguous';
+      let mismatch: string | null = 'native container is missing, replaced or ambiguous';
+      if (native) {
+        const image = await probes.image(declaration.image);
+        mismatch = configurationMismatch(declaration, native, image);
+        if (!mismatch) {
+          mismatch = healthMismatch(declaration, native, image);
+          verifiedContainers.push({ name: declaration.name, id: native['Id'] });
+        }
+      }
       review.checks.push({ code: mismatch ? 'infrastructure.preservation-blocked' : 'infrastructure.preserved', resource: declaration.name,
         state: mismatch?.includes('cannot be proved') ? 'unknown' : mismatch ? 'blocked' : 'pass', message: mismatch ? `Cannot preserve: ${mismatch}.` : 'Existing native identity and specification verified; no infrastructure changes permitted.' });
       if (mismatch) {
@@ -292,8 +309,9 @@ export async function inspectExistingInfrastructure(desired: readonly ResolvedCo
       ...(review.retainedIngress ? [review.retainedIngress] : []),
     ]);
   } catch {
+    verifiedContainers.length = 0;
     review.checks.push({ code: 'infrastructure.preservation-unknown', resource: 'Infrastructure', state: 'unknown', message: 'Complete native infrastructure identity and specification could not be verified.' });
   }
   state.ready = review.digest !== null;
-  return { review, state };
+  return { review, state, ...(verifiedContainers.length && verifiedContainers.length === desired.length ? { verifiedContainers } : {}) };
 }

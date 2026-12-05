@@ -14,13 +14,13 @@ import { recoveryState } from '../../src/daemon/recovery-state.js';
 import * as runtime from '../../src/infrastructure/container-runtime.js';
 import type { ExistingInfrastructureReview } from '../../src/shared/dto/project.js';
 
-const native = vi.hoisted(() => ({ review: vi.fn() }));
+const native = vi.hoisted(() => ({ review: vi.fn(), verifiedContainers: vi.fn(), services: vi.fn() }));
 vi.mock('../../src/infrastructure/existing-containers.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../src/infrastructure/existing-containers.js')>(),
   reviewExistingContainers: native.review,
   inspectExistingInfrastructure: async (...args: unknown[]) => {
     const review = await native.review(...args);
-    return { review, state: { ready: review.digest !== null, services: {} } };
+    return { review, state: { ready: review.digest !== null, services: native.services() }, verifiedContainers: native.verifiedContainers() };
   },
 }));
 const logger: any = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), child: () => logger };
@@ -28,7 +28,7 @@ const scope = { project: 'sample', stack: 'dev' };
 const digest = 'a'.repeat(64);
 const observation = (): ExistingInfrastructureReview => ({ protocol: 1, mode: 'preserve', scope, digest, checks: [], containers: [] });
 const directories: string[] = [];
-beforeEach(() => { native.review.mockReset().mockResolvedValue(observation()); });
+beforeEach(() => { native.review.mockReset().mockResolvedValue(observation()); native.verifiedContainers.mockReset(); native.services.mockReset().mockReturnValue({}); });
 afterEach(() => { vi.restoreAllMocks(); for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 
 function fixture() {
@@ -292,6 +292,36 @@ describe('recipient preservation uses the existing infrastructure lifecycle', ()
     prepare.mockRejectedValueOnce(Error('Stop changed'));
     await expect(rpc.provisionStack(input)).rejects.toThrow('Stop changed');
     expect(provision).toHaveBeenCalledOnce();
+  });
+
+  it('records verified creation IDs during a first health check and keeps application admission closed', async () => {
+    const name = 'sample-dev-redis', id = '1'.repeat(64), members = [{ name, id }];
+    const startedAt = '2026-03-01T10:11:12.000Z';
+    const placement = { placementDigest: digest, stopOperationId: 'stopped' };
+    native.review.mockResolvedValue({ ...observation(), digest: null });
+    native.verifiedContainers.mockReturnValue(members);
+    const remember = vi.fn();
+    const service = {
+      provision: async (_definition: unknown, _mode: string, onCreated: (name: string, id: string) => void) => {
+        onCreated(name, id);
+        return { services: { [name]: { name, containerId: id, startedAt, status: 'running', health: 'starting' } } };
+      },
+      resumeStack: vi.fn(), getDesiredServices: () => [{ name }],
+    };
+    const rpc = new InfrastructureRpcService(() => null, () => service as never, undefined, logger,
+      undefined, undefined, undefined, async () => remember);
+    const input = { ...scope, placement, infrastructure: 'reconcile' as const, config: { redis: { image: 'redis:7' } } };
+    await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false,
+      failed: [{ name, containerId: id, createdContainerStartedAt: startedAt, status: 'running' }] });
+    expect(remember).toHaveBeenCalledExactlyOnceWith({ protocol: 1, mode: 'created', scope, containers: members, created: members });
+    native.services.mockReturnValue({ [name]: { name, containerId: id, startedAt, status: 'running', health: 'unhealthy' } });
+    await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false, failed: [{ error: 'container health probe is unhealthy' }] });
+    native.services.mockReturnValue({ [name]: { name, containerId: id, startedAt: '2026-03-01T10:12:15.000Z', status: 'running', health: 'healthy' } });
+    await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false, failed: [{ error: 'Container generation changed after provisioning' }] });
+    remember.mockClear();
+    native.verifiedContainers.mockReturnValue(undefined);
+    await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false });
+    expect(remember).not.toHaveBeenCalled();
   });
 
   it('revalidates once more at native adoption and keeps a failed recovery fenced', async () => {

@@ -28,7 +28,7 @@ import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import type { InfrastructureConfig, ResolvedContainer } from './types.js';
 import { copyInfrastructureDefinition, resolveInfrastructureDefinition, type InfrastructureDefinition } from './infrastructure-definition.js';
 import type { IStackConfig, IStackSettings } from '../config/types.js';
-import { InfrastructureService, type InfrastructureStartMode } from './infrastructure.service.js';
+import { InfrastructureService, type InfrastructureStartMode, type OnContainerCreated } from './infrastructure.service.js';
 import { preservationFailure, reviewExistingContainers } from './existing-containers.js';
 import type { ExistingInfrastructureReview } from '../shared/dto/project.js';
 import { setContainerPrefix, setStackLabels, gatewayHostPort } from './service-resolver.js';
@@ -55,16 +55,16 @@ export class StackInfrastructureManager {
   /** Incoming declarations contain the destination's actual published ports; local stack offsets have already been resolved. */
   @RecoveryMutation()
   async provisionHosted<T>(project: string, stack: string, work: (apply: (
-    config: InfrastructureConfig, definition: InfrastructureDefinition
+    config: InfrastructureConfig, definition: InfrastructureDefinition, onCreated?: OnContainerCreated
   ) => Promise<InfrastructureService>) => Promise<T>, legacy?: InfrastructureService | null, mode: InfrastructureStartMode = 'start'): Promise<T> {
     const key = `${project}/${stack}`;
-    return this.mutateStack(key, () => withInfrastructureScope(project, stack, () => work(async (config, definition) => {
+    return this.mutateStack(key, () => withInfrastructureScope(project, stack, () => work(async (config, definition, onCreated) => {
       const allocation = this.computePortAllocation(project, stack, {
         portOffsets: { postgres: 0, redis: 0, minio: 0 }, redisDbOffset: 0,
       }, config);
       if (legacy) this.checkClaims(key, definition, 'host infrastructure', legacy.getDesiredContainers());
       this.instances.get(key)?.resumeStack({ project, stack });
-      return this.installDefinition(project, stack, definition, allocation, mode);
+      return this.installDefinition(project, stack, definition, allocation, mode, onCreated);
     })));
   }
   captureRecoveryState(): Awaited<ReturnType<StackInfrastructureManager['prepareHandoff']>> {
@@ -242,7 +242,8 @@ export class StackInfrastructureManager {
     return this.installDefinition(project, stack, definition, portAlloc, mode);
   }
 
-  private async installDefinition(project: string, stack: string, definition: InfrastructureDefinition, portAlloc: StackPortAllocation, mode: InfrastructureStartMode): Promise<InfrastructureService> {
+  private async installDefinition(project: string, stack: string, definition: InfrastructureDefinition, portAlloc: StackPortAllocation,
+    mode: InfrastructureStartMode, onCreated?: OnContainerCreated): Promise<InfrastructureService> {
     const key = `${project}/${stack}`;
     definition = copyInfrastructureDefinition(definition);
     for (const [owner, service] of this.instances) if (owner !== key) this.checkClaims(key, definition, owner, service.getDesiredContainers());
@@ -256,7 +257,7 @@ export class StackInfrastructureManager {
     this.instances.set(key, infraService);
 
     try {
-      await infraService.provision(existing ? definition : undefined, mode);
+      await infraService.provision(existing ? definition : undefined, mode, onCreated);
       this.portAllocations.set(key, portAlloc);
       return infraService;
     } catch (err) {

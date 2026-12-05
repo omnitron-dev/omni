@@ -33,6 +33,19 @@ function fixture() {
   return { desired, native, image, probes };
 }
 
+it.each(['starting', 'unhealthy'])('verifies a %s container identity separately from readiness and checks its full configuration', async health => {
+  const { desired, native, probes } = fixture();
+  native.State.Health.Status = health;
+  const before = await inspectExistingInfrastructure([desired], probes);
+  expect(before.verifiedContainers).toEqual([{ name: desired.name, id: native.Id }]);
+  expect(before.review.digest).toBeNull();
+  expect(before.state.ready).toBe(false);
+  native.HostConfig.ShmSize += 1;
+  const changed = await inspectExistingInfrastructure([desired], probes);
+  expect(changed.verifiedContainers).toBeUndefined();
+  expect(changed.review.digest).toBeNull();
+});
+
 describe('preservation from actual Docker resources', () => {
   it('uses one inspected generation for both the preservation receipt and monitoring state', async () => {
     const { desired, native, probes } = fixture();

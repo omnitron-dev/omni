@@ -11,7 +11,7 @@ import type { HostIngressApply, HostIngressRemove, HostIngressSettings, HostIngr
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { VIEWER_ROLES, OPERATOR_ROLES, CONTROL_PLANE_ROLES, CONTROL_PLANE_READ_ROLES } from '../shared/roles.js';
-import type { InfrastructureService } from '../infrastructure/infrastructure.service.js';
+import type { InfrastructureService, OnContainerCreated } from '../infrastructure/infrastructure.service.js';
 import { resolveInfrastructureDefinition, type InfrastructureDefinition } from '../infrastructure/infrastructure-definition.js';
 import type { StackInfrastructureManager } from '../infrastructure/stack-infra-manager.js';
 import type { InfrastructureConfig, IServiceRequirement } from '../infrastructure/types.js';
@@ -20,9 +20,9 @@ import { withGeneratedCredentials } from '../infrastructure/service-credentials.
 import { duringPhase } from '../project/deploy-phases.js';
 import { containerEndpoint, REDIS_CONTAINER_PORT, withInfrastructureScope } from '../infrastructure/service-resolver.js';
 import type { InfrastructureState, ContainerState } from '../infrastructure/types.js';
-import type { IOmnitronInfraService } from '../shared/dto/services.js';
+import type { IOmnitronInfraService, ProvisioningServiceFailure } from '../shared/dto/services.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
-import { reviewExistingContainers } from '../infrastructure/existing-containers.js';
+import { inspectExistingInfrastructure, reviewExistingContainers } from '../infrastructure/existing-containers.js';
 import type { StackInfrastructureInput, ExistingInfrastructureReview } from '../shared/dto/project.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
 import {
@@ -278,7 +278,7 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     ready: boolean;
     detail: string;
     running: string[];
-    failed: Array<{ name: string; status: string; error: string | null }>;
+    failed: ProvisioningServiceFailure[];
     missing: string[];
     preservation?: ExistingInfrastructureReview;
   }> {
@@ -303,7 +303,7 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   /** `provisionStack`'s work. Not an RPC method: it carries no `@Public`. */
   private async provisionStackNow(
     data: StackInfrastructureInput,
-    apply?: (config: InfrastructureConfig, definition: InfrastructureDefinition) => Promise<InfrastructureService>,
+    apply?: (config: InfrastructureConfig, definition: InfrastructureDefinition, onCreated?: OnContainerCreated) => Promise<InfrastructureService>,
     reviewOnly = false,
   ): ReturnType<InfrastructureRpcService['provisionStack']> {
     if (!this.hostInfra) {
@@ -438,10 +438,27 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
         running: preservation.containers.map(container => container.name), failed: [], missing: [], preservation };
     }
     const reused = apply ? null : this.getInfra();
-    const service = apply ? await apply(config, definition) : reused ?? this.hostInfra(definition, registry);
+    const created: Array<{ name: string; id: string }> = [];
+    const onCreated: OnContainerCreated | undefined = data.infrastructure === 'reconcile' ? (name, id) => { created.push({ name, id }); } : undefined;
+    const service = apply ? await apply(config, definition, onCreated) : reused ?? this.hostInfra(definition, registry);
     if (!apply && data.project && data.stack) service.resumeStack({ project: data.project, stack: data.stack });
-    const state = apply ? service.getState() : await service.provision(reused ? definition : undefined, data.infrastructure === 'reconcile' ? 'reconcile' : 'start');
-    const outcome = summariseProvisioning(service.getDesiredServices(), state.services);
+    const state = apply ? service.getState() : await service.provision(reused ? definition : undefined, data.infrastructure === 'reconcile' ? 'reconcile' : 'start', onCreated);
+    const services = { ...state.services };
+    if (recordPlacement && allocation && definition.containers.length) {
+      const { review, verifiedContainers, state: verified } = await inspectExistingInfrastructure([...definition.containers], undefined, allocation);
+      for (const { name } of verifiedContainers ?? []) {
+        const latest = verified.services[name], previous = services[name];
+        if (!latest || !previous) continue;
+        if (latest.containerId !== previous.containerId || latest.startedAt !== previous.startedAt)
+          services[name] = { ...latest, error: 'Container generation changed after provisioning' };
+        else if (latest.health === 'unhealthy' || latest.health === 'starting')
+          services[name] = { ...previous, health: latest.health };
+      }
+      if (review.digest) await recordPlacement(review);
+      else if (verifiedContainers && created.length === verifiedContainers.length)
+        await recordPlacement({ protocol: 1, mode: 'created', scope: allocation, containers: verifiedContainers, created });
+      else this.logger?.warn?.({ project: data.project, stack: data.stack }, 'Container identities could not be sealed for an interrupted placement retry');
+    }
 
     // Services that are not containers.
     //
@@ -451,20 +468,20 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     // deployment — and the declaration has always been able to say so. It
     // is the same `provisionStack` call because it is the same question:
     // bring this node to what the stack declares.
+    const outcome = summariseProvisioning(service.getDesiredServices(), services);
     const hosted = await this.reconcileHostServices(declared, data.overrides ?? {});
     const verdict = provisioningVerdict(outcome, hosted);
-    if (recordPlacement && verdict.ready && definition.containers.length) {
-      const review = await reviewExistingContainers([...definition.containers], undefined, allocation);
-      if (review.digest) await recordPlacement(review);
-      else this.logger?.warn?.({ project: data.project, stack: data.stack }, 'Container identities could not be sealed for an interrupted placement retry');
-    }
-
     return {
       ready: verdict.ready,
       detail: verdict.detail,
       running: [...outcome.running.map((s) => s.name), ...hosted.settled],
       failed: [
-        ...outcome.failed.map((s) => ({ name: s.name, status: String(s.status), error: s.error ?? null })),
+        ...outcome.failed.map(s => {
+          const startedAt = state.services[s.name]?.startedAt;
+          const justCreated = created.some(c => c.name === s.name && c.id === s.containerId);
+          return { name: s.name, status: s.status, error: s.error ?? null,
+            ...(s.containerId && { containerId: s.containerId }), ...(justCreated && startedAt && { createdContainerStartedAt: startedAt }) };
+        }),
         ...hosted.failed,
       ],
       missing: outcome.missing.map((s) => s.name),

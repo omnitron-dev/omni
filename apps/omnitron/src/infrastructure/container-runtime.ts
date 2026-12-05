@@ -565,9 +565,9 @@ async function inspectDockerContainer(ref: string, mounts: boolean, id?: string,
   }
 }
 
-export async function reviewedContainerState(ref: string) {
+export async function reviewedContainerState(ref: string, timeout?: number) {
   const byId = /^[a-f0-9]{64}$/.test(ref);
-  const raw = await inspectDockerContainer(ref, true, byId ? ref : undefined);
+  const raw = await inspectDockerContainer(ref, true, byId ? ref : undefined, timeout);
   if (raw && !byId && raw.Name !== '/' + ref) throw Error('Docker did not confirm the reviewed container name');
   return raw ? containerObservation(raw, ref, true) : null;
 }

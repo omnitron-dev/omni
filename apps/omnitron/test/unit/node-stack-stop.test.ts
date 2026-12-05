@@ -79,8 +79,12 @@ describe('node-confirmed stack stop', () => {
     replaceContainers(members);
     const review: ExistingInfrastructureReview = { protocol: 1, mode: 'preserve', scope: logical, digest: definition, checks: [],
       containers: members.map(container => ({ ...container, fingerprint: definition })) };
+    const creation = { protocol: 1 as const, mode: 'created' as const, scope: logical, containers: members, created: members };
+    await expect(record({ ...creation, created: members.slice(1) })).rejects.toThrow(/Invalid placement/);
+    const late = await service.preparePlacementProvision(logical, intent);
+    await expect(late(creation)).rejects.toThrow(/empty inventory/);
     await expect(record({ ...review, containers: review.containers.slice(1) })).rejects.toThrow(/inventory changed/);
-    await record(review);
+    await record(creation);
     const recipient = new NodeStackStop(store, ports);
     replaceContainers([...members].reverse());
     const current = await recipient.inspect(scope);

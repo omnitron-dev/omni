@@ -536,6 +536,41 @@ describe('prepared source of one registered remote release', () => {
         expect(apply).toHaveBeenCalledTimes(3);
       } finally { vi.useRealTimers(); }
     });
+    it('refuses a replacement between provisioning and the very first health observation', async () => {
+      const report = { ...pending, failed: [{ ...waiting, containerId: 'b'.repeat(64) }] };
+      const { result, apply } = reconcile([report, [container], full]);
+      await expect(result).resolves.toMatchObject({ ready: false });
+      expect(apply.mock.calls.map(([method]) => method)).toEqual(['provisionStack', 'listContainers']);
+    });
+    const startedAt = '2026-03-01T10:11:12.000Z';
+    const justCreated = { ...waiting, containerId: container.containerId, createdContainerStartedAt: startedAt };
+    const unhealthy = { ...container, startedAt, health: 'unhealthy' };
+    it.each(['starting', 'unhealthy'])('waits for the first successful probe of a newly created %s generation', async initial => {
+      vi.useFakeTimers();
+      try {
+        const report = { ...pending, failed: [{ ...justCreated, error: 'container health probe is ' + initial }] };
+        const { result, apply } = reconcile([report, [unhealthy], [{ ...container, startedAt }], full]);
+        await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        await vi.advanceTimersByTimeAsync(2000);
+        await expect(result).resolves.toEqual(full);
+        expect(apply.mock.calls.map(([method]) => method)).toEqual(['provisionStack', 'listContainers', 'listContainers', 'provisionStack']);
+      } finally { vi.useRealTimers(); }
+    });
+    it('refuses a restarted process even when its container ID matches and it is now healthy', async () => {
+      const { result, apply } = reconcile([{ ...pending, failed: [justCreated] }, [{ ...container, startedAt: '2026-03-01T10:12:13.000Z' }]]);
+      await expect(result).resolves.toMatchObject({ ready: false });
+      expect(apply).toHaveBeenCalledTimes(2);
+    });
+    it('keeps applications stopped when the same new container remains unhealthy throughout the observation', async () => {
+      vi.useFakeTimers();
+      try {
+        const { result, apply } = reconcile([{ ...pending, failed: [justCreated] }, ...Array.from({ length: 61 }, () => [unhealthy])]);
+        await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        await vi.advanceTimersByTimeAsync(120_000);
+        await expect(result).resolves.toMatchObject({ ready: false });
+        expect(apply.mock.calls.filter(([method]) => method === 'provisionStack')).toHaveLength(1);
+      } finally { vi.useRealTimers(); }
+    });
     it('keeps a subsequent host or setup failure', async () => {
       const { result } = reconcile([pending, [container], { ready: false, detail: 'host service failed', failed: [], missing: [] }]);
       await expect(result).resolves.toEqual({ ready: false, detail: 'host service failed' });

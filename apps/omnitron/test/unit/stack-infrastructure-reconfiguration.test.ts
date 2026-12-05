@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
-const runtime = vi.hoisted(() => ({ available: vi.fn(), get: vi.fn(), create: vi.fn(), remove: vi.fn(), image: vi.fn(), volume: vi.fn() }));
+const runtime = vi.hoisted(() => ({ available: vi.fn(), get: vi.fn(), inspectId: vi.fn(), create: vi.fn(), remove: vi.fn(), image: vi.fn(), volume: vi.fn() }));
 vi.mock('../../src/infrastructure/container-runtime.js', async original => ({
   ...(await original<Record<string, unknown>>()), isDockerAvailable: runtime.available, getContainerState: runtime.get,
-  createContainer: runtime.create, removeContainer: runtime.remove, ensureImage: runtime.image, createVolume: runtime.volume,
+  reviewedContainerState: runtime.inspectId, createContainer: runtime.create, removeContainer: runtime.remove,
+  ensureImage: runtime.image, createVolume: runtime.volume,
 }));
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { resolveInfrastructureDefinition } from '../../src/infrastructure/infrastructure-definition.js';
@@ -80,6 +81,40 @@ beforeEach(() => {
 afterEach(() => { manager.dispose(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('a repeated stack start applies current infrastructure declarations', () => {
+  it.each(['starting', 'unhealthy'] as const)('retains a newly created critical service with native health %s at the first deadline', async health => {
+    vi.mocked(Reflect.get(InfrastructureService.prototype, 'waitHealthy')).mockRestore();
+    const create = runtime.create.getMockImplementation()!;
+    runtime.create.mockImplementation(async (desired: ResolvedContainer) => {
+      const id = await create(desired);
+      if (desired.name === 'tenant-dev-storage') containers.get(desired.name)!.health = health;
+      return id;
+    });
+    runtime.inspectId.mockImplementation(async id => [...containers.values()].find(c => c.containerId === id) ?? null);
+    const config = definition();
+    const created = vi.fn();
+    const provision = () => manager.provisionHosted('tenant', 'dev', apply =>
+      apply(config, resolveInfrastructureDefinition({ config }), created));
+    const pending = provision();
+    await vi.advanceTimersByTimeAsync(1);
+    const joined = vi.fn();
+    await expect(manager.getInstance('tenant', 'dev')!.provision(undefined, 'reconcile', joined)).rejects.toThrow('already in progress');
+    await vi.advanceTimersByTimeAsync(120_000);
+    const service = await pending;
+    const storage = containers.get('tenant-dev-storage')!;
+    expect(service.getState().ready).toBe(false);
+    expect(service.getState().services[storage.name]).toMatchObject({
+      status: 'running', health, containerId: storage.containerId,
+    });
+    expect(created).toHaveBeenCalledWith(storage.name, storage.containerId);
+    expect(joined).not.toHaveBeenCalled();
+    storage.health = 'healthy';
+    created.mockClear();
+    await provision();
+    expect(service.getState().ready).toBe(true);
+    expect(created).not.toHaveBeenCalled();
+    expect(runtime.create).toHaveBeenCalledTimes(2);
+    expect(runtime.remove).not.toHaveBeenCalled();
+  });
   it('refuses immutable drift on a cold automatic start before touching any retained container or creating siblings', async () => {
     await manager.provisionStack('tenant', 'dev', scope, definition());
     const before = [...containers];

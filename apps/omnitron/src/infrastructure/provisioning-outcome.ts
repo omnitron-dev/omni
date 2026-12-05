@@ -37,6 +37,7 @@
 
 import type { ContainerState, ContainerStatus } from './types.js';
 import type { IStackInfraStatus } from '../shared/dto/project.js';
+import type { ProvisioningServiceFailure } from '../shared/dto/services.js';
 import type { StackExecutionScope } from '../shared/dto/stack-execution.js';
 
 export const CONTAINER_START_TIMEOUT = 120_000;
@@ -47,22 +48,26 @@ export async function waitForProvisionedContainers(
   inspect: () => Promise<readonly ContainerState[]>,
 ): Promise<boolean> {
   if (report?.ready !== false || !Array.isArray(report.missing) || report.missing.length || !report.failed?.length) return false;
-  const pending = new Map<string, string | undefined>();
+  const pending = new Map<string, { id?: string | undefined; startedAt?: string | undefined }>();
   for (const failure of report.failed) {
-    const row = failure as Partial<ServiceOutcome> | null;
-    if (!row || typeof row.name !== 'string' || !row.name || pending.has(row.name) ||
-        row.status !== 'running' || row.error !== 'container health probe is starting') return false;
-    pending.set(row.name, undefined);
+    const row = failure as Partial<ProvisioningServiceFailure> | null;
+    if (!row || typeof row.name !== 'string' || !row.name || pending.has(row.name) || row.status !== 'running') return false;
+    if (row.containerId !== undefined && (typeof row.containerId !== 'string' || !/^[a-f0-9]{64}$/.test(row.containerId))) return false;
+    const startedAt = row.createdContainerStartedAt;
+    if (startedAt !== undefined && (!row.containerId || typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt)))) return false;
+    if (row.error !== 'container health probe is starting' && !(startedAt && row.error === 'container health probe is unhealthy')) return false;
+    pending.set(row.name, { id: row.containerId, startedAt });
   }
   const deadline = Date.now() + CONTAINER_START_TIMEOUT;
   while (Date.now() < deadline) {
     const containers = (await inspect()).filter(row => pending.has(row.name));
     if (containers.length !== pending.size || new Set(containers.map(row => row.name)).size !== pending.size) return false;
     for (const row of containers) {
-      const id = pending.get(row.name);
-      if (!row.containerId || row.project !== scope.project || row.stack !== scope.stack || (id && row.containerId !== id) ||
-          row.status !== 'running' || (row.health !== 'healthy' && row.health !== 'starting')) return false;
-      pending.set(row.name, row.containerId);
+      const observed = pending.get(row.name)!;
+      if (!row.containerId || row.project !== scope.project || row.stack !== scope.stack || (observed.id && row.containerId !== observed.id) ||
+          (observed.startedAt && row.startedAt !== observed.startedAt) || row.status !== 'running' ||
+          (row.health !== 'healthy' && row.health !== 'starting' && !(observed.startedAt && row.health === 'unhealthy'))) return false;
+      observed.id = row.containerId;
     }
     if (containers.every(row => row.health === 'healthy')) return Date.now() < deadline;
     await new Promise(resolve => setTimeout(resolve, 2_000));
@@ -72,6 +77,7 @@ export async function waitForProvisionedContainers(
 
 export interface ServiceOutcome {
   name: string;
+  containerId?: string;
   image: string | undefined;
   status: ContainerStatus | 'missing';
   error: string | undefined;
@@ -158,6 +164,7 @@ export function summariseProvisioning(
     }
     (isUp(state) ? running : failed).push({
       name: state.name,
+      ...(state.containerId && { containerId: state.containerId }),
       image: state.image,
       status: state.status,
       error: state.error ?? (state.health === 'unhealthy' || state.health === 'starting' ? `container health probe is ${state.health}` : undefined),
@@ -172,6 +179,7 @@ export function summariseProvisioning(
     if (seen.has(name)) continue;
     (isUp(state) ? running : failed).push({
       name: state.name ?? name,
+      ...(state.containerId && { containerId: state.containerId }),
       image: state.image,
       status: state.status,
       error: state.error ?? (state.health === 'unhealthy' || state.health === 'starting' ? `container health probe is ${state.health}` : undefined),

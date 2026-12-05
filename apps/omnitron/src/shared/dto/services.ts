@@ -576,6 +576,15 @@ export interface IOmnitronDeployService {
  * module's own type file, which is types-only — no decorators, safe for the
  * console's build.
  */
+export interface ProvisioningServiceFailure {
+  name: string;
+  status: string;
+  error: string | null;
+  containerId?: string;
+  /** Docker start of the container created by this request, for observing its first successful probe. */
+  createdContainerStartedAt?: string;
+}
+
 export interface IOmnitronInfraService {
   validateHostIngress(data: import('../../infrastructure/host-ingress-types.js').HostIngressApply): Promise<import('../../infrastructure/host-ingress-types.js').HostIngressValidation>;
   restoreHostIngressOwner(data: import('../../infrastructure/host-ingress-types.js').HostIngressOwnerRestore): Promise<import('../../infrastructure/host-ingress-types.js').HostIngressReceipt>;
@@ -598,7 +607,7 @@ export interface IOmnitronInfraService {
     ready: boolean;
     detail: string;
     running: string[];
-    failed: Array<{ name: string; status: string; error: string | null }>;
+    failed: ProvisioningServiceFailure[];
     missing: string[];
     preservation?: import('./project.js').ExistingInfrastructureReview;
   }>;

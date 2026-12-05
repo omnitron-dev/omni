@@ -29,6 +29,10 @@ export interface NodeStackStopPlan extends NodeStackStopRequest {
   containers: Array<{ id: string; name: string }>;
 }
 type ProvisionedPlacement = PlacementProvisionIntent & { inventory: string };
+/** Internal receiver evidence from the creation and a separate native specification review. */
+type PlacementCreation = { protocol: 1; mode: 'created'; scope: StackExecutionScope;
+  containers: NodeStackStopPlan['containers']; created: NodeStackStopPlan['containers'] };
+type PlacementObservation = ExistingInfrastructureReview | PlacementCreation;
 export interface StoppedReleaseEvidence {
   operationId: string; observedAt: string; release: string; manifestSha256: string;
   apps: Array<{ name: string; generation: string; artifactSha256: string }>;
@@ -136,7 +140,7 @@ export class NodeStackStop {
         artifactSha256: app.installed.artifactSha256 })) } };
   }
 
-  async preparePlacementProvision(scope: StackExecutionScope, intent: PlacementProvisionIntent): Promise<(review: ExistingInfrastructureReview) => Promise<void>> {
+  async preparePlacementProvision(scope: StackExecutionScope, intent: PlacementProvisionIntent): Promise<(review: PlacementObservation) => Promise<void>> {
     const key = stackExecutionKey(scope);
     const record = this.records()[key];
     const apps = record?.receipt?.applications;
@@ -158,16 +162,22 @@ export class NodeStackStop {
         this.records()[key]?.plan.operationId !== intent.stopOperationId)
       throw Error('The provisioned placement no longer matches its stopped execution and physical containers');
     this.assertMutable(scope);
-    return review => this.recordProvisioned(scope, intent, review);
+    return async review => {
+      if (review.mode === 'created' && observed.containers.length && !record.provisioned)
+        throw Error('A new placement creation must start from the confirmed empty inventory');
+      await this.recordProvisioned(scope, intent, review);
+    };
   }
 
   /** The receiver records the physical identities before acknowledging its own provisioning RPC. */
-  private async recordProvisioned(scope: StackExecutionScope, intent: PlacementProvisionIntent, review: ExistingInfrastructureReview): Promise<void> {
-    if (review.protocol !== 1 || review.mode !== 'preserve' || !review.digest || !/^[a-f0-9]{64}$/.test(review.digest) ||
-        !isDeepStrictEqual(review.scope, scope)) throw Error('Invalid placement provisioning evidence');
-    const native = await this.inspect({ ...scope, applications: true, ...(this.recipient && { audience: this.recipient.audience }) });
+  private async recordProvisioned(scope: StackExecutionScope, intent: PlacementProvisionIntent, review: PlacementObservation): Promise<void> {
     const inventory = provisionedInventory(review.containers);
-    if (!inventory || inventory !== provisionedInventory(native.containers))
+    const verified = review.mode === 'preserve' ? review.digest && /^[a-f0-9]{64}$/.test(review.digest)
+      : review.mode === 'created' && provisionedInventory(review.created) === inventory;
+    if (review.protocol !== 1 || !inventory || !verified || !isDeepStrictEqual(review.scope, scope))
+      throw Error('Invalid placement provisioning evidence');
+    const native = await this.inspect({ ...scope, applications: true, ...(this.recipient && { audience: this.recipient.audience }) });
+    if (inventory !== provisionedInventory(native.containers))
       throw Error('The physical container inventory changed during placement provisioning');
     const witness = { placementDigest: intent.placementDigest, stopOperationId: intent.stopOperationId, inventory };
     this.write(scope, record => {

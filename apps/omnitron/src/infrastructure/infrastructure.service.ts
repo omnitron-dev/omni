@@ -41,6 +41,7 @@ import { LOCAL_INFRA_HOST } from '../shared/local-infra-host.js';
 import {
   isDockerAvailable,
   getContainerState,
+  reviewedContainerState,
   createContainer,
   startContainer,
   restartContainer,
@@ -113,6 +114,8 @@ export interface InfrastructureHandoffState {
 
 /** Boot and background resume can restore missing services but cannot replace retained containers. */
 export type InfrastructureStartMode = 'automatic' | 'start' | 'reconcile';
+/** Receives only IDs created and verified by this provision call. */
+export type OnContainerCreated = (name: string, id: string) => void;
 
 export class InfrastructureService {
   private preservation: ExistingInfrastructureReview | undefined;
@@ -120,7 +123,7 @@ export class InfrastructureService {
   private readonly retiredStacks = new Set<string>();
   private desiredContainers: ResolvedContainer[] = [];
   /** What the most recent reconcile did to each service. */
-  private readonly lastActions = new Map<string, string>();
+  private readonly lastActions = new Map<string, ReconcileAction['type']>();
   private omnitronPgContainer: ResolvedContainer;
   private usingGlobalOmnitronPg = false;
   private healthTimer: NodeJS.Timeout | null = null;
@@ -183,12 +186,12 @@ export class InfrastructureService {
    * runs post-provisioning setup, and starts the health monitor.
    */
   @RecoveryMutation()
-  async provision(definition?: InfrastructureDefinition, mode: InfrastructureStartMode = 'start'): Promise<InfrastructureState> {
+  async provision(definition?: InfrastructureDefinition, mode: InfrastructureStartMode = 'start', onCreated?: OnContainerCreated): Promise<InfrastructureState> {
     if (this.monitoringRelinquished) throw new Error('Infrastructure monitoring ownership has been relinquished');
     if (this.ownershipFrozen) throw new Error('Infrastructure ownership is frozen');
     if ((this.preservation || this.preservationPending) && mode !== 'reconcile') throw new Error('Infrastructure is preserved; an explicit reconcile start is required');
     if (this.provisioning) {
-      if (definition) throw new Error('Infrastructure provisioning is already in progress; retry the new declaration after it finishes');
+      if (definition || onCreated) throw new Error('Infrastructure provisioning is already in progress; retry the new declaration after it finishes');
       return this.provisioning;
     }
     if (mode === 'reconcile') {
@@ -196,13 +199,13 @@ export class InfrastructureService {
       this.preservationPending = false;
       delete this.state.preservationIssues;
     }
-    const task = this.provisionDefinition(definition && copyInfrastructureDefinition(definition), mode);
+    const task = this.provisionDefinition(definition && copyInfrastructureDefinition(definition), mode, onCreated);
     this.provisioning = task;
     try { return await task; }
     finally { if (this.provisioning === task) this.provisioning = undefined; }
   }
 
-  private async provisionDefinition(definition: InfrastructureDefinition | undefined, mode: InfrastructureStartMode): Promise<InfrastructureState> {
+  private async provisionDefinition(definition: InfrastructureDefinition | undefined, mode: InfrastructureStartMode, onCreated?: OnContainerCreated): Promise<InfrastructureState> {
     const monitored = this.healthTimer !== null;
     this.definitionChanging = true;
     try {
@@ -231,7 +234,7 @@ export class InfrastructureService {
       } finally {
         this.definitionChanging = false;
       }
-      return await this.provisionOwned(mode);
+      return await this.provisionOwned(mode, onCreated);
     } finally {
       // Failed Docker admission must not silently abandon previously owned services.
       if (monitored && !this.ownershipFrozen && !this.monitoringRelinquished) {
@@ -241,7 +244,7 @@ export class InfrastructureService {
     }
   }
 
-  private async provisionOwned(mode: InfrastructureStartMode): Promise<InfrastructureState> {
+  private async provisionOwned(mode: InfrastructureStartMode, onCreated?: OnContainerCreated): Promise<InfrastructureState> {
     for (const desired of [...this.desiredContainers, ...this.controlPlaneContainers()]) containerResources(desired);
     // 1. Verify Docker is available
     if (!(await isDockerAvailable())) {
@@ -284,17 +287,21 @@ export class InfrastructureService {
     await Promise.all(
       this.desiredContainers.map(async (desired) => {
         try {
-          await this.reconcileService(desired, mode);
+          await this.reconcileService(desired, mode, onCreated);
         } catch (err) {
-          this.logger.error(
-            { service: desired.name, error: (err as Error).message },
-            'Failed to provision service'
-          );
+          const error = describeError(err, 0, Object.values(desired.environment));
+          this.logger.error({ service: desired.name, error }, 'Failed to provision service');
+          let observed: ContainerState | null;
+          try {
+            observed = await getContainerState(desired.name, { orThrow: true, fullId: true });
+            this.recordContainerObservation(desired, observed);
+          } catch {
+            this.state.services[desired.name] = { name: desired.name, image: desired.image, status: 'unknown', error };
+            return;
+          }
           this.state.services[desired.name] = {
-            name: desired.name,
-            image: desired.image,
-            status: 'exited',
-            error: (err as Error).message,
+            ...(observed ? this.state.services[desired.name]! : { name: desired.name, image: desired.image, status: 'not_found' as const }),
+            error,
           };
         }
       }),
@@ -566,7 +573,7 @@ export class InfrastructureService {
       // its desired declaration; it must not make every backend upgrade fail.
       // Missing previously observed or supposedly running resources still fail
       // closed, as do legacy snapshots without the explicit protocol.
-      const failedCreation = nativeState?.protocol === 1 && previous?.status === 'exited' &&
+      const failedCreation = nativeState?.protocol === 1 && previous && (previous.status === 'exited' || previous.status === 'not_found') &&
         !previous.containerId && typeof previous.error === 'string' && previous.error.length > 0;
       if (!actual) {
         if (!failedCreation || (expected && expected.get(desired.name) !== null))
@@ -865,8 +872,8 @@ export class InfrastructureService {
   private relinquishedNames: string[] = [];
 
 
-  private reconcileService(desired: ResolvedContainer, mode: InfrastructureStartMode = 'start'): Promise<void> {
-    return this.withContainerReconciliation(desired, () => this.reconcileServiceLocked(desired, mode));
+  private reconcileService(desired: ResolvedContainer, mode: InfrastructureStartMode = 'start', onCreated?: OnContainerCreated): Promise<void> {
+    return this.withContainerReconciliation(desired, () => this.reconcileServiceLocked(desired, mode, onCreated));
   }
 
   private assertStartAction(action: ReconcileAction, mode: InfrastructureStartMode): void {
@@ -892,7 +899,7 @@ export class InfrastructureService {
   }
 
   @RecoveryMutation()
-  private async reconcileServiceLocked(desired: ResolvedContainer, mode: InfrastructureStartMode): Promise<void> {
+  private async reconcileServiceLocked(desired: ResolvedContainer, mode: InfrastructureStartMode, onCreated?: OnContainerCreated): Promise<void> {
     if (this.preservation || this.preservationPending) throw new Error('Preserved infrastructure cannot be reconciled');
     let actual = await getContainerState(desired.name, { orThrow: true, fullId: true });
     if (this.ownershipFrozen || this.definitionChanging || this.retiredStacks.has(this.containerScope(desired))) return;
@@ -962,6 +969,8 @@ export class InfrastructureService {
       throw Error(`Container identity changed while confirming ${action.type} for ${desired.name}`);
     }
     this.recordContainerObservation(desired, confirmed);
+    if ((action.type === 'create' || action.type === 'recreate') && expectedId && confirmed?.containerId === expectedId)
+      onCreated?.(desired.name, expectedId);
   }
 
   @RecoveryMutation()
@@ -1002,39 +1011,38 @@ export class InfrastructureService {
   }
 
   private async createAndStart(desired: ResolvedContainer): Promise<string> {
-    const id = await createContainer(desired);
+    const id = await createContainer(desired, { fullId: true });
     this.logger.info({ service: desired.name, containerId: id }, 'Container created');
 
     // Wait for healthy (skip for non-critical services — they start in background)
     if (desired.critical === false) {
       this.logger.info({ service: desired.name }, 'Non-critical service — skipping health wait');
     } else {
-      await this.waitHealthy(id);
+      await this.waitHealthy(id, true);
     }
     return id;
   }
 
-  private async waitHealthy(name: string): Promise<void> {
-    // Poll Docker health via async CLI — avoids blocking event loop
-    const { execFile } = await import('node:child_process');
-    const { promisify } = await import('node:util');
-    const inspect = promisify(execFile);
-    const startTime = Date.now();
-    while (Date.now() - startTime < CONTAINER_START_TIMEOUT) {
-      let state: { Status: string; Health?: { Status: string } } | undefined;
-      try {
-        const { stdout } = await inspect('docker', ['inspect', '--format', '{{json .State}}', '--', name],
-          { encoding: 'utf8', timeout: 5000 });
-        state = JSON.parse(stdout) as typeof state;
-      } catch {
-        // docker CLI failed — retry
+  private async waitHealthy(id: string, created = false): Promise<void> {
+    const deadline = Date.now() + CONTAINER_START_TIMEOUT;
+    let startedAt: string | undefined;
+    for (;;) {
+      const state = await reviewedContainerState(id, 5000).catch(() => null);
+      if (state?.status === 'running') {
+        if (startedAt && state.startedAt !== startedAt) throw Error(`Container ${id} restarted before becoming ready`);
+        startedAt = state.startedAt;
       }
-      if (state?.Status === 'running' && (!state.Health || ['healthy', 'none'].includes(state.Health.Status))) return;
-      if (state?.Status === 'exited' || state?.Status === 'dead') throw Error(`Container ${name} is ${state.Status} before becoming ready`);
-      await new Promise((r) => setTimeout(r, 2000));
+      if (state?.status === 'running' && (state.health === 'healthy' || state.health === 'none')) return;
+      if (state?.status === 'exited' || state?.status === 'dead')
+        throw Error(`Container ${id} is ${state.status} before becoming ready`);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        // The reconciler rechecks this ID by name and reports its native health to the controller.
+        if (state?.status === 'running' && (state.health === 'starting' || (created && startedAt && state.health === 'unhealthy'))) return;
+        throw Error(`Container ${id} did not become healthy within ${CONTAINER_START_TIMEOUT}ms`);
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(2000, remaining)));
     }
-
-    throw Error(`Container ${name} did not become healthy within ${CONTAINER_START_TIMEOUT}ms`);
   }
 
   // ===========================================================================

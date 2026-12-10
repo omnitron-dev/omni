@@ -17,7 +17,7 @@ export function roleCommit(role: Roles['backend']): string {
 function printRuntimeRoles(roles: Roles): void {
   log.step('Running Omnitron roles');
   table({
-    width: 'full', wordWrap: 'wrap', borders: 'rounded',
+    width: 'auto', wordWrap: 'wrap', borders: 'rounded',
     columns: [
       { key: 'name', header: 'Role', width: 'content' },
       { key: 'version', header: 'Package', width: 'content' },
@@ -53,7 +53,7 @@ function printExecutionStatus(execution: BackendRuntimeStatus | undefined): void
   }
   if (execution.ownerCapabilities) row('Owner capabilities',
     Object.entries(execution.ownerCapabilities).map(([name, version]) => `${name}=${version}`).join(', ') || 'none reported');
-  table({ data: facts, width: 'full', borders: 'none', wordWrap: 'wrap', showHeader: false,
+  table({ data: facts, width: 'auto', borders: 'none', wordWrap: 'wrap', showHeader: false,
     columns: [{ key: 'label', header: '', width: 'content' }, { key: 'value', header: '' }] });
 }
 
@@ -104,7 +104,7 @@ export function printDaemonStatus(cli: RequestingCli, target: StatusTarget, stat
   if (errors.length) log.warn(`Failed applications  ${errors.join(', ')}`);
   if (!status.apps.length) return;
   table({
-    width: 'full', wordWrap: 'wrap', borders: 'rounded',
+    width: 'auto', wordWrap: 'wrap', borders: 'rounded',
     columns: [
       { key: 'name', header: 'Application', priority: 1 },
       { key: 'status', header: 'Status', width: 'content' },

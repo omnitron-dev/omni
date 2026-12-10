@@ -11,6 +11,8 @@ vi.mock('../../src/daemon/backend-candidate.js', () => ({ checkBackendCandidate:
 vi.mock('../../src/daemon/execution-journal.js', () => ({ readPrivateRecord: vi.fn(), writePrivateRecord: mocks.write }));
 vi.mock('../../src/config/saved.js', () => ({ readSavedDaemonConfig: () => ({}), savedDaemonOverrides: () => ({}) }));
 import { BackendSupervisorService } from '../../src/daemon/backend-supervisor.js';
+import { CLI_VERSION } from '../../src/config/defaults.js';
+import { OWN_BUILD } from '../../src/shared/build-stamp.js';
 import { PidManager } from '../../src/daemon/pid-manager.js';
 import type { ManagedRuntime } from '../../src/daemon/managed-runtime.js';
 import { RuntimeInstallation } from '../../src/daemon/runtime-installation.js';
@@ -49,7 +51,7 @@ async function inspecting(service: BackendSupervisorService) {
 
 it('admits one operator request after an in-flight health inspection without racing it', async () => {
   const service = fixture(), observation = await inspecting(service);
-  expect((await service.status()).operationPending).toBe(false);
+  expect(await service.status()).toMatchObject({ version: CLI_VERSION, build: OWN_BUILD, operationPending: false });
   const operation = service.upgrade({ directory: '/candidate', checkOnly: true, admission });
   // Observe early refusal as a value, so this regression cannot leak an unhandled rejection.
   const result = operation.catch(error => error);

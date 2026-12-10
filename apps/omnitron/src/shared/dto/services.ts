@@ -38,6 +38,7 @@ export type {
 };
 export type { AppStatus, SubProcessInfoDto } from '../../config/types.js';
 export type { BackendRuntimeStatus, IOmnitronBackendService } from './backend.js';
+export { runtimeRoleVersions } from './backend.js';
 export type { IOmnitronAccessService, ConsoleAccess, ConsoleCapability, ConsoleAccount, ConsoleRole } from './access.js';
 export { consolePasswordError } from './auth.js';
 export type { IOmnitronOwnerRecoveryService, OwnerRecoveryReview, OwnerPairingProof } from './owner-recovery.js';

@@ -17,21 +17,28 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { Writable } from 'node:stream';
+import type { TableOptions } from '@xec-sh/kit';
 import { resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
 
 const said: Array<{ level: string; text: string }> = [];
 const tables: unknown[][] = [];
-vi.mock('@xec-sh/kit', () => ({
-  log: {
-    info: (t: string) => said.push({ level: 'info', text: t }),
-    warn: (t: string) => said.push({ level: 'warn', text: t }),
-    error: (t: string) => said.push({ level: 'error', text: t }),
-    success: (t: string) => said.push({ level: 'success', text: t }),
-    step: (t: string) => said.push({ level: 'step', text: t }),
-  },
-  table: (opts: { data: unknown[] }) => tables.push(opts.data),
-  prism: new Proxy({}, { get: () => (s: string) => s }),
-}));
+let printed = '';
+const terminal = Object.assign(new Writable({ write(chunk, _encoding, done) { printed += String(chunk); done(); } }), { columns: 80 });
+vi.mock('@xec-sh/kit', async original => {
+  const kit = await original<typeof import('@xec-sh/kit')>();
+  return {
+    log: {
+      info: (t: string) => said.push({ level: 'info', text: t }),
+      warn: (t: string) => said.push({ level: 'warn', text: t }),
+      error: (t: string) => said.push({ level: 'error', text: t }),
+      success: (t: string) => said.push({ level: 'success', text: t }),
+      step: (t: string) => said.push({ level: 'step', text: t }),
+    },
+    table: (opts: TableOptions) => { tables.push(opts.data); kit.table({ ...opts, output: terminal }); },
+    prism: new Proxy({}, { get: () => (s: string) => s }),
+  };
+});
 
 /** `servers.json`: what it holds, and every write made to it. */
 let servers: Array<Record<string, unknown>> = [];
@@ -103,6 +110,7 @@ const text = () => said.map((s) => s.text).join('\n');
 beforeEach(() => {
   said.length = 0;
   tables.length = 0;
+  printed = '';
   writes.length = 0;
   dials.length = 0;
   servers = [];
@@ -128,10 +136,34 @@ describe('remote list', () => {
 });
 
 describe('remote status', () => {
+  it('renders full commits, version gaps, owner diagnostics and application generations in an 80-column terminal', async () => {
+    const { answer } = await nodesService.getNodeDaemonStatus({ nodeId: SAMPLE_TEST });
+    const stamp = { commit: 'a'.repeat(40), dirty: false, builtAt: '2026-01-03T01:02:03Z', timeBasis: 'source' };
+    const ownerCommit = 'b'.repeat(40);
+    const generation = '00000000-0000-4000-8000-000000000001';
+    const reported = { ...answer, build: stamp, execution: { mode: 'resident', phase: 'active', handoffSupported: true,
+      owner: { id: 'owner-id', pid: 102 }, ownerBuild: { ...stamp, commit: ownerCommit },
+      supervision: { guardianPid: 103 }, connection: { status: 'unavailable', error: 'owner observation expired' },
+      blockers: { pipelineRuns: 2 } }, apps: [{ name: 'sample/service', status: 'online', pid: null, generation }] };
+    nodesService.getNodeDaemonStatus.mockResolvedValueOnce({ nodeId: SAMPLE_TEST, reachable: true, error: null, answer: reported });
+    await remoteStatusCommand('sample-test');
+    expect(printed).toContain(stamp.commit);
+    expect(printed).toContain(ownerCommit);
+    expect(printed).toContain(generation);
+    expect(printed).toContain('owner observation expired');
+    expect(printed).toContain('pipelineRuns (2)');
+    expect(tables[0]).toMatchObject([
+      { name: 'backend', version: answer.version }, { name: 'owner', version: 'not reported' },
+      { name: 'guardian', version: 'not reported', commit: 'not reported' },
+    ]);
+  });
+
   it('returns the registered node and its observed role identities in machine output', async () => {
     const { answer } = await nodesService.getNodeDaemonStatus({ nodeId: SAMPLE_TEST });
-    const execution = { owner: { id: 'fixture-owner', pid: 108 }, supervision: { guardianPid: 109 } };
-    const reported = { ...answer, execution };
+    const stamp = { commit: 'a'.repeat(40), dirty: false, builtAt: '2026-01-03T01:02:03Z' };
+    const ownerBuild = { ...stamp, commit: 'b'.repeat(40) };
+    const execution = { owner: { id: 'fixture-owner', pid: 108 }, ownerBuild, supervision: { guardianPid: 109 } };
+    const reported = { ...answer, build: stamp, execution };
     nodesService.getNodeDaemonStatus.mockResolvedValueOnce({
       nodeId: SAMPLE_TEST, reachable: true, error: null, answer: reported,
     });
@@ -142,7 +174,11 @@ describe('remote status', () => {
       expect(output).toHaveBeenCalledTimes(1);
       const receipt = JSON.parse(String(output.mock.calls[0]![0]));
       expect(receipt).toMatchObject({
-        ok: true, data: { target: 'sample-test', nodeId: SAMPLE_TEST, via: 'mesh', pid: answer.pid, execution },
+        ok: true, data: { target: 'sample-test', nodeId: SAMPLE_TEST, via: 'mesh', pid: answer.pid, execution, roles: {
+          backend: { version: answer.version, commit: stamp.commit, pid: answer.pid },
+          owner: { version: null, commit: ownerBuild.commit, pid: 108 },
+          guardian: { version: null, commit: null, pid: 109 },
+        } },
       });
       expect(receipt.data.apps).toEqual(SIX_APPS);
       expect(writes).toEqual([]);
@@ -154,7 +190,8 @@ describe('remote status', () => {
 
     expect(nodesService.getNodeDaemonStatus).toHaveBeenCalledWith({ nodeId: SAMPLE_TEST });
     expect(text()).toContain('sample-test (203.0.113.185:9700) — online');
-    expect(text()).toContain('main(online), storage(online), quotes(online), payments(online), messaging(online), geo(online)');
+    expect(text()).toContain('6/6 online');
+    expect(tables.at(-1)).toEqual(SIX_APPS.map(app => ({ ...app, pid: '—', generation: 'not reported' })));
     expect(process.exitCode).not.toBe(1);
   });
 

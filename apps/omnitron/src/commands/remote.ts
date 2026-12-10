@@ -19,6 +19,8 @@ import { formatStatus, formatUptime } from '../shared/format.js';
 import { MeshAsker, askMachine, knownMachines } from './fleet-asking.js';
 import { formatCheckedAt, formatDaemon } from './node.js';
 import { emitError, emitJson, isJsonMode } from './output.js';
+import { runtimeRoleVersions } from '../shared/dto/backend.js';
+import { printExecutionStatus, printRuntimeRoles } from './status-display.js';
 
 export async function remoteAddCommand(
   alias: string,
@@ -204,6 +206,7 @@ export async function remoteStatusCommand(alias: string): Promise<void> {
     }
 
     const status = answer.value;
+    const roles = runtimeRoleVersions(status);
     if (isJsonMode()) {
       emitJson({
         target: machine.name,
@@ -214,17 +217,27 @@ export async function remoteStatusCommand(alias: string): Promise<void> {
         uptime: status.uptime,
         build: status.build,
         execution: status.execution,
+        roles,
         apps: status.apps.map(app => ({ name: app.name, status: app.status, pid: app.pid, generation: app.generation })),
       });
       return;
     }
-    log.success(`${where} — online${answer.via === 'mesh' ? ', through the master\'s mesh' : ''}`);
-    log.info(`  PID: ${status.pid}  |  Version: ${status.version}  |  Uptime: ${formatUptime(status.uptime)}`);
-    if (status.build) log.info(`  Build: ${status.build.commit}${status.build.dirty ? ' (dirty)' : ''}`);
-    if (status.execution?.owner) log.info(`  Owner PID: ${status.execution.owner.pid}`);
-    if (status.execution?.supervision) log.info(`  Guardian PID: ${status.execution.supervision.guardianPid}`);
+    log.success(`${where} — online · ${answer.via} · uptime ${formatUptime(status.uptime)}`);
+    if (machine.nodeId) log.info(`Node ID  ${machine.nodeId}`);
+    printRuntimeRoles(roles);
+    printExecutionStatus(status.execution);
+    const online = status.apps.filter(app => app.status === 'online').length;
+    log.step(`Applications · ${online}/${status.apps.length} online`);
     if (status.apps.length > 0) {
-      log.info(`  Apps: ${status.apps.map((a) => `${a.name}(${a.status})`).join(', ')}`);
+      table({ width: 'full', wordWrap: 'wrap', borders: 'rounded',
+        data: status.apps.map(app => ({ name: app.name, status: formatStatus(app.status),
+          pid: app.pid ?? '—', generation: app.generation ?? 'not reported' })),
+        columns: [
+          { key: 'name', header: 'Application', priority: 1 },
+          { key: 'status', header: 'Status', width: 'content' },
+          { key: 'pid', header: 'PID', width: 'content', align: 'right' },
+          { key: 'generation', header: 'Generation', width: 'content' },
+        ] });
     }
   } finally {
     await mesh.close();

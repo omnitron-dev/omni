@@ -1087,7 +1087,7 @@ remote
 
 remote
   .command('status <alias>')
-  .description('Check remote server status')
+  .description('Show the node’s running Omnitron versions, Git commits, execution status and applications')
   .structuredAction(async (alias) => {
     const { remoteStatusCommand } = await import('../commands/remote.js');
     await remoteStatusCommand(alias);

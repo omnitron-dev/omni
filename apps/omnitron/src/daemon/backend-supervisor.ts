@@ -6,7 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { ADMIN_ROLES } from '../shared/roles.js';
-import { DEFAULT_DAEMON_CONFIG } from '../config/defaults.js';
+import { CLI_VERSION, DEFAULT_DAEMON_CONFIG } from '../config/defaults.js';
+import { OWN_BUILD, type BuildStamp } from '../shared/build-stamp.js';
 import { readSavedDaemonConfig, savedDaemonOverrides } from '../config/saved.js';
 import { expandPath } from '../shared/paths.js';
 import { createDaemonClient } from './daemon-client.js';
@@ -24,6 +25,8 @@ import { verifyBackendEntry } from './backend-candidate.js';
 import { recoverReviewedBackend } from './reviewed-backend-recovery.js';
 
 export interface SupervisorStatus {
+  version?: string;
+  build?: BuildStamp | null;
   kernelHandoff?: 1;
   migrationChecksumMetadata?: 1;
   nodeStorageExpansion?: 1;
@@ -71,7 +74,7 @@ export class BackendSupervisorService {
 
   @Public({ auth: { roles: ADMIN_ROLES } })
   async status(): Promise<SupervisorStatus> {
-    return { ...this.state, kernelHandoff: 1, migrationChecksumMetadata: 1, nodeStorageExpansion: 1, infrastructureAdoptionPreflight: 1, reviewedRecovery: 1, backendHandoffReviewProtocol: 1,
+    return { ...this.state, version: CLI_VERSION, build: OWN_BUILD, kernelHandoff: 1, migrationChecksumMetadata: 1, nodeStorageExpansion: 1, infrastructureAdoptionPreflight: 1, reviewedRecovery: 1, backendHandoffReviewProtocol: 1,
       operationPending: this.operationClaimed || (this.busy && !this.inspection) };
   }
 

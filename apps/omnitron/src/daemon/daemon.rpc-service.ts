@@ -256,7 +256,6 @@ export class DaemonRpcService implements IDaemonService {
 
     return {
       version: CLI_VERSION,
-      // Which commit is running: the package version is 0.2.0 on every build.
       build: OWN_BUILD,
       execution: this.daemon.backendRuntimeStatus(),
       pid: process.pid,

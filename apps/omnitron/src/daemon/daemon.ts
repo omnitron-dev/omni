@@ -344,7 +344,8 @@ export class OmnitronDaemon {
   private consoleStartup: BackendRuntimeStatus['consoleStartup'];
   private runtimeRestartAdmission: { digest: string; request: RuntimeRestartPrepareRequest; ready: Promise<RuntimeRestartConfiguration> } | null = null;
   private rollbackHold: { digest: string; attempt: string; timer: NodeJS.Timeout } | null = null;
-  private supervision: BackendRuntimeStatus['supervision'];
+  private readSupervision: (() => BackendRuntimeStatus['supervision']) | undefined;
+  private get supervision(): BackendRuntimeStatus['supervision'] { return this.readSupervision?.(); }
 
   /** Daemon config accessor for external use (e.g., DaemonRpcService) */
   get daemonConfig(): IDaemonConfig { return this.dc; }
@@ -369,13 +370,14 @@ export class OmnitronDaemon {
 
   backendRuntimeStatus(): BackendRuntimeStatus {
     const owner = this.execution?.state();
+    const supervision = this.supervision;
     return {
       mode: this.execution ? 'resident' : 'coupled', handoffSupported: !!this.execution,
       ...(!this.execution ? { reason: 'This daemon owns application forks and threads directly. Installing the resident owner requires one controlled application restart; hot adoption is unavailable.' } : {}),
       ...(owner ?? {}),
       ...(this.recoveryMonitor ? { recovery: this.recoveryMonitor.status() } : {}),
       ...(this.consoleStartup ? { consoleStartup: structuredClone(this.consoleStartup) } : {}),
-      ...(this.supervision ? { supervision: this.supervision } : {}),
+      ...(supervision ? { supervision } : {}),
       blockers: {
         ...(this.kernelRollouts?.activeCount() ? { kernelRollouts: this.kernelRollouts.activeCount() } : {}),
         terminalSessions: this.terminalRpcService?.activeSessionCount() ?? 0,
@@ -774,7 +776,7 @@ export class OmnitronDaemon {
     if (this.dc.executionHost?.enabled) {
       const connection = await connectExecutionOwner(config, this.dc, createNullLogger(), options?.backendHandoff?.ticket);
       this.execution = connection.client;
-      this.supervision = connection.supervision;
+      this.readSupervision = connection.supervision;
       if (coldBatch?.configuration) {
         const { observeColdOwner } = await import('../project/cold-stack-start.js');
         await observeColdOwner(OMNITRON_HOME, coldBatch);

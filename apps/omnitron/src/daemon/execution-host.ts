@@ -14,6 +14,7 @@ import type { ExecutionJournal } from './execution-journal.js';
 import type { ExecutionMetricsSink } from '../observability/metrics-bridge.js';
 import { OWNER_CAPABILITIES, type ExecutionCapabilities } from './execution-capabilities.js';
 import { OWN_BUILD, type BuildStamp } from '../shared/build-stamp.js';
+import { CLI_VERSION } from '../config/defaults.js';
 import type { BackendRuntimeStatus } from '../shared/dto/backend.js';
 import type { WatchedApplication } from '../shared/dto/services.js';
 
@@ -42,6 +43,7 @@ export interface ExecutionEvent {
 
 interface ExecutionSnapshotState {
   protocol: 1;
+  ownerVersion?: string;
   ownerBuild?: BuildStamp | null;
   runtime?: NonNullable<BackendRuntimeStatus['ownerRuntime']>;
   capabilities?: ExecutionCapabilities;
@@ -154,7 +156,7 @@ export class ExecutionHostService {
       ...(this.hooks.logs ? { logs: { protocol: 1 as const, journal: this.hooks.logs.stats() } } : {}),
       ...(this.hooks.statePersistence ? { statePersistence: this.hooks.statePersistence() } : {}),
       ...(this.hooks.loggerHealth ? { logSinks: this.hooks.loggerHealth() } : {}),
-      protocol: 1, ownerBuild: OWN_BUILD, capabilities: OWNER_CAPABILITIES, revision: ++this.revision, status: this.fence.status(), workers,
+      protocol: 1, ownerVersion: CLI_VERSION, ownerBuild: OWN_BUILD, capabilities: OWNER_CAPABILITIES, revision: ++this.revision, status: this.fence.status(), workers,
       runtime: { node: process.version, abi: process.versions.modules, platform: process.platform, arch: process.arch },
       devMode: this.orchestrator.devMode, watchEnabled: this.orchestrator.devMode,
       watchedApps: this.orchestrator.getWatchedApps(),

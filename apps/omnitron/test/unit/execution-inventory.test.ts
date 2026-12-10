@@ -6,6 +6,7 @@ import { ControllerHandoff } from '@omnitron-dev/titan-pm';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { ExecutionHostService } from '../../src/daemon/execution-host.js';
 import { ExecutionClient } from '../../src/daemon/execution-client.js';
+import { CLI_VERSION } from '../../src/config/defaults.js';
 import { DaemonRpcService } from '../../src/daemon/daemon.rpc-service.js';
 import { LogManager } from '../../src/monitoring/log-manager.js';
 import { runtimeDiagnostics } from '../../src/monitoring/runtime-diagnostics.js';
@@ -59,6 +60,9 @@ it('preserves the full response for old readers and omits only raw rings from an
   const { host, emitLog, getTail, grant } = fixture();
   emitLog(names[0]!, 'event line');
   const full = await host.snapshot(), light = await host.snapshot(EXECUTION_INVENTORY);
+  expect(full.ownerVersion).toBe(CLI_VERSION);
+  const { client } = await controller(host);
+  expect(client.state()?.ownerVersion).toBe(CLI_VERSION);
   expect(getTail.mock.calls).toEqual([[1000], [1000]]);
   expect(full.apps.map(app => app.logs)).toEqual([original, original]);
   expect(light).toEqual({ ...full, revision: full.revision + 1, ...EXECUTION_INVENTORY,

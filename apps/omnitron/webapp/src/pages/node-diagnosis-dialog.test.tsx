@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { INodeWithStatus } from '@omnitron-dev/omnitron/dto/services';
 import { NodeDiagnosisDialog, NodeRelay, NodeSyncStatus } from './nodes';
@@ -31,6 +31,25 @@ beforeEach(() => {
   rpc['triggerNodeCheck']!.mockResolvedValue([]);
 });
 afterEach(cleanup);
+
+it('keeps the node’s three builds separate even when its application inventory is empty', async () => {
+  const commit = 'a'.repeat(40), ownerCommit = 'b'.repeat(40);
+  rpc['getNodeIndicators']!.mockResolvedValue(indicators('remote', 'healthy'));
+  rpc['getNodeDaemonStatus']!.mockResolvedValue({ nodeId: 'remote', reachable: true, answer: {
+    apps: [], pid: 101, version: '1.2.0', build: { commit, dirty: false },
+    execution: { owner: { pid: 102 }, ownerVersion: '1.1.0', ownerBuild: { commit: ownerCommit, dirty: true },
+      supervision: { guardianPid: 103 } },
+  } });
+  render(view('remote'));
+  const roles = within(await screen.findByRole('table', { name: 'Omnitron roles' }));
+  expect(roles.getByRole('row', { name: /backend/ }).textContent).toContain(commit);
+  const owner = roles.getByRole('row', { name: /owner/ });
+  expect(owner.textContent).toContain('1.1.0');
+  expect(owner.textContent).toContain(ownerCommit);
+  expect(owner.textContent).toContain('uncommitted changes');
+  expect(within(roles.getByRole('row', { name: /guardian/ })).getAllByText('Not reported')).toHaveLength(2);
+  expect(screen.getByText('The node answered and is running no applications.')).toBeTruthy();
+});
 
 it('clears another node’s readings immediately while the selected node is still loading', async () => {
   const pending = deferred<ReturnType<typeof indicators>>();

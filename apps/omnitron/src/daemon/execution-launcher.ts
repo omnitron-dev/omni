@@ -11,7 +11,9 @@ import { PidManager } from './pid-manager.js';
 import { ExecutionClient } from './execution-client.js';
 import { ExecutionJournal } from './execution-journal.js';
 import { residentOwnerRefusal } from './execution-platform.js';
-import { readManagedRuntime, managedJobPid, verifyManagedIsolation } from './managed-runtime.js';
+import { readManagedRuntime, managedSupervisorSocket, verifyManagedIsolation, type ManagedRuntime } from './managed-runtime.js';
+import { privateControlClient } from './private-control-client.js';
+import type { BackendSupervisorService } from './backend-supervisor.js';
 import type { BackendRuntimeStatus } from '../shared/dto/backend.js';
 import { assertExecutionCapabilities, REQUIRED_OWNER_CAPABILITIES } from './execution-capabilities.js';
 
@@ -19,9 +21,39 @@ export function executionDirectory(dc: IDaemonConfig): string {
   return expandPath(dc.executionHost?.directory ?? path.join(path.dirname(expandPath(dc.pidFile)), 'execution'));
 }
 
+/** Observe the verified parent over its private socket. A slow or older guardian
+ * must not delay startup, public status reads, or an owner handoff. */
+export function observeManagedSupervision(config: ManagedRuntime, guardianPid: number) {
+  const base = { type: 'independent' as const, guardianPid,
+    ownerUnit: process.platform === 'darwin' ? config.owner.label : config.owner.unit,
+    backendUnit: process.platform === 'darwin' ? config.backend.label : config.backend.unit };
+  let observed: NonNullable<BackendRuntimeStatus['supervision']> = base;
+  let nextAttempt = 0;
+  async function observe() {
+    const connection = await privateControlClient<BackendSupervisorService>(managedSupervisorSocket(config), 'OmnitronSupervisor', 1500, 1500);
+    try {
+      const report = await connection.service.status();
+      if (report.pid !== guardianPid || process.ppid !== guardianPid) throw Error('The guardian identity changed');
+      observed = { ...base, ...(report.version !== undefined && { guardianVersion: report.version }),
+        ...(report.build !== undefined && { guardianBuild: report.build }) };
+    } finally { await connection.close(); }
+  }
+  function current() {
+    if (process.ppid !== guardianPid) return undefined;
+    if (performance.now() >= nextAttempt) {
+      // One in-flight read. Cache a successful reply for this parent's lifetime.
+      nextAttempt = Infinity;
+      void observe().catch(() => { nextAttempt = performance.now() + 30_000; });
+    }
+    return observed;
+  }
+  current();
+  return current;
+}
+
 export async function connectExecutionOwner(
   config: IEcosystemConfig, dc: IDaemonConfig, logger: ILogger, ticket?: HandoffTicket,
-): Promise<{ client: ExecutionClient; reused: boolean; supervision?: NonNullable<BackendRuntimeStatus['supervision']> }> {
+): Promise<{ client: ExecutionClient; reused: boolean; supervision?: ReturnType<typeof observeManagedSupervision> }> {
   const managed = await readManagedRuntime();
   const refusal = managed ? null : residentOwnerRefusal();
   if (refusal) throw new Error(refusal);
@@ -35,9 +67,10 @@ export async function connectExecutionOwner(
       (process.getuid && stat.uid !== process.getuid())) throw new Error('Execution directory must be private and owned by this user');
   const marker = new PidManager(path.join(directory, 'owner.pid'));
   const reused = marker.isRunning();
+  const guardianPid = process.ppid;
   if (managed) {
     if (path.resolve(managed.directory) !== path.resolve(directory) || !reused) throw new Error('The independently supervised execution owner is not ready');
-    await verifyManagedIsolation(managed, marker.getPid()!, await managedJobPid(managed, 'backend'), process.pid);
+    await verifyManagedIsolation(managed, marker.getPid()!, guardianPid, process.pid);
   }
   if (!reused) {
     if (ticket) throw new Error('The execution owner died during handoff; refusing to restart or adopt applications silently');
@@ -87,8 +120,6 @@ export async function connectExecutionOwner(
       if (reused && snapshot.apps.length > 0) throw new Error('Resident applications are already running. Restore the saved backend handoff instead of running startup reconciliation.');
       await client.acquire();
     }
-    return { client, reused, ...(managed ? { supervision: { type: 'independent' as const, guardianPid: process.ppid,
-      ownerUnit: process.platform === 'darwin' ? managed.owner.label : managed.owner.unit,
-      backendUnit: process.platform === 'darwin' ? managed.backend.label : managed.backend.unit } } : {}) };
+    return { client, reused, ...(managed && { supervision: observeManagedSupervision(managed, guardianPid) }) };
   } catch (error) { await client.close(); throw error; }
 }

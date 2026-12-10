@@ -1,5 +1,6 @@
 import type { BuildStamp } from '../build-stamp.js';
 import type { TargetRuntime } from '../../release/target-runtime.js';
+import type { DaemonStatusDto } from '../../config/types.js';
 
 /** Counters all resident backends must report before transferring control. */
 export const BACKEND_ACTIVITY_COUNTERS = ['terminalSessions', 'fileTransfers', 'pipelineRuns', 'releaseBuilds'] as const;
@@ -9,6 +10,8 @@ export interface BackendRuntimeStatus {
   handoffSupported: boolean;
   reason?: string;
   owner?: { id: string; pid: number; startedAt: string };
+  /** Package version reported by the running owner, independently of the backend. */
+  ownerVersion?: string;
   /** The build loaded by the process running applications. Older owners omit it. */
   ownerBuild?: BuildStamp | null;
   /** Actual process supervising source applications; omitted when not observed. */
@@ -32,8 +35,28 @@ export interface BackendRuntimeStatus {
     review?: { digest: string; direction: 'target' | 'previous' };
     reason: string | null;
   };
-  supervision?: { type: 'independent'; guardianPid: number; ownerUnit: string; backendUnit: string };
+  supervision?: {
+    type: 'independent'; guardianPid: number; ownerUnit: string; backendUnit: string;
+    guardianVersion?: string;
+    guardianBuild?: BuildStamp | null;
+  };
   blockers: Record<typeof BACKEND_ACTIVITY_COUNTERS[number], number> & { kernelRollouts?: number; backupOperations?: number };
+}
+
+/** Present exactly the roles observed in this node's response, including older protocols. */
+export function runtimeRoleVersions(status: Pick<DaemonStatusDto, 'pid' | 'version' | 'build' | 'execution'>) {
+  const component = (pid: number, version: string | undefined, build: BuildStamp | null | undefined) => ({
+    pid, version: version ?? null, commit: build?.commit ?? null, dirty: build?.dirty ?? null,
+    ...(build === null && { unstamped: true }),
+    ...(build && { builtAt: build.builtAt, timeBasis: build.timeBasis ?? 'build' }),
+  });
+  const execution = status.execution;
+  return {
+    backend: component(status.pid, status.version, status.build),
+    owner: execution?.owner ? component(execution.owner.pid, execution.ownerVersion, execution.ownerBuild) : null,
+    guardian: execution?.supervision ? component(execution.supervision.guardianPid,
+      execution.supervision.guardianVersion, execution.supervision.guardianBuild) : null,
+  };
 }
 
 /** Binds admission to the resident observed by authenticated daemon status. */

@@ -105,8 +105,8 @@ function reviewedConsole(direction: 'target' | 'previous') {
 }
 
 function retainedControl() {
-  boundary.connect.mockResolvedValue({ client: owner, supervision: { type: 'independent', guardianPid: process.pid,
-    ownerUnit: 'fixture-owner', backendUnit: 'fixture-backend' } });
+  boundary.connect.mockResolvedValue({ client: owner, supervision: () => ({ type: 'independent', guardianPid: process.pid,
+    ownerUnit: 'fixture-owner', backendUnit: 'fixture-backend' }) });
   Object.assign(project, { captureRecoveryState: () => ({}), recoveryRegistryDigest: () => 'd'.repeat(64) });
   Object.assign(owner, { recoverySnapshot: async () => ({ status: { phase: 'active', inFlight: 0,
     controller: { ownerId: 'fixture-owner', controllerId: owner.controllerId, epoch: 1 } }, inventoryDigest: 'e'.repeat(64) }) });

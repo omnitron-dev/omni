@@ -35,6 +35,8 @@ import { alpha, keyframes, useTheme, type Theme } from '@mui/material/styles';
 
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { EmptyContent } from '@omnitron-dev/prism/components/empty-content';
+import { TableViewport } from '@omnitron-dev/prism/components/table';
+import { Table, TableBody, TableCell, TableHead, TableRow } from '@mui/material';
 import { FormAlert } from '@omnitron-dev/prism/components/alert';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
 import { useSnackbar } from '@omnitron-dev/prism/components/snackbar';
@@ -52,6 +54,7 @@ import type {
 } from '@omnitron-dev/omnitron/dto/services';
 import { verdictOf, omnitronVerdict, firstReason, clusterDisagreement, clusterAuthorityProblems, clusterParticipation, type LayerVerdict } from 'src/utils/node-diagnosis';
 import { omnitronFinding } from '@omnitron-dev/omnitron/node-check';
+import { runtimeRoleVersions } from '@omnitron-dev/omnitron/dto/services';
 import { meshReading, syncFinding, syncSeverity, syncWords, syncProgressWords, historyWords } from '@omnitron-dev/omnitron/sync-reading';
 import { appsMemoryOf } from 'src/utils/daemon-memory';
 import { logHref } from 'src/utils/log-location';
@@ -725,6 +728,30 @@ function HistoryRow({ row, isLocal }: { row: HealthCheckRow; isLocal: boolean })
  * reason rather than an empty list, because "we could not ask" and "it runs
  * nothing" are not the same sentence.
  */
+function NodeRuntimeRoles({ status }: { status: DaemonStatusDto }) {
+  const roles = runtimeRoleVersions(status);
+  return (
+    <TableViewport label="Omnitron roles">
+      <Table size="small" aria-label="Omnitron roles">
+        <TableHead><TableRow>
+          <TableCell>Role</TableCell><TableCell>Package version</TableCell><TableCell>PID</TableCell><TableCell>Git commit</TableCell>
+        </TableRow></TableHead>
+        <TableBody>{Object.entries(roles).map(([name, role]) => role && (
+          <TableRow key={name}>
+            <TableCell component="th" scope="row">{name}</TableCell>
+            <TableCell>{role.version ?? 'Not reported'}</TableCell>
+            <TableCell>{role.pid}</TableCell>
+            <TableCell sx={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }}>
+              {role.commit ?? (role.unstamped ? 'Unstamped' : 'Not reported')}
+              {role.dirty && <Typography component="span" variant="caption" color="warning.main"> · uncommitted changes</Typography>}
+            </TableCell>
+          </TableRow>
+        ))}</TableBody>
+      </Table>
+    </TableViewport>
+  );
+}
+
 function NodeApps({ data, health }: {
   data: INodeDaemonAnswer<DaemonStatusDto> | null;
   health: INodeDaemonAnswer<AggregatedHealthDto> | null;
@@ -749,23 +776,18 @@ function NodeApps({ data, health }: {
   }
 
   const status = data.answer;
-  if (status.apps.length === 0) {
-    return (
-      <Typography variant="body2" sx={{ py: 1, color: 'text.secondary' }}>
-        The node answered and is running no applications.
-      </Typography>
-    );
-  }
-
   const tone = (st: string) =>
     st === 'online' ? 'success' : st === 'starting' ? 'warning' : st === 'stopped' ? 'default' : 'error';
 
   return (
     <Box sx={{ py: 0.5 }}>
-      <Typography variant="caption" sx={{ display: 'block', mb: 1, color: 'text.secondary' }}>
+      <NodeRuntimeRoles status={status} />
+      {status.apps.length === 0 ? <Typography variant="body2" sx={{ py: 1, color: 'text.secondary' }}>
+        The node answered and is running no applications.
+      </Typography> : <Typography variant="caption" sx={{ display: 'block', my: 1, color: 'text.secondary' }}>
         {status.apps.filter(app => app.status === 'online').length} of {status.apps.length} online · {status.totalCpu.toFixed(1)}% CPU ·{' '}
         {(appsMemoryOf(status) / 1024 / 1024).toFixed(0)} MB
-      </Typography>
+      </Typography>}
       {status.apps.map((app) => (
         <Box key={app.name}>
         <Stack

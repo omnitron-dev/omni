@@ -18,7 +18,7 @@ beforeEach(() => native.mockReset().mockResolvedValue(stamp));
 function fixture() {
   const execution = { controllerId: 'controller', controlledOwnerSnapshot: vi.fn(async (): Promise<ReturnType<typeof snapshot> & { ownerBuild?: BuildStamp | null }> => snapshot()) };
   const daemon = Object.create(OmnitronDaemon.prototype) as OmnitronDaemon;
-  Object.assign(daemon, { execution, supervision: { type: 'independent' } });
+  Object.assign(daemon, { execution, readSupervision: () => ({ type: 'independent' }) });
   return { daemon, execution };
 }
 
@@ -69,7 +69,7 @@ describe('application release admission using a supervised legacy owner', () => 
     expect(native).not.toHaveBeenCalled();
     execution.controlledOwnerSnapshot.mockResolvedValueOnce(snapshot()).mockResolvedValueOnce({ ...snapshot(), ownerBuild: different });
     await expect(daemon.attestApplicationOwner(expected)).rejects.toThrow('different build');
-    Object.assign(daemon,{ supervision:null });
+    Object.assign(daemon, { readSupervision: undefined });
     await expect(daemon.attestApplicationOwner(expected)).rejects.toThrow('independent OS supervision');
   });
 

@@ -23,7 +23,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { buildBundle, buildOwnBundle, ownBuildRefusal } from '../../src/services/bundle-builder.js';
 import { readBuildStamp } from '../../src/shared/build-stamp.js';
-import { describeBuild } from '../../src/commands/status.js';
+import { roleCommit } from '../../src/commands/status-display.js';
+import { runtimeRoleVersions } from '../../src/shared/dto/backend.js';
 
 const STAMPER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts/stamp-build.mjs');
 const A = 'a'.repeat(40);
@@ -142,9 +143,11 @@ describe('the build writes its own stamp', () => {
 
 describe('the daemon says which commit it runs', () => {
   it('prints the commit, and says so when it cannot', () => {
-    expect(describeBuild(clean)).toContain('aaaaaaaa');
-    expect(describeBuild({ ...clean, dirty: true })).toContain('uncommitted');
-    expect(describeBuild(null)).toContain('unstamped');
-    expect(describeBuild(undefined)).toContain('older daemon');
+    const render = (build?: typeof clean | null) =>
+      roleCommit(runtimeRoleVersions({ pid: 7, version: '1.0.0', ...(build !== undefined && { build }) }).backend);
+    expect(render(clean)).toContain(A);
+    expect(render({ ...clean, dirty: true })).toContain('uncommitted');
+    expect(render(null)).toContain('unstamped');
+    expect(render()).toContain('not reported');
   });
 });

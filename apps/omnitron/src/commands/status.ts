@@ -14,6 +14,8 @@ import { formatUptime, formatMemoryColored } from '../shared/format.js';
 import { expandPath } from '../shared/paths.js';
 import { reportAbsence } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
+import { runtimeRoleVersions } from '../shared/dto/backend.js';
+import { printExecutionStatus, printRuntimeRoles } from './status-display.js';
 
 export async function statusCommand(): Promise<void> {
   const client = createDaemonClient();
@@ -45,6 +47,7 @@ export async function statusCommand(): Promise<void> {
     }
 
     const status = await client.status();
+    const roles = runtimeRoleVersions(status);
 
     const onlineApps = status.apps.filter((a: any) => a.status === 'online');
     const erroredApps = status.apps.filter((a: any) => a.status === 'errored' || a.status === 'crashed');
@@ -53,6 +56,7 @@ export async function statusCommand(): Promise<void> {
     {
       if (emitJson({
         version: status.version,
+        roles,
         ...(status.build !== undefined ? { build: status.build } : {}),
         ...(status.execution !== undefined ? { execution: status.execution } : {}),
         pid: status.pid,
@@ -71,12 +75,6 @@ export async function statusCommand(): Promise<void> {
 
     // Daemon status only — no app table (use `omnitron list` for apps)
     const headerLines = [
-      `Version:    ${prism.bold(status.version)}${describeBuild(status.build)}`,
-      `PID:        ${status.pid}`,
-      ...(status.execution?.owner ? [`Owner:      ${status.execution.owner.pid} · epoch ${status.execution.epoch} · ${status.execution.phase}`]
-        : status.execution ? ['Handoff:    initial owner installation requires a controlled restart'] : []),
-      ...(status.execution?.connection ? [`Owner RPC:  ${status.execution.connection.status}${status.execution.connection.error ? ` · ${status.execution.connection.error}` : ''}`] : []),
-      ...(status.execution?.ownerRuntime ? [`Owner Node: ${status.execution.ownerRuntime.node} · ABI ${status.execution.ownerRuntime.abi} · ${status.execution.ownerRuntime.platform}/${status.execution.ownerRuntime.arch}`] : []),
       `Uptime:     ${formatUptime(status.uptime)}`,
       // The daemon's own memory and the apps' apart; a daemon on an older
       // build answers only the sum, and says so.
@@ -93,21 +91,12 @@ export async function statusCommand(): Promise<void> {
     ];
 
     box(headerLines.join('\n'), 'Omnitron Daemon');
+    printRuntimeRoles(roles);
+    printExecutionStatus(status.execution);
   } catch (err) {
     emitError(err);
     process.exitCode = 1;
   } finally {
     await client.disconnect();
   }
-}
-
-/**
- * Which commit the daemon runs. The package version is `0.2.0` on every
- * build, so `Version: 0.2.0` said nothing about what was running.
- */
-export function describeBuild(build: import('../shared/build-stamp.js').BuildStamp | null | undefined): string {
-  if (build === undefined) return prism.dim(' · build not reported (older daemon)');
-  if (build === null) return prism.dim(' · unstamped build (running from source, or built without a stamp)');
-  const at = build.builtAt.replace('T', ' ').slice(0, 16);
-  return ` · ${build.commit.slice(0, 8)}${build.dirty ? prism.yellow(' + uncommitted changes') : ''} ${prism.dim(`${build.timeBasis === 'source' ? 'source' : 'built'} ${at} UTC`)}`;
 }

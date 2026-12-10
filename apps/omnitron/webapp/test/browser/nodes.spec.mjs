@@ -6,6 +6,8 @@ const registry = [
 ];
 const path = '/nodes?node=worker-west';
 const handle = 'sample/deployed/reader';
+const backendCommit = 'a'.repeat(40);
+const ownerCommit = 'b'.repeat(40);
 
 async function setup(context, grants, readings = {}) {
   const reads = [];
@@ -21,7 +23,10 @@ async function setup(context, grants, readings = {}) {
     'OmnitronNodes.getNodeDaemonStatus': ({ nodeId }) => {
       if (!registry.some(item => item.id === nodeId)) return { nodeId, reachable: false, error: 'No such node', answer: null };
       return {
-        nodeId, reachable: true, error: null, answer: { totalCpu: 1, totalMemory: 1024, apps: [
+        nodeId, reachable: true, error: null, answer: { totalCpu: 1, totalMemory: 1024,
+          version: '1.2.0', pid: 101, build: { commit: backendCommit, dirty: false },
+          execution: { owner: { pid: 102 }, ownerVersion: '1.1.0', ownerBuild: { commit: ownerCommit, dirty: false },
+            supervision: { guardianPid: 103 } }, apps: [
           { name: nodeId === 'local' ? 'controller-only' : handle, status: 'online', memory: 1024, pid: 42, port: 4000, restarts: 0, uptime: 1200 },
         ] },
       };
@@ -56,6 +61,10 @@ test('node applications open by registry ID and retain the selected runtime thro
   await expect(logs).toHaveAttribute('href', '/logs?app=sample%2Fdeployed%2Freader&node=worker-west');
   await page.reload();
   await expect(page.getByRole('heading', { level: 1, name: 'Applications on West worker' })).toBeVisible();
+  const roles = page.getByRole('table', { name: 'Omnitron roles' });
+  await expect(roles.getByRole('row', { name: /backend/ })).toContainText(backendCommit);
+  await expect(roles.getByRole('row', { name: /owner/ })).toContainText(ownerCommit);
+  await expect(roles.getByRole('row', { name: /guardian/ }).getByText('Not reported')).toHaveCount(2);
   await expect(page.getByText('Health: healthy')).toBeVisible();
   await logs.click();
   await expect(page).toHaveURL(url + '/logs?app=sample%2Fdeployed%2Freader&node=worker-west');

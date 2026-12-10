@@ -595,16 +595,23 @@ export class OrchestratorService extends EventEmitter {
     private readonly pm: ProcessManager,
     private readonly stateStore: StateStore,
     cwd?: string,
-    private readonly ownerOptions: { reapForeignOrphans?: boolean; allowSdklessBootstrap?: boolean } = {},
+    private readonly ownerOptions: {
+      reapForeignOrphans?: boolean;
+      allowSdklessBootstrap?: boolean;
+      captureLog?: (app: string, line: string, context?: ProcessOutputContext) => Promise<void>;
+    } = {},
   ) {
     super();
     this.cwd = cwd ?? process.cwd();
-    if (pm.outputCaptureVersion === 1) pm.on('process:output', (name: string, line: string, stream: 'stdout' | 'stderr', context: ProcessOutputContext) => {
+    const acceptOutput = (name: string, line: string, stream: 'stdout' | 'stderr', context: ProcessOutputContext) => {
       const app = [...this.handles.keys()].filter(key => name === key || name.startsWith(`${key}/`) || name.startsWith(`${key}-`))
         .sort((a, b) => b.length - a.length)[0];
       const handle = app ? this.handles.get(app) : undefined;
-      if (app && handle) this.childLogForwarder(app, handle)(line, stream, context);
-    });
+      if (app && handle) return this.childLogForwarder(app, handle)(line, stream, context);
+      return undefined;
+    };
+    if (pm.setOutputSink) pm.setOutputSink(acceptOutput);
+    else if (pm.outputCaptureVersion === 1) pm.on('process:output', acceptOutput);
     this.topologyReady = new Promise<void>((resolve) => {
       this.resolveTopologyReady = resolve;
     });
@@ -2495,7 +2502,8 @@ export class OrchestratorService extends EventEmitter {
     handle.release = await verifyLaunchRelease(entry, handle.generation, [installedExecutable(entry, this.cwd)]);
     const launch = entry.releaseRoot || installed || handle.release.state === 'confirmed'
       ? requireInstalledBinding(handle.release, installedEntryRevision(entry, config, this.cwd), installed) : undefined;
-    const child = await launchClassic(entry, handle, this.cwd, this.logger, this.appLogHandlers, Boolean(installed));
+    const child = await launchClassic(entry, handle, this.cwd, this.logger, this.childLogForwarder(entry.name, handle),
+      Boolean(installed), drained => this.pm.trackOutput?.(drained));
 
     child.on('exit', (code, signal) => {
       if (handle.status === 'stopping') {
@@ -3395,22 +3403,19 @@ export class OrchestratorService extends EventEmitter {
   private childLogForwarder(
     appName: string,
     handle: AppHandle
-  ): (line: string, stream: 'stdout' | 'stderr', context?: ProcessOutputContext) => void {
+  ): (line: string, stream: 'stdout' | 'stderr', context?: ProcessOutputContext) => void | Promise<void> {
     return (line: string, stream: 'stdout' | 'stderr', context?: ProcessOutputContext) => {
       // In-memory ring buffer (for live CLI tailing)
       // Accept durable capture before updating volatile views: a retry keeps
       // the same ID and must not duplicate the diagnostic ring.
-      for (const handler of this.appLogHandlers) handler(appName, line, context);
-
-      handle.appendLog(line);
-
-      // Separate stderr ring — feeds `lastExit.stderrTail` on death.
-      // Without this, the operator running `omnitron inspect` after
-      // a crash sees no hint at WHY (the in-flight pipe is gone).
-      if (stream === 'stderr') {
-        handle.appendStderr(line);
-      }
-
+      const publish = () => {
+        for (const handler of this.appLogHandlers) handler(appName, line, context);
+        handle.appendLog(line);
+        if (stream === 'stderr') handle.appendStderr(line);
+      };
+      const accepted = this.ownerOptions.captureLog?.(appName, line, context);
+      if (accepted) return accepted.then(publish);
+      return publish();
     };
   }
 
@@ -3431,6 +3436,9 @@ export class OrchestratorService extends EventEmitter {
       event: 'process.start_failed',
       err: { message: error.message, ...(childStack ? { stack: childStack } : {}) },
       msg: `Process failed to start: ${error.message}`,
+    });
+    void this.ownerOptions.captureLog?.(appName, entry).catch(cause => {
+      this.logger.error({ appName, cause }, 'Failed to persist child startup diagnostic');
     });
     for (const handler of this.appLogHandlers) {
       try {

@@ -1181,8 +1181,10 @@ export interface IWorkerHandle {
  * Spawn options
  */
 export interface ISpawnOptions extends IProcessOptions {
-  /** Parent-only capture, installed before worker readiness. Throw to apply pipe backpressure. */
+  /** Parent-only capture before worker readiness. A pending promise pauses the pipe, a rejection retries the frame. */
   onOutput?: import('./output-capture.js').ProcessOutputHandler;
+  /** Parent-only notification that a pipe has reached EOF and its final frame has been accepted. */
+  trackOutput?: (drained: Promise<void>) => void;
   processId?: string;
   /** @deprecated Constructor alias for existing custom spawners. Native workers consume the inherited process options. */
   config?: IProcessOptions;

@@ -17,7 +17,8 @@ export interface ProcessOutputContext {
   timeBasis?: 'observed';
 }
 
-export type ProcessOutputHandler = (line: string, stream: 'stdout' | 'stderr', context: ProcessOutputContext) => void;
+/** A returned promise acknowledges this frame. Synchronous consumers may return any value. */
+export type ProcessOutputHandler = (line: string, stream: 'stdout' | 'stderr', context: ProcessOutputContext) => unknown;
 
 /** UTF-8 framing with retry/backpressure. A rejected frame keeps its identity. */
 export class OutputCapture {
@@ -27,8 +28,10 @@ export class OutputCapture {
 
   constructor(readonly processId: string, private readonly deliver: ProcessOutputHandler) {}
 
-  attach(input: Readable | null | undefined, stream: 'stdout' | 'stderr'): void {
-    if (!input) return;
+  attach(input: Readable | null | undefined, stream: 'stdout' | 'stderr'): Promise<void> {
+    if (!input) return Promise.resolve();
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
     const decoder = new StringDecoder('utf8');
     let text = '';
     let undecodedBytes = 0;
@@ -39,7 +42,26 @@ export class OutputCapture {
     const times: Array<{ offset: number; at: string }> = [];
     let pending: { line: string; context: ProcessOutputContext; consumed: number } | null = null;
     let retry: NodeJS.Timeout | null = null;
+    let accepting = false;
+    const accepted = () => {
+      const { consumed, context } = pending!;
+      if (context.fragment) fragmentIndex++;
+      else { fragmentIndex = 0; lineId = null; }
+      while (times.length && times[0]!.offset < consumed) at = times.shift()!.at;
+      for (const time of times) time.offset -= consumed;
+      if (times[0]?.offset === 0) at = times.shift()!.at;
+      text = text.slice(consumed);
+      pending = null;
+      this.failures.delete(stream);
+    };
+    const rejected = (error: unknown) => {
+      this.failures.set(stream, error instanceof Error ? error.message : String(error));
+      input.pause();
+      retry = setTimeout(drain, 1000);
+      retry.unref();
+    };
     const drain = () => {
+      if (accepting) return;
       if (retry) { clearTimeout(retry); retry = null; }
       while (text.length || pending) {
         if (!pending) {
@@ -64,26 +86,31 @@ export class OutputCapture {
               sequence: ++this.sequence, capturedAt: at ?? new Date().toISOString(),
               ...(fragmented || fragmentIndex ? { fragment: fragmented, fragmentOf: lineId, fragmentIndex } : {}) } };
         }
-        try { this.deliver(pending.line, stream, pending.context); }
+        try {
+          const result = this.deliver(pending.line, stream, pending.context) as PromiseLike<unknown> | undefined;
+          if (typeof result?.then === 'function') {
+            accepting = true;
+            input.pause();
+            void Promise.resolve(result).then(() => {
+              accepting = false;
+              accepted();
+              drain();
+            }, error => {
+              accepting = false;
+              rejected(error);
+            });
+            return;
+          }
+        }
         catch (error) {
-          this.failures.set(stream, error instanceof Error ? error.message : String(error));
-          input.pause();
-          retry = setTimeout(drain, 1000);
-          retry.unref();
+          rejected(error);
           return;
         }
-        const consumed = pending.consumed;
-        if (pending.context.fragment) fragmentIndex++;
-        else { fragmentIndex = 0; lineId = null; }
-        while (times.length && times[0]!.offset < consumed) at = times.shift()!.at;
-        for (const time of times) time.offset -= consumed;
-        if (times[0]?.offset === 0) at = times.shift()!.at;
-        text = text.slice(consumed);
-        pending = null;
-        this.failures.delete(stream);
+        accepted();
       }
       if (!text.length && !undecodedBytes) at = null;
       if (!ended) input.resume();
+      else finish();
     };
     input.on('data', (chunk: Buffer | string) => {
       const receivedAt = new Date().toISOString();
@@ -106,6 +133,7 @@ export class OutputCapture {
     // Stream errors do not discard bytes already captured.
     input.once('error', (error: Error) => { this.failures.set(stream, error.message); end(); });
     this.drains.push(drain);
+    return finished;
   }
 
   retry(): void { for (const drain of this.drains) drain(); }

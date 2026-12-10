@@ -943,6 +943,7 @@ export class ProcessSpawner implements IProcessSpawner {
     const workerOptions = { ...options };
     delete workerOptions.config;
     delete workerOptions.onOutput;
+    delete workerOptions.trackOutput;
 
     // Prepare worker context
     const context: IWorkerContext = {
@@ -993,9 +994,7 @@ export class ProcessSpawner implements IProcessSpawner {
     let earlyBytes = 0;
     let earlyDropped = 0;
     const tails = { stdout: '', stderr: '' };
-    const capture = new OutputCapture(processId, (line, stream, outputContext) => {
-      // The durable consumer runs first. Failure pauses the pipe and retries this ID.
-      options.onOutput?.(line, stream, outputContext);
+    const rememberOutput = (line: string, stream: 'stdout' | 'stderr', outputContext: ProcessOutputContext) => {
       tails[stream] = (tails[stream] + line + '\n').slice(-64 * 1024);
       if (outputHandle) {
         if (!options.onOutput || this.config.forwardChildLogs !== false || outputHandle.hasLogConsumers()) outputHandle.emitLog(line, stream, outputContext);
@@ -1008,6 +1007,11 @@ export class ProcessSpawner implements IProcessSpawner {
           earlyDropped++;
         }
       }
+    };
+    const capture = new OutputCapture(processId, (line, stream, outputContext) => {
+      const accepted = options.onOutput?.(line, stream, outputContext) as PromiseLike<unknown> | undefined;
+      if (typeof accepted?.then === 'function') return accepted.then(() => rememberOutput(line, stream, outputContext));
+      return rememberOutput(line, stream, outputContext);
     });
 
     try {
@@ -1041,8 +1045,10 @@ export class ProcessSpawner implements IProcessSpawner {
 
       // An early Worker error precedes creation of the handle's lifecycle listener.
       worker.on('error', () => { /* waitForReady/WorkerHandle own the diagnosis */ });
-      capture.attach(worker.stdout, 'stdout');
-      capture.attach(worker.stderr, 'stderr');
+      const stdout = capture.attach(worker.stdout, 'stdout');
+      const stderr = capture.attach(worker.stderr, 'stderr');
+      options.trackOutput?.(stdout);
+      options.trackOutput?.(stderr);
 
       // Wait for worker to be ready — returns actual service name from the child
       const startupTimeout = options.startupTimeout ?? this.config.resources?.timeout ?? 30_000;

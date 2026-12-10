@@ -1,4 +1,4 @@
-import { OutputCapture, type ProcessOutputContext } from '@omnitron-dev/titan-pm';
+import { OutputCapture, type ProcessOutputHandler } from '@omnitron-dev/titan-pm';
 /**
  * Classic Launcher — Fork existing main.ts as a child process
  *
@@ -27,8 +27,12 @@ export async function launchClassic(
   handle: AppHandle,
   cwd: string,
   logger: ILogger,
-  logHandlers: Array<(appName: string, line: string, context?: ProcessOutputContext) => void> = [],
+  onOutput: ProcessOutputHandler = (line, stream) => {
+    handle.appendLog(line);
+    if (stream === 'stderr') handle.appendStderr(line);
+  },
   requireReady = false,
+  trackOutput?: (drained: Promise<void>) => void,
 ): Promise<ChildProcess> {
   cwd = path.resolve(cwd, entry.cwd ?? '.');
   let scriptPath = path.resolve(cwd, entry.script!);
@@ -85,13 +89,11 @@ export async function launchClassic(
   handle.childProcess = child;
   handle.pid = child.pid ?? null;
 
-  const capture = new OutputCapture(handle.healthRunId!, (line, stream, context) => {
-    for (const handler of logHandlers) handler(entry.name, line, context);
-    handle.appendLog(line);
-    if (stream === 'stderr') handle.appendStderr(line);
-  });
-  capture.attach(child.stdout, 'stdout');
-  capture.attach(child.stderr, 'stderr');
+  const capture = new OutputCapture(handle.healthRunId!, onOutput);
+  const stdout = capture.attach(child.stdout, 'stdout');
+  const stderr = capture.attach(child.stderr, 'stderr');
+  trackOutput?.(stdout);
+  trackOutput?.(stderr);
 
   // Wait for readiness
   await waitForReady(child, handle, logger, requireReady);

@@ -10,6 +10,8 @@ import { createRequire } from 'node:module';
 // An explicit compiled artifact: the test never rebuilds or edits a runtime
 // that might be serving real applications. Every file and process is ours.
 const dist = path.resolve(process.argv[2] ?? 'dist');
+const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'omni-owner-'));
+process.env.OMNITRON_HOME = directory;
 const requireRuntime = createRequire(path.join(dist, 'index.js'));
 const { Kysely, SqliteDialect } = await import(pathToFileURL(requireRuntime.resolve('kysely')));
 const Database = requireRuntime('better-sqlite3');
@@ -20,7 +22,6 @@ const { ExecutionClient } = await import(pathToFileURL(path.join(dist, 'daemon/e
 const { withControlDeadline } = await import(pathToFileURL(path.join(dist, 'daemon/private-control-client.js')));
 const { OWN_BUILD } = await import(pathToFileURL(path.join(dist, 'shared/build-stamp.js')));
 const { DEFAULT_ECOSYSTEM, DEFAULT_DAEMON_CONFIG } = await import(pathToFileURL(path.join(dist, 'config/defaults.js')));
-const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'omni-owner-'));
 await fs.chmod(directory, 0o700);
 const config = { ...DEFAULT_ECOSYSTEM, apps: [] };
 const sqlite = new Database(path.join(directory, 'fixture-logs.sqlite'));
@@ -123,6 +124,11 @@ try {
   // Commit, then deliberately lose its acknowledgment. The ordinary poll replays it.
   await collector.persistCaptured(capture.map(item => logEntryOf(item.value.app, item.value.record)));
   await first.activateObservations();
+  const replayDeadline = performance.now() + 10_000;
+  while ((await first.remote.readLogs()).length) {
+    assert.ok(performance.now() < replayDeadline, 'Controller did not acknowledge the replayed records');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
   const stored = await db.selectFrom('logs').selectAll().execute();
   assert.equal(stored.filter(row => row.message === largeMessage).length, 1);
   assert.equal(stored.filter(row => row.message === 'Error: fixture boot detail\n    at fixture').length, 1);
@@ -177,12 +183,18 @@ try {
   assert.equal(failures, 0);
   assert.ok(samples > 0);
   await current.orchestrator.stopAll(false);
+  current.setLogCollector(collector);
+  await current.activateObservations();
+  const { qualifyLogContention } = await import('./owner-log-contention.ts');
+  const logContention = await qualifyLogContention(directory, dist, current, config, logger,
+    () => db.selectFrom('logs').select('message').where('message', 'like', 'load/%').execute());
+  await current.orchestrator.stopAll(false);
   await current.shutdownOwner();
   const [code] = await ownerExited;
   assert.equal(code, 0);
   console.log(JSON.stringify({ test: 'resident-owner-handoff', transfers: 10, ownerPid: before.parent,
     applicationPid: before.pid, durableLogRecords: stored.length, replayWithoutDuplicates: true, retiredLogAcknowledgmentsRefused: 10, restarts: 0, reconnects: 3, httpSamples: samples, failedSamples: failures,
-    counterBefore: before.counter, counterAfter: after.counter, directory }));
+    counterBefore: before.counter, counterAfter: after.counter, logContention, directory }));
 } finally {
   if (sampler) clearInterval(sampler);
   await Promise.allSettled(clients.map(client => client.close()));

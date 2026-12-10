@@ -55,10 +55,12 @@ test('shows confirmed health, the original failed request and launch output in t
     handle: 'example/runtime/service-' + i, pid: 100 + i, health: 'healthy' }));
   const confirmation = { id: release, manifestSha256: preparation.manifestSha256, nodeId: node.nodeId, node: node.host + ':9700',
     confirmedAt: at, observedAt: at, startAfter: '2026-08-04T12:22:00Z', apps };
+  let observed = true;
+  let workerHealth = 'healthy';
   await stubInventory(page, {
-    'OmnitronProject.listStacks': [{ ...stack, launchConfirmation: confirmation, selectedRelease: { id: release, manifestSha256: preparation.manifestSha256 },
-      placements: [{ nodeKey: confirmation.node, appsObserved: true, apps: apps.map(app => ({ name: app.name, expected: true, process: app })) }],
-      health: { observedAt: at, apps: apps.map(app => ({ name: app.name, node: confirmation.node, status: 'healthy' })) } }],
+    'OmnitronProject.listStacks': () => [{ ...stack, launchConfirmation: confirmation, selectedRelease: { id: release, manifestSha256: preparation.manifestSha256 },
+      placements: [{ nodeKey: confirmation.node, appsObserved: observed, apps: apps.map(app => ({ name: app.name, expected: true, process: app })) }],
+      health: { observedAt: new Date().toISOString(), apps: apps.map((app, index) => ({ name: app.name, node: confirmation.node, status: index === 0 ? workerHealth : 'healthy' })) } }],
     'OmnitronProject.listRemoteReleasePreparations': [{ ...preparation, state: 'prepared', reason: undefined }],
     'OmnitronProject.getReleaseLaunchAttempts': { attempts: [{ id: 'initial', outcome: 'failed', at, message: 'Registration reply unavailable' }], next: null },
     'OmnitronProject.getDeployProgress': [{ operationId: 'earlier', project: 'example', stack: 'dev', releaseId: release,
@@ -72,7 +74,8 @@ test('shows confirmed health, the original failed request and launch output in t
   });
   await page.goto(url + path + '&activity=preparation%2Fprepare-one');
   const card = page.getByRole('region', { name: 'Deployment activity' });
-  await expect(card.getByRole('status').filter({ hasText: '6/6 healthy' })).toBeVisible();
+  const badge = card.getByRole('status').filter({ hasText: /\d\/6 healthy/ });
+  await expect(badge).toHaveText('6/6 healthy');
   await expect(card.getByRole('tab', { name: 'Launch · Launch confirmed' })).toHaveAttribute('aria-selected', 'true');
   await expect(card).toContainText('Registration reply unavailable');
   await expect(card).toContainText('Ready to serve');
@@ -82,6 +85,17 @@ test('shows confirmed health, the original failed request and launch output in t
   await expect(card).toContainText('Ready to serve');
   await card.getByRole('tab', { name: 'Build · Built' }).click();
   await expect(card.getByLabel('Saved build output')).toHaveText('Producer finished');
+  const refresh = page.getByRole('button', { name: 'Refresh deployments' });
+  workerHealth = 'unhealthy';
+  await refresh.click();
+  await expect(badge).toHaveText('5/6 healthy');
+  observed = false;
+  await refresh.click();
+  await expect(badge).toHaveText('6/6 healthy at confirmation');
+  workerHealth = 'healthy';
+  observed = true;
+  await refresh.click();
+  await expect(badge).toHaveText('6/6 healthy');
 });
 
 test('keeps a live producer log still while reading and resumes at the latest output', async ({ page, url }) => {

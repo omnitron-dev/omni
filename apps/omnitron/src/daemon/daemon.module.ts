@@ -26,7 +26,8 @@ import { TitanMetricsModule, METRICS_STORAGE_TOKEN, PostgresMetricsStorage, SQLi
 
 import { OrchestratorService } from '../orchestrator/orchestrator.service.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
-import { executionProcessConfig, executionLogManager } from './execution-config.js';
+import { executionProcessConfig, executionLogConfig } from './execution-config.js';
+import { LogManager } from '../monitoring/log-manager.js';
 import { StateStore } from './state-store.js';
 import { DaemonStateStore } from './daemon-state-store.service.js';
 import { InfrastructureGate } from '../infrastructure/infrastructure-gate.js';
@@ -427,7 +428,7 @@ export function createDaemonModule(ecosystemConfig: IEcosystemConfig, dc: IDaemo
       [
         LOG_MANAGER_TOKEN,
         {
-          useFactory: (orchestrator: OrchestratorControl) => executionLogManager(ecosystemConfig, dc, orchestrator, !execution),
+          useFactory: (orchestrator: OrchestratorControl) => new LogManager(executionLogConfig(ecosystemConfig, dc, !execution), orchestrator),
           inject: [ORCHESTRATOR_TOKEN],
           scope: Scope.Singleton,
         },

@@ -13,7 +13,9 @@ import { DaemonStateStore } from './daemon-state-store.service.js';
 import { PidManager } from './pid-manager.js';
 import { ExecutionJournal } from './execution-journal.js';
 import { ExecutionHostService } from './execution-host.js';
-import { executionProcessConfig, executionLogManager } from './execution-config.js';
+import { executionProcessConfig, executionLogConfig } from './execution-config.js';
+import { OwnerLogStore } from '../monitoring/owner-log-store.js';
+import { withControlDeadline } from './private-control-client.js';
 import { shutdownExecutionOwner } from './execution-shutdown.js';
 
 /** A resident process, separate from the replaceable backend and its system workers. */
@@ -48,10 +50,11 @@ export async function startExecutionOwner(options: {
   const state = new StateStore(store);
   await state.init();
   const pm = new ProcessManager(logger, executionProcessConfig(config));
-  const orchestrator = new OrchestratorService(logger, pm, state, undefined, { reapForeignOrphans: false, allowSdklessBootstrap: false });
+  const logs = await OwnerLogStore.open(executionLogConfig(config, daemonConfig));
+  const orchestrator = new OrchestratorService(logger, pm, state, undefined, {
+    reapForeignOrphans: false, allowSdklessBootstrap: false, captureLog: (app, line, context) => logs.append(app, line, context),
+  });
   orchestrator.setConfig(config);
-  const logs = executionLogManager(config, daemonConfig, orchestrator);
-  orchestrator.onAppLog((app, line, context) => logs.appendToFile(app, line, context));
 
   const netron = new Netron(logger, { id: `execution-${identity.id}` });
   netron.registerTransport('unix', () => new UnixSocketTransport());
@@ -81,7 +84,10 @@ export async function startExecutionOwner(options: {
       stopApplications: () => orchestrator.stopAll(false),
       stopProcesses: () => pm.shutdown({ timeout: 30_000 }),
       flushState: () => state.flush(),
-      flushLogs: () => logs.dispose(),
+      flushLogs: async () => {
+        await withControlDeadline(pm.drainOutput(), 30_000, 'Application output was not fully acknowledged before shutdown');
+        await logs.dispose();
+      },
       stopRpc: () => netron.stop(),
       closeStorage: () => store.dispose(),
       removePid: () => { pid.removeOwned(); },

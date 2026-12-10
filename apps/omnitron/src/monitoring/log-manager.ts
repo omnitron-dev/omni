@@ -111,7 +111,7 @@ export class LogManager {
 
   constructor(
     config: LogManagerConfig | LegacyLogManagerConfig,
-    private readonly orchestrator: OrchestratorService,
+    private readonly orchestrator?: Pick<OrchestratorService, 'resolveAppName'>,
   ) {
     this.shutdownProjectionTimeoutMs = 'shutdownProjectionTimeoutMs' in config ? config.shutdownProjectionTimeoutMs ?? 5000 : 5000;
     if (!Number.isSafeInteger(this.shutdownProjectionTimeoutMs) || this.shutdownProjectionTimeoutMs < 0) {
@@ -611,7 +611,7 @@ export class LogManager {
    * when exactly one captured app ends with it.
    */
   private capturedKey(name: string): string | undefined {
-    const resolved = this.orchestrator.resolveAppName?.(name);
+    const resolved = this.orchestrator?.resolveAppName?.(name);
     if (resolved !== undefined) return resolved;
     if (this.captured.has(name)) return name;
     if (name.includes('/')) return undefined;

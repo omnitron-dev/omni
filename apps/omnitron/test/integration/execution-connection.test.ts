@@ -32,6 +32,11 @@ class Owner {
   rejectAck = false;
   beforeObservation?: () => Promise<void>;
   afterObservation?: () => Promise<void>;
+  hasJournal = false;
+  logReads = 0;
+  logReceipts: Array<{ grant: ControllerGrant; records: Array<{ id: string; digest: string }> }> = [];
+  readonly logRecord = { id: randomUUID(), digest: 'a'.repeat(64), value: { app: 'fixture/local/worker',
+    record: { level: 'info', message: 'captured before handoff', time: Date.now() } } };
   revision = 0;
   constructor(readonly id: string) {}
 
@@ -45,6 +50,7 @@ class Owner {
       status: { owner: { id: this.id, pid: process.pid, startedAt: this.startedAt },
         controller: { ownerId: this.id, controllerId: this.controllerId, epoch: this.epoch }, phase: this.phase },
       apps: [], workers: [], events: [], acknowledgedEvent: 0, lastEvent: 0, droppedEvents: 0,
+      ...(this.hasJournal && { logs: { protocol: 1, journal: { pending: 1, assembling: 0, bytes: 42, error: null } } }),
       inventoryDigest: 'fixture', devMode: false, watchedApps: [], watchEnabled: false };
     if (input?.afterEvent !== undefined) await this.afterObservation?.();
     return snapshot;
@@ -55,6 +61,15 @@ class Owner {
     this.acknowledgments++;
     if (this.rejectAck) throw new Error('Controller acknowledgment was refused');
   }
+
+  @Public()
+  async readLogs() {
+    this.logReads++;
+    return this.logReceipts.length ? [] : [this.logRecord];
+  }
+
+  @Public()
+  async acknowledgeLogs(input: typeof this.logReceipts[number]) { this.logReceipts.push(input); }
 
   @Public()
   async mutate(input: unknown) {
@@ -203,6 +218,28 @@ it('waits for an in-flight observation before reporting replay activation comple
   expect(owner.snapshots.filter(input => input?.afterEvent !== undefined)).toEqual([{ ...inventoryOnly, afterEvent: 0 }]);
 });
 
+it('admits a controller and keeps polling while its captured log batch is waiting for storage', async () => {
+  const { owner, client, internals } = await fixture();
+  owner.hasJournal = true;
+  const gate = Promise.withResolvers<void>();
+  const persistCaptured = vi.fn(() => gate.promise);
+  client.setLogCollector({ setCaptureStatus: vi.fn(), persistCaptured } as never);
+  let admitted = false;
+  const activation = client.activateObservations().then(() => { admitted = true; });
+  try {
+    await vi.waitFor(() => expect(persistCaptured).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(admitted).toBe(true));
+    const before = owner.revision;
+    for (let i = 0; i < 3; i++) await internals.refresh();
+    expect(owner.revision).toBeGreaterThanOrEqual(before + 3);
+    expect(client.state()!.connection.status).toBe('connected');
+    expect(owner.logReads).toBe(1);
+    expect(owner.logReceipts).toHaveLength(0);
+  } finally { gate.resolve(); await activation; }
+  await vi.waitFor(() => expect(owner.logReceipts).toEqual([{ grant: internals.grant,
+    records: [{ id: owner.logRecord.id, digest: owner.logRecord.digest }] }]));
+});
+
 it('recovers observation failures without changing controller ownership and distinguishes failed acknowledgments', async () => {
   const { owner, client, internals } = await fixture();
   client.setLogCollector({ setCaptureStatus: () => undefined, confirmPending: async () => undefined } as never);
@@ -215,7 +252,7 @@ it('recovers observation failures without changing controller ownership and dist
   owner.rejectAck = true;
   await internals.refresh();
   expect(client.state()?.connection).toMatchObject({ status: 'connected', error: null });
-  expect(runtimeDiagnostics.snapshot().active.map(item => item.event.id)).toContain('execution.acknowledgment-unavailable');
+  await vi.waitFor(() => expect(runtimeDiagnostics.snapshot().active.map(item => item.event.id)).toContain('execution.acknowledgment-unavailable'));
   expect(runtimeDiagnostics.snapshot().active.map(item => item.event.id)).not.toContain('execution.observation-unavailable');
   const rejectedCount = owner.acknowledgments;
   expect(rejectedCount).toBeGreaterThan(0);
@@ -223,10 +260,10 @@ it('recovers observation failures without changing controller ownership and dist
   await internals.connection.disconnect();
   await internals.observations.disconnect();
   await internals.refresh();
-  expect(owner.acknowledgments).toBeGreaterThan(rejectedCount);
+  await vi.waitFor(() => expect(owner.acknowledgments).toBeGreaterThan(rejectedCount));
   expect(client.state()?.owner.id).toBe(before?.owner.id);
   expect(client.state()?.epoch).toBe(before?.epoch);
-  expect(runtimeDiagnostics.snapshot().active.map(item => item.event.id)).not.toContain('execution.acknowledgment-unavailable');
+  await vi.waitFor(() => expect(runtimeDiagnostics.snapshot().active.map(item => item.event.id)).not.toContain('execution.acknowledgment-unavailable'));
 });
 
 it('rejects another owner at the same address before sending an old cursor, acknowledgment or mutation', async () => {

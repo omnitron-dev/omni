@@ -27,6 +27,7 @@ export class ExecutionClient {
   readonly orchestrator: OrchestratorControl;
   private readonly connection: RpcConnection;
   private readonly observations: RpcConnection;
+  private readonly logConnection: RpcConnection;
   private remote: ExecutionHostService | null = null;
   private inventory: ExecutionSnapshot | null = null;
   private observedAt = 0;
@@ -42,6 +43,8 @@ export class ExecutionClient {
   private logHandlers: Array<(name: string, line: string, context?: ProcessOutputContext) => void> = [];
   private poll: NodeJS.Timeout | null = null;
   private observation: Promise<void> | null = null;
+  private logDelivery: Promise<void> | null = null;
+  private eventAcknowledgment: Promise<void> | null = null;
   private setup: Promise<void> = Promise.resolve();
   private setupFailure: unknown;
   private closed = false;
@@ -67,6 +70,7 @@ export class ExecutionClient {
     // cannot accumulate ten minutes of abandoned polls, and a monitoring
     // timeout must not tear down an application mutation still in progress.
     this.observations = channel(4000);
+    this.logConnection = channel(LONG_REQUEST_TIMEOUT);
     this.orchestrator = this.facade();
   }
 
@@ -85,6 +89,9 @@ export class ExecutionClient {
   async activateObservations(): Promise<void> {
     this.deliverEvents = true;
     await this.refresh();
+    // Admit the controller once event replay is active. The durable journal
+    // retains its own cursor if its destination is busy during a handoff.
+    await this.eventAcknowledgment;
   }
 
   /** An authoritative, bounded observation for recovery certification. */
@@ -183,7 +190,7 @@ export class ExecutionClient {
     this.closed = true;
     if (this.poll) clearInterval(this.poll);
     this.poll = null;
-    await Promise.all([this.connection.disconnect(), this.observations.disconnect()]);
+    await Promise.all([this.connection.disconnect(), this.observations.disconnect(), this.logConnection.disconnect()]);
     this.remote = null;
   }
 
@@ -221,20 +228,16 @@ export class ExecutionClient {
 
   private refresh(): Promise<void> {
     if (this.closed) return Promise.resolve();
-    // Callers joining the periodic poll must await its acknowledgment too.
-    // A boolean guard made replay activation appear complete while the owner
-    // still retained records awaiting persistence and acknowledgment.
+    // Share only the inventory request. A stalled journal must not age out a live owner.
     this.observation ??= this.observe().finally(() => { this.observation = null; });
     return this.observation;
   }
 
   private async observe(): Promise<void> {
-    let observed = false;
     try {
       if (this.ownerChanged) throw new Error('Execution owner identity changed; automatic process adoption is refused');
       const remote = await this.observations.service<ExecutionHostService>('OmnitronExecution');
       this.apply(await remote.snapshot({ ...EXECUTION_INVENTORY, afterEvent: this.eventCursor }));
-      observed = true;
       runtimeDiagnostics.resolve('execution.observation-unavailable');
       const persistence = this.inventory?.statePersistence;
       if (persistence?.error) runtimeDiagnostics.record({ id: 'execution.state-persistence', severity: 'error',
@@ -248,36 +251,56 @@ export class ExecutionClient {
         evidence: failedSinks.map(sink => `${sink.name}: ${sink.unconfirmedBytes} unconfirmed bytes; ${sink.droppedBytes} dropped bytes`),
         remedy: 'Repair the owner output destination and inspect capture gaps. Successful later writes do not prove missing historical records were delivered.' });
       else if (logSinks) runtimeDiagnostics.resolve('execution.log-sinks');
-      if (this.deliverEvents && this.grant) {
-        if (this.inventory?.logs?.protocol === 1) {
-          if (!this.logs) throw new Error('Durable log consumer is unavailable; owner journal retained');
-          this.logs.setCaptureStatus('durable-owner', this.inventory.logs.journal.pending, this.inventory.logs.journal.error);
-          const batch = await remote.readLogs();
-          if (batch.length) {
-            await this.logs.persistCaptured(batch.map(item => logEntryOf(item.value.app, item.value.record)));
-            await remote.acknowledgeLogs({ grant: this.grant, records: batch.map(({ id, digest }) => ({ id, digest })) });
-          }
-          runtimeDiagnostics.resolve('logs.legacy-owner');
-        } else {
-          this.logs?.setCaptureStatus('legacy-owner');
-          runtimeDiagnostics.record({ id: 'logs.legacy-owner', severity: 'warning', title: 'Execution owner uses legacy log delivery',
-            evidence: ['The owner has no durable log journal; raw event delivery may truncate output and cannot prove capture time.'],
-            remedy: 'Activate an owner with durable capture during an approved application maintenance window.' });
-          if (!this.logs) throw new Error('Log collector is not ready; event acknowledgment withheld');
-          await this.logs.confirmPending();
+      if (this.deliverEvents && this.grant && !this.closed) {
+        const journal = this.inventory?.logs?.journal;
+        if (journal) {
+          this.logs?.setCaptureStatus('durable-owner', journal.pending, journal.error);
+          this.logDelivery ??= this.deliverLogs(this.grant).catch(error => {
+            if (!this.closed) runtimeDiagnostics.failure('logs.owner-delivery', 'Captured log delivery is delayed', error,
+              'Inspect the owner journal and controller log database. Unacknowledged records remain on the owner.');
+          }).finally(() => { this.logDelivery = null; });
         }
-        await remote.acknowledge({ grant: this.grant, cursor: this.eventCursor });
+        this.eventAcknowledgment ??= this.acknowledgeEvents(remote, this.grant, this.eventCursor, !!journal).catch(error => {
+          if (!this.closed) runtimeDiagnostics.failure('execution.acknowledgment-unavailable',
+            'Execution observations are readable, but their acknowledgment failed', error,
+            'Inspect the execution-owner log, controller grant and socket.');
+        }).finally(() => { this.eventAcknowledgment = null; });
       }
-      runtimeDiagnostics.resolve('execution.acknowledgment-unavailable');
     }
     catch (error) {
       if (!this.closed) {
-        if (!observed) this.observationError = error instanceof Error ? error.message : String(error);
-        runtimeDiagnostics.failure(observed ? 'execution.acknowledgment-unavailable' : 'execution.observation-unavailable',
-          observed ? 'Execution observations are readable, but their acknowledgment failed' : 'Execution owner observation is unavailable; application state is unknown', error,
+        this.observationError = error instanceof Error ? error.message : String(error);
+        runtimeDiagnostics.failure('execution.observation-unavailable', 'Execution owner observation is unavailable; application state is unknown', error,
           'Inspect the private execution-owner log, controller grant and socket. Do not restart applications merely because the backend lost its observation channel.');
       }
     }
+  }
+
+  private async deliverLogs(grant: ControllerGrant): Promise<void> {
+    if (!this.logs) throw new Error('Durable log consumer is unavailable; owner journal retained');
+    const remote = await this.logConnection.service<ExecutionHostService>('OmnitronExecution');
+    const batch = await remote.readLogs();
+    if (batch.length) {
+      await this.logs.persistCaptured(batch.map(item => logEntryOf(item.value.app, item.value.record)));
+      if (this.closed || this.ownerChanged) return;
+      await remote.acknowledgeLogs({ grant, records: batch.map(({ id, digest }) => ({ id, digest })) });
+    }
+    runtimeDiagnostics.resolve('logs.owner-delivery');
+    runtimeDiagnostics.resolve('logs.legacy-owner');
+  }
+
+  private async acknowledgeEvents(remote: ExecutionHostService, grant: ControllerGrant, cursor: number, durable: boolean): Promise<void> {
+    if (!durable) {
+      this.logs?.setCaptureStatus('legacy-owner');
+      runtimeDiagnostics.record({ id: 'logs.legacy-owner', severity: 'warning', title: 'Execution owner uses legacy log delivery',
+        evidence: ['The owner has no durable log journal; raw event delivery may truncate output and cannot prove capture time.'],
+        remedy: 'Activate an owner with durable capture during an approved application maintenance window.' });
+      if (!this.logs) throw new Error('Log collector is not ready; event acknowledgment withheld');
+      await this.logs.confirmPending();
+    }
+    if (this.closed || this.ownerChanged) return;
+    await remote.acknowledge({ grant, cursor });
+    runtimeDiagnostics.resolve('execution.acknowledgment-unavailable');
   }
 
   private validateOwner(snapshot: ExecutionSnapshot): void {

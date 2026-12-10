@@ -1,6 +1,6 @@
 import type { LogSinkHealth } from '@omnitron-dev/titan/module/logger';
 import type { StatePersistenceStatus } from './state-store.js';
-import type { LogManager } from '../monitoring/log-manager.js';
+import type { OwnerLogStore } from '../monitoring/owner-log-store.js';
 import type { LogRecord } from '../monitoring/log-line.js';
 import type { JournalItem, LogJournalStats } from '../monitoring/log-journal.js';
 import { createHash } from 'node:crypto';
@@ -83,13 +83,13 @@ export class ExecutionHostService {
     readonly fence: ControllerHandoff,
     private readonly journal: ExecutionJournal,
     private readonly hooks: {
-      logs?: LogManager;
+      logs?: Pick<OwnerLogStore, 'read' | 'acknowledge' | 'stats'>;
       statePersistence?: () => StatePersistenceStatus;
       loggerHealth?: () => LogSinkHealth[];
       shutdown?: () => void;
     } = {},
   ) {
-    if (!hooks.logs?.journal) orchestrator.onAppLog((app, line) => this.record('log', app, line));
+    if (!hooks.logs) orchestrator.onAppLog((app, line) => this.record('log', app, line));
     orchestrator.on('app:online', (app: string) => this.record('online', app, null));
     orchestrator.on('app:crash', (app: string, error: Error) => this.record('crash', app, error.message));
     orchestrator.on('app:restart', (app: string, attempt: number) => this.record('restart', app, attempt));
@@ -151,7 +151,7 @@ export class ExecutionHostService {
     const workerIdentities = workers.map(worker => ({ id: worker.info.id, pid: worker.pid,
       startedAt: worker.info.startTime, restarts: worker.info.restartCount }));
     const state: ExecutionSnapshotState = {
-      ...(this.hooks.logs?.journal ? { logs: { protocol: 1 as const, journal: this.hooks.logs.journalStats()! } } : {}),
+      ...(this.hooks.logs ? { logs: { protocol: 1 as const, journal: this.hooks.logs.stats() } } : {}),
       ...(this.hooks.statePersistence ? { statePersistence: this.hooks.statePersistence() } : {}),
       ...(this.hooks.loggerHealth ? { logSinks: this.hooks.loggerHealth() } : {}),
       protocol: 1, ownerBuild: OWN_BUILD, capabilities: OWNER_CAPABILITIES, revision: ++this.revision, status: this.fence.status(), workers,
@@ -179,8 +179,8 @@ export class ExecutionHostService {
 
   @Public({ auth: { roles: OWNER_ROLES } })
   async readLogs(): Promise<Array<JournalItem<{ app: string; record: LogRecord }>>> {
-    if (!this.hooks.logs?.journal) throw new Error('This owner has no durable log journal');
-    return this.hooks.logs.journal.peek();
+    if (!this.hooks.logs) throw new Error('This owner has no durable log journal');
+    return this.hooks.logs.read();
   }
 
   @Public({ auth: { roles: OWNER_ROLES } })
@@ -191,8 +191,8 @@ export class ExecutionHostService {
     }
     if (!Array.isArray(data.records) || data.records.length > 500 || data.records.some(record =>
       typeof record.id !== 'string' || typeof record.digest !== 'string' || record.digest.length !== 64)) throw new Error('Invalid log acknowledgment');
-    if (!this.hooks.logs?.journal) throw new Error('This owner has no durable log journal');
-    this.hooks.logs.journal.acknowledge(data.records);
+    if (!this.hooks.logs) throw new Error('This owner has no durable log journal');
+    await this.hooks.logs.acknowledge(data.records);
   }
 
   @Public({ auth: { roles: OWNER_ROLES } })

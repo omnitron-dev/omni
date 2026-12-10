@@ -65,4 +65,32 @@ describe('output captured before readiness', () => {
       input.end();
     } finally { vi.useRealTimers(); }
   });
+
+  it('waits for durable acceptance, retries the same frame and drains the tail after EOF', async () => {
+    const input = new PassThrough();
+    const attempts: Array<{ text: string; id: string }> = [];
+    const gates: Array<{ resolve(): void; reject(error: Error): void }> = [];
+    const capture = new OutputCapture('worker', (text, _stream, context) => {
+      attempts.push({ text, id: context.id });
+      return new Promise<void>((resolve, reject) => gates.push({ resolve, reject }));
+    });
+    const drained = capture.attach(input, 'stdout');
+    input.end('first\nsecond\ntail');
+    expect(input.isPaused()).toBe(true);
+    capture.retry();
+    expect(attempts.map(row => row.text)).toEqual(['first']);
+    gates[0]!.reject(new Error('disk busy'));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(capture.failures.get('stdout')).toBe('disk busy');
+    capture.retry();
+    expect(attempts[1]).toEqual(attempts[0]);
+    for (let i = 1; i <= 3; i++) {
+      gates[i]!.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    await drained;
+    expect(attempts.map(row => row.text)).toEqual(['first', 'first', 'second', 'tail']);
+    expect(new Set(attempts.map(row => row.id)).size).toBe(3);
+    expect(capture.failures.size).toBe(0);
+  });
 });

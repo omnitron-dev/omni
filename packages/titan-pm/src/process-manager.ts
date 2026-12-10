@@ -42,6 +42,7 @@ import type { IProcessSpawner } from './types.js';
 import { ProcessRegistry } from './process-registry.js';
 import { ProcessMetricsCollector } from './process-metrics.js';
 import { ProcessHealthChecker } from './process-health.js';
+import type { ProcessOutputContext } from './output-capture.js';
 
 /**
  * Main Process Manager implementation
@@ -617,6 +618,22 @@ export class ProcessManager extends EventEmitter implements IProcessManager {
    * here, where the handle first exists, is the only place that can close it.
    */
   readonly outputCaptureVersion = 1;
+  private outputSink?: (name: string, line: string, stream: 'stdout' | 'stderr', context: ProcessOutputContext) => void | Promise<void>;
+  private readonly outputPipes = new Set<Promise<void>>();
+
+  /** Install the accepting consumer before spawn. The output event remains an observation. */
+  setOutputSink(sink: NonNullable<ProcessManager['outputSink']>): void {
+    this.outputSink = sink;
+  }
+
+  trackOutput(drained: Promise<void>): void {
+    this.outputPipes.add(drained);
+    void drained.then(() => this.outputPipes.delete(drained));
+  }
+
+  async drainOutput(): Promise<void> {
+    await Promise.all(this.outputPipes);
+  }
 
   private async spawnAndHonourKill<T>(
     processId: string,
@@ -625,9 +642,15 @@ export class ProcessManager extends EventEmitter implements IProcessManager {
     spawnOptions: Parameters<IProcessSpawner['spawn']>[1]
   ): Promise<IWorkerHandle> {
     const handle = await this.spawner.spawn(processPathOrClass, { ...spawnOptions,
-      ...(this.listenerCount('process:output') > 0 ? { onOutput: (line: string, stream: 'stdout' | 'stderr', context: import('./output-capture.js').ProcessOutputContext) => {
-        this.emit('process:output', processInfo.name, line, stream, context);
-      } } : {}),
+      ...(this.outputSink || this.listenerCount('process:output') > 0 ? {
+        trackOutput: (drained: Promise<void>) => this.trackOutput(drained),
+        onOutput: (line: string, stream: 'stdout' | 'stderr', context: ProcessOutputContext) => {
+          const notify = () => { this.emit('process:output', processInfo.name, line, stream, context); };
+          const accepted = this.outputSink?.(processInfo.name, line, stream, context);
+          if (accepted) return accepted.then(notify);
+          return notify();
+        },
+      } : {}),
     });
 
     if (!this.killRequested.delete(processId)) return handle;

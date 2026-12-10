@@ -1,7 +1,6 @@
 import type { IProcessManagerConfig } from '@omnitron-dev/titan-pm';
 import type { IEcosystemConfig, IDaemonConfig } from '../config/types.js';
-import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
-import { LogManager } from '../monitoring/log-manager.js';
+import type { LogManagerConfig } from '../monitoring/log-manager.js';
 import { expandPath } from '../shared/paths.js';
 
 export function executionProcessConfig(ecosystemConfig: IEcosystemConfig): IProcessManagerConfig {
@@ -35,10 +34,10 @@ export function executionProcessConfig(ecosystemConfig: IEcosystemConfig): IProc
       },
       metrics: true,
     },
-};
+  };
 }
 
-export function executionLogManager(ecosystemConfig: IEcosystemConfig, dc: IDaemonConfig, orchestrator: OrchestratorControl, capture = true): LogManager {
+export function executionLogConfig(ecosystemConfig: IEcosystemConfig, dc: IDaemonConfig, capture = true): LogManagerConfig {
   // Build per-app rotation overrides from ecosystem config
   const perApp = new Map<string, { maxSize?: string; maxFiles?: number; compress?: boolean }>();
   for (const app of ecosystemConfig.apps) {
@@ -52,18 +51,14 @@ export function executionLogManager(ecosystemConfig: IEcosystemConfig, dc: IDaem
     }
   }
   const baseDir = expandPath(dc.logDir).replace(/\/logs\/?$/, '');
-  return new LogManager(
-    {
-      baseDir,
-      ...(capture ? { journalPath: `${baseDir}/data/application-logs.sqlite` } : {}),
-      defaults: {
-        maxSize: ecosystemConfig.logging.maxSize,
-        maxFiles: ecosystemConfig.logging.maxFiles,
-        compress: ecosystemConfig.logging.compress,
-      },
-      perApp,
+  return {
+    baseDir,
+    ...(capture ? { journalPath: `${baseDir}/data/application-logs.sqlite` } : {}),
+    defaults: {
+      maxSize: ecosystemConfig.logging.maxSize,
+      maxFiles: ecosystemConfig.logging.maxFiles,
+      compress: ecosystemConfig.logging.compress,
     },
-    orchestrator,
-  );
-
+    perApp,
+  };
 }

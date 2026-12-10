@@ -1266,8 +1266,10 @@ describe('prepared source of one registered remote release', () => {
         await expect(rpc.deployReviewedRelease({ ...scope, release: id, review: back.deployment!.digest })).rejects.toThrow(/review changed/i);
         const recover = await rpc.checkRelease({ ...scope, release: id });
         expect(recover, recover.because).toMatchObject({ ok: true, deployment: { recoveryOf: confirmation.review, release: id } });
+        const returnedLaunch = { id, nodeId, manifestSha256: f.input.manifestSha256, apps: [expect.objectContaining({ name: 'main' })] };
         await expect(rpc.deployReviewedRelease({ ...scope, release: id, review: recover.deployment!.digest }))
-          .resolves.toMatchObject({ status: 'running', selectedRelease: { id } });
+          .resolves.toMatchObject({ status: 'running', selectedRelease: { id }, launchConfirmation: returnedLaunch });
+        expect((await rpc.getStack(scope)).launchConfirmation).toMatchObject(returnedLaunch);
         expect(launches.map(item => item.commit)).toEqual([releaseCommit, manifest.project.commit, releaseCommit]);
         expect(stopCount()).toBe(2);
         await expect(rpc.deployReviewedRelease(confirmation)).rejects.toThrow(/superseded/i);

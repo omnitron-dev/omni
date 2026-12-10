@@ -3910,8 +3910,8 @@ export class ProjectService extends EventEmitter {
     return { review: op.review, phase: op.phase };
   }
 
-  /** The recipient may finish the launch after the controller loses its reply. Adopt only that live generation. */
-  private async confirmUnacknowledgedStart(scope: StackExecutionScope, placement: RemotePlacement, info: IStackInfo): Promise<void> {
+  /** Bind the launch journal to the generations attested by the recipient, including after a lost reply. */
+  private async confirmReviewedStart(scope: StackExecutionScope, placement: RemotePlacement, info: IStackInfo) {
     const selected = placement.selected!, stopped = placement.sourceStop.nodes[0]?.execution;
     const journal = new StackTargets(this.daemonStateStore), target = this.placementRecipient(selected.nodeId, selected);
     const rpc = this.getSlaveConnector().pinnedService(selected.host, selected.port, selected.nodeId, target.managementIdentity, 'OmnitronProject');
@@ -3928,8 +3928,8 @@ export class ProjectService extends EventEmitter {
           other.name === app.process!.name && other.generation === app.process!.generation)) ||
         !isDeepStrictEqual(target, this.placementRecipient(selected.nodeId, selected)))
       throw Error('The recipient has not confirmed the reviewed application generations');
-    this.setInfrastructurePolicy(scope.project, scope.stack, null, true);
-    this.acknowledgeServingPlacement(scope, placement, info);
+    if (!placement.activated) this.setInfrastructurePolicy(scope.project, scope.stack, null, true);
+    return this.acknowledgeServingPlacement(scope, placement, info);
   }
 
   private acknowledgeServingPlacement(scope: StackExecutionScope, placement: RemotePlacement, info: IStackInfo, at?: string, journals: string[] = []) {
@@ -4030,7 +4030,7 @@ export class ProjectService extends EventEmitter {
     const info = await this.confirmRemoteRelease(scope, release, selected.selected.manifestSha256);
     const live = route();
     if (!live || live.receipt.digest !== op.selectionDigest) throw Error('The deployment has been superseded');
-    if (!live.activated) await this.confirmUnacknowledgedStart(scope, live, info);
+    info.launchConfirmation = live.confirmation ?? await this.confirmReviewedStart(scope, live, info);
     if (op.phase !== 'confirmed') advance({ phase: 'confirmed' });
     const deploymentOperation = this.deploymentProgress(project, stack, live, currentStop());
     if (deploymentOperation) info.deploymentOperation = deploymentOperation;

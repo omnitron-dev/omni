@@ -594,12 +594,21 @@ the snapshot to the public owner and controller epoch, checks it again before
 shutdown and checks the candidate under the rollback hold. Prepare a fresh
 plan if an earlier CLI recorded only the representative PID from a pool.
 
-When preparing a fresh plan, each owner-snapshot check waits up to 15 seconds
+When preparing or rechecking a plan, each owner-snapshot check waits up to 60 seconds
 for admitted work to finish. The owner's activity count includes scheduled
 child-metrics drains. During this wait the CLI repeats only the private
 snapshot read and checks the same owner, controller epoch, application
-generations and inventory digest. Applying a reviewed plan requires an idle
-owner and the identities recorded in that plan.
+generations and inventory digest. Immediately before stopping a process,
+the CLI verifies the idle owner and the identities recorded in the plan again.
+
+A running application can report lower health while a reviewed update is being
+applied. If its process identity still matches and it reports a definite grade,
+the handoff proceeds. The receipt records the affected applications and their
+two grades in `preflightHealth`. The replacement still has to meet the grade
+from the review. Missing observations for a previously monitored application
+and changes to the reviewed process or release require inspection. Local
+Console reads, process ancestry checks and private control connections allow
+up to 30 seconds, bounded by the observation deadline.
 
 Infrastructure preview reads the live controller through authenticated private
 RPC, including while its owned backups run. The response marks this observation

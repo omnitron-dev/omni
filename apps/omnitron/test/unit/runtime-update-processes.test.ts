@@ -126,6 +126,23 @@ it('ends a persistently busy preparation at its deadline', async () => {
   } finally { time.mockRestore(); }
 });
 
+it('allows a slow owner read to settle after 32 seconds with the same inventory', async () => {
+  const { snapshot, status } = await fixture();
+  const busy = structuredClone(snapshot);
+  busy.status.inFlight = 1;
+  let elapsed = 0;
+  const time = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+  const read = vi.fn().mockResolvedValueOnce(busy).mockImplementationOnce(async () => {
+    elapsed = 32_000;
+    return snapshot;
+  });
+  try {
+    const settled = await readRetiringRuntimeProcesses(read, status, 41, 'prepare');
+    expect(settled.processInventory.digest).toBe(snapshot.inventoryDigest);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally { time.mockRestore(); }
+});
+
 it.each(['inventory', 'generation', 'epoch'] as const)('refuses a changed %s during the preparation wait', async change => {
   const { snapshot, status } = await fixture();
   const busy = structuredClone(snapshot);

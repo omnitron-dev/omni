@@ -219,6 +219,8 @@ export interface RuntimeUpdateAcceptance {
 export interface RuntimeUpdateReceipt extends PreparedRuntimeUpdate {
   phase: RuntimeUpdatePhase;
   updatedAt: string;
+  /** Lower grades actually reported by still-serving generations immediately before the handoff. */
+  preflightHealth?: Array<{ handleKey: string; reviewed: RuntimeUpdateApplication['health']; observed: RuntimeUpdateApplication['health'] }>;
   /** First UTC entry recorded for each phase. Older attempts may have only partial timing. */
   phaseEnteredAt?: Partial<Record<RuntimeUpdatePhase, string>>;
   /** Set before contacting the serving daemon after a reviewed Console has been allocated. */

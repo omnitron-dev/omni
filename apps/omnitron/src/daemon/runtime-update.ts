@@ -18,24 +18,31 @@ const phases = new Set<RuntimeUpdatePhase>(['draining', 'aborted', 'stopping', '
   'stopping-candidate', 'restoring', 'rolled-back', 'recovery-required']);
 
 const healthRank = { unknown: 0, unhealthy: 1, degraded: 2, healthy: 3, absent: 0 };
-export class RuntimeUpdateHealthRegression extends Error {}
 
-/** The reviewed baseline remains the acceptance floor throughout the transition. */
-export function assertRuntimeUpdateHealth(previous: Pick<RuntimeUpdateApplication, 'handleKey' | 'health'>,
-  current: Pick<RuntimeUpdateApplication, 'handleKey' | 'health'>): void {
+/** Health describes a generation. The reviewed grade is the floor for accepting its replacement. */
+export function runtimeUpdateHealthRegression(previous: Pick<RuntimeUpdateApplication, 'handleKey' | 'health'>,
+  current: Pick<RuntimeUpdateApplication, 'handleKey' | 'health'>): string | undefined {
   if (current.handleKey !== previous.handleKey || !Object.hasOwn(healthRank, previous.health) || !Object.hasOwn(healthRank, current.health))
     throw Error('Invalid application health observation for ' + previous.handleKey);
   if (healthRank[current.health] < healthRank[previous.health])
-    throw new RuntimeUpdateHealthRegression('Application health regressed for ' + previous.handleKey + ': ' + previous.health + ' -> ' + current.health);
+    return 'Application health regressed for ' + previous.handleKey + ': ' + previous.health + ' -> ' + current.health;
+  return undefined;
 }
 
-function retainReviewedHealth(observed: RuntimeUpdatePlan, reviewed: RuntimeUpdatePlan): RuntimeUpdatePlan {
+function retainReviewedHealth(observed: RuntimeUpdatePlan, reviewed: RuntimeUpdatePlan,
+  preflightHealth: NonNullable<RuntimeUpdateReceipt['preflightHealth']>): RuntimeUpdatePlan {
   return { ...observed, stacks: observed.stacks.map(stack => {
     const prior = reviewed.stacks.find(value => value.project === stack.project && value.stack === stack.stack);
     return { ...stack, apps: stack.apps.map(app => {
       const baseline = prior?.apps.find(value => value.handleKey === app.handleKey);
-      if (!baseline) return app; // Membership changes remain part of the exact plan comparison.
-      assertRuntimeUpdateHealth(baseline, app);
+      if (!baseline) return app;
+      const regression = runtimeUpdateHealthRegression(baseline, app);
+      if (app.status !== baseline.status || app.generation !== baseline.generation || app.pid !== baseline.pid)
+        return app; // A different process must change the plan digest.
+      if (regression) {
+        if (app.status !== 'online' || !app.generation || app.health === 'unknown' || app.health === 'absent') throw Error(regression);
+        preflightHealth.push({ handleKey: app.handleKey, reviewed: baseline.health, observed: app.health });
+      }
       return { ...app, health: baseline.health };
     }) };
   }) };
@@ -251,10 +258,8 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       if (prepared?.digest !== review) throw Error('The requested local update is not the prepared plan' + (prepared ? '. Current plan ' + prepared.digest : ''));
     }
     const observed = await actions.prepare(prepared?.plan);
-    // Health is a live observation, not a new shutdown authorization. An
-    // improvement must not invalidate review; a regression must never silently
-    // lower the acceptance floor by publishing a replacement plan.
-    const plan = prepared ? retainReviewedHealth(observed, prepared.plan) : observed;
+    const preflightHealth: NonNullable<RuntimeUpdateReceipt['preflightHealth']> = [];
+    const plan = prepared ? retainReviewedHealth(observed, prepared.plan, preflightHealth) : observed;
     if (operation === 'prepare' && record?.phase === 'accepted' && record.plan.target.artifact === plan.target.artifact &&
         plan.before.backend === plan.target.artifact && plan.before.owner === plan.target.artifact && plan.before.guardian === plan.target.artifact) {
       const declarations = (snapshot: RuntimeUpdatePlan) => snapshot.stacks.map(({ project, stack, enabled, startReview, selection, savedSelection }) =>
@@ -279,7 +284,8 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     }
     if (record) await writePrivateRecord(path.join(directory, record.digest + '.json'), record);
     const startedAt = new Date().toISOString();
-    record = { protocol: 1, digest, plan, phase: 'draining', updatedAt: startedAt, phaseEnteredAt: { draining: startedAt } };
+    record = { protocol: 1, digest, plan, phase: 'draining', updatedAt: startedAt, phaseEnteredAt: { draining: startedAt },
+      ...(preflightHealth.length > 0 && { preflightHealth }) };
     // Prior operator mutations finish before this receipt excludes new ones. Release before calling the daemon.
     await withInstancePolicy(plan.instance, () => save('draining'));
     try {

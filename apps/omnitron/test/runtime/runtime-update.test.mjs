@@ -5,10 +5,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
+import { RedisHealthIndicator } from '@omnitron-dev/titan-health';
 import { register } from 'tsx/esm/api';
 const loader = register({ namespace: 'runtime-update-test' });
-const { runRuntimeUpdate, readRuntimeUpdateReceipt, readPreparedRuntimeUpdate } = await loader.import('../../src/daemon/runtime-update.ts', import.meta.url);
+const { runRuntimeUpdate, readRuntimeUpdateReceipt, readPreparedRuntimeUpdate, runtimeUpdateHealthRegression } = await loader.import('../../src/daemon/runtime-update.ts', import.meta.url);
 const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
 const { readRetiringRuntimeProcesses } = await loader.import('../../src/daemon/runtime-update-processes.ts', import.meta.url);
 const { assertReviewableBackendActivity, retainReviewedBackups } = await loader.import('../../src/shared/backup-admission.ts', import.meta.url);
@@ -349,43 +351,48 @@ test('an apply mismatch saves the exact fresh review and reports the changed fie
   assert.equal(await readRuntimeUpdateReceipt(directory), null);
 });
 
-test('a fresh review waits for its owner but apply checks once and refuses a stale inventory even with identical PIDs', { skip: !native }, async t => {
+test('review and apply wait for admitted work and reject inventory changes even with identical PIDs', { skip: !native }, async t => {
   const directory = await privateInstance(t);
   const owner = { id: 'original', pid: 101, startedAt: '2026-01-01T00:00:00Z' };
   const status = { pid: 103, execution: { owner, epoch: 1 }, apps: [] };
   const snapshot = { protocol: 1, apps: [], workers: [], inventoryDigest: '1'.repeat(64),
     status: { owner, phase: 'active', inFlight: 1, controller: { ownerId: owner.id, controllerId: 'serving', epoch: 1 } } };
-  let preparations = 0, reads = 0;
+  let reads = 0, admissions = 0, changeInventory = false;
   const actions = {
-    async prepare(approved) {
-      preparations++;
+    async prepare() {
       const plan = planFor(directory, { pid: owner.pid, generation: owner.id });
       const processes = await readRetiringRuntimeProcesses(async () => { reads++; return snapshot; }, status, 102,
-        approved === undefined ? 'prepare' : 'verify', () => { snapshot.status.inFlight = 0; });
+        'prepare', () => {
+          snapshot.status.inFlight = 0;
+          if (changeInventory) snapshot.inventoryDigest = '2'.repeat(64);
+        });
       Object.assign(plan.before, processes);
       return plan;
     },
-    async admit() { assert.fail('busy or replaced owners cannot enter update admission'); },
-    async stop() { assert.fail('busy or replaced owners cannot be stopped'); },
+    async admit() { admissions++; },
+    async validateStop() { throw Error('fixture ends before shutdown'); },
+    async releaseAdmission() {},
+    async stop() { assert.fail('the fixture never stops the instance'); },
   };
   const { digest } = await runRuntimeUpdate({ actions, directory, operation: 'prepare' });
-  assert.equal(preparations, 1);
   assert.equal(reads, 2);
   snapshot.status.inFlight = 1;
-  await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'apply', digest }), { code: 'RUNTIME_OBSERVATION_PENDING' });
-  assert.equal(reads, 3);
-  assert.equal((await readPreparedRuntimeUpdate(directory)).digest, digest);
-  snapshot.status.inFlight = 0;
-  snapshot.inventoryDigest = '2'.repeat(64);
-  await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'apply', digest }), /plan changed \(before\)/);
+  await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'apply', digest }), /fixture ends before shutdown/);
   assert.equal(reads, 4);
-  assert.equal(await readRuntimeUpdateReceipt(directory), null);
+  assert.equal(admissions, 1);
+  assert.equal((await readPreparedRuntimeUpdate(directory)).digest, digest);
+  snapshot.status.inFlight = 1;
+  changeInventory = true;
+  await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'apply', digest }), { code: 'RUNTIME_OBSERVATION_CONFLICT' });
+  assert.equal(reads, 6);
+  assert.equal(admissions, 1);
+  assert.equal((await readRuntimeUpdateReceipt(directory)).phase, 'aborted');
 });
 
 test('health recovery preserves the reviewed acceptance floor without changing shutdown authority', { skip: !native }, async t => {
   const directory = await privateInstance(t);
   const plan = planFor(directory, { pid: process.pid, generation: 'original' });
-  plan.stacks = [{ project: 'sample', stack: 'dev', apps: [{ handleKey: 'sample/dev/worker', health: 'degraded', generation: 'first' }] }];
+  plan.stacks = [{ project: 'sample', stack: 'dev', apps: [{ handleKey: 'sample/dev/worker', status: 'online', health: 'degraded', generation: 'first', pid: process.pid }] }];
   let observed = structuredClone(plan), admitted = 0;
   const actions = {
     async prepare() { return structuredClone(observed); },
@@ -401,23 +408,24 @@ test('health recovery preserves the reviewed acceptance floor without changing s
   assert.deepEqual((await readRuntimeUpdateReceipt(directory)).plan, plan);
   assert.equal((await readRuntimeUpdateReceipt(directory)).phase, 'aborted');
 
-  // Better health does not authorize another generation, release or scope.
+  // Health drift cannot authorize replacement of a process.
   observed.stacks[0].apps[0].generation = 'replaced';
+  observed.stacks[0].apps[0].health = 'unhealthy';
   await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'apply', digest }), /plan changed \(stacks\)/);
   assert.equal(admitted, 1);
 });
 
-test('health regression refuses before admission and cannot replace the reviewed baseline', { skip: !native }, async t => {
+test('a missing or invalid health observation on the reviewed running process refuses before admission', { skip: !native }, async t => {
   const directory = await privateInstance(t);
   const plan = planFor(directory, { pid: process.pid, generation: 'original' });
-  plan.stacks = [{ project: 'sample', stack: 'dev', apps: [{ handleKey: 'sample/dev/worker', health: 'healthy' }] }];
+  plan.stacks = [{ project: 'sample', stack: 'dev', apps: [{ handleKey: 'sample/dev/worker', health: 'healthy', status: 'online', generation: 'worker-1', pid: process.pid }] }];
   const actions = {
     async prepare() { return structuredClone(plan); },
-    async admit() { assert.fail('regressed health cannot acquire shutdown authority'); },
-    async stop() { assert.fail('regressed health cannot stop processes'); },
+    async admit() { assert.fail('missing evidence cannot acquire shutdown authority'); },
+    async stop() { assert.fail('missing evidence cannot stop processes'); },
   };
   const reviewed = await runRuntimeUpdate({ actions, directory, operation: 'prepare' });
-  for (const health of ['degraded', 'unhealthy', 'unknown', 'absent', 'invalid']) {
+  for (const health of ['unknown', 'absent', 'invalid']) {
     plan.stacks[0].apps[0].health = health;
     await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'apply', digest: reviewed.digest }),
       /Application health regressed|Invalid application health/);
@@ -541,14 +549,25 @@ test('a refused stop reconciles the unchanged original owner without restarting 
   assert.deepEqual(await owner.observe(), owner.identity);
 });
 
-test('applying the same review twice verifies a new live process generation and starts it once', { skip: !native }, async t => {
+test('a slow Redis reply allows a reviewed handoff, verifies the replacement and starts it once', { skip: !native }, async t => {
   const directory = await privateInstance(t);
   let owner = await ownerGeneration(t, directory, previous);
   const original = owner.identity;
   const plan = planFor(directory, original);
+  const worker = { handleKey: 'sample/dev/worker', status: 'online', health: 'healthy', pid: original.pid, generation: original.generation };
+  plan.stacks = [{ project: 'sample', stack: 'dev', apps: [worker] }];
+  const slowRedis = new RedisHealthIndicator({ ping: () => delay(600, 'PONG') });
   const events = [];
   const actions = {
-    async prepare() { return structuredClone(plan); },
+    async prepare(reviewed) {
+      const current = structuredClone(plan);
+      if (reviewed) {
+        const observation = await slowRedis.check();
+        assert.ok(observation.details.latency >= observation.details.threshold.unhealthy);
+        current.stacks[0].apps[0].health = observation.status;
+      }
+      return current;
+    },
     async admit() {},
     async releaseAdmission() {},
     async validateStop(before) {
@@ -591,6 +610,10 @@ test('applying the same review twice verifies a new live process generation and 
   const admitted = await owner.observe();
   assert.deepEqual(receipt.acceptance, admitted);
   assert.equal(receipt.phase, 'accepted');
+  assert.deepEqual(receipt.preflightHealth, [{ handleKey: worker.handleKey, reviewed: 'healthy', observed: 'unhealthy' }]);
+  const baseline = receipt.plan.stacks[0].apps[0];
+  assert.match(runtimeUpdateHealthRegression(baseline, { ...worker, health: 'degraded' }), /healthy -> degraded/);
+  assert.equal(runtimeUpdateHealthRegression(baseline, { ...worker, generation: admitted.generation }), undefined);
   const firstAcceptance = events.filter(event => event === 'accept').length;
   assert.ok(firstAcceptance > 0);
   assert.deepEqual(await runRuntimeUpdate({ ...config, operation: 'apply', digest: preview.digest }), receipt);

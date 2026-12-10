@@ -15,7 +15,7 @@ import { sourceControllerJournalCheck } from './controller-journal-compatibility
 import type { LocalRuntimeInventory } from '../shared/dto/runtime-update.js';
 import { readRestartConfiguration, saveRestartConfiguration, restartConfigurationDigest, restartIntentDigest, restartLaunchIntent, assertRestartOwnerDefaults } from '../project/runtime-restart.js';
 import { privateControlClient } from './private-control-client.js';
-import { assertRuntimeUpdateHealth, RuntimeUpdateHealthRegression, runtimeUpdatePlanDigest } from './runtime-update.js';
+import { runtimeUpdateHealthRegression, runtimeUpdatePlanDigest } from './runtime-update.js';
 import { RuntimeObservationPending, RuntimeObservationConflict, RuntimeObservationUnconfirmed,
   observeRuntimeUntil, observeStartingController, withRuntimeObservation, type RuntimeObservation } from './runtime-observation.js';
 import { CommandResultError, reviewTargetFailures } from '../shared/command-result.js';
@@ -54,6 +54,7 @@ interface ColdStartObservation {
 
 const hash = /^[a-f0-9]{64}$/;
 const commit = /^[a-f0-9]{40}$/;
+const LOCAL_PROBE_TIMEOUT_MS = 30_000;
 const cleanBuild = (stamp: Pick<BuildStamp, 'dirty' | 'commit'> | null | undefined): stamp is Pick<BuildStamp, 'dirty' | 'commit'> => stamp?.dirty === false && commit.test(stamp.commit);
 const projectKey = (stack: { project: string; stack: string }) => JSON.stringify([stack.project, stack.stack]);
 const cliDist = 'packages/0/dist';
@@ -339,7 +340,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       throw Error('Serving Console does not have a verified installed rollback artifact');
     const stamp = readBuildStamp(mount.source);
     if (!cleanBuild(stamp)) throw Error('Mounted Console has no clean installed build');
-    const timeout = AbortSignal.timeout(observation?.remaining(5000) ?? 5000);
+    const timeout = AbortSignal.timeout(observation?.remaining(LOCAL_PROBE_TIMEOUT_MS) ?? LOCAL_PROBE_TIMEOUT_MS);
     await assertConsoleBuild(state, stamp, observation ? AbortSignal.any([observation.signal, timeout]) : timeout, home);
     if (!reviewPublication) return { artifact: id, commit: stamp.commit, containerId };
     const bindings = state.portBindings?.['80/tcp'];
@@ -373,7 +374,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const ownerPid = execution.owner.pid, guardianPid = execution.supervision!.guardianPid;
     await verifyManagedIsolation(config, ownerPid, guardianPid, status.pid);
     const parent = await run(home, '/bin/ps', ['-p', String(status.pid), '-o', 'ppid='], {
-      timeoutMs: observation?.remaining(5000) ?? 5000, ...(observation && { signal: observation.signal }),
+      timeoutMs: observation?.remaining(LOCAL_PROBE_TIMEOUT_MS) ?? LOCAL_PROBE_TIMEOUT_MS, ...(observation && { signal: observation.signal }),
     });
     if (Number(parent.trim()) !== guardianPid) throw Error('Serving backend is not a child of the reviewed native guardian');
     const life = readProcessLifetime(ownerPid);
@@ -381,7 +382,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     if (!cleanBuild(status.build) || await runtimeBuildCommit(installed(selection.current)) !== status.build.commit ||
         !cleanBuild(execution.ownerBuild) || await runtimeBuildCommit(installed(config.owner.artifact)) !== execution.ownerBuild.commit) throw Error('Native roles disagree with the serving backend or owner');
     const owner = await privateControlClient<ExecutionHostService>(path.join(config.directory, 'owner.sock'), 'OmnitronExecution',
-      preparing ? PROCESS_REVIEW_WAIT_MS : observation?.remaining());
+      preparing ? PROCESS_REVIEW_WAIT_MS : observation?.remaining(), observation?.remaining(LOCAL_PROBE_TIMEOUT_MS) ?? LOCAL_PROBE_TIMEOUT_MS);
     try {
       const processes = await readRetiringRuntimeProcesses(() => owner.service.snapshot(EXECUTION_INVENTORY), status, guardianPid, preparing ? 'prepare' : 'verify', progress);
       return { backend: selection.current, owner: config.owner.artifact, guardian: config.backend.artifact,
@@ -415,7 +416,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     let address: { socket: string };
     try { address = await (await client.service<BackendRpcService>('OmnitronBackend')).controlAddress(); }
     finally { await client.disconnect(); }
-    const control = await privateControlClient<BackendControlService>(address.socket, 'OmnitronBackendControl', 10 * 60_000);
+    const control = await privateControlClient<BackendControlService>(address.socket, 'OmnitronBackendControl', 10 * 60_000, LOCAL_PROBE_TIMEOUT_MS);
     try {
       const status = await control.service.status();
       if (status.instanceHome !== home || status.runtimeRestartProtocol !== 1 || status.runtimeRestartAdmissionProtocol !== 1 ||
@@ -452,7 +453,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const configuration = await readRestartConfiguration(home, plan.configuration.sha256);
     const managed = await readManagedRuntime(home);
     if (!managed) throw Error('Retained launch verification requires managed execution');
-    const owner = await privateControlClient<ExecutionHostService>(path.join(managed.directory, 'owner.sock'), 'OmnitronExecution', observation?.remaining());
+    const owner = await privateControlClient<ExecutionHostService>(path.join(managed.directory, 'owner.sock'), 'OmnitronExecution',
+      observation?.remaining(), observation?.remaining(LOCAL_PROBE_TIMEOUT_MS) ?? LOCAL_PROBE_TIMEOUT_MS);
     try {
       const snapshot = await owner.service.snapshot(EXECUTION_INVENTORY);
       if (snapshot.status.owner.id !== ownerId) throw new RuntimeObservationConflict('Replacement owner changed during application observation');
@@ -529,14 +531,11 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           const current = now.apps.find(v => v.handleKey === app.handleKey);
           if (current?.status !== 'online' || !current.generation || current.generation === app.generation)
             throw new RuntimeObservationPending('applications', 'Waiting for a verified new generation of ' + app.handleKey);
-          try { assertRuntimeUpdateHealth(app, current); }
-          catch (error) {
-            if (error instanceof RuntimeUpdateHealthRegression) throw new RuntimeObservationPending('health', error.message);
-            throw error;
-          }
           if ((app.release && !isDeepStrictEqual(current.release, app.release)) || (prior.selection.kind === 'release' &&
               (current.release?.id !== prior.selection.id || current.release?.manifestSha256 !== prior.selection.manifestSha256)))
             throw new RuntimeObservationConflict('Running release differs from the plan: ' + app.handleKey);
+          const regression = runtimeUpdateHealthRegression(app, current);
+          if (regression) throw new RuntimeObservationPending('health', regression);
         }
         return { project: now.project, stack: now.stack, selection: prior.selection, apps: now.apps.map(({ handleKey, generation, health, release }) => ({ handleKey, generation, health, release })) };
       });
@@ -593,7 +592,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       await inspectedRuntime(reference);
       const live = await call<RuntimeUpdateStatusObservation>(['status']);
       assertLocalReview(live);
-      const observeIdentity = (status: RuntimeUpdateStatusObservation) => identity(status, { requireIdle: false, preparing: reviewed === undefined });
+      const observeIdentity = (status: RuntimeUpdateStatusObservation) => identity(status, { requireIdle: false, preparing: true });
       const [before, stacks, web] = await Promise.all([observeIdentity(live), inventory(live), consoleState(undefined, !reviewed || Boolean(reviewed.consolePublication))]);
       const existing = await fs.lstat(installed(manifest.sha256)).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
       let candidate;

@@ -22,9 +22,9 @@ function assertProcessOwner(snapshot: ExecutionSnapshot, publicStatus?: RuntimeU
   }
 }
 
-export const PROCESS_REVIEW_WAIT_MS = 15_000;
+export const PROCESS_REVIEW_WAIT_MS = 60_000;
 
-/** A new plan may wait for admitted work to finish. Keep the original public
+/** Preparing or rechecking a plan may wait for admitted work to finish. Keep the original public
  * status and the first private inventory throughout this read-only observation. */
 export async function readRetiringRuntimeProcesses(read: () => Promise<ExecutionSnapshot>, status: RuntimeUpdateStatusObservation,
   guardianPid: number, mode: 'prepare' | 'verify', progress: (message: string) => void = () => {}) {

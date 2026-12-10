@@ -1,5 +1,7 @@
 import { readColdBatch, reviewedColdStart, claimColdStart, type ColdStartPermit } from '../project/cold-stack-start.js';
 import { readRestartConfiguration, restartLaunchIntent } from '../project/runtime-restart.js';
+import { assertAttemptedApplicationOwner, deferredRuntimeApplications, interruptedApplicationStack, type RuntimeApplicationResumeRequest } from '../project/deferred-runtime-apps.js';
+import type { RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import { reviewTargetFailures } from '../shared/command-result.js';
 import type { RuntimeRestartConfiguration, RuntimeRestartStack } from '../shared/dto/runtime-update.js';
 import { readProjectStacks, resolveProjectStacks } from '../config/project-stacks.js';
@@ -1917,6 +1919,91 @@ export class ProjectService extends EventEmitter {
     if (this.retainedConfiguration.value.registryDigest !== this.recoveryRegistryDigest())
       throw Error('Project registrations differ from the retained runtime configuration');
     return this.retainedConfiguration.value;
+  }
+
+  /** Called by the private controller while it owns the local update lock. */
+  async resumeRuntimeApplications(home: string, receipt: RuntimeUpdateReceipt, request: RuntimeApplicationResumeRequest,
+    backend: { artifact: string; pid: number }) {
+    const { stack, configuration, direction, ownerArtifact } = interruptedApplicationStack(receipt, home, request);
+    const scope = stack.runtimeScope;
+    this.assertStackMutable(scope);
+    const saved = await readRestartConfiguration(home, configuration);
+    const retained = saved.stacks.find(s => s.project === scope.project && s.stack === scope.stack);
+    const config = this.getLoadedConfig(scope.project);
+    const state = this.stackStates.get(scope.project + '/' + scope.stack);
+    if (!retained || !config || !state?.startedAt || state.config.type !== 'local' || state.config.managedOrigin ||
+        retained.selection || retained.path !== stack.path || saved.registryDigest !== this.recoveryRegistryDigest() ||
+        !this.registry.get(scope.project)?.enabledStacks?.includes(scope.stack) || state.infrastructureStartFailed)
+      throw Error('Cannot establish the retained local stack and its completed infrastructure start');
+    const preservation = await this.reviewStackStartIntent(scope.project, scope.stack, { infrastructure: 'preserve' }, { retained });
+    if (!preservation.digest || preservation.digest !== stack.startReview || preservation.digest !== retained.review.digest)
+      throw Error('The saved application launch or infrastructure has changed');
+    const owner = await this.orchestrator.getExecutionOwnerRuntime?.();
+    assertResidentApplicationRuntime(owner);
+    const execution = owner.execution!;
+    if (owner.executable !== path.join(home, 'runtime/releases', ownerArtifact, 'node'))
+      throw Error('The resident owner is running a different artifact');
+    assertAttemptedApplicationOwner(this.daemonStateStore, receipt, retained, direction, execution);
+    const allowed = new Set(receipt.plan.stacks.flatMap(s => s.apps.map(app => app.handleKey)));
+    const current = this.orchestrator.list().map(({ name, status, generation, pid }) => ({ name, status, generation, pid }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (current.some(a => !allowed.has(a.name) || a.status !== 'online' || !a.generation))
+      throw Error('The resident application inventory has an unreviewed or unsettled member');
+    const registered = new Set(current.map(a => a.name));
+    const observed = await this.withRemoteAppStatuses(scope.project, this.getStack(scope.project, scope.stack));
+    const deferred = deferredRuntimeApplications(retained, observed.apps, state.appStartErrors ?? {}, registered);
+    const launch = this.stackEntryBuilder(scope.project, scope.stack, state.config, config, new Map(retained.declarations), retained.environment);
+    const entries = retained.entries.map(launch);
+    for (const entry of entries) {
+      const expected = retained.launches.find(e => e.name === entry.name);
+      const active = registered.has(entry.name) ? this.orchestrator.getHandle(entry.name)?.entry : undefined;
+      if (!expected || !stack.apps.some(a => a.handleKey === entry.name) ||
+          !isDeepStrictEqual(restartLaunchIntent(entry), restartLaunchIntent(expected)) ||
+          (registered.has(entry.name) && (!active || !isDeepStrictEqual(restartLaunchIntent(active), restartLaunchIntent(expected)))))
+        throw Error('An application differs from the original owner-verified launch');
+    }
+    if (deferred.some(name => !stack.apps.some(a => a.handleKey === name && a.status === 'online' && a.generation)))
+      throw Error('A deferred application was not running in the reviewed update');
+    type Claim = { digest: string; direction: string; owner: string; review: string };
+    const claimKey = (name: string) => 'lifecycle:deferred-app:' + stackExecutionKey(scope) + ':' + name;
+    const unresolved = deferred.filter(name => {
+      const prior = this.daemonStateStore.kvGetSync<Claim>(claimKey(name), { strict: true });
+      return prior?.digest === receipt.digest && prior.direction === direction;
+    });
+    const names = deferred.filter(name => !unresolved.includes(name));
+    const controller = { ...backend, epoch: execution.epoch };
+    const evidence = { digest: receipt.digest, direction, scope, configuration, preservation: preservation.digest,
+      owner: { id: execution.ownerId, pid: execution.pid }, controller, current, applications: names, unresolved };
+    const review = stackDefinitionFingerprint(evidence);
+    const results: Array<{ name: string; status: 'online' | 'unconfirmed'; generation?: string }> = [];
+    if (request.review !== undefined) {
+      if (request.review !== review) throw Error('The application recovery review changed. Inspect the new review');
+      for (const name of names) {
+        await this.orchestrator.refreshObservation?.();
+        const info = await this.withRemoteAppStatuses(scope.project, this.getStack(scope.project, scope.stack));
+        const live = this.orchestrator.list();
+        if (current.some(a => !live.some(b => b.name === a.name && b.pid === a.pid && b.generation === a.generation && b.status === a.status)) ||
+            live.some(a => !registered.has(a.name) && !results.some(b => b.name === a.name)))
+          throw Error('A resident application changed since the recovery review');
+        const handles = new Set(live.map(app => app.name));
+        if (!deferredRuntimeApplications(retained, info.apps, state.appStartErrors ?? {}, handles).includes(name))
+          throw Error('A dependency or the deferred application changed before launch');
+        const entry = entries.find(e => e.name === name)!;
+        this.daemonStateStore.kvUpdateSync<Claim>(claimKey(name), prior => {
+          if (prior?.digest === receipt.digest && prior.direction === direction)
+            throw Error('This deferred launch was already issued. Inspect the application and its owner');
+          return { digest: receipt.digest, direction, owner: execution.ownerId, review };
+        });
+        try {
+          await this.orchestrator.startApp(entry, config);
+          await this.orchestrator.refreshObservation?.();
+          const app = this.orchestrator.getApp(name);
+          if (app?.status !== 'online' || !app.generation) throw Error('Launch acknowledgement is incomplete');
+          results.push({ name, status: 'online', generation: app.generation });
+        } catch { results.push({ name, status: 'unconfirmed' }); }
+      }
+    }
+    return { ...evidence, review, results };
   }
 
   private async retainedRelease(project: string, stack: string, definition: IStackConfig, retained: RuntimeRestartStack): Promise<LoadedRelease | null> {

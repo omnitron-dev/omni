@@ -59,6 +59,12 @@ export class BackendControlService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
+  async resumeRuntimeApplications(request: import('../project/deferred-runtime-apps.js').RuntimeApplicationResumeRequest) {
+    this.assertRestartReview([]);
+    return this.daemon.resumeRuntimeApplications(request);
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
   async runtimeRestartPrepare(data: RuntimeRestartPrepareRequest) {
     this.assertRestartReview(data.stacks);
     return this.daemon.prepareRuntimeRestart(data);

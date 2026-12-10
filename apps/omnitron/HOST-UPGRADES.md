@@ -751,6 +751,21 @@ and `update local-sync --review <plan-sha256> --rollback`. Neither path rebuilds
 the runtime. A deadline ends observation, not the underlying operation's durable
 ownership; a late reply cannot publish acceptance.
 
+If a local working-tree update is in `recovery-required` after a dependency
+failed its first launch, inspect the applications skipped by that stack start.
+
+```sh
+omnitron --json runtime update resume-apps <update-digest> <project> <stack>
+omnitron --json runtime update resume-apps <update-digest> <project> <stack> --review <review-sha256>
+```
+
+The private controller matches the original stack-start claim to the resident
+owner, verifies its retained launches and infrastructure, and lists the absent
+applications whose dependencies have recovered. Each reviewed application has
+one durable launch attempt. A lost acknowledgement appears as unconfirmed.
+After a dependency wave has started, inspect again for newly eligible apps.
+Use the original update's reconcile or recovery command for final acceptance.
+
 If the maintenance window depends on a consumer's development SDK, check it while the applications are serving. `omnitron --json sdk prepare --project-dir PROJECT --check` uses the already selected SDK checkout. Supply `SDK_CHECKOUT` after `prepare` for a planned switch. Inspect `data.action`, `data.reason` and `data.snapshotRequired`. A change to a workspace package's `exports` or `scripts` can require `rebind` even when the distribution lock and installed build are current. Resolve unexpected changes before scheduling the stop. For a planned `rebind` or `rebuild`, repeat the command without `--check`, retain its token and budget time for selection during the outage.
 
 If the window includes declared application migrations, an administrator can run `omnitron --json infra migrate --stack PROJECT/STACK --dry-run` before stopping the stack. The owner checks the current SDK bindings, migration programs, installed dependencies and database destinations. A successful online review returns `targets`, `stopped: false` and `digest: null`. A prepared SDK snapshot leaves the active bindings in place, so a migration review can still report the old profile's mismatch. After the stop, complete any planned selection with `omnitron sdk dev SDK_CHECKOUT --project-dir PROJECT --no-watch --prepared TOKEN`, using the `source` returned by preparation and the same revisions and development cache. Repeat the migration dry-run on the stopped stack to obtain the execution digest for the selected SDK.

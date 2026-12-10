@@ -432,6 +432,28 @@ export class OmnitronDaemon {
   }
 
   /** Read-only capture through the authenticated private controller endpoint. */
+  async resumeRuntimeApplications(request: import('../project/deferred-runtime-apps.js').RuntimeApplicationResumeRequest) {
+    const { withKernelFileLock } = await import('@xec-sh/ops/utils/file-lock');
+    const { readRuntimeUpdateReceipt } = await import('./runtime-update.js');
+    const directory = path.join(OMNITRON_HOME, 'runtime/local-updates');
+    return withKernelFileLock(path.join(directory, 'update.lock'), async () => {
+      const state = this.backendRuntimeStatus();
+      if (!this.app || !this.execution || this.preparingBackend || this.handingOffBackend || this.isShuttingDown ||
+          this.runtimeRestartAdmission || state.phase !== 'active' || Object.values(state.blockers).some(count => count > 0))
+        throw Error('Application recovery requires a serving controller with idle maintenance');
+      const receipt = await readRuntimeUpdateReceipt(directory);
+      if (!receipt || receipt.digest !== request.digest || receipt.phase !== 'recovery-required')
+        throw Error('The interrupted application update is no longer current');
+      const projects = await this.app.container.resolveAsync<ProjectService>(PROJECT_SERVICE_TOKEN);
+      const { localRecoveryController } = await import('../project/deferred-runtime-apps.js');
+      const controller = localRecoveryController(OMNITRON_HOME, process.execPath, process.pid);
+      const run = () => projects.resumeRuntimeApplications(OMNITRON_HOME, receipt, request, controller);
+      if (request.review === undefined) return run();
+      const { recoveryState } = await import('./recovery-state.js');
+      return recoveryState.run('resumeRuntimeApplications', run);
+    });
+  }
+
   async captureRuntimeRestart(scopes: Array<{ project: string; stack: string }>): Promise<RuntimeRestartConfiguration> {
     return (await this.observeRuntimeRestart(scopes, false)).configuration;
   }

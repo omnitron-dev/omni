@@ -177,6 +177,12 @@ runtimeUpdate.command('reconcile <digest>').description('Confirm the reviewed ca
     const { runtimeUpdateCommand } = await import('../commands/runtime-update.js');
     await runtimeUpdateCommand('reconcile', digest);
   });
+runtimeUpdate.command('resume-apps <digest> <project> <stack>').description('Review applications skipped during a local update after a dependency failed to start')
+  .option('--review <sha256>', 'Start only the deferred applications in this exact review')
+  .structuredAction(async (digest: string, project: string, stack: string, options: { review?: string }) => {
+    const { resumeRuntimeApplicationsCommand } = await import('../commands/runtime-update.js');
+    await resumeRuntimeApplicationsCommand(digest, project, stack, options.review);
+  });
 
 const backend = program.command('backend').description('Inspect and replace the control plane without restarting resident applications');
 const ownerRecovery = backend.command('owner-reconcile').description('Explicit offline recovery after an execution-owner crash; never stops applications');

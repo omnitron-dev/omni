@@ -8,11 +8,32 @@ import { readPreparedRuntimeUpdate, readRuntimeUpdateReceipt, runRuntimeUpdate }
 import { reviewRuntimeInfrastructure, runtimeUpdateActions, verifyRuntimeUpdateTarget } from '../daemon/runtime-update-host.js';
 import { emitError, emitInfo, emitJson, emitStep, isJsonMode } from './output.js';
 import { readCommandResult } from '../shared/command-result.js';
+import { createDaemonClient } from '../daemon/daemon-client.js';
+import { privateControlClient } from '../daemon/private-control-client.js';
+import type { BackendControlService } from '../daemon/backend-control.js';
+import type { BackendRpcService } from '../daemon/backend.rpc-service.js';
 import { UPDATE_PROGRESS_ENV, withRuntimeUpdateProgress, writeRuntimeProgress } from '../shared/runtime-update-progress.js';
 import type { RuntimeUpdateCall } from '../daemon/runtime-update-host.js';
 import type { PreparedRuntimeUpdate, RuntimeUpdateReceipt, RuntimeUpdateStatus, VerifiedRuntimeReference } from '../shared/dto/runtime-update.js';
 
 const directory = path.join(OMNITRON_HOME, 'runtime', 'local-updates');
+
+export async function resumeRuntimeApplicationsCommand(digest: string, project: string, stack: string, review?: string): Promise<void> {
+  const client = createDaemonClient(path.join(OMNITRON_HOME, 'daemon.sock'));
+  let control: Awaited<ReturnType<typeof privateControlClient<BackendControlService>>> | undefined;
+  try {
+    const address = await (await client.service<BackendRpcService>('OmnitronBackend')).controlAddress();
+    control = await privateControlClient<BackendControlService>(address.socket, 'OmnitronBackendControl', 10 * 60_000);
+    const report = await control.service.resumeRuntimeApplications({ digest, project, stack, ...(review !== undefined && { review }) });
+    if (!emitJson(report)) {
+      emitInfo(`Owner ${report.owner.id} · ${report.applications.length} deferred · review ${report.review}`);
+      for (const app of report.applications) emitInfo(app + ' · ' + (report.results.find(r => r.name === app)?.status ?? 'ready to resume'));
+      for (const app of report.unresolved) emitInfo(app + ' · prior launch is unconfirmed');
+    }
+    if (report.unresolved.length || report.results.some(app => app.status !== 'online')) process.exitCode = 1;
+  } catch (error) { emitError(error); process.exitCode = 1; }
+  finally { await control?.close(); await client.disconnect(); }
+}
 
 /** A CLI response is admitted once. A missing acknowledgement never repeats a host action. */
 async function callRuntime<T>(runtime: VerifiedRuntimeReference, args: readonly string[], timeoutMs = 30 * 60_000, signal?: AbortSignal, run = releaseCommand): Promise<T> {

@@ -6,6 +6,7 @@ vi.mock('../../src/infrastructure/container-runtime.js', async original => ({
   ...(await original<Record<string, unknown>>()), removeContainer: removed, inspectStackContainers: inspect, getContainerState: native,
 }));
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
+import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
 import { resolveInfrastructureDefinition } from '../../src/infrastructure/infrastructure-definition.js';
 import { StackInfrastructureManager } from '../../src/infrastructure/stack-infra-manager.js';
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
@@ -36,8 +37,16 @@ describe('infrastructure stop acknowledgements', () => {
 
   it('retires one allocation after active reconciliation finishes and preserves the other stack', async () => {
     const service: any = new InfrastructureService(logger, resolveInfrastructureDefinition({ config: { services: {} } as any }));
-    const own = { name: 'own', labels: { 'omnitron.project': 'sample', 'omnitron.stack': 'prod' } };
-    const other = { name: 'other', labels: { 'omnitron.project': 'sample', 'omnitron.stack': 'test' } };
+    const own = {
+      name: 'own', image: 'fixture:1', ports: [], volumes: [], environment: {}, restart: 'unless-stopped',
+      labels: { 'omnitron.managed': 'true', 'omnitron.project': 'sample', 'omnitron.stack': 'prod' },
+    };
+    const other = { ...own, name: 'other', labels: { ...own.labels, 'omnitron.stack': 'test' } };
+    const running = {
+      name: other.name, image: other.image, status: 'running', health: 'healthy',
+      containerId: 'a'.repeat(64), labels: other.labels, specHash: containerSpecHash(other),
+    };
+    native.mockReset().mockResolvedValue(running);
     service.desiredContainers = [own, other];
     let finish!: () => void;
     const sweep = new Promise<void>(resolve => { finish = resolve; });
@@ -45,13 +54,12 @@ describe('infrastructure stop acknowledgements', () => {
     const retired = service.retireStack({ project: 'sample', stack: 'prod' });
     expect(service.retiredStacks.has('sample/prod')).toBe(true);
     expect(service.desiredContainers).toEqual([own, other]);
-    const reconcile = vi.spyOn(service, 'reconcileServiceLocked').mockResolvedValue(undefined);
     await service.reconcileService(own);
-    expect(reconcile).not.toHaveBeenCalled();
+    expect(native).not.toHaveBeenCalled();
     finish(); await retired;
     expect(service.desiredContainers).toEqual([other]);
     await service.reconcileService(other);
-    expect(reconcile).toHaveBeenCalledWith(other, 'start');
+    expect(service.getState().services[other.name]).toMatchObject(running);
     expect(removed).not.toHaveBeenCalled();
     service.dispose();
   });

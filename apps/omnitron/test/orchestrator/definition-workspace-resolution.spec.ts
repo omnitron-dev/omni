@@ -100,13 +100,13 @@ describe('one workspace source policy for definitions and worker builds', () => 
     expect(output).toContain('node_modules/%40fixture/built/index.js');
     expect(output).not.toContain('prebuilt-runtime-value');
     expect(output).not.toContain('@fixture/kit');
-    // watch() starts asynchronously. Remove the preceding build outputs and
-    // wait for the watch context's initial outputs before editing a dependency.
+    // Remove the preceding build to verify that watch registration publishes
+    // every output before the caller can start its workers.
     const outputs = [result.bootstrapPath, ...result.modulePaths.values()];
     for (const file of outputs) fs.unlinkSync(file);
     let changes = 0;
     await builder.watchApp('probe', f.bootstrap, definition, () => { changes++; });
-    await expect.poll(() => outputs.every(file => fs.existsSync(file)), { timeout: 10_000 }).toBe(true);
+    expect(outputs.every(file => fs.existsSync(file))).toBe(true);
     expect(plainRead(result.bootstrapPath, false).name).toBe(definition.name);
     f.change('watched');
     await expect.poll(() => changes, { timeout: 10_000 }).toBeGreaterThan(0);

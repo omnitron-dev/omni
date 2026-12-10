@@ -5,20 +5,44 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BuildService } from '../../src/orchestrator/build-service.js';
 const roots: string[] = [];
 afterEach(() => { for (const p of roots.splice(0)) fs.rmSync(p, { recursive: true, force: true }); });
-function fakeEngine() {
+function fakeEngine(delayFirstBuild = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-disposal-')); roots.push(root);
   const source = path.join(root, 'source.ts'); fs.writeFileSync(source, 'export default 1;');
   let onEnd!: (result: unknown) => void;
   const contexts: Array<{ watch: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }> = [];
   const engine = { context: vi.fn(async (options: any) => {
-    const ctx = { watch: vi.fn(async () => {}), dispose: vi.fn(async () => {}) };
+    const ctx = {
+      watch: vi.fn(async () => { if (!delayFirstBuild) onEnd({ errors: [] }); }),
+      rebuild: vi.fn(async () => onEnd({ errors: [] })),
+      dispose: vi.fn(async () => {}),
+    };
     contexts.push(ctx);
     options.plugins.find((p: any) => p.name === 'rebuild-notify').setup({ onEnd: (fn: typeof onEnd) => { onEnd = fn; } });
     return ctx;
   }) };
-  return { engine, contexts, source, output: path.join(root, 'out.js'), stale: () => onEnd({ errors: [{ location: { file: source, line: 999 } }] }) };
+  return { engine, contexts, source, output: path.join(root, 'out.js'),
+    finish: (errors: { text: string }[] = []) => onEnd({ errors }),
+    stale: () => onEnd({ errors: [{ location: { file: source, line: 999 } }] }),
+  };
 }
 describe('esbuild watcher ownership', () => {
+  it.each(['reconcile', 'baseline'])('waits for the initial watched output before returning a %s registration', async (mode) => {
+    const f = fakeEngine(true), service = new BuildService(true);
+    let ready = false;
+    const pending = (service as any).createWatchContext(f.engine, f.source, f.output, vi.fn(), true, mode)
+      .then((handle: { dispose(): Promise<void> }) => { ready = true; return handle; });
+    await vi.waitFor(() => expect(f.contexts[0]?.watch).toHaveBeenCalledOnce());
+    try { expect(ready).toBe(false); }
+    finally { f.finish(); await (await pending).dispose(); }
+  });
+  it('disposes the registration if the first watched build fails', async () => {
+    const f = fakeEngine(true), service = new BuildService(true);
+    const pending = (service as any).createWatchContext(f.engine, f.source, f.output, vi.fn(), true, 'reconcile');
+    await vi.waitFor(() => expect(f.contexts[0]?.watch).toHaveBeenCalledOnce());
+    f.finish([{ text: 'worker no longer compiles' }]);
+    await expect(pending).rejects.toThrow('worker no longer compiles');
+    expect(f.contexts[0]!.dispose).toHaveBeenCalledOnce();
+  });
   it('does not resurrect a disposed context from a scheduled self-heal', async () => {
     const f = fakeEngine(), service = new BuildService(true);
     const handle = await (service as any).createWatchContext(f.engine, f.source, f.output, vi.fn());

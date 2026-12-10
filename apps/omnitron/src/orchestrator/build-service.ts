@@ -472,7 +472,7 @@ export class BuildService {
     // Keep the previous executable fingerprint before the initial rebuild.
     let lastBundleHash = initialBuild === 'baseline' ? null : hashFileSafe(outPath);
 
-    const buildOptions = (): unknown => ({
+    const buildOptions = (onFirstBuild?: (error?: Error) => void): unknown => ({
       absWorkingDir: path.dirname(entryPath),
       entryPoints: [entryPath],
       outfile: outPath,
@@ -490,7 +490,12 @@ export class BuildService {
             build.onEnd((result: any) => {
               if (disposed) return;
               if (result.errors.length === 0) {
-                patchCreateRequireInOutput(outPath, entryPath);
+                try {
+                  patchCreateRequireInOutput(outPath, entryPath);
+                } catch (error) {
+                  if (isInitialBuild) onFirstBuild?.(error instanceof Error ? error : new Error(String(error)));
+                  throw error;
+                }
                 consecutiveStaleErrors = 0;
               } else if (this.looksLikeStaleMetafile(result.errors, entryPath)) {
                 consecutiveStaleErrors += 1;
@@ -506,6 +511,7 @@ export class BuildService {
               }
               if (isInitialBuild) {
                 isInitialBuild = false;
+                onFirstBuild?.(result.errors.length ? new Error(result.errors.map((e: { text: string }) => e.text).join('\n')) : undefined);
                 // A new context without a prior executable only establishes
                 // its baseline. An existing executable must be reconciled.
                 if (lastBundleHash === null) {
@@ -547,11 +553,15 @@ export class BuildService {
       return recreation;
     };
 
-    currentCtx = await esbuild.context(buildOptions());
+    // watch() returns before esbuild publishes its initial outputs. The child
+    // verifies its file across import, so start it only after that watched build.
+    let finishFirstBuild!: (error?: Error) => void;
+    const firstBuild = new Promise<Error | undefined>(resolve => { finishFirstBuild = resolve; });
+    currentCtx = await esbuild.context(buildOptions(finishFirstBuild));
     try {
-      // Establish the admitted baseline before reporting a live registration.
-      if (initialBuild === 'baseline') await currentCtx.rebuild();
       await currentCtx.watch();
+      const error = await firstBuild;
+      if (error) throw error;
     }
     catch (error) { disposed = true; await currentCtx.dispose(); throw error; }
 

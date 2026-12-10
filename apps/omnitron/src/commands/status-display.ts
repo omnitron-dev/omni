@@ -1,5 +1,9 @@
 import { log, prism, table } from '@xec-sh/kit';
-import type { BackendRuntimeStatus, runtimeRoleVersions } from '../shared/dto/backend.js';
+import { requestingCli, type RequestingCli } from '../cli/identity.js';
+import type { DaemonStatusDto } from '../config/types.js';
+import { runtimeRoleVersions, type BackendRuntimeStatus } from '../shared/dto/backend.js';
+import { formatBytes, formatCpu, formatStatus, formatUptime } from '../shared/format.js';
+import { emitInfo, emitJson } from './output.js';
 
 type Roles = ReturnType<typeof runtimeRoleVersions>;
 
@@ -10,8 +14,8 @@ export function roleCommit(role: Roles['backend']): string {
     + (role.builtAt ? `\n${role.timeBasis === 'source' ? 'source' : 'built'} ${role.builtAt}` : '');
 }
 
-export function printRuntimeRoles(roles: Roles): void {
-  log.step('Omnitron roles');
+function printRuntimeRoles(roles: Roles): void {
+  log.step('Running Omnitron roles');
   table({
     width: 'full', wordWrap: 'wrap', borders: 'rounded',
     columns: [
@@ -20,13 +24,13 @@ export function printRuntimeRoles(roles: Roles): void {
       { key: 'pid', header: 'PID', width: 'content', align: 'right' },
       { key: 'commit', header: 'Git commit', priority: 1 },
     ],
-    data: Object.entries(roles).flatMap(([name, role]) => role ? [{
-      name, version: role.version ?? 'not reported', pid: role.pid, commit: roleCommit(role),
-    }] : []),
+    data: Object.entries(roles).map(([name, role]) => ({
+      name, version: role?.version ?? 'not reported', pid: role?.pid ?? '—', commit: role ? roleCommit(role) : 'not reported',
+    })),
   });
 }
 
-export function printExecutionStatus(execution: BackendRuntimeStatus | undefined): void {
+function printExecutionStatus(execution: BackendRuntimeStatus | undefined): void {
   if (!execution) return;
   const { owner, ownerRuntime, connection, recovery, supervision, consoleStartup } = execution;
   const facts: Array<{ label: string; value: string }> = [];
@@ -51,4 +55,75 @@ export function printExecutionStatus(execution: BackendRuntimeStatus | undefined
     Object.entries(execution.ownerCapabilities).map(([name, version]) => `${name}=${version}`).join(', ') || 'none reported');
   table({ data: facts, width: 'full', borders: 'none', wordWrap: 'wrap', showHeader: false,
     columns: [{ key: 'label', header: '', width: 'content' }, { key: 'value', header: '' }] });
+}
+
+/** Printed before dialing so a missing daemon never hides the version that asked. */
+export async function beginStatus(): Promise<RequestingCli> {
+  const cli = await requestingCli();
+  const revision = cli.commit
+    ? `${cli.commit}${cli.dirty ? prism.yellow(' + uncommitted changes') : ''}`
+    : cli.origin === 'build' ? 'unstamped' : 'unknown revision';
+  emitInfo(`Requesting CLI (local)  ${cli.version} · ${cli.origin === 'source' ? 'checkout' : 'build'} ${revision}`);
+  return cli;
+}
+
+interface StatusTarget {
+  target: string;
+  nodeId: string | null;
+  via: 'unix' | 'mesh' | 'direct' | null;
+  address?: string;
+}
+
+export function printDaemonStatus(cli: RequestingCli, target: StatusTarget, status: DaemonStatusDto): void {
+  const roles = runtimeRoleVersions(status);
+  const appsOnline = status.apps.filter(app => app.status === 'online').length;
+  const errors = status.apps.filter(app => app.status === 'errored' || app.status === 'crashed').map(app => app.name);
+  if (emitJson({
+    ...target, cli, roles, version: status.version, pid: status.pid, build: status.build, execution: status.execution,
+    uptime: status.uptime, totalCpu: status.totalCpu, memoryBytes: status.totalMemory,
+    daemonMemoryBytes: status.daemonMemory, appsMemoryBytes: status.appsMemory,
+    appsTotal: status.apps.length, appsOnline, errors, apps: status.apps,
+  })) return;
+
+  const where = target.address ? `${target.target} (${target.address})` : target.target;
+  const via = target.via === 'unix' ? 'local socket' : target.via;
+  log.success(`${where} — online · ${via} · uptime ${formatUptime(status.uptime)}`);
+  if (target.nodeId && target.nodeId !== 'local') log.info(`Node ID  ${target.nodeId}`);
+  printRuntimeRoles(roles);
+  const resources = [];
+  if (status.daemonMemory !== undefined) resources.push(`Daemon RSS ${formatBytes(status.daemonMemory)}`);
+  if (status.appsMemory !== undefined) resources.push(`App memory ${formatBytes(status.appsMemory)}`);
+  if ((status.appsMemory === undefined || status.daemonMemory === undefined) && status.totalMemory !== undefined) {
+    resources.push(`Combined daemon and app memory ${formatBytes(status.totalMemory)}`);
+  }
+  if (status.totalCpu !== undefined) resources.push(`App CPU ${formatCpu(status.totalCpu)}`);
+  if (resources.length) log.info(resources.join(' · '));
+  printExecutionStatus(status.execution);
+
+  log.step(`Applications · ${appsOnline}/${status.apps.length} online`);
+  if (errors.length) log.warn(`Failed applications  ${errors.join(', ')}`);
+  if (!status.apps.length) return;
+  table({
+    width: 'full', wordWrap: 'wrap', borders: 'rounded',
+    columns: [
+      { key: 'name', header: 'Application', priority: 1 },
+      { key: 'status', header: 'Status', width: 'content' },
+      { key: 'pid', header: 'PID', width: 'content', align: 'right' },
+      { key: 'runtime', header: 'Generation / activity', width: 'content' },
+    ],
+    data: status.apps.map(app => {
+      const usage = [
+        app.cpu !== undefined && `${formatCpu(app.cpu)} CPU`,
+        app.memory !== undefined && formatBytes(app.memory),
+      ].filter(Boolean);
+      const lifetime = [
+        app.uptime !== undefined && `up ${formatUptime(app.uptime)}`,
+        app.restarts !== undefined && `restarts ${app.restarts}`,
+      ].filter(Boolean);
+      return {
+        name: app.name, status: formatStatus(app.status), pid: app.pid ?? '—',
+        runtime: [app.generation ?? 'not reported', usage.join(' · '), lifetime.join(' · ')].filter(Boolean).join('\n'),
+      };
+    }),
+  });
 }

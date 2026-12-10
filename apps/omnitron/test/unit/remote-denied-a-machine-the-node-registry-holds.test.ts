@@ -62,6 +62,9 @@ vi.mock('../../src/infrastructure/server-registry.js', () => ({
 
 const SAMPLE_TEST = 'ab10cd01-0000-4000-8000-000000000001';
 const SIX_APPS = ['main', 'storage', 'quotes', 'payments', 'messaging', 'geo'].map((name) => ({ name, status: 'online' }));
+const cli = vi.hoisted(() => ({ origin: 'build', version: '2.0.0', pid: 404, commit: 'c'.repeat(40), dirty: false }));
+vi.mock('../../src/cli/identity.js', () => ({ requestingCli: async () => cli }));
+const localStatus = vi.fn();
 
 const nodesService = {
   listNodes: vi.fn(async () => [
@@ -88,6 +91,7 @@ vi.mock('../../src/daemon/daemon-client.js', () => ({
   createDaemonClient: () => ({
     isReachable: async () => true,
     whyUnreachable: async () => null,
+    status: localStatus,
     service: async () => nodesService,
     disconnect: async () => {},
   }),
@@ -104,6 +108,7 @@ vi.mock('../../src/daemon/daemon-client.js', () => ({
 }));
 
 const { remoteListCommand, remoteStatusCommand, remoteRemoveCommand } = await import('../../src/commands/remote.js');
+const { statusCommand } = await import('../../src/commands/status.js');
 
 const text = () => said.map((s) => s.text).join('\n');
 
@@ -147,6 +152,7 @@ describe('remote status', () => {
       blockers: { pipelineRuns: 2 } }, apps: [{ name: 'sample/service', status: 'online', pid: null, generation }] };
     nodesService.getNodeDaemonStatus.mockResolvedValueOnce({ nodeId: SAMPLE_TEST, reachable: true, error: null, answer: reported });
     await remoteStatusCommand('sample-test');
+    expect(said[0]?.text).toContain(`Requesting CLI (local)  ${cli.version} · build ${cli.commit}`);
     expect(printed).toContain(stamp.commit);
     expect(printed).toContain(ownerCommit);
     expect(printed).toContain(generation);
@@ -158,12 +164,14 @@ describe('remote status', () => {
     ]);
   });
 
-  it('returns the registered node and its observed role identities in machine output', async () => {
+  it('returns the same CLI, roles, resources and full application inventory over the mesh and the local socket', async () => {
     const { answer } = await nodesService.getNodeDaemonStatus({ nodeId: SAMPLE_TEST });
     const stamp = { commit: 'a'.repeat(40), dirty: false, builtAt: '2026-01-03T01:02:03Z' };
     const ownerBuild = { ...stamp, commit: 'b'.repeat(40) };
     const execution = { owner: { id: 'fixture-owner', pid: 108 }, ownerBuild, supervision: { guardianPid: 109 } };
-    const reported = { ...answer, build: stamp, execution };
+    const apps = [{ ...SIX_APPS[0]!, pid: null, cpu: 3, restarts: 2, generation: 'busy-generation',
+      processes: [{ name: 'worker', instances: 2, declaredInstances: 2 }] }, ...SIX_APPS.slice(1)];
+    const reported = { ...answer, build: stamp, execution, apps, totalCpu: 3, totalMemory: 17, daemonMemory: 12, appsMemory: 5 };
     nodesService.getNodeDaemonStatus.mockResolvedValueOnce({
       nodeId: SAMPLE_TEST, reachable: true, error: null, answer: reported,
     });
@@ -174,13 +182,22 @@ describe('remote status', () => {
       expect(output).toHaveBeenCalledTimes(1);
       const receipt = JSON.parse(String(output.mock.calls[0]![0]));
       expect(receipt).toMatchObject({
-        ok: true, data: { target: 'sample-test', nodeId: SAMPLE_TEST, via: 'mesh', pid: answer.pid, execution, roles: {
+        ok: true, data: { target: 'sample-test', nodeId: SAMPLE_TEST, via: 'mesh', cli, pid: answer.pid, execution, roles: {
           backend: { version: answer.version, commit: stamp.commit, pid: answer.pid },
           owner: { version: null, commit: ownerBuild.commit, pid: 108 },
           guardian: { version: null, commit: null, pid: 109 },
         } },
       });
-      expect(receipt.data.apps).toEqual(SIX_APPS);
+      expect(receipt.data).toMatchObject({ apps, appsTotal: 6, appsOnline: 6, errors: [], totalCpu: 3,
+        memoryBytes: 17, daemonMemoryBytes: 12, appsMemoryBytes: 5 });
+      localStatus.mockResolvedValueOnce(reported);
+      output.mockClear();
+      await statusCommand();
+      expect(output).toHaveBeenCalledTimes(1);
+      const local = JSON.parse(String(output.mock.calls[0]![0]));
+      const { address, ...remoteData } = receipt.data;
+      expect(address).toBe('203.0.113.185:9700');
+      expect(local.data).toEqual({ ...remoteData, target: 'local', nodeId: 'local', via: 'unix' });
       expect(writes).toEqual([]);
     } finally { output.mockRestore(); }
   });
@@ -191,7 +208,7 @@ describe('remote status', () => {
     expect(nodesService.getNodeDaemonStatus).toHaveBeenCalledWith({ nodeId: SAMPLE_TEST });
     expect(text()).toContain('sample-test (203.0.113.185:9700) — online');
     expect(text()).toContain('6/6 online');
-    expect(tables.at(-1)).toEqual(SIX_APPS.map(app => ({ ...app, pid: '—', generation: 'not reported' })));
+    expect(tables.at(-1)).toEqual(SIX_APPS.map(app => ({ ...app, pid: '—', runtime: 'not reported' })));
     expect(process.exitCode).not.toBe(1);
   });
 
@@ -220,6 +237,21 @@ describe('remote status', () => {
 
     expect(text()).toMatch(/no answer: Connection timeout/);
     expect(process.exitCode).toBe(1);
+  });
+
+  it('identifies the requesting CLI in a single JSON error when the target does not answer', async () => {
+    servers = [{ alias: 'unavailable', host: '198.51.100.4', port: 9700, tags: [], status: 'unknown', lastSeen: 0 }];
+    setEnvOverride({ OMNITRON_OUTPUT: 'json' });
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await remoteStatusCommand('unavailable');
+      expect(stdout).not.toHaveBeenCalled();
+      expect(stderr).toHaveBeenCalledOnce();
+      expect(JSON.parse(String(stderr.mock.calls[0]![0]))).toEqual({ ok: false, error: expect.stringContaining('no answer'),
+        cli, target: 'unavailable' });
+      expect(process.exitCode).toBe(1);
+    } finally { stdout.mockRestore(); stderr.mockRestore(); }
   });
 });
 

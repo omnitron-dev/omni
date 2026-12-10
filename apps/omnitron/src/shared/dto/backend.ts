@@ -43,18 +43,22 @@ export interface BackendRuntimeStatus {
   blockers: Record<typeof BACKEND_ACTIVITY_COUNTERS[number], number> & { kernelRollouts?: number; backupOperations?: number };
 }
 
-/** Present exactly the roles observed in this node's response, including older protocols. */
-export function runtimeRoleVersions(status: Pick<DaemonStatusDto, 'pid' | 'version' | 'build' | 'execution'>) {
-  const component = (pid: number, version: string | undefined, build: BuildStamp | null | undefined) => ({
+/** An absent report differs from a process explicitly reporting an unstamped build. */
+export function processVersion(pid: number, version: string | undefined, build: BuildStamp | null | undefined) {
+  return {
     pid, version: version ?? null, commit: build?.commit ?? null, dirty: build?.dirty ?? null,
     ...(build === null && { unstamped: true }),
     ...(build && { builtAt: build.builtAt, timeBasis: build.timeBasis ?? 'build' }),
-  });
+  };
+}
+
+/** Present exactly the roles observed in this node's response, including older protocols. */
+export function runtimeRoleVersions(status: Pick<DaemonStatusDto, 'pid' | 'version' | 'build' | 'execution'>) {
   const execution = status.execution;
   return {
-    backend: component(status.pid, status.version, status.build),
-    owner: execution?.owner ? component(execution.owner.pid, execution.ownerVersion, execution.ownerBuild) : null,
-    guardian: execution?.supervision ? component(execution.supervision.guardianPid,
+    backend: processVersion(status.pid, status.version, status.build),
+    owner: execution?.owner ? processVersion(execution.owner.pid, execution.ownerVersion, execution.ownerBuild) : null,
+    guardian: execution?.supervision ? processVersion(execution.supervision.guardianPid,
       execution.supervision.guardianVersion, execution.supervision.guardianBuild) : null,
   };
 }

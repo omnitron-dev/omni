@@ -18,12 +18,14 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildBundle, buildOwnBundle, ownBuildRefusal } from '../../src/services/bundle-builder.js';
 import { readBuildStamp } from '../../src/shared/build-stamp.js';
 import { roleCommit } from '../../src/commands/status-display.js';
+import { requestingCli } from '../../src/cli/identity.js';
+import { CLI_VERSION } from '../../src/config/defaults.js';
 import { runtimeRoleVersions } from '../../src/shared/dto/backend.js';
 
 const STAMPER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts/stamp-build.mjs');
@@ -149,5 +151,40 @@ describe('the daemon says which commit it runs', () => {
     expect(render({ ...clean, dirty: true })).toContain('uncommitted');
     expect(render(null)).toContain('unstamped');
     expect(render()).toContain('not reported');
+  });
+});
+
+describe('the CLI identifies the executable that asked', () => {
+  it('reads a compiled CLI stamp even inside a checkout, and never substitutes HEAD for a missing stamp', async () => {
+    const root = tmp();
+    execFileSync('git', ['init', '-q', root]);
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+      'commit', '-qm', 'checkout', '--allow-empty'], { cwd: root });
+    const dist = path.join(root, 'apps/omnitron/dist');
+    stampIn(dist, clean);
+    const entry = pathToFileURL(path.join(dist, 'cli/identity.js')).href;
+    expect(await requestingCli(entry)).toMatchObject({ version: CLI_VERSION, origin: 'build', commit: A, dirty: false });
+    fs.unlinkSync(path.join(dist, 'BUILD.json'));
+    expect(await requestingCli(entry)).toMatchObject({ origin: 'build', commit: null, dirty: null, unstamped: true });
+  });
+
+  it('uses the source module’s own checkout regardless of the caller’s Git environment and detects local edits', async () => {
+    const root = tmp();
+    const module = path.join(root, 'apps/omnitron/src/cli/identity.ts');
+    fs.mkdirSync(path.dirname(module), { recursive: true });
+    fs.writeFileSync(module, '// fixture\n');
+    const entry = pathToFileURL(module).href;
+    expect(await requestingCli(entry)).toMatchObject({ origin: 'source', commit: null });
+    execFileSync('git', ['init', '-q', root]);
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+      'commit', '-qm', 'source'], { cwd: root });
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+    vi.stubEnv('GIT_DIR', path.join(root, 'unrelated.git'));
+    try {
+      expect(await requestingCli(entry)).toMatchObject({ origin: 'source', commit, dirty: false, timeBasis: 'source' });
+      fs.appendFileSync(module, '// edit\n');
+      expect(await requestingCli(entry)).toMatchObject({ origin: 'source', commit, dirty: true });
+    } finally { vi.unstubAllEnvs(); }
   });
 });

@@ -536,12 +536,12 @@ export function directoryOf(manifest: PackageManifest): string {
 }
 
 /** `git rev-parse HEAD` and whether the tree is clean. */
-export async function describeTree(cwd: string): Promise<{ commit: string; dirty: boolean; sourceTime?: string }> {
+export async function describeTree(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<{ commit: string; dirty: boolean; sourceTime?: string }> {
   let commit = '';
   let dirty = true;
   let sourceTime: string | undefined;
   try {
-    const { stdout } = await exec('git', ['show', '-s', '--format=%H %cI', 'HEAD'], { cwd });
+    const { stdout } = await exec('git', ['show', '-s', '--format=%H %cI', 'HEAD'], { cwd, env });
     const [sha, time] = stdout.trim().split(' ');
     if (sha && /^[a-f0-9]{40}$/.test(sha) && time) {
       sourceTime = new Date(time).toISOString();
@@ -551,7 +551,7 @@ export async function describeTree(cwd: string): Promise<{ commit: string; dirty
     // Not a repository, or no commits. `localVersion` says `nocommit`.
   }
   try {
-    const { stdout } = await exec('git', ['status', '--porcelain'], { cwd });
+    const { stdout } = await exec('git', ['status', '--porcelain'], { cwd, env });
     dirty = stdout.trim().length > 0;
   } catch {
     // Same.

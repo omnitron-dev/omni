@@ -7,15 +7,17 @@
  * 253,755,392, byte for byte. The two are now answered apart, and the sum is
  * kept for readers that know only it.
  */
-import { describe, it, expect } from 'vitest';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { describe, it, expect, vi } from 'vitest';
 import 'reflect-metadata';
 
+import { log } from '@xec-sh/kit';
+import { printDaemonStatus } from '../../src/commands/status-display.js';
 import { DaemonRpcService } from '../../src/daemon/daemon.rpc-service.js';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+vi.mock('@xec-sh/kit', async original => {
+  const kit = await original<typeof import('@xec-sh/kit')>();
+  return { ...kit, table: vi.fn(), log: { ...kit.log, info: vi.fn(), step: vi.fn(), success: vi.fn() } };
+});
 
 describe('the daemon status', () => {
   it('answers the daemon\'s own memory apart from the apps\'', async () => {
@@ -30,9 +32,14 @@ describe('the daemon status', () => {
     expect(status.totalMemory).toBe(status.appsMemory! + status.daemonMemory!);
   });
 
-  it('is printed as the daemon\'s RSS, and the apps\' on their own line', () => {
-    const source = fs.readFileSync(path.join(here, '../../src/commands/status.ts'), 'utf8');
-    expect(source).toMatch(/formatMemoryColored\(status\.daemonMemory\)\} daemon \(RSS\)/);
-    expect(source).toMatch(/formatMemoryColored\(status\.appsMemory\)\} across/);
+  it.each([
+    { extra: { daemonMemory: 2 * 1024 ** 2, appsMemory: 1024 ** 2 }, expected: 'Daemon RSS 2.0MB · App memory 1.0MB' },
+    { extra: {}, expected: 'Combined daemon and app memory 3.0MB' },
+  ])('prints what the reporting daemon actually measured: $expected', ({ extra, expected }) => {
+    const cli = { origin: 'build', pid: 1, version: '2', commit: null, dirty: null } as const;
+    printDaemonStatus(cli, { target: 'local', nodeId: 'local', via: 'unix' }, {
+      version: '1', pid: 10, uptime: 1000, apps: [], totalCpu: 0, totalMemory: 3 * 1024 ** 2, ...extra,
+    });
+    expect(log.info).toHaveBeenCalledWith(`${expected} · App CPU 0.0%`);
   });
 });

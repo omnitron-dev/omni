@@ -68,10 +68,10 @@ export function adviseAbsence(absence: DaemonAbsence): string | null {
  * `context` is appended to the first line for commands that have something
  * specific to add ("cannot perform health check").
  */
-export function reportAbsence(absence: DaemonAbsence, context?: string): void {
+export function reportAbsence(absence: DaemonAbsence, context?: string, fields?: Record<string, unknown>): void {
   const headline = context ? `${describeAbsence(absence)} — ${context}` : describeAbsence(absence);
   if (isJsonMode()) {
-    emitError(headline, { code: 'DAEMON_UNAVAILABLE', details: { absence } });
+    emitError(headline, { ...fields, code: 'DAEMON_UNAVAILABLE', details: { absence } });
     return;
   }
   // A daemon that is running is not an error condition for the operator to

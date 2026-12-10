@@ -47,7 +47,9 @@ export function readBuildStamp(dir: string): BuildStamp | null {
  * `dist` (this module is `dist/shared/build-stamp.js`); `null` when running
  * from source, or from a build nobody stamped.
  */
-export const OWN_BUILD: BuildStamp | null = (() => {
-  const here = path.dirname(fileURLToPath(import.meta.url));
+export function ownBuildAt(moduleUrl: string): BuildStamp | null {
+  const here = path.dirname(fileURLToPath(moduleUrl));
   return path.basename(path.dirname(here)) === 'dist' ? readBuildStamp(path.dirname(here)) : null;
-})();
+}
+
+export const OWN_BUILD = ownBuildAt(import.meta.url);

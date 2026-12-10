@@ -20,6 +20,8 @@ omnitron --help
 omnitron status
 ```
 
+`omnitron status` and `omnitron remote status <node>` show the requesting CLI first, followed by the backend, owner and guardian observed on the target. Each reports its own package version and Git revision when available. With `--json`, `data.cli` identifies the requester, `data.roles` identifies the running processes, and `data.version` is the backend version.
+
 The CLI and daemon require Node.js 22.14+ on 22.x or 23.6+, including the Node-API support needed by SQLite. Configure an ecosystem before starting applications. `omnitron up` starts the daemon and may start configured stacks.
 
 In **Console → Projects → Create project**, choose automation, persistence and

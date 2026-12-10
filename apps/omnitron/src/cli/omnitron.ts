@@ -911,7 +911,7 @@ program
 
 program
   .command('status')
-  .description('Show daemon status overview')
+  .description('Show the requesting CLI and running local Omnitron roles, Git commits, resources and applications')
   .structuredAction(async () => {
     const { statusCommand } = await import('../commands/status.js');
     await statusCommand();
@@ -1087,7 +1087,7 @@ remote
 
 remote
   .command('status <alias>')
-  .description('Show the node’s running Omnitron versions, Git commits, execution status and applications')
+  .description('Show the requesting CLI and the node’s running Omnitron roles, Git commits, resources and applications')
   .structuredAction(async (alias) => {
     const { remoteStatusCommand } = await import('../commands/remote.js');
     await remoteStatusCommand(alias);

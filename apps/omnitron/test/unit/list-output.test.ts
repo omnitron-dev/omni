@@ -7,6 +7,8 @@ import { statusCommand } from '../../src/commands/status.js';
 
 const client = vi.hoisted(() => ({ whyUnreachable: vi.fn(), list: vi.fn(), status: vi.fn(), disconnect: vi.fn() }));
 vi.mock('../../src/daemon/daemon-client.js', () => ({ createDaemonClient: () => client }));
+const cli = vi.hoisted(() => ({ origin: 'build', version: '2.0.0', pid: 987, commit: 'c'.repeat(40), dirty: false }));
+vi.mock('../../src/cli/identity.js', () => ({ requestingCli: async () => cli }));
 
 let originalOutput: string | undefined;
 let originalExitCode: typeof process.exitCode;
@@ -41,6 +43,7 @@ describe.each([
   { name: 'list', action: listCommand },
   { name: 'status', action: statusCommand },
 ] as const)('$name inventory output', ({ name, action }) => {
+  const requester = name === 'status' ? { cli, target: 'local' } : {};
   async function invoke() {
     const program = new OutputCommand('omnitron').option('--json');
     program.hook('preAction', (_root, command) => prepareCommandOutput(command));
@@ -58,7 +61,7 @@ describe.each([
     client[name].mockRejectedValue(error);
     await invoke();
     expect(stdout).toEqual([]);
-    expect(JSON.parse(stderr.join(''))).toEqual(expected);
+    expect(JSON.parse(stderr.join(''))).toEqual({ ...expected, ...requester });
     expect(process.exitCode).toBe(1);
     expect(client.disconnect).toHaveBeenCalledOnce();
   });
@@ -69,6 +72,8 @@ describe.each([
     client.status.mockResolvedValue(status);
     await invoke();
     expect(JSON.parse(stdout.join(''))).toEqual({ ok: true, data: name === 'list' ? { apps } : {
+      ...requester, nodeId: 'local', via: 'unix',
+      roles: { backend: { pid: status.pid, version: status.version, commit: null, dirty: null }, owner: null, guardian: null },
       version: status.version, pid: status.pid, uptime: status.uptime, memoryBytes: status.totalMemory,
       appsTotal: apps.length, appsOnline: apps.filter(app => app.status === 'online').length, errors: [], apps,
     } });
@@ -84,7 +89,7 @@ describe.each([
     client.whyUnreachable.mockResolvedValue(absence);
     await invoke();
     expect(stdout).toEqual([]);
-    expect(JSON.parse(stderr.join(''))).toEqual({ ok: false, code: 'DAEMON_UNAVAILABLE', error: message, details: { absence } });
+    expect(JSON.parse(stderr.join(''))).toEqual({ ok: false, code: 'DAEMON_UNAVAILABLE', error: message, details: { absence }, ...requester });
     expect(process.exitCode).toBe(1);
     expect(client[name]).not.toHaveBeenCalled();
     expect(client.disconnect).toHaveBeenCalledOnce();
@@ -94,7 +99,7 @@ describe.each([
     client.whyUnreachable.mockRejectedValue(new Error('Connection inspection failed'));
     await invoke();
     expect(stdout).toEqual([]);
-    expect(JSON.parse(stderr.join(''))).toEqual({ ok: false, error: 'Connection inspection failed' });
+    expect(JSON.parse(stderr.join(''))).toEqual({ ok: false, error: 'Connection inspection failed', ...requester });
     expect(process.exitCode).toBe(1);
     expect(client[name]).not.toHaveBeenCalled();
     expect(client.disconnect).toHaveBeenCalledOnce();

@@ -15,12 +15,12 @@ import { log, table } from '@xec-sh/kit';
 import { ServerRegistry } from '../infrastructure/server-registry.js';
 import { NO_MACHINES_MESSAGE, type KnownMachine } from '../infrastructure/known-machines.js';
 import { createRemoteDaemonClient } from '../daemon/daemon-client.js';
-import { formatStatus, formatUptime } from '../shared/format.js';
+import { formatStatus } from '../shared/format.js';
 import { MeshAsker, askMachine, knownMachines } from './fleet-asking.js';
 import { formatCheckedAt, formatDaemon } from './node.js';
-import { emitError, emitJson, isJsonMode } from './output.js';
-import { runtimeRoleVersions } from '../shared/dto/backend.js';
-import { printExecutionStatus, printRuntimeRoles } from './status-display.js';
+import { emitError } from './output.js';
+import { beginStatus, printDaemonStatus } from './status-display.js';
+import type { DaemonStatusDto } from '../config/types.js';
 
 export async function remoteAddCommand(
   alias: string,
@@ -184,61 +184,30 @@ export async function remoteRestartCommand(alias: string, app: string): Promise<
  * dialled only directly, so a hardened node was always «offline».
  */
 export async function remoteStatusCommand(alias: string): Promise<void> {
-  const { machines, nodesUnavailable } = await knownMachines();
-  const machine = findMachine(alias, machines);
-
-  if (!machine) {
-    process.exitCode = 1;
-    if (emitError(`No machine '${alias}' in servers.json or the node registry.`)) return;
-    if (nodesUnavailable) log.warn(`  ${nodesUnavailable}`);
-    if (machines.length > 0) log.info(`Known: ${machines.map((m) => `${m.name} (${m.host}:${m.port})`).join(', ')}`);
-    return;
-  }
-
+  const cli = await beginStatus();
   const mesh = new MeshAsker();
   try {
-    const answer = await askMachine<import('../shared/dto/services.js').DaemonStatusDto>(machine, 'status', mesh);
-    const where = `${machine.name} (${machine.host}:${machine.port})`;
+    const { machines, nodesUnavailable } = await knownMachines();
+    const machine = findMachine(alias, machines);
+    if (!machine) {
+      process.exitCode = 1;
+      if (emitError(`No machine '${alias}' in servers.json or the node registry.`, { cli, target: alias })) return;
+      if (nodesUnavailable) log.warn(`  ${nodesUnavailable}`);
+      if (machines.length > 0) log.info(`Known: ${machines.map((m) => `${m.name} (${m.host}:${m.port})`).join(', ')}`);
+      return;
+    }
+
+    const answer = await askMachine<DaemonStatusDto>(machine, 'status', mesh);
+    const address = `${machine.host}:${machine.port}`;
     if (!answer.value) {
-      emitError(`${where} — no answer: ${answer.error ?? 'unknown reason'}`);
+      emitError(`${machine.name} (${address}) — no answer: ${answer.error ?? 'unknown reason'}`, { cli, target: machine.name });
       process.exitCode = 1;
       return;
     }
-
-    const status = answer.value;
-    const roles = runtimeRoleVersions(status);
-    if (isJsonMode()) {
-      emitJson({
-        target: machine.name,
-        nodeId: machine.nodeId ?? null,
-        via: answer.via,
-        pid: status.pid,
-        version: status.version,
-        uptime: status.uptime,
-        build: status.build,
-        execution: status.execution,
-        roles,
-        apps: status.apps.map(app => ({ name: app.name, status: app.status, pid: app.pid, generation: app.generation })),
-      });
-      return;
-    }
-    log.success(`${where} — online · ${answer.via} · uptime ${formatUptime(status.uptime)}`);
-    if (machine.nodeId) log.info(`Node ID  ${machine.nodeId}`);
-    printRuntimeRoles(roles);
-    printExecutionStatus(status.execution);
-    const online = status.apps.filter(app => app.status === 'online').length;
-    log.step(`Applications · ${online}/${status.apps.length} online`);
-    if (status.apps.length > 0) {
-      table({ width: 'full', wordWrap: 'wrap', borders: 'rounded',
-        data: status.apps.map(app => ({ name: app.name, status: formatStatus(app.status),
-          pid: app.pid ?? '—', generation: app.generation ?? 'not reported' })),
-        columns: [
-          { key: 'name', header: 'Application', priority: 1 },
-          { key: 'status', header: 'Status', width: 'content' },
-          { key: 'pid', header: 'PID', width: 'content', align: 'right' },
-          { key: 'generation', header: 'Generation', width: 'content' },
-        ] });
-    }
+    printDaemonStatus(cli, { target: machine.name, nodeId: machine.nodeId ?? null, address, via: answer.via }, answer.value);
+  } catch (err) {
+    emitError(err, { cli, target: alias });
+    process.exitCode = 1;
   } finally {
     await mesh.close();
   }

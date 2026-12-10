@@ -6,18 +6,17 @@
  * Cleans up stale state from crashed daemons automatically.
  */
 
-import { box, prism } from '@xec-sh/kit';
 import { createDaemonClient } from '../daemon/daemon-client.js';
 import { PidManager } from '../daemon/pid-manager.js';
 import { DEFAULT_DAEMON_CONFIG } from '../config/defaults.js';
-import { formatUptime, formatMemoryColored } from '../shared/format.js';
 import { expandPath } from '../shared/paths.js';
 import { reportAbsence } from './daemon-required.js';
-import { emitError, emitInfo, emitJson } from './output.js';
-import { runtimeRoleVersions } from '../shared/dto/backend.js';
-import { printExecutionStatus, printRuntimeRoles } from './status-display.js';
+import { emitError, emitInfo } from './output.js';
+import { beginStatus, printDaemonStatus } from './status-display.js';
 
 export async function statusCommand(): Promise<void> {
+  const cli = await beginStatus();
+  const target = { target: 'local', nodeId: 'local', via: 'unix' } as const;
   const client = createDaemonClient();
 
   try {
@@ -28,7 +27,7 @@ export async function statusCommand(): Promise<void> {
       // That copy is now `DaemonClient.whyUnreachable()`, so every command gets
       // the distinction; what stays here is the part only `status` does —
       // clearing up after a daemon that crashed.
-      reportAbsence(absence);
+      reportAbsence(absence, undefined, { cli, target: target.target });
       process.exitCode = 1;
       if (absence.kind === 'stale') {
         try {
@@ -46,55 +45,9 @@ export async function statusCommand(): Promise<void> {
       return;
     }
 
-    const status = await client.status();
-    const roles = runtimeRoleVersions(status);
-
-    const onlineApps = status.apps.filter((a: any) => a.status === 'online');
-    const erroredApps = status.apps.filter((a: any) => a.status === 'errored' || a.status === 'crashed');
-
-    // JSON mode — emit structured snapshot and skip TUI rendering.
-    {
-      if (emitJson({
-        version: status.version,
-        roles,
-        ...(status.build !== undefined ? { build: status.build } : {}),
-        ...(status.execution !== undefined ? { execution: status.execution } : {}),
-        pid: status.pid,
-        uptime: status.uptime,
-        memoryBytes: status.totalMemory,
-        ...(status.daemonMemory !== undefined ? { daemonMemoryBytes: status.daemonMemory } : {}),
-        ...(status.appsMemory !== undefined ? { appsMemoryBytes: status.appsMemory } : {}),
-        appsTotal: status.apps.length,
-        appsOnline: onlineApps.length,
-        errors: erroredApps.map((a: any) => a.name),
-        apps: status.apps,
-      })) {
-        return;
-      }
-    }
-
-    // Daemon status only — no app table (use `omnitron list` for apps)
-    const headerLines = [
-      `Uptime:     ${formatUptime(status.uptime)}`,
-      // The daemon's own memory and the apps' apart; a daemon on an older
-      // build answers only the sum, and says so.
-      ...(status.daemonMemory !== undefined && status.appsMemory !== undefined
-        ? [
-            `Memory:     ${formatMemoryColored(status.daemonMemory)} daemon (RSS)`,
-            `Apps:       ${formatMemoryColored(status.appsMemory)} across ${status.apps.length} app(s)`,
-          ]
-        : [`Memory:     ${formatMemoryColored(status.totalMemory)} (daemon and apps together)`]),
-      `Online:     ${prism.green(String(onlineApps.length))} of ${status.apps.length} app(s)`,
-      ...(erroredApps.length > 0
-        ? [`Errors:     ${prism.red(String(erroredApps.length))} (${erroredApps.map((a: any) => a.name).join(', ')})`]
-        : []),
-    ];
-
-    box(headerLines.join('\n'), 'Omnitron Daemon');
-    printRuntimeRoles(roles);
-    printExecutionStatus(status.execution);
+    printDaemonStatus(cli, target, await client.status());
   } catch (err) {
-    emitError(err);
+    emitError(err, { cli, target: target.target });
     process.exitCode = 1;
   } finally {
     await client.disconnect();

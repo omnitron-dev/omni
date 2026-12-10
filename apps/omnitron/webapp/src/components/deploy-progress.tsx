@@ -20,8 +20,9 @@ import LinearProgress from '@mui/material/LinearProgress';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 
-import type { DeployProgressRecord } from '@omnitron-dev/omnitron/dto/services';
+import type { DeployProgressRecord, IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 import { deploymentProgressKey, isDeploymentInFlight } from '@omnitron-dev/omnitron/release-reading';
+import { formatDate } from 'src/utils/formatters';
 
 type Status = DeployProgressRecord['status'];
 
@@ -68,10 +69,11 @@ function awaitingUpdate(record: DeployProgressRecord, now: number, unavailable: 
   return isDeploymentInFlight(record.status) && (unavailable || !Number.isFinite(Date.parse(record.at)) || now - Date.parse(record.at) > 90_000);
 }
 
-function Row({ record, now, unavailable }: { record: DeployProgressRecord; now: number; unavailable: boolean }) {
+function Row({ record, now, unavailable, historical = false }: { record: DeployProgressRecord; now: number; unavailable: boolean; historical?: boolean }) {
   const phase = PHASES[record.status] ?? { label: record.status, tone: 'default' as const };
-  const uncertain = awaitingUpdate(record, now, unavailable);
-  const live = isDeploymentInFlight(record.status) && !uncertain;
+  const uncertain = !historical && awaitingUpdate(record, now, unavailable);
+  const live = !historical && isDeploymentInFlight(record.status) && !uncertain;
+  const label = historical && record.status === 'unconfirmed' ? 'Unconfirmed at the time' : phase.label;
 
   return (
     <Box sx={{ py: 1 }}>
@@ -83,9 +85,9 @@ function Row({ record, now, unavailable }: { record: DeployProgressRecord; now: 
           {record.node}
         </Typography>
         <Box sx={{ flex: 1 }} />
-        <Chip size="small" variant="outlined" color={phase.tone} label={phase.label} sx={{ maxWidth: '100%', fontWeight: 600 }} />
+        <Chip size="small" variant="outlined" color={phase.tone} label={label} sx={{ maxWidth: '100%', fontWeight: 600 }} />
         <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-          {ago(record.at, now)}
+          {historical ? formatDate(record.at) : ago(record.at, now)}
         </Typography>
       </Stack>
 
@@ -139,6 +141,7 @@ function Row({ record, now, unavailable }: { record: DeployProgressRecord; now: 
 
 export interface DeployProgressListProps {
   records: readonly DeployProgressRecord[];
+  confirmation?: IStackInfo['launchConfirmation'];
   /** Retained records cannot establish live progress after the source fails. */
   unavailable?: boolean;
   /** Injected so a test can pin the relative times. */
@@ -152,26 +155,40 @@ export interface DeployProgressListProps {
  * "Live deployments" on a console where nobody is deploying is a widget that
  * has to be scrolled past forever.
  */
-export function DeployProgressList({ records, now = Date.now(), unavailable = false }: DeployProgressListProps) {
+export function DeployProgressList({ records, confirmation, now = Date.now(), unavailable = false }: DeployProgressListProps) {
   if (records.length === 0) return null;
 
-  const inFlight = records.filter((r) => isDeploymentInFlight(r.status) && !awaitingUpdate(r, now, unavailable)).length;
+  const current: DeployProgressRecord[] = [];
+  const history: DeployProgressRecord[] = [];
+  const confirmedAt = confirmation ? Date.parse(confirmation.confirmedAt) : NaN;
+  for (const record of records) {
+    if (confirmation && record.node === confirmation.node &&
+        record.releaseId === confirmation.id && record.manifestSha256 === confirmation.manifestSha256 &&
+        Date.parse(record.at) <= confirmedAt) {
+      history.push(record);
+    } else {
+      current.push(record);
+    }
+  }
+  const inFlight = current.filter((r) => isDeploymentInFlight(r.status) && !awaitingUpdate(r, now, unavailable)).length;
 
   return (
     <Box sx={{ mb: 3 }}>
-      <Stack direction="row" spacing={1} sx={{ mb: 1, alignItems: 'center' }}>
-        <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
-          Deployment progress
-        </Typography>
-        {inFlight > 0 ? (
-          <Chip size="small" color="info" variant="filled" label={`${inFlight} in flight`} sx={{ fontWeight: 600 }} />
-        ) : null}
-      </Stack>
-      <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 1, px: 2, py: 0.5 }}>
-        {records.map((record) => (
-          <Row key={deploymentProgressKey(record)} record={record} now={now} unavailable={unavailable} />
-        ))}
-      </Box>
+      {current.length > 0 && (
+        <Box>
+          <Stack direction="row" spacing={1} sx={{ mb: 1, alignItems: 'center' }}>
+            <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>Deployment progress</Typography>
+            {inFlight > 0 && <Chip size="small" color="info" label={`${inFlight} in flight`} sx={{ fontWeight: 600 }} />}
+          </Stack>
+          <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 1, px: 2, py: 0.5 }}>
+            {current.map(record => <Row key={deploymentProgressKey(record)} record={record} now={now} unavailable={unavailable} />)}
+          </Box>
+        </Box>
+      )}
+      {history.length > 0 && <Box component="details" sx={{ typography: 'body2', '& summary': { cursor: 'pointer' } }}>
+        <summary>Transfer reports before launch confirmation ({history.length})</summary>
+        {history.map(record => <Row key={deploymentProgressKey(record)} record={record} now={now} unavailable={unavailable} historical />)}
+      </Box>}
     </Box>
   );
 }

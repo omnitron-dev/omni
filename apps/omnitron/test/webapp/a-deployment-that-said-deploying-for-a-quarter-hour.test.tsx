@@ -50,10 +50,10 @@ const record = (over: Partial<Record_> = {}): Record_ =>
     ...over,
   }) as Record_;
 
-const draw = (records: Record_[]) =>
+const draw = (records: Record_[], confirmation?: Parameters<typeof DeployProgressList>[0]['confirmation']) =>
   render(
     <ThemeProvider theme={createTheme()}>
-      <DeployProgressList records={records} now={NOW} />
+      <DeployProgressList records={records} now={NOW} confirmation={confirmation} />
     </ThemeProvider>,
   );
 
@@ -85,6 +85,28 @@ describe('the panel says which phase, not just that something is happening', () 
     draw([record({ status: 'unconfirmed', message: 'Inspect the receiver registration before retrying' })]);
     expect(screen.getByText('Awaiting confirmation')).toBeInTheDocument();
     expect(screen.getByText('Inspect the receiver registration before retrying')).toBeInTheDocument();
+  });
+
+  it('archives only reports already covered by the same launch on the same node', () => {
+    const confirmation = { id: 'release-1', node: record().node, nodeId: 'edge', manifestSha256: 'a'.repeat(64),
+      confirmedAt: at, observedAt: at, apps: [] };
+    const scope = { releaseId: confirmation.id, manifestSha256: confirmation.manifestSha256 };
+    const { container } = draw([
+      record({ ...scope, status: 'unconfirmed', message: 'No reply during registration' }),
+      record({ ...scope, app: 'worker', at: '2026-09-20T07:45:12Z' }),
+      record({ ...scope, app: 'store', at: 'unavailable' }),
+      record({ ...scope, app: 'different-node', node: 'other:9700' }),
+      record({ ...scope, app: 'different-manifest', manifestSha256: 'b'.repeat(64) }),
+      record({ ...scope, app: 'different-release', releaseId: 'release-2' }),
+    ], confirmation);
+    const history = screen.getByText('Transfer reports before launch confirmation (1)').closest('details')!;
+    expect(history).not.toHaveAttribute('open');
+    expect(history).toContainElement(screen.getByText('No reply during registration'));
+    expect(history).toContainElement(screen.getByText('Unconfirmed at the time'));
+    expect(history.querySelector('.MuiLinearProgress-indeterminate')).toBeNull();
+    expect(container.querySelectorAll('.MuiLinearProgress-indeterminate')).toHaveLength(4);
+    expect(screen.getByText('4 in flight')).toBeInTheDocument();
+    expect(screen.getByText('time not reported')).toBeInTheDocument();
   });
 
   it('distinguishes the phases that used to share one word', () => {

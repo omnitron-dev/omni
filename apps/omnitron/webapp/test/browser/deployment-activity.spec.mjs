@@ -78,6 +78,10 @@ test('shows confirmed health, the original failed request and launch output in t
   await expect(badge).toHaveText('6/6 healthy');
   await expect(card.getByRole('tab', { name: 'Launch · Launch confirmed' })).toHaveAttribute('aria-selected', 'true');
   await expect(card).toContainText('Registration reply unavailable');
+  await expect(card.getByText('Waiting for the owner', { exact: true })).toBeHidden();
+  await card.getByText('Transfer reports before launch confirmation (1)', { exact: true }).click();
+  await expect(card.getByText('Unconfirmed at the time', { exact: true })).toBeVisible();
+  await expect(card.getByText('Waiting for the owner', { exact: true })).toBeVisible();
   await expect(card).toContainText('Ready to serve');
   await card.getByRole('button', { name: 'Earlier output' }).click();
   await expect(card).toContainText('Starting worker');

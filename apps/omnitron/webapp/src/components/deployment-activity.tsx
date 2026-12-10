@@ -177,7 +177,7 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
             {operation.stopId && <div>Stop receipt · {operation.stopId}</div>}
           </Box>
         </>}
-        {progress.length > 0 && <DeployProgressList records={progress} unavailable={Boolean(observationError)} />}
+        {progress.length > 0 && <DeployProgressList records={progress} confirmation={confirmation} unavailable={Boolean(observationError)} />}
         {!confirmation && !operation && !progress.length && muted('No launch confirmation has been recorded for this release.')}
         {confirmation && <LaunchLogs project={project} stack={stack} confirmation={confirmation} />}
         {!!confirmation?.journalRuns?.length && can('OmnitronPipelines.getRunStatus') && <Stack spacing={1}>

@@ -205,7 +205,7 @@ function DeploymentWorkspace() {
     {canProgress && progress.error && <Alert severity="warning" variant="outlined">Transfer observations unavailable: {progress.error}. Retained observations may be stale.</Alert>}
     {canProgress && progress.loading && <Typography role="status" variant="caption">Reading transfer observations…</Typography>}
     {canProgress && !progress.loading && !progress.error && transfers.length === 0 && <Typography role="status" variant="caption" color="text.secondary">No attributed transfer observations for this workspace.</Typography>}
-    <DeployProgressList records={transfers} unavailable={Boolean(progress.error)} />
+    <DeployProgressList records={transfers} confirmation={selectedStack?.launchConfirmation} unavailable={Boolean(progress.error)} />
     {unscoped.length > 0 && <>
       <Button size="small" onClick={() => setShowUnscoped(value => !value)} aria-expanded={showUnscoped} aria-controls="unscoped-transfers" sx={{ alignSelf: 'flex-start' }}>
         {showUnscoped ? 'Hide' : 'Show'} unscoped observations · {unscoped.length}

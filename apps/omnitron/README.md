@@ -22,6 +22,8 @@ omnitron status
 
 `omnitron status` and `omnitron remote status <node>` show the requesting CLI first, followed by the backend, owner and guardian observed on the target. Each reports its own package version and Git revision when available. With `--json`, `data.cli` identifies the requester, `data.roles` identifies the running processes, and `data.version` is the backend version.
 
+The applications table lists each reported child directly under its application with its own status and PID. An application with several workers can have a dash in its PID column while its children are online. A pool row shows one representative PID and the observed pool size. When the size differs from the declaration, `×2/3` means two of three declared workers are running.
+
 The CLI and daemon require Node.js 22.14+ on 22.x or 23.6+, including the Node-API support needed by SQLite. Configure an ecosystem before starting applications. `omnitron up` starts the daemon and may start configured stacks.
 
 In **Console → Projects → Create project**, choose automation, persistence and

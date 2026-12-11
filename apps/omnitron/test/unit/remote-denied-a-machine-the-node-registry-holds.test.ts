@@ -164,6 +164,37 @@ describe('remote status', () => {
     ]);
   });
 
+  it.each(['local', 'remote'])('prints each child under its own application in %s status', async target => {
+    const { answer } = await nodesService.getNodeDaemonStatus({ nodeId: SAMPLE_TEST });
+    const reported = { ...answer, apps: [
+      { name: 'sample/jobs', status: 'online', pid: null, processes: [
+        { name: 'dispatch', type: 'worker', status: 'online', pid: 3101, instances: 2, declaredInstances: 3 },
+        { name: 'cleanup', type: 'scheduler', status: 'stopped', pid: null, instances: 0, declaredInstances: 1 },
+      ] },
+      { name: 'sample/api', status: 'online', pid: 3201, processes: [
+        { name: 'http', type: 'server', status: 'online', pid: 3201, instances: 1, declaredInstances: 1 },
+      ] },
+      { name: 'standalone', status: 'online', pid: 3301 },
+    ] };
+    if (target === 'local') {
+      localStatus.mockResolvedValueOnce(reported);
+      await statusCommand();
+    } else {
+      nodesService.getNodeDaemonStatus.mockResolvedValueOnce({ nodeId: SAMPLE_TEST, reachable: true, error: null, answer: reported });
+      await remoteStatusCommand('sample-test');
+    }
+
+    expect(text()).toContain('Applications · 3/3 online');
+    const rows = printed.split('\n').filter(line => /sample\/jobs|dispatch|cleanup|sample\/api|└─ http|standalone/.test(line));
+    expect(rows).toHaveLength(6);
+    expect(rows[0]).toMatch(/sample\/jobs\s*│\s*online\s*│\s*—\s*│/);
+    expect(rows[1]).toMatch(/├─ dispatch\s*│\s*online\s*│\s*3101\s*│\s*worker ×2\/3/);
+    expect(rows[2]).toMatch(/└─ cleanup\s*│\s*stopped\s*│\s*—\s*│/);
+    expect(rows[3]).toMatch(/sample\/api\s*│\s*online\s*│\s*3201\s*│/);
+    expect(rows[4]).toMatch(/└─ http\s*│\s*online\s*│\s*3201\s*│/);
+    expect(rows[5]).toMatch(/standalone\s*│\s*online\s*│\s*3301\s*│/);
+  });
+
   it('returns the same CLI, roles, resources and full application inventory over the mesh and the local socket', async () => {
     const { answer } = await nodesService.getNodeDaemonStatus({ nodeId: SAMPLE_TEST });
     const stamp = { commit: 'a'.repeat(40), dirty: false, builtAt: '2026-01-03T01:02:03Z' };

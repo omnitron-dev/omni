@@ -3,6 +3,7 @@
  */
 
 import { prism } from '@xec-sh/kit';
+import type { SubProcessInfoDto } from '../config/types.js';
 
 export function formatUptime(ms: number): string {
   if (ms === 0) return '-';
@@ -51,6 +52,12 @@ export function formatStatus(status: string): string {
     default:
       return prism.dim(status);
   }
+}
+
+/** A pool reports one representative PID alongside its observed and declared size. */
+export function formatPoolSuffix({ instances, declaredInstances }: Pick<SubProcessInfoDto, 'instances' | 'declaredInstances'>): string {
+  if (!(declaredInstances > 1)) return '';
+  return instances === declaredInstances ? prism.dim(` ×${instances}`) : prism.yellow(` ×${instances}/${declaredInstances}`);
 }
 
 /** Color-coded CPU percentage with threshold highlighting */

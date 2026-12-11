@@ -2,7 +2,7 @@ import { log, prism, table } from '@xec-sh/kit';
 import { requestingCli, type RequestingCli } from '../cli/identity.js';
 import type { DaemonStatusDto } from '../config/types.js';
 import { runtimeRoleVersions, type BackendRuntimeStatus } from '../shared/dto/backend.js';
-import { formatBytes, formatCpu, formatStatus, formatUptime } from '../shared/format.js';
+import { formatBytes, formatCpu, formatPoolSuffix, formatStatus, formatUptime } from '../shared/format.js';
 import { emitInfo, emitJson } from './output.js';
 
 type Roles = ReturnType<typeof runtimeRoleVersions>;
@@ -106,12 +106,12 @@ export function printDaemonStatus(cli: RequestingCli, target: StatusTarget, stat
   table({
     width: 'auto', wordWrap: 'wrap', borders: 'rounded',
     columns: [
-      { key: 'name', header: 'Application', priority: 1 },
+      { key: 'name', header: 'Application / process', priority: 1 },
       { key: 'status', header: 'Status', width: 'content' },
       { key: 'pid', header: 'PID', width: 'content', align: 'right' },
       { key: 'runtime', header: 'Generation / activity', width: 'content' },
     ],
-    data: status.apps.map(app => {
+    data: status.apps.flatMap(app => {
       const usage = [
         app.cpu !== undefined && `${formatCpu(app.cpu)} CPU`,
         app.memory !== undefined && formatBytes(app.memory),
@@ -120,10 +120,16 @@ export function printDaemonStatus(cli: RequestingCli, target: StatusTarget, stat
         app.uptime !== undefined && `up ${formatUptime(app.uptime)}`,
         app.restarts !== undefined && `restarts ${app.restarts}`,
       ].filter(Boolean);
-      return {
+      const application = {
         name: app.name, status: formatStatus(app.status), pid: app.pid ?? '—',
         runtime: [app.generation ?? 'not reported', usage.join(' · '), lifetime.join(' · ')].filter(Boolean).join('\n'),
       };
+      const children = app.processes ?? [];
+      return [application, ...children.map((child, index) => ({
+        name: `${prism.dim(index + 1 === children.length ? '└─' : '├─')} ${child.name}`,
+        status: formatStatus(child.status), pid: child.pid ?? '—',
+        runtime: `${child.type}${formatPoolSuffix(child)}`,
+      }))];
     }),
   });
 }

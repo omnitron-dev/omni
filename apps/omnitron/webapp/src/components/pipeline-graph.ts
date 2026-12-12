@@ -1,5 +1,9 @@
 import type { PipelineStep } from '@omnitron-dev/omnitron/dto/services';
 
+export function defaultStepDirectory(kind: PipelineStep['kind']): string {
+  return kind === 'xec' ? 'Private controller workspace' : 'Daemon working directory';
+}
+
 type StepLinks = Pick<PipelineStep, 'name' | 'dependsOn'>;
 
 export const validStepName = (name: string) => /^[\w.-]{1,80}$/.test(name);

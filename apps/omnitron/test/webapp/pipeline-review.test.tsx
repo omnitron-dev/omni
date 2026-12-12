@@ -23,6 +23,7 @@ const { definition, prepare, execute } = vi.hoisted(() => ({
         condition: 'params.enabled',
         env: { MODE: 'inspect' },
       },
+      { name: 'observe', kind: 'xec', run: 'console.log(params)', nodeId: 'node-id' },
     ],
   },
   prepare: vi.fn(async ({ runId }: { runId: string }) => ({ id: runId, status: 'awaiting-review',
@@ -31,7 +32,7 @@ const { definition, prepare, execute } = vi.hoisted(() => ({
 }));
 vi.mock('src/netron/client', () => ({
   pipelines: {
-    listPipelines: async () => ({ items: [{ id: definition.id, name: definition.name, revision: definition.revision, stepCount: 1 }], total: 1 }),
+    listPipelines: async () => ({ items: [{ id: definition.id, name: definition.name, revision: definition.revision, stepCount: definition.steps.length }], total: 1 }),
     getPipeline: async () => definition,
     listRuns: async () => [],
     prepareRun: prepare,
@@ -81,6 +82,7 @@ describe('automation review', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Run' }));
     await waitFor(() => expect(screen.getByText(/check · shell · edge-a/)).toBeInTheDocument());
     const settings = screen.getByLabelText('check execution settings');
+    expect(screen.getByLabelText('observe execution settings')).toHaveTextContent('Private controller workspace');
     expect(settings).toHaveTextContent('/srv/app');
     expect(settings).toHaveTextContent('node-id');
     expect(settings).toHaveTextContent('"retries": 2');

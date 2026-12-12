@@ -23,6 +23,7 @@ import { Can, useAccess } from 'src/auth/access';
 import { PlayIcon, RefreshIcon, PlusIcon, CloseIcon } from 'src/assets/icons';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { PipelineEditor } from 'src/components/pipeline-editor';
+import { defaultStepDirectory } from 'src/components/pipeline-graph';
 import { pipelines, nodes } from 'src/netron/client';
 import { formatDate, formatDuration } from 'src/utils/formatters';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
@@ -347,7 +348,7 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
                     {
                       ...(step.kind !== 'deploy' && {
                         targetId: step.nodeId ?? 'local',
-                        cwd: step.cwd ?? 'Daemon working directory',
+                        cwd: step.cwd ?? defaultStepDirectory(step.kind),
                         retries: step.retries ?? 0,
                         env: step.env ?? {},
                       }),

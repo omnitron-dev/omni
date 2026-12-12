@@ -1,6 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Pipeline } from '@xec-sh/ops';
-import { PipelineOutput } from '../../src/services/pipeline.service.js';
+import { PipelineOutput, preparePipelineScript } from '../../src/services/pipeline.service.js';
+import { inspectRuntimeArtifact, runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
 import {
   PIPELINE_LIMITS,
   checkPipelineDefinition,
@@ -17,6 +21,58 @@ const run = async (command: string, timeout = 10_000, signal?: AbortSignal) =>
   ).steps[0]!;
 
 describe('Omnitron uses the Xec step executor', () => {
+  it('keeps Xec staging outside a sealed service cwd during execution and after disposal', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'pipeline-instance-')));
+    const root = join(home, 'runtime/releases/active');
+    const installed = join(root, 'packages/0');
+    try {
+      await mkdir(installed, { recursive: true, mode: 0o700 });
+      await writeFile(join(installed, 'entry.js'), 'export {};', { mode: 0o600 });
+      const sha256 = await runtimeArtifactDigest(root);
+      await writeFile(join(root, 'RUNTIME.json'), JSON.stringify({
+        protocol: 1, sha256, platform: process.platform, arch: process.arch, nodeVersion: process.version, packages: 1,
+      }), { mode: 0o600 });
+      const inspection = await inspectRuntimeArtifact(root, sha256);
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(installed);
+      const script = await preparePipelineScript('const label: string = params.label; console.log(label, process.cwd());',
+        { params: { label: 'ready' } }, home).finally(() => cwd.mockRestore());
+      const work = join(home, 'pipeline-workspace');
+      try {
+        await inspection.assertUnchanged();
+        expect(script.command.cwd).toBe(work);
+        expect((await stat(work)).mode & 0o777).toBe(0o700);
+        const result = await Pipeline.create('workspace').step('read', { run: script.command }).run({});
+        expect(result.steps[0]).toMatchObject({ success: true, stdout: 'ready ' + work + '\n' });
+      } finally { await script.dispose(); }
+      await inspection.assertUnchanged();
+      expect(await readdir(work)).toEqual([]);
+      const alias = join(home, 'linked');
+      await symlink(installed, alias);
+      await expect(preparePipelineScript('', {}, join(alias, 'missing'))).rejects.toThrow(/sealed runtime/);
+      for (const dir of [installed, alias, root]) {
+        await expect(preparePipelineScript('throw Error()', { cwd: dir }, home)).rejects.toThrow(/sealed runtime/);
+      }
+      await inspection.assertUnchanged();
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
+
+  it('preserves explicit project resolution and refuses a redirected default workspace', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'pipeline-project-')));
+    try {
+      const project = join(home, 'project');
+      await mkdir(project, { mode: 0o700 });
+      await symlink(project, join(home, 'pipeline-workspace'));
+      await expect(preparePipelineScript('throw Error()', {}, home)).rejects.toThrow();
+      expect(await readdir(project)).toEqual([]);
+      const script = await preparePipelineScript('console.log(1)', { cwd: project }, home);
+      try { expect(script.command.cwd).toBe(project); } finally { await script.dispose(); }
+      expect(await readdir(project)).toEqual([]);
+      const empty = join(home, 'new', 'instance');
+      await expect(preparePipelineScript('', { cwd: empty }, home)).rejects.toMatchObject({ code: 'ENOENT' });
+      const first = await preparePipelineScript('console.log(1)', {}, empty);
+      try { expect(first.command.cwd).toBe(join(empty, 'pipeline-workspace')); } finally { await first.dispose(); }
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
   it('keeps both output streams on success', async () => {
     expect(await run('echo out; echo warning >&2')).toMatchObject({
       success: true,

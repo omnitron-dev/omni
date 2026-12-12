@@ -17,7 +17,7 @@ import type { Pipeline, PipelineStep, PipelineWorkspace } from '@omnitron-dev/om
 import { pipelines, nodes } from 'src/netron/client';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { PipelineDependencies } from './pipeline-dependencies';
-import { canConnectSteps, parsePipelineSteps, pipelineLevels, removeStep, renameStep, validStepName } from './pipeline-graph';
+import { canConnectSteps, defaultStepDirectory, parsePipelineSteps, pipelineLevels, removeStep, renameStep, validStepName } from './pipeline-graph';
 
 const example = 'const result = await $target`uname -s`;\nconsole.log(result.stdout);\n';
 export function PipelineEditor({
@@ -317,7 +317,8 @@ export function PipelineEditor({
                       disabled={step.kind === 'deploy' || step.kind === 'build-issuer'}
                       size="small"
                       value={step.cwd ?? ''}
-                      placeholder="Daemon working directory"
+                      placeholder={defaultStepDirectory(step.kind)}
+                      helperText={step.kind === 'xec' ? 'For project imports, select a writable directory on the controller.' : undefined}
                       onChange={(e) => edit({ cwd: e.target.value || undefined })}
                     />
                     <TextField

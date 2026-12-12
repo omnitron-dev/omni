@@ -12,9 +12,13 @@ import { buildIssuerDigest, buildJournalReceipt, buildWorkflowActivity, deployme
 import { RecoveryMutation } from '../daemon/recovery-state.js';
 /** Durable control-plane state over Xec's execution, graph and cancellation contracts. */
 import { randomUUID, createHash } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
+import path from 'node:path';
 import { sql, type Kysely, type RawBuilder, type Selectable } from 'kysely';
 import type { Command, SSHAdapterOptions } from '@xec-sh/core';
-import type { PipelineEvent, PreparedScript } from '@xec-sh/ops';
+import type { PipelineEvent, PreparedScript, ScriptOptions } from '@xec-sh/ops';
+import { OMNITRON_HOME } from '../config/defaults.js';
+import { ensurePrivateDir } from '../shared/private-files.js';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { redactDiagnosticText } from '@omnitron-dev/titan/diagnostics';
 import type { OmnitronDatabase, PipelinesTable, PipelineRunsTable } from '../database/schema.js';
@@ -53,6 +57,32 @@ export type {
   PipelineRun,
   PipelineRunSummary,
 } from '../shared/dto/pipelines.js';
+
+/** Xec creates .xec-run-* under cwd. Even a clean disposal changes the parent
+ * directory's ctime and invalidates a running service's sealed runtime. */
+export async function preparePipelineScript(source: string, options: ScriptOptions, home = OMNITRON_HOME): Promise<PreparedScript> {
+  const cwd = options.cwd ?? path.join(home, 'pipeline-workspace');
+  // A new instance may have no state yet. Resolve the closest existing parent
+  // before making any directories, including when a parent is a symlink.
+  let base = cwd;
+  for (;;) {
+    try { base = await realpath(base); break; }
+    catch (error) {
+      if (options.cwd !== undefined || (error as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(base) === base) throw error;
+      base = path.dirname(base);
+    }
+  }
+  for (let dir = base; ; dir = path.dirname(dir)) {
+    const manifest = await lstat(path.join(dir, 'RUNTIME.json')).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (manifest) throw new Error('Xec cannot stage scripts inside a sealed runtime. Choose a writable project directory.');
+    if (path.dirname(dir) === dir) break;
+  }
+  if (options.cwd === undefined) ensurePrivateDir(cwd);
+  const { prepareScript } = await import('@xec-sh/ops');
+  return prepareScript(source, { ...options, cwd: options.cwd === undefined ? cwd : base });
+}
 
 interface ActiveRun {
   projects: string[];
@@ -490,7 +520,7 @@ export class PipelineService {
         return current;
       }
       this.logger.info({ runId, actor, projects }, 'Reviewed pipeline admitted');
-      const { Pipeline: XecPipeline, prepareScript } = await import('@xec-sh/ops');
+      const { Pipeline: XecPipeline } = await import('@xec-sh/ops');
       const graph = XecPipeline.create(definition.name);
       const run = checkpoint;
       run.status = 'running'; run.startedBy = actor; run.startedAt = startedAt.toISOString(); run.completedAt = null;
@@ -571,7 +601,7 @@ export class PipelineService {
           commands.set(onSpawn, binding);
           command = { ...operation.command, onSpawn };
         } else if (step.kind === 'xec') {
-          const script = await prepareScript(step.run, {
+          const script = await preparePipelineScript(step.run, {
             ...(step.cwd ? { cwd: step.cwd } : {}),
             env,
             params,

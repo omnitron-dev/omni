@@ -37,7 +37,7 @@
 
 import type { ContainerState, ContainerStatus } from './types.js';
 import type { IStackInfraStatus } from '../shared/dto/project.js';
-import type { ProvisioningServiceFailure } from '../shared/dto/services.js';
+import { LONG_REQUEST_TIMEOUT, type IOmnitronInfraService, type ProvisioningServiceFailure } from '../shared/dto/services.js';
 import type { StackExecutionScope } from '../shared/dto/stack-execution.js';
 
 import { DEFAULT_STARTUP_MS, MAX_STARTUP_MS } from './container-lifecycle.js';
@@ -98,6 +98,35 @@ export async function waitForProvisionedContainers(
     await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 2_000)));
     if ([...pending.values()].some(item => !item.ready && performance.now() >= item.deadline)) return false;
   }
+}
+
+/** Follow accepted systemd jobs with read-only requests on the original peer. */
+export async function waitForHostStartup(
+  units: string[], inspect: IOmnitronInfraService['observeHostStartup'], progress?: (message: string) => void,
+): Promise<void> {
+  if (!Array.isArray(units) || !units.length || units.length > 32 || new Set(units).size !== units.length)
+    throw Error('Invalid pending host units');
+  const deadline = performance.now() + LONG_REQUEST_TIMEOUT;
+  const active = new Set<string>();
+  let nextUpdate = 0;
+  while (performance.now() < deadline) {
+    const rows = await inspect({ units: [...units] });
+    if (!Array.isArray(rows) || rows.length !== units.length || rows.some((row, i) => row?.unit !== units[i]))
+      throw Error('Host startup response did not match the requested units');
+    for (const { unit, state } of rows) {
+      if (state === 'active') active.add(unit);
+      else if (state !== 'pending' || active.has(unit)) throw Error('Host service failed to stay active: ' + unit);
+    }
+    const left = deadline - performance.now();
+    if (left <= 0) break;
+    if (active.size === units.length) return;
+    if (progress && performance.now() >= nextUpdate) {
+      progress('Waiting for systemd: ' + units.filter(name => !active.has(name)).join(', '));
+      nextUpdate = performance.now() + 15_000;
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(left, 2000)));
+  }
+  throw Error('Host startup deadline expired for ' + units.join(', '));
 }
 
 export interface ServiceOutcome {
@@ -257,8 +286,11 @@ export function provisioningVerdict(
   hosted: HostServicesOutcome,
 ): { ready: boolean; detail: string } {
   if (hosted.failed.length === 0) {
+    if (hosted.awaitingObservation?.length) {
+      const containers = outcome.ready || outcome.empty ? '' : describeProvisioning(outcome) + '; ';
+      return { ready: false, detail: containers + 'Awaiting host service start (' + hosted.awaitingObservation.join(', ') + ')' };
+    }
     if (outcome.empty && hosted.settled.length) {
-      if (hosted.awaitingObservation?.length) return { ready: false, detail: `Awaiting host service start (${hosted.awaitingObservation.join(', ')})` };
       return { ready: true, detail: `Host services ready (${hosted.settled.join(', ')})` };
     }
     return { ready: outcome.ready, detail: describeProvisioning(outcome) };

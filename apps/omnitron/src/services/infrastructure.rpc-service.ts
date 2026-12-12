@@ -416,11 +416,12 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     // is the same `provisionStack` call because it is the same question:
     // bring this node to what the stack declares.
     const outcome = summariseProvisioning(service.getDesiredServices(), services);
-    const hosted = await this.reconcileHostServices(declared, data.overrides ?? {});
+    const hosted = await this.reconcileHostServices(declared, data.overrides ?? {}, data.confirmHostServices === true);
     const verdict = provisioningVerdict(outcome, hosted);
     return {
       ready: verdict.ready,
       detail: verdict.detail,
+      ...(hosted.pendingHostUnits.length && { pendingHostUnits: hosted.pendingHostUnits }),
       running: [...outcome.running.map((s) => s.name), ...hosted.settled],
       failed: [
         ...outcome.failed.map(s => {
@@ -442,20 +443,6 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   }
 
   /**
-   * Bring every declared host service to what the stack says it should be.
-   *
-   * Driven from the SAME normalized requirements the container path uses, so
-   * one declaration describes one service and the operator's choice of which
-   * block to fill in is what decides how it runs.
-   */
-/**
-   * Write the master's config files under this node's own root.
-   *
-   * Returns service name → the directory its files landed in, so the
-   * resolver can mount paths that exist HERE instead of paths that exist on
-   * the machine that sent them.
-   */
-/**
    * Accept the static directories a master says it delivered.
    *
    * Two checks, and neither is a formality. The path arrives over RPC from
@@ -578,20 +565,20 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   private async reconcileHostServices(
     declared: Record<string, IServiceRequirement>,
     overrides: Record<string, import('../infrastructure/types.js').IServiceOverride>,
+    confirmOnly: boolean,
   ): Promise<{
     settled: string[];
     awaitingObservation: string[];
+    pendingHostUnits: string[];
     failed: Array<{ name: string; status: string; error: string | null }>;
-    refusals: string[];
   }> {
     const { selectBareMetal, planBareMetal, isSettled } = await import('../infrastructure/bare-metal-plan.js');
     const { observeBareMetal, applyBareMetal, localHost } = await import('../infrastructure/bare-metal-runner.js');
     const { createNullLogger } = await import('@omnitron-dev/titan/module/logger');
 
     const settled: string[] = [];
-    const awaitingObservation: string[] = [];
+    const pending = new Map<string, string>();
     const failed: Array<{ name: string; status: string; error: string | null }> = [];
-    const refusals: string[] = [];
 
     const host = localHost();
     const logger = createNullLogger();
@@ -619,21 +606,23 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
           observed = await observeBareMetal(spec, host, readPackages);
         } catch (error) {
           const reason = (error as Error).message;
-          refusals.push(reason);
           failed.push({ name, status: 'refused', error: reason });
           continue;
         }
         const plan = planBareMetal(spec, observed);
 
         if (plan.refusals.length > 0) {
-          refusals.push(...plan.refusals);
           failed.push({ name, status: 'refused', error: plan.refusals[0] ?? null });
           continue;
         }
 
         if (isSettled(plan)) {
           settled.push(name);
-          if (observed.unitActivating) awaitingObservation.push(name);
+          if (observed.unitActivating && spec.systemdUnit) pending.set(name, spec.systemdUnit);
+          continue;
+        }
+        if (confirmOnly) {
+          failed.push({ name, status: 'changed', error: 'Host service changed during startup. Inspect it before retrying.' });
           continue;
         }
 
@@ -644,13 +633,21 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
           failed.push({ name, status: 'failed', error: result.failed.error });
         } else {
           settled.push(name);
-          if (result.applied.some(action => action.type === 'start-unit' || action.type === 'restart-unit'))
-            awaitingObservation.push(name);
+          if (spec.systemdUnit && (observed.unitActivating ||
+              result.applied.some(action => action.type === 'start-unit' || action.type === 'restart-unit')))
+            pending.set(name, spec.systemdUnit);
         }
       }
 
-      return { settled, awaitingObservation, failed, refusals };
+      return { settled, awaitingObservation: [...pending.keys()], pendingHostUnits: [...new Set(pending.values())], failed };
     });
+  }
+
+  /** Startup polling needs neither logs, credentials nor process command lines. */
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async observeHostStartup(data: { units: string[] }): ReturnType<IOmnitronInfraService['observeHostStartup']> {
+    const { localHost, observeHostStartup } = await import('../infrastructure/bare-metal-runner.js');
+    return observeHostStartup(data?.units, localHost());
   }
 
   /**

@@ -495,7 +495,7 @@ describe('prepared source of one registered remote release', () => {
     const container = { ...scope, name: 'search', containerId: 'f'.repeat(64), status: 'running', health: 'healthy' };
     const full = { ready: true, detail: 'all services ready' };
     function reconcile(responses: unknown[], confirmLease = vi.fn(async () => {})) {
-      const apply = vi.fn(async (_method: string) => responses.shift());
+      const apply = vi.fn(async (_method: string, _request: unknown) => responses.shift());
       const progress = vi.fn();
       const service = fixture().service;
       const provision = Reflect.get(service, 'provisionNodeInfrastructure').bind(service);
@@ -503,6 +503,44 @@ describe('prepared source of one registered remote release', () => {
         { mode: 'reconcile', managementIdentity: 'fixture-management', progress, confirmLease });
       return { result, apply, progress, confirmLease };
     }
+    const queued = { ...pending, failed: [], pendingHostUnits: ['index.service'] };
+    const activating = { unit: 'index.service', state: 'pending' };
+    const active = { ...activating, state: 'active' };
+    it('waits on the same peer for a queued systemd start, with no second start on confirmation', async () => {
+      vi.useFakeTimers();
+      try {
+        const { result, apply, progress, confirmLease } = reconcile([queued, [activating], [active], full]);
+        await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        expect(confirmLease).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(2000);
+        await expect(result).resolves.toEqual(full);
+        expect(apply.mock.calls.map(([method]) => method)).toEqual(['provisionStack', 'observeHostStartup', 'observeHostStartup', 'provisionStack']);
+        expect(apply).toHaveBeenLastCalledWith('provisionStack', expect.objectContaining({ confirmHostServices: true }));
+        expect(confirmLease).toHaveBeenCalledOnce();
+        expect(progress).toHaveBeenCalledWith(expect.stringContaining(activating.unit));
+      } finally { vi.useRealTimers(); }
+    });
+    it('requires both the cold container and the host job before confirming placement', async () => {
+      const { result, apply } = reconcile([{ ...queued, failed: [waiting] }, [container], [active], full]);
+      await expect(result).resolves.toEqual(full);
+      expect(apply.mock.calls.map(([method]) => method)).toEqual(['provisionStack', 'listContainers', 'observeHostStartup', 'provisionStack']);
+    });
+    it.each([[], [{ ...active, unit: 'unrelated' }], [{ ...active, state: 'failed' }], [active, active]].map(rows => ({ rows })))(
+      'rejects an incomplete, failed or mismatched host observation %# before repeating provision', async ({ rows }) => {
+        const { result, apply } = reconcile([queued, rows]);
+        await expect(result).resolves.toMatchObject({ ready: false });
+        expect(apply).toHaveBeenCalledTimes(2);
+      });
+    it('keeps the host deadline finite across repeated pending observations', async () => {
+      vi.useFakeTimers();
+      try {
+        const { result, apply } = reconcile([queued, ...Array.from({ length: 301 }, () => [activating])]);
+        await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        await vi.advanceTimersByTimeAsync(600_000);
+        await expect(result).resolves.toMatchObject({ ready: false, detail: expect.stringContaining('deadline expired') });
+        expect(apply.mock.calls.filter(([method]) => method === 'provisionStack')).toHaveLength(1);
+      } finally { vi.useRealTimers(); }
+    });
     it('checks the same IDs until healthy, then requires a fresh complete recipient verdict', async () => {
       vi.useFakeTimers();
       try {
@@ -1395,10 +1433,9 @@ describe('prepared source of one registered remote release', () => {
     }
   }
 
-  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged'])(
-    'routes a selected placement with a %s registered declaration', exercisePlacement);
-  it('routes a selected placement with a qualified registered declaration',
-    () => exercisePlacement('qualified'), 120_000);
+  // Every placement verifies real Git checkouts and launches isolated declaration readers.
+  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified'])(
+    'routes a selected placement with a %s registered declaration', exercisePlacement, 120_000);
 
   it('refuses a source digest on the mutating public start before resolving the incumbent stack', async () => {
     const resolveProjectStack = vi.fn(), startStack = vi.fn();

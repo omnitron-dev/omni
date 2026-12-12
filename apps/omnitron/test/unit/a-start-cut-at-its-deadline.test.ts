@@ -15,6 +15,7 @@ import { describe, it, expect } from 'vitest';
 import { planBareMetal, type BareMetalSpec } from '../../src/infrastructure/bare-metal-plan.js';
 import {
   applyBareMetal,
+  observeHostStartup,
   localHost,
   observeBareMetal,
   type CommandResult,
@@ -47,6 +48,22 @@ const unitIn = (activeState: string) =>
   });
 
 describe('a start', () => {
+  it.each([
+    ['active', '123', 'pending'], ['activating', '', 'pending'], ['reloading', '', 'pending'],
+    ['active', '', 'active'], ['active', '0', 'active'], ['inactive', '', 'failed'], ['failed', '', 'failed'],
+  ])('observes state=%s job=%s without another mutation', async (state, job, expected) => {
+    const command = 'systemctl show example --all --property=LoadState,ActiveState,Job';
+    const { host, calls } = recordingHost({ [command]: 'LoadState=loaded\nActiveState=' + state + '\nJob=' + job + '\n' });
+    await expect(observeHostStartup(['example'], host)).resolves.toEqual([{ unit: 'example', state: expected }]);
+    expect(calls).toEqual([command]);
+  });
+  it('refuses incomplete systemd evidence and invalid unit selectors', async () => {
+    const { host, calls } = recordingHost();
+    for (const units of [[], ['--all'], ['*'], ['example', 'example'], ['a/b']])
+      await expect(observeHostStartup(units, host)).rejects.toThrow('unit names');
+    expect(calls).toHaveLength(0);
+    await expect(observeHostStartup(['example'], host)).rejects.toThrow('Invalid systemd');
+  });
   it('is queued, not waited for — and so is a restart', async () => {
     const { host, calls } = recordingHost();
 
@@ -64,7 +81,9 @@ describe('a start', () => {
   });
 
   it.each(['activating', 'reloading'])('is not planned again for a unit %s', async (state) => {
-    const plan = planBareMetal(spec, await observeBareMetal(spec, unitIn(state).host));
+    const observation = await observeBareMetal(spec, unitIn(state).host);
+    expect(observation.unitActivating).toBe(true);
+    const plan = planBareMetal(spec, observation);
     expect(plan.actions.map((a) => a.type)).not.toContain('start-unit');
   });
 

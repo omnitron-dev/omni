@@ -14,6 +14,7 @@
  */
 
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
+import type { IOmnitronInfraService } from '../shared/dto/services.js';
 import { hostFileRefusals, type AdoptionObservation, type BareMetalAction, type BareMetalObservation, type BareMetalSpec } from './bare-metal-plan.js';
 import { aptChanges, inspectAptPackages, installAptPackages, previewAptTransaction, type AptPackageReader } from './apt-packages.js';
 import { privateHostConfigEvidence, type PrivateConfigEvidence } from './private-host-config.js';
@@ -138,11 +139,32 @@ async function observeUnit(
     // unit still `activating` — a daemon loading a chain's index — or
     // mid-`reload` was planned to start again on every pass.
     active: ['active', 'activating', 'reloading'].includes(read('ActiveState')),
-    ...(read('ActiveState') === 'activating' && { activating: true }),
+    ...(['activating', 'reloading'].includes(read('ActiveState')) && { activating: true }),
     // `static` and `enabled-runtime` are both "it will come up"; only
     // `disabled` and `masked` are not.
     enabled: ['enabled', 'enabled-runtime', 'static', 'indirect'].includes(read('UnitFileState')),
   };
+}
+
+/** A queued restart can report the previous active process until its systemd job runs. */
+export async function observeHostStartup(units: string[], host: HostRunner): ReturnType<IOmnitronInfraService['observeHostStartup']> {
+  if (!Array.isArray(units) || !units.length || units.length > 32 || new Set(units).size !== units.length ||
+      units.some(unit => typeof unit !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]{0,254}$/.test(unit)))
+    throw Error('Expected distinct systemd unit names');
+  return Promise.all(units.map(async unit => {
+    const result = await host.run(['systemctl', 'show', unit, '--all', '--property=LoadState,ActiveState,Job'], { timeoutMs: 5000 });
+    const fields = new Map<string, string>();
+    for (const line of result.stdout.trim().split('\n')) {
+      const separator = line.indexOf('=');
+      if (separator <= 0 || fields.has(line.slice(0, separator))) throw Error('Invalid systemd response for ' + unit);
+      fields.set(line.slice(0, separator), line.slice(separator + 1));
+    }
+    const state = fields.get('ActiveState'), job = fields.get('Job');
+    if (!result.ok || fields.get('LoadState') !== 'loaded' || !state || job === undefined)
+      throw Error('Cannot confirm systemd startup for ' + unit);
+    if ((job !== '' && job !== '0') || state === 'activating' || state === 'reloading') return { unit, state: 'pending' as const };
+    return { unit, state: state === 'active' ? 'active' as const : 'failed' as const };
+  }));
 }
 
 export async function applyBareMetal(

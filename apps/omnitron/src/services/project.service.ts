@@ -2,6 +2,7 @@ import { readColdBatch, reviewedColdStart, claimColdStart, type ColdStartPermit 
 import { readRestartConfiguration, restartLaunchIntent } from '../project/runtime-restart.js';
 import { assertAttemptedApplicationOwner, deferredRuntimeApplications, interruptedApplicationStack, type RuntimeApplicationResumeRequest } from '../project/deferred-runtime-apps.js';
 import type { RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
+import type { HostStartupObservation, IOmnitronInfraService } from '../shared/dto/services.js';
 import { reviewTargetFailures } from '../shared/command-result.js';
 import type { RuntimeRestartConfiguration, RuntimeRestartStack } from '../shared/dto/runtime-update.js';
 import { readProjectStacks, resolveProjectStacks } from '../config/project-stacks.js';
@@ -141,7 +142,7 @@ import type {
 } from '../shared/dto/project.js';
 import { summariseSync } from './sync-summary.js';
 import { StackInfrastructureManager } from '../infrastructure/stack-infra-manager.js';
-import { describeProvisioning, summariseProvisioning, stackServiceObservation, waitForProvisionedContainers } from '../infrastructure/provisioning-outcome.js';
+import { describeProvisioning, summariseProvisioning, stackServiceObservation, waitForHostStartup, waitForProvisionedContainers } from '../infrastructure/provisioning-outcome.js';
 import { resolveStack, resolvedConfigToEnv } from '../project/config-resolver.js';
 import { resolveStartupOrder } from '../orchestrator/dependency-resolver.js';
 import { SlaveConnector } from '../cluster/slave-connector.js';
@@ -7075,19 +7076,28 @@ export class ProjectService extends EventEmitter {
         ...(authority?.placement && { placement: authority.placement }),
         ...(preserving ? { infrastructure: 'preserve', staticDigests, ...(authority?.review && { review: authority.review }) }
           : authority?.mode === 'reconcile' ? { infrastructure: 'reconcile' } : {}) };
-      const provision = async () => (pinned ? await pinned(authority?.mode === 'review' ? 'reviewStack' : 'provisionStack', request) :
+      const provision = async (confirm = false) => (pinned ? await pinned(authority?.mode === 'review' ? 'reviewStack' : 'provisionStack',
+        confirm ? { ...request, confirmHostServices: true } : request) :
         await connector.invokeOnSlave(host, port, 'OmnitronInfra', authority?.mode === 'review' ? 'reviewStack' : 'provisionStack',
-          [request], { retryOnDisconnect: true })) as ({ ready?: boolean; detail?: string; running?: string[]; failed?: unknown[]; missing?: string[]; preservation?: import('../shared/dto/project.js').ExistingInfrastructureReview }
+          [request], { retryOnDisconnect: true })) as (Partial<Awaited<ReturnType<IOmnitronInfraService['provisionStack']>>>
         & Partial<import('../shared/dto/project.js').ExistingInfrastructureReview>) | undefined;
 
       let report = await provision();
-      if (!preserving && pinned && owner && await waitForProvisionedContainers(report, owner,
-        async () => await pinned('listContainers', owner) as import('../infrastructure/types.js').ContainerState[], authority?.progress)) {
-        // Only the recipient can confirm the complete verdict, including host services and setup.
-        await authority?.confirmLease?.();
-        authority?.progress?.('Native checks passed. Confirming placement, host services and setup.');
-        report = await provision();
+      if (!preserving && pinned && owner && report?.ready === false) {
+        const containersReady = await waitForProvisionedContainers(report, owner,
+          async () => await pinned('listContainers', owner) as import('../infrastructure/types.js').ContainerState[], authority?.progress);
+        const units = report.pendingHostUnits;
+        if (containersReady || (units?.length && report.failed?.length === 0 && report.missing?.length === 0)) {
+          if (units) {
+            await waitForHostStartup(units, async data =>
+              await pinned('observeHostStartup', data) as HostStartupObservation[], authority?.progress);
+          }
+          await authority?.confirmLease?.();
+          authority?.progress?.('Native checks passed. Confirming placement, host services and setup.');
+          report = await provision(true);
+        }
       }
+      if (report?.ready && report.pendingHostUnits?.length) throw Error('Recipient still has pending systemd jobs');
       const preservation = authority?.mode === 'review' ? report as import('../shared/dto/project.js').ExistingInfrastructureReview : report?.preservation;
       if (preserving) {
         if (preservation?.protocol !== 1 || preservation.mode !== 'preserve' || !Array.isArray(preservation.checks) || !Array.isArray(preservation.containers))

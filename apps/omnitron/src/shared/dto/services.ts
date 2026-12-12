@@ -588,6 +588,11 @@ export interface ProvisioningServiceFailure {
   startupRemainingMs?: number;
 }
 
+export interface HostStartupObservation {
+  unit: string;
+  state: 'active' | 'pending' | 'failed';
+}
+
 export interface IOmnitronInfraService {
   validateHostIngress(data: import('../../infrastructure/host-ingress-types.js').HostIngressApply): Promise<import('../../infrastructure/host-ingress-types.js').HostIngressValidation>;
   restoreHostIngressOwner(data: import('../../infrastructure/host-ingress-types.js').HostIngressOwnerRestore): Promise<import('../../infrastructure/host-ingress-types.js').HostIngressReceipt>;
@@ -612,6 +617,7 @@ export interface IOmnitronInfraService {
     running: string[];
     failed: ProvisioningServiceFailure[];
     missing: string[];
+    pendingHostUnits?: string[];
     preservation?: import('./project.js').ExistingInfrastructureReview;
   }>;
   getState(): Promise<InfrastructureState | null>;
@@ -619,6 +625,7 @@ export interface IOmnitronInfraService {
   inspectHostServices(
     data: import('./host-inspection.js').HostInspectionRequest,
   ): Promise<import('./host-inspection.js').HostInspection>;
+  observeHostStartup(data: { units: string[] }): Promise<HostStartupObservation[]>;
   listContainers(owner?: import('./stack-execution.js').StackExecutionScope): Promise<ContainerState[]>;
   getConnectionInfo(data: { service: string; project?: string; stack?: string }): Promise<Record<string, unknown> | null>;
   startContainer(data: { name: string }): Promise<{ success: boolean }>;

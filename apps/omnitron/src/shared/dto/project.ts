@@ -197,6 +197,8 @@ export type NodeStartPolicy = NodeStartPolicyRequest & { protocol: 1 } & (
 
 /** The existing node infrastructure transport, with an explicit effect authority. */
 export interface StackInfrastructureInput {
+  /** After initial submission, reject any host plan that would issue a second mutation. */
+  confirmHostServices?: boolean;
   placement?: PlacementProvisionIntent | undefined;
   config: import('../../infrastructure/types.js').InfrastructureConfig;
   services?: Record<string, import('../../infrastructure/types.js').IServiceRequirement> | undefined;

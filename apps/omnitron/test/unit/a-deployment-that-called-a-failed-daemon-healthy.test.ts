@@ -31,6 +31,13 @@ const containersUp: ProvisioningOutcome = {
 };
 
 describe('the node\'s verdict counts a host service that failed', () => {
+  it('does not count a queued start as ready alongside healthy containers', () => {
+    const result = provisioningVerdict(containersUp, {
+      settled: ['indexer', 'archive'], awaitingObservation: ['indexer'], failed: [],
+    });
+    expect(result).toEqual({ ready: false, detail: 'Awaiting host service start (indexer)' });
+  });
+
   it('is not ready when a host service failed while it was carried out, and says which and why', () => {
     const v = provisioningVerdict(containersUp, {
       settled: [],

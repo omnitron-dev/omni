@@ -106,6 +106,21 @@ describe('private installer evidence in normal provisioning', () => {
     expect(host.readFile).not.toHaveBeenCalled();
   });
 
+  it('separates job acceptance from host readiness and refuses to start a failed service again on confirmation', async () => {
+    const host = fixture();
+    const actualHost = vi.spyOn(runner, 'localHost').mockReturnValue(host);
+    try {
+      const containers = { resumeStack() {}, provision: async () => ({ services: {}, ready: true }), getDesiredServices: () => [] };
+      const service = new InfrastructureRpcService(() => null, () => containers as never);
+      const request = { config: {}, services: { example: { env: {}, ports: {}, bareMetal: { systemdUnit: 'example' } } },
+        overrides: { example: { provisioning: 'bareMetal' as const } } };
+      await expect(service.provisionStack(request)).resolves.toMatchObject({ ready: false, pendingHostUnits: ['example'] });
+      await expect(service.provisionStack({ ...request, confirmHostServices: true })).resolves.toMatchObject({
+        ready: false, failed: [{ name: 'example', status: 'changed' }],
+      });
+      expect(vi.mocked(host.run).mock.calls.map(call => call[0][1])).toEqual(['show', 'enable', 'start', 'show']);
+    } finally { actualHost.mockRestore(); }
+  });
   it('rechecks the same evidence inside the public provisionStack path before each dependent action', async () => {
     const host = fixture();
     let checks = 0;

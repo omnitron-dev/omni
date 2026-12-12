@@ -53,7 +53,7 @@ export interface IServicePreset {
   defaultSecrets: Record<string, string>;
 
   /** Build argv from the declaration's config block. An explicit docker.command takes precedence. */
-  buildCommand?: (settings: Pick<IPresetServiceConfig, 'config'>) => string[];
+  buildCommand?: (settings: Record<string, unknown>) => string[];
 
   /**
    * Post-provision hook — runs after the container is healthy.

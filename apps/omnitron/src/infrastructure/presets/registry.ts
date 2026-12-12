@@ -10,6 +10,27 @@ import type { IServiceRequirement, IDockerServiceConfig } from '../types.js';
 import { renderTorrc, authorizedClientFiles } from './torrc.js';
 import type { ITorPresetConfig } from './tor.js';
 
+// A database declaration can carry a setup plan (databases) alongside the
+// server's config. Only argv construction needs the server options. Keep the
+// original setup plan intact for postProvision and reject ambiguous input.
+function commandSettings(preset: string, settings: Record<string, unknown> = {}): Record<string, unknown> {
+  if (preset !== 'redis' && preset !== 'postgres') return settings;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new Error(`Invalid ${preset} config`);
+  }
+  const { config, ...options } = settings;
+  if (config === undefined) return { config: options };
+  if (!config || typeof config !== 'object' || Array.isArray(config) || Object.hasOwn(config, 'config')) {
+    throw new Error(`Invalid ${preset} server config`);
+  }
+  for (const [key, value] of Object.entries(config)) {
+    if (Object.hasOwn(options, key) && options[key] !== value) {
+      throw new Error(`Conflicting ${preset} config for ${key}`);
+    }
+  }
+  return { config: { ...options, ...config } };
+}
+
 export class PresetRegistry {
   private readonly presets = new Map<string, IServicePreset>();
 
@@ -126,7 +147,7 @@ export class PresetRegistry {
     // when it has one, so the `config` block actually reaches the container;
     // an explicit `docker.command` still wins, because a caller who spelled
     // out the command means it.
-    const built = preset.buildCommand?.({ config: config.config ?? {} });
+    const built = preset.buildCommand?.(commandSettings(preset.name, config.config));
     const docker: IDockerServiceConfig = {
       image: config.image ?? preset.defaultImage,
       ...preset.defaultDocker,

@@ -51,7 +51,7 @@ export function expandServiceDeclarations(
         password: typeof raw.postgres.password === 'string' ? raw.postgres.password : 'postgres',
       },
       startupTimeout: raw.postgres.startupTimeout,
-      config: { ...raw.postgres.config, databases: raw.postgres.databases },
+      config: { config: raw.postgres.config, databases: raw.postgres.databases },
       resources: raw.postgres.resources,
     }));
   }
@@ -64,7 +64,7 @@ export function expandServiceDeclarations(
       ports: raw.redis.port ? { main: raw.redis.port } : undefined,
       ...(pass ? { secrets: { password: pass } } : {}),
       startupTimeout: raw.redis.startupTimeout,
-      config: { ...raw.redis.config, databases: raw.redis.databases },
+      config: { config: raw.redis.config, databases: raw.redis.databases },
       resources: raw.redis.resources,
     }));
   }

@@ -10,7 +10,11 @@ import type { RedisServiceConfig } from '../types.js';
 
 function buildCommand({ config: cfg = {} }: Pick<RedisServiceConfig, 'config'>): string[] {
   const command = ['redis-server'];
-  command.push('--appendonly', cfg.appendonly === false ? 'no' : 'yes');
+  const { appendonly = true } = cfg;
+  if (typeof appendonly !== 'boolean' && appendonly !== 'yes' && appendonly !== 'no') {
+    throw new Error('Redis appendonly must be a boolean, yes or no');
+  }
+  command.push('--appendonly', appendonly === false || appendonly === 'no' ? 'no' : 'yes');
   command.push('--maxmemory-policy', cfg.maxmemoryPolicy ?? 'allkeys-lru');
   // No default. An eviction policy without a memory ceiling never evicts,
   // so `maxmemory` was the one setting here that mattered — and it was the

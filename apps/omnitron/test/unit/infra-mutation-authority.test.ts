@@ -62,7 +62,7 @@ describe('infrastructure mutation admission', () => {
     await rpc.removeContainer(request);
     expect(docker.startContainer).toHaveBeenCalledWith(target.containerId);
     expect(docker.stopContainer).toHaveBeenCalledWith(target.containerId, 42);
-    expect(docker.removeContainer).toHaveBeenCalledWith(target.containerId);
+    expect(docker.removeContainer).toHaveBeenCalledExactlyOnceWith(target.containerId, { graceful: true });
     vi.mocked(docker.listManagedContainers).mockResolvedValue([{ ...target, containerId: 'truncated' }]);
     await expect(rpc.removeContainer(request)).rejects.toThrow('immutable');
     vi.mocked(docker.listManagedContainers).mockRejectedValue(new Error('Docker offline'));

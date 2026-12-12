@@ -18,7 +18,8 @@ describe('standalone infrastructure CLI', () => {
   it('removes only the declared unscoped instance; leaves other stacks and the control plane alone', async () => {
     runtime.inspect.mockResolvedValue([cache, { name: 'omnitron-pg' }, { name: 'other-prod-redis' }]);
     await infraDownCommand();
-    expect(runtime.stop.mock.calls).toEqual([[cache.containerId, 10]]);
+    // The adapter must stop and remove the same generation with its own grace period.
+    expect(runtime.stop).not.toHaveBeenCalled();
     expect(runtime.remove.mock.calls).toEqual([[cache.containerId, { graceful: true }]]);
   });
   it('rejects a reused container name or a missing declaration before any removal', async () => {

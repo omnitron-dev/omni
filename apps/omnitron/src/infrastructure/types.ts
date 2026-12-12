@@ -82,7 +82,7 @@ export interface RedisServiceConfig {
      * hardcoded 'allkeys-lru' — the two say the opposite thing about what
      * happens when memory fills. */
     maxmemoryPolicy?: string;
-    appendonly?: boolean; // Default: true
+    appendonly?: boolean | 'yes' | 'no'; // Default: true
   };
   /** Named DB allocations: { main: 0, storage: 1, messaging: 2 } */
   databases?: Record<string, number>;

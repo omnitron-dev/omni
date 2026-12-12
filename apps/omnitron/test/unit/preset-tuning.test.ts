@@ -20,6 +20,36 @@ import { redisPreset } from '../../src/infrastructure/presets/redis.js';
 import { createDefaultRegistry } from '../../src/infrastructure/presets/index.js';
 import { normalizeInfraConfig } from '../../src/infrastructure/config-normalizer.js';
 import { resolveServiceRequirement } from '../../src/infrastructure/service-resolver.js';
+import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
+
+it('retains identical container receipts when service setup wraps the tuning block', () => {
+  const config = { maxConnections: 40, sharedBuffers: '64MB', logMinDurationStatement: -1 };
+  const cache = { maxmemory: '128mb', maxmemoryPolicy: 'noeviction' };
+  const databases = { example: { extensions: ['pg_trgm'] } };
+  const registry = createDefaultRegistry();
+  const shorthand = normalizeInfraConfig({ postgres: { databases, config }, redis: { config: cache } }, registry);
+  const requests = normalizeInfraConfig({ services: {
+    postgres: { preset: 'postgres', config: { databases, config } },
+    redis: { preset: 'redis', config: { config: cache } },
+  } }, registry);
+  expect(requests['postgres']!._presetConfig?.['databases']).toEqual(databases);
+  for (const name of ['postgres', 'redis']) {
+    const actual = resolveServiceRequirement(name, requests[name]!)!;
+    const expected = resolveServiceRequirement(name, shorthand[name]!)!;
+    expect(actual.command).toEqual(expected.command);
+    expect(containerSpecHash(actual)).toBe(containerSpecHash(expected));
+  }
+});
+
+it('rejects conflicting or malformed database options before planning a replacement', () => {
+  const registry = createDefaultRegistry();
+  for (const config of [{ maxmemory: '256mb', config: { maxmemory: '1gb' } }, { config: [] },
+    { config: null }, { appendonly: 'false' }, { config: { config: { maxmemory: '1gb' } } }]) {
+    expect(() => registry.expand('cache', { preset: 'redis', config })).toThrow(/config|appendonly/);
+  }
+  const request = registry.expand('cache', { preset: 'redis', config: { config: { appendonly: 'no' } } });
+  expect(request.docker?.command?.slice(0, 3)).toEqual(['redis-server', '--appendonly', 'no']);
+});
 
 it('keeps tuning and database setup together through the public infrastructure declarations', () => {
   const services = normalizeInfraConfig({

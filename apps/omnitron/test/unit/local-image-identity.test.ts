@@ -7,14 +7,16 @@ vi.mock('@xec-sh/core', () => ({ DockerAdapter: class { listImages = dockerAdapt
 import { ensureImage } from '../../src/infrastructure/container-runtime.js';
 let image: string;
 beforeAll(() => {
-  image = execFileSync('docker', ['build', '--quiet', '-'], {
-    input: `FROM scratch\nLABEL omnitron.image-identity-test=${randomUUID()}\n`,
+  // Only an Engine-local image ID is under test. Import an empty tar directly,
+  // without starting BuildKit or consulting the configured registry builders.
+  image = execFileSync('docker', ['image', 'import', '--change', `LABEL omnitron.image-identity-test=${randomUUID()}`, '-'], {
+    input: Buffer.alloc(1024),
     encoding: 'utf8', timeout: 30_000,
   }).trim();
   expect(image).toMatch(/^sha256:[a-f0-9]{64}$/);
 });
 afterAll(() => {
-  if (image) execFileSync('docker', ['image', 'rm', image], { stdio: 'ignore' });
+  if (/^sha256:[a-f0-9]{64}$/.test(image)) execFileSync('docker', ['image', 'rm', image], { stdio: 'ignore', timeout: 30_000 });
 });
 it('accepts an exact real local image ID without asking any registry adapter', async () => {
   await expect(ensureImage(image)).resolves.toBeUndefined();

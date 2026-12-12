@@ -28,13 +28,25 @@ import { VIEWER_ROLES } from '../shared/roles.js';
 import { ALL_EVENT_CHANNELS, DAEMON_EVENT_TASK, type DaemonEvent } from '../shared/events.js';
 import { getRequestContext } from './auth-context.js';
 
-/** What this service needs of Netron: the connected peers, and its own peer's events. */
+export interface EventConnection {
+  id: string;
+  close(): Promise<unknown>;
+}
+
+interface EventPeer extends EventConnection {
+  runTask(name: string, ...args: unknown[]): Promise<unknown>;
+  getAuthContext(): AuthContext | undefined;
+}
+
+function supportsEvents(peer: EventConnection | undefined): peer is EventPeer {
+  return !!peer && 'getAuthContext' in peer && typeof peer.getAuthContext === 'function'
+    && 'runTask' in peer && typeof peer.runTask === 'function';
+}
+
+/** The Netron registry also holds outbound HTTP clients without a persistent session. */
 export interface EventPeers {
-  peers: Map<string, {
-    id: string; runTask(name: string, ...args: unknown[]): Promise<unknown>;
-    getAuthContext(): AuthContext | undefined; close(): Promise<unknown>;
-  }>;
-  peer: { subscribe(event: string, handler: (...args: any[]) => void): unknown };
+  peers: ReadonlyMap<string, EventConnection>;
+  peer: { subscribe(event: string, handler: (...args: unknown[]) => void): unknown };
 }
 
 const KNOWN = new Set<string>(ALL_EVENT_CHANNELS);
@@ -45,6 +57,7 @@ const MAX_EVENT_BYTES = 256 * 1024;
 
 interface Subscription {
   id: string;
+  recipient: EventPeer;
   queue: Array<{ event: DaemonEvent; bytes: number }>;
   queuedBytes: number;
   sending: boolean;
@@ -75,8 +88,10 @@ export class EventBroadcasterRpcService {
     private readonly netron: EventPeers,
     private readonly validatePrincipal: (context: AuthContext) => Promise<void>,
   ) {
-    netron.peer.subscribe(NETRON_EVENT_PEER_DISCONNECT, (event: { peerId?: string } | undefined) => {
-      if (event?.peerId) this.release(event.peerId);
+    netron.peer.subscribe(NETRON_EVENT_PEER_DISCONNECT, (event) => {
+      if (event && typeof event === 'object' && 'peerId' in event && typeof event.peerId === 'string') {
+        this.release(event.peerId);
+      }
     });
   }
 
@@ -86,14 +101,14 @@ export class EventBroadcasterRpcService {
     const channels = readChannels(data?.channels);
     const peerId = getRequestContext()?.peerId;
     const peer = peerId ? this.netron.peers.get(peerId) : undefined;
-    if (!peer) {
+    if (!supportsEvents(peer)) {
       throw Errors.badRequest(
         'OmnitronEvents.subscribe: events are pushed over a WebSocket connection, and this call did not arrive on one',
       );
     }
 
     this.release(peer.id);
-    const subscription: Subscription = { id: '', queue: [], queuedBytes: 0, sending: false };
+    const subscription: Subscription = { id: '', recipient: peer, queue: [], queuedBytes: 0, sending: false };
     const subscriberId = this.broadcaster.subscribe(channels, event => {
       if (this.byPeer.get(peer.id) !== subscription) return;
       let bytes: number;
@@ -140,7 +155,9 @@ export class EventBroadcasterRpcService {
     this.release(peerId);
     // A closed stream is visible to Console, which resumes polling. Never
     // silently leave a tab claiming live delivery after revocation or loss.
-    void this.netron.peers.get(peerId)?.close().catch(() => undefined);
+    if (this.netron.peers.get(peerId) === subscription.recipient) {
+      void subscription.recipient.close().catch(() => undefined);
+    }
   }
 
   private async deliver(peerId: string, subscription: Subscription): Promise<void> {
@@ -149,9 +166,10 @@ export class EventBroadcasterRpcService {
     const current = () => this.byPeer.get(peerId) === subscription;
     try {
       while (current() && subscription.queue.length) {
-        const peer = this.netron.peers.get(peerId);
-        const context = peer?.getAuthContext();
-        if (!peer || !context) throw Errors.unauthorized('Event subscription authority expired');
+        const peer = subscription.recipient;
+        if (this.netron.peers.get(peerId) !== peer) throw Errors.unauthorized('Event connection changed');
+        const context = peer.getAuthContext();
+        if (!context) throw Errors.unauthorized('Event subscription authority expired');
         const packet = subscription.queue.shift()!;
         subscription.queuedBytes -= packet.bytes;
         let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -162,7 +180,9 @@ export class EventBroadcasterRpcService {
               await this.validatePrincipal(context);
               // Replaced/revoked peers and late DB replies cannot emit another event.
               if (timedOut || !current()) return;
-              if (peer.getAuthContext() !== context) throw Errors.unauthorized('Event subscription authority changed');
+              if (this.netron.peers.get(peerId) !== peer || peer.getAuthContext() !== context) {
+                throw Errors.unauthorized('Event subscription authority changed');
+              }
               await peer.runTask('emit', DAEMON_EVENT_TASK, packet.event);
             })(),
             new Promise<never>((_, reject) => {

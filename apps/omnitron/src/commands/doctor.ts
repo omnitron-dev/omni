@@ -1456,7 +1456,9 @@ export async function checkAnonymousSurface(findings: Findings, dc: IDaemonConfi
     for (const probe of probes) {
       try {
         const service = await connection.queryInterface(probe.service);
-        await service[probe.method]();
+        const method = service[probe.method];
+        if (typeof method !== 'function') continue;
+        await method.call(service);
       } catch {
         // Only a successful call establishes anonymous exposure.
         continue;

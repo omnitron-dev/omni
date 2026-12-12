@@ -324,8 +324,11 @@ describe('live session authority across HTTP cache and persistent WebSocket', ()
       const service = await peer.queryInterface<SessionFixture>('SessionFixture');
       expect(await service.read()).toBe(0);
       // Expire only the server's admitted authority, without altering timers or the signed token.
-      const accepted = [...netron.peers.values()].find(p => p.getAuthContext()?.roles?.[0] === 'service_role')!;
-      const context = accepted.getAuthContext()!;
+      const accepted = [...netron.peers.values()].find(
+        (p): p is RemotePeer => p instanceof RemotePeer && p.getAuthContext()?.roles?.[0] === 'service_role',
+      );
+      const context = accepted?.getAuthContext();
+      if (!accepted || !context) throw new Error('Expected an authenticated service session');
       accepted.setAuthContext({ ...context, metadata: { ...context.metadata, expiresAt: Date.now() - 1 } });
       await expect(service.read()).rejects.toThrow('expired');
       const fresh = await mint({ role: 'service_role', renewal: randomUUID() });

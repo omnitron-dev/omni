@@ -1,30 +1,75 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { EventBroadcasterService } from '../../src/services/event-broadcaster.service.js';
-import { EventBroadcasterRpcService } from '../../src/services/event-broadcaster.rpc-service.js';
+import { EventBroadcasterRpcService, type EventConnection } from '../../src/services/event-broadcaster.rpc-service.js';
+import { Netron } from '@omnitron-dev/titan/netron';
+import { HttpTransport } from '@omnitron-dev/titan/netron/transport/http';
+import { revokeDaemonAuthority } from '../../src/services/daemon-principal.js';
 import { createAuthContextWrapper } from '../../src/services/auth-context.js';
 import { createDaemonPrincipalValidator } from '../../src/services/daemon-authority.js';
 import { APP_EVENTS } from '../../src/shared/events.js';
 
-async function fixture(validate?: (context: any) => Promise<void>) {
+async function fixture(validate?: ConstructorParameters<typeof EventBroadcasterRpcService>[2]) {
   const context = { userId: 'human', roles: ['viewer'], permissions: [],
     metadata: { principalType: 'human', sessionId: 'session', expiresAt: Date.now() + 3600000 } };
   let current: typeof context | undefined = context;
   const store = { validateSessionAuthority: vi.fn(async () => ({ userId: 'human', sessionId: 'session', role: 'viewer' })) };
-  const remote = { id: 'tab', getAuthContext: () => current, runTask: vi.fn(async (..._args: any[]) => {}), close: vi.fn(async () => {}) };
+  const remote = { id: 'tab', getAuthContext: () => current, runTask: vi.fn(async (..._args: unknown[]) => {}), close: vi.fn(async () => {}) };
+  const peers = new Map<string, EventConnection>([['tab', remote]]);
   const broadcaster = new EventBroadcasterService(createNullLogger());
   const service = new EventBroadcasterRpcService(broadcaster,
-    { peers: new Map([['tab', remote]]), peer: { subscribe: vi.fn() } }, validate ?? createDaemonPrincipalValidator(store));
+    { peers, peer: { subscribe: vi.fn() } }, validate ?? createDaemonPrincipalValidator(store));
   const subscribe = () => createAuthContextWrapper()(new Map<string, unknown>([['peerId', 'tab'], ['authContext', context]]),
     () => service.subscribe({ channels: ['*'] }));
   await subscribe();
   const revoke = () => { current = undefined; };
-  return { remote, service, broadcaster, store, context, subscribe, revoke };
+  return { peers, remote, service, broadcaster, store, context, subscribe, revoke };
 }
 const settle = async () => { for (let n = 0; n < 20; n++) await Promise.resolve(); };
 afterEach(() => vi.useRealTimers());
 
 describe('event stream lifetime and bounded delivery', () => {
+  it('can revoke a human session with an outbound HTTP peer in the registry', async () => {
+    const netron = new Netron(createNullLogger());
+    netron.registerTransport('http', () => new HttpTransport());
+    const outbound = await netron.connect('http://127.0.0.1:1');
+    try {
+      expect(netron.peers.get(outbound.id)).toBe(outbound);
+      const close = vi.spyOn(outbound, 'close');
+      revokeDaemonAuthority(netron, 'human');
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      await outbound.close();
+      await netron.stop();
+    }
+  });
+
+  it('refuses a connection without persistent event and session capabilities', async () => {
+    const f = await fixture();
+    const outbound = { id: 'tab', close: vi.fn(async () => {}) };
+    f.peers.set('tab', outbound);
+    await expect(f.subscribe()).rejects.toThrow('WebSocket');
+    f.broadcaster.broadcast(APP_EVENTS.STARTED, { name: 'sample' });
+    await settle();
+    expect(await f.service.getStats()).toEqual({ subscriberCount: 0 });
+    expect(outbound.close).not.toHaveBeenCalled();
+    expect(f.remote.runTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps an event with its original connection across an asynchronous authority check', async () => {
+    const gate = Promise.withResolvers<void>();
+    const f = await fixture(() => gate.promise);
+    f.broadcaster.broadcast(APP_EVENTS.STARTED, { name: 'sample' });
+    const replacement = { ...f.remote, runTask: vi.fn(async () => {}), close: vi.fn(async () => {}) };
+    f.peers.set('tab', replacement);
+    gate.resolve();
+    await settle();
+    expect(f.remote.runTask).not.toHaveBeenCalled();
+    expect(replacement.runTask).not.toHaveBeenCalled();
+    expect(replacement.close).not.toHaveBeenCalled();
+    expect(await f.service.getStats()).toEqual({ subscriberCount: 0 });
+  });
+
   it('stops delivery on expiry even though the peer remains connected', async () => {
     const f = await fixture();
     f.broadcaster.broadcast(APP_EVENTS.STARTED, { name: 'sample' }); await settle();

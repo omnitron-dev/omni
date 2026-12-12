@@ -28,6 +28,8 @@ export function revokeDaemonAuthority(
 ): void {
   netron.revokeUserSessions(userId);
   for (const peer of netron.peers.values()) {
+    // Outbound HTTP peers do not hold inbound session authority.
+    if (!('getAuthContext' in peer)) continue;
     const context = peer.getAuthContext();
     if (context?.userId !== userId) continue;
     const sessionId = context.metadata?.['sessionId'];

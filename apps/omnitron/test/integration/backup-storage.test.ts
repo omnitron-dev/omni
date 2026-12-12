@@ -84,13 +84,18 @@ describe.skipIf(!image)('storage backup through a real MinIO with tmpfs', () => 
     try {
       const id = imageId && await ownedContainer();
       if (id) {
-        await docker(['rm', '--force', id]);
+        // Removing the temporary filesystem can take as long as provisioning it.
+        // An interrupted Docker reply is conclusive only after an independent lookup.
+        try { await docker(['rm', '--force', id], provisionTimeout); }
+        catch (error) {
+          if (await ownedContainer()) throw error;
+        }
         expect(await ownedContainer()).toBeUndefined();
       }
     } finally {
       if (directory) await fs.rm(directory, { recursive: true, force: true });
     }
-  });
+  }, provisionTimeout + 60_000);
   it('restores exact nested and empty object bytes', async () => {
     await backupStorageObjects(target(), file('objects'), testExecution);
     await shell('export MC_CONFIG_DIR=/tmp/proof-client; mc rm proof/proof-bucket/sub/object.txt proof/proof-bucket/empty >/dev/null');

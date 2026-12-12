@@ -40,7 +40,14 @@ export async function buildConsole({ outDir, signal = getExecutionSignal(), exec
     // Reserve an empty destination atomically. Never merge into a live tree.
     await fs.mkdir(outDir);
     try {
-      await fs.cp(stage, outDir, { recursive: true, errorOnExist: true, force: false });
+      // Only the reservation exists. Copy each child exclusively so Node never
+      // has to merge the staged directory into an existing destination.
+      for (const entry of await fs.readdir(stage)) {
+        stop.throwIfAborted();
+        await fs.cp(path.join(stage, entry), path.join(outDir, entry), {
+          recursive: true, errorOnExist: true, force: false,
+        });
+      }
       stop.throwIfAborted();
     } catch (error) {
       await fs.remove(outDir);

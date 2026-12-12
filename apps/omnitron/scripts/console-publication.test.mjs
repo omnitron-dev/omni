@@ -5,12 +5,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { publishConsole, stampConsole } from './console-publication.mjs';
+import { fs as opsFs } from '@xec-sh/ops';
 import { buildConsole } from '../../../.xec/commands/build-console.js';
 
 test('builds in a private stage with one deadline and exports only a verified Console', async t => {
   const { root } = fixture(t);
   const outDir = path.join(root, 'export');
   const runs = [];
+  const copy = opsFs.cp.bind(opsFs);
+  // Node's exclusive directory copy rejects an already reserved destination.
+  t.mock.method(opsFs, 'cp', async (source, destination, options) => {
+    assert.equal(fs.existsSync(destination), false, 'copy destination already exists');
+    assert.equal(options.force, false);
+    assert.equal(options.errorOnExist, true);
+    return copy(source, destination, options);
+  });
   let stage;
   await buildConsole({ outDir, execute: async command => {
     const [executable, ...args] = command.args;
@@ -25,6 +34,9 @@ test('builds in a private stage with one deadline and exports only a verified Co
       assert.equal(args[1], '--outDir');
       assert.notEqual(stage, outDir);
       fs.writeFileSync(path.join(stage, 'index.html'), '<head></head>');
+      fs.mkdirSync(path.join(stage, 'assets'));
+      fs.writeFileSync(path.join(stage, 'assets', 'main.js'), 'export default 1');
+      fs.writeFileSync(path.join(stage, '.version'), 'visible to the exporter');
     }
     if (runs.length === 3) {
       assert.match(executable, /stamp-build\.mjs$/);
@@ -36,8 +48,28 @@ test('builds in a private stage with one deadline and exports only a verified Co
   } });
   assert.deepEqual(runs, [600_000, 1_200_000, 120_000]);
   assert.ok(fs.existsSync(path.join(outDir, 'BUILD.json')));
+  assert.equal(fs.readFileSync(path.join(outDir, 'assets', 'main.js'), 'utf8'), 'export default 1');
+  assert.equal(fs.readFileSync(path.join(outDir, '.version'), 'utf8'), 'visible to the exporter');
   assert.ok(!fs.existsSync(stage));
   await assert.rejects(buildConsole({ outDir }), /Output already exists/);
+});
+
+test('an output directory claimed during compilation is left intact', async t => {
+  const { root } = fixture(t);
+  const outDir = path.join(root, 'export');
+  let stage;
+  await assert.rejects(buildConsole({ outDir, execute: async command => {
+    if (command.args[1] === 'build') {
+      stage = command.args.at(-1);
+      fs.writeFileSync(path.join(stage, 'index.html'), '<head></head>');
+      fs.mkdirSync(outDir);
+      fs.writeFileSync(path.join(outDir, 'index.html'), 'prior publication');
+    }
+    return { exitCode: 0 };
+  } }), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(path.join(outDir, 'index.html'), 'utf8'), 'prior publication');
+  assert.deepEqual(fs.readdirSync(outDir), ['index.html']);
+  assert.ok(!fs.existsSync(stage));
 });
 
 test('a failed or cancelled Console build leaves no output and skips subsequent steps', async t => {

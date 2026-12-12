@@ -2,7 +2,7 @@ import { toCleanMarkdown } from '@omnitron-dev/lumen-ast';
 import type { CorpusGraph } from '../corpus/graph.js';
 import { projectCorpus, type CorpusProjectionOptions } from '../corpus/projection.js';
 import type { LumenConfig } from '../config/schema.js';
-import { markdownMirrorPath } from '../corpus/routes.js';
+import { corpusDocumentRoute, markdownMirrorPath } from '../corpus/routes.js';
 
 export function generateRouteMirrors(
   corpus: CorpusGraph,
@@ -20,11 +20,11 @@ export function generateRouteMirrors(
         })
       : `# ${doc.title}\n\n${doc.path}`;
 
-    const baseRoute = doc.routePath ?? `/${doc.path.replace(/\.(pdx|md)$/, '')}`;
-    const normalizedRoute = baseRoute.startsWith('/') ? baseRoute : `/${baseRoute}`;
-
-    mirrors.set(normalizedRoute, cleanMd);
-    mirrors.set(markdownMirrorPath(normalizedRoute), cleanMd);
+    const route = corpusDocumentRoute(doc);
+    for (const key of [route, markdownMirrorPath(route)]) {
+      if (mirrors.has(key)) throw new Error(`Duplicate Markdown mirror: ${key}`);
+      mirrors.set(key, cleanMd);
+    }
   }
 
   return mirrors;

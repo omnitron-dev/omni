@@ -4,6 +4,8 @@ import { parseDocumentSync } from '@omnitron-dev/lumen-ast';
 import { CorpusGraph } from '../src/corpus/graph.js';
 import { defineLumenConfig } from '../src/config/define.js';
 import { buildSearchIndex } from '../src/search/index-builder.js';
+import { buildStaticSite } from '../src/ssg/ssg-engine.js';
+import { generateRouteMirrors } from '../src/ai/route-mirrors.js';
 
 function corpus(locales: Array<string | undefined>): CorpusGraph {
   const graph = new CorpusGraph();
@@ -29,6 +31,51 @@ describe('Pagefind language indexes', () => {
   it.each(['en" data-pagefind-ignore="all', '', 'en_US'])('rejects invalid document language %j', async locale => {
     await expect(buildSearchIndex(corpus([locale]))).rejects.toThrow();
   });
+});
+
+it('links HTML, search and the agent index to the same Markdown files below a deployment prefix', async () => {
+  const graph = corpus(['en', 'en', 'en', 'en']);
+  const [home, nested, renamed, custom] = graph.getAllDocuments();
+  home!.path = 'index.mdx';
+  nested!.path = 'docs\\reference\\index.mdx';
+  renamed!.path = 'docs/guide.md';
+  renamed!.frontmatter = { slug: 'first-steps' };
+  custom!.routePath = '/release/overview';
+  const config = defineLumenConfig({ title: 'Guide', url: 'https://manual.example', baseUrl: '/help/' });
+  const site = await buildStaticSite(graph, config);
+  const search = await buildSearchIndex(graph, config);
+  const routes = ['/', '/docs/reference', '/docs/first-steps', '/release/overview'];
+  expect([...site.pages.keys()].sort()).toEqual([...routes].sort());
+  expect(search.entries.map(entry => entry.url).sort()).toEqual(routes.map(route => '/help' + route).sort());
+  for (const route of routes) {
+    const file = route === '/' ? '/index.md' : route + '.md';
+    expect(site.mirrors.get(file)).toEqual(expect.stringContaining('Guide'));
+    expect(site.llmsTxt).toContain(`(https://manual.example/help${file})`);
+  }
+  expect(site.llmsTxt).not.toContain('/.md)');
+});
+
+it('resolves absolute pages and their mirrors even when a caller supplied no routePath', () => {
+  const graph = corpus(['en', 'en']);
+  const [home, page] = graph.getAllDocuments();
+  home!.path = 'index.mdx';
+  home!.anchors = ['welcome'];
+  page!.path = 'guides/intro.pdx';
+  page!.frontmatter = { slug: 'setup' };
+  expect(graph.resolveAnchor('/#welcome', page!.id)).toEqual({ resolved: true, targetDocId: home!.id, anchor: 'welcome' });
+  expect(graph.resolveAnchor('#welcome', page!.id).resolved).toBe(false);
+  for (const href of ['/guides/setup', '/guides/setup/', '/guides/setup.md', './guides/intro.pdx']) {
+    expect(graph.resolveLink(home!.id, href)).toEqual({ resolved: true, targetDocId: page!.id });
+  }
+  expect(graph.resolveLink(page!.id, '/index.md')).toEqual({ resolved: true, targetDocId: home!.id });
+});
+
+it('rejects a collision between the root mirror and an explicitly routed index', () => {
+  const graph = corpus(['en', 'en']);
+  const docs = graph.getAllDocuments();
+  docs[0]!.routePath = '/';
+  docs[1]!.routePath = '/index';
+  expect(() => generateRouteMirrors(graph)).toThrow(/index\.md/);
 });
 
 it.each([false, true])('publishes relocatable Pagefind routes and public result URLs with trailingSlash=%s', async trailingSlash => {

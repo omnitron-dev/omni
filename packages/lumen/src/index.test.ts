@@ -286,7 +286,8 @@ describe('@omnitron-dev/lumen', () => {
 
       const llmsTxt = generateLlmsTxt(graph, config);
       expect(llmsTxt).toContain('# Science Portal');
-      expect(llmsTxt).toContain('https://science.example.com/docs/intro.md');
+      // Deployment prefix and source directory can both be named "docs".
+      expect(llmsTxt).toContain('https://science.example.com/docs/docs/intro.md');
 
       const llmsFull = generateLlmsFullTxt(graph, config);
       expect(llmsFull).toContain('# Complete Knowledge Graph Corpus');
@@ -294,6 +295,7 @@ describe('@omnitron-dev/lumen', () => {
 
       const mirrors = generateRouteMirrors(graph, config);
       expect(mirrors.get('/docs/intro')).toBeDefined();
+      expect(mirrors.get('/docs/intro.md')).toEqual(mirrors.get('/docs/intro'));
       expect(mirrors.get('/docs/nonexistent')).toBeUndefined();
     });
   });

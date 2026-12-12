@@ -20,7 +20,7 @@ import { anchorsGate } from '../gates/builtins/anchors.js';
 import { computeContentHash } from '../manifest/hashing.js';
 import { captureGeneration, publishGeneration, recoverGeneration, type StaticFile } from '../ssg/publish-generation.js';
 import { directoryRouteRedirects } from '../ssg/serve-routes.js';
-import { documentRoute } from '../corpus/routes.js';
+import { corpusDocumentRoute, documentRoute } from '../corpus/routes.js';
 import { createRequire } from 'node:module';
 
 const { version: VERSION } = createRequire(import.meta.url)('../../package.json') as { version: string };
@@ -281,7 +281,7 @@ function exportDirectory(rootDir: string, outDir: string | undefined, config: Lu
 function generateCorpusTypesDeclaration(graph: CorpusGraph): string {
   const docs = graph.getAllDocuments();
   const docIds = docs.map((d) => JSON.stringify(d.id));
-  const routes = docs.map((d) => JSON.stringify(d.routePath ?? `/${d.path.replace(/\.(pdx|md)$/, '')}`));
+  const routes = docs.map((d) => JSON.stringify(corpusDocumentRoute(d)));
   const mathIds = docs.flatMap((d) => d.mathObjects.map((m) => JSON.stringify(m.id)));
 
   const docIdUnion = docIds.length > 0 ? docIds.join(' | ') : 'never';

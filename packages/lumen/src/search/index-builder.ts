@@ -1,7 +1,7 @@
 import * as pagefind from 'pagefind';
 import { toHtmlSsr } from '@omnitron-dev/lumen-ast';
 import type { CorpusGraph } from '../corpus/graph.js';
-import { canonicalRoutePath } from '../corpus/routes.js';
+import { canonicalRoutePath, corpusDocumentRoute } from '../corpus/routes.js';
 import { extractAstPlainText, projectCorpus, type CorpusProjectionOptions } from '../corpus/projection.js';
 import type { LumenConfig } from '../config/schema.js';
 import { tokenizeMultilingual } from './tokenizer.js';
@@ -66,8 +66,7 @@ export async function buildSearchIndex(
       textParts.push(projectedBodyText);
     }
 
-    const rawRoute = doc.routePath ?? `/${doc.path.replace(/\.(pdx|md)$/, '')}`;
-    const normalizedPath = rawRoute.startsWith('/') ? rawRoute : `/${rawRoute}`;
+    const normalizedPath = corpusDocumentRoute(doc);
     const resolvedUrl = basePrefix + canonicalRoutePath(normalizedPath, config?.trailingSlash);
     const safeTitle = typeof doc.title === 'string' ? doc.title : '';
 

@@ -14,7 +14,7 @@ import { renderDocumentHtml, type RenderDocumentHtmlOptions } from './render-htm
 import { generateLlmsTxt } from '../ai/llms-txt.js';
 import { generateLlmsFullTxt } from '../ai/llms-full.js';
 import { generateRouteMirrors } from '../ai/route-mirrors.js';
-import { canonicalRoutePath, markdownMirrorPath } from '../corpus/routes.js';
+import { canonicalRoutePath, corpusDocumentRoute, markdownMirrorPath } from '../corpus/routes.js';
 import { buildSearchIndex } from '../search/index-builder.js';
 import { generateAssetManifest } from '../manifest/generator.js';
 import { computeContentHash, computeSriHash } from '../manifest/hashing.js';
@@ -165,10 +165,12 @@ export async function buildStaticSite(
         if (node.type === 'link' && typeof node.url === 'string' && !node.url.startsWith('#')) {
           const resolved = projectedCorpus.resolveLink(doc.id, node.url);
           const target = resolved.targetDocId ? projectedCorpus.getDocument(resolved.targetDocId) : undefined;
-          if (target?.routePath) {
+          if (target) {
+            const route = corpusDocumentRoute(target);
             const hash = node.url.includes('#') ? node.url.slice(node.url.indexOf('#')) : '';
             const originalPath = node.url.split('#', 1)[0];
-            const publicPath = originalPath === markdownMirrorPath(target.routePath) ? originalPath : target.routePath;
+            const publicPath =
+              originalPath === markdownMirrorPath(route) ? originalPath : canonicalRoutePath(route, config.trailingSlash);
             next.url = `${normalizedBase}${publicPath.replace(/^\//, '')}${hash}`;
           }
         }
@@ -198,8 +200,7 @@ export async function buildStaticSite(
     ? AbortSignal.any([options.signal, renderController.signal])
     : renderController.signal;
   const renderPage = async (doc: CorpusDocument) => {
-    const rawRoute = (doc.routePath ?? doc.path.replace(/\\/g, '/')).replace(/\.(pdx|md)$/, '');
-    const route = rawRoute.startsWith('/') ? rawRoute : `/${rawRoute}`;
+    const route = corpusDocumentRoute(doc);
     const canonicalRoute = canonicalRoutePath(route, config.trailingSlash);
     // Site layouts and explicitly supplied scripts can own controls outside the document AST.
     const pageScripts = config.clientEntry || config.theme.layout || options?.clientScripts || islandPages.has(doc)

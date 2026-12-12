@@ -1,4 +1,5 @@
 import type { CorpusGraph } from '../corpus/graph.js';
+import { corpusDocumentRoute, markdownMirrorPath } from '../corpus/routes.js';
 import { extractFirstParagraphSummary, projectCorpus, type CorpusProjectionOptions } from '../corpus/projection.js';
 import type { LumenConfig } from '../config/schema.js';
 
@@ -21,12 +22,7 @@ export function generateLlmsTxt(corpus: CorpusGraph, config: LumenConfig, option
     lines.push('- No documents currently registered.');
   } else {
     for (const doc of docs) {
-      let route = doc.routePath ?? doc.path.replace(/\.(pdx|md)$/, '');
-      const srcDirPrefix = `${(config.srcDir || 'docs').replace(/\/+$/, '')}/`;
-      if (route.startsWith(srcDirPrefix)) {
-        route = route.slice(srcDirPrefix.length);
-      }
-      route = route.replace(/^\/+/, '');
+      const mirror = markdownMirrorPath(corpusDocumentRoute(doc)).slice(1);
 
       let summary = typeof doc.frontmatter?.['description'] === 'string' ? doc.frontmatter['description'] : undefined;
       if (!summary && doc.ast?.children) {
@@ -36,9 +32,8 @@ export function generateLlmsTxt(corpus: CorpusGraph, config: LumenConfig, option
         summary = doc.title || 'Documentation module';
       }
 
-      // Truncate long summary for llms.txt index
       const cleanSummary = summary.replace(/[\r\n]+/g, ' ').trim();
-      lines.push(`- [${doc.title || doc.id}](${url}${baseUrl}${route}.md): ${cleanSummary}`);
+      lines.push(`- [${doc.title || doc.id}](${url}${baseUrl}${mirror}): ${cleanSummary}`);
     }
   }
 

@@ -1,4 +1,11 @@
 import { posix } from 'node:path';
+import type { CorpusDocument } from './types.js';
+
+/** Match CLI-loaded pages when the document was added to a graph directly. */
+export function corpusDocumentRoute(doc: CorpusDocument): string {
+  if (doc.routePath === undefined) return documentRoute(doc.path, doc.frontmatter ?? doc.ast?.frontmatter ?? {});
+  return normalizeRoute(doc.routePath.startsWith('/') ? doc.routePath : `/${doc.routePath}`);
+}
 
 export function markdownMirrorPath(route: string): string {
   return (route === '/' ? '/index' : route) + '.md';

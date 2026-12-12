@@ -1,5 +1,5 @@
 import { posix } from 'node:path';
-import { markdownMirrorPath } from './routes.js';
+import { corpusDocumentRoute, markdownMirrorPath } from './routes.js';
 import type {
   CorpusDocument,
   CorpusMathObject,
@@ -214,13 +214,13 @@ export class CorpusGraph {
       return undefined;
     }
     const slashRef = ref.replace(/\\/g, '/').trim();
-    const routeMatch = [...this.documents.values()].find(
-      (doc) => doc.routePath !== undefined && doc.routePath.replace(/\/$/, '') === slashRef.replace(/\/$/, '')
-    );
-    if (routeMatch) return routeMatch;
-    if (slashRef.startsWith('/') && slashRef.endsWith('.md')) {
-      const mirror = [...this.documents.values()].find(doc => doc.routePath && markdownMirrorPath(doc.routePath) === slashRef);
-      if (mirror) return mirror;
+    if (slashRef.startsWith('/')) {
+      const path = slashRef.replace(/\/$/, '') || '/';
+      const isMirror = path.endsWith('.md');
+      for (const doc of this.documents.values()) {
+        const route = corpusDocumentRoute(doc);
+        if (route === path || (isMirror && markdownMirrorPath(route) === path)) return doc;
+      }
     }
     const clean = stripDocExtension(slashRef).replace(/^\.?\//, '');
     if (!clean || clean === '.' || clean.startsWith('..')) {
@@ -268,10 +268,9 @@ export class CorpusGraph {
     const hashIdx = href.indexOf('#');
     const docPart = (hashIdx === -1 ? href : href.slice(0, hashIdx)).trim();
     const anchorPart = hashIdx === -1 ? undefined : href.slice(hashIdx + 1).trim();
-    const cleanDoc = stripDocExtension(docPart).replace(/^\.?\//, '');
 
-    // Local anchor reference within a document (e.g. '#install')
-    if (!cleanDoc) {
+    // "#install" targets this page. "/#install" targets the home page.
+    if (!docPart) {
       if (!anchorPart || anchorPart.length === 0) {
         return { resolved: false };
       }

@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Netron } from '../../../../src/netron/netron.js';
 import { HttpTransport } from '../../../../src/netron/transport/http/http-transport.js';
+import { HttpServer } from '../../../../src/netron/transport/http/server.js';
+import { HttpTransportClient } from '../../../../src/netron/transport/http/client.js';
+import { HttpRemotePeer } from '../../../../src/netron/transport/http/peer.js';
+import { MiddlewareStage } from '../../../../src/netron/transport/http/middleware/index.js';
 import { Service, Public } from '../../../../src/decorators/core.js';
 import { selectServiceName } from '../../../../src/netron/service-selection.js';
 import { createMockLogger } from '../../test-utils.js';
@@ -9,6 +13,7 @@ import { nextTestPort } from '../../../utils/index.js';
 @Service({ name: 'Observation' })
 class Original {
   @Public() read() { return 'original'; }
+  @Public() echo(...args: unknown[]) { return args; }
 }
 @Service({ name: 'Observation', version: '1.0.0' })
 class One {
@@ -24,6 +29,57 @@ const nodes: Netron[] = [];
 afterEach(async () => { for (const node of nodes.splice(0).reverse()) await node.stop(); });
 
 describe('one service identity across HTTP and packet peers', () => {
+  it('releases the HTTP peer before reconnecting and runs the registered HTTP pipeline', async () => {
+    const port = nextTestPort();
+    const server = new Netron(createMockLogger());
+    const client = new Netron(createMockLogger());
+    nodes.push(server, client);
+    for (const node of nodes) node.registerTransport('http', () => new HttpTransport());
+    server.registerTransportServer('http', { name: 'http', options: { host: '127.0.0.1', port } });
+    await server.peer.exposeService(new Original());
+    await server.start();
+    await client.start();
+    const http = server.transportServers.get('http');
+    if (!(http instanceof HttpServer)) throw new Error('HTTP transport missing');
+    let invocations = 0;
+    http.globalPipeline.use(async (_context, next) => {
+      invocations++;
+      await next();
+    }, { name: 'invocation-count' }, MiddlewareStage.PRE_INVOKE);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const peer = await client.connect(`http://127.0.0.1:${port}`);
+      if (!(peer instanceof HttpRemotePeer)) throw new Error('HTTP peer missing');
+      const debug = vi.spyOn(peer.logger, 'debug');
+      const service = await peer.queryInterface<{
+        read(): Promise<string>;
+        echo(value: string): Promise<string[]>;
+      }>('Observation');
+      expect(await service.read()).toBe('original');
+      expect(await service.echo('opaque-test-payload')).toEqual(['opaque-test-payload']);
+      expect(JSON.stringify(debug.mock.calls)).not.toContain('opaque-test-payload');
+      debug.mockRestore();
+      expect(client.peers.get(peer.id)).toBe(peer);
+      await client.disconnect(peer.id);
+      expect(peer.isConnected).toBe(false);
+      expect(client.peers.size).toBe(0);
+      expect(client.connectionManager.getConnectionsForPeer(peer.id)).toHaveLength(0);
+      await expect(service.read()).rejects.toThrow(/closed/i);
+      await expect(peer.queryInterface('Observation')).rejects.toThrow(/closed/i);
+    }
+    expect(invocations).toBe(6);
+    for (const owner of [undefined, client]) {
+      const transport = new HttpTransportClient(`http://127.0.0.1:${port}`, owner);
+      try {
+        for (const input of [[], [null], [[1, 2]], ['one', 2, false]]) {
+          expect(await transport.invoke('Observation', 'echo', input)).toEqual(input);
+        }
+      } finally {
+        await transport.close();
+      }
+      await expect(transport.invoke('Observation', 'echo', [])).rejects.toThrow(/closed/i);
+    }
+  });
+
   it.each([false, true])('preserves exact unversioned publication, registration order reversed=%s', async reverse => {
     const port = nextTestPort(), url = `http://127.0.0.1:${port}`;
     const server = new Netron(createMockLogger(), { id: 'service-identity-server' }); nodes.push(server);

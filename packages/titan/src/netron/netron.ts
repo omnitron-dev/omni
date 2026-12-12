@@ -143,14 +143,13 @@ export class Netron extends EventEmitter implements INetron {
 
   /**
    * Map of connected remote peers.
-   * Key: peer ID, Value: RemotePeer instance
+   * Key: peer ID, Value: the peer for the selected transport.
    * Used to track and manage all active peer connections.
    *
-   * @type {Map<string, RemotePeer>}
    * @public
    * @description Registry of all active peer connections in the network
    */
-  public peers: Map<string, RemotePeer> = new Map();
+  public peers = new Map<string, RemotePeer | HttpRemotePeer>();
 
   /**
    * Task manager instance for handling remote task execution.
@@ -1368,18 +1367,16 @@ export class Netron extends EventEmitter implements INetron {
         throw NetronErrors.invalidRequest('Peer connection limit reached');
       }
       const onDisconnect = () => {
-        if ((this.peers.get(connectedPeer.id) as unknown) !== connectedPeer) return;
+        if (this.peers.get(connectedPeer.id) !== connectedPeer) return;
         this.peers.delete(connectedPeer.id);
         this.emitSpecial(NETRON_EVENT_PEER_DISCONNECT, getPeerEventName(connectedPeer.id), { peerId: connectedPeer.id });
       };
       connection.once('disconnect', onDisconnect);
 
-      // Register the peer
-      // HttpRemotePeer is compatible with RemotePeer for storage
-      // Initialize the peer
+      // Register only after initialization finishes in the same epoch.
       await peer.init(true, transportOpts);
       if (epoch !== this.connectionEpoch) throw NetronErrors.connectionClosed('http', 'Netron stopped during initialization');
-      this.peers.set(peer.id, peer as unknown as RemotePeer);
+      this.peers.set(peer.id, peer);
 
       // Emit connection event
       this.emitSpecial(NETRON_EVENT_PEER_CONNECT, getPeerEventName(peer.id), { peerId: peer.id });
@@ -1387,7 +1384,7 @@ export class Netron extends EventEmitter implements INetron {
 
       return peer;
     } catch (error) {
-      if (peer && (this.peers.get(peer.id) as unknown) === peer) this.peers.delete(peer.id);
+      if (peer && this.peers.get(peer.id) === peer) this.peers.delete(peer.id);
       if (connection) {
         if (this.connectionManager.getConnection(connection.id)) await this.connectionManager.removeConnection(connection.id, 'connection_failed');
         else await connection.close().catch(closeError => this.logger.debug({ error: closeError }, 'HTTP connection cleanup failed'));
@@ -1421,8 +1418,8 @@ export class Netron extends EventEmitter implements INetron {
       // NET-9: await the async close — fire-and-forget raced the connection
       // teardown against cleanup + the disconnect event below, and dropped any
       // rejection as an unhandled promise.
-      await peer.disconnect();
-      await this.cleanupPeerServices(peer);
+      await peer.close();
+      if (!(peer instanceof HttpRemotePeer)) await this.cleanupPeerServices(peer);
       this.emitSpecial(NETRON_EVENT_PEER_DISCONNECT, getPeerEventName(peerId), { peerId });
     }
   }
@@ -1431,7 +1428,7 @@ export class Netron extends EventEmitter implements INetron {
    * Clean up services that were exposed by a disconnected peer via exposeRemoteService().
    * Iterates the services map and unexposes any service whose definition is owned by the peer.
    */
-  private async cleanupPeerServices(peer: IPeer): Promise<void> {
+  private async cleanupPeerServices(peer: RemotePeer): Promise<void> {
     const localPeer = this.peer as ILocalPeerInternal;
     const servicesToCleanup: string[] = [];
 
@@ -1450,7 +1447,7 @@ export class Netron extends EventEmitter implements INetron {
 
     for (const name of servicesToCleanup) {
       try {
-        await localPeer.unexposeRemoteService(peer as RemotePeer, name);
+        await localPeer.unexposeRemoteService(peer, name);
       } catch {
         // Service may already be gone — safe to ignore
       }

@@ -50,7 +50,7 @@ export interface CsrfMiddlewareOptions {
  *   const csrf = new CsrfManager({ ... });
  *   const tokenTransport = new CookieTokenTransport({ ..., csrf });
  *   netron.configureAuth(authMgr, authzMgr, { tokenTransport });
- *   netron.peer.netron.transportServers.get('http')?.pipeline.use(
+ *   httpServer.globalPipeline.use(
  *     createCsrfMiddleware({ csrf, exempt: [
  *       'auth@1.0.0.signin', 'auth@1.0.0.refresh', 'auth@1.0.0.signout',
  *     ] }),

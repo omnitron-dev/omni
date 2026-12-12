@@ -13,7 +13,7 @@ import type { INetron } from '../../types.js';
 import type { ITransportConnection, TransportOptions } from '../types.js';
 import type { ILogger } from '../../../modules/logger/logger.types.js';
 import { Definition } from '../../definition.js';
-import { TitanError, ErrorCode, Errors } from '../../../errors/index.js';
+import { TitanError, ErrorCode, Errors, NetronErrors } from '../../../errors/index.js';
 import type { EventSubscriber } from '../../types.js';
 import {
   HttpRequestMessage,
@@ -51,6 +51,9 @@ export class HttpRemotePeer extends AbstractPeer {
 
   /** Event emitter for internal events */
   private events = new EventEmitter();
+  private readonly lifetime = new AbortController();
+  private closing?: Promise<void>;
+  private fluentClient?: HttpTransportClient;
 
   /** Service names exposed */
   private serviceNames = new Set<string>();
@@ -313,11 +316,7 @@ export class HttpRemotePeer extends AbstractPeer {
       processedMessage = await interceptor(processedMessage);
     }
 
-    this.logger.debug({ processedMessage }, '[HTTP Peer] After interceptors, sending HTTP request');
-
     const response = await this.sendHttpRequest<HttpResponseMessage>('POST', '/netron/invoke', processedMessage);
-
-    this.logger.debug({ response }, '[HTTP Peer] Received response');
 
     // Apply response interceptors
     let processedResponse = response;
@@ -325,22 +324,20 @@ export class HttpRemotePeer extends AbstractPeer {
       processedResponse = await interceptor(processedResponse);
     }
 
-    this.logger.debug({ processedResponse }, '[HTTP Peer] After response interceptors');
     return processedResponse;
   }
 
   /**
    * Send HTTP request
    */
-  private async sendHttpRequest<T>(method: string, path: string, body?: any): Promise<T> {
+  private async sendHttpRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+    if (!this.isConnected) throw NetronErrors.connectionClosed('http', 'HTTP peer closed');
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
       ...this.defaultOptions.headers,
     };
-
-    this.logger.debug({ url, method, bodyKeys: body ? Object.keys(body) : [] }, '[HTTP Peer] Sending HTTP request');
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.defaultOptions.timeout!);
@@ -350,7 +347,7 @@ export class HttpRemotePeer extends AbstractPeer {
         method,
         headers,
         body: body ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, this.lifetime.signal]),
       });
 
 
@@ -369,9 +366,9 @@ export class HttpRemotePeer extends AbstractPeer {
       }
 
       return await response.json();
-    } catch (error: any) {
-
-      if (error.name === 'AbortError') {
+    } catch (error) {
+      if (this.lifetime.signal.aborted) throw NetronErrors.connectionClosed('http', 'HTTP peer closed');
+      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
         throw new TitanError({
           code: ErrorCode.REQUEST_TIMEOUT,
           message: `Request timeout after ${this.defaultOptions.timeout}ms`,
@@ -516,7 +513,7 @@ export class HttpRemotePeer extends AbstractPeer {
       });
 
       this.logger.debug(
-        { service, method, cacheKey, ttl: cacheHints.maxAge, tags: cacheHints.tags },
+        { service, method, ttl: cacheHints.maxAge },
         'Cached response based on server hints'
       );
     }
@@ -580,12 +577,20 @@ export class HttpRemotePeer extends AbstractPeer {
   /**
    * Close the peer connection
    */
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    this.closing ??= this.closeConnection();
+    return this.closing;
+  }
+
+  private async closeConnection(): Promise<void> {
     this.logger.debug('Closing HTTP Remote peer connection');
+    this.lifetime.abort();
+    this.disposeDefinitionCache();
 
     // Clear caches
     this.interfaces.clear();
     this.services.clear();
+    await this.fluentClient?.close();
 
     // Close the underlying connection
     if (this.connection && typeof this.connection.close === 'function') {
@@ -599,8 +604,7 @@ export class HttpRemotePeer extends AbstractPeer {
    * Check if peer is connected
    */
   get isConnected(): boolean {
-    // HTTP connections are considered "connected" as long as the peer exists
-    return true;
+    return !this.lifetime.signal.aborted;
   }
 
   /**
@@ -638,6 +642,7 @@ export class HttpRemotePeer extends AbstractPeer {
    * @override
    */
   override async queryInterface<TService = any>(qualifiedName: string): Promise<TService> {
+    if (!this.isConnected) throw NetronErrors.connectionClosed('http', 'HTTP peer closed');
     // Check if interface already exists in cache (for reference counting)
     let iInfo = this.interfaces.get(qualifiedName);
     if (iInfo !== undefined) {
@@ -686,6 +691,7 @@ export class HttpRemotePeer extends AbstractPeer {
    * ```
    */
   async queryFluentInterface<TService = any>(qualifiedName: string): Promise<FluentInterface<TService>> {
+    if (!this.isConnected) throw NetronErrors.connectionClosed('http', 'HTTP peer closed');
     // Check if interface already exists in cache (for reference counting)
     let iInfo = this.interfaces.get(qualifiedName);
     if (iInfo !== undefined) {
@@ -723,8 +729,8 @@ export class HttpRemotePeer extends AbstractPeer {
    * Get or create HTTP transport client for this peer
    */
   private getOrCreateHttpClient(): HttpTransportClient {
-    // Create a new HttpTransportClient with the base URL
-    return new HttpTransportClient(this.baseUrl);
+    this.fluentClient ??= new HttpTransportClient(this.baseUrl, undefined, this.defaultOptions);
+    return this.fluentClient;
   }
 
   /**

@@ -196,6 +196,9 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
    * Send HTTP request
    */
   private async sendHttpRequest<T>(method: string, path: string, body?: any): Promise<T> {
+    if (this._state !== ConnectionState.CONNECTED) {
+      throw NetronErrors.connectionClosed('http', 'Connection is not established');
+    }
     const fullPath = this.buildPath(path);
     const url = `${this.baseUrl}${fullPath}`;
     const headers: Record<string, string> = {
@@ -357,7 +360,8 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
   /**
    * Query interface (for Netron compatibility)
    */
-  async queryInterface(serviceName: string): Promise<any> {
+  async queryInterface<TService = Record<string, (...args: unknown[]) => Promise<unknown>>>(serviceName: string): Promise<TService> {
+    if (this._state !== ConnectionState.CONNECTED) throw NetronErrors.connectionClosed('http', 'Connection is not established');
     const definition = this.services.get(serviceName);
     if (!definition) {
       // Create a minimal definition if we don't have one
@@ -374,20 +378,20 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
         peerId: this.id,
       };
 
-      return this.createServiceProxy(minimalDef);
+      return this.createServiceProxy(minimalDef) as TService;
     }
 
-    return this.createServiceProxy(definition);
+    return this.createServiceProxy(definition) as TService;
   }
 
   /**
    * Create service proxy
    */
-  private createServiceProxy(definition: Definition): any {
+  private createServiceProxy(definition: Definition): object {
     return new Proxy(
       {},
       {
-        get: (target: any, prop: string | symbol) => {
+        get: (_target, prop: string | symbol) => {
           // Ignore Symbol properties (like Symbol.toStringTag, Symbol.iterator, etc.)
           if (typeof prop === 'symbol') {
             return undefined;
@@ -404,11 +408,11 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
           }
 
           // Create method proxy
-          return async (...args: any[]) => {
+          return async (...args: unknown[]) => {
             const request = createRequestMessage(
               definition.meta.name,
               prop,
-              args[0] ?? {} // Netron uses single argument, default to empty object
+              args
             );
 
             const response = await this.sendRequestMessage(request);

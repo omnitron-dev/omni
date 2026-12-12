@@ -16,7 +16,7 @@ import {
   type HttpRequestContext,
   type HttpRequestHints,
 } from './types.js';
-import { TitanError } from '../../../errors/index.js';
+import { NetronErrors, TitanError } from '../../../errors/index.js';
 import { parseHttpError } from '../../../errors/transport.js';
 import { ErrorCode, getErrorName } from '../../../errors/codes.js';
 
@@ -24,6 +24,7 @@ import { ErrorCode, getErrorName } from '../../../errors/codes.js';
  * HTTP Transport Client implementation
  */
 export class HttpTransportClient {
+  private readonly lifetime = new AbortController();
   private connection?: HttpConnection;
   private peer?: HttpRemotePeer;
 
@@ -67,12 +68,13 @@ export class HttpTransportClient {
    * Initialize the client
    */
   async initialize(): Promise<void> {
+    if (this.lifetime.signal.aborted) throw NetronErrors.connectionClosed('http', 'HTTP client closed');
     if (!this.connection) {
       this.connection = new HttpConnection(this.baseUrl, this.options);
 
       if (this.netron) {
-        this.peer = new HttpRemotePeer(this.connection, this.netron, this.baseUrl, this.options as any);
-        await this.peer.init(true, this.options as any);
+        this.peer = new HttpRemotePeer(this.connection, this.netron, this.baseUrl, this.options);
+        await this.peer.init(true, this.options);
       }
     }
   }
@@ -89,24 +91,20 @@ export class HttpTransportClient {
       hints?: HttpRequestHints;
     }
   ): Promise<any> {
+    if (this.lifetime.signal.aborted) throw NetronErrors.connectionClosed('http', 'HTTP client closed');
     const direct = Boolean(options?.context || (options?.hints && Object.keys(options.hints).length));
     if (!direct) await this.initialize();
 
     // Use peer if available for full Netron compatibility (unless request options require the direct path)
     if (this.peer && !direct) {
-      // Get service definition
-      const serviceDef = await this.peer.queryInterface(service);
-      if (serviceDef && typeof (serviceDef as any)[method] === 'function') {
-        return (serviceDef as any)[method](args[0]); // Netron uses single argument
-      }
+      return this.peer.call(service, method, args);
     }
 
     // Fallback to direct connection (unless request options require the direct path)
     if (this.connection && !direct) {
       const serviceProxy = await this.connection.queryInterface(service);
-      if (serviceProxy && typeof serviceProxy[method] === 'function') {
-        return serviceProxy[method](args[0]);
-      }
+      const invoke = serviceProxy[method];
+      if (typeof invoke === 'function') return invoke(...args);
     }
 
     // Direct HTTP request path - supports hints, context, and all HTTP features
@@ -142,7 +140,7 @@ export class HttpTransportClient {
           ...this.options?.headers,
         },
         body: JSON.stringify(message),
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, this.lifetime.signal]),
       });
 
 
@@ -160,6 +158,7 @@ export class HttpTransportClient {
 
       return await response.json();
     } catch (error: unknown) {
+      if (this.lifetime.signal.aborted) throw NetronErrors.connectionClosed('http', 'HTTP client closed');
       if (error instanceof TitanError) throw error;
 
       if (error instanceof Error && error.name === 'AbortError') {
@@ -190,6 +189,7 @@ export class HttpTransportClient {
    * Close the client connection
    */
   async close(): Promise<void> {
+    this.lifetime.abort();
     if (this.peer) {
       await this.peer.close();
     }
@@ -204,7 +204,7 @@ export class HttpTransportClient {
   getMetrics(): any {
     return {
       baseUrl: this.baseUrl,
-      connected: !!this.connection,
+      connected: !!this.connection && !this.lifetime.signal.aborted,
       hasPeer: !!this.peer,
       connectionMetrics: this.connection?.getMetrics(),
     };

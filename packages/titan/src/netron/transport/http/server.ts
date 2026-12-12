@@ -304,8 +304,8 @@ export class HttpServer extends EventEmitter implements ITransportServer {
   private status: string = 'offline';
   private startTime: number = Date.now();
 
-  // Middleware
-  private globalPipeline: MiddlewarePipeline;
+  /** Shared registration point for application middleware on single and batch RPCs. */
+  readonly globalPipeline: MiddlewarePipeline;
   private httpSecurityInstalled = false;
   private builtinAuthenticateOrigin?: ReturnType<typeof createOriginMiddleware>;
   private middlewareAdapter?: HttpMiddlewareAdapter;

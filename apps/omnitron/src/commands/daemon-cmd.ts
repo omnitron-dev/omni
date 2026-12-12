@@ -125,86 +125,55 @@ export async function daemonStart(options: { foreground?: boolean; config?: stri
   await client.disconnect();
 }
 
+async function forceStop(manager: PidManager, pid: number, identity: string, socket: string): Promise<void> {
+  manager.signal(pid, identity, 'SIGKILL');
+  if (!await manager.awaitExit(pid, 5_000, socket)) {
+    throw Error(`Daemon PID ${pid} did not exit after SIGKILL. Kept its PID record and socket`);
+  }
+}
+
 export async function daemonStop(): Promise<void> {
   const client = createDaemonClient(instanceLifecycleSocket());
-
-  if (!(await client.isReachable())) {
-    // Socket not responding — try PID-based cleanup as fallback
-    const dc = DEFAULT_DAEMON_CONFIG;
-    const pidFile = expandPath(dc.pidFile);
-    const socketPath = expandPath(dc.socketPath);
-    const pidManager = new PidManager(pidFile);
-    const pid = pidManager.getPid();
-
-    if (pid) {
-      log.info(`Socket unreachable but daemon alive (PID: ${pid}), sending SIGTERM...`);
-      try {
-        process.kill(pid, 'SIGTERM');
-        await new Promise((r) => setTimeout(r, 3000));
-        if (pidManager.getPid() !== pid) {
-          if (pidManager.readPid() === pid) pidManager.remove();
-          log.success('Daemon stopped via SIGTERM');
-        } else {
-          process.kill(pid, 'SIGKILL');
-          pidManager.remove();
-          log.success(`Daemon force-killed (PID: ${pid})`);
-        }
-      } catch {
-        pidManager.cleanupStale(socketPath);
-        log.warn('Daemon process already dead — cleaned up stale state');
-      }
-    } else {
-      pidManager.cleanupStale(socketPath);
-      log.warn('Daemon is not running');
-    }
-
-    await client.disconnect();
-    return;
-  }
-
   const dc = DEFAULT_DAEMON_CONFIG;
-  const pidFile = expandPath(dc.pidFile);
-  const pidManager = new PidManager(pidFile);
+  const pidManager = new PidManager(expandPath(dc.pidFile));
+  const socket = expandPath(dc.socketPath);
   const pid = pidManager.getPid();
-
-  if (pid && (await client.ping()).pid !== pid) {
-    await client.disconnect();
-    throw Error('The selected instance socket and PID file identify different processes');
-  }
-  const s = createProgress();
-  s.start('Stopping Omnitron daemon...');
-
+  let identity: string | undefined;
+  let observed: number;
+  const progress = createProgress();
   try {
-    await client.shutdown({ force: false });
-  } catch {
-    // Connection may close before response — expected during shutdown
-  }
-
-  await client.disconnect();
-
-  // Wait for process to actually exit (up to 20s — graceful shutdown needs time for parallel infra teardown)
-  if (pid) {
-    const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline && PidManager.isProcessAlive(pid)) {
-      await new Promise((r) => setTimeout(r, 200));
+    if (!await client.isReachable()) {
+      if (!pid) {
+        pidManager.cleanupStale(socket);
+        log.warn('Daemon is not running');
+        return;
+      }
+      identity = pidManager.signalIdentity(pid);
+      pidManager.signal(pid, identity, 'SIGTERM');
+      if (await pidManager.awaitExit(pid, 3_000, socket)) {
+        log.success('Daemon stopped via SIGTERM');
+        return;
+      }
+      await forceStop(pidManager, pid, identity, socket);
+      log.success(`Daemon force-killed (PID: ${pid})`);
+      return;
     }
-
-    // Re-validate rather than trusting the number captured twenty seconds
-    // ago. Those twenty seconds are exactly the window in which the daemon
-    // exits and the OS hands its pid to whatever starts next — and this
-    // branch runs only when the daemon has NOT exited on its own, which is
-    // when the file is most likely to be out of date.
-    if (pidManager.getPid() === pid) {
-      process.kill(pid, 'SIGKILL');
-      s.stop(`Daemon force-killed (PID: ${pid})`);
-    } else {
-      s.stop('Daemon stopped');
+    observed = (await client.ping()).pid;
+    if (!Number.isSafeInteger(observed) || observed < 2) throw Error('Daemon did not identify its process');
+    if (pid && pid !== observed) throw Error('The selected instance socket and PID file identify different processes');
+    // A legacy PID record still permits a graceful RPC shutdown.
+    if (pid) {
+      try { identity = pidManager.signalIdentity(pid); } catch { /* no permission to escalate */ }
     }
-  } else {
-    s.stop('Daemon stopped');
+    progress.start('Stopping Omnitron daemon...');
+    try { await client.shutdown({ force: false }); }
+    catch { /* Shutdown can close the transport. Verify exit below. */ }
+  } finally { await client.disconnect(); }
+  if (!await pidManager.awaitExit(observed, 20_000, socket)) {
+    if (!identity || !pid) throw Error('Daemon exit not confirmed and signal identity unavailable');
+    await forceStop(pidManager, pid, identity, socket);
   }
-
-  if (pid && pidManager.readPid() === pid) pidManager.remove();
+  progress.stop('Daemon stopped');
 }
 
 export async function daemonPing(): Promise<void> {
@@ -267,21 +236,6 @@ export async function daemonKill(): Promise<void> {
     return;
   }
 
-  try {
-    process.kill(rawPid, 'SIGKILL');
-    if (pidManager.readPid() !== rawPid) return;
-    pidManager.remove();
-    // Also clean up socket since SIGKILL prevents graceful cleanup
-    if (socketPath) {
-      try {
-        const fs = await import('node:fs');
-        fs.unlinkSync(socketPath);
-      } catch {
-        /* may not exist */
-      }
-    }
-    log.success(`Killed daemon (PID: ${rawPid})`);
-  } catch (err) {
-    log.error(`Failed to kill PID ${rawPid}: ${(err as Error).message}`);
-  }
+  await forceStop(pidManager, rawPid, pidManager.signalIdentity(rawPid), socketPath);
+  log.success(`Killed daemon (PID: ${rawPid})`);
 }

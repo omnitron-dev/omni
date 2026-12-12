@@ -17,12 +17,19 @@
  * These tests are about `PidManager`, which is where the rule lives. The two
  * callers now both ask it.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { PidManager } from '../../src/daemon/pid-manager.js';
+
+import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
+
+vi.mock('@omnitron-dev/common/process-identity', async (original) => ({
+  ...await original<typeof import('@omnitron-dev/common/process-identity')>(),
+  readProcessLifetime: vi.fn(),
+}));
 
 const made: string[] = [];
 function pidFileWith(content: string): string {
@@ -34,6 +41,7 @@ function pidFileWith(content: string): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const d of made.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
@@ -92,38 +100,62 @@ describe('PidManager tells "alive" from "ours"', () => {
   });
 });
 
-/**
- * Comments are stripped before any of these look at the source. The prose
- * explaining WHY each guard is `getPid()` contains the string `getPid()`, so
- * an assertion over raw text passes on the explanation alone — which is how a
- * test in this repo once certified a fix that had been reverted.
- */
-function codeOf(relUrl: string, fnName: string): string {
-  const src = fs.readFileSync(new URL(relUrl, import.meta.url), 'utf8');
-  const bare = src
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/(^|[^:])\/\/[^\n]*/g, (_m, p1: string) => p1);
-  const fn = bare.slice(bare.indexOf(`export async function ${fnName}`));
-  const next = fn.indexOf('\nexport ');
-  return next === -1 ? fn : fn.slice(0, next);
-}
+describe('positive identification for signal delivery', () => {
+  const pid = 4194305;
+  const born = 'd742bbf4-4a05-4d4a-9b91-5a921131629a:100';
+  function target() {
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const file = pidFileWith(`${pid}\n/opt/runtime/daemon.js\n`);
+    const match = vi.spyOn(PidManager, 'processArgvMatches').mockReturnValue(true);
+    vi.mocked(readProcessLifetime).mockReturnValue({ state: 'alive', identity: born });
+    return { file, manager: new PidManager(file), kill, match };
+  }
 
-describe('the kill paths ask PidManager rather than the number', () => {
-  it('daemonKill validates identity before SIGKILL', () => {
-    const body = codeOf('../../src/commands/daemon-cmd.ts', 'daemonKill');
-
-    // The guard before the kill must be the identity one, not liveness.
-    const killAt = body.indexOf("process.kill(rawPid, 'SIGKILL')");
-    expect(killAt).toBeGreaterThan(0);
-    expect(body.slice(0, killAt)).toContain('pidManager.getPid()');
+  it.each(['1', '0', '-1', '+42', '12xyz', '2147483648'])('rejects unsafe PID %s', invalid => {
+    expect(new PidManager(pidFileWith(invalid)).readPid()).toBeNull();
   });
 
-  it('daemonStop re-validates before escalating to SIGKILL', () => {
-    const body = codeOf('../../src/commands/daemon-cmd.ts', 'daemonStop');
+  it('only signals a matching process, including when a new one has the same command', () => {
+    const { manager, kill, match } = target();
+    const identity = manager.signalIdentity(pid);
+    manager.signal(pid, identity, 'SIGTERM');
+    expect(match).toHaveBeenCalledWith(pid, '/opt/runtime/daemon.js', true);
+    expect(kill).toHaveBeenCalledWith(pid, 'SIGTERM');
+    vi.mocked(readProcessLifetime).mockReturnValue({ state: 'alive', identity: born + '1' });
+    expect(() => manager.signal(pid, identity, 'SIGKILL')).toThrow('changed');
+    expect(kill).toHaveBeenCalledTimes(1);
+  });
 
-    const killAt = body.lastIndexOf("process.kill(pid, 'SIGKILL')");
-    expect(killAt).toBeGreaterThan(0);
-    // The check immediately above it compares against the CURRENT answer.
-    expect(body.slice(Math.max(0, killAt - 200), killAt)).toContain('pidManager.getPid() === pid');
+  it('refuses unobservable identity, changed markers and unsigned legacy records', () => {
+    const { file, manager, kill, match } = target();
+    vi.mocked(readProcessLifetime).mockReturnValueOnce({ state: 'unknown' });
+    expect(() => manager.signal(pid, born, 'SIGKILL')).toThrow('verify');
+    fs.writeFileSync(file, '4194306\n/opt/runtime/daemon.js');
+    expect(() => manager.signal(pid, born, 'SIGKILL')).toThrow('verify');
+    match.mockRestore();
+    fs.writeFileSync(file, String(pid));
+    expect(() => manager.signal(pid, born, 'SIGKILL')).toThrow('verify');
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  it('retains the PID record on EPERM, delayed exit or replacement', async () => {
+    const { file, manager, kill } = target();
+    kill.mockImplementationOnce(() => { throw Object.assign(Error('EPERM'), { code: 'EPERM' }); });
+    expect(() => manager.signal(pid, born, 'SIGTERM')).toThrow('EPERM');
+    const alive = vi.spyOn(PidManager, 'isProcessAlive').mockReturnValue(true);
+    expect(await manager.awaitExit(pid, 0, '')).toBe(false);
+    expect(manager.readPid()).toBe(pid);
+    fs.writeFileSync(file, '4194306\n/new/unit');
+    alive.mockReturnValue(false);
+    expect(await manager.awaitExit(pid, 0, '')).toBe(true);
+    expect(manager.readPid()).toBe(4194306);
+  });
+
+  it('refuses to unlink a regular file at the old socket path', () => {
+    const { manager } = target();
+    vi.spyOn(PidManager, 'isProcessAlive').mockReturnValue(false);
+    const foreign = pidFileWith('other');
+    expect(() => manager.cleanupStale(foreign)).toThrow('unverified');
+    expect(fs.readFileSync(foreign, 'utf8')).toBe('other');
   });
 });

@@ -26,6 +26,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { readProcessLifetime, compareProcessLifetimes } from '@omnitron-dev/common/process-identity';
 import { isProcessAlive } from '@omnitron-dev/titan/utils';
 
 export class PidManager {
@@ -60,7 +61,7 @@ export class PidManager {
   getPid(): number | null {
     const pid = this.readPid();
     if (pid === null) return null;
-    return this.isRunning() ? pid : null;
+    return this.isRunning() && this.readPid() === pid ? pid : null;
   }
 
   /**
@@ -70,12 +71,10 @@ export class PidManager {
   readPid(): number | null {
     try {
       const raw = fs.readFileSync(this.pidFile, 'utf-8').trim();
-      // Backward-compat: legacy pidfiles contain only the pid; the
-      // T#56 format is `<pid>\n<signature>`. Either way `parseInt`
-      // on the first non-empty line returns the right thing.
       const firstLine = raw.split('\n')[0]?.trim() ?? '';
-      const pid = parseInt(firstLine, 10);
-      return isNaN(pid) ? null : pid;
+      if (!/^[1-9]\d*$/.test(firstLine)) return null;
+      const pid = Number(firstLine);
+      return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : null;
     } catch {
       return null;
     }
@@ -158,19 +157,22 @@ export class PidManager {
     // T#56: treat both "no process alive" and "different process is
     // alive at this pid" as stale. The old logic only handled the
     // dead-process case, so a recycled pid sat in the file forever.
-    if (this.isRunning()) return false;
+    if (this.isRunning() || this.readPid() !== rawPid) return false;
 
-    // Stale — clean up.
-    this.remove();
-
+    // Keep the marker until its socket is retired so a new daemon cannot
+    // acquire an empty slot and bind a replacement that we then unlink.
     if (socketPath) {
-      try {
+      const file = fs.lstatSync(socketPath, { throwIfNoEntry: false });
+      if (file) {
+        if (!file.isSocket() || (process.getuid && file.uid !== process.getuid())) {
+          throw Error('Refusing to remove an unverified daemon socket');
+        }
+        if (this.readPid() !== rawPid) return false;
         fs.unlinkSync(socketPath);
-      } catch {
-        // Socket may not exist
       }
     }
-
+    if (this.readPid() !== rawPid) return false;
+    this.remove();
     return true;
   }
 
@@ -209,8 +211,8 @@ export class PidManager {
    * "unknown → assume same" fallback preserves the legacy behaviour
    * for platforms where we can't introspect the live process.
    */
-  static processArgvMatches(pid: number, expectedSignature: string): boolean {
-    if (!expectedSignature) return true;
+  static processArgvMatches(pid: number, expectedSignature: string, strict = false): boolean {
+    if (!expectedSignature) return !strict;
 
     // Linux: /proc/<pid>/cmdline is null-separated argv.
     if (process.platform === 'linux') {
@@ -219,7 +221,7 @@ export class PidManager {
         const argv = buf.toString('utf-8').split('\0').filter(Boolean);
         return argv.includes(expectedSignature);
       } catch {
-        return true; // unknown — assume the same daemon
+        return !strict;
       }
     }
 
@@ -227,21 +229,46 @@ export class PidManager {
     // line; bounded output, ms-scale, safe to call in this rare path.
     if (process.platform === 'darwin' || process.platform.includes('bsd')) {
       try {
-        const res = spawnSync('ps', ['-p', String(pid), '-o', 'args='], {
+        const res = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'args='], {
           encoding: 'utf-8',
           timeout: 2_000,
         });
         if (res.status === 0 && typeof res.stdout === 'string') {
-          return res.stdout.includes(expectedSignature);
+          return (' ' + res.stdout.trim() + ' ').includes(' ' + expectedSignature + ' ');
         }
       } catch {
         /* fall through */
       }
-      return true;
+      return !strict;
     }
+    return !strict;
+  }
 
-    // Windows / other — no portable cheap check; preserve legacy
-    // pid-only semantics.
+  /** Liveness can block a duplicate start. A signal needs positive identity. */
+  signalIdentity(pid: number): string {
+    const lifetime = readProcessLifetime(pid);
+    if (pid === process.pid || lifetime.state !== 'alive' || this.readPid() !== pid
+      || !PidManager.processArgvMatches(pid, this.readSignature() ?? '', true) || this.readPid() !== pid) {
+      throw Error('Cannot verify the daemon process and its PID record');
+    }
+    return lifetime.identity;
+  }
+
+  signal(pid: number, expected: string, signal: 'SIGTERM' | 'SIGKILL'): void {
+    if (compareProcessLifetimes(expected, this.signalIdentity(pid)) !== 'same') {
+      throw Error('Daemon process changed, refusing to signal its replacement');
+    }
+    process.kill(pid, signal);
+  }
+
+  /** A successful signal and a confirmed exit are distinct outcomes. */
+  async awaitExit(pid: number, timeoutMs: number, socketPath: string): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (PidManager.isProcessAlive(pid)) {
+      if (Date.now() >= deadline) return false;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (this.readPid() === pid) this.cleanupStale(socketPath);
     return true;
   }
 }

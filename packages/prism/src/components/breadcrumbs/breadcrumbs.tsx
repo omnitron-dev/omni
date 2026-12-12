@@ -44,7 +44,7 @@ export interface MoreLinksProps extends React.ComponentProps<'ul'> {
 /** Slot props for customizing sub-components. */
 export interface BreadcrumbsSlotProps {
   breadcrumbs?: Partial<MuiBreadcrumbsProps>;
-  heading?: React.ComponentProps<'h6'>;
+  heading?: React.ComponentProps<'h1'>;
   content?: React.ComponentProps<'div'>;
   container?: React.ComponentProps<'div'>;
   moreLinks?: Omit<MoreLinksProps, 'links'>;
@@ -95,27 +95,31 @@ const BreadcrumbsRoot = styled('div')(({ theme }) => ({
   gap: theme.spacing(2),
 }));
 
-const BreadcrumbsHeading = styled('h6')(({ theme }) => ({
+const BreadcrumbsHeading = styled('h1')(({ theme }) => ({
   ...theme.typography.h4,
   margin: 0,
   padding: 0,
-  display: 'inline-flex',
+  minWidth: 0,
+  overflowWrap: 'anywhere',
+  [theme.breakpoints.down('sm')]: theme.typography.h5,
 }));
 
 const BreadcrumbsContainer = styled('div')(({ theme }) => ({
   display: 'flex',
   flexWrap: 'wrap',
   gap: theme.spacing(2),
-  alignItems: 'flex-start',
-  justifyContent: 'flex-end',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  '& > *': { minWidth: 0, maxWidth: '100%' },
 }));
 
 const BreadcrumbsContent = styled('div')(({ theme }) => ({
   minWidth: 0,
   display: 'flex',
   flex: '1 1 auto',
-  gap: theme.spacing(2),
+  gap: theme.spacing(1),
   flexDirection: 'column',
+  '& .MuiBreadcrumbs-li': { minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere' },
 }));
 
 const BreadcrumbsSeparator = styled('span')(({ theme }) => ({
@@ -217,7 +221,8 @@ function BackLink({
           '& .PrismBackLinkIcon': {
             verticalAlign: 'inherit',
             transform: 'translateY(-1px)',
-            ml: { xs: '-14px', md: '-18px' },
+            marginInlineEnd: theme.spacing(1),
+            flexShrink: 0,
             transition: theme.transitions.create('opacity', {
               duration: theme.transitions.duration.shorter,
             }),
@@ -256,7 +261,7 @@ function BreadcrumbLink({
     const linkProps = linkComponent ? { component: linkComponent, to: href } : { href };
 
     return (
-      <Link color="inherit" sx={{ display: 'inline-flex' }} {...linkProps}>
+      <Link color="inherit" sx={{ display: 'inline-flex', maxWidth: '100%' }} {...linkProps}>
         {content}
       </Link>
     );
@@ -348,8 +353,14 @@ export function Breadcrumbs({
   linkComponent,
   ...other
 }: BreadcrumbsProps): ReactNode {
+  // When the page title is also the inert final label, render it once.
+  // Use the original indices so its parent remains a navigable ancestor.
+  const last = links.at(-1);
+  const titleIsCurrent = !!heading && heading === last?.name && !last.icon
+    && !activeLast && !slots.breadcrumbs;
+  const trail = titleIsCurrent ? links.slice(0, -1) : links;
   const renderHeading = () => (
-    <BreadcrumbsHeading {...slotProps?.heading}>
+    <BreadcrumbsHeading aria-current={titleIsCurrent ? 'page' : undefined} {...slotProps?.heading}>
       {backHref ? <BackLink href={backHref} label={heading} linkComponent={linkComponent} /> : heading}
     </BreadcrumbsHeading>
   );
@@ -357,7 +368,7 @@ export function Breadcrumbs({
   const renderLinks = () =>
     slots?.breadcrumbs ?? (
       <MuiBreadcrumbs separator={<BreadcrumbsSeparator />} {...slotProps?.breadcrumbs}>
-        {links.map((link, index) => (
+        {trail.map((link, index) => (
           <BreadcrumbLink
             key={`${link.href ?? link.name ?? ''}-${index}`}
             icon={link.icon}
@@ -378,7 +389,7 @@ export function Breadcrumbs({
       <BreadcrumbsContainer {...slotProps?.container}>
         <BreadcrumbsContent {...slotProps?.content}>
           {(heading || backHref) && renderHeading()}
-          {(!!links.length || slots?.breadcrumbs) && renderLinks()}
+          {(!!trail.length || slots?.breadcrumbs) && renderLinks()}
         </BreadcrumbsContent>
         {action}
       </BreadcrumbsContainer>

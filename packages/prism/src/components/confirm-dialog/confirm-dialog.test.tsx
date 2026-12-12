@@ -113,6 +113,18 @@ describe('ConfirmDialog', () => {
 });
 
 describe('DeleteDialog', () => {
+  it('accepts a complete translation without inserting the default question', () => {
+    render(
+      <DeleteDialog open onClose={() => {}} onConfirm={() => {}} itemName="Alpha"
+        title="Удалить «Alpha»?" content="Это действие необратимо."
+        confirmLabel="Удалить" cancelLabel="Отмена" />,
+    );
+    expect(screen.getByRole('dialog')).toHaveAccessibleName('Удалить «Alpha»?');
+    expect(screen.getByRole('button', { name: 'Удалить' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Отмена' })).toBeEnabled();
+    expect(screen.getByText('Это действие необратимо.')).toBeVisible();
+  });
+
   it('names the item in the title and defaults to a destructive confirm', () => {
     render(<DeleteDialog open itemName="Project Alpha" onClose={() => {}} onConfirm={() => {}} />);
 

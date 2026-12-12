@@ -22,9 +22,18 @@ describe('Breadcrumbs', () => {
       />
     );
 
-    expect(screen.getByRole('heading', { name: 'Orders' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Orders', level: 1 })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getAllByText('Orders')).toHaveLength(1);
     expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/');
     expect(screen.getByRole('link', { name: 'Commerce' })).toHaveAttribute('href', '/commerce');
+  });
+
+  it('omits empty navigation but preserves explicitly linked final entries', () => {
+    const { rerender } = render(<Breadcrumbs heading="Library" links={[{ name: 'Library' }]} />);
+    expect(screen.queryByRole('navigation')).not.toBeInTheDocument();
+    rerender(<Breadcrumbs heading="Library" activeLast links={[{ name: 'Library', href: '/library' }]} />);
+    expect(screen.getByRole('link', { name: 'Library' })).toHaveAttribute('href', '/library');
+    expect(screen.getByRole('heading')).not.toHaveAttribute('aria-current');
   });
 
   it('leaves the last crumb inert by default', () => {

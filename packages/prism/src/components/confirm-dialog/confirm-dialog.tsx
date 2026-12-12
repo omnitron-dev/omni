@@ -171,7 +171,7 @@ export function ConfirmDialog({
 // DELETE DIALOG
 // =============================================================================
 
-export interface DeleteDialogProps extends Omit<ConfirmDialogProps, 'title' | 'confirmLabel' | 'confirmColor'> {
+export interface DeleteDialogProps extends Omit<ConfirmDialogProps, 'confirmColor'> {
   /** Name of the item being deleted */
   itemName?: string;
 }
@@ -189,14 +189,14 @@ export interface DeleteDialogProps extends Omit<ConfirmDialogProps, 'title' | 'c
  * />
  * ```
  */
-export function DeleteDialog({ itemName, content, ...props }: DeleteDialogProps): ReactNode {
+export function DeleteDialog({ itemName, title, content, confirmLabel, ...props }: DeleteDialogProps): ReactNode {
   return (
     <ConfirmDialog
-      title={itemName ? `Delete "${itemName}"?` : 'Delete item?'}
-      content={content ?? 'This action cannot be undone. Are you sure you want to proceed?'}
-      confirmLabel="Delete"
-      confirmColor="error"
       {...props}
+      title={title ?? (itemName ? `Delete "${itemName}"?` : 'Delete item?')}
+      content={content ?? 'This action cannot be undone. Are you sure you want to proceed?'}
+      confirmLabel={confirmLabel ?? 'Delete'}
+      confirmColor="error"
     />
   );
 }

@@ -61,7 +61,7 @@ positioned badge does not reserve tab width. Use scrollable tabs for long labels
 and preserve keyboard access to every tab instead of clipping the tab strip.
 
 The installed MUI 9.5.0 scroll owner is corrected by
-`patches/mui-material@9.5.0.patch`, declared in `pnpm-workspace.yaml` and the lock.
+`patches/mui-material@9.6.0.patch`, declared in `pnpm-workspace.yaml` and the lock.
 It retains the animation cancellation handle, cancels old animation before a new
 animated or direct scroll, cancels when native focus has already revealed the
 new selection, and cleans up on unmount. Both MUI CommonJS and ESM entries are

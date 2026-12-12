@@ -48,7 +48,7 @@
     "@emotion/cache": "^11.14.0",
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.1",
-    "@mui/material": "^9.5.0",
+    "@mui/material": "^9.6.0",
     "@omnitron-dev/lumen-ast": "workspace:*",
     "@omnitron-dev/prism": "workspace:*",
     "clsx": "^2.1.1",

@@ -5,15 +5,15 @@
  *
  * Provides consistent spacing across all pages:
  * - PageContent: vertical stack with standardized gap
- * - PageContent.CardGrid: responsive grid for cards with equal height
+ * - CardGrid: responsive grid for cards with equal height
  *
  * @example
  * <PageContent>
  *   <Breadcrumbs ... />
- *   <PageContent.CardGrid columns={2}>
+ *   <CardGrid columns={2}>
  *     <Card>...</Card>
  *     <Card>...</Card>
- *   </PageContent.CardGrid>
+ *   </CardGrid>
  * </PageContent>
  *
  * @module components/page-content
@@ -30,7 +30,7 @@ import type { SxProps, Theme } from '@mui/material/styles';
 // =============================================================================
 
 /** Default spacing between top-level page sections (theme spacing units) */
-const PAGE_GAP = 3;
+const PAGE_GAP = { xs: 2, sm: 3 };
 
 /** Default spacing between grid items (theme spacing units) */
 const GRID_GAP = 3;
@@ -41,7 +41,7 @@ const GRID_GAP = 3;
 
 export interface PageContentProps {
   children: ReactNode;
-  /** Override gap between sections. Default: 3 (24px). */
+  /** Override the responsive section gap (2 on phones and 3 from sm). */
   gap?: number;
   /** Stretch to fill available height (for centered empty states). */
   fill?: boolean;
@@ -56,7 +56,7 @@ export interface PageContentProps {
  */
 export function PageContent({
   children,
-  gap = PAGE_GAP,
+  gap,
   fill,
   sx,
   ref,
@@ -65,8 +65,13 @@ export function PageContent({
   return (
     <Stack
       ref={ref}
-      spacing={gap}
-      sx={{ ...(fill && { flex: 1 }), ...sx as any }}
+      spacing={gap ?? PAGE_GAP}
+      useFlexGap
+      sx={[
+        { minWidth: 0 },
+        ...(fill ? [{ flex: 1, minHeight: 0 }] : []),
+        ...(Array.isArray(sx) ? sx : sx ? [sx] : []),
+      ]}
       {...rest}
     >
       {children}
@@ -109,7 +114,7 @@ export function CardGrid({ children, columns = 2, gap = GRID_GAP, sx }: CardGrid
     <Grid container spacing={gap} sx={sx}>
       {Children.map(children, (child) =>
         child != null ? (
-          <Grid size={size} sx={{ display: 'flex' }}>
+          <Grid size={size} sx={{ display: 'flex', minWidth: 0, '& > *': { flex: 1, minWidth: 0 } }}>
             {child}
           </Grid>
         ) : null,

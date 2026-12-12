@@ -16,7 +16,7 @@ import {
   useNodes,
   useNodesInitialized,
   useReactFlow,
-  useStore,
+  useViewportStore,
 } from '@xyflow/react';
 import Box from '@mui/material/Box';
 import { FitViewIcon as FitScreenIcon } from '../../icons/controls.js';
@@ -104,6 +104,8 @@ export function EdgeLabels({
   fitLabel,
   zoomInLabel,
   zoomOutLabel,
+  minZoom,
+  maxZoom,
 }: {
   store: EdgeLabelStore;
   gap: number;
@@ -111,14 +113,16 @@ export function EdgeLabels({
   fitLabel: string;
   zoomInLabel: string;
   zoomOutLabel: string;
+  minZoom: number;
+  maxZoom: number;
 }) {
   const anchors = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const [sizes, setSizes] = useState<ReadonlyMap<string, Size>>(new Map());
   const nodes = useNodes();
   const initialized = useNodesInitialized();
   const { fitBounds, zoomIn, zoomOut } = useReactFlow();
-  const atMinZoom = useStore((state) => state.transform[2] <= state.minZoom);
-  const atMaxZoom = useStore((state) => state.transform[2] >= state.maxZoom);
+  const atMinZoom = useViewportStore((state) => state.transform[2] <= minZoom);
+  const atMaxZoom = useViewportStore((state) => state.transform[2] >= maxZoom);
   const initialFit = useRef(false);
   const onSize = useCallback(
     (id: string, size: Size | undefined) =>

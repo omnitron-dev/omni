@@ -11,10 +11,9 @@ import {
   Handle,
   Position,
   MarkerType,
-  applyNodeChanges,
+  NodeChangeset,
   type Node,
   type NodeProps,
-  type NodeChange,
   type XYPosition,
 } from '@xyflow/react';
 import Box from '@mui/material/Box';
@@ -174,6 +173,7 @@ function KnowledgeEdge(props: EdgeProps) {
   );
 }
 const edgeTypes = { knowledge: KnowledgeEdge };
+const zoomLimits = { minZoom: 0.1, maxZoom: 2 };
 const nodeTypes = { knowledge: EntityNode };
 /** Deterministic initial grid, deliberately not a causal/topological ordering. Hosts may supply a layout algorithm. */
 function defaultLayout(p: KnowledgeProjection): Record<string, XYPosition> {
@@ -284,7 +284,8 @@ export function KnowledgeGraph({
     [onSelect, projection.total, visibleBudget]
   );
   const onNodesChange = useCallback(
-    (changes: NodeChange<GraphNode>[]) => {
+    (batch: NodeChangeset<GraphNode>) => {
+      const changes = batch.toArray();
       // Selection has one owner. React Flow emits user intents; controlled node
       // props are a projection of that selection, never a second feedback source.
       const selectedChange = [...changes].reverse().find((change) => change.type === 'select' && change.selected);
@@ -298,7 +299,10 @@ export function KnowledgeGraph({
           choose(undefined);
       }
       const geometry = changes.filter((change) => change.type !== 'remove' && change.type !== 'select');
-      if (geometry.length) setNodes((previous) => applyNodeChanges(geometry, previous));
+      if (geometry.length) {
+        const updates = new NodeChangeset<GraphNode>(geometry);
+        setNodes((previous) => updates.applyTo(previous));
+      }
     },
     [graph, choose]
   );
@@ -469,9 +473,8 @@ export function KnowledgeGraph({
                       deleteKeyCode={null}
                       edgesReconnectable={false}
                       fitView
-                      minZoom={0.1}
-                      maxZoom={2}
-                      colorMode={theme.palette.mode}
+                      {...zoomLimits}
+                      forceColorMode={theme.palette.mode}
                       ariaLabelConfig={{
                         'controls.zoomIn.ariaLabel': labels.zoomIn,
                         'controls.zoomOut.ariaLabel': labels.zoomOut,
@@ -481,6 +484,7 @@ export function KnowledgeGraph({
                     >
                       <Background gap={24} />
                       <EdgeLabels
+                        {...zoomLimits}
                         store={labelStore}
                         gap={edgeLabelGap}
                         maxWidth={edgeLabelMaxWidth}

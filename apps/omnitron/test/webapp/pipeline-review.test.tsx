@@ -31,7 +31,8 @@ const { definition, prepare, execute } = vi.hoisted(() => ({
 }));
 vi.mock('src/netron/client', () => ({
   pipelines: {
-    listPipelines: async () => [definition],
+    listPipelines: async () => ({ items: [{ id: definition.id, name: definition.name, revision: definition.revision, stepCount: 1 }], total: 1 }),
+    getPipeline: async () => definition,
     listRuns: async () => [],
     prepareRun: prepare,
     startRun: execute,

@@ -20,7 +20,25 @@ export interface PipelineWorkspace {
   stack?: string;
 }
 
+export interface PipelineCatalogQuery {
+  offset?: number;
+  limit?: number;
+  /** Exact match. Never treat a partial name as permission to run a graph. */
+  name?: string;
+}
+
+export type PipelineSummary = Omit<Pipeline, 'steps' | 'triggers' | 'conditionalUpdates'> & {
+  stepCount: number;
+  triggerCount: number;
+};
+
+export interface PipelineCatalogPage {
+  items: PipelineSummary[];
+  total: number;
+}
+
 export interface PipelineWorkspaceHistory extends PipelineWorkspace {
+  definitionsPage?: PipelineCatalogQuery;
   limit?: number;
   activityOnly?: boolean;
   /** Include this run in the bounded page only if its native admission belongs to the workspace. */

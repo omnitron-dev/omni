@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Kysely, SqliteDialect } from 'kysely';
 import { withDateBinding } from '../../src/database/sqlite-date-binding.js';
@@ -14,4 +15,15 @@ export function createPipelineTestDatabase(filename = ':memory:'): Kysely<Omnitr
     database.close();
     throw error;
   }
+}
+
+/** Enough source to exceed the default Netron frame before inventory projection. */
+export function largePipelineCatalog() {
+  const createdAt = new Date();
+  const body = 'x'.repeat(96 * 1024);
+  return Array.from({ length: 180 }, (_, i) => ({
+    id: randomUUID(), name: 'inventory-' + i, description: 'fixture', createdAt, updatedAt: createdAt,
+    steps: JSON.stringify([{ name: 'one', kind: 'xec', run: '//' + body, env: { MODE: 'private-test-env' } }]),
+    triggers: JSON.stringify([{ type: 'manual', config: { marker: 'private-test-trigger' } }]),
+  }));
 }

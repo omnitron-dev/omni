@@ -1,10 +1,40 @@
 import { test, expect, stubInventory } from './fixtures.mjs';
 
+test('pipeline inventory loads only the visible page and checks the chosen revision before opening', async ({ page, url }) => {
+  const requests = [], opened = [];
+  const summary = i => ({ id: 'item-' + i, name: 'Automation ' + i, stepCount: 1, triggerCount: 0, revision: 'a'.repeat(64) });
+  await stubInventory(page, {
+    'OmnitronPipelines.listPipelines': query => {
+      requests.push(query);
+      return { total: 26, items: Array.from({ length: Math.min(query.limit, 26 - query.offset) }, (_, n) => summary(query.offset + n)) };
+    },
+    'OmnitronPipelines.getPipeline': query => {
+      opened.push(query);
+      return { ...summary(25), revision: 'b'.repeat(64), steps: [{ name: 'private', run: 'never render a changed definition' }] };
+    },
+    'OmnitronPipelines.listRuns': [],
+  });
+  await page.goto(url + '/pipelines');
+  await expect(page.getByRole('tab', { name: 'Automations · 26' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Automation 0', exact: true })).toBeVisible();
+  expect(requests[0]).toEqual({ offset: 0, limit: 25 });
+  expect(opened).toEqual([]);
+  await page.getByRole('button', { name: /next page/i }).click();
+  const last = page.getByRole('button', { name: 'Automation 25', exact: true });
+  await expect(last).toBeVisible();
+  expect(requests.at(-1)).toEqual({ offset: 25, limit: 25 });
+  await expect(page.getByRole('button', { name: 'Automation 0', exact: true })).toHaveCount(0);
+  await last.click();
+  await expect(page.getByText(/This automation changed/)).toBeVisible();
+  expect(opened).toEqual([{ id: 'item-25' }]);
+  await expect(page.getByText('never render a changed definition')).toHaveCount(0);
+});
+
 for (const width of [1280, 360]) {
   test(`system pipeline definitions and run history report their own readings at ${width}px`, async ({ page, url }) => {
     let history = new Error('Run history offline');
     await stubInventory(page, {
-      'OmnitronPipelines.listPipelines': [], 'OmnitronPipelines.listRuns': () => history,
+      'OmnitronPipelines.listPipelines': { items: [], total: 0 }, 'OmnitronPipelines.listRuns': () => history,
     });
     await page.setViewportSize({ width, height: 840 });
     await page.goto(url + '/pipelines');

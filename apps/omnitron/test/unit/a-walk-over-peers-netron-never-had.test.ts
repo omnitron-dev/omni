@@ -94,7 +94,17 @@ const revision = 'a'.repeat(64);
 const reviewDigest = 'b'.repeat(64);
 function pipelineRpc(backend: any) {
   const list = backend.listPipelines;
-  if (list) backend.listPipelines = async () => (await list()).map((row: object) => ({ ...row, revision }));
+  if (list) {
+    backend.listPipelines = async ({ name }: { name?: string }) => {
+      const items = (await list()).filter((row: { name: string }) => name === undefined || row.name === name)
+        .map((row: object) => ({ ...row, revision }));
+      return { items, total: items.length };
+    };
+    backend.getPipeline = async (id: string) => {
+      const found = (await list()).find((row: { id: string }) => row.id === id);
+      return found ? { ...found, revision } : null;
+    };
+  }
   return new PipelineRpcService(backend, { validateSession: async () => null }, { record: async () => {} });
 }
 
@@ -238,7 +248,7 @@ describe('omnitron pipeline list', () => {
   it('lists what is there', async () => {
     await daemonWith(
       services.pipelines([
-        { id: 'p1', name: 'release', description: null, steps: [{ name: 'build', run: 'pnpm build' }], triggers: [], createdAt: '2026-09-23T00:00:00.000Z', updatedAt: '2026-09-23T00:00:00.000Z' },
+        { id: 'p1', name: 'release', description: null, stepCount: 1, triggerCount: 0, createdAt: '2026-09-23T00:00:00.000Z', updatedAt: '2026-09-23T00:00:00.000Z' },
       ]),
     );
 
@@ -274,13 +284,13 @@ describe('omnitron pipeline run', () => {
       expect(update).toHaveBeenCalledExactlyOnceWith('stable-id', definition, revision);
     } finally { await client.disconnect(); }
   });
-  it.each(['release', 'pipeline-id'])('resolves %s to the registered pipeline over Netron', async (name) => {
-    const { rpc, prepare, start } = pipelineRuns([{ id: 'pipeline-id', name: 'release' }]);
+  it.each(['release', '09c11fab-1560-4807-9012-0ae4653b7726'])('resolves %s to the registered pipeline over Netron', async (name) => {
+    const { rpc, prepare, start } = pipelineRuns([{ id: '09c11fab-1560-4807-9012-0ae4653b7726', name: 'release' }]);
     await daemonWith(rpc);
     await pipelineRunCommand(name);
     const runId = prepare.mock.calls[0]?.[0].runId;
     expect(runId).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
-    expect(prepare).toHaveBeenCalledExactlyOnceWith({ runId, id: 'pipeline-id', expectedRevision: revision }, 'omnitron-local');
+    expect(prepare).toHaveBeenCalledExactlyOnceWith({ runId, id: '09c11fab-1560-4807-9012-0ae4653b7726', expectedRevision: revision }, 'omnitron-local');
     expect(start).toHaveBeenCalledExactlyOnceWith({ runId, expectedDigest: reviewDigest }, 'omnitron-local');
     expect(process.exitCode).toBeUndefined();
     expect(said()).toContain(`Pipeline run ${runId}: running`);
@@ -298,11 +308,11 @@ describe('omnitron pipeline run', () => {
     expect(said()).toContain(error);
   });
   it('gives an exact id priority over another pipeline with that name', async () => {
-    const { rpc, prepare, start } = pipelineRuns([{ id: 'p1', name: 'release' }, { id: 'p2', name: 'p1' }]);
+    const { rpc, prepare, start } = pipelineRuns([{ id: '69464e56-8aaf-4fa2-a7f6-a7db2e99918a', name: 'release' }, { id: 'p2', name: '69464e56-8aaf-4fa2-a7f6-a7db2e99918a' }]);
     await daemonWith(rpc);
     const runId = '17a904d3-4d4f-4425-ab38-57c1dd10d8ec';
-    await pipelineRunCommand('p1', { runId, prepare: true });
-    expect(prepare).toHaveBeenCalledExactlyOnceWith({ runId, id: 'p1', expectedRevision: revision }, 'omnitron-local');
+    await pipelineRunCommand('69464e56-8aaf-4fa2-a7f6-a7db2e99918a', { runId, prepare: true });
+    expect(prepare).toHaveBeenCalledExactlyOnceWith({ runId, id: '69464e56-8aaf-4fa2-a7f6-a7db2e99918a', expectedRevision: revision }, 'omnitron-local');
     expect(start).not.toHaveBeenCalled();
     expect(said()).toContain(`Pipeline run ${runId}: awaiting-review`);
     expect(process.exitCode).toBeUndefined();

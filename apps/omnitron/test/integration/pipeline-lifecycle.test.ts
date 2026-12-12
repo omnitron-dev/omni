@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { largePipelineCatalog } from '../fixtures/pipeline-database.js';
 import { testExecution } from '../fixtures/execution.js';
 import { TEST_POSTGRES_URL } from '@omnitron-dev/testing/env';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -68,10 +69,41 @@ describe.skipIf(!postgres.ok)('durable Xec automation lifecycle', () => {
     expect((await service.listWorkspace({ project: 'alpha' })).runs.map(run => run.id).sort()).toEqual([first.id, older.id].sort());
     expect((await service.listWorkspace({ project: 'alpha', stack: 'qa' })).definitions.map(item => item.id)).toEqual([shared.id]);
     const beta = await service.listWorkspace({ project: 'beta', stack: 'test' });
+    const scoped = await service.listWorkspace({ project: 'beta', stack: 'test', definitionsPage: { limit: 1, offset: 1 } });
+    expect(scoped.definitionTotal).toBe(2);
+    expect(scoped.definitions).toEqual([beta.definitions[1]]);
+    expect(scoped.runs).toEqual(beta.runs);
     expect(beta.definitions.map(item => item.id).sort()).toEqual([updated.id, shared.id].sort());
     expect(beta.runs).toMatchObject([{ id: second.id, pipelineName: 'second delivery' }]);
     expect(beta.runs[0]).not.toHaveProperty('admission');
     expect((await service.listWorkspace({ project: 'beta' })).runs.map(run => run.id)).toEqual([second.id]);
+  });
+  it('pages a catalog larger than a Netron packet without transmitting scripts, environment or triggers', async () => {
+    const rows = largePipelineCatalog();
+    expect(rows.reduce((total, row) => total + Buffer.byteLength(row.steps), 0)).toBeGreaterThan(16 * 1024 * 1024);
+    await own.db.insertInto('pipelines').values(rows).execute();
+    try {
+      const page = await service.listPipelines({ limit: 100 });
+      expect(page.total).toBeGreaterThanOrEqual(rows.length);
+      expect(page.items).toHaveLength(100);
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(100_000);
+      expect(JSON.stringify(page)).not.toContain('private-test-');
+      const next = await service.listPipelines({ limit: 100, offset: 100 });
+      const ids = [...page.items, ...next.items].map(item => item.id);
+      expect(new Set(ids).size).toBe(page.total);
+      expect(ids.filter(id => rows.some(row => row.id === id))).toEqual(rows.map(row => row.id).sort().reverse());
+      const one = await service.listPipelines({ name: rows[0]!.name, limit: 2 });
+      const saved = await service.getPipeline(rows[0]!.id);
+      expect(one).toMatchObject({ total: 1, items: [{ id: rows[0]!.id, revision: saved!.revision, stepCount: 1, triggerCount: 1 }] });
+      expect(one.items[0]).not.toHaveProperty('steps');
+      expect(one.items[0]).not.toHaveProperty('triggers');
+      expect(saved!.steps).toEqual(JSON.parse(rows[0]!.steps));
+      expect(await service.listPipelines({ offset: page.total })).toEqual({ items: [], total: page.total });
+      for (const query of [{ offset: -1 }, { limit: 101 }, { limit: 1.5 }, { limit: 0 }, { name: ' ' }])
+        await expect(service.listPipelines(query)).rejects.toThrow();
+    } finally {
+      await own.db.deleteFrom('pipelines').where('id', 'in', rows.map(row => row.id)).execute();
+    }
   });
   it('claims one stable command through concurrent PostgreSQL transactions', async () => {
     const witness = join(dir, 'deduplicated.txt');

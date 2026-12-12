@@ -37,6 +37,8 @@ import type {
   PipelineRunSummary,
   PipelineWorkspace,
   PipelineWorkspaceHistory,
+  PipelineCatalogPage,
+  PipelineCatalogQuery,
   DeploymentPipelineActivity,
   PipelineBuildIssuer,
   PipelineReleaseExecution,
@@ -262,10 +264,29 @@ export class PipelineService {
     const row = await query.executeTakeFirst();
     return row ? this.mapPipeline(row) : null;
   }
-  async listPipelines(filter?: RawBuilder<boolean>): Promise<Pipeline[]> {
-    let query = this.db.selectFrom('pipelines').selectAll().orderBy('createdAt', 'desc');
+  async listPipelines(input: PipelineCatalogQuery = {}, filter?: RawBuilder<boolean>): Promise<PipelineCatalogPage> {
+    if (!input || typeof input !== 'object' || Array.isArray(input))
+      throw Error('Expected a pipeline catalog query');
+    const { offset = 0, limit = 25, name: exactName } = input;
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw Error('Use a nonnegative offset and a page size from 1 to 100');
+    if (exactName !== undefined && (typeof exactName !== 'string' || !exactName.trim() || exactName.length > 120))
+      throw Error('Use the exact pipeline name');
+    let query = this.db.selectFrom('pipelines');
     if (filter) query = query.where(filter);
-    return (await query.execute()).map(row => this.mapPipeline(row));
+    if (exactName !== undefined) query = query.where('name', '=', exactName);
+
+    // Keep commands, trigger configuration and environment values off inventory RPCs.
+    // Count with the same predicates and snapshot, without a window over every script.
+    const count = query.select(({ fn }) => fn.countAll<number>().as('total'));
+    const rows = await query.selectAll().select(count.as('catalogTotal'))
+      .orderBy('createdAt', 'desc').orderBy('id', 'desc').limit(limit).offset(offset).execute();
+    const total = rows.length ? Number(rows[0]!.catalogTotal) : offset ? Number((await count.executeTakeFirstOrThrow()).total) : 0;
+    const items = rows.map(({ catalogTotal: _total, ...row }) => {
+      const { id, revision, name, description, createdAt, updatedAt, steps, triggers } = this.mapPipeline(row);
+      return { id, revision, name, description, createdAt, updatedAt, stepCount: steps.length, triggerCount: triggers.length };
+    });
+    return { items, total };
   }
   private workspaceQueries(workspace: PipelineWorkspace) {
     if (typeof workspace?.project !== 'string' || !workspace.project ||
@@ -278,12 +299,12 @@ export class PipelineService {
     const filters = this.workspaceQueries(workspace);
     if (workspace.activityOnly === true) {
       if (workspace.activityRunId !== undefined) validateRunId(workspace.activityRunId);
-      return { definitions: [], runs: await this.listRuns(undefined, workspace.limit, { name: filters.name, runs: filters.activity }, workspace.activityRunId) };
+      return { definitions: [], definitionTotal: 0, runs: await this.listRuns(undefined, workspace.limit, { name: filters.name, runs: filters.activity }, workspace.activityRunId) };
     }
     const [definitions, runs] = await Promise.all([
-      this.listPipelines(filters.definitions), this.listRuns(undefined, workspace.limit, filters),
+      this.listPipelines(workspace.definitionsPage, filters.definitions), this.listRuns(undefined, workspace.limit, filters),
     ]);
-    return { definitions, runs };
+    return { definitions: definitions.items, definitionTotal: definitions.total, runs };
   }
   async deletePipeline(id: string): Promise<void> {
     if ([...this.activeRuns.values()].some((run) => run.pipelineId === id))

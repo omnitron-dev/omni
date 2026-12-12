@@ -29,3 +29,17 @@ it('routes administrative agent requests through the same reviewed admission and
   expect(service.resumeRun).toHaveBeenCalledWith({ runId: request.runId, expectedDigest: 'c'.repeat(64), params: request.params });
   expect(service.executePipeline).not.toHaveBeenCalled();
 });
+
+it('requests a bounded catalog and reads only the selected definition for review', async () => {
+  const service = { listPipelines: vi.fn(), getPipeline: vi.fn() };
+  const tools = createManagementTools({ service: async () => service } as never);
+  const query = { offset: 25, limit: 25 };
+  await tools.find(tool => tool.name === 'pipeline.list')!.handler(query);
+  expect(service.listPipelines).toHaveBeenCalledExactlyOnceWith(query);
+  expect(service.getPipeline).not.toHaveBeenCalled();
+  const read = tools.find(tool => tool.name === 'pipeline.get')!;
+  await expect(read.handler({})).rejects.toThrow('pipeline ID');
+  const id = 'a54ec357-56e8-4690-89ed-b24da7eaaefd';
+  await read.handler({ id });
+  expect(service.getPipeline).toHaveBeenCalledExactlyOnceWith({ id });
+});

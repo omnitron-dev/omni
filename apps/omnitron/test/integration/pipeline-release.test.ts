@@ -1,5 +1,5 @@
 import { testExecution } from '../fixtures/execution.js';
-import { createPipelineTestDatabase } from '../fixtures/pipeline-database.js';
+import { createPipelineTestDatabase, largePipelineCatalog } from '../fixtures/pipeline-database.js';
 import 'reflect-metadata';
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
@@ -663,6 +663,20 @@ it('recovers two independent projects through the same Titan/Netron/Xec path wit
     return peer.queryInterface<IOmnitronPipelinesService>('OmnitronPipelines');
   };
   let rpc = await connect();
+  const catalog = largePipelineCatalog();
+  expect(Buffer.byteLength(JSON.stringify(catalog))).toBeGreaterThan(16 * 1024 * 1024);
+  await a.db.insertInto('pipelines').values(catalog).execute();
+  const page = await rpc.listPipelines({ limit: 100 });
+  expect(page.total).toBe(catalog.length);
+  expect(page.items).toHaveLength(100);
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(100_000);
+  const rest = await rpc.listPipelines({ offset: 100, limit: 100 });
+  expect([...page.items, ...rest.items].map(row => row.id)).toEqual(catalog.map(row => row.id).sort().reverse());
+  const item = page.items[0]!;
+  expect(item).not.toHaveProperty('steps');
+  expect(item).not.toHaveProperty('triggers');
+  expect(await rpc.getPipeline({ id: item.id })).toMatchObject({ revision: item.revision, steps: [{ name: 'one' }] });
+  await a.db.deleteFrom('pipelines').where('id', 'in', catalog.map(row => row.id)).execute();
   const pa = await rpc.createPipeline({ ...a.definition, name: 'delivery-a' });
   const pb = await rpc.createPipeline({ ...b.definition, name: 'delivery-b' });
   const requestA = { id: pa.id, runId: randomUUID(), expectedRevision: pa.revision, params: { token: 'private-fixture-input' } };
@@ -683,7 +697,7 @@ it('recovers two independent projects through the same Titan/Netron/Xec path wit
     runs: [{ id: prepared.id, pipelineName: 'delivery-a', status: 'awaiting-review' }] });
   expect(await rpc.listWorkspace({ ...aScope, project: 'project-b' })).toMatchObject({ definitions: [{ id: pb.id }],
     runs: [{ id: runningB.id, pipelineName: 'delivery-b', status: 'success' }] });
-  expect(await rpc.listWorkspace({ ...aScope, stack: 'staging' })).toEqual({ definitions: [], runs: [] });
+  expect(await rpc.listWorkspace({ ...aScope, stack: 'staging' })).toEqual({ definitions: [], definitionTotal: 0, runs: [] });
   loseReplyFor = prepared.id;
   const start = { runId: prepared.id, expectedDigest: prepared.review!.digest, params: requestA.params };
   await expect(rpc.startRun(start)).rejects.toThrow();

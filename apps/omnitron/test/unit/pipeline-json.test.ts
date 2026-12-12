@@ -10,7 +10,7 @@ vi.mock('../../src/daemon/daemon-client.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../src/daemon/daemon-client.js')>(),
   createDaemonClient: () => ({ service: async () => service, disconnect: async () => {} }),
 }));
-import { pipelineCheckCommand, pipelineListCommand, pipelineStatusCommand, pipelineSaveCommand, pipelineRunCommand, pipelineStartCommand, pipelineReconcileCommand } from '../../src/commands/pipeline.js';
+import { pipelineShowCommand, pipelineCheckCommand, pipelineListCommand, pipelineStatusCommand, pipelineSaveCommand, pipelineRunCommand, pipelineStartCommand, pipelineReconcileCommand } from '../../src/commands/pipeline.js';
 import { hasEmittedJson } from '../../src/commands/output.js';
 import { pipelineShellReceipt } from '../../data/operations/pipeline-shell-receipt.js';
 import { deploymentBuildDefinition } from '../../src/services/deployment-build-pipeline.js';
@@ -68,7 +68,7 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
 
   it('retains the exact request identity across CLI retries and never falls back to an older executor', async () => {
     const runId = 'ce9658f5-6225-48b5-a916-b7bb2a01ad70';
-    service.listPipelines.mockResolvedValue([{ id: 'pipeline', name: 'inspect', revision: 'a'.repeat(64) }]);
+    service.listPipelines.mockResolvedValue({ items: [{ id: 'id', name: 'pipeline', revision: 'a'.repeat(64) }], total: 1 });
     service.prepareRun.mockResolvedValue({ id: runId, review: { digest: 'b'.repeat(64) } });
     service.startRun.mockRejectedValueOnce(Error('Lost connection'));
     const lost = await capture(() => pipelineRunCommand('pipeline', { runId }));
@@ -88,7 +88,9 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
     const definition = deploymentBuildDefinition(scope);
     const runId = 'ce9658f5-6225-48b5-a916-b7bb2a01ad70';
     const graph = { ...definition, id: 'pipeline-id', revision: 'c'.repeat(64) };
-    service.listPipelines.mockResolvedValueOnce([]).mockResolvedValue([graph]);
+    const summary = { id: graph.id, name: graph.name, revision: graph.revision };
+    service.listPipelines.mockResolvedValueOnce({ items: [], total: 0 }).mockResolvedValue({ items: [summary], total: 1 });
+    service.getPipeline.mockResolvedValue(graph);
     service.createPipeline.mockRejectedValueOnce(new Error('reply lost'));
     const prepared = { id: runId, status: 'awaiting-review', review: { digest: 'd'.repeat(64) } };
     service.prepareRun.mockResolvedValueOnce({ ...prepared, activity: { kind: 'build', ...scope } }).mockResolvedValueOnce(prepared);
@@ -154,7 +156,7 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
     expect(service.getPipeline).toHaveBeenCalledWith({ id: reference });
     expect(service.listPipelines).not.toHaveBeenCalled();
     expect(service.prepareRun).toHaveBeenLastCalledWith(expect.objectContaining({ id: reference, expectedRevision: revision }));
-    service.listPipelines.mockResolvedValue([{ id: namedId, name: reference, revision }]);
+    service.listPipelines.mockResolvedValue({ items: [{ id: namedId, name: reference, revision }], total: 1 });
     await capture(() => pipelineRunCommand(reference, { prepare: true }));
     expect(service.prepareRun).toHaveBeenLastCalledWith(expect.objectContaining({ id: namedId, expectedRevision: revision }));
   });
@@ -217,8 +219,40 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
     expect(JSON.parse(reply.err).ok).toBe(false);
     expect(reply.out).toBe('');
   });
+  it('reads every bounded page and refuses a repeated page or a changing catalog', async () => {
+    const first = { id: 'first', name: 'release' }, other = { id: 'other', name: 'build' };
+    service.listPipelines.mockResolvedValueOnce({ items: [first], total: 2 }).mockResolvedValueOnce({ items: [other], total: 2 });
+    expect(JSON.parse((await capture(pipelineListCommand)).out).data.pipelines).toEqual([first, other]);
+    expect(service.listPipelines.mock.calls).toEqual([[{ offset: 0, limit: 100 }], [{ offset: 1, limit: 100 }]]);
+    for (const second of [{ items: [first], total: 2 }, { items: [], total: 2 }, { items: [other], total: 3 }]) {
+      service.listPipelines.mockResolvedValueOnce({ items: [first], total: 2 }).mockResolvedValueOnce(second);
+      const result = await capture(pipelineListCommand);
+      expect(result.exitCode).toBe(1);
+      expect(result.out).toBe('');
+    }
+  });
+  it('rejects a fuzzy result without preparing any command', async () => {
+    service.listPipelines.mockResolvedValue({ items: [{ id: 'one', name: 'nearby' }], total: 1 });
+    const output = await capture(() => pipelineRunCommand('near'));
+    expect(service.listPipelines).toHaveBeenCalledWith({ name: 'near', limit: 2 });
+    expect(output.exitCode).toBe(1);
+    expect(service.prepareRun).not.toHaveBeenCalled();
+  });
+  it('only reads the explicitly selected definition, including its revision and original commands', async () => {
+    expect((await capture(() => pipelineShowCommand('by-name'))).exitCode).toBe(1);
+    expect(service.getPipeline).not.toHaveBeenCalled();
+    const id = 'ba57d8eb-3a4e-4e16-9d0b-ae6175bc3be9';
+    const item = { id, revision: 'd'.repeat(64), steps: [{ name: 'inspect', run: 'true' }] };
+    service.getPipeline.mockResolvedValueOnce(item);
+    const shown = await capture(() => pipelineShowCommand(id));
+    expect(JSON.parse(shown.out)).toEqual({ ok: true, data: item });
+    expect(service.getPipeline).toHaveBeenCalledExactlyOnceWith({ id });
+    expect(service.listPipelines).not.toHaveBeenCalled();
+    service.getPipeline.mockResolvedValueOnce(null);
+    expect((await capture(() => pipelineShowCommand(id))).exitCode).toBe(1);
+  });
   it('preserves an empty list as data', async () => {
-    service.listPipelines.mockResolvedValue([]);
+    service.listPipelines.mockResolvedValue({ items: [], total: 0 });
     const output = await capture(pipelineListCommand);
     expect(JSON.parse(output.out)).toEqual({ ok: true, data: { pipelines: [] } });
     expect(output.err).toBe('');

@@ -1,6 +1,6 @@
 import { Link as RouterLink, useSearchParams } from 'react-router-dom';
 import { flowHref, useWorkspace } from 'src/routes/workspace';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Chip from '@mui/material/Chip';
@@ -18,7 +18,7 @@ import { Tabs } from '@omnitron-dev/prism/components/tabs';
 import { AdminDataTable, type ColumnDef } from '@omnitron-dev/prism/components/admin-filters';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { ConfirmDialog } from '@omnitron-dev/prism/components/confirm-dialog';
-import type { Pipeline, PipelineRun, PipelineRunSummary, PipelineWorkspace } from '@omnitron-dev/omnitron/dto/services';
+import type { Pipeline, PipelineRun, PipelineRunSummary, PipelineSummary, PipelineWorkspace } from '@omnitron-dev/omnitron/dto/services';
 import { Can, useAccess } from 'src/auth/access';
 import { PlayIcon, RefreshIcon, PlusIcon, CloseIcon } from 'src/assets/icons';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
@@ -83,7 +83,7 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   const [preparedRun, setPreparedRun] = useState<PipelineRun | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [remove, setRemove] = useState<Pipeline | null>(null);
+  const [remove, setRemove] = useState<PipelineSummary | null>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(25);
   const { definitions: readDefinitions, runs: readRuns, detail: readDetail } = reads;
@@ -94,13 +94,24 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   });
   const targetLabel = (id?: string) =>
     !id || id === 'local' ? 'Local daemon host' : (targets.data?.find((node) => node.id === id)?.name ?? id);
-  const scoped = usePolledResource(() => pipelines.listWorkspace({ ...workspace!, limit: 100 }), { intervalMs: 3000, enabled: !!workspace });
-  const automations = usePolledResource(() => pipelines.listPipelines(), { intervalMs: 3000, enabled: !workspace && readDefinitions });
+  const definitionsPage = { offset: section === 'definitions' ? page * pageSize : 0, limit: pageSize };
+  const pageKey = JSON.stringify(definitionsPage);
+  const scoped = usePolledResource(() => pipelines.listWorkspace({ ...workspace!, limit: 100, definitionsPage }), {
+    intervalMs: 3000, enabled: !!workspace, resourceKey: pageKey,
+  });
+  const automations = usePolledResource(() => pipelines.listPipelines(definitionsPage), {
+    intervalMs: 30_000, enabled: !workspace && readDefinitions, paused: section !== 'definitions', resourceKey: pageKey,
+  });
   const history = usePolledResource(() => pipelines.listRuns({ limit: 100 }), { intervalMs: 3000, enabled: !workspace && readRuns });
-  const automationData = workspace ? scoped.data?.definitions : automations.data;
+  const automationData = workspace ? scoped.data?.definitions : automations.data?.items;
+  const definitionTotal = workspace ? scoped.data?.definitionTotal : automations.data?.total;
   const historyData = workspace ? scoped.data?.runs : history.data;
   const definitions = automationData ?? [];
   const runs = historyData ?? [];
+  const total = section === 'definitions' ? definitionTotal : historyData?.length;
+  useEffect(() => {
+    if (total !== undefined && page > 0 && page * pageSize >= total) setPage(Math.max(0, Math.ceil(total / pageSize) - 1));
+  }, [total, page, pageSize]);
   const automationError = workspace ? scoped.error : readDefinitions ? automations.error : 'Your account cannot read automation definitions.';
   const historyError = workspace ? scoped.error : readRuns ? history.error : 'Your account cannot read automation run history.';
   const refresh = () => workspace ? scoped.refresh() : Promise.all([readDefinitions && automations.refresh(), readRuns && history.refresh()]);
@@ -125,18 +136,41 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
       setPending(false);
     }
   };
-  const definitionColumns: ColumnDef<Pipeline>[] = [
+  const openDefinition = async (item: PipelineSummary, intent: 'run' | 'edit') => {
+    setPending(true);
+    setActionError(null);
+    try {
+      const current = await pipelines.getPipeline({ id: item.id, ...(workspace && { workspace }) });
+      if (!current || current.id !== item.id || current.revision !== item.revision) {
+        setActionError('This automation changed. Review the refreshed list and open it again.');
+        await refresh();
+        return;
+      }
+      if (intent === 'edit') setEditor(current);
+      else {
+        setRunDefinition(current);
+        setParams('{}');
+        setRequestId(crypto.randomUUID());
+        setPreparedRun(null);
+      }
+    } catch (cause) {
+      setActionError(message(cause));
+    } finally {
+      setPending(false);
+    }
+  };
+  const definitionColumns: ColumnDef<PipelineSummary>[] = [
     {
       key: 'name',
       header: 'Automation',
       render: (item) => (
-        <Button size="small" onClick={() => setEditor(item)} sx={{ textAlign: 'left' }}>
+        <Button size="small" disabled={pending || !can('OmnitronPipelines.getPipeline')} onClick={() => openDefinition(item, 'edit')} sx={{ textAlign: 'left' }}>
           {item.name}
         </Button>
       ),
     },
     { key: 'description', header: 'Description', render: (item) => item.description || '—' },
-    { key: 'steps', header: 'Steps', render: (item) => item.steps.length },
+    { key: 'stepCount', header: 'Steps', render: (item) => item.stepCount },
     {
       key: 'actions',
       header: '',
@@ -147,14 +181,8 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
             <Button
               size="small"
               startIcon={<PlayIcon />}
-              disabled={pending}
-              onClick={() => {
-                setRunDefinition(item);
-                setParams('{}');
-                setRequestId(crypto.randomUUID());
-                setPreparedRun(null);
-                setActionError(null);
-              }}
+              disabled={pending || !can('OmnitronPipelines.getPipeline')}
+              onClick={() => openDefinition(item, 'run')}
             >
               Run
             </Button>
@@ -227,17 +255,17 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
         }}
         aria-label="Pipeline views"
         tabs={[
-          { value: 'definitions', label: `Automations · ${automationError ? '—' : automationData?.length ?? '—'}` },
+          { value: 'definitions', label: `Automations · ${automationError ? '—' : definitionTotal ?? '—'}` },
           { value: 'runs', label: `Runs · ${historyError ? '—' : historyData?.length ?? '—'}` },
         ]}
       />
       {section === 'definitions' ? (
-        <AdminDataTable<Pipeline>
-          data={definitions.slice(page * pageSize, (page + 1) * pageSize)}
+        <AdminDataTable<PipelineSummary>
+          data={definitions}
           columns={definitionColumns}
           rowKey={(item) => item.id}
-          total={definitions.length}
-          page={page}
+          total={definitionTotal ?? 0}
+          page={definitionTotal && page * pageSize < definitionTotal ? page : 0}
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={(size) => {

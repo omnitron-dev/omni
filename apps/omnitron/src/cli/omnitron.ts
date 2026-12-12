@@ -1717,10 +1717,18 @@ pipeline.command('qualify-recovery <verifier> <input>')
 
 pipeline
   .command('list')
-  .description('List all pipelines')
+  .description('List pipeline summaries and revisions')
   .structuredAction(async () => {
     const { pipelineListCommand } = await import('../commands/pipeline.js');
     await pipelineListCommand();
+  });
+
+pipeline
+  .command('show <id>')
+  .description('Inspect one saved pipeline including commands and environment values')
+  .structuredAction(async (id) => {
+    const { pipelineShowCommand } = await import('../commands/pipeline.js');
+    await pipelineShowCommand(id);
   });
 
 pipeline

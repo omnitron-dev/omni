@@ -104,10 +104,13 @@ for (const width of [1440, 360]) {
     const triggers = [{ type: 'manual', config: { source: 'console' } }];
     let stored = { name: 'Reviewed delivery', id: 'qualified-graph', revision, conditionalUpdates: true,
       description: 'Compare the recorded release', triggers, steps: [check, publish, report, { name: 'obsolete', kind: 'shell', run: 'echo old' }] };
+    const summary = () => ({ id: stored.id, name: stored.name, description: stored.description,
+      revision: stored.revision, stepCount: stored.steps.length, triggerCount: stored.triggers.length });
     const writes = [], runs = [];
     await stubInventory(page, {
-      'OmnitronPipelines.listWorkspace': () => ({ definitions: [stored], runs: [] }),
-      'OmnitronPipelines.listPipelines': () => [stored], 'OmnitronPipelines.listRuns': [],
+      'OmnitronPipelines.getPipeline': ({ id }) => id === stored.id ? stored : null,
+      'OmnitronPipelines.listWorkspace': () => ({ definitions: [summary()], definitionTotal: 1, runs: [] }),
+      'OmnitronPipelines.listPipelines': () => ({ items: [summary()], total: 1 }), 'OmnitronPipelines.listRuns': [],
       'OmnitronNodes.listNodes': [],
       'OmnitronPipelines.executePipeline': input => { runs.push(input); return new Error('Unexpected run'); },
       'OmnitronPipelines.prepareRun': input => { runs.push(input); return new Error('Unexpected run'); },
@@ -249,9 +252,15 @@ for (const width of [1440, 360]) {
       'OmnitronPipelines.listWorkspace': query => {
         queries.push(query);
         const match = !query.stack || query.stack === 'dev';
-        return { definitions: match ? [{ id: query.project + '-definition', name: query.project + ' delivery',
-          revision: 'c'.repeat(64), steps: [{ kind: 'deploy', name: 'ship', target: target(query.project) }] }] : [],
+        return { definitionTotal: match ? 1 : 0, definitions: match ? [{ id: query.project + '-definition', name: query.project + ' delivery',
+          revision: 'c'.repeat(64), stepCount: 1, triggerCount: 0 }] : [],
           runs: match ? [receipt(query.project)] : [] };
+      },
+      'OmnitronPipelines.getPipeline': ({ id, workspace }) => {
+        expect(workspace).toEqual({ project: 'example', stack: 'dev' });
+        expect(id).toBe('example-definition');
+        return { id, name: 'example delivery', revision: 'c'.repeat(64), triggers: [],
+          steps: [{ kind: 'deploy', name: 'ship', target: target(workspace.project) }] };
       },
       'OmnitronPipelines.executePipeline': () => { throw Error('Only the existing receipt is inspected'); },
       'OmnitronPipelines.getRunStatus': ({ runId }) => runId === 'example-run' ? detail() : { ...receipt('other'), steps: [], params: {} },
@@ -280,7 +289,7 @@ for (const width of [1440, 360]) {
     await review.getByRole('button', { name: 'Cancel' }).click();
     const history = page.getByRole('tab', { name: /Runs · 1/ });
     await history.click();
-    expect(queries.at(-1)).toEqual({ project: 'example', stack: 'dev', limit: 100 });
+    expect(queries.at(-1)).toEqual({ definitionsPage: { offset: 0, limit: 25 }, project: 'example', stack: 'dev', limit: 100 });
     const row = page.getByRole('button', { name: 'example recorded delivery' });
     await row.focus();
     await row.press('Enter');
@@ -307,7 +316,7 @@ for (const width of [1440, 360]) {
     await page.getByRole('menuitem', { name: /Other/ }).click();
     await expect(page.getByRole('button', { name: 'other recorded delivery' })).toBeVisible();
     await expect(row).toHaveCount(0);
-    expect(queries.at(-1)).toEqual({ project: 'other', limit: 100 });
+    expect(queries.at(-1)).toEqual({ definitionsPage: { offset: 0, limit: 25 }, project: 'other', limit: 100 });
     expect(globalReads).toBe(0);
   });
 }

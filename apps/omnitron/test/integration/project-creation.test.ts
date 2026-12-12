@@ -232,7 +232,7 @@ it('runs the standalone Xec/Kysera program via a reviewed controller Pipeline an
         expect((await pipelines.getRunStatus({ runId }))?.status).toBe('success');
       }, { timeout: 60_000, interval: 100 });
       const replay = await pipelines.startRun(request);
-      expect(await pipelines.listPipelines()).toMatchObject([{ id: saved.id }]);
+      expect(await pipelines.listPipelines()).toMatchObject({ items: [{ id: saved.id, revision: saved.revision }], total: 1 });
       expect(await pipelines.listRuns({ pipelineId: saved.id })).toMatchObject([{ id: runId, status: 'success' }]);
       const output = JSON.parse(replay.steps[0]!.output!);
       expect(output.event).toMatchObject({ source: 'command', id: expect.any(String) });

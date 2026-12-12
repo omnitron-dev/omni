@@ -275,7 +275,8 @@ The CLI is organized into command groups:
 - `omnitron secret generate <key> [--bytes 32] [--encoding base64|base64url|hex]` -- Random bytes made and kept by the daemon; prints the key name only; refuses a key the vault already holds
 - `omnitron discover` -- Docker + SSH auto-discovery
 - `omnitron health-check [app]` -- Composable health probes
-- `omnitron pipeline list/run/status` -- CI/CD pipelines
+- `omnitron pipeline list` reads each page of summaries in order, including revision, step count and trigger count. The catalog excludes command bodies, environment values and trigger configuration. A changed count or a repeated ID invalidates a multi-page read. `OmnitronPipelines.listPipelines` accepts an exact name, offset and a limit of 1–100 (default 25), returning `{ items, total }`. Read one complete definition with `omnitron pipeline show <uuid>`, MCP `pipeline.get` or Netron `getPipeline`. This explicit request includes environment values. Check the revision before editing or starting it.
+- `omnitron pipeline run/status` -- CI/CD execution and verification
 - `omnitron backup create/list/restore` -- Database backups
 - `omnitron k8s pods/deploy scale` -- Kubernetes
 - `omnitron webapp build/start/stop/status/open` -- Console webapp

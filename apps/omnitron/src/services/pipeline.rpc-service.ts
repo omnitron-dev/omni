@@ -7,7 +7,7 @@
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import type { InspectPhysicalRestore } from '../shared/dto/physical-restore.js';
 import { validateRunId } from './pipeline-admission.js';
-import type { PipelineWorkspace, PipelineWorkspaceHistory, PreparePipelineRun, StartPipelineRun } from '../shared/dto/pipelines.js';
+import type { PipelineCatalogQuery, PipelineWorkspace, PipelineWorkspaceHistory, PreparePipelineRun, StartPipelineRun } from '../shared/dto/pipelines.js';
 import { ADMIN_ROLES } from '../shared/roles.js';
 import { daemonPrincipal } from './daemon-principal.js';
 import type { AuthService } from './auth.service.js';
@@ -51,9 +51,9 @@ export class PipelineRpcService implements IOmnitronPipelinesService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
-  async listPipelines(): Promise<Pipeline[]> {
+  async listPipelines(query?: PipelineCatalogQuery) {
     await this.authorize();
-    return this.pipelines.listPipelines();
+    return this.pipelines.listPipelines(query);
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

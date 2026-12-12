@@ -273,9 +273,21 @@ export function createManagementTools(client: DaemonClient): IMcpToolDef[] {
     // ---- Pipelines ----------------------------------------------------------
     {
       name: 'pipeline.list',
-      description: 'List CI/CD pipelines.',
-      inputSchema: { type: 'object', properties: {} },
-      handler: async () => (await pipelines()).listPipelines(),
+      description: 'Page through CI/CD pipeline summaries and revisions. The default page contains 25 entries.',
+      inputSchema: { type: 'object', properties: {
+        offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 },
+        name: { type: 'string', description: 'Exact pipeline name' },
+      } },
+      handler: async params => (await pipelines()).listPipelines(params),
+    },
+    {
+      name: 'pipeline.get',
+      description: 'Read one complete administrative pipeline for review. Includes commands and environment values.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } }, required: ['id'] },
+      handler: async params => {
+        if (typeof params['id'] !== 'string' || !params['id']) throw Error('Provide a pipeline ID');
+        return (await pipelines()).getPipeline({ id: params['id'] });
+      },
     },
     {
       name: 'pipeline.run',

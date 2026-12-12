@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { log } from '@xec-sh/kit';
 import { readFile } from 'node:fs/promises';
 import type { IOmnitronPipelinesService } from '../shared/dto/services.js';
-import type { PipelineDef, PipelineRun } from '../shared/dto/pipelines.js';
+import type { PipelineCatalogPage, PipelineDef, PipelineRun, PipelineSummary } from '../shared/dto/pipelines.js';
 import { emitJson, emitError } from './output.js';
 import { pipelineShellReceipt } from '../../data/operations/pipeline-shell-receipt.js';
 
@@ -39,9 +39,39 @@ async function withPipelines<T>(call: (svc: IOmnitronPipelinesService) => Promis
   }
 }
 
+function checkedPage(page: PipelineCatalogPage): PipelineCatalogPage {
+  if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.total) || page.total < page.items.length)
+    throw Error('The controller did not return a paged pipeline catalog');
+  return page;
+}
+
+async function catalog(svc: IOmnitronPipelinesService) {
+  const items = new Map<string, PipelineSummary>();
+  let total: number | undefined;
+  do {
+    const page = checkedPage(await svc.listPipelines({ limit: 100, offset: items.size }));
+    total ??= page.total;
+    if (page.total !== total || (!page.items.length && total) || items.size + page.items.length > total)
+      throw Error('The pipeline catalog changed during listing. Retry the request');
+    for (const item of page.items) {
+      if (items.has(item.id)) throw Error('A pipeline page repeated during listing. Retry the request');
+      items.set(item.id, item);
+    }
+  } while (items.size < total);
+  return [...items.values()];
+}
+
+async function namedPipeline(svc: IOmnitronPipelinesService, name: string) {
+  const { items, total } = checkedPage(await svc.listPipelines({ name, limit: 2 }));
+  if (total > 1) throw Error(`Pipeline name '${name}' is ambiguous; use its id`);
+  if (!total) return null;
+  if (items[0]?.name !== name) throw Error('The controller did not return the exact pipeline name');
+  return items[0];
+}
+
 export async function pipelineListCommand(): Promise<void> {
   try {
-    const pipelines = await withPipelines((svc) => svc.listPipelines());
+    const pipelines = await withPipelines(catalog);
     if (emitJson({ pipelines })) return;
 
     if (pipelines.length === 0) {
@@ -55,15 +85,13 @@ export async function pipelineListCommand(): Promise<void> {
     log.info('-'.repeat(88));
 
     for (const p of pipelines) {
-      const steps = Array.isArray(p.steps) ? p.steps.length : 0;
-      const triggers = Array.isArray(p.triggers) ? p.triggers.length : 0;
       const created = new Date(p.createdAt).toLocaleDateString();
       log.info(
         p.id.padEnd(38) +
           [
             p.name.slice(0, 21).padEnd(22),
-            String(steps).padEnd(22),
-            String(triggers).padEnd(22),
+            String(p.stepCount).padEnd(22),
+            String(p.triggerCount).padEnd(22),
             created.padEnd(22),
           ].join('')
       );
@@ -76,8 +104,22 @@ export async function pipelineListCommand(): Promise<void> {
   }
 }
 
+const pipelineId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
+export async function pipelineShowCommand(id: string): Promise<void> {
+  try {
+    if (!pipelineId.test(id)) throw Error('Provide the saved pipeline UUID from pipeline list');
+    const definition = await withPipelines(svc => svc.getPipeline({ id: id.toLowerCase() }));
+    if (!definition || definition.id !== id.toLowerCase()) throw Error('The saved pipeline was not found');
+    if (!emitJson(definition)) log.info(JSON.stringify(definition, null, 2));
+  } catch (error) {
+    emitError(error);
+    process.exitCode = 1;
+  }
+}
+
 async function resolveRunTarget(svc: IOmnitronPipelinesService, reference: string, expectedRevision?: string) {
-  const isId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(reference);
+  const isId = pipelineId.test(reference);
   if (expectedRevision !== undefined) {
     if (!isId || !/^[a-f0-9]{64}$/.test(expectedRevision))
       throw new Error('--expected-revision requires the saved pipeline UUID and its SHA-256 revision');
@@ -87,18 +129,21 @@ async function resolveRunTarget(svc: IOmnitronPipelinesService, reference: strin
     const pipeline = await svc.getPipeline({ id: reference });
     if (pipeline) return pipeline;
   }
-  const pipelines = await svc.listPipelines();
-  const byId = pipelines.find(pipeline => pipeline.id === reference);
-  if (byId) return byId;
-  const matches = pipelines.filter(pipeline => pipeline.name === reference);
-  if (matches.length !== 1)
-    throw new Error(matches.length ? `Pipeline name '${reference}' is ambiguous; use its id` : `No pipeline '${reference}'`);
-  return matches[0]!;
+  const match = await namedPipeline(svc, reference);
+  if (!match) throw Error(`No pipeline '${reference}'`);
+  return match;
 }
 
 /** Reuse only the original native graph. A lost create reply or concurrent caller must not register another definition. */
 async function issuerPipeline(svc: IOmnitronPipelinesService, definition: PipelineDef) {
-  const existing = async () => (await svc.listPipelines()).find(item => item.name === definition.name);
+  const existing = async () => {
+    const item = await namedPipeline(svc, definition.name);
+    if (!item) return null;
+    const saved = await svc.getPipeline({ id: item.id });
+    if (!saved || saved.id !== item.id || saved.revision !== item.revision || saved.name !== definition.name)
+      throw Error('The issuer definition changed during review');
+    return saved;
+  };
   let saved = await existing();
   if (!saved) {
     try { saved = await svc.createPipeline(definition); }

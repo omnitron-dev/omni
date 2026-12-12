@@ -9,6 +9,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { findPackageJSON } from 'node:module';
 import { devNull } from 'node:os';
 import policy from '../release-policy.mjs';
+import { transferEnvironment } from './registry-transfer.js';
 import { saveEvidence } from '../evidence.js';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -53,7 +54,10 @@ export async function releaseBuildContext(root, revision, run = releaseCommand) 
   assert.equal(packageManager, 'pnpm@' + await run(root, 'pnpm', ['--version']), 'Release package manager differs');
   const epoch = await run(root, 'git', ['show', '-s', '--format=%ct', revision]);
   assert.match(epoch, /^\d+$/);
-  const env = { ...releaseEnvironment(), TZ: 'UTC', SOURCE_DATE_EPOCH: epoch,
+  const lock = await fs.readFile(path.join(root, 'pnpm-lock.yaml'), 'utf8');
+  // Re-evaluate the exact reviewed lock in each clean producer. Never forward a caller's exclusions.
+  const transfer = process.env.GITHUB_ACTIONS === 'true' ? transferEnvironment(lock) : {};
+  const env = { ...releaseEnvironment(), ...transfer, TZ: 'UTC', SOURCE_DATE_EPOCH: epoch,
     GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1', NPM_CONFIG_GLOBALCONFIG: devNull,
     PNPM_CONFIG_SIDE_EFFECTS_CACHE: 'false', PNPM_CONFIG_SIDE_EFFECTS_CACHE_READONLY: 'false',
     TURBO_TELEMETRY_DISABLED: '1', TURBO_FORCE: 'true', TURBO_CACHE: recipe.turboCache, TURBO_CONCURRENCY: '3' };
@@ -66,7 +70,7 @@ export async function releaseBuildContext(root, revision, run = releaseCommand) 
     return hash('absent');
   });
   const identity = { schema: 2, revision, node: process.version, platform: process.platform, arch: process.arch,
-    packageManager, epoch, policy, recipe, lockfile: hash(await fs.readFile(path.join(root, 'pnpm-lock.yaml'))),
+    packageManager, epoch, policy, recipe, lockfile: hash(lock),
     environment: hash(JSON.stringify(env)), configuration };
   return { identity, env };
 }

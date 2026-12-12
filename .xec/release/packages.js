@@ -8,6 +8,7 @@ import { releaseCommand, verifyReleaseArtifact, validatePackedPackage } from '@x
 import semver from 'semver';
 import { assertConsumerArchives, inlinedDevDependencies, retainedBuildImports, workspaceReferenceFindings } from '../../scripts/lib/package-imports.mjs';
 import { auditDependencies } from './dependency-audit.js';
+import { projectRegistry } from '../release-registry.js';
 import { assertPipelineSucceeded } from '../../scripts/lib/pipeline-result.mjs';
 
 /** Consumer acceptance never builds or packs: it consumes this exact immutable batch. */
@@ -57,7 +58,9 @@ export async function checkPackageArchives(root, artifacts, { consumer, run = re
     const pipeline = Pipeline.create('npm-consumers');
     for (const { name, cwd, roots } of profiles) {
       prepareConsumer(cwd, roots);
-      const npm = (args) => ({ command: 'npm', args: [...args, '--omit=dev', '--registry=https://registry.npmjs.org/'], cwd, shell: false, env: env ?? process.env, envMode: 'replace' });
+      const npm = (args) => ({ command: 'npm', args: [...args, '--omit=dev', '--registry=' + projectRegistry,
+        ...['@omnitron-dev', '@xec-sh', '@kysera'].map(scope => '--' + scope + ':registry=' + projectRegistry)],
+        cwd, shell: false, env: env ?? process.env, envMode: 'replace' });
       // Exercise ordinary npm install for both the CLI and Lumen. The complete
       // public SDK also has to reproduce from its freshly generated lock.
       const locked = name === 'all-public';

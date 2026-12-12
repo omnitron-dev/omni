@@ -6,7 +6,25 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
-import { assertReleaseVersionAvailable } from '../../.xec/release-registry.js';
+import { assertReleaseVersionAvailable, projectReleaseCommand, releaseRegistry } from '../../.xec/release-registry.js';
+
+test('registry operations remain private and never accept a different host or scope', async () => {
+  const target = 'https://registry.omnitron.dev/';
+  assert.equal(releaseRegistry(), target);
+  assert.equal(releaseRegistry('http://127.0.0.1:4765/'), 'http://127.0.0.1:4765/');
+  for (const host of ['https://registry.npmjs.org/', target + 'subpath', 'https://registry.omnitron.dev.invalid/'])
+    assert.throws(() => releaseRegistry(host), /Omnitron releases/);
+  const calls = [];
+  const run = projectReleaseCommand(target, (_cwd, _command, args) => calls.push(args));
+  const args = ['publish', 'pkg.tgz', '--access', 'public', '--registry', target, '--@omnitron-dev:registry=' + target];
+  await run('.', 'npm', args);
+  assert.equal(calls[0][3], 'restricted');
+  assert.equal(args[3], 'public');
+  for (const bad of [args.slice(0, -1), args.with(6, '--@other:registry=' + target),
+    [...args, '--access=public'], [...args, '--registry=https://example.com/']])
+    assert.throws(() => run('.', 'npm', bad));
+  assert.equal(calls.length, 1);
+});
 
 const packages = Array.from({ length: 35 }, (_, index) => ({ name: `@fixture/package-${index}`, version: '0.3.5' }));
 

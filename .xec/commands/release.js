@@ -5,14 +5,14 @@ import { isCancel, password, text } from '@xec-sh/kit';
 import {
   acquireReleaseLock, assertCleanReleaseTree, assertReleaseHead, commitReleaseVersion,
   createGithubRelease, discoverReleasePackages, ensureReleaseTag, loadPreparedRelease,
-  planRelease, prepareReleaseArtifacts, publishPreparedRelease, registryAddress,
+  planRelease, prepareReleaseArtifacts, publishPreparedRelease,
   pushReleaseRefs, registryArtifactMatches, releaseCommand, ReleaseCommandError, verifyRemoteReleaseTag,
 } from '@xec-sh/ops/release';
 import semver from 'semver';
 import policy, { assertBuildDependencies } from '../release-policy.mjs';
 import { supersedeDraft } from '../supersede-draft.mjs';
 import { qualifyRelease, verifyQualifiedRevision } from '../qualification.mjs';
-import { assertReleaseVersionAvailable } from '../release-registry.js';
+import { assertReleaseVersionAvailable, projectReleaseCommand, releaseRegistry } from '../release-registry.js';
 import { prepareVersionQualification } from '../version-qualification.js';
 import { releaseBuildContext, finalizePreparationBuild, assertReleaseProducerApi, verifyPublicationPreparation } from '../release/build.js';
 import { releasePreparation } from '../release/recipe.js';
@@ -126,20 +126,21 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     if (operation === 'status') { console.log(JSON.stringify({ prepared, publication }, null, 2)); return; }
     if (operation === 'push') { await pushReleaseRefs(root, version); return; }
 
-    const registry = registryAddress(typeof values.registry === 'string' ? values.registry : undefined);
+    const registry = releaseRegistry(values.registry);
+    const run = projectReleaseCommand(registry);
     if (operation !== 'finish') await verifyRemoteReleaseTag(root, version, true);
     const finishGithub = async () => {
       console.log(await createGithubRelease(root, version, repository, await projectReleaseNotes(root, prepared, repository)));
     };
     if (operation === 'github') {
       for (const artifact of prepared.artifacts) {
-        if (!await registryArtifactMatches(root, artifact, { registry })) throw new Error(`npm has not confirmed ${artifact.name}`);
+        if (!await registryArtifactMatches(root, artifact, { registry, run })) throw new Error(`npm has not confirmed ${artifact.name}`);
       }
       await finishGithub();
       return;
     }
     await publishPreparedRelease(root, version, {
-      registry, progress: console.log,
+      registry, run, progress: console.log,
       beforeUpload: operation === 'finish' ? async () => {
         await pushReleaseRefs(root, version);
         await verifyRemoteReleaseTag(root, version, true);
@@ -187,7 +188,7 @@ export function command(program, options = {}) {
   release.option('--previous <commit>', 'Exact previous backend for transition/rollback qualification')
     .option('--from-qualified <commit>', 'Reuse qualified code after an exact metadata-only version change')
     .option('--push-source', 'Push the exact source branch for CI before qualification, without tags')
-    .option('--registry <url>', 'HTTPS npm registry or a loopback test registry')
+    .option('--registry <url>', 'Private Omnitron registry or an isolated loopback test registry')
     .addHelpText('after', `
 Prepare accepted npm bytes: xec release VERSION --prepare
 Publish accepted bytes: xec release VERSION --finish

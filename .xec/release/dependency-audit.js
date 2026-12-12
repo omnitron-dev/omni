@@ -3,11 +3,10 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
+import { releaseCommand } from '@xec-sh/ops/release';
+import semver from 'semver';
+import { projectRegistry } from '../release-registry.js';
 
-const advisory = 'https://github.com/advisories/GHSA-fc5q-39xc-vjpf';
-const source = 1247710;
-const title = 'picomatch vulnerable to ReDoS through single-branch repeated extglobs';
 // SHA-256 for every file in the reviewed 4.0.7 distribution after applying the backport.
 const distribution = {
   LICENSE: 'd0cd141b0c322fded5dfad1d4645bb2fedfc05b7321fe1009469638190d59ef9',
@@ -27,6 +26,9 @@ const inside = (root, file) => file === root || file.startsWith(root + path.sep)
 
 function dependency(directory, name) {
   assert.match(name, /^(?:@[a-z0-9_.-]+\/)?[a-z0-9][a-z0-9_.-]*$/i, 'Invalid dependency name: ' + name);
+  const from = manifest(directory);
+  assert.ok(Object.hasOwn({ ...from.dependencies, ...from.devDependencies, ...from.optionalDependencies, ...from.peerDependencies }, name),
+    'Undeclared dependency ' + name + ' of ' + from.name);
   const bases = createRequire(path.join(directory, 'package.json')).resolve.paths(name);
   const location = bases.map(base => path.join(base, name)).find(file => existsSync(path.join(file, 'package.json')));
   assert.ok(location, 'Missing installed dependency ' + name + ' of ' + directory);
@@ -114,115 +116,57 @@ export function inspectMatchers(root, workspaces = []) {
   return found;
 }
 
-const levels = count => ({ info: 0, low: 0, moderate: 0, high: count, critical: 0 });
-function pnpmReport(report, status, { root, workspaces, copies }) {
-  assert.deepEqual(Object.keys(report).sort(), ['advisories', 'metadata']);
-  const issues = Object.values(report.advisories);
-  assert.deepEqual(report.metadata.vulnerabilities, levels(issues.length));
-  // pnpm counts a dependency once in the total even when multiple workspaces
-  // use it in different dependency categories.
-  const total = report.metadata.totalDependencies;
-  assert.ok(Number.isSafeInteger(total) && total > 0);
-  for (const key of ['dependencies', 'devDependencies', 'optionalDependencies']) {
-    const count = report.metadata[key];
-    assert.ok(Number.isSafeInteger(count) && count >= 0 && count <= total);
+// The private registry has no upstream audit service. Check the complete lock
+// independently of the installed platform, then bind matcher paths to the
+// reviewed on-disk distribution above. Send only npm package names and versions.
+const isObject = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+const isIntegrity = /^sha512-[A-Za-z0-9+/]{86}==$/;
+
+export function auditInventory(root, manager) {
+  const versions = new Map();
+  function add(name, version) {
+    assert.match(name, /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/i);
+    assert.ok(typeof version === 'string' && semver.valid(version), 'Missing exact version for ' + name);
+    if (name === 'picomatch') assert.equal(version, '4.0.7', 'Unreviewed matcher in lockfile');
+    versions.set(name + '@' + version, { package: { ecosystem: 'npm', name }, version });
   }
-  if (!issues.length) { assert.equal(status, 0); return; }
-  assert.equal(status, 1);
-  assert.deepEqual(Object.keys(report.advisories), [String(source)]);
-  const { findings, ...details } = issues[0];
-  assert.deepEqual(details, { id: source, title, module_name: 'picomatch', github_advisory_id: advisory.split('/').at(-1),
-    url: advisory, vulnerable_versions: '<=4.0.7', patched_versions: null, patched_versions_unpublished: true,
-    severity: 'high', cwe: 'CWE-1333' });
-  assert.ok(findings.length);
-  // pnpm uses double underscores between the segments of each importer ID.
-  // Bind these IDs to the actual workspace inventory and reject ambiguous IDs.
-  const importers = new Map(workspaces.map(directory => [
-    path.relative(root, directory).split(path.sep).join('__') || '.', directory,
-  ]));
-  assert.equal(importers.size, workspaces.length, 'Ambiguous pnpm advisory importer');
-  const reported = new Set();
-  for (const finding of findings) {
-    assert.deepEqual(Object.keys(finding).sort(), ['bundled', 'dev', 'optional', 'paths', 'version']);
-    assert.equal(finding.version, '4.0.7');
-    for (const flag of ['bundled', 'dev', 'optional']) assert.equal(typeof finding[flag], 'boolean');
-    assert.ok(finding.paths.length);
-    for (const location of finding.paths) {
-      const [importer, ...names] = location.split('>');
-      let directory = importers.get(importer);
-      assert.ok(directory, 'Unknown advisory workspace: ' + importer);
-      assert.equal(names.at(-1), 'picomatch');
-      assert.ok(['vite', 'vitest', 'tinyglobby', 'fdir'].includes(names.at(-2)), 'Unknown matcher importer: ' + location);
-      for (const [index, name] of names.entries()) {
-        const pkg = manifest(directory);
-        assert.ok(Object.hasOwn({ ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies,
-          ...(index === 0 ? pkg.devDependencies : {}) }, name), 'Undeclared advisory path: ' + location);
-        directory = dependency(directory, name);
+  if (manager === 'pnpm') {
+    // pnpm 12 locks the package manager and its dependencies in a separate document.
+    const { parseAllDocuments } = createRequire(new URL('../../apps/omnitron/package.json', import.meta.url))('yaml');
+    for (const doc of parseAllDocuments(readFileSync(path.join(root, 'pnpm-lock.yaml'), 'utf8'))) {
+      if (doc.errors.length) throw doc.errors[0];
+      const data = doc.toJS();
+      assert.ok(isObject(data?.packages) && Object.keys(data.packages).length, 'Missing pnpm inventory');
+      for (const [key, pkg] of Object.entries(data.packages)) {
+        const pos = key.lastIndexOf('@');
+        assert.ok(pos > 0 && !pkg.resolution?.tarball && isIntegrity.test(pkg.resolution?.integrity), 'Unverified registry entry ' + key);
+        add(key.slice(0, pos), key.slice(pos + 1));
       }
-      assert.ok(copies.has(directory), 'Unverified advisory path: ' + location);
-      reported.add(directory);
+    }
+  } else {
+    assert.equal(manager, 'npm');
+    const lock = read(path.join(root, 'package-lock.json'));
+    assert.ok([2, 3].includes(lock.lockfileVersion) && isObject(lock.packages) && isObject(lock.packages['']), 'Missing npm inventory');
+    for (const [slot, pkg] of Object.entries(lock.packages)) {
+      if (!slot) continue;
+      assert.ok(slot.startsWith('node_modules/') && !slot.split('/').includes('..') && !pkg.link, 'Invalid npm package slot');
+      const name = pkg.name ?? slot.slice(slot.lastIndexOf('node_modules/') + 'node_modules/'.length);
+      // checkPackageArchives supplies the exact local SDK archives and verifies their bytes.
+      if (pkg.resolved?.startsWith('file:')) {
+        assert.ok(name.startsWith('@omnitron-dev/') && /^file:(?:\.\/)?archives\/[^/]+\.tgz$/.test(pkg.resolved), 'Unexpected local dependency');
+      } else if (!pkg.inBundle || pkg.resolved) {
+        const target = new URL(pkg.resolved);
+        assert.ok(target.origin === new URL(projectRegistry).origin && !target.username && !target.password &&
+          isIntegrity.test(pkg.integrity), 'Unapproved npm archive for ' + name);
+      }
+      add(name, pkg.version);
     }
   }
-  assert.deepEqual(reported, copies, 'pnpm advisory paths differ from installed matchers');
+  assert.ok(versions.size, 'Empty audit inventory');
+  return [...versions.values()];
 }
 
-function npmReport(report, status, { root, copies }) {
-  assert.deepEqual(Object.keys(report).sort(), ['auditReportVersion', 'metadata', 'vulnerabilities']);
-  assert.equal(report.auditReportVersion, 2);
-  const issues = report.vulnerabilities, names = Object.keys(issues);
-  // Report the registry finding itself before asserting the totals of the one
-  // reviewed advisory. Both a new origin and a new severity must fail closed.
-  for (const [name, issue] of Object.entries(issues)) {
-    for (const finding of issue.via) {
-      if (typeof finding === 'string') continue;
-      assert.ok(name === 'picomatch' && finding?.source === source && finding?.url === advisory,
-        'Unreviewed npm advisory: ' + JSON.stringify({
-          package: name, severity: finding?.severity, title: finding?.title, url: finding?.url,
-        }));
-    }
-  }
-  assert.deepEqual(report.metadata.vulnerabilities, { ...levels(names.length), total: names.length });
-  assert.ok(Number.isSafeInteger(report.metadata.dependencies.total) && report.metadata.dependencies.total > 0);
-  if (!names.length) { assert.equal(status, 0); return; }
-  assert.equal(status, 1);
-  assert.deepEqual(new Set(issues.picomatch.nodes.map(node => realpathSync(path.resolve(root, node)))), copies,
-    'npm advisory paths differ from installed matchers');
-  const [origin] = issues.picomatch.via;
-  assert.equal(issues.picomatch.via.length, 1);
-  assert.deepEqual(origin, { source, name: 'picomatch', dependency: 'picomatch', title, url: advisory, severity: 'high',
-    cwe: ['CWE-1333'], cvss: { score: 7.5, vectorString: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H' }, range: '<=4.0.7' });
-
-  // npm propagates a single advisory separately to each affected dependent.
-  // Check the reported installed edges and ensure every chain leads to that origin.
-  const verified = new Set(['picomatch']);
-  for (const [name, issue] of Object.entries(issues)) {
-    assert.equal(issue.name, name);
-    assert.equal(issue.severity, 'high');
-    assert.ok(issue.nodes.length && issue.via.length);
-    if (name === 'picomatch') continue;
-    for (const via of issue.via) assert.ok(typeof via === 'string' && Object.hasOwn(issues, via), 'Unexpected npm advisory for ' + name);
-    const edges = new Set();
-    for (const node of issue.nodes) {
-      const directory = realpathSync(path.resolve(root, node));
-      assert.ok(inside(path.join(root, 'node_modules'), directory));
-      const pkg = manifest(directory);
-      assert.equal(pkg.name, name);
-      const deps = { ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies };
-      const linked = issue.via.filter(via => Object.hasOwn(deps, via) &&
-        issues[via].nodes.includes(path.relative(root, dependency(directory, via)).split(path.sep).join('/')));
-      assert.ok(linked.length, 'Unverified npm advisory path: ' + node);
-      for (const name of linked) edges.add(name);
-    }
-    assert.deepEqual(edges, new Set(issue.via), 'Unverified npm advisory dependency for ' + name);
-  }
-  for (let previous = -1; previous !== verified.size;) {
-    previous = verified.size;
-    for (const name of names) if (issues[name].via.some(via => verified.has(via))) verified.add(name);
-  }
-  assert.deepEqual(verified, new Set(names), 'Unrelated npm advisory chain');
-}
-
-export async function auditDependencies(root, manager, { run = releaseCommand, signal, env } = {}) {
+export async function auditDependencies(root, manager, { run = releaseCommand, signal, env, request = fetch } = {}) {
   root = realpathSync(root);
   assert.ok(manager === 'npm' || manager === 'pnpm');
   const options = { env, envMode: env ? 'replace' : undefined, signal, timeoutMs: 5 * 60_000, outputLimit: 8 * 1024 * 1024 };
@@ -230,20 +174,32 @@ export async function auditDependencies(root, manager, { run = releaseCommand, s
   const workspaces = workspace ? JSON.parse(await run(root, 'pnpm', ['list', '-r', '--depth', '-1', '--json'], options)).map(pkg => realpathSync(pkg.path)) : [];
   assert.ok(!workspace || workspaces.includes(root), 'Incomplete pnpm workspace inventory');
   const copies = inspectMatchers(root, workspaces);
-  const args = ['audit', '--audit-level=low', '--json'];
-  if (!workspace) args.push('--omit=dev', '--registry=https://registry.npmjs.org/');
-  let report, status = 0;
-  try { report = await run(root, manager, args, options); }
-  catch (error) {
-    if (!(error instanceof ReleaseCommandError) || error.status !== 1) throw error;
-    report = error.stdout;
-    status = 1;
+  const versions = auditInventory(root, manager);
+  assert.equal(versions.some(q => q.package.name === 'picomatch'), copies.size > 0, 'Lockfile and installed matchers differ');
+  const findings = new Set();
+  for (let first = 0; first < versions.length; first += 200) {
+    signal?.throwIfAborted();
+    const queries = versions.slice(first, first + 200);
+    const timeout = AbortSignal.timeout(45_000);
+    const response = await request('https://api.osv.dev/v1/querybatch', {
+      method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ queries }),
+    });
+    if (!response.ok) throw Error('OSV request failed with HTTP ' + response.status);
+    const report = await response.json();
+    assert.ok(isObject(report) && Array.isArray(report.results) && report.results.length === queries.length, 'Incomplete OSV response');
+    for (const [i, result] of report.results.entries()) {
+      assert.ok(isObject(result) && Object.keys(result).every(key => key === 'vulns') &&
+        (!Object.hasOwn(result, 'vulns') || Array.isArray(result.vulns)), 'Invalid or paginated OSV response');
+      for (const issue of result.vulns ?? []) {
+        assert.ok(typeof issue?.id === 'string' && /^[a-z0-9_.-]+$/i.test(issue.id), 'Invalid OSV advisory ID');
+        const q = queries[i];
+        // The only accepted backport was verified file by file at every resolved location.
+        if (issue.id === 'GHSA-fc5q-39xc-vjpf' && q.package.name === 'picomatch' && q.version === '4.0.7' && copies.size) continue;
+        findings.add(q.package.name + '@' + q.version + ' ' + issue.id);
+      }
+    }
   }
-  try {
-    (workspace ? pnpmReport : npmReport)(JSON.parse(report), status, { root, workspaces, copies });
-  } catch (error) {
-    console.error(report);
-    throw error;
-  }
-  console.log(manager + ' audit verified ' + copies.size + ' reviewed picomatch distributions');
+  if (findings.size) throw Error('Unreviewed OSV findings\n' + [...findings].sort().join('\n'));
+  console.log('OSV verified ' + versions.length + ' locked versions and ' + copies.size + ' reviewed picomatch distributions');
 }

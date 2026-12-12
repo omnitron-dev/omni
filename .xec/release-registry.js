@@ -4,12 +4,43 @@ import { distributionTag, registryAddress, releaseCommand, ReleaseCommandError, 
 const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+export const projectRegistry = 'https://registry.omnitron.dev/';
+
+/** Project publication is private. Loopback is reserved for isolated acceptance. */
+export function releaseRegistry(value = projectRegistry) {
+  const registry = registryAddress(value);
+  if (registry !== projectRegistry && !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(registry).hostname))
+    throw Error('Omnitron releases require ' + projectRegistry);
+  return registry;
+}
+
+// The pinned shared release driver defaults to public access. Bind both the
+// scope and registry for every read and write before it reaches npm.
+export function projectReleaseCommand(registry, run = releaseCommand) {
+  const target = releaseRegistry(registry);
+  return (cwd, executable, args, options) => {
+    if (executable !== 'npm') return run(cwd, executable, args, options);
+    const position = args.indexOf('--registry');
+    const scopes = args.filter(arg => arg.includes(':registry='));
+    if (position < 0 || args[position + 1] !== target ||
+        args.filter(arg => /^--registry(?:=|$)/.test(arg)).length !== 1 ||
+        scopes.length !== 1 || scopes[0] !== '--@omnitron-dev:registry=' + target)
+      throw Error('Unbound Omnitron registry operation');
+    if (args[0] !== 'publish') return run(cwd, executable, args, options);
+    const access = args.indexOf('--access');
+    if (access < 0 || !['public', 'restricted'].includes(args[access + 1]) ||
+        args.filter(arg => /^--access(?:=|$)/.test(arg)).length !== 1)
+      throw Error('Invalid npm access policy');
+    return run(cwd, executable, args.with(access + 1, 'restricted'), options);
+  };
+}
+
 /** Admission for a new release, before changing versions or building anything.
  * Prepared-release resumption uses its existing archive identity checks instead.
  * Availability is an observation, not a reservation; publication rechecks npm. */
 export async function assertReleaseVersionAvailable(root, packages, version, options = {}) {
   releaseTag(version);
-  const registry = registryAddress(options.registry), channel = distributionTag(version);
+  const registry = releaseRegistry(options.registry), channel = distributionTag(version);
   if (!Array.isArray(packages) || !packages.length) throw Error('Release registry preflight requires a nonempty package inventory');
   const names = new Set();
   for (const pkg of packages) {

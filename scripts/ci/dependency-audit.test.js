@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ReleaseCommandError } from '@xec-sh/ops/release';
 import { auditDependencies } from '../../.xec/release/dependency-audit.js';
 
 const require = createRequire(import.meta.url);
-const id = 'GHSA-fc5q-39xc-vjpf', source = 1247710;
-const url = 'https://github.com/advisories/' + id;
-const title = 'picomatch vulnerable to ReDoS through single-branch repeated extglobs';
+const id = 'GHSA-fc5q-39xc-vjpf';
 const owner = 'node_modules/@omnitron-dev/lumen';
 const modulePath = name => owner + '/node_modules/' + name;
-const level = high => ({ info: 0, low: 0, moderate: 0, high, critical: 0 });
 
 function fixture(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'sdk-audit-'));
@@ -33,99 +29,99 @@ function fixture(t) {
   return root;
 }
 
-// Current registry shapes, exercised against the installed packages above.
-function npmReport() {
-  const origin = { source, name: 'picomatch', dependency: 'picomatch', title, url, severity: 'high', cwe: ['CWE-1333'],
-    cvss: { score: 7.5, vectorString: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H' }, range: '<=4.0.7' };
-  const vulnerabilities = {};
-  for (const [name, via] of [['picomatch', [origin]], ['fdir', ['picomatch']], ['tinyglobby', ['fdir', 'picomatch']],
-    ['vite', ['picomatch', 'tinyglobby']], ['@omnitron-dev/lumen', ['vite']]]) {
-    vulnerabilities[name] = { name, severity: 'high', via, nodes: [name === '@omnitron-dev/lumen' ? owner : modulePath(name)] };
+const integrity = 'sha512-' + Buffer.alloc(64, 1).toString('base64');
+
+function inventory(root, manager, matcher = '4.0.7') {
+  if (manager === 'pnpm') {
+    const doc = entries => JSON.stringify({ packages: Object.fromEntries(entries.map(key => [key, { resolution: { integrity } }])) });
+    writeFileSync(path.join(root, 'pnpm-lock.yaml'), doc(['pnpm@12.16.1']) + '\n---\n' + doc(['vite@8.3.8', 'picomatch@' + matcher]));
+    return;
   }
-  return { auditReportVersion: 2, vulnerabilities, metadata: { vulnerabilities: { ...level(5), total: 5 }, dependencies: { total: 6 } } };
+  writeFileSync(path.join(root, 'package-lock.json'), JSON.stringify({
+    lockfileVersion: 3,
+    packages: {
+      '': { name: 'consumer' },
+      [owner]: { version: '0.4.19', resolved: 'file:archives/lumen.tgz' },
+      [modulePath('vite')]: { version: '8.3.8', resolved: 'https://registry.omnitron.dev/vite/-/vite-8.3.8.tgz', integrity },
+      [modulePath('picomatch')]: { version: matcher, inBundle: true },
+    },
+  }));
 }
 
-function pnpmReport() {
-  const finding = { version: '4.0.7', dev: false, optional: false, bundled: false, paths: [
-    '.>@omnitron-dev/lumen>vite>picomatch', '.>@omnitron-dev/lumen>vite>tinyglobby>picomatch',
-    '.>@omnitron-dev/lumen>vite>tinyglobby>fdir>picomatch',
-  ] };
-  return { advisories: { [source]: { id: source, title, module_name: 'picomatch', github_advisory_id: id, url,
-    vulnerable_versions: '<=4.0.7', patched_versions: null, patched_versions_unpublished: true, severity: 'high',
-    cwe: 'CWE-1333', findings: [finding] } }, metadata: { vulnerabilities: level(1), dependencies: 5,
-    devDependencies: 0, optionalDependencies: 0, totalDependencies: 5 } };
-}
-function audit(root, manager, report, status = 1) {
-  return auditDependencies(root, manager, { run: async (_cwd, executable, args) => {
-    assert.equal(executable, manager);
-    if (args[0] === 'list') return JSON.stringify([{ path: root }, { path: path.join(root, owner) }]);
-    assert.deepEqual(args, ['audit', '--audit-level=low', '--json', ...(manager === 'npm' ? ['--omit=dev', '--registry=https://registry.npmjs.org/'] : [])]);
-    if (status) throw new ReleaseCommandError(manager, status, JSON.stringify(report), '');
-    return JSON.stringify(report);
-  } });
+async function audit(root, manager, result, overrides = {}) {
+  const versions = [];
+  await auditDependencies(root, manager, {
+    run: async (_cwd, executable, args) => {
+      assert.equal(executable, 'pnpm');
+      assert.deepEqual(args, ['list', '-r', '--depth', '-1', '--json']);
+      return JSON.stringify([{ path: root }, { path: path.join(root, owner) }]);
+    },
+    request: async (target, options) => {
+      assert.equal(target, 'https://api.osv.dev/v1/querybatch');
+      assert.equal(options.redirect, 'error');
+      assert.deepEqual(Object.keys(options.headers), ['Content-Type']);
+      const { queries } = JSON.parse(options.body);
+      const results = queries.map(q => {
+        assert.deepEqual(Object.keys(q).sort(), ['package', 'version']);
+        assert.deepEqual(Object.keys(q.package).sort(), ['ecosystem', 'name']);
+        assert.equal(q.package.ecosystem, 'npm');
+        versions.push(q.package.name + '@' + q.version);
+        return result?.(q.package.name) ?? {};
+      });
+      return Response.json({ results });
+    },
+    ...overrides,
+  });
+  return versions;
 }
 
-test('pnpm workspace findings resolve through declared graph edges to the reviewed files', async t => {
+for (const manager of ['pnpm', 'npm']) {
+  test(manager + ' checks locked dependencies, including the toolchain or bundled artifacts, and the reviewed matcher', async t => {
+    const root = fixture(t);
+    inventory(root, manager);
+    const seen = await audit(root, manager, name => name === 'picomatch' ? { vulns: [{ id }] } : {});
+    assert.deepEqual(seen.sort(), ['picomatch@4.0.7', 'vite@8.3.8', manager === 'pnpm' ? 'pnpm@12.16.1' : '@omnitron-dev/lumen@0.4.19'].sort());
+    await assert.rejects(audit(root, manager, name => name === 'vite' ? { vulns: [{ id }] } : {}), /vite@8.3.8 GHSA/);
+    await assert.rejects(audit(root, manager, name => name === 'picomatch' ? { vulns: [{ id }, { id: 'GHSA-unknown' }] } : {}), /picomatch@4.0.7 GHSA-unknown/);
+    inventory(root, manager, '4.0.6');
+    await assert.rejects(audit(root, manager), /Unreviewed matcher/);
+  });
+}
+
+test('rejects malformed, truncated, cancelled and unavailable responses', async t => {
   const root = fixture(t);
-  const report = pnpmReport();
-  report.advisories[source].findings[0].paths.push(owner.split('/').join('__') + '>vite>picomatch');
-  report.metadata.devDependencies = 3;
-  report.metadata.optionalDependencies = 2;
-  await audit(root, 'pnpm', report);
-  t.mock.method(console, 'error', () => {});
-  for (const mutate of [
-    report => { report.advisories.other = report.advisories[source]; },
-    report => { report.advisories[source].findings[0].version = '4.0.6'; },
-    report => { report.advisories[source].findings[0].paths = ['.>unrelated>picomatch']; },
-    report => { report.advisories[source].findings[0].paths = ['elsewhere>vite>picomatch']; },
-    report => { report.metadata.totalDependencies = 1; },
-  ]) {
-    const report = pnpmReport(); mutate(report); await assert.rejects(audit(root, 'pnpm', report));
-  }
+  inventory(root, 'pnpm');
+  for (const sample of [{ next_page_token: 'more' }, { vulns: {} }, { vulns: [{}] }, { vulns: [{ id: 'a b' }] }, { error: 'failed' }])
+    await assert.rejects(audit(root, 'pnpm', () => sample));
+  await assert.rejects(audit(root, 'pnpm', undefined, { request: async () => Response.json({ results: [] }) }), /Incomplete/);
+  await assert.rejects(audit(root, 'pnpm', undefined, { request: async () => new Response(null, { status: 503 }) }), /HTTP 503/);
+  await assert.rejects(audit(root, 'pnpm', undefined, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+  await assert.rejects(audit(root, 'pnpm', undefined, { run: async () => '[]' }), /Incomplete pnpm/);
 });
 
-test('npm accepts only the reviewed origin and its actual installed dependents', async t => {
+test('rejects implicit npm registry fallback, unknown lock entries and missing lockfiles', async t => {
   const root = fixture(t);
-  await audit(root, 'npm', npmReport());
-  t.mock.method(console, 'error', () => {});
-  for (const mutate of [
-    report => { report.vulnerabilities.picomatch.via[0].source++; },
-    report => { report.vulnerabilities.vite.via.push({ source: 9999 }); },
-    report => { report.vulnerabilities.picomatch.nodes = []; },
-    report => { report.vulnerabilities.fdir.via = ['vite']; },
-    report => { report.metadata.vulnerabilities.low++; },
-  ]) {
-    const report = npmReport(); mutate(report); await assert.rejects(audit(root, 'npm', report));
-  }
-  await assert.rejects(audit(root, 'npm', npmReport(), 2), ReleaseCommandError);
-  await assert.rejects(audit(root, 'npm', { error: 'registry unavailable' }));
+  await assert.rejects(audit(root, 'npm'), { code: 'ENOENT' });
+  inventory(root, 'npm');
+  const lock = path.join(root, 'package-lock.json');
+  writeFileSync(lock, readFileSync(lock, 'utf8').replace('registry.omnitron.dev', 'registry.npmjs.org'));
+  await assert.rejects(audit(root, 'npm'), /Unapproved npm archive/);
+  writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'packages: {}\n');
+  await assert.rejects(audit(root, 'pnpm'), /Missing pnpm inventory/);
 });
 
-test('an unreported alias, a changed entry point or a matcher outside its SDK archive fails even with a clean registry report', async t => {
+test('an unreported alias, a changed entry point or a matcher outside its SDK archive fails even with a clean report', async t => {
   const root = fixture(t);
-  const clean = { auditReportVersion: 2, vulnerabilities: {}, metadata: { vulnerabilities: { ...level(0), total: 0 }, dependencies: { total: 6 } } };
-  await audit(root, 'npm', clean, 0);
+  inventory(root, 'npm');
+  await audit(root, 'npm');
   const original = path.join(root, modulePath('picomatch'));
   const alias = path.join(root, 'node_modules/extra');
   cpSync(original, alias, { recursive: true });
-  await assert.rejects(audit(root, 'npm', clean, 0), /Unaccounted/);
+  await assert.rejects(audit(root, 'npm'), /Unaccounted/);
   rmSync(alias, { recursive: true });
   writeFileSync(path.join(original, 'posix.js'), 'module.exports = {};');
-  await assert.rejects(audit(root, 'npm', clean, 0), /Unreviewed/);
+  await assert.rejects(audit(root, 'npm'), /Unreviewed/);
   cpSync(original, path.join(root, 'node_modules/picomatch'), { recursive: true });
   rmSync(original, { recursive: true });
-  await assert.rejects(audit(root, 'npm', clean, 0), /outside SDK archive/);
-});
-
-test('a new critical registry finding identifies the package and advisory in the failed step', async t => {
-  const root = fixture(t);
-  t.mock.method(console, 'error', () => {});
-  const report = npmReport();
-  const name = '@omnitron-dev/lumen';
-  const finding = { source: 123, dependency: name, severity: 'critical', title: 'Unreviewed finding', url: 'https://example.org/advisory/123' };
-  report.vulnerabilities = { [name]: { name, severity: 'critical', via: [finding], nodes: [owner] } };
-  report.metadata.vulnerabilities = { ...level(0), critical: 1, total: 1 };
-  await assert.rejects(audit(root, 'npm', report), {
-    message: 'Unreviewed npm advisory: ' + JSON.stringify({ package: name, severity: finding.severity, title: finding.title, url: finding.url }),
-  });
+  await assert.rejects(audit(root, 'npm'), /outside SDK archive/);
 });

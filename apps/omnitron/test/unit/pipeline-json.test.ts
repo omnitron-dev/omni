@@ -91,7 +91,7 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
     const summary = { id: graph.id, name: graph.name, revision: graph.revision };
     service.listPipelines.mockResolvedValueOnce({ items: [], total: 0 }).mockResolvedValue({ items: [summary], total: 1 });
     service.getPipeline.mockResolvedValue(graph);
-    service.createPipeline.mockRejectedValueOnce(new Error('reply lost'));
+    service.createPipeline.mockRejectedValueOnce(Object.assign(Error('reply lost'), { code: 'ECONNRESET' }));
     const prepared = { id: runId, status: 'awaiting-review', review: { digest: 'd'.repeat(64) } };
     service.prepareRun.mockResolvedValueOnce({ ...prepared, activity: { kind: 'build', ...scope } }).mockResolvedValueOnce(prepared);
     service.startRun.mockResolvedValue({ ...prepared, status: 'running' });
@@ -265,6 +265,60 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
     const old = await capture(() => pipelineSaveCommand('pipeline.json', { id: 'pipeline', expectedRevision: 'a'.repeat(64) }));
     expect(JSON.parse(old.err).error).toContain('Update the daemon');
     expect(service.updatePipeline).not.toHaveBeenCalled();
+  });
+  const saved = { id: 'one-id', name: 'inspect', revision: 'b'.repeat(64), description: null, triggers: [],
+    steps: [{ name: 'one', run: 'echo ready' }] };
+  const lostSave = () => Error('RPC request timed out after 60000ms');
+  it('confirms the saved graph on a new connection after a create reply was lost', async () => {
+    service.createPipeline.mockRejectedValueOnce(lostSave());
+    service.listPipelines.mockResolvedValueOnce({ items: [saved], total: 1 });
+    service.getPipeline.mockResolvedValueOnce(saved);
+    const result = await capture(() => pipelineSaveCommand('pipeline.json'));
+    expect(JSON.parse(result.out).data).toEqual({ ...saved, confirmation: 'observed' });
+    expect(service.createPipeline).toHaveBeenCalledTimes(1);
+    expect(service.getPipeline).toHaveBeenCalledExactlyOnceWith({ id: saved.id });
+    expect(service.updatePipeline).not.toHaveBeenCalled();
+  });
+  it.each([null, { ...saved, id: 'wrong' }, { ...saved, revision: 'f'.repeat(64) },
+    { ...saved, description: 'other' }, { ...saved, triggers: [{ type: 'manual', config: {} }] },
+    { ...saved, steps: [{ name: 'one', run: 'different secret' }] },
+  ])('never retries or accepts an unverified create after losing its reply (%#)', async stored => {
+    service.createPipeline.mockRejectedValueOnce(lostSave());
+    service.listPipelines.mockResolvedValueOnce({ items: [saved], total: 1 });
+    service.getPipeline.mockResolvedValueOnce(stored);
+    const result = await capture(() => pipelineSaveCommand('pipeline.json'));
+    expect(result.exitCode).toBe(1);
+    expect(result.out).toBe('');
+    expect(result.err).not.toContain('different secret');
+    expect(service.createPipeline).toHaveBeenCalledTimes(1);
+    expect(service.updatePipeline).not.toHaveBeenCalled();
+  });
+  it('does not admit an issuer when the acknowledged graph differs from its request', async () => {
+    const definition = deploymentBuildDefinition({ project: 'fixture', stack: 'edge', nodeId: 'issuer',
+      projectCommit: 'a'.repeat(40), omniCommit: 'b'.repeat(40) });
+    service.listPipelines.mockResolvedValueOnce({ items: [], total: 0 });
+    service.createPipeline.mockResolvedValueOnce({ ...definition, steps: [], id: 'mismatch', revision: 'e'.repeat(64) });
+    const output = await capture(() => pipelineRunCommand(definition, { prepare: true }));
+    expect(output.exitCode).toBe(1);
+    expect(service.prepareRun).not.toHaveBeenCalled();
+    expect(service.createPipeline).toHaveBeenCalledTimes(1);
+  });
+  it('does not turn a rejected create into a successful read', async () => {
+    service.createPipeline.mockRejectedValueOnce(Object.assign(lostSave(), { code: 403 }));
+    const result = await capture(() => pipelineSaveCommand('pipeline.json'));
+    expect(result.exitCode).toBe(1);
+    expect(service.listPipelines).not.toHaveBeenCalled();
+  });
+  it.each([true, false])('confirms only a new matching revision after a lost update (changed %s)', async changed => {
+    const expectedRevision = 'a'.repeat(64);
+    const current = { ...saved, revision: expectedRevision, conditionalUpdates: true };
+    service.getPipeline.mockResolvedValueOnce(current).mockResolvedValueOnce(changed ? saved : current);
+    service.updatePipeline.mockRejectedValueOnce(Object.assign(Error('reset'), { code: 'ECONNRESET' }));
+    const result = await capture(() => pipelineSaveCommand('pipeline.json', { id: saved.id, expectedRevision }));
+    if (changed) expect(JSON.parse(result.out).data.confirmation).toBe('observed');
+    else expect(result.exitCode).toBe(1);
+    expect(service.updatePipeline).toHaveBeenCalledTimes(1);
+    expect(service.listPipelines).not.toHaveBeenCalled();
   });
   it('preserves the explicit revision even if another editor changed the current definition', async () => {
     service.getPipeline.mockResolvedValue({ id: 'pipeline', revision: 'b'.repeat(64), conditionalUpdates: true });

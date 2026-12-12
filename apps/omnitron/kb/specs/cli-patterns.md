@@ -276,6 +276,7 @@ The CLI is organized into command groups:
 - `omnitron discover` -- Docker + SSH auto-discovery
 - `omnitron health-check [app]` -- Composable health probes
 - `omnitron pipeline list` reads each page of summaries in order, including revision, step count and trigger count. The catalog excludes command bodies, environment values and trigger configuration. A changed count or a repeated ID invalidates a multi-page read. `OmnitronPipelines.listPipelines` accepts an exact name, offset and a limit of 1–100 (default 25), returning `{ items, total }`. Read one complete definition with `omnitron pipeline show <uuid>`, MCP `pipeline.get` or Netron `getPipeline`. This explicit request includes environment values. Check the revision before editing or starting it.
+- If `omnitron pipeline save` loses its acknowledgement, the CLI reconnects and reads the saved definition without repeating the write. It reports `confirmation: "observed"` only for matching content, with an unchanged catalog revision during lookup. For updates it requires the same UUID and a new revision. This establishes current state without attributing the write to a particular caller.
 - `omnitron pipeline run/status` -- CI/CD execution and verification
 - `omnitron backup create/list/restore` -- Database backups
 - `omnitron k8s pods/deploy scale` -- Kubernetes

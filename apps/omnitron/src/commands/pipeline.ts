@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { log } from '@xec-sh/kit';
 import { readFile } from 'node:fs/promises';
 import type { IOmnitronPipelinesService } from '../shared/dto/services.js';
-import type { PipelineCatalogPage, PipelineDef, PipelineRun, PipelineSummary } from '../shared/dto/pipelines.js';
+import type { Pipeline, PipelineCatalogPage, PipelineDef, PipelineRun, PipelineSummary } from '../shared/dto/pipelines.js';
 import { emitJson, emitError } from './output.js';
 import { pipelineShellReceipt } from '../../data/operations/pipeline-shell-receipt.js';
 
@@ -134,27 +134,63 @@ async function resolveRunTarget(svc: IOmnitronPipelinesService, reference: strin
   return match;
 }
 
-/** Reuse only the original native graph. A lost create reply or concurrent caller must not register another definition. */
-async function issuerPipeline(svc: IOmnitronPipelinesService, definition: PipelineDef) {
-  const existing = async () => {
-    const item = await namedPipeline(svc, definition.name);
-    if (!item) return null;
-    const saved = await svc.getPipeline({ id: item.id });
-    if (!saved || saved.id !== item.id || saved.revision !== item.revision || saved.name !== definition.name)
-      throw Error('The issuer definition changed during review');
-    return saved;
-  };
-  let saved = await existing();
-  if (!saved) {
-    try { saved = await svc.createPipeline(definition); }
-    catch (error) {
-      saved = await existing();
-      if (!saved) throw error;
-    }
-  }
-  if (!isDeepStrictEqual(saved.steps, definition.steps) || !isDeepStrictEqual(saved.triggers, definition.triggers) || saved.description !== definition.description)
-    throw Error('The saved build Pipeline differs from the reviewed issuer command');
+async function unacknowledged(error: unknown) {
+  const { isRequestTimeout } = await import('../daemon/daemon-client.js');
+  const { isLostRpcAcknowledgement } = await import('../shared/dto/services.js');
+  return isRequestTimeout(error) || isLostRpcAcknowledgement(error);
+}
+
+function verifyDefinition(saved: Pipeline, definition: PipelineDef) {
+  if (!saved.id || !/^[a-f0-9]{64}$/.test(saved.revision) || saved.name !== definition.name.trim()
+    || (saved.description ?? null) !== (definition.description ?? null)
+    || !isDeepStrictEqual(saved.steps, definition.steps) || !isDeepStrictEqual(saved.triggers, definition.triggers ?? []))
+    throw Error('The saved pipeline differs from the reviewed definition');
+}
+
+async function observedDefinition(svc: IOmnitronPipelinesService, definition: PipelineDef, id?: string): Promise<Pipeline | null> {
+  const name = definition.name.trim();
+  const item = id ? null : await namedPipeline(svc, name);
+  const target = id ?? item?.id;
+  if (!target) return null;
+  const saved = await svc.getPipeline({ id: target });
+  if (!saved || saved.id !== target || (item && saved.revision !== item.revision))
+    throw Error('The saved pipeline changed during review');
+  verifyDefinition(saved, definition);
   return saved;
+}
+
+/** Never repeat a write to resolve a lost reply. Report only what the fresh connection actually observed. */
+async function saveDefinition(svc: IOmnitronPipelinesService, definition: PipelineDef, update?: { id: string; expectedRevision: string }) {
+  const current = update && await svc.getPipeline({ id: update.id });
+  if (update && !current) throw Error(`Pipeline '${update.id}' not found`);
+  if (current && !current.conditionalUpdates) throw Error('Update the daemon to support conditional pipeline edits');
+  try {
+    const saved = await (update ? svc.updatePipeline({ ...update, definition }) : svc.createPipeline(definition));
+    if (update && saved.id !== update.id) throw Error('The update returned a different pipeline ID');
+    verifyDefinition(saved, definition);
+    return saved;
+  } catch (error) {
+    if (!await unacknowledged(error) || (update && current?.revision !== update.expectedRevision)) throw error;
+    const saved = await withPipelines(peer => observedDefinition(peer, definition, update?.id));
+    if (!saved || saved.revision === update?.expectedRevision)
+      throw Error('Save reply lost. The requested revision is unconfirmed. Inspect the catalog before retrying', { cause: error });
+    return { ...saved, confirmation: 'observed' as const };
+  }
+}
+
+/** Reuse only the original native graph across issuer preparations. */
+async function issuerPipeline(svc: IOmnitronPipelinesService, definition: PipelineDef) {
+  const saved = await observedDefinition(svc, definition);
+  if (saved) return saved;
+  try {
+    return await saveDefinition(svc, definition);
+  } catch (error) {
+    // A concurrent issuer may already have registered this exact graph.
+    if ((error as { code?: string })?.code !== '23505') throw error;
+    const concurrent = await observedDefinition(svc, definition);
+    if (!concurrent) throw error;
+    return concurrent;
+  }
 }
 
 export async function pipelineRunCommand(id: string | PipelineDef, options: { paramsFile?: string; runId?: string; prepare?: boolean; expectedRevision?: string } = {}): Promise<void> {
@@ -182,9 +218,7 @@ export async function pipelineRunCommand(id: string | PipelineDef, options: { pa
       try {
         prepared = await svc.prepareRun(request);
       } catch (error) {
-        const { isRequestTimeout } = await import('../daemon/daemon-client.js');
-        const { isLostRpcAcknowledgement } = await import('../shared/dto/services.js');
-        if (!isRequestTimeout(error) && !isLostRpcAcknowledgement(error)) throw error;
+        if (!await unacknowledged(error)) throw error;
         // The server matches the original actor, revision and private parameters before returning its receipt.
         return withPipelines(async reconnected => finish(reconnected, await reconnected.prepareRun(request)));
       }
@@ -270,14 +304,12 @@ export async function pipelineSaveCommand(file: string, options: { id?: string; 
     if (!options.id && options.expectedRevision)
       throw new Error('--expected-revision requires --id');
     const definition = parseDefinition(await readFile(file, 'utf8'));
-    const result = await withPipelines(async (svc) => {
-      if (!options.id) return svc.createPipeline(definition);
-      const current = await svc.getPipeline({ id: options.id });
-      if (!current) throw new Error(`Pipeline '${options.id}' not found`);
-      if (!current.conditionalUpdates) throw new Error('Update the daemon to support conditional pipeline edits');
-      return svc.updatePipeline({ id: options.id, definition, expectedRevision: options.expectedRevision! });
-    });
-    if (!emitJson(result)) log.success(`Pipeline saved: ${result.id} (${result.name})`);
+    const update = options.id ? { id: options.id, expectedRevision: options.expectedRevision! } : undefined;
+    const result = await withPipelines(svc => saveDefinition(svc, definition, update));
+    if (!emitJson(result)) {
+      const action = 'confirmation' in result ? 'Matching definition verified after a lost reply' : 'Pipeline saved';
+      log.success(`${action} — ${result.id} (${result.name})`);
+    }
   } catch (error) {
     emitError(`Failed: ${(error as Error).message}`);
     process.exitCode = 1;

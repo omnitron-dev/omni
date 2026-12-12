@@ -250,13 +250,13 @@ export function FormAlert({
   const handleRef = useForkRef(ref, outerRef);
 
   useEffect(() => {
-    if (!autoScroll) return undefined;
+    if (!autoScroll || typeof requestAnimationFrame !== 'function') return undefined;
     // Schedule after paint so we measure the alert in its final
     // position. `nearest` keeps the dialog stable instead of
     // jumping to the very top, which would feel jarring if the
     // alert is already visible.
     const id = requestAnimationFrame(() => {
-      ref.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      ref.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
     });
     return () => cancelAnimationFrame(id);
   }, [autoScroll]);

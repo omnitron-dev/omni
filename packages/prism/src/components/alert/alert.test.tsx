@@ -15,6 +15,21 @@ import userEvent from '@testing-library/user-event';
 import { Alert, InlineAlert, FormAlert } from './alert.js';
 
 describe('FormAlert', () => {
+  it('announces an error even in a renderer without scrolling', () => {
+    const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1);
+    try {
+      render(<FormAlert autoScroll>Could not save</FormAlert>);
+      const alert = screen.getByRole('alert');
+      Object.defineProperty(alert, 'scrollIntoView', { configurable: true, value: undefined });
+      const callback = frame.mock.calls.at(-1)?.[0];
+      expect(callback).toBeTypeOf('function');
+      callback?.(0);
+      expect(alert).toHaveTextContent('Could not save');
+    } finally {
+      frame.mockRestore();
+    }
+  });
+
   it('announces itself assertively and as a whole', () => {
     render(<FormAlert>Could not save the order</FormAlert>);
 

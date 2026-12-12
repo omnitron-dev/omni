@@ -12,13 +12,12 @@
  * in `release/manifest.ts` and `release/layout.ts`.
  */
 
-import { execFile } from 'node:child_process';
+import { releaseCommand } from '@xec-sh/ops/release';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 
 import { resolveProjectStacks } from '../config/project-stacks.js';
 import { ProjectRegistry } from '../project/registry.js';
@@ -27,7 +26,7 @@ import { planBuildRoot, readFrameworkLayout, resolveCheckouts } from './layout.j
 import { assertReleaseId, releasesRoot } from './load.js';
 import { releaseWorkspaceDirectory } from './workspace-source.js';
 import { readPackageGates, runPackageGates } from './package-gates.js';
-import { runStep, uncertainBuildStep, type StepResult } from './build-step.js';
+import { must, runStep, uncertainBuildStep } from './build-step.js';
 import { resolveRegistryFramework } from './registry-framework.js';
 import { reproduceVendoredFramework, requireFrameworkCommit, vendoredFrameworkSource } from './vendored-framework.js';
 import { checkoutFrameworkSource, projectFrameworkSource, assertFrameworkInput } from './framework-source.js';
@@ -40,7 +39,6 @@ import { readReleaseSource } from './source.js';
 export { readReleaseSource } from './source.js';
 import type { GateOutcome, ReleaseManifest, ReleaseSource } from './manifest.js';
 
-const exec = promisify(execFile);
 const MINUTE = 60_000;
 const acceptedFrameworkReproductions = new Set<string>();
 
@@ -138,21 +136,6 @@ export interface BuildOutcome {
   readonly durationMs: number;
 }
 
-async function git(args: string[], cwd: string): Promise<string> {
-  const { stdout } = await exec('git', args, { cwd, maxBuffer: 64 * 1024 * 1024 });
-  return stdout.trim();
-}
-
-/** A step that must succeed for there to be a release at all. */
-async function must(what: string, run: Promise<StepResult>, logFile: string): Promise<StepResult> {
-  const r = await run;
-  if (r.code !== 0 || r.timedOut) {
-    throw new Error(
-      `${what} failed (${r.timedOut ? 'timed out' : `exit ${r.code === null ? 'by signal' : r.code}`}) — ${logFile}\n${r.diagnostic}`,
-    );
-  }
-  return r;
-}
 
 /**
  * Every `@omnitron-dev/*` the install linked, and those that resolve outside
@@ -417,6 +400,13 @@ async function buildRelease(
   const bin = path.dirname(process.execPath);
   env['PATH'] = [bin, ...(env['PATH'] ?? '').split(path.delimiter).filter(dir => dir && dir !== bin)].join(path.delimiter);
   const signal = options.signal;
+  const git = (args: string[], cwd: string) => releaseCommand(cwd, 'git', args, {
+    ...(signal && { signal }), timeoutMs: 120_000, outputLimit: 64 * 1024 * 1024,
+    onEvent(event) {
+      if (event.type === 'command-complete' && event.outputTruncated)
+        throw Error('Incomplete Git output during release selection');
+    },
+  });
   const ctx = { env, ...(signal ? { signal } : {}) };
   const step = (cmd: string, args: string[], opts: { cwd: string; logFile: string; timeoutMs: number }) =>
     runStep(cmd, args, { ...opts, env, ...(signal ? { signal } : {}) });

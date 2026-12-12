@@ -75,12 +75,6 @@ describe('an artifact build starts from nothing', () => {
   it('does both before the compiler runs', () => {
     const body = runBuildBody();
     const output = body.indexOf("rmSync(path.join(appDir, 'dist')");
-    // The COMMAND, not the function that runs it: the build moved to
-    // `execInGroup(…)` so its deadline would reach the whole process tree,
-    // and the old spelling answered -1 — an assertion that failed about the
-    // wrong thing. Third anchor in this repo on that same literal; each was
-    // making a true claim and each broke on a rename that changed none of
-    // them.
     const compile = body.indexOf("resolvePnpm(), ['build']");
     expect(compile, 'the build call is where this test can find it').toBeGreaterThan(0);
 
@@ -88,14 +82,12 @@ describe('an artifact build starts from nothing', () => {
   });
 
   it('does not fail the build because the output was not there', () => {
-    // A first build has no `dist`, and a `dist` somebody else owns is the
-    // build's problem to report, not this step's.
     const body = runBuildBody();
     const at = body.indexOf("rmSync(path.join(appDir, 'dist')");
     const around = body.slice(Math.max(0, at - 200), at + 200);
 
     expect(around).toMatch(/force: true/);
-    expect(around).toMatch(/try \{|catch/);
+    expect(around).not.toMatch(/catch/);
   });
 });
 

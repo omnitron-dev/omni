@@ -32,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { stripComments } from '../../../../scripts/lib/strip-comments.mjs';
 
 import { NodeUpgradeService } from '../../src/services/node-upgrade.service.js';
-import { ownBundleStaging } from '../../src/services/bundle-builder.js';
+import { allocateBundleWorkspace } from '../../src/services/bundle-builder.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -213,18 +213,19 @@ describe('the trail it leaves', () => {
  * directory.
  */
 describe('one bundle of omnitron itself, two callers', () => {
-  it('stages each caller somewhere of its own', () => {
-    const fleet = ownBundleStaging('4212');
-    const console1 = ownBundleStaging('4212-ab10cd01');
-    const console2 = ownBundleStaging('4212-ab20cd02');
-
-    expect(new Set([fleet, console1, console2]).size).toBe(3);
-    expect(ownBundleStaging('4212')).toBe(fleet);
+  it('isolates even simultaneous builds with exactly the same label', async () => {
+    const work = ['4212', '4212', '4212-ab20cd02'].map(allocateBundleWorkspace);
+    try {
+      expect(new Set(work.map(w => w.directory)).size).toBe(3);
+      expect(work.every(w => path.dirname(w.directory) === path.resolve(os.tmpdir()))).toBe(true);
+      expect(work.every(w => path.basename(w.directory).includes('4212'))).toBe(true);
+      await work[0]!.cleanup();
+      expect(work.map(w => w.verify())).toEqual([false, true, true]);
+    } finally { await Promise.all(work.map(w => w.cleanup())); }
   });
 
-  it('stages under the temporary directory, not the working one', () => {
-    expect(ownBundleStaging('4212').startsWith(os.tmpdir())).toBe(true);
-    expect(path.basename(ownBundleStaging('4212'))).toContain('4212');
+  it('rejects a caller label with path separators', () => {
+    expect(() => allocateBundleWorkspace('../unrelated')).toThrow(/label/);
   });
 
   it('is what both callers use', () => {

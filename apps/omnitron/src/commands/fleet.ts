@@ -229,7 +229,8 @@ export async function fleetUpgradeCommand(
   // successful operation into a failed report and leaves the caller with no
   // idea which it was.
   const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
-  let bundle: import('../services/bundle-builder.js').OwnBundle | null = null;
+  const { uncertainBuildStep } = await import('../release/build-step.js');
+  let session: ReturnType<typeof import('../services/bundle-builder.js').allocateBundleWorkspace> | undefined;
   if (!(await requireDaemon(client, 'cannot upgrade a fleet'))) {
     await client.disconnect();
     return;
@@ -263,7 +264,7 @@ export async function fleetUpgradeCommand(
 
     // Built before the plan is printed, because the plan names the version
     // and the version comes from the build.
-    const { buildOwnBundle, findWorkspaceRoot, readWorkspace, describeTree, upgradeWorkspaceRefusal, OMNITRON_PACKAGE } =
+    const { allocateBundleWorkspace, buildOwnBundle, findWorkspaceRoot, readWorkspace, describeTree, upgradeWorkspaceRefusal, OMNITRON_PACKAGE } =
       await import('../services/bundle-builder.js');
     // Not `process.cwd()`: run from `apps/omnitron`, that is two levels below
     // the packages this has to bundle, and the failure it produces —
@@ -286,7 +287,8 @@ export async function fleetUpgradeCommand(
     }
     const s = createProgress();
     s.start('Building a bundle from this working tree...');
-    bundle = await buildOwnBundle({ workspaceRoot, label: String(process.pid) });
+    session = allocateBundleWorkspace(String(process.pid));
+    const bundle = await buildOwnBundle({ workspaceRoot, directory: session.directory });
     s.stop(`Built ${bundle.version}`);
     if (bundle.dirty) {
       // Only reachable with --allow-dirty, asked for deliberately — and the
@@ -350,13 +352,17 @@ export async function fleetUpgradeCommand(
       process.exitCode = 1;
     }
   } catch (err) {
+    if (session && uncertainBuildStep(err)) {
+      log.warn(`Build termination unconfirmed. Preserving ${session.directory}`);
+      session = undefined;
+    }
     log.error(`Fleet upgrade failed: ${(err as Error).message}`);
     process.exitCode = 1;
   } finally {
     // Both of them, and on every path out: nothing to ship and a failure
     // both return early, and the tree is there either way.
-    await bundle?.cleanup();
-    await client.disconnect();
+    try { await session?.cleanup(); }
+    finally { await client.disconnect(); }
   }
 }
 

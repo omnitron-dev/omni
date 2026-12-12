@@ -32,7 +32,7 @@ export { resolvePnpmForTests };
 
 import { sha256File } from '../release/portable-archive.js';
 
-import { execInGroup } from './exec-in-group.js';
+import { must, runStep, uncertainBuildStep } from '../release/build-step.js';
 
 // =============================================================================
 // Types
@@ -338,17 +338,22 @@ export class ArtifactBuilder {
       packDirectory: fs.mkdtempSync(path.join(os.tmpdir(), 'omnitron-pack-')),
       packCache: new Map(),
     };
+    let uncertain = false;
     try {
       for (const entry of entries) {
         if (entry.enabled === false) continue;
         try {
           built.push(await this.buildWithSession(entry, options, session));
         } catch (err) {
+          if (uncertainBuildStep(err)) {
+            uncertain = true;
+            throw err;
+          }
           failed.push({ app: entry.name, error: (err as Error).message });
         }
       }
     } finally {
-      fs.rmSync(session.packDirectory, { recursive: true, force: true });
+      if (!uncertain) fs.rmSync(session.packDirectory, { recursive: true, force: true });
     }
 
     return { built, failed };
@@ -503,50 +508,12 @@ export class ArtifactBuilder {
     // fixing it per app means fixing it again for every app added later.
     // Clearing the record above is what makes this safe — `rm -rf dist`
     // alone leaves tsc believing the output it just deleted is current.
-    try {
-      fs.rmSync(path.join(appDir, 'dist'), { recursive: true, force: true });
-    } catch {
-      // Not there, or not ours: the build below is what reports.
-    }
+    // Missing output is normal. Any failure to remove stale code must stop packaging.
+    fs.rmSync(path.join(appDir, 'dist'), { recursive: true, force: true });
 
-    try {
-      // A deadline for the whole build TREE — see `exec-in-group.ts` for why
-      // `execFile`'s own timeout bounded nothing here.
-      //
-      // Thirty minutes, not the five this used to name, and the difference is
-      // the point. Five were never enforced, so nothing ever hit them; made
-      // real, they would have refused tonight's deployment, whose build of
-      // `main` took 21 minutes at load ~100 on 16 cores (another project's
-      // Rust builds) and was progressing the whole time. What a limit here is
-      // FOR is a build that has stopped making progress — which today hangs
-      // the deployment forever, since a start in flight is never retried —
-      // not one that is slow because the machine is busy.
-      await execInGroup(resolvePnpm(), ['build'], { cwd: appDir, ...(env ? { env } : {}), timeout: 30 * 60_000 });
-    } catch (err: any) {
-      // Everything the child said, in the order a reader wants it. `stderr`
-      // alone produced `Build failed for payments: ` — an empty string, because
-      // `tsc` writes its diagnostics to STDOUT and `pnpm` writes the exit
-      // code to stderr only when it feels like it. A build that failed for a
-      // reason nobody can read is a build nobody can fix: the reason was
-      // `'"@omnitron-dev/titan-database"' has no exported member named
-      // 'ResilientPgClient'`, and it sat in `stdout` while the error said
-      // nothing at all.
-      const said = [err.stdout, err.stderr]
-        .map((s: unknown) => (typeof s === 'string' ? s.trim() : ''))
-        .filter(Boolean)
-        .join('\n')
-        .slice(-1500);
-      const how = err.timedOut
-        ? ' (stopped after 30 minutes — the build and everything it started)'
-        : err.code !== undefined && err.code !== null
-          ? ` (exit ${err.code})`
-          : err.signal
-            ? ` (killed by ${err.signal})`
-            : '';
-      throw new Error(`Build failed for ${appName}${how}: ${said || err.message || 'the build said nothing'}`, {
-        cause: err,
-      });
-    }
+    await must(`Build for ${appName}`, runStep(resolvePnpm(), ['build'], {
+      cwd: appDir, ...(env && { env }), timeoutMs: 30 * 60_000,
+    }));
   }
 
   /** A checked release ships all production packages from its clean, target-specific install. */
@@ -622,6 +589,7 @@ export class ArtifactBuilder {
     const pkgName = manifest?.name ?? appName;
     const staging = await fsp.mkdtemp(path.join(os.tmpdir(), 'omnitron-artifact-'));
     const bundleDir = path.join(staging, 'bundle');
+    let uncertain = false;
 
     try {
       // The app's own repository, which is not necessarily omnitron's: this
@@ -651,10 +619,14 @@ export class ArtifactBuilder {
       await archiveBundle(bundleDir, outputPath);
       return checksum;
     } catch (err) {
+      if (uncertainBuildStep(err)) {
+        uncertain = true;
+        throw err;
+      }
       // A failed pack must not replace a previously usable artifact.
       throw new ArtifactWithoutDependencies(appName, (err as Error).message, outputPath);
     } finally {
-      await fsp.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      if (!uncertain) await fsp.rm(staging, { recursive: true, force: true });
     }
   }
 

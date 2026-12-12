@@ -22,9 +22,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 
+import { must, runStep, uncertainBuildStep } from '../release/build-step.js';
 import { resolvePnpm } from '../shared/pnpm.js';
 import { readBuildStamp } from '../shared/build-stamp.js';
 import { copyBundleOverride, readBundleOverrides, readWorkspaceOverrideInputs } from './bundle-overrides.js';
@@ -41,7 +40,6 @@ import {
   type Workspace,
 } from './local-bundle.js';
 
-const exec = promisify(execFile);
 
 /** What a built bundle says about itself. */
 export interface BundleMetadata {
@@ -288,6 +286,13 @@ export function packedCachePath(cacheRoot: string, name: string, version: string
  * workspace tends to put it.
  */
 export function clearBuildInfo(packageDir: string): void {
+  // Inspect each component before the first unlink. Following a linked parent
+  // would remove a different package's build records.
+  const tmp = path.join(packageDir, 'node_modules', '.tmp');
+  for (const dir of [packageDir, path.join(packageDir, 'dist'), path.join(packageDir, 'node_modules'), tmp]) {
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw Error(`Expected a physical build directory at ${dir}`);
+  }
   const candidates = [
     'tsconfig.tsbuildinfo',
     '.tsbuildinfo',
@@ -296,23 +301,13 @@ export function clearBuildInfo(packageDir: string): void {
     'dist/.tsbuildinfo',
     'dist/tsconfig.build.tsbuildinfo',
   ];
-  for (const rel of candidates) {
-    try {
-      fs.rmSync(path.join(packageDir, rel), { force: true });
-    } catch {
-      // Not there, or not ours to remove: the build is what reports.
-    }
-  }
-
   // `node_modules/.tmp` is a directory of them, one per tsconfig.
-  const tmp = path.join(packageDir, 'node_modules', '.tmp');
-  try {
+  if (fs.lstatSync(tmp, { throwIfNoEntry: false })) {
     for (const name of fs.readdirSync(tmp)) {
-      if (name.endsWith('.tsbuildinfo')) fs.rmSync(path.join(tmp, name), { force: true });
+      if (name.endsWith('.tsbuildinfo')) candidates.push(path.join('node_modules', '.tmp', name));
     }
-  } catch {
-    // No such directory is the common case.
   }
+  for (const rel of candidates) fs.rmSync(path.join(packageDir, rel), { force: true });
 }
 
 /**
@@ -541,7 +536,7 @@ export async function describeTree(cwd: string, env: NodeJS.ProcessEnv = process
   let dirty = true;
   let sourceTime: string | undefined;
   try {
-    const { stdout } = await exec('git', ['show', '-s', '--format=%H %cI', 'HEAD'], { cwd, env });
+    const { stdout } = await must('Git revision', runStep('git', ['show', '-s', '--format=%H %cI', 'HEAD'], { cwd, env, timeoutMs: 60_000 }));
     const [sha, time] = stdout.trim().split(' ');
     if (sha && /^[a-f0-9]{40}$/.test(sha) && time) {
       sourceTime = new Date(time).toISOString();
@@ -551,7 +546,7 @@ export async function describeTree(cwd: string, env: NodeJS.ProcessEnv = process
     // Not a repository, or no commits. `localVersion` says `nocommit`.
   }
   try {
-    const { stdout } = await exec('git', ['status', '--porcelain'], { cwd, env });
+    const { stdout } = await must('Git status', runStep('git', ['status', '--porcelain'], { cwd, env, timeoutMs: 60_000 }));
     dirty = stdout.trim().length > 0;
   } catch {
     // Same.
@@ -587,11 +582,15 @@ export async function buildBundle(options: BuildBundleOptions): Promise<BuildBun
   const version = localVersion(plan.root.version, tree.commit, stamp);
 
   const outDir = path.resolve(options.outDir);
-  const staging = `${outDir}.building`;
-  fs.rmSync(staging, { recursive: true, force: true });
-  fs.mkdirSync(path.join(staging, VENDOR_DIR), { recursive: true });
+  const requireVacantOutput = () => {
+    if (fs.lstatSync(outDir, { throwIfNoEntry: false })) throw Error(`Bundle output already exists: ${outDir}`);
+  };
+  requireVacantOutput();
+  fs.mkdirSync(path.dirname(outDir), { recursive: true });
+  const staging = fs.mkdtempSync(`${outDir}.building-`);
 
   try {
+    fs.mkdirSync(path.join(staging, VENDOR_DIR));
     for (const archive of inherited.archives) {
       copyBundleOverride(archive, path.join(staging, VENDOR_DIR));
     }
@@ -601,8 +600,14 @@ export async function buildBundle(options: BuildBundleOptions): Promise<BuildBun
     // of the root would produce a tarball we would immediately unpack, and
     // the bundle's root IS the install directory.
     for (const rel of options.include ?? ['dist', 'webapp/dist', 'data', 'README.md']) {
+      if (path.isAbsolute(rel) || rel.split(/[\\/]/).some(part => !part || part === '.' || part === '..')) {
+        throw Error('Bundle entries must be relative paths inside the root package');
+      }
       const from = path.join(rootDir, rel);
       if (!fs.existsSync(from)) continue;
+      if (fs.realpathSync(from) !== path.join(fs.realpathSync(rootDir), rel)) {
+        throw Error('Bundle entries must not cross symbolic links');
+      }
       const to = path.join(staging, rel);
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.cpSync(from, to, { recursive: true });
@@ -636,18 +641,9 @@ export async function buildBundle(options: BuildBundleOptions): Promise<BuildBun
       // `clearBuildInfo`. It is what made this guard's own rebuild useless
       // on the first package that needed it.
       clearBuildInfo(dir);
-      try {
-        await exec(resolvePnpm(), ['--dir', dir, 'run', 'build'], {
-          cwd: workspaceRoot,
-          maxBuffer: 16 * 1024 * 1024,
-        });
-      } catch (err) {
-        throw new Error(
-          `${vendored.name} ships 'dist' and its 'dist' is out of date (${stale}), and rebuilding it failed: ` +
-            `${(err as Error).message.slice(0, 300)}`,
-          { cause: err }
-        );
-      }
+      await must(`Rebuilding ${vendored.name} (${stale})`, runStep(resolvePnpm(), ['--dir', dir, 'run', 'build'], {
+        cwd: workspaceRoot, timeoutMs: 30 * 60_000,
+      }));
       // What this package hashed to a moment ago is no longer what it is:
       // the build decision and the packing step both read that number.
       options.packCache?.delete(dir);
@@ -689,10 +685,9 @@ export async function buildBundle(options: BuildBundleOptions): Promise<BuildBun
       // directory pnpm installs itself into, so a bare name is an ENOENT for
       // every build the daemon runs and for none that a developer runs by
       // hand. See `shared/pnpm.ts`.
-      await exec(resolvePnpm(), ['--dir', dir, 'pack', '--pack-destination', path.join(staging, VENDOR_DIR)], {
-        cwd: workspaceRoot,
-        maxBuffer: 16 * 1024 * 1024,
-      });
+      await must(`Packing ${vendored.name}`, runStep(resolvePnpm(),
+        ['--dir', dir, 'pack', '--pack-destination', path.join(staging, VENDOR_DIR)],
+        { cwd: workspaceRoot, timeoutMs: 10 * 60_000 }));
       if (!fs.existsSync(produced)) {
         // `pnpm pack` names the file from the manifest, and the planner named
         // it the same way — a mismatch here means one of them changed, and
@@ -727,12 +722,14 @@ export async function buildBundle(options: BuildBundleOptions): Promise<BuildBun
     };
     fs.writeFileSync(path.join(staging, BUNDLE_METADATA_FILE), JSON.stringify(metadata, null, 2) + '\n');
 
-    fs.rmSync(outDir, { recursive: true, force: true });
+    // Never remove a colliding destination. A published tree is non-empty,
+    // so even a concurrent publisher cannot replace it by rename.
+    requireVacantOutput();
     fs.renameSync(staging, outDir);
 
     return { outDir, metadata, plan };
   } catch (err) {
-    fs.rmSync(staging, { recursive: true, force: true });
+    if (!uncertainBuildStep(err)) fs.rmSync(staging, { recursive: true, force: true });
     throw err;
   }
 }
@@ -903,15 +900,27 @@ export async function archiveBundle(bundleDir: string, archivePath: string): Pro
 /** The package omnitron itself is — what a node's own upgrade is built from. */
 export const OMNITRON_PACKAGE = '@omnitron-dev/omnitron';
 
-/**
- * Where one build of omnitron's own bundle is staged.
- *
- * Under the temporary directory and named by the caller's label, so that the
- * console upgrading one node and a `fleet upgrade` running in a terminal
- * never stage into each other's directory.
- */
-export function ownBundleStaging(label: string): string {
-  return path.join(os.tmpdir(), `omnitron-bundle-${label}`);
+/** The launcher owns this directory, including when its worker fails. */
+export function allocateBundleWorkspace(label: string) {
+  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(label)) throw Error('Invalid build label');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), `omnitron-bundle-${label}-`));
+  const owner = fs.lstatSync(directory, { bigint: true });
+  const verify = () => {
+    const current = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+    if (!current) return false;
+    if (!current.isDirectory() || owner.dev !== current.dev || owner.ino !== current.ino) {
+      throw Error('Bundle workspace changed during the build');
+    }
+    return true;
+  };
+  return {
+    directory,
+    archive: path.join(directory, 'bundle.tar.gz'),
+    verify,
+    async cleanup() {
+      if (verify()) await fs.promises.rm(directory, { recursive: true });
+    },
+  };
 }
 
 /** A built bundle of omnitron itself, ready to be packed and installed. */
@@ -922,8 +931,6 @@ export interface OwnBundle {
   readonly dirty: boolean;
   /** Pack it for transfer. The same archive, however often this is called. */
   pack(): Promise<string>;
-  /** Remove the staging tree and the archive. Safe to call more than once. */
-  cleanup(): Promise<void>;
 }
 
 /**
@@ -991,12 +998,13 @@ export function ownBuildRefusal(input: {
  */
 export async function buildOwnBundle(options: {
   readonly workspaceRoot: string;
-  /** What distinguishes this build's staging directory from another's. */
-  readonly label: string;
+  /** Empty private directory allocated by the rollout or CLI. */
+  readonly directory: string;
   readonly logger?: { info(message: string): void };
 }): Promise<OwnBundle> {
-  const staging = ownBundleStaging(options.label);
-  const archivePath = `${staging}.tar.gz`;
+  const staging = path.join(options.directory, 'bundle');
+  const archivePath = path.join(options.directory, 'bundle.tar.gz');
+  if (fs.readdirSync(options.directory).length) throw Error('Bundle workspace is not empty');
   const built = await buildBundle({
     workspaceRoot: options.workspaceRoot,
     rootPackage: OMNITRON_PACKAGE,
@@ -1009,12 +1017,6 @@ export async function buildOwnBundle(options: {
     version: built.metadata.version,
     dirty: built.metadata.dirty,
     pack: () => (packed ??= archiveBundle(built.outDir, archivePath)),
-    cleanup: async () => {
-      // The staging tree is hundreds of megabytes; leaving it behind fills
-      // the temporary directory one upgrade at a time.
-      await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
-      await fs.promises.rm(archivePath, { force: true }).catch(() => undefined);
-    },
   };
 }
 

@@ -13,7 +13,7 @@ import { describe, it, expect } from 'vitest';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
-import { execInGroup } from '../../src/project/exec-in-group.js';
+import { must, runStep } from '../../src/release/build-step.js';
 
 const alive = (pid: number) => {
   try {
@@ -52,52 +52,29 @@ describe('the old deadline, measured', () => {
 });
 
 describe('a deadline that reaches the whole tree', () => {
-  it('stops a grandchild when the first process obeys', async () => {
-    const t0 = Date.now();
-    const err: any = await execInGroup('sh', ['-c', EXITS_ON_TERM], { timeout: 300, killGraceMs: 500 }).catch(
-      (e) => e,
-    );
-    expect(err.timedOut).toBe(true);
-    expect(Date.now() - t0).toBeLessThan(3_000);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(alive(grandchildOf(err.stdout))).toBe(false);
+  const sh = (script: string, timeoutMs = 5000) => runStep('sh', ['-c', script], { cwd: process.cwd(), timeoutMs });
+  it.each([EXITS_ON_TERM, WAITS_ON_ITS_CHILDREN])('stops the grandchild of %s', async script => {
+    const start = Date.now();
+    const result = await sh(script, 500);
+    expect(result).toMatchObject({ timedOut: true, code: null });
+    expect(Date.now() - start).toBeLessThan(3500);
+    const pid = grandchildOf(result.stdout);
+    expect(pid).toBeGreaterThan(1);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(alive(pid)).toBe(false);
   });
 
-  it('stops a grandchild when the first process ignores the signal', async () => {
-    const t0 = Date.now();
-    const err: any = await execInGroup('sh', ['-c', WAITS_ON_ITS_CHILDREN], {
-      timeout: 300,
-      killGraceMs: 500,
-    }).catch((e) => e);
-    expect(err.timedOut).toBe(true);
-    // Deadline plus grace, not the grandchild's own eight seconds.
-    expect(Date.now() - t0).toBeLessThan(3_000);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(alive(grandchildOf(err.stdout))).toBe(false);
+  it('names the deadline and retains what the build said', async () => {
+    await expect(must('Compile', sh('echo compiling; sleep 5', 500))).rejects.toThrow(/timed out[\s\S]*compiling/);
   });
 
-  it('names the deadline, and carries what the build said', async () => {
-    const err: any = await execInGroup('sh', ['-c', 'echo compiling; sleep 5'], {
-      timeout: 300,
-      killGraceMs: 200,
-    }).catch((e) => e);
-    expect(err.message).toMatch(/exceeded 300 ms and was stopped with everything it started/);
-    expect(err.stdout).toContain('compiling');
+  it('returns output after a successful command', async () => {
+    await expect(must('Compile', sh('echo done'))).resolves.toMatchObject({ stdout: 'done', code: 0 });
   });
 
-  it('returns output and does not time out when the command finishes in time', async () => {
-    // The control: a helper that always "timed out" would pass the tests above.
-    const out = await execInGroup('sh', ['-c', 'echo done'], { timeout: 5_000 });
-    expect(out.stdout.trim()).toBe('done');
-  });
-
-  it('reports a failure as a failure, with the exit code the caller reads', async () => {
-    const err: any = await execInGroup('sh', ['-c', 'echo "TS2307: cannot find" >&2; exit 2'], {
-      timeout: 5_000,
-    }).catch((e) => e);
-    expect(err.timedOut).toBe(false);
-    expect(err.code).toBe(2);
-    expect(err.stderr).toContain('TS2307');
+  it('reports the compiler and package manager diagnostics with the exit code', async () => {
+    await expect(must('Compile', sh('echo "TS2307: cannot find"; echo failed >&2; exit 2')))
+      .rejects.toThrow(/exit 2[\s\S]*TS2307[\s\S]*failed/);
   });
 });
 
@@ -111,7 +88,7 @@ describe('the artifact build uses it', () => {
     const src = fs.readFileSync(new URL('../../src/project/artifact-builder.ts', import.meta.url), 'utf8');
     const { stripComments } = await import('../../../../scripts/lib/strip-comments.mjs');
     const code = stripComments(src);
-    expect(code).toMatch(/execInGroup\(resolvePnpm\(\), \['build'\]/);
+    expect(code).toMatch(/runStep\(resolvePnpm\(\), \['build'\]/);
     expect(code).not.toMatch(/[^A-Za-z]exec\(resolvePnpm\(\), \['build'\]/);
   });
 });

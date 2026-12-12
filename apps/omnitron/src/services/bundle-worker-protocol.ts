@@ -1,3 +1,8 @@
+import { lstatSync } from 'node:fs';
+
+/** EX_TEMPFAIL. The worker cannot confirm that a nested pack/build has exited. */
+export const UNCONFIRMED_BUILD = 75;
+
 /**
  * How the bundle-build child says why it failed.
  *
@@ -29,4 +34,17 @@ export function failureReason(stderr: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** A worker cannot select a different rollout's archive. */
+export function readBundleResult(stdout: string, archive: string): string {
+  let result: { archive?: unknown; version?: unknown };
+  try { result = JSON.parse(stdout.trimEnd().split('\n').pop() ?? ''); }
+  catch { throw Error('The bundle build printed no result'); }
+  if (!result || typeof result.version !== 'string' || !result.version.trim() || result.archive !== archive) {
+    throw Error('The bundle build returned an invalid version or archive');
+  }
+  const stat = lstatSync(archive, { throwIfNoEntry: false });
+  if (!stat?.isFile() || !stat.size) throw Error('The bundle archive is missing, linked or empty');
+  return result.version;
 }

@@ -105,7 +105,7 @@ describe('the bundle builder asks before it copies', () => {
     git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'one');
     stampIn(path.join(pkg, 'dist'), { ...clean, commit: B });
 
-    await expect(buildOwnBundle({ workspaceRoot: root, label: `stamp-${process.pid}` })).rejects.toThrow(
+    await expect(buildOwnBundle({ workspaceRoot: root, directory: tmp() })).rejects.toThrow(
       /was compiled from bbbbbbbb .* the tree is at/,
     );
     const outDir = path.join(root, 'output');

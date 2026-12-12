@@ -420,46 +420,30 @@ export class NodeUpgradeService {
    * a build that hung.
    */
   private async buildInChild(workspace: string, label: string): Promise<BuiltBundle> {
-    const { execFile } = await import('node:child_process');
-    const { ownBundleStaging } = await import('./bundle-builder.js');
-    const { failureReason } = await import('./bundle-worker-protocol.js');
+    const { releaseCommand, ReleaseCommandError } = await import('@xec-sh/ops/release');
+    const { allocateBundleWorkspace } = await import('./bundle-builder.js');
+    const { failureReason, readBundleResult, UNCONFIRMED_BUILD } = await import('./bundle-worker-protocol.js');
+    const { uncertainBuildStep } = await import('../release/build-step.js');
     const worker = fileURLToPath(new URL('./bundle-build-worker.js', import.meta.url));
-    const staging = ownBundleStaging(label);
-    const cleanup = async () => {
-      await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
-      await fs.promises.rm(`${staging}.tar.gz`, { force: true }).catch(() => undefined);
-    };
-    const stdout = await new Promise<string>((resolve, reject) => {
-      execFile(
-        process.execPath,
-        [...process.execArgv, worker, workspace, label],
-        { maxBuffer: 16 * 1024 * 1024, timeout: 15 * 60_000 },
-        (err, out, errOut) => {
-          if (err) {
-            // The child's own sentence when it gave one; the tail of its
-            // output only when it died before it could (a crash, a kill).
-            const reason = failureReason(String(errOut)) ?? String(errOut).trim().split('\n').slice(-4).join(' | ');
-            reject(new Error(`the bundle build failed: ${reason || err.message}`));
-          } else resolve(String(out));
-        },
-      );
-    }).catch(async (err: Error) => {
-      await cleanup();
-      throw err;
-    });
-    const line = stdout.trim().split('\n').pop() ?? '';
-    let parsed: { version?: string; archive?: string };
+    const session = allocateBundleWorkspace(label);
+    const signal = AbortSignal.timeout(15 * 60_000);
     try {
-      parsed = JSON.parse(line) as { version?: string; archive?: string };
-    } catch {
-      await cleanup();
-      throw new Error('the bundle build printed no result');
+      const stdout = await releaseCommand(workspace, process.execPath,
+        [...process.execArgv, worker, workspace, session.directory],
+        { signal, timeoutMs: 0, outputLimit: 256 * 1024 });
+      if (!session.verify()) throw Error('Bundle workspace is missing');
+      const version = readBundleResult(stdout, session.archive);
+      return { version, archive: session.archive, cleanup: session.cleanup };
+    } catch (error) {
+      if (uncertainBuildStep(error) || signal.aborted ||
+        (error instanceof ReleaseCommandError && error.status === UNCONFIRMED_BUILD)) {
+        throw Error(`Build termination unconfirmed. Preserving ${session.directory}`, { cause: error });
+      }
+      await session.cleanup();
+      if (!(error instanceof ReleaseCommandError)) throw error;
+      const reason = failureReason(error.stderr) ?? error.stderr.trim().split('\n').slice(-4).join(' | ');
+      throw new Error(`the bundle build failed: ${reason || error.message}`, { cause: error });
     }
-    if (!parsed.version || !parsed.archive) {
-      await cleanup();
-      throw new Error('the bundle build named no version or archive');
-    }
-    return { version: parsed.version, archive: parsed.archive, cleanup };
   }
 
   private dequeue(nodeId: string): void {

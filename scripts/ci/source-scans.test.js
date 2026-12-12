@@ -74,11 +74,13 @@ test('installation snapshots distinguish an unbuilt workspace executable from a 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'scan-report-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  for (const file of ['.xec/commands/check-scans.js', '.xec/config.yaml', 'scripts/lib/scan-receipt.js', 'scripts/lib/strip-comments.mjs']) {
+  for (const file of ['.xec/commands/check-scans.js', '.xec/config.yaml', 'scripts/lib/scan-receipt.js', 'scripts/lib/strip-comments.mjs', 'scripts/lib/destructive-operations.js']) {
     await write(root, file, await fs.readFile(path.join(repo, file)));
   }
   await write(root, 'package.json', JSON.stringify({ type: 'module' }));
   // Use the installed APIs while keeping the fixture's node_modules isolated.
+  await write(root, 'node_modules/typescript/package.json', JSON.stringify({ type: 'module', exports: './index.js' }));
+  await write(root, 'node_modules/typescript/index.js', 'export { default } from ' + JSON.stringify(import.meta.resolve('typescript')) + ';\n');
   await write(root, 'node_modules/@xec-sh/ops/package.json', JSON.stringify({ type: 'module', exports: { '.': './index.js', './pipeline': './pipeline.js' } }));
   await write(root, 'node_modules/@xec-sh/ops/index.js', 'export { fs, path } from ' + JSON.stringify(import.meta.resolve('@xec-sh/ops')) + ';\n');
   await write(root, 'node_modules/@xec-sh/ops/pipeline.js', 'export { Pipeline } from ' + JSON.stringify(import.meta.resolve('@xec-sh/ops/pipeline')) + ';\n');
@@ -87,7 +89,7 @@ async function fixture(t) {
     await write(root, file, worklists.includes(path.basename(name, '.mjs')) ? await fs.readFile(path.join(repo, file))
       : actor + "completeScan(import.meta.url, 'complete', { checked: 1 });\n");
   }
-  await write(root, 'apps/omnitron/src/commands/daemon-cmd.ts', "export function daemonKill() {\n  fs.unlinkSync(socket);\n}\n");
+  await write(root, 'apps/omnitron/src/daemon/pid-manager.ts', "export class PidManager {\n  signal(pid:number) { process.kill(pid, 'SIGTERM'); }\n}\n");
   await write(root, 'apps/omnitron/src/example.ts', "export function removeExample() {\n  db.deleteFrom('demo');\n}\n");
   for (const [name, source, built] of [['current', 100, 200], ['older', 300, 100], ['unbuilt', 100], ['no-src']]) {
     await write(root, 'packages/' + name + '/package.json', '{}');

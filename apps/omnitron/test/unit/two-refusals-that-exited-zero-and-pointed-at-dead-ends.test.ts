@@ -151,6 +151,23 @@ describe('omnitron deploy app', () => {
   });
 });
 
+describe.each([
+  ['deploy', deployCommand, '<id>'],
+  ['rollback', rollbackCommand, '<previous-release-id>'],
+] as const)('%s guidance', (_action, run, releaseId) => {
+  it('previews the selected release and never suggests an unreviewed start', async () => {
+    await run('main');
+    const advice = said();
+    expect(advice).toContain('omnitron release status <project>');
+    expect(advice).toContain(`omnitron stack check-release <project> <stack> ${releaseId}`);
+    const starts = advice.split('\n').map(line => line.trim()).filter(line => line.startsWith('omnitron stack start '));
+    expect(starts).toEqual([`omnitron stack start <project> <stack> --release ${releaseId} --dry-run`]);
+    expect(advice).toContain('omnitron stack status <project> <stack>');
+    expect(advice).toContain('migration');
+    expect(reached).not.toHaveBeenCalled();
+  });
+});
+
 describe('omnitron deploy build', () => {
   it('exits 1 for an app it cannot build', async () => {
     await projectBuildCommand('no-such-app');
@@ -173,5 +190,9 @@ describe('the CLI definitions', () => {
     expect(cli).toMatch(/release\s*\.command\('show <id>'\)/);
     expect(definitionOf('build <project>')).toContain("'--for <stack>'");
     expect(definitionOf('start <project> <stack>')).toContain("'--release <id>'");
+    expect(definitionOf('start <project> <stack>')).toContain("'--dry-run'");
+    expect(cli).toContain(".command('check-release <project> <stack> <release>')");
+    expect(cli).toContain(".command('status <project>')");
+    expect(cli).toContain(".command('status <project> <stack>')");
   });
 });

@@ -59,97 +59,32 @@ export async function projectBuildCommand(app: string): Promise<void> {
   log.info(`  Built at: ${artifact.builtAt}`);
 }
 
-/**
- * `omnitron deploy app <app>` — not implemented; says so, and where deployment is.
- *
- * What this used to do: connect to the remote daemon and call
- * `restartApp({ name: app })`, then print `Deployed '<app>' to <alias>`. No
- * artifact was built, nothing was transferred, nothing was installed. The
- * `--strategy rolling|blue-green|canary` and `--version` flags were accepted
- * and read by nothing.
- *
- * `rollback` was the SAME call — byte for byte the same operation under a
- * different name — and printed `Rolled back`. A rollback is a control you
- * reach for when something is already wrong; discovering at that moment that
- * it only restarts the version you are trying to get away from is the most
- * expensive time to discover it.
- *
- * Deployment in this system is a STACK operation, and it is implemented:
- * `stack start` provisions the node, builds and ships the artifact over SSH,
- * installs dependencies and verifies health. This command belonged to a
- * different, unfinished model — one app to one server by alias — that never
- * had a deployer behind it.
- *
- * The refusal that replaced it was wrong in three places, measured
- * 2026-09-23. It exited 0, so a script took it for a deployment. It said the
- * remote path «has never been executed» and that «no project config declares
- * `stacks.nodes`» — while `sample/test` declares one node and the audit trail
- * held 28 `stack.start sample/test` rows from an operator, 5 of them that day.
- * And it sent the reader to `omnitron remote restart <alias>` — a restart,
- * not a deployment, on a registry that answered «No remote servers
- * registered». The `--target` flag existed only to fill in that line.
- *
- * What it says now is what works today: `stack start`, and for a stack that
- * takes releases only, the two commands its own refusal names
- * (`ProjectService`, «takes releases only»).
- */
-export async function deployCommand(app: string): Promise<void> {
-  log.error(`\`omnitron deploy app\` is not implemented: nothing was deployed.`);
-  log.info('');
-  log.info('Deployment is a stack operation:');
-  log.info('');
-  log.info('    omnitron stack start <project> <stack>');
-  log.info('');
-  log.info("A stack whose config says `release: { mode: 'required' }` takes releases only:");
-  log.info('');
+// These retired per-app commands never select an artifact. Show a review for the
+// operator's stack, without inventing target identities, recovery inputs or a digest.
+function showReleaseReview(release: '<id>' | '<previous-release-id>'): void {
+  log.info('Check the running release and preview the proposed stack change.');
+  log.info('    omnitron release status <project>');
+  log.info(`    omnitron stack check-release <project> <stack> ${release}`);
+  log.info(`    omnitron stack start <project> <stack> --release ${release} --dry-run`);
+  log.info('Review the target, migration compatibility and recovery release before applying the plan.');
+  log.info('After launch, verify all application generations and their health.');
+  log.info('    omnitron stack status <project> <stack>');
+}
+
+export async function deployCommand(_app: string): Promise<void> {
+  log.error('`omnitron deploy app` is not implemented. No release was selected and nothing was deployed.');
+  log.info('Build a release if you do not have a qualified release ID.');
   log.info('    omnitron release build <project> --for <stack>');
-  log.info('    omnitron stack start <project> <stack> --release <id>');
-  log.info('');
-  log.info('To build an artifact without shipping it:');
-  log.info('');
-  log.info(`    omnitron deploy build ${app}`);
+  showReleaseReview('<id>');
   process.exitCode = 1;
 }
 
-/**
- * `omnitron rollback <app>` — not implemented; names the rollback that exists.
- *
- * It called `restartApp` — the identical operation to `deploy`, restarting
- * the running version. There is no version history behind this path.
- *
- * Its refusal, measured 2026-09-23, opened with «does not roll back: it
- * restarted the running version of 'main'» — read on its own, a report that
- * `main` had just been restarted, from a command that does nothing. It exited
- * 0. It said the stack deployer «has itself never been executed», against 28
- * operator `stack.start sample/test` rows in the audit trail. It said artifacts
- * «are kept per version on the node»: the node's path is
- * `/opt/omnitron/artifacts/<project>/<app>/<version>` (remote-deployer), the
- * version is the app's package.json version, and every app in all 23 release
- * manifests on this machine is 0.0.1 — one directory per app, which each
- * deployment overwrites (from the code; not checked on a node). And its
- * advice, `omnitron stack start <project> <stack>`, is refused without
- * `--release` by a stack that takes releases only, as `sample/test` does.
- *
- * The rollback that does exist is the release before, for a remote stack
- * (a local one takes no release: `admitRelease`). Releases are kept where
- * they were built or pulled, not on the node; `stack start --release` ships
- * the release's own artifacts, onto a running stack too
- * (`ProjectService.startStackOnce`: «putting a release onto a running stack
- * is the point»), and the node installs any artifact whose checksum differs
- * from what it has. So `release list`, then `stack start --release` with the
- * previous id, is the way back — read from the code, not exercised here as a
- * rollback.
- */
-export async function rollbackCommand(app: string): Promise<void> {
-  log.error(`\`omnitron rollback\` is not implemented: nothing was done to '${app}'.`);
-  log.info('');
-  log.info('The way back for a remote stack is the previous release:');
-  log.info('');
+export async function rollbackCommand(_app: string): Promise<void> {
+  log.error('`omnitron rollback` is not implemented. No release was selected and nothing was done.');
+  log.info('Choose a verified release that can read the current data, including writes after migration.');
   log.info('    omnitron release list');
-  log.info('    omnitron stack start <project> <stack> --release <previous-release-id>');
-  log.info('');
-  log.info("The project checkout must be at that release's project commit");
-  log.info('(`omnitron release show <id>` names it); `stack start` refuses, naming it, when it is not.');
+  log.info('    omnitron release show <previous-release-id>');
+  showReleaseReview('<previous-release-id>');
   process.exitCode = 1;
 }
 

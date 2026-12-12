@@ -241,6 +241,18 @@ export async function createArchive(options: CreateArchiveOptions): Promise<void
   const sourceRoot = await fs.realpath(options.sourceDirectory);
   const outputPath = path.join(await fs.realpath(path.dirname(options.outputFile)), path.basename(options.outputFile));
   if (!path.isAbsolute(options.outputFile) || outputPath === sourceRoot || outputPath.startsWith(sourceRoot + path.sep)) throw new Error('Archive output must be outside its source snapshot');
+  // Keep the encoder's partial output private. A losing writer never unlinks
+  // a file published by another operation, even when the encoder is external.
+  const stage = await fs.mkdtemp(path.join(path.dirname(outputPath), '.encode-'));
+  try {
+    const outputFile = path.join(stage, 'payload');
+    await encodeArchive({ ...options, outputFile });
+    options.signal.throwIfAborted();
+    await fs.link(outputFile, outputPath);
+  } finally { await fs.rm(stage, { recursive: true, force: true }); }
+}
+
+async function encodeArchive(options: CreateArchiveOptions): Promise<void> {
   if (options.format === '7z') { await createSevenZip(options); return; }
   const file = await fs.open(options.outputFile, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
   const sink = new ArchiveFileWriter(file, options.signal, options.onProgress);
@@ -253,8 +265,7 @@ export async function createArchive(options: CreateArchiveOptions): Promise<void
       await command('tar', [...(compression ? [compression] : []), '-c', '-f', '-', '--no-recursion', '--no-xattrs', '--null', '-T', '-'],
         { cwd: options.sourceDirectory, signal: options.signal, stdin: entries.join('\0') + '\0', stdout: sink });
     }
-  } catch (error) { await fs.unlink(options.outputFile).catch(() => {}); throw error; }
-  finally { await file.close(); }
+  } finally { await file.close(); }
 }
 
 /** Native tools only write stdout. Validated manifest paths are the sole filesystem authority. */
@@ -285,8 +296,6 @@ export async function restoreArchive(options: RestoreArchiveOptions): Promise<vo
 
 /** 7z requires a seekable destination; it is never offered as an automatic extraction format. */
 async function createSevenZip(options: CreateArchiveOptions): Promise<void> {
-  try { await fs.lstat(options.outputFile); throw new Error('Archive output already exists'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const controller = new AbortController();
   const signal = AbortSignal.any([options.signal, controller.signal]);
   let checking: Promise<void> | undefined;
@@ -306,8 +315,7 @@ async function createSevenZip(options: CreateArchiveOptions): Promise<void> {
       { cwd: options.sourceDirectory, signal });
     clearInterval(timer); await checking; await check(); signal.throwIfAborted(); await fs.chmod(options.outputFile, 0o600);
     await command('7z', ['t', '-bd', '-bso0', '-bsp0', '-bse2', '--', options.outputFile], { cwd: options.sourceDirectory, signal });
-  } catch (error) { await fs.unlink(options.outputFile).catch(() => {}); throw error; }
-  finally { clearInterval(timer); await checking; }
+  } finally { clearInterval(timer); await checking; }
 }
 
 let observed: { until: number; value: FileArchiveCapabilities } | undefined;

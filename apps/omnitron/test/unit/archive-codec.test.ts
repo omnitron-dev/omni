@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
@@ -155,6 +156,23 @@ describe('probed native archive codecs through Xec', () => {
       await restoreArchive({ format: format.format, manifest: value, archiveFile, outputDirectory: target, signal: signal() });
       expect(await fs.readdir(path.join(target, 'root'))).toEqual([]);
     }
+  });
+  it('publishes atomically and leaves a concurrent writer intact', async () => {
+    const directory = await temp(), snapshot = path.join(directory, 'snapshot');
+    await fs.mkdir(snapshot, { mode: 0o700 });
+    await fs.mkdir(path.join(snapshot, 'root'), { mode: 0o700 });
+    const outputFile = path.join(directory, 'output');
+    const value: FileArchiveManifest = { protocol: 1, rootName: 'root', entries: [rootEntry] };
+    let written = false;
+    await expect(createArchive({
+      format: 'tar', manifest: value, sourceDirectory: snapshot, outputFile, signal: signal(),
+      onProgress: () => {
+        if (!written) writeFileSync(outputFile, 'concurrent', { flag: 'wx' });
+        written = true;
+      },
+    })).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(await fs.readFile(outputFile, 'utf8')).toBe('concurrent');
+    expect((await fs.readdir(directory)).sort()).toEqual(['output', 'snapshot']);
   });
   it('does not overwrite an existing archive or include undeclared snapshot files', async () => {
     const directory = await temp(), snapshot = path.join(directory, 'snapshot'); await fs.mkdir(snapshot, { mode: 0o700 });

@@ -25,6 +25,7 @@ const row = (pid: number, ppid: number, elapsedSeconds = 3600): PsRow => ({
   pid,
   ppid,
   command: `node fork-worker.js --id=${pid}`,
+  startedAt: 'original',
   elapsedSeconds,
 });
 
@@ -37,9 +38,9 @@ function janitor(rows: PsRow[], alive: (pid: number) => boolean, owned: number[]
     gracefulMs: 1,
   });
   // `reap` is where the signals go; capture rather than send them.
-  (j as unknown as { reap: (pids: number[]) => Promise<number> }).reap = async (pids) => {
-    killed.push(...pids);
-    return pids.length;
+  (j as unknown as { reap: (candidates: PsRow[]) => Promise<number> }).reap = async (candidates) => {
+    killed.push(...candidates.map(r => r.pid));
+    return candidates.length;
   };
   return { j, killed };
 }
@@ -69,9 +70,9 @@ describe('the process listing is asynchronous', () => {
       isAlive: () => false,
       gracefulMs: 1,
     });
-    (j as unknown as { reap: (pids: number[]) => Promise<number> }).reap = async (pids) => {
-      killed.push(...pids);
-      return pids.length;
+    (j as unknown as { reap: (candidates: PsRow[]) => Promise<number> }).reap = async (candidates) => {
+      killed.push(...candidates.map(r => r.pid));
+      return candidates.length;
     };
 
     await j.coldStartSweep();
@@ -99,7 +100,7 @@ describe('coldStartSweep and the orphan it could not see', () => {
    * EADDRINUSE and gave up — and the console blamed the applications.
    */
   it('reaps a worker reparented to init', async () => {
-    const orphan = { pid: 500, ppid: 1, command: 'node fork-worker.js', elapsedSeconds: 16_000 };
+    const orphan = { pid: 500, ppid: 1, command: 'node fork-worker.js', startedAt: 'original', elapsedSeconds: 16_000 };
     // pid 1 is alive. That is the point: liveness of the REAPER says nothing
     // about the liveness of the parent that actually started this process.
     const { j, killed } = janitor([orphan], (pid) => pid === 1);
@@ -113,7 +114,7 @@ describe('coldStartSweep and the orphan it could not see', () => {
     // The incident this guard was added for: a unit test whose `process.pid`
     // was a vitest worker reached `coldStartSweep` and killed every backend of
     // the live stand. A foreign parent that is ALIVE is not a dead one.
-    const otherDaemonsChild = { pid: 501, ppid: 4242, command: 'node fork-worker.js', elapsedSeconds: 900 };
+    const otherDaemonsChild = { pid: 501, ppid: 4242, command: 'node fork-worker.js', startedAt: 'original', elapsedSeconds: 900 };
     const { j, killed } = janitor([otherDaemonsChild], (pid) => pid === 4242 || pid === 1);
 
     await j.coldStartSweep();
@@ -122,7 +123,7 @@ describe('coldStartSweep and the orphan it could not see', () => {
   });
 
   it('leaves its own children alone', async () => {
-    const mine = { pid: 502, ppid: process.pid, command: 'node fork-worker.js', elapsedSeconds: 5 };
+    const mine = { pid: 502, ppid: process.pid, command: 'node fork-worker.js', startedAt: 'original', elapsedSeconds: 5 };
     const { j, killed } = janitor([mine], () => true);
 
     await j.coldStartSweep();
@@ -319,7 +320,7 @@ describe('reap — a signal sent is not a process gone', () => {
     // Measured: every orphan holding a port ignored SIGTERM and stayed in `R`.
     const signals: Array<[number, string]> = [];
     let dead = false;
-    const { j, logs, spy } = realJanitor([{ pid: 700, ppid: 1, command: 'node fork-worker.js', elapsedSeconds: 100 }], {
+    const { j, logs, spy } = realJanitor([{ pid: 700, ppid: 1, command: 'node fork-worker.js', startedAt: 'original', elapsedSeconds: 100 }], {
       kill: (pid, sig) => { signals.push([pid, sig]); if (sig === 'SIGKILL') dead = true; },
       alive: (pid) => (pid === 700 ? !dead : true),
     });
@@ -343,8 +344,8 @@ describe('reap — a signal sent is not a process gone', () => {
     // The old code returned 2.
     const { j, spy } = realJanitor(
       [
-        { pid: 701, ppid: 1, command: 'node fork-worker.js', elapsedSeconds: 100 },
-        { pid: 702, ppid: 1, command: 'node fork-worker.js', elapsedSeconds: 100 },
+        { pid: 701, ppid: 1, command: 'node fork-worker.js', startedAt: 'original', elapsedSeconds: 100 },
+        { pid: 702, ppid: 1, command: 'node fork-worker.js', startedAt: 'original', elapsedSeconds: 100 },
       ],
       {
         kill: (pid) => {
@@ -360,7 +361,7 @@ describe('reap — a signal sent is not a process gone', () => {
   });
 
   it('does not report a process that survived SIGKILL as reaped', async () => {
-    const { j, logs, spy } = realJanitor([{ pid: 702, ppid: 1, command: 'node fork-worker.js', elapsedSeconds: 100 }], {
+    const { j, logs, spy } = realJanitor([{ pid: 702, ppid: 1, command: 'node fork-worker.js', startedAt: 'original', elapsedSeconds: 100 }], {
       kill: () => { /* signals land, the process does not care */ },
       alive: () => true,
     });

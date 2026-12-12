@@ -120,7 +120,7 @@ describe('an abandoned child', () => {
     const j = new ProcessJanitor({
       getOwnedPids: () => new Set<number>(),
       listProcesses: () => [
-        { pid: 7858, ppid: process.pid, command: 'node titan-pm/dist/fork-worker.js', elapsedSeconds: 18_635 },
+        { pid: 7858, ppid: process.pid, command: 'node titan-pm/dist/fork-worker.js', startedAt: 'original', elapsedSeconds: 18_635 },
       ],
       logger: silent as never,
       kill: ((pid: number) => { killed.push(pid); }) as never,
@@ -140,7 +140,7 @@ describe('an abandoned child', () => {
     const j = new ProcessJanitor({
       getOwnedPids: () => new Set<number>(),
       listProcesses: () => [
-        { pid: 999, ppid: process.pid, command: 'node titan-pm/dist/fork-worker.js', elapsedSeconds: 1 },
+        { pid: 999, ppid: process.pid, command: 'node titan-pm/dist/fork-worker.js', startedAt: 'original', elapsedSeconds: 1 },
       ],
       logger: silent as never,
       kill: ((pid: number) => { killed.push(pid); }) as never,

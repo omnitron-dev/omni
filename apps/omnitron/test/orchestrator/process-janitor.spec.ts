@@ -48,10 +48,10 @@ describe('ProcessJanitor', () => {
     killSpy.mockRestore();
   });
 
-  function makeListProcesses(rows: Array<Omit<PsRow, 'elapsedSeconds'> & { elapsedSeconds?: number }>) {
+  function makeListProcesses(rows: Array<Omit<PsRow, 'elapsedSeconds' | 'startedAt'> & { elapsedSeconds?: number }>) {
     // Default to 600s (10 min) so existing tests don't accidentally hit the
     // new minProcessAgeSeconds guard.
-    const filled: PsRow[] = rows.map((r) => ({ ...r, elapsedSeconds: r.elapsedSeconds ?? 600 }));
+    const filled: PsRow[] = rows.map((r) => ({ ...r, startedAt: 'original', elapsedSeconds: r.elapsedSeconds ?? 600 }));
     for (const r of filled) alivePids.add(r.pid);
     return () => filled;
   }
@@ -59,6 +59,16 @@ describe('ProcessJanitor', () => {
   function isAlive(pid: number) {
     return alivePids.has(pid);
   }
+
+  it('reads stable worker identities and rejects incomplete or similar ps rows', () => {
+    const rows = __test__.parseForkWorkers([
+      '  91234  1 04:32 Sun Dec  6 09:00:00 2026 node /opt/titan-pm/dist/fork-worker.js --id=1',
+      '  91235  1 04:32 node /opt/titan-pm/dist/fork-worker.js',
+      '  91236  1 04:32 Sun Dec  6 09:00:00 2026 node /opt/titan-pm/dist/fork-worker.js.map',
+    ].join('\n'));
+    expect(rows).toEqual([{ pid: 91234, ppid: 1, elapsedSeconds: 272, startedAt: 'Sun Dec  6 09:00:00 2026',
+      command: 'node /opt/titan-pm/dist/fork-worker.js --id=1' }]);
+  });
 
   it('does not reap pids the orchestrator owns', async () => {
     const list = makeListProcesses([
@@ -167,9 +177,53 @@ describe('ProcessJanitor', () => {
     });
     const m = await janitor.runSweep();
     expect(m.orphansFound).toBe(1);
-    // Both signals threw EPERM — net successful kills are 0; killErrors
-    // is the gap (the metric records this without crashing).
-    expect(m.killErrors).toBeGreaterThanOrEqual(0);
+    expect(m.killErrors).toBe(1);
+    expect(m.orphansKilled).toBe(0);
+  });
+
+  it.each(['replacement', 'claimed', 'unreadable', 'command', 'age', 'parent'])(
+    'does not escalate after a change of identity or ownership (%s)', async (change) => {
+      const row = { pid: 91234, ppid: process.pid, command: 'fork-worker', elapsedSeconds: 80, startedAt: 'original' };
+      const signals: string[] = [];
+      const owned = new Set<number>();
+      const janitor = new ProcessJanitor({
+        gracefulMs: 1,
+        getOwnedPids: () => owned,
+        listProcesses: () => {
+          if (!signals.length) return [row];
+          if (change === 'unreadable') return null;
+          if (change === 'claimed') owned.add(row.pid);
+          return [{ ...row,
+            ...(change === 'replacement' && { startedAt: 'new' }),
+            ...(change === 'age' && { elapsedSeconds: 1 }),
+            ...(change === 'parent' && { ppid: 1 }),
+            ...(change === 'command' && { command: 'new' }),
+          }];
+        },
+        kill: (_, signal) => { signals.push(signal); },
+        isAlive: () => !signals.includes('SIGKILL'),
+      });
+      expect(await janitor.runSweep()).toMatchObject({ orphansKilled: 0, killErrors: 1 });
+      expect(signals).toEqual(['SIGTERM']);
+    },
+  );
+
+  it('checks ownership again before the first signal, including during cold start', async () => {
+    const owned = new Set<number>();
+    const kill = vi.fn();
+    let scans = 0;
+    const janitor = new ProcessJanitor({
+      gracefulMs: 1,
+      getOwnedPids: () => owned,
+      listProcesses: () => {
+        if (++scans > 1) owned.add(91234);
+        return [{ pid: 91234, ppid: 1, startedAt: 'original', command: 'fork-worker', elapsedSeconds: 60 }];
+      },
+      kill,
+      isAlive: () => false,
+    });
+    expect(await janitor.coldStartSweep()).toBe(0);
+    expect(kill).not.toHaveBeenCalled();
   });
 
   it('does NOT reap a young (under minProcessAge) process even if not in owned set', async () => {

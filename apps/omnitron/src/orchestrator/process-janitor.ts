@@ -109,6 +109,8 @@ export interface PsRow {
   readonly command: string;
   /** Seconds since process started (etimes from ps). 0 if unknown. */
   readonly elapsedSeconds: number;
+  /** Stable ps lstart in the C locale and UTC, independent of the sweep time. */
+  readonly startedAt: string;
 }
 
 export interface JanitorSweepMetrics {
@@ -222,7 +224,7 @@ export class ProcessJanitor {
       { count: stale.length, pids: stale.slice(0, 10).map((r) => r.pid) },
       'janitor: cold start — reaping stale fork-workers from a previous daemon',
     );
-    return this.reap(stale.map((r) => r.pid));
+    return this.reap(stale);
   }
 
   /** Begin periodic sweeps. Idempotent. */
@@ -323,7 +325,7 @@ export class ProcessJanitor {
         { count: orphans.length, pids: orphans.slice(0, 10).map((r) => r.pid) },
         'janitor: orphan fork-workers detected',
       );
-      const result = await this.reap(orphans.map((r) => r.pid));
+      const result = await this.reap(orphans);
       killed = result;
       killErrors = orphans.length - result;
     }
@@ -357,65 +359,56 @@ export class ProcessJanitor {
     return row.ppid === REAPER_PID || !this.isAlive(row.ppid);
   }
 
-  /**
-   * SIGTERM all pids → wait `gracefulMs` → SIGKILL any survivor.
-   * Returns the number of pids successfully terminated (including
-   * those killed forcefully).
-   */
-  /**
-   * SIGTERM, a grace period, then SIGKILL for whatever is still there.
-   *
-   * Three things this used to get wrong, and all three were invisible:
-   *
-   *  - **A process was counted twice.** One that answered `ESRCH` to SIGTERM
-   *    (already gone) scored a success, and then scored a second one in the
-   *    SIGKILL pass for not being alive. `Math.min(success, pids.length)` at
-   *    the end hid it — for the BATCH, not per process: one double-count plus
-   *    one process that genuinely refused to die still clamped to "all
-   *    reaped". A clamp is not a count.
-   *  - **SIGKILL was assumed to have worked.** Success was recorded when the
-   *    signal was SENT. A process that does not die is exactly the one worth
-   *    knowing about, and it was the one that reported success.
-   *  - **The escalation was silent.** Measured 2026-09-14: every orphan
-   *    holding a port ignored SIGTERM and needed SIGKILL. "Died politely" and
-   *    "had to be killed" produced identical logs, so the fact that these
-   *    processes do not respond to TERM could not be learned from the record.
-   */
-  private async reap(pids: number[]): Promise<number> {
-    const pending: number[] = [];
+  /** A PID is only a lookup key. Re-read identity and ownership before each signal. */
+  private async recheck(candidates: readonly PsRow[]): Promise<PsRow[]> {
+    if (!candidates.length) return [];
+    const listed = await this.listProcesses();
+    if (!listed) {
+      this.logger?.warn?.('janitor: cannot verify process identities, withholding signals');
+      return [];
+    }
+    const owned = this.getOwnedPids();
+    const current = new Map(listed.map(r => [r.pid, r]));
+    return candidates.filter(({ pid, ppid, command, startedAt, elapsedSeconds }) => {
+      const row = current.get(pid);
+      return Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid && !owned.has(pid)
+        && row !== undefined && !!startedAt && row.startedAt === startedAt
+        && row.command === command && row.ppid === ppid && row.elapsedSeconds >= elapsedSeconds;
+    });
+  }
 
-    for (const pid of pids) {
+  private async reap(candidates: readonly PsRow[]): Promise<number> {
+    let confirmed = 0;
+    const pending: PsRow[] = [];
+    for (const row of await this.recheck(candidates)) {
       try {
-        this.kill(pid, 'SIGTERM');
-        pending.push(pid);
+        this.kill(row.pid, 'SIGTERM');
+        pending.push(row);
       } catch (err) {
-        const e = err as NodeJS.ErrnoException;
-        if (e.code !== 'ESRCH') {
-          // Not "already gone" — a permission problem, most likely. It will
-          // not die on SIGKILL either, so it is not pending.
-          this.logger?.warn?.({ pid, err }, 'janitor: SIGTERM failed');
-        }
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') confirmed++;
+        else this.logger?.warn?.({ pid: row.pid, err }, 'janitor: SIGTERM failed');
       }
     }
 
-    if (pending.length === 0) return pids.length;
-
+    if (!pending.length) return confirmed;
     await wait(this.gracefulMs);
-
-    const stubborn = pending.filter((pid) => this.isAlive(pid));
-    if (stubborn.length > 0) {
+    const remaining = pending.filter(({ pid }) => this.isAlive(pid));
+    confirmed += pending.length - remaining.length;
+    const verified = await this.recheck(remaining);
+    if (verified.length > 0) {
       this.logger?.warn?.(
-        { pids: stubborn.slice(0, 10), gracefulMs: this.gracefulMs },
+        { pids: verified.slice(0, 10).map(r => r.pid), gracefulMs: this.gracefulMs },
         'janitor: processes ignored SIGTERM — escalating to SIGKILL',
       );
     }
-
-    for (const pid of stubborn) {
+    const stubborn: number[] = [];
+    for (const { pid } of verified) {
       try {
         this.kill(pid, 'SIGKILL');
+        stubborn.push(pid);
       } catch (err) {
-        const e = err as NodeJS.ErrnoException;
-        if (e.code !== 'ESRCH') this.logger?.error?.({ pid, err }, 'janitor: SIGKILL failed');
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') confirmed++;
+        else this.logger?.error?.({ pid, err }, 'janitor: SIGKILL failed');
       }
     }
 
@@ -436,7 +429,7 @@ export class ProcessJanitor {
         'janitor: processes survived SIGKILL — still holding whatever they hold',
       );
     }
-    return pids.length - survivors.length;
+    return confirmed + stubborn.length - survivors.length;
   }
 
   /**
@@ -472,7 +465,7 @@ const REAPER_PID = 1;
 /**
  * How long `ps` may take.
  *
- * This was ten seconds, and `ps -eo pid,ppid,etime,args` over a thousand
+ * This was ten seconds, and `ps -eo pid,ppid,etime,lstart,args` over a thousand
  * processes takes 0.07. The deadline was not protecting against a slow `ps`;
  * it was firing because the DAEMON'S event loop was too busy to read the
  * result, and `execFile`'s timer — also on that loop — eventually killed a
@@ -518,8 +511,11 @@ function runPs(): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       'ps',
-      ['-eo', 'pid,ppid,etime,args'],
-      { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: PS_TIMEOUT_MS, killSignal: 'SIGKILL' },
+      ['-eo', 'pid,ppid,etime,lstart,args'],
+      {
+        encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: PS_TIMEOUT_MS, killSignal: 'SIGKILL',
+        env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+      },
       (err, stdout) => {
         if (err) reject(err);
         else resolve(stdout);
@@ -529,7 +525,7 @@ function runPs(): Promise<string> {
 }
 
 /**
- * Walk `ps -eo pid,ppid,etime,args` and pick rows whose command
+ * Walk `ps -eo pid,ppid,etime,lstart,args` and pick rows whose command
  * path contains `titan-pm/dist/fork-worker.js`. We match on the path
  * substring rather than the basename so we don't catch unrelated
  * `fork-worker.js` files belonging to other tools.
@@ -567,21 +563,27 @@ async function listForkWorkersFromPs(logger?: ILogger): Promise<PsRow[] | null> 
     // sweeps on a host where 36 fork-workers were accumulating.
     return null;
   }
+  return parseForkWorkers(raw);
+}
+
+function parseForkWorkers(raw: string): PsRow[] {
   const rows: PsRow[] = [];
   for (const line of raw.split('\n')) {
     if (!line.includes('titan-pm/dist/fork-worker.js')) continue;
     const trimmed = line.trim();
-    // pid, ppid, etime (no whitespace), then args
-    const match = /^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(trimmed);
+    // Require a complete start time. A truncated row is not a process identity.
+    const match = /^(\d+)\s+(\d+)\s+(\S+)\s+([A-Za-z]{3} [A-Za-z]{3}\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4})\s+(.+)$/.exec(trimmed);
     if (!match) continue;
     const pid = Number(match[1]);
     const ppid = Number(match[2]);
     const elapsedSeconds = parseEtime(match[3] ?? '0');
-    const command = match[4] ?? '';
+    const startedAt = match[4]!;
+    const command = match[5]!;
+    if (!/(?:^|[\s/])titan-pm\/dist\/fork-worker\.js(?:\s|$)/.test(command)) continue;
     if (!Number.isFinite(pid) || !Number.isFinite(ppid)) continue;
     // Don't include the daemon itself if it somehow matched.
     if (pid === process.pid) continue;
-    rows.push({ pid, ppid, command, elapsedSeconds });
+    rows.push({ pid, ppid, command, elapsedSeconds, startedAt });
   }
   return rows;
 }
@@ -621,4 +623,4 @@ function defaultIsAlive(pid: number): boolean {
 }
 
 // Re-exported for tests — same logic without the spawning side effects.
-export const __test__ = { listForkWorkersFromPs, defaultIsAlive, parseEtime };
+export const __test__ = { parseForkWorkers, listForkWorkersFromPs, defaultIsAlive, parseEtime };

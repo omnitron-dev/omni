@@ -36,10 +36,11 @@ const buildOwnBundle = vi.fn(async () => ({
   version: '0.2.0+build.abc',
   dirty: false,
   pack: async () => '/tmp/never.tar.gz',
-  cleanup,
 }));
+const allocateBundleWorkspace = vi.fn(() => ({ directory: '/fixture/temporary', cleanup }));
 vi.mock('../../src/services/bundle-builder.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
+  allocateBundleWorkspace,
   buildOwnBundle,
   findWorkspaceRoot: () => '/work/omni',
   readWorkspace: () => new Map([['@omnitron-dev/omnitron', {}]]),
@@ -83,6 +84,7 @@ beforeEach(() => {
   dirty = false;
   plan.refusal = null;
   buildOwnBundle.mockClear();
+  allocateBundleWorkspace.mockClear();
   cleanup.mockClear();
   for (const fn of Object.values(nodes)) fn.mockClear();
 });
@@ -95,6 +97,7 @@ describe('fleet upgrade --dry-run', () => {
   it('prints the plan and builds nothing', async () => {
     await fleetUpgradeCommand([], { dryRun: true });
 
+    expect(allocateBundleWorkspace).not.toHaveBeenCalled();
     expect(buildOwnBundle).not.toHaveBeenCalled();
     expect(nodes.planUpgrade).toHaveBeenCalledWith({ build: false });
     expect(text()).toContain('upgrade  sample-test — from 0.2.0+build.old (not compared — no bundle has been built)');
@@ -133,7 +136,8 @@ describe('fleet upgrade, not dry', () => {
   it('still builds to learn the version, and stops at nothing to do', async () => {
     await fleetUpgradeCommand([], {});
 
-    expect(buildOwnBundle).toHaveBeenCalledTimes(1);
+    expect(allocateBundleWorkspace).toHaveBeenCalledTimes(1);
+    expect(buildOwnBundle).toHaveBeenCalledWith({ workspaceRoot: '/work/omni', directory: '/fixture/temporary' });
     expect(text()).toContain('already running 0.2.0+build.abc');
     expect(text()).toContain('Nothing to do.');
     expect(cleanup).toHaveBeenCalled();

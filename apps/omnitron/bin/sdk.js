@@ -844,9 +844,33 @@ async function requireStopped(root, stack) {
   }
 }
 
-async function requireSourceStopped(root, source, stack) {
-  await requireStopped(root, stack);
-  if (!stack && !await hasSdkOwnerSocket()) return;
+// A configuration below the project may inherit its frozen installation.
+// Never infer that from the absence of an active development profile alone.
+async function verifyVendoredConsumer(base, configurations, running) {
+  for (const stack of running) {
+    const scope = stack.runtimeScope?.project;
+    const matches = configurations.filter(item => item.runtimeProject === scope);
+    if (!scope || matches.length !== 1) throw Error('Missing or ambiguous running configuration');
+    let directory = await fs.realpath(matches[0].path);
+    if (!inside(base, directory)) throw Error('Running configuration is outside its workspace');
+    for (; directory !== base; directory = path.dirname(directory)) {
+      for (const name of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc', '.pnpmfile.mjs',
+        '.pnpmfile.cjs', 'node_modules', '.omnitron/dev-sdk']) {
+        const entry = await fs.lstat(path.join(directory, name)).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (entry) throw Error('Running configuration has a separate dependency binding at ' + directory);
+      }
+    }
+  }
+  const sdk = await inspectSdk(base);
+  if (sdk.mode !== 'vendored' || !sdk.projectCommit || !sdk.verifiedImports)
+    throw Error('No verified project SDK archives');
+  if (!inside(base, (await registryInstallation(base)).store))
+    throw Error('The virtual store is outside the verified workspace');
+}
+
+async function verifyRunningConsumers(root, source, preview = false) {
   const { createDaemonClient, LONG_REQUEST_TIMEOUT } = await import('@omnitron-dev/omnitron/operations');
   const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
   try {
@@ -856,20 +880,33 @@ async function requireSourceStopped(root, source, stack) {
       const running = (await service.listStacks({ project: project.name })).filter(item => item.type === 'local' &&
         !item.selectedRelease && item.apps.some(app => !['stopped', 'offline', 'not-started'].includes(app.status)));
       if (!running.length) continue;
-      const directories = new Set([project.path, ...(project.configurations ?? []).map(item => item.path)]);
+      const base = await fs.realpath(project.path);
+      if (preview && base === root) continue;
+      const configurations = project.configurations ?? [];
+      const directories = new Set([project.path, ...configurations.map(item => item.path)]);
+      let needsProof = false;
       for (const directory of directories) {
         const physical = await fs.realpath(directory);
         const selected = await profileStatus(physical);
-        if (physical === root || inside(source, physical) || inside(physical, source) || selected &&
-            (selected.source === source || Object.values(selected.links).some(file => inside(source, file))))
+        const overlaps = directory => [source, root].some(target => inside(target, directory) || inside(directory, target));
+        if (overlaps(physical) || selected && (overlaps(await fs.realpath(selected.source)) || Object.values(selected.links).some(overlaps)))
           throw Error(`Stop ${project.name}/${running.map(item => item.name).join(', ')} before changing shared SDK outputs`);
-        // Absence of an SDK declaration does not prove that running source
-        // applications are independent of this checkout. Never guess isolation.
-        if (!selected) throw Error('Cannot prove SDK isolation for running project ' + project.name + '; its dependency binding must be established before this selection');
-        await verifyLinks(physical, selected);
+        if (selected) await verifyLinks(physical, selected);
+        else needsProof = true;
+      }
+      if (needsProof) {
+        try { await verifyVendoredConsumer(base, configurations, running); }
+        catch (error) {
+          throw Error('Cannot prove SDK isolation for running project ' + project.name + ': ' + error.message, { cause: error });
+        }
       }
     }
   } finally { await client.disconnect(); }
+}
+
+async function requireSourceStopped(root, source, stack) {
+  await requireStopped(root, stack);
+  if (stack || await hasSdkOwnerSocket()) await verifyRunningConsumers(root, source);
 }
 
 async function recordedStores(directory) {
@@ -1704,7 +1741,9 @@ async function checkDevelopmentSelection(projectDirectory, checkout, signal) {
 }
 
 export async function inspectDevelopmentSdkSelection(projectDirectory, checkout) {
-  return (await checkDevelopmentSelection(projectDirectory, checkout)).report;
+  const { report } = await checkDevelopmentSelection(projectDirectory, checkout);
+  if (report.snapshotRequired && await hasSdkOwnerSocket()) await verifyRunningConsumers(report.root, report.source, true);
+  return report;
 }
 
 // The consumer lock is already held. A strict selection only opens existing

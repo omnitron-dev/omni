@@ -602,7 +602,9 @@ omnitron sdk dev /path/to/omni --project-dir /path/to/project --no-watch --reuse
 
 For a stopped stack, append `--stack dev --start-stopped --review "$launchDigest"` using its separate working-tree start review. The CLI rechecks SDK reuse under both workspace locks and again immediately before recording the start request. If the project, installation or build proof has changed, the command exits before taking a snapshot, installing, rebuilding or asking the owner to start. The `--reuse-only` option requires `--no-watch` and is exclusive with `--prepared`.
 
-When `snapshotRequired` is true, prepare the development selection while its applications are serving. Use the same mounted development cache for preparation and selection.
+When `snapshotRequired` is true and an owner is available, `--check` also inspects other running local source stacks. A peer can keep serving from its committed SDK archives if the installed packages and lock verify, the virtual store belongs to the project, and each running configuration resolves unambiguously to that installation. Shared paths, shadowing dependency roots and unknown bindings block selection. The writer repeats these checks and still requires the target source applications to be stopped.
+
+Prepare the development selection while its applications are serving. Use the same mounted development cache for preparation and selection.
 
 ```sh
 omnitron --json sdk prepare /path/to/omni --project-dir /path/to/project

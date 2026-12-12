@@ -345,6 +345,53 @@ async function installVendored(nodeLinker: string) {
     'commit', '-qm', 'Pin SDK archives'], { cwd: consumer });
 }
 
+it('proves a running peer inherits verified archives and rejects ambiguous, shadowed or changed bindings', async () => {
+  const peer = consumer;
+  const manifest = await json(path.join(peer, 'package.json'));
+  await installVendored('isolated');
+  consumer = path.join(root, 'target');
+  await workspace(consumer);
+  await write(path.join(consumer, 'package.json'), { ...manifest, name: 'target' });
+  await initialize();
+  const nested = path.join(peer, 'environments', 'local');
+  await fs.mkdir(nested, { recursive: true });
+  const configurations = [{ path: nested, runtimeProject: 'peer-local' }];
+  const projects = [{ name: 'target', path: consumer }, { name: 'peer', path: peer, configurations }];
+  const service = {
+    assertSdkMutable: vi.fn(),
+    listProjects: async () => projects,
+    listStacks: async ({ project }: { project: string }) => [{ type: 'local', name: 'dev',
+      runtimeScope: { project: project + '-local', stack: 'dev' }, apps: [{ name: 'app', status: 'online' }] }],
+  };
+  vi.doMock('@omnitron-dev/omnitron/operations', async () => ({
+    assertExecutionCapabilities: (await import('../../src/daemon/execution-capabilities.js')).assertExecutionCapabilities,
+    LONG_REQUEST_TIMEOUT: 1000,
+    createDaemonClient: () => ({ service: async () => service, disconnect: vi.fn(),
+      status: async () => ({ execution: { ownerCapabilities: { applicationRuntimeResolution: 2 },
+        connection: { status: 'connected' }, ownerRuntime: { node: process.version, abi: process.versions.modules,
+          platform: process.platform, arch: process.arch } } }) }),
+  }));
+  vi.stubEnv('OMNITRON_SOCKET', path.join(root, 'fixture.sock'));
+  const check = () => inspectDevelopmentSdkSelection(consumer, source);
+  try {
+    await expect(check()).resolves.toMatchObject({ action: 'rebind', snapshotRequired: true });
+    await expect(select(source)).rejects.toThrow('Stop target/dev');
+    configurations.push({ path: peer, runtimeProject: 'peer-local' });
+    await expect(check()).rejects.toThrow('ambiguous running configuration');
+    configurations.pop();
+    const shadow = path.join(path.dirname(nested), 'node_modules');
+    await fs.symlink(path.join(source, 'node_modules'), shadow);
+    await expect(check()).rejects.toThrow('separate dependency binding');
+    await fs.unlink(shadow);
+    configurations.push({ path: source, runtimeProject: 'shared' });
+    await expect(check()).rejects.toThrow('before changing shared SDK outputs');
+    configurations.pop();
+    await fs.appendFile(path.join(peer, 'vendor/lumen-ast.tgz'), 'drift');
+    await expect(check()).rejects.toThrow(/Cannot prove SDK isolation.*working SDK archive/);
+    expect(await exists(active())).toBe(false);
+  } finally { vi.doUnmock('@omnitron-dev/omnitron/operations'); }
+}, 120_000);
+
 it.each(['isolated', 'hoisted'])('returns from a dev checkout to the committed vendored SDK (%s)', async linker => {
   await installVendored(linker);
   const lock = await distribution();

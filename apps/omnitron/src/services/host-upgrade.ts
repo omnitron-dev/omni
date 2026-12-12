@@ -171,7 +171,7 @@ export interface HostUpgradeActions {
   start(bundle: InstalledBundle): Promise<void>;
   verify(bundle: InstalledBundle): Promise<void>;
   /** Retention must protect previous and candidate, even when keep=1. */
-  prune(protectedRoots: string[]): Promise<void>;
+  prune(verified: HostUpgradeReceipt): Promise<void>;
 }
 
 /** Save intent before mutation; rollback only the framework and dependency bindings, never app releases/data. */
@@ -199,7 +199,7 @@ export async function executeHostUpgrade(plan: HostUpgradePlan, id: string, acti
     try { await record('rollback', error); } catch (writeError) { receipt.events.push({ at: new Date().toISOString(), phase: 'receipt-write-failed', error: String(writeError) }); }
     return recoverHostUpgrade(receipt, actions);
   }
-  try { await actions.prune([plan.previous.root, plan.candidate.root]); await record('retained'); }
+  try { await actions.prune(structuredClone(receipt)); await record('retained'); }
   catch (error) { try { await record('retention-failed', error); } catch { /* verified upgrade remains successful */ } }
   return receipt;
 }

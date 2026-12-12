@@ -26,7 +26,8 @@ import {
   planProvisioning,
   describePlan,
 } from './remote-provisioner.js';
-import { installSteps, installPreflightCommand, versionDir, activateSteps, pruneSteps } from './bundle-builder.js';
+import { bundleRetentionCommand } from './bundle-retention.js';
+import { installSteps, installPreflightCommand, versionDir, activateSteps } from './bundle-builder.js';
 import { reachabilityRule, reachabilityCommand } from '../infrastructure/gateway-reachability.js';
 import { onlineNodeApps, projectNodeApps, readNodeHealth, readNodeStatus, registeredReleaseAction } from '../project/node-app-health.js';
 import {
@@ -1913,8 +1914,8 @@ export class RemoteDeployer {
         } while (Date.now() < deadline);
         throw new Error(`Host and application verification failed: ${String(lastError)}`);
       },
-      prune: async protectedRoots => {
-        for (const step of pruneSteps({ prefix, version: plan.candidate.version }, keepVersions, protectedRoots)) await this.sshExec(target, step.command, step.timeoutMs);
+      prune: async receipt => {
+        await this.sshExec(target, bundleRetentionCommand(receipt, keepVersions), 120_000);
       },
     };
   }

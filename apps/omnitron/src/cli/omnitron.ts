@@ -1192,6 +1192,21 @@ fleet
     await fleetMetricsCommand();
   });
 
+// Only a candidate installed in a verified host operation can retire older bundles.
+fleet
+  .command('retain-bundles <receipt> <keep> <digest>', { hidden: true })
+  .structuredAction(async (id: string, count: string, digest: string) => {
+    const { retainInstalledBundles } = await import('../services/bundle-retention.js');
+    const { emitJson, emitSuccess, emitError } = await import('../commands/output.js');
+    try {
+      const result = retainInstalledBundles(process.argv[1]!, id, Number(count), digest);
+      if (!emitJson(result)) emitSuccess(`Retired ${result.removed.length} bundles, preserved ${result.changed.length} modified installations`);
+    } catch (error) {
+      emitError((error as Error).message);
+      process.exitCode = 1;
+    }
+  });
+
 fleet
   .command('recover <node> <receipt>')
   .description('Recover an interrupted host upgrade from its recorded receipt')

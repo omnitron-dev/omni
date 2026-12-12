@@ -22,7 +22,7 @@ export class DockerHostIngressRuntime implements HostIngressRuntime {
   private labels(settings: HostIngressSettings): Record<string, string> {
     return { 'omnitron.host-ingress': 'true', 'omnitron.host-ingress.owner': hash(this.root), 'omnitron.host-ingress.settings': hash(JSON.stringify(settings)) };
   }
-  async inspect(settings: HostIngressSettings): Promise<{ exists: boolean; running: boolean }> {
+  async inspect(settings: HostIngressSettings): Promise<{ exists: false; running: false } | { exists: true; running: boolean; id: string }> {
     let raw: string;
     try { raw = await this.exec('docker', ['inspect', '--type', 'container', HOST_INGRESS_CONTAINER]); }
     catch (error) {
@@ -31,14 +31,14 @@ export class DockerHostIngressRuntime implements HostIngressRuntime {
       throw error;
     }
     const rows = JSON.parse(raw); const c = rows[0];
-    if (rows.length !== 1 || !c || Object.entries(this.labels(settings)).some(([k, v]) => c.Config?.Labels?.[k] !== v)
+    if (rows.length !== 1 || !c || !/^[0-9a-f]{64}$/.test(c.Id) || Object.entries(this.labels(settings)).some(([k, v]) => c.Config?.Labels?.[k] !== v)
       || c.Config?.Image !== settings.image || c.HostConfig?.NetworkMode !== 'host'
       || !c.Mounts?.some((m: any) => m.Type === 'bind' && m.Source === this.root && m.Destination === mount && m.RW === false)
       || c.Config?.Labels?.['omnitron.managed'] !== undefined || c.Config?.Labels?.['omnitron.project'] !== undefined || c.Config?.Labels?.['omnitron.stack'] !== undefined
       || JSON.stringify(c.Config?.Entrypoint) !== JSON.stringify([binary])
       || JSON.stringify(c.Config?.Cmd) !== JSON.stringify(['-c', `${mount}/current/nginx.conf`, '-g', 'daemon off;'])
       || c.HostConfig?.ReadonlyRootfs !== true) throw new Error('Refusing foreign or differently configured host ingress container');
-    return { exists: true, running: c.State?.Running === true };
+    return { exists: true, running: c.State?.Running === true, id: c.Id };
   }
   private common(): string[] {
     return ['--pull', 'never', '--network', 'host', '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m', '--memory', '256m', '--cpus', '1', '--pids-limit', '64', '--security-opt', 'no-new-privileges', '--mount', `type=bind,source=${this.root},target=${mount},readonly`, '--entrypoint', binary];
@@ -50,10 +50,10 @@ export class DockerHostIngressRuntime implements HostIngressRuntime {
   async activate(settings: HostIngressSettings): Promise<void> {
     const state = await this.inspect(settings);
     if (state.running) {
-      await this.exec('docker', ['exec', HOST_INGRESS_CONTAINER, binary, '-c', `${mount}/current/nginx.conf`, '-s', 'reload']);
+      await this.exec('docker', ['exec', state.id, binary, '-c', `${mount}/current/nginx.conf`, '-s', 'reload']);
       return;
     }
-    if (state.exists) { await this.exec('docker', ['start', HOST_INGRESS_CONTAINER]); return; }
+    if (state.exists) { await this.exec('docker', ['start', state.id]); return; }
     for (const port of [settings.httpPort, settings.httpsPort, settings.controlPort]) {
       if (await this.listening(port)) throw new Error(`Host ingress listener port ${port} is already occupied`);
     }
@@ -88,6 +88,10 @@ export class DockerHostIngressRuntime implements HostIngressRuntime {
     throw new Error(`Host ingress did not acknowledge generation ${generation}`);
   }
   async remove(settings: HostIngressSettings): Promise<void> {
-    if ((await this.inspect(settings)).exists) await this.exec('docker', ['rm', '-f', HOST_INGRESS_CONTAINER]);
+    const state = await this.inspect(settings);
+    if (!state.exists) return;
+    // The name can be claimed by an unrelated replacement during rollback.
+    if (state.running) await this.exec('docker', ['stop', '--time', '30', state.id]);
+    await this.exec('docker', ['rm', state.id]);
   }
 }

@@ -17,7 +17,9 @@
  * the layout can be built that looks right and is not.
  */
 
-import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { bundleRetentionCommand, retainInstalledBundles } from '../../src/services/bundle-retention.js';
+import type { HostUpgradeReceipt } from '../../src/services/host-upgrade.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,7 +29,6 @@ import { describe, it, expect } from 'vitest';
 import {
   installSteps,
   activateSteps,
-  pruneSteps,
   versionDir,
   type InstallLayout,
 } from '../../src/services/bundle-builder.js';
@@ -128,53 +129,72 @@ describe('making a version live', () => {
   });
 });
 
-describe('retention', () => {
-  it('never removes what is running', () => {
-    // A retention that reasons about age must not be the thing that deletes
-    // the live copy. A rollback needs its target to still be there.
-    const commands = script(pruneSteps(layout, 3));
-
-    expect(commands).toContain('readlink');
-    expect(commands).toContain('CURRENT');
-  });
-
-  it('keeps the number asked for', () => {
-    expect(script(pruneSteps(layout, 5))).toContain('keep=5');
-  });
-
-  it('keeps the most recent BUILDS, not the names that sort last', () => {
-    // The names put the sha before the stamp, so sorting them sorts shas. On
-    // sample/test, 2026-09-25, three upgrades in one morning kept the running
-    // version and three from 22–23 September, and deleted the two a rollback
-    // would have wanted. The very same names, the command run for real.
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prune-'));
+describe('receipt-bound retention', () => {
+  function fixture(run: (root: string, names: string[], receipt: HostUpgradeReceipt, retire: (keep: number) => ReturnType<typeof retainInstalledBundles>) => void) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prune-')));
+    const hash = (data: string) => createHash('sha256').update(data).digest('hex');
+    const names = [
+      '0.2.0+local.f5dec792c4a3.202609221401', '0.2.0+local.fc0a1d6f3c3c.202609231545',
+      '0.2.0+local.fc0a1d6f3c3c.202609231701', '0.2.0+local.311bddb1e8d2.202609250830',
+      '0.2.0+local.de454a80a3bd.202609251029', '0.2.0+local.a0ca22683705.202609251111',
+    ];
     try {
-      const names = [
-        '0.2.0+local.f5dec792c4a3.202609221401',
-        '0.2.0+local.fc0a1d6f3c3c.202609231545',
-        '0.2.0+local.fc0a1d6f3c3c.202609231701',
-        '0.2.0+local.311bddb1e8d2.202609250830',
-        '0.2.0+local.de454a80a3bd.202609251029',
-        '0.2.0+local.a0ca22683705.202609251111',
-      ];
-      for (const n of names) fs.mkdirSync(path.join(root, 'versions', n), { recursive: true });
-      fs.symlinkSync(path.join(root, 'versions', names[5]!), path.join(root, 'current'));
+      for (const version of names) {
+        const dir = path.join(root, 'versions', version);
+        fs.mkdirSync(path.join(dir, 'dist/cli'), { recursive: true });
+        const entries: Record<string, unknown> = {};
+        for (const key of ['dist', 'dist/cli']) entries[key] = { kind: 'directory', mode: fs.statSync(path.join(dir, key)).mode & 0o777 };
+        for (const key of ['BUNDLE.json', 'package.json', 'dist/cli/omnitron.js']) {
+          const content = JSON.stringify({ version });
+          fs.writeFileSync(path.join(dir, key), content);
+          entries[key] = { kind: 'file', mode: fs.statSync(path.join(dir, key)).mode & 0o777, sha256: hash(content) };
+        }
+        fs.writeFileSync(path.join(dir, '.omnitron-install.json'), JSON.stringify({ schema: 1, version, archiveSha256: hash(version), entries }));
+      }
+      const bundle = (i: number) => ({ version: names[i]!, root: path.join(root, 'versions', names[i]!) });
+      const receipt = { schema: 1, id: 'checked', phase: 'verified', outcome: 'upgraded',
+        plan: { previous: bundle(1), candidate: bundle(0) } } as HostUpgradeReceipt;
+      fs.mkdirSync(path.join(root, 'upgrade-receipts'));
+      fs.writeFileSync(path.join(root, 'upgrade-receipts/checked.json'), JSON.stringify(receipt));
+      fs.symlinkSync('versions/' + names[0], path.join(root, 'current'));
+      const entry = path.join(bundle(0).root, 'dist/cli/omnitron.js');
+      run(root, names, receipt, keep => retainInstalledBundles(entry, receipt.id, keep, hash(JSON.stringify(receipt))));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }
 
-      execFileSync('bash', ['-c', script(pruneSteps({ prefix: root, version: names[5]! }, 3))]);
-
-      expect(fs.readdirSync(path.join(root, 'versions')).sort()).toEqual(
-        [names[3]!, names[4]!, names[5]!].sort()
-      );
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('does nothing when there are no versions yet', () => {
-    // A first install has no `versions` directory, and a prune that fails
-    // there would fail the install that follows it.
-    expect(script(pruneSteps(layout, 3))).toContain('|| exit 0');
-  });
+  it('keeps the newest build stamps, relative current and previous, even with keep=1', () => fixture((root, names, receipt, retire) => {
+    const command = bundleRetentionCommand(receipt, 3);
+    expect(command).toContain(receipt.plan.candidate.root);
+    expect(command).not.toContain('rm -rf');
+    expect(retire(3).removed).toEqual([names[2]]);
+    expect(retire(1).removed).toEqual([names[4], names[3]]);
+    expect(fs.readdirSync(path.join(root, 'versions')).sort()).toEqual([names[0], names[1], names[5]].sort());
+  }));
+  it('leaves foreign entries, links, altered bundles and unexpected data intact', () => fixture((root, names, _receipt, retire) => {
+    const dir = path.join(root, 'versions');
+    fs.writeFileSync(path.join(dir, names[2]!, 'extra'), 'retain');
+    fs.unlinkSync(path.join(dir, names[3]!, '.omnitron-install.json'));
+    fs.writeFileSync(path.join(dir, names[4]!, 'dist/cli/omnitron.js'), 'modified');
+    fs.symlinkSync(path.join(dir, names[5]!), path.join(dir, '0.1.0'));
+    fs.mkdirSync(path.join(dir, 'unrelated\n' + names[4]));
+    expect(retire(1)).toEqual({ removed: [], changed: [names[4], names[2]] });
+    expect(fs.readdirSync(dir)).toHaveLength(8);
+  }));
+  it('fails closed if the upgrade, its rollback or live selection no longer match', () => fixture((root, names, receipt, retire) => {
+    expect(() => retire(0)).toThrow('retention count');
+    receipt.phase = 'verifying';
+    expect(() => bundleRetentionCommand(receipt, 1)).toThrow('not verified');
+    expect(() => retire(1)).toThrow('receipt changed');
+    receipt.phase = 'verified';
+    fs.unlinkSync(path.join(root, 'current'));
+    fs.symlinkSync(receipt.plan.previous.root, path.join(root, 'current'));
+    expect(() => retire(1)).toThrow('receipt changed');
+    fs.unlinkSync(path.join(root, 'current'));
+    fs.symlinkSync(receipt.plan.candidate.root, path.join(root, 'current'));
+    fs.renameSync(receipt.plan.previous.root, path.join(root, 'saved'));
+    expect(() => retire(1)).toThrow();
+    expect(fs.readdirSync(path.join(root, 'versions'))).toHaveLength(names.length - 1);
+  }));
 });
 
 describe('quoting', () => {

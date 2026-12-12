@@ -2,6 +2,7 @@ import { beforeEach, afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { HostIngressService } from '../../src/infrastructure/host-ingress.service.js';
@@ -103,7 +104,6 @@ describe('host ingress ownership and publication', () => {
   });
   it('recovers both crash windows using durable journal state, not process memory', async () => {
     const first = await service.apply(app()); const second = await service.apply({ ...app('b', 4710), expectedGeneration: first.generation });
-    const { createHash } = await import('node:crypto');
     const journal = { version: 1, previous: first.generation, candidate: second.generation, phase: 'prepared', settingsHash: createHash('sha256').update(JSON.stringify(settings)).digest('hex') };
     await fs.writeFile(path.join(service.root, 'pending.json'), JSON.stringify(journal));
     expect((await service.recover()).generation).toBe(first.generation);
@@ -214,7 +214,6 @@ describe('explicit initial origin takeover and recovery', () => {
   });
   it.each(['prepared', 'acknowledged', 'rollback-prepared'] as const)('recovers the %s takeover crash window from a durable journal', async (phase) => {
     const first = await service.apply({ ...app(), takeover: takeover() }); const snapshot = (await service.status()).takeover!.snapshot;
-    const { createHash } = await import('node:crypto');
     const journal = { version: 1, previous: null, candidate: first.generation, phase, settingsHash: createHash('sha256').update(JSON.stringify(settings)).digest('hex'), takeover: snapshot };
     if (phase === 'rollback-prepared') { await fs.unlink(path.join(service.root, 'current')); runtime.active = null; }
     await fs.writeFile(path.join(service.root, 'pending.json'), JSON.stringify(journal));
@@ -317,11 +316,48 @@ describe('closed ingress schema and proxy policy', () => {
     expect(output).toContain('geo $realip_remote_addr $ingress_trusted_proxy'); expect(output).toContain('if ($ingress_trusted_proxy = 0)'); expect(output).toContain('ssl_reject_handshake on'); expect(output).toContain('return 444'); expect(output).toContain('https://$host:18443$request_uri'); expect(output).toContain('proxy_set_header X-Forwarded-For $remote_addr;');
   });
   it('never adopts a foreign host container, and uses no app-managed lifecycle label', async () => {
-    const calls: string[][] = []; const exec = async (_file: string, args: string[]) => { calls.push(args); if (args[0] === 'inspect') return JSON.stringify([{ Config: { Labels: {}, Image: settings.image }, HostConfig: { NetworkMode: 'host' }, Mounts: [] }]); return ''; };
+    const calls: string[][] = []; const exec = async (_file: string, args: string[]) => { calls.push(args); if (args[0] === 'inspect') return JSON.stringify([{ Id: 'a'.repeat(64), Config: { Labels: {}, Image: settings.image }, HostConfig: { NetworkMode: 'host' }, Mounts: [] }]); return ''; };
     const docker = new DockerHostIngressRuntime(service.root, exec); await expect(docker.inspect(settings)).rejects.toThrow('foreign'); await expect(docker.remove(settings)).rejects.toThrow('foreign'); expect(calls.some((a) => a[0] === 'rm')).toBe(false);
     const commands: string[][] = []; const absent = new DockerHostIngressRuntime(service.root, async (_file, args) => { commands.push(args); if (args[0] === 'inspect') throw new Error('No such container: omnitron-host-ingress'); return ''; });
     await absent.validate(settings, '1-aaaaaaaaaaaaaaaa'); const invocation = commands.find((a) => a[0] === 'run')!;
     expect(invocation).toContain('--read-only'); expect(invocation).toContain('never'); expect(invocation.some((a) => a.includes('omnitron.managed'))).toBe(false); expect(invocation).toContain('-t');
+  });
+  it('pins reload, start and rollback to the inspected identity, stopping before removal', async () => {
+    const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+    const id = 'a'.repeat(64);
+    const current = {
+      Id: id, State: { Running: true }, Config: {
+        Image: settings.image, Entrypoint: ['/usr/local/openresty/bin/openresty'],
+        Cmd: ['-c', '/etc/omnitron-ingress/current/nginx.conf', '-g', 'daemon off;'],
+        Labels: { 'omnitron.host-ingress': 'true', 'omnitron.host-ingress.owner': hash(service.root),
+          'omnitron.host-ingress.settings': hash(JSON.stringify(settings)) },
+      },
+      HostConfig: { NetworkMode: 'host', ReadonlyRootfs: true },
+      Mounts: [{ Type: 'bind', Source: service.root, Destination: '/etc/omnitron-ingress', RW: false }],
+    };
+    const calls: string[][] = [];
+    let fail = false;
+    const docker = new DockerHostIngressRuntime(service.root, async (_file, args) => {
+      if (args[0] === 'inspect') return JSON.stringify([current]);
+      calls.push(args);
+      if (fail) throw Error('stop failed');
+      return '';
+    });
+    await docker.activate(settings);
+    expect(calls.shift()?.slice(0, 2)).toEqual(['exec', id]);
+    current.State.Running = false;
+    await docker.activate(settings);
+    expect(calls.shift()).toEqual(['start', id]);
+    current.State.Running = true;
+    await docker.remove(settings);
+    const stop = ['stop', '--time', '30', id];
+    expect(calls.splice(0)).toEqual([stop, ['rm', id]]);
+    fail = true;
+    await expect(docker.remove(settings)).rejects.toThrow('stop failed');
+    expect(calls.splice(0)).toEqual([stop]);
+    current.Id = '';
+    await expect(docker.remove(settings)).rejects.toThrow('foreign');
+    expect(calls).toEqual([]);
   });
 });
 
@@ -386,7 +422,7 @@ it.skipIf(!process.env['OMNITRON_INGRESS_DOCKER_TEST_IMAGE'])('native Linux kern
 });
 
 it.skipIf(!process.env['OMNITRON_INGRESS_DOCKER_TEST_IMAGE'])('native origin handoff validates before stop and restores exact container, TLS and restart policy', async () => {
-  const http = await import('node:http'); const https = await import('node:https'); const { createHash, X509Certificate } = await import('node:crypto');
+  const http = await import('node:http'); const https = await import('node:https'); const { X509Certificate } = await import('node:crypto');
   const backend = http.createServer((request, response) => { response.statusCode = request.headers['x-real-ip'] === '127.0.0.1' ? 200 : 500; response.end('legacy-and-new-app'); });
   await new Promise<void>((resolve, reject) => { backend.once('error', reject); backend.listen(28481, '127.0.0.1', resolve); });
   const image = process.env['OMNITRON_INGRESS_DOCKER_TEST_IMAGE']!;

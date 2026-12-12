@@ -9,7 +9,6 @@ import {
   inventoryCommand, runtimeProbeCommand,
   type HostInventory, type InstalledBundle, type HostUpgradeActions,
 } from '../../src/services/host-upgrade.js';
-import { pruneSteps } from '../../src/services/bundle-builder.js';
 
 const old: InstalledBundle = { root: '/opt/omnitron/versions/0.2.0+old.1', version: '0.2.0+old.1', commit: 'a'.repeat(40) };
 const next: InstalledBundle = { root: '/opt/omnitron/versions/0.2.0+next.2', version: '0.2.0+next.2', commit: 'b'.repeat(40) };
@@ -90,7 +89,9 @@ describe('host upgrade recovery order', () => {
     expect(result.outcome).toBe('upgraded');
     expect(calls.indexOf('save:prepared')).toBeLessThan(calls.indexOf(`stop:${old.version}`));
     expect(calls.indexOf(`verify:${next.version}`)).toBeLessThan(calls.indexOf('prune'));
-    expect(api.prune).toHaveBeenCalledWith([old.root, next.root]);
+    expect(api.prune).toHaveBeenCalledWith(expect.objectContaining({
+      phase: 'verified', outcome: 'upgraded', plan: expect.objectContaining({ previous: old, candidate: next }),
+    }));
     expect(api.rebind).toHaveBeenCalledTimes(4);
   });
   it('does not stop when the durable receipt cannot be written', async () => {
@@ -186,17 +187,15 @@ describe('generated remote commands on a real filesystem', () => {
     expect(JSON.parse(fs.readFileSync(path.join(dir, 'binding.json'), 'utf8')).root).toBe(old.root);
     expect(fs.existsSync(path.join(dir, 'SHOULD_NOT_EXIST'))).toBe(false);
   }));
-  it('persists a private receipt containing offline state and both versions; retention protects both', () => temporary(dir => {
+  it('persists a private receipt containing offline state and both versions for retention', () => temporary(dir => {
     const p = planHostUpgrade(old, next, inventory());
     const receipt = { schema: 1 as const, id: 'court', plan: p, phase: 'prepared', outcome: 'running' as const, events: [] };
     execute(receiptCommand(dir, receipt));
     const file = path.join(dir, 'upgrade-receipts/court.json');
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(receipt);
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-    const roots = ['old.1', 'obsolete.2', 'candidate.3'].map(v => path.join(dir, 'versions', v));
-    roots.forEach(r => fs.mkdirSync(r, { recursive: true })); fs.symlinkSync(roots[2]!, path.join(dir, 'current'));
-    execute(pruneSteps({ prefix: dir, version: 'candidate.3' }, 1, [roots[0]!, roots[2]!])[0]!.command);
-    expect(roots.map(r => fs.existsSync(r))).toEqual([true, false, true]);
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect([stored.plan.previous.root, stored.plan.candidate.root]).toEqual([old.root, next.root]);
   }));
   it('updates only dependency roots and rejects changed release source during upgrade', () => temporary(dir => {
     const p = planHostUpgrade(old, next, inventory());

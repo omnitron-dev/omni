@@ -71,8 +71,10 @@ describe('RemoteDeployer controlled host-upgrade adapter', () => {
       expect(host.state().apps.map(a => a.name)).toEqual(['one/prod/benchmarks', 'two/prod/benchmarks']);
       expect(host.receipt().outcome).toBe('upgraded');
       expect(host.receipt().plan.offline).toEqual(['one/idle/worker', 'two/idle/worker']);
-      const retention = host.commands.find(c => c.includes('awk -v keep=1'))!;
-      expect(retention).toContain(host.previous.root);
+      const retention = host.commands.find(c => c.includes('retain-bundles'))!;
+      expect(retention).toContain(host.candidate.root + '/dist/cli/omnitron.js');
+      expect(retention).toContain(`'${host.receipt().id}' '1'`);
+      expect(host.receipt().plan.previous.root).toBe(host.previous.root);
       expect(host.commands.findIndex(c => c.includes('upgrade-receipts'))).toBeLessThan(host.commands.findIndex(c => c.endsWith(' down')));
       expect(host.commands.findIndex(c => c.includes('Candidate bootstrap preflight failed'))).toBeLessThan(host.commands.findIndex(c => c.endsWith(' down')));
     } finally { host.clean(); }
@@ -117,7 +119,7 @@ describe('RemoteDeployer controlled host-upgrade adapter', () => {
       await vi.runAllTimersAsync(); expect(await result).toBe(false);
       expect(host.state().active).toBe(host.previous); expect(host.receipt().outcome).toBe('rolled-back');
       expect(host.receipt().events.some(e => e.error?.includes('Operational health failed'))).toBe(true);
-      expect(host.commands.some(c => c.includes('awk -v keep='))).toBe(false);
+      expect(host.commands.some(c => c.includes('retain-bundles'))).toBe(false);
     } finally { vi.useRealTimers(); host.clean(); }
   });
   it('recovers an interrupted receipt before attempting a fresh upgrade while the daemon is down', async () => {
@@ -129,7 +131,7 @@ describe('RemoteDeployer controlled host-upgrade adapter', () => {
       expect(await host.deployer.activateBundle({ host: 'test' }, host.candidate.version, host.prefix)).toBe(false);
       expect(host.state().active).toBe(host.previous); expect(host.state().running).toBe(true);
       expect(host.receipt().outcome).toBe('rolled-back');
-      expect(host.commands.some(c => c.includes('awk -v keep='))).toBe(false);
+      expect(host.commands.some(c => c.includes('retain-bundles'))).toBe(false);
       expect(host.commands.some(c => c.endsWith(' --version'))).toBe(false);
     } finally { host.clean(); }
   });
@@ -141,7 +143,7 @@ describe('RemoteDeployer controlled host-upgrade adapter', () => {
       expect(host.state().active).toBe(host.previous); expect(host.state().apps).toHaveLength(2);
       expect(host.receipt().outcome).toBe('rolled-back');
       expect(host.receipt().events.some(e => e.error?.includes('exactly the previously online apps'))).toBe(true);
-      expect(host.commands.some(c => c.includes('awk -v keep='))).toBe(false);
+      expect(host.commands.some(c => c.includes('retain-bundles'))).toBe(false);
     } finally { vi.useRealTimers(); host.clean(); }
   });
 });

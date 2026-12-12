@@ -12,7 +12,7 @@
  * in `release/manifest.ts` and `release/layout.ts`.
  */
 
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,6 +27,7 @@ import { planBuildRoot, readFrameworkLayout, resolveCheckouts } from './layout.j
 import { assertReleaseId, releasesRoot } from './load.js';
 import { releaseWorkspaceDirectory } from './workspace-source.js';
 import { readPackageGates, runPackageGates } from './package-gates.js';
+import { runStep, uncertainBuildStep, type StepResult } from './build-step.js';
 import { resolveRegistryFramework } from './registry-framework.js';
 import { reproduceVendoredFramework, requireFrameworkCommit, vendoredFrameworkSource } from './vendored-framework.js';
 import { checkoutFrameworkSource, projectFrameworkSource, assertFrameworkInput } from './framework-source.js';
@@ -142,75 +143,12 @@ async function git(args: string[], cwd: string): Promise<string> {
   return stdout.trim();
 }
 
-interface StepResult {
-  code: number | null;
-  stdout: string;
-  timedOut: boolean;
-}
-
-/**
- * Run one step with its whole output in its own log; stdout is kept for the
- * caller. The step runs in its own process group, and a timeout ends the
- * group — `pnpm` and the gates spawn children, and ending only the parent
- * leaves them holding ports and files.
- */
-function runStep(
-  cmd: string,
-  args: string[],
-  opts: { cwd: string; logFile: string; timeoutMs: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal },
-): Promise<StepResult> {
-  if (opts.signal?.aborted) return Promise.reject(new Error('The build was stopped'));
-  return new Promise((resolve) => {
-    const out = fs.createWriteStream(opts.logFile, { flags: 'a' });
-    out.write(`$ ${cmd} ${args.join(' ')}\n  (in ${opts.cwd})\n`);
-    const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env ?? process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-    let stdout = '';
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        if (child.pid) process.kill(-child.pid, 'SIGTERM');
-      } catch {
-        // Already gone.
-      }
-    }, opts.timeoutMs);
-    child.stdout.on('data', (d: Buffer) => {
-      stdout += d.toString();
-      out.write(d);
-    });
-    child.stderr.on('data', (d: Buffer) => out.write(d));
-    const stop = () => {
-      try {
-        if (child.pid) process.kill(-child.pid, 'SIGTERM');
-      } catch {
-        // Already gone.
-      }
-    };
-    opts.signal?.addEventListener('abort', stop, { once: true });
-    child.on('error', (err) => out.write(`\n${err.message}\n`));
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener('abort', stop);
-      out.end(`\n(exit ${code === null ? 'by signal' : code}${timedOut ? `, timed out after ${Math.round(opts.timeoutMs / MINUTE)} min` : ''})\n`);
-      resolve({ code, stdout, timedOut });
-    });
-  });
-}
-
-function tail(file: string, lines = 12): string {
-  try {
-    return fs.readFileSync(file, 'utf8').trimEnd().split('\n').slice(-lines).join('\n');
-  } catch {
-    return '(no log)';
-  }
-}
-
 /** A step that must succeed for there to be a release at all. */
 async function must(what: string, run: Promise<StepResult>, logFile: string): Promise<StepResult> {
   const r = await run;
   if (r.code !== 0 || r.timedOut) {
     throw new Error(
-      `${what} failed (${r.timedOut ? 'timed out' : `exit ${r.code === null ? 'by signal' : r.code}`}) — ${logFile}\n${tail(logFile)}`,
+      `${what} failed (${r.timedOut ? 'timed out' : `exit ${r.code === null ? 'by signal' : r.code}`}) — ${logFile}\n${r.diagnostic}`,
     );
   }
   return r;
@@ -433,22 +371,22 @@ export async function runReleaseBuild(
  * root's `src/` with it — unless the caller keeps it. The logs beside it
  * stay. A build that throws before it has a root has nothing to take.
  *
- * The children's temporary directory (`where.tmp`, see `makeBuildTempDir`)
- * goes however the build ends, `--keep-source` or not: it is what the tools
- * under the gates left, not the commits being built.
+ * Keep both trees for inspection if Xec cannot confirm a child stopped.
  */
 export async function withBuildRootGoneOnFailure<T>(
   keepSource: boolean | undefined,
   build: (where: { root?: string; tmp?: string }) => Promise<T>,
 ): Promise<T> {
   const where: { root?: string; tmp?: string } = {};
+  let uncertain = false;
   try {
     return await build(where);
   } catch (err) {
-    if (where.root && !keepSource) fs.rmSync(path.join(where.root, 'src'), { recursive: true, force: true });
+    uncertain = uncertainBuildStep(err);
+    if (!uncertain && where.root && !keepSource) fs.rmSync(path.join(where.root, 'src'), { recursive: true, force: true });
     throw err;
   } finally {
-    if (where.tmp) fs.rmSync(where.tmp, { recursive: true, force: true });
+    if (where.tmp && !uncertain) fs.rmSync(where.tmp, { recursive: true, force: true });
   }
 }
 

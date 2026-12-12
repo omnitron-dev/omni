@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node ../scripts/build-console.mjs",
+    "build": "pnpm --dir ../../.. exec xec build-console",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "test": "vitest run",

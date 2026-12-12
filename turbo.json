@@ -2,6 +2,12 @@
   "$schema": "https://v2-9-12.turborepo.dev/schema.json",
   "globalDependencies": ["package.json", "pnpm-workspace.yaml", "tsconfig*.json", "scripts/build-package.sh"],
   "tasks": {
+    "@omnitron/console#build": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.xec/commands/build-console.js", "$TURBO_ROOT$/apps/omnitron/scripts/console-publication.mjs", "$TURBO_ROOT$/apps/omnitron/scripts/stamp-build.mjs"],
+      "outputs": ["dist/**"],
+      "outputLogs": "new-only"
+    },
     "build": {
       "dependsOn": [
         "^build"

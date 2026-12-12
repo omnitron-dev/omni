@@ -63,7 +63,11 @@ pnpm test
 pnpm test:browser
 ```
 
-`build` uses the Console publisher to validate a staged build before replacing `dist`. Browser tests use a private loopback fixture; install Playwright's Chromium first if it is unavailable, or set `PLAYWRIGHT_CHANNEL=chrome` to use an installed Chrome.
+From the repository root, `pnpm --filter @omnitron/console build` runs the Xec pipeline that typechecks, bundles and stamps a staged Console before replacing `dist`. The pipeline allows 25 minutes in total, including up to 10 minutes for typechecking and 20 minutes for bundling. Cancellation or a failed step leaves the published Console in place.
+
+Use `pnpm exec xec build-console --out-dir <new-directory>` to inspect a separate build without publishing it. The destination must be new.
+
+Browser tests use a private loopback fixture. Install Playwright's Chromium first if it is unavailable, or set `PLAYWRIGHT_CHANNEL=chrome` to use an installed Chrome.
 
 ## Agent Studio
 

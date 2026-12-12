@@ -18,8 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { releaseCommand } from '@xec-sh/ops/release';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import {
   createContainer,
@@ -39,8 +38,6 @@ import { readSavedDaemonConfig, withInstancePolicy } from '../config/saved.js';
 import { readBuildStamp } from '../shared/build-stamp.js';
 import { readColdBatch, type ColdBatch } from '../project/cold-stack-start.js';
 import type { RuntimeUpdateReference } from '../shared/dto/runtime-update.js';
-
-const exec = promisify(execFile);
 
 // =============================================================================
 // Nginx Config Template
@@ -244,20 +241,21 @@ export class WebappService {
     const start = Date.now();
     this.logger.info('Building Omnitron Console webapp...');
 
-    const builder = path.join(this.webappDir, '../scripts/build-console.mjs');
-    if (!fs.existsSync(builder) || !fs.existsSync(path.join(this.webappDir, 'src'))) {
+    const root = path.resolve(this.webappDir, '../../..');
+    const cli = path.join(root, 'node_modules/@xec-sh/cli/bin/xec');
+    if (!fs.existsSync(path.join(root, '.xec/commands/build-console.js')) ||
+        !fs.existsSync(cli) || !fs.existsSync(path.join(this.webappDir, 'src'))) {
       throw new Error('Console source is not installed. Build from the Omnitron source checkout and deploy its prebuilt webapp/dist.');
     }
 
     try {
       // The same staged, typechecked publication as `pnpm build`. Never run
       // Vite against the directory nginx is serving: it empties outDir first.
-      await exec(process.execPath, [builder], {
-        cwd: this.webappDir,
-        timeout: 600_000,
-      });
-    } catch (err: any) {
-      throw new Error(`Webapp build failed: ${err.stderr?.slice(0, 300) ?? err.message}`, { cause: err });
+      await releaseCommand(root, process.execPath, [cli, 'build-console'], { timeoutMs: 30 * 60_000 });
+    } catch (err) {
+      const diagnostic = err instanceof Error && 'stderr' in err && typeof err.stderr === 'string' && err.stderr
+        ? err.stderr : err instanceof Error ? err.message : 'Console build did not complete';
+      throw new Error(`Webapp build failed: ${diagnostic.slice(0, 300)}`, { cause: err });
     }
 
     const distPath = path.join(this.webappDir, 'dist');

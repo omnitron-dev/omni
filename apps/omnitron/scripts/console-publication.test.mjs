@@ -5,6 +5,63 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { publishConsole, stampConsole } from './console-publication.mjs';
+import { buildConsole } from '../../../.xec/commands/build-console.js';
+
+test('builds in a private stage with one deadline and exports only a verified Console', async t => {
+  const { root } = fixture(t);
+  const outDir = path.join(root, 'export');
+  const runs = [];
+  let stage;
+  await buildConsole({ outDir, execute: async command => {
+    const [executable, ...args] = command.args;
+    assert.equal(command.shell, false);
+    assert.equal(command.command, process.execPath);
+    assert.equal(command.signal.aborted, false);
+    runs.push(command.timeout);
+    if (runs.length === 1) assert.deepEqual(args, ['--noEmit', '--incremental', 'false']);
+    if (runs.length === 2) {
+      assert.match(executable, /vite\.js$/);
+      stage = args[2];
+      assert.equal(args[1], '--outDir');
+      assert.notEqual(stage, outDir);
+      fs.writeFileSync(path.join(stage, 'index.html'), '<head></head>');
+    }
+    if (runs.length === 3) {
+      assert.match(executable, /stamp-build\.mjs$/);
+      assert.equal(args[0], stage);
+      assert.ok(fs.existsSync(path.join(stage, 'console-version.json')));
+      fs.writeFileSync(path.join(stage, 'BUILD.json'), '{}');
+    }
+    return { exitCode: 0 };
+  } });
+  assert.deepEqual(runs, [600_000, 1_200_000, 120_000]);
+  assert.ok(fs.existsSync(path.join(outDir, 'BUILD.json')));
+  assert.ok(!fs.existsSync(stage));
+  await assert.rejects(buildConsole({ outDir }), /Output already exists/);
+});
+
+test('a failed or cancelled Console build leaves no output and skips subsequent steps', async t => {
+  const { root } = fixture(t);
+  for (const fail of ['typecheck', 'bundle', 'stamp', 'cancel']) {
+    const outDir = path.join(root, fail);
+    let runs = 0, stage;
+    const controller = new AbortController();
+    const build = buildConsole({ outDir, signal: controller.signal, execute: async command => {
+      runs++;
+      if (runs === 2) {
+        stage = command.args.at(-1);
+        fs.writeFileSync(path.join(stage, 'index.html'), '<head></head>');
+      }
+      if (fail === 'cancel') controller.abort();
+      if (fail === ['typecheck', 'bundle', 'stamp'][runs - 1]) return { exitCode: 1, stderr: 'fixture failure' };
+      return { exitCode: 0 };
+    } });
+    await assert.rejects(build, fail === 'cancel' ? /abort/i : new RegExp('failed at ' + fail));
+    assert.equal(runs, { typecheck: 1, bundle: 2, stamp: 3, cancel: 1 }[fail]);
+    if (stage) assert.ok(!fs.existsSync(stage));
+    assert.ok(!fs.existsSync(outDir));
+  }
+});
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'console-publication-'));

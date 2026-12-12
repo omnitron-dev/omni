@@ -1,10 +1,13 @@
 import { fs, path, tmpdir } from '@xec-sh/ops';
 import * as release from '@xec-sh/ops/release';
+import { login } from '../release/registry-reader.js';
 import { checkPackageArchives } from '../release/packages.js';
 import { assertReleaseProducerApi, prepareReleaseArchive } from '../release/build.js';
 
 /** CI produces one batch; release acceptance supplies the already retained batch. */
 export async function checkPackages(root, values = {}) {
+  // Consume the Actions password before any pack, verification or lifecycle subprocess.
+  const reader = process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined ? await login() : undefined;
   if (values.archives && values.revision) throw Error('--archives and --revision cannot be combined');
   if (!values.archives) assertReleaseProducerApi();
   const revision = values.archives ? undefined : await release.releaseCommand(root, 'git', ['rev-parse', 'HEAD']);
@@ -22,7 +25,7 @@ export async function checkPackages(root, values = {}) {
       typeof artifact.file !== 'string' || !path.isAbsolute(artifact.file) ||
       !/^sha512-[A-Za-z0-9+/]{86}==$/.test(artifact.integrity)))
       throw Error('Invalid release archive inventory');
-    await checkPackageArchives(root, artifacts, { consumer: values.installConsumer });
+    await checkPackageArchives(root, artifacts, { consumer: values.installConsumer, reader });
   } finally { await fs.remove(temporary); }
 }
 

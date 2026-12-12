@@ -4,7 +4,9 @@ import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkArchive, installFrozen, managerPin, registry, requireTrustedRun } from './registry.js';
+import { checkArchive, installFrozen, managerPin } from './registry.js';
+import { registry, requireTrustedRun, withRegistrySession } from '../.xec/release/registry-reader.js';
+import { consumerNpm } from '../.xec/release/packages.js';
 import { transferEnvironment } from '../.xec/release/registry-transfer.js';
 import { baselineInput, restoreBaseline } from '../.xec/native-baseline.js';
 
@@ -63,6 +65,29 @@ for (const failing of [false, true]) test('registry credentials end before rebui
   else await run;
   assert.equal(calls.length, failing ? 1 : 2);
   assert(!existsSync(join(dir, 'auth.ini')));
+});
+
+test('npm installs private dependencies without executing lifecycle scripts in the authenticated phase', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'registry-consumer-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await withRegistrySession(dir, 'fixture', async file => {
+    const { stat } = await import('node:fs/promises');
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    for (const action of ['install', 'ci']) {
+      const job = consumerNpm(dir, { CI: 'true' }, action, { file });
+      assert.equal(job.shell, false);
+      assert(job.args.includes('--ignore-scripts'));
+      assert(job.args.includes('--userconfig=' + file));
+      assert(job.args.includes('--registry=' + registry));
+      assert(!JSON.stringify(job).includes('fixture'));
+    }
+    assert.throws(() => consumerNpm(dir, {}, 'rebuild', { file }), /Invalid npm/);
+  });
+  assert(!existsSync(join(dir, 'auth.ini')));
+  const rebuild = consumerNpm(dir, {}, 'rebuild');
+  assert(!rebuild.args.some(arg => arg.includes('userconfig') || arg === '--ignore-scripts'));
+  assert(consumerNpm(dir, {}, 'install', { lockOnly: true }).args.includes('--package-lock-only'));
+  assert(!consumerNpm(dir, {}, 'install').args.includes('--ignore-scripts'));
 });
 
 const previous = 'a'.repeat(40);

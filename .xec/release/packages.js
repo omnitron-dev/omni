@@ -8,11 +8,22 @@ import { releaseCommand, verifyReleaseArtifact, validatePackedPackage } from '@x
 import semver from 'semver';
 import { assertConsumerArchives, inlinedDevDependencies, retainedBuildImports, workspaceReferenceFindings } from '../../scripts/lib/package-imports.mjs';
 import { auditDependencies } from './dependency-audit.js';
+import { withRegistrySession } from './registry-reader.js';
 import { projectRegistry } from '../release-registry.js';
 import { assertPipelineSucceeded } from '../../scripts/lib/pipeline-result.mjs';
 
+/** Authentication is scoped to download commands. Rebuild runs after the session is destroyed. */
+export function consumerNpm(cwd, env, action, { file, lockOnly = false } = {}) {
+  if (!['install', 'ci', 'rebuild'].includes(action) || (file && action === 'rebuild')) throw Error('Invalid npm consumer phase');
+  return { command: 'npm', args: [action, ...(lockOnly ? ['--package-lock-only'] : []),
+    ...(file || lockOnly ? ['--ignore-scripts'] : []), ...(file ? ['--userconfig=' + file] : []),
+    '--omit=dev', '--no-audit', '--no-fund', '--registry=' + projectRegistry,
+    ...['@omnitron-dev', '@xec-sh', '@kysera'].map(scope => '--' + scope + ':registry=' + projectRegistry)],
+    cwd, shell: false, env: env ?? process.env, envMode: 'replace' };
+}
+
 /** Consumer acceptance never builds or packs: it consumes this exact immutable batch. */
-export async function checkPackageArchives(root, artifacts, { consumer, run = releaseCommand, signal, env } = {}) {
+export async function checkPackageArchives(root, artifacts, { consumer, reader, run = releaseCommand, signal, env } = {}) {
   const execute = (cwd, command, args, options) => run(cwd, command, args, { signal, envMode: 'replace', env: env ?? process.env, ...options });
   const streamOutput = event => { if (event.type === 'command-output') process[event.stream].write(event.text); };
   const selected = new Map(artifacts.map(artifact => [artifact.name, artifact]));
@@ -55,31 +66,38 @@ export async function checkPackageArchives(root, artifacts, { consumer, run = re
       { name: 'all-public', cwd: path.join(temporary, 'all-public'), roots: archives.keys() },
       { name: 'lumen', cwd: lumen, roots: ['@omnitron-dev/lumen'] },
     ];
-    const pipeline = Pipeline.create('npm-consumers');
-    for (const { name, cwd, roots } of profiles) {
-      prepareConsumer(cwd, roots);
-      const npm = (args) => ({ command: 'npm', args: [...args, '--omit=dev', '--registry=' + projectRegistry,
-        ...['@omnitron-dev', '@xec-sh', '@kysera'].map(scope => '--' + scope + ':registry=' + projectRegistry)],
-        cwd, shell: false, env: env ?? process.env, envMode: 'replace' });
-      // Exercise ordinary npm install for both the CLI and Lumen. The complete
-      // public SDK also has to reproduce from its freshly generated lock.
-      const locked = name === 'all-public';
-      const install = locked ? ['install', '--package-lock-only', '--ignore-scripts'] : ['install'];
-      pipeline.step(name + '-resolve', { run: npm([...install, '--no-audit', '--no-fund']), timeout: 20 * 60_000 });
-      if (locked) pipeline.step(name + '-install', {
-        dependsOn: [name + '-resolve'], run: npm(['ci', '--no-audit', '--no-fund']), timeout: 30 * 60_000,
-      });
-      pipeline.step(name + '-integrity', { dependsOn: [name + (locked ? '-install' : '-resolve')], run: async () => {
+    const install = Pipeline.create('npm-consumer-install');
+    const verify = Pipeline.create('npm-consumer-verification');
+    for (const { cwd, roots } of profiles) prepareConsumer(cwd, roots);
+    const runPipeline = async pipeline => {
+      const result = await pipeline.run({}, { signal, concurrency: 2, onEvent(event) {
+        if (event.type === 'step-start') console.log('npm consumer ' + event.step);
+        if (event.type === 'step-output') process[event.stream].write(event.text);
+      } });
+      assertPipelineSucceeded(result);
+    };
+    const dependencies = async file => {
+      for (const { name, cwd } of profiles) {
+        const locked = name === 'all-public';
+        install.step(name + '-resolve', {
+          run: consumerNpm(cwd, env, 'install', { file, lockOnly: locked }),
+          timeout: 20 * 60_000,
+        });
+        if (locked) install.step(name + '-install', {
+          dependsOn: [name + '-resolve'], run: consumerNpm(cwd, env, 'ci', { file }), timeout: 30 * 60_000,
+        });
+        if (file) verify.step(name + '-rebuild', { run: consumerNpm(cwd, env, 'rebuild'), timeout: 10 * 60_000 });
+        verify.step(name + '-integrity', { dependsOn: file ? [name + '-rebuild'] : [], run: async () => {
           const verified = assertConsumerArchives(cwd, archives);
           console.log(`npm consumer ${name}: ${verified} installed SDK archives verified`);
-        } })
-        .step(name + '-audit', { dependsOn: [name + '-integrity'], run: ctx => auditDependencies(cwd, 'npm', { run, signal: ctx.signal, env }), timeout: 5 * 60_000 });
-    }
-    const result = await pipeline.run({}, { signal, concurrency: 2, onEvent(event) {
-      if (event.type === 'step-start') console.log('npm consumer ' + event.step);
-      if (event.type === 'step-output') process[event.stream].write(event.text);
-    } });
-    assertPipelineSucceeded(result);
+        } }).step(name + '-audit', { dependsOn: [name + '-integrity'],
+          run: ctx => auditDependencies(cwd, 'npm', { run, signal: ctx.signal, env }), timeout: 5 * 60_000 });
+      }
+      await runPipeline(install);
+    };
+    if (reader) await withRegistrySession(temporary, reader, dependencies);
+    else await dependencies();
+    await runPipeline(verify);
     await execute(root, process.execPath, [path.join(root, 'packages/lumen/tests/npm-glob-consumer.js'), lumen, runtime]);
     return lumen;
   }

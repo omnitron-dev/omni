@@ -2,13 +2,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { transferEnvironment } from '../.xec/release/registry-transfer.js';
-
-export const registry = 'https://registry.omnitron.dev/';
-const user = 'omni_ci';
+import { login, registry, withRegistrySession } from '../.xec/release/registry-reader.js';
 
 export function managerPin(spec, lock, platform = process.platform, arch = process.arch) {
   const match = /^pnpm@(\d+\.\d+\.\d+)$/.exec(spec);
@@ -27,27 +24,6 @@ export function managerPin(spec, lock, platform = process.platform, arch = proce
 export function checkArchive(bytes, pin) {
   if ('sha512-' + createHash('sha512').update(bytes).digest('base64') !== pin.integrity)
     throw Error('Package manager integrity mismatch');
-}
-
-export function requireTrustedRun(env) {
-  if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_REF !== 'refs/heads/main' ||
-      !['push', 'workflow_dispatch'].includes(env.GITHUB_EVENT_NAME) ||
-      env.GITHUB_REPOSITORY !== 'omnitron-dev/omni' || !env.RUNNER_TEMP || !env.GITHUB_ENV || !env.GITHUB_PATH)
-    throw Error('The private registry reader is restricted to reviewed main builds');
-}
-
-async function login() {
-  const password = process.env.OMNITRON_REGISTRY_READ_PASSWORD;
-  delete process.env.OMNITRON_REGISTRY_READ_PASSWORD;
-  if (!password) throw Error('Missing Actions registry reader');
-  const require = createRequire(join(dirname(process.execPath), '../lib/node_modules/npm/package.json'));
-  const { token } = await require('npm-profile').loginCouch(user, password, {
-    registry, cache: false, retry: { retries: 1 }, timeout: 30000,
-  }).catch(() => { throw Error('Registry reader authentication failed'); });
-  if (typeof token !== 'string' || !/^[A-Za-z0-9._-]{24,8192}$/.test(token))
-    throw Error('Invalid registry session');
-  console.log('::add-mask::' + token);
-  return token;
 }
 
 export async function provisionManager(dir, pin, token) {
@@ -71,21 +47,15 @@ export async function provisionManager(dir, pin, token) {
 
 // Keep the ephemeral registry session away from all dependency lifecycle scripts.
 export async function installFrozen(dir, pnpm, token, env, execute = execFileSync) {
-  const file = join(dir, 'auth.ini');
-  await writeFile(file, 'registry=' + registry + '\n//registry.omnitron.dev/:_authToken=' + token + '\n',
-    { flag: 'wx', mode: 0o600 });
-  try {
+  await withRegistrySession(dir, token, file => {
     execute(pnpm, ['install', '--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile', '--registry', registry],
       { env: { ...env, NPM_CONFIG_USERCONFIG: file }, stdio: 'inherit', timeout: 900000 });
-  } finally {
-    await rm(file, { force: true });
-  }
+  });
   execute(pnpm, ['--recursive', '--include-workspace-root', 'rebuild', '--pending'],
     { env, stdio: 'inherit', timeout: 600000 });
 }
 
 async function main() {
-  requireTrustedRun(process.env);
   const { RUNNER_TEMP, GITHUB_PATH, GITHUB_ENV } = process.env;
   const spec = JSON.parse(await readFile('package.json', 'utf8')).packageManager;
   const lock = await readFile('pnpm-lock.yaml', 'utf8');

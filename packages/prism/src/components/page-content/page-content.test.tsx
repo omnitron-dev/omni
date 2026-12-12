@@ -1,8 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { CardGrid, PageContent } from './page-content.js';
+import { ChangelogTimeline } from '../changelog/changelog-timeline.js';
+import { DocLayout } from '../doc-layout/doc-layout.js';
 
 describe('PageContent', () => {
+  it('applies the same theme and ordered overrides in documentation and change history', () => {
+    const { container } = render(
+      <DocLayout sx={theme => ({ paddingTop: theme.spacing(2) })}>
+        <ChangelogTimeline sx={[false, { paddingTop: 1 }, theme => ({ paddingTop: theme.spacing(3) })]}>
+          Release notes
+        </ChangelogTimeline>
+      </DocLayout>,
+    );
+    expect(getComputedStyle(container.firstElementChild!).paddingTop).toBe('16px');
+    expect(getComputedStyle(screen.getByText('Release notes')).paddingTop).toBe('24px');
+  });
+
   it('composes responsive layout with theme callbacks and array overrides', () => {
     const { rerender } = render(
       <PageContent fill sx={theme => ({ paddingTop: theme.spacing(2) })}>Content</PageContent>,

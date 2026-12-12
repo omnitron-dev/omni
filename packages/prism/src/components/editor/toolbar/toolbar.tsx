@@ -1,4 +1,4 @@
-import type { EditorToolbarProps } from '../types.js';
+import type { EditorToolbarProps, ToolbarItem as ToolbarKey } from '../types.js';
 
 import Divider from '@mui/material/Divider';
 import { alpha, styled } from '@mui/material/styles';
@@ -38,10 +38,10 @@ import {
 
 export function Toolbar({ editor, toolbar, fullscreen, onToggleFullscreen, labels }: EditorToolbarProps) {
   const state = useToolbarState(editor);
-  const has = (item: string) => toolbar.items.has(item as any);
+  const has = (item: ToolbarKey) => toolbar.items.has(item);
   const chain = () => editor.chain().focus();
 
-  const hasAnyInGroup = (...items: string[]) => items.some(has);
+  const hasAnyInGroup = (...items: ToolbarKey[]) => items.some(has);
 
   return (
     <ToolbarRoot className={editorClasses.toolbar.root}>

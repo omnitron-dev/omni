@@ -8,6 +8,7 @@
  */
 
 import type { DialogProps } from '@mui/material/Dialog';
+import type { Theme } from '@mui/material/styles';
 import type { PaperProps } from '@mui/material/Paper';
 import type { UseDateRangePickerReturn } from './use-date-range-picker.js';
 
@@ -95,7 +96,7 @@ export function DateRangePicker({
   const txErrorRange = translations?.errorRange ?? 'End date cannot be earlier than start date';
   const txCancel = translations?.cancel ?? 'Cancel';
   const txApply = translations?.apply ?? 'Apply';
-  const mdUp = useMediaQuery((theme: any) => theme.breakpoints.up('md'));
+  const mdUp = useMediaQuery((theme: Theme) => theme.breakpoints.up('md'));
   const isCalendarView = mdUp && variant === 'calendar';
 
   const handleSubmit = useCallback(() => {

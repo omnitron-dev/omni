@@ -3,6 +3,7 @@
 import { type ReactNode } from 'react';
 import Box from '@mui/material/Box';
 import type { SxProps, Theme } from '@mui/material/styles';
+import { mergeSx } from '../../utils/merge-sx.js';
 
 interface DocLayoutProps {
   sidebar?: ReactNode;
@@ -20,11 +21,7 @@ interface DocLayoutProps {
 export function DocLayout({ sidebar, sectionNav, children, sx }: DocLayoutProps) {
   return (
     <Box
-      sx={{
-        display: 'flex',
-        width: '100%',
-        ...(sx as any),
-      }}
+      sx={mergeSx({ display: 'flex', width: '100%', minWidth: 0 }, sx)}
     >
       {sidebar && (
         <Box

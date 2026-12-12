@@ -49,7 +49,7 @@ function isSafeHref(url: unknown): url is string {
 
 /** Return the URL if safe to interpolate into href/src; otherwise undefined. */
 export function sanitizeHref(url: unknown): string | undefined {
-  return isSafeHref(url) ? (url as string) : undefined;
+  return isSafeHref(url) ? url : undefined;
 }
 
 /**
@@ -73,7 +73,7 @@ function sanitizeEmbedSrc(url: unknown): string | undefined {
 
 export interface TipTapMark {
   type: string;
-  attrs?: Record<string, any>;
+  attrs?: Record<string, unknown> | null;
 }
 
 export interface TipTapNode {
@@ -81,12 +81,56 @@ export interface TipTapNode {
   content?: TipTapNode[];
   text?: string;
   marks?: TipTapMark[];
-  attrs?: Record<string, any>;
+  attrs?: Record<string, unknown> | null;
 }
 
 export interface TipTapDoc {
   type: 'doc';
   content: TipTapNode[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasNodeType(value: unknown): value is TipTapMark {
+  return isRecord(value) && typeof value.type === 'string' &&
+    (value.attrs == null || isRecord(value.attrs));
+}
+
+function stringAttribute(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function integerAttribute(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : fallback;
+}
+
+/** JSON from saved documents can be incomplete. Validate nested shapes before rendering. */
+function isNodeList(value: unknown): value is TipTapNode[] {
+  if (!Array.isArray(value)) return false;
+  const queue: { value: unknown; leave?: boolean }[] = value.map((node: unknown) => ({ value: node }));
+  const ancestors = new WeakSet<object>();
+  while (queue.length) {
+    const current = queue.pop();
+    if (!current) break;
+    const node = current.value;
+    if (!isRecord(node)) return false;
+    if (current.leave) {
+      ancestors.delete(node);
+      continue;
+    }
+    if (!hasNodeType(node) || ancestors.has(node)) return false;
+    if (node.text !== undefined && typeof node.text !== 'string') return false;
+    if (node.marks !== undefined && (!Array.isArray(node.marks) || !node.marks.every(hasNodeType))) return false;
+    if (node.content !== undefined) {
+      if (!Array.isArray(node.content)) return false;
+      ancestors.add(node);
+      queue.push({ value: node, leave: true });
+      for (const child of node.content) queue.push({ value: child });
+    }
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -150,7 +194,7 @@ function renderMarks(text: string, marks: TipTapMark[] = [], ctx?: TipTapRenderC
           );
         }
         return (
-          <a href={safeHref} target={mark.attrs?.target ?? '_blank'} rel="noopener noreferrer">
+          <a href={safeHref} target={stringAttribute(mark.attrs?.target) ?? '_blank'} rel="noopener noreferrer">
             {acc}
           </a>
         );
@@ -158,7 +202,7 @@ function renderMarks(text: string, marks: TipTapMark[] = [], ctx?: TipTapRenderC
       case 'internalLink': {
         const to = sanitizeHref(mark.attrs?.to ?? mark.attrs?.href) ?? '#';
         const Link = ctx?.linkComponent;
-        return Link ? (
+        return Link && to.startsWith('/') && !to.startsWith('//') ? (
           <Link to={to} className={contentClasses.link}>
             {acc}
           </Link>
@@ -167,13 +211,13 @@ function renderMarks(text: string, marks: TipTapMark[] = [], ctx?: TipTapRenderC
         );
       }
       case 'highlight':
-        return <mark style={mark.attrs?.color ? { backgroundColor: mark.attrs.color } : undefined}>{acc}</mark>;
+        return <mark style={{ backgroundColor: stringAttribute(mark.attrs?.color) }}>{acc}</mark>;
       case 'subscript':
         return <sub>{acc}</sub>;
       case 'superscript':
         return <sup>{acc}</sup>;
       case 'textStyle':
-        return <span style={{ color: mark.attrs?.color }}>{acc}</span>;
+        return <span style={{ color: stringAttribute(mark.attrs?.color) }}>{acc}</span>;
       case 'kbd':
         return <kbd className={contentClasses.kbd}>{acc}</kbd>;
       default:
@@ -201,8 +245,8 @@ function slugify(nodes?: TipTapNode[]): string | undefined {
 // ---------------------------------------------------------------------------
 
 function CodeBlock({ node }: { node: TipTapNode }) {
-  const language = node.attrs?.language as string | null | undefined;
-  const title = node.attrs?.title as string | undefined;
+  const language = stringAttribute(node.attrs?.language);
+  const title = stringAttribute(node.attrs?.title);
   // T#347 — XSS hardening: the prior implementation read `node.attrs.html`
   // and injected it via dangerouslySetInnerHTML on the premise that it was
   // "Shiki-rendered HTML pre-sanitised at build time". That premise is
@@ -267,9 +311,9 @@ const ADMONITION_CLASS: Record<string, string> = {
 };
 
 function Admonition({ node }: { node: TipTapNode }) {
-  const kind = String(node.attrs?.kind ?? 'note');
-  const title = (node.attrs?.title as string | undefined) ?? ADMONITION_LABEL[kind] ?? kind;
-  const variantClass = ADMONITION_CLASS[kind] ?? contentClasses.admonitionNote;
+  const kind = stringAttribute(node.attrs?.kind) ?? 'note';
+  const title = stringAttribute(node.attrs?.title) ?? (Object.hasOwn(ADMONITION_LABEL, kind) ? ADMONITION_LABEL[kind] : kind);
+  const variantClass = Object.hasOwn(ADMONITION_CLASS, kind) ? ADMONITION_CLASS[kind] : contentClasses.admonitionNote;
   return (
     <aside className={`${contentClasses.admonition} ${variantClass}`} data-kind={kind}>
       <div className={contentClasses.admonitionTitle}>{title}</div>
@@ -293,7 +337,7 @@ function Tabs({ node }: { node: TipTapNode }) {
     <div className={contentClasses.tabs}>
       <div className={contentClasses.tabsHeader} role="tablist">
         {items.map((item, i) => {
-          const label = item.attrs?.label ?? item.attrs?.value ?? `Tab ${i + 1}`;
+          const label = stringAttribute(item.attrs?.label) ?? stringAttribute(item.attrs?.value) ?? `Tab ${i + 1}`;
           const isActive = i === safeActive;
           return (
             <button
@@ -338,11 +382,11 @@ function ScopedNode({ node, index }: { node: TipTapNode; index: number }): React
       return <p key={index}>{node.content?.map(renderNode)}</p>;
 
     case 'heading': {
-      const level = Math.min(Math.max(node.attrs?.level ?? 2, 1), 6);
+      const level = Math.min(Math.max(integerAttribute(node.attrs?.level, 2), 1), 6);
       const Tag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
       // Prefer the build-time-supplied id (kept consistent with the engine's
       // slugifyHeading); fall back to runtime slugification for legacy content.
-      const id = node.attrs?.id ?? slugify(node.content);
+      const id = stringAttribute(node.attrs?.id) ?? slugify(node.content);
       return (
         <Tag key={index} id={id}>
           {node.content?.map(renderNode)}
@@ -355,7 +399,7 @@ function ScopedNode({ node, index }: { node: TipTapNode; index: number }): React
 
     case 'orderedList':
       return (
-        <ol key={index} start={node.attrs?.start ?? 1}>
+        <ol key={index} start={integerAttribute(node.attrs?.start, 1)}>
           {node.content?.map(renderNode)}
         </ol>
       );
@@ -371,7 +415,7 @@ function ScopedNode({ node, index }: { node: TipTapNode; index: number }): React
       );
 
     case 'taskItem': {
-      const checked = node.attrs?.checked ?? false;
+      const checked = node.attrs?.checked === true;
       return (
         <li key={index} data-type="taskItem" data-checked={checked}>
           <label>
@@ -403,8 +447,8 @@ function ScopedNode({ node, index }: { node: TipTapNode; index: number }): React
         <img
           key={index}
           src={safeSrc}
-          alt={node.attrs?.alt ?? ''}
-          title={node.attrs?.title}
+          alt={stringAttribute(node.attrs?.alt) ?? ''}
+          title={stringAttribute(node.attrs?.title)}
           className={contentClasses.image}
           loading="lazy"
         />
@@ -459,14 +503,14 @@ function ScopedNode({ node, index }: { node: TipTapNode; index: number }): React
 
     case 'tableCell':
       return (
-        <td key={index} colSpan={node.attrs?.colspan ?? 1} rowSpan={node.attrs?.rowspan ?? 1}>
+        <td key={index} colSpan={integerAttribute(node.attrs?.colspan, 1)} rowSpan={integerAttribute(node.attrs?.rowspan, 1)}>
           {node.content?.map(renderNode)}
         </td>
       );
 
     case 'tableHeader':
       return (
-        <th key={index} colSpan={node.attrs?.colspan ?? 1} rowSpan={node.attrs?.rowspan ?? 1}>
+        <th key={index} colSpan={integerAttribute(node.attrs?.colspan, 1)} rowSpan={integerAttribute(node.attrs?.rowspan, 1)}>
           {node.content?.map(renderNode)}
         </th>
       );
@@ -474,7 +518,7 @@ function ScopedNode({ node, index }: { node: TipTapNode; index: number }): React
     // ─── Details / Summary (collapsible) ────────────────────
     case 'details':
       return (
-        <details key={index} open={node.attrs?.open}>
+        <details key={index} open={node.attrs?.open === true}>
           {node.content?.map(renderNode)}
         </details>
       );
@@ -561,7 +605,7 @@ export function TipTapRenderer({
   nodeRenderers,
   inheritRegisteredNodes,
 }: TipTapRendererProps) {
-  if (!content || !('content' in content) || !Array.isArray(content.content)) {
+  if (!content || !isNodeList(content.content)) {
     return null;
   }
 
@@ -575,7 +619,7 @@ export function TipTapRenderer({
           .join(' ')}
         sx={sx}
       >
-        {(content as TipTapDoc).content.map(renderNode)}
+        {content.content.map(renderNode)}
       </ContentRoot>
     </TipTapContext.Provider>
   );

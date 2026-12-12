@@ -39,14 +39,14 @@ export interface ContentRendererProps {
 // Detection
 // ---------------------------------------------------------------------------
 
-function isTipTapDoc(value: unknown): value is TipTapDoc {
+function isTipTapDoc(value: unknown): value is Record<string, unknown> {
   return (
     typeof value === 'object' &&
     value !== null &&
     'type' in value &&
-    (value as any).type === 'doc' &&
+    value.type === 'doc' &&
     'content' in value &&
-    Array.isArray((value as any).content)
+    Array.isArray(value.content)
   );
 }
 
@@ -59,7 +59,7 @@ function isTipTapDoc(value: unknown): value is TipTapDoc {
  * formatted comment body. Cheap-first check on the prefix so we
  * don't `JSON.parse` every markdown comment.
  */
-function tryParseTipTapJson(value: string): TipTapDoc | null {
+function tryParseTipTapJson(value: string): Record<string, unknown> | null {
   const trimmed = value.trimStart();
   if (!trimmed.startsWith('{')) return null;
   try {
@@ -96,11 +96,7 @@ export function ContentRenderer({
 
   // TipTap JSON document
   if (typeof content === 'object') {
-    if (isTipTapDoc(content)) {
-      return <TipTapRenderer content={content} className={className} sx={sx} compact={compact} />;
-    }
-    // Unknown object — try as TipTap anyway
-    return <TipTapRenderer content={content as any} className={className} sx={sx} compact={compact} />;
+    return <TipTapRenderer content={content} className={className} sx={sx} compact={compact} linkComponent={routerLinkComponent} />;
   }
 
   // String content — TipTap-JSON / markdown / HTML
@@ -112,7 +108,7 @@ export function ContentRenderer({
     // markdown is the fallback for plain text.
     const docFromJson = tryParseTipTapJson(content);
     if (docFromJson) {
-      return <TipTapRenderer content={docFromJson} className={className} sx={sx} compact={compact} />;
+      return <TipTapRenderer content={docFromJson} className={className} sx={sx} compact={compact} linkComponent={routerLinkComponent} />;
     }
     return (
       <Markdown

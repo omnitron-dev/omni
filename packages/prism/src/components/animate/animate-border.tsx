@@ -8,6 +8,7 @@ import Box from '@mui/material/Box';
 import { useTheme } from '@mui/material/styles';
 
 import { createClasses } from '../../utils/create-classes.js';
+import { mergeSx } from '../../utils/merge-sx.js';
 
 // ----------------------------------------------------------------------
 
@@ -115,14 +116,7 @@ export function AnimateBorder({ sx, children, duration, slotProps, className, ..
       {...borderProps}
       ref={primaryBorderRef}
       size={slotProps?.primaryBorder?.size}
-      sx={[
-        {
-          ...borderGradient({ padding: slotProps?.primaryBorder?.width }),
-        },
-        ...(Array.isArray(slotProps?.primaryBorder?.sx)
-          ? (slotProps!.primaryBorder!.sx as any[])
-          : [slotProps?.primaryBorder?.sx]),
-      ]}
+      sx={mergeSx(borderGradient({ padding: slotProps?.primaryBorder?.width }), slotProps?.primaryBorder?.sx)}
     />
   );
 
@@ -131,7 +125,7 @@ export function AnimateBorder({ sx, children, duration, slotProps, className, ..
       <MovingBorder
         {...borderProps}
         size={slotProps?.secondaryBorder?.size ?? slotProps?.primaryBorder?.size}
-        sx={[
+        sx={mergeSx(
           {
             ...borderGradient({
               padding: slotProps?.secondaryBorder?.width ?? secondaryBorderStyles.padding,
@@ -139,10 +133,8 @@ export function AnimateBorder({ sx, children, duration, slotProps, className, ..
             borderRadius: secondaryBorderStyles.borderRadius,
             transform: 'scale(-1, -1)',
           },
-          ...(Array.isArray(slotProps?.secondaryBorder?.sx)
-            ? (slotProps!.secondaryBorder!.sx as any[])
-            : [slotProps?.secondaryBorder?.sx]),
-        ]}
+          slotProps.secondaryBorder.sx,
+        )}
       />
     );
 

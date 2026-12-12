@@ -109,7 +109,9 @@ export function Markdown({
     const cleaned = String(children).trim();
     // Send private messages directly to the inert Markdown/HTML syntax tree.
     // The general HTML converter can instantiate browser resource elements during conversion.
-    return embeddedMedia === 'text' || isMarkdownContent(cleaned) ? cleaned : htmlToMarkdown(cleaned);
+    // Turndown escapes inline Markdown when given plain text.
+    const hasHtml = /<\/?[a-z][a-z0-9:-]*(?=[\s/>])/i.test(cleaned);
+    return embeddedMedia === 'text' || !hasHtml || isMarkdownContent(cleaned) ? cleaned : htmlToMarkdown(cleaned);
   }, [children, embeddedMedia]);
 
   const allRehypePlugins = useMemo(() => [...defaultRehypePlugins, ...(rehypePlugins ?? [])], [rehypePlugins]);

@@ -3,6 +3,7 @@
 import { type ReactNode } from 'react';
 import Box from '@mui/material/Box';
 import type { SxProps, Theme } from '@mui/material/styles';
+import { mergeSx } from '../../utils/merge-sx.js';
 
 interface ChangelogTimelineProps {
   children: ReactNode;
@@ -12,8 +13,9 @@ interface ChangelogTimelineProps {
 export function ChangelogTimeline({ children, sx }: ChangelogTimelineProps) {
   return (
     <Box
-      sx={{
+      sx={mergeSx({
         position: 'relative',
+        minWidth: 0,
         '&::before': {
           content: '""',
           position: 'absolute',
@@ -23,8 +25,7 @@ export function ChangelogTimeline({ children, sx }: ChangelogTimelineProps) {
           width: 2,
           bgcolor: 'divider',
         },
-        ...(sx as any),
-      }}
+      }, sx)}
     >
       {children}
     </Box>

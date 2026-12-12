@@ -9,16 +9,22 @@ import { contentClasses } from './classes.js';
 
 const SPOILER_RE = /\|\|(.+?)\|\|/g;
 
-function remarkSpoiler(): (tree: any) => void {
+interface MarkdownNode {
+  type: string;
+  value?: string;
+  children?: MarkdownNode[];
+}
+
+function remarkSpoiler(): (tree: MarkdownNode) => void {
   return (tree) => {
     visitNode(tree);
   };
 }
 
-function visitNode(node: any): void {
+function visitNode(node: MarkdownNode): void {
   if (!node.children) return;
 
-  const newChildren: any[] = [];
+  const newChildren: MarkdownNode[] = [];
   let changed = false;
 
   for (const child of node.children) {

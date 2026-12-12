@@ -95,8 +95,12 @@ function Formula({ node, labels }: { node: TipTapNode; labels: ResearchLabels })
   }
 }
 function Widget({ node, widgets, labels }: { node: TipTapNode; widgets: ResearchWidgets; labels: ResearchLabels }) {
-  const d = node.attrs?.descriptor as { type?: unknown; version?: unknown; props?: unknown } | undefined;
-  if (!d || typeof d.type !== 'string' || !Object.hasOwn(widgets, d.type) || widgets[d.type]?.version !== d.version)
+  const d = node.attrs?.descriptor;
+  const widget =
+    d && typeof d === 'object' && 'type' in d && typeof d.type === 'string' && Object.hasOwn(widgets, d.type)
+      ? widgets[d.type]
+      : undefined;
+  if (!widget || !d || typeof d !== 'object' || !('version' in d) || widget.version !== d.version)
     return (
       <details className="prism-research__failure">
         <summary>{labels.unavailable}</summary>
@@ -104,7 +108,7 @@ function Widget({ node, widgets, labels }: { node: TipTapNode; widgets: Research
       </details>
     );
   try {
-    return widgets[d.type]!.render(d.props);
+    return widget.render('props' in d ? d.props : undefined);
   } catch {
     return (
       <details className="prism-research__failure">

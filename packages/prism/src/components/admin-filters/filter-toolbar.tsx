@@ -116,6 +116,12 @@ function useDebounce(value: string, delay: number): string {
   return debouncedValue;
 }
 
+function selections(value: unknown): string[] {
+  // Select emits arrays. A restored URL or browser autofill can supply a string.
+  const items: readonly unknown[] = typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : [];
+  return [...new Set(items.filter((item): item is string => typeof item === 'string' && item.length > 0))];
+}
+
 function isFilterActive(config: FilterConfig, values: FilterValues): boolean {
   if (config.type === 'date-range') return !!(values[`${config.key}From`] || values[`${config.key}To`]);
   if (config.type === 'number-range') {
@@ -125,6 +131,7 @@ function isFilterActive(config: FilterConfig, values: FilterValues): boolean {
     });
   }
   const value = values[config.key];
+  if (config.type === 'multi-select') return selections(value).length > 0;
   if (value === undefined || value === null || value === '') return false;
   if (Array.isArray(value) && value.length === 0) return false;
   if (config.type === 'boolean' && value === false) return false;
@@ -314,14 +321,14 @@ export function FilterToolbar({
           );
 
         case 'multi-select': {
-          const selectedValues = (values[key] as string[] | undefined) ?? [];
+          const selectedValues = selections(values[key]);
           return (
             <TextField
               key={key}
               select
               size="small"
               value={selectedValues}
-              onChange={(e: any) => handleChange(key, e.target.value)}
+              onChange={(e) => handleChange(key, selections(e.target.value))}
               slotProps={{
                 select: {
                   multiple: true,
@@ -331,7 +338,7 @@ export function FilterToolbar({
                   // without an accessible name.
                   'aria-label': label,
                   renderValue: (selected: unknown) => {
-                    const sel = selected as string[];
+                    const sel = selections(selected);
                     if (sel.length === 0) {
                       return (
                         <Typography
@@ -345,7 +352,7 @@ export function FilterToolbar({
                       );
                     }
                     return (
-                      <Stack direction="row" spacing={0.5} sx={{ overflow: 'hidden' }}>
+                      <Stack direction="row" useFlexGap spacing={0.5} sx={{ flexWrap: 'wrap', minWidth: 0 }}>
                         {sel.map((val) => {
                           const opt = options?.find((o) => o.value === val);
                           return (
@@ -353,7 +360,7 @@ export function FilterToolbar({
                               key={val}
                               label={opt?.label ?? val}
                               size="small"
-                              sx={{ height: 20, fontSize: '0.75rem' }}
+                              sx={{ height: 20, fontSize: '0.75rem', maxWidth: '100%' }}
                             />
                           );
                         })}

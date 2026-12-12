@@ -35,6 +35,21 @@ function renderToolbar(values: FilterValues, onChange = vi.fn(), extra = {}) {
 }
 
 describe('FilterToolbar', () => {
+  it('restores a multi-select and emits arrays on the next change', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const filters: FilterConfig[] = [{
+      key: 'state', label: 'State', type: 'multi-select',
+      options: [{ value: 'new', label: 'New' }, { value: 'done', label: 'Done' }],
+    }];
+    render(<FilterToolbar filters={filters} values={{ state: 'new,new,done' }} onChange={onChange} />);
+    const control = screen.getByRole('combobox', { name: 'State' });
+    expect(control).toHaveTextContent('NewDone');
+    await user.click(control);
+    await user.click(await screen.findByRole('option', { name: 'Done' }));
+    expect(onChange).toHaveBeenLastCalledWith({ state: ['new'] });
+  });
+
   it('seeds the search box from the applied value', () => {
     renderToolbar({ search: 'widgets' });
     expect(screen.getByDisplayValue('widgets')).toBeInTheDocument();

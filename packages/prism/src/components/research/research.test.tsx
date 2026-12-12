@@ -113,7 +113,7 @@ it('renders YAML metadata separately while preserving original source positions'
   const parsed = parseResearchMarkdown(source, 'source');
   expect(parsed.metadata?.raw).toBe(metadata);
   expect(parsed.headings.map((h) => h.title)).toEqual(['Body']);
-  expect(parsed.doc.content[0]?.attrs?.source.start.offset).toBe(source.indexOf('# Body'));
+  expect(parsed.doc.content[0]?.attrs?.source).toMatchObject({ start: { offset: source.indexOf('# Body') } });
   expect(html(source)).toContain('Source metadata');
   expect(html(source)).not.toContain('<script>');
   expect(parseResearchMarkdown('---\nUnclosed').metadata).toBeUndefined();

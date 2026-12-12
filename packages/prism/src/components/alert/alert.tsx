@@ -14,6 +14,7 @@ import AlertTitle from '@mui/material/AlertTitle';
 import type { SxProps, Theme } from '@mui/material/styles';
 import { useForkRef } from '@mui/material/utils';
 import { semanticSurfaceStyles } from '../../theme/semantic-surface.js';
+import { mergeSx } from '../../utils/merge-sx.js';
 
 /**
  * Every alert here takes `ref` and passes whatever else it is given to the
@@ -29,11 +30,6 @@ import { semanticSurfaceStyles } from '../../theme/semantic-surface.js';
  * were thrown away.
  */
 type MuiAlertRest<Own> = Omit<MuiAlertProps, keyof Own | 'ref'>;
-
-/** `sx` in every form MUI accepts — object, function or array — after ours. */
-function mergeSx(own: SxProps<Theme>, sx: SxProps<Theme> | undefined): SxProps<Theme> {
-  return [own, ...(Array.isArray(sx) ? sx : sx ? [sx] : [])] as SxProps<Theme>;
-}
 
 /**
  * Alert severity levels.

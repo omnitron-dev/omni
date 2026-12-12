@@ -24,6 +24,7 @@ import { Children } from 'react';
 import Stack from '@mui/material/Stack';
 import Grid from '@mui/material/Grid';
 import type { SxProps, Theme } from '@mui/material/styles';
+import { mergeSx } from '../../utils/merge-sx.js';
 
 // =============================================================================
 // CONSTANTS
@@ -67,11 +68,7 @@ export function PageContent({
       ref={ref}
       spacing={gap ?? PAGE_GAP}
       useFlexGap
-      sx={[
-        { minWidth: 0 },
-        ...(fill ? [{ flex: 1, minHeight: 0 }] : []),
-        ...(Array.isArray(sx) ? sx : sx ? [sx] : []),
-      ]}
+      sx={mergeSx({ minWidth: 0 }, fill ? { flex: 1, minHeight: 0 } : undefined, sx)}
       {...rest}
     >
       {children}

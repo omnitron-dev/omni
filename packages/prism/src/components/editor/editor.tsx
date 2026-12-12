@@ -1,4 +1,5 @@
-import type { EditorProps } from './types.js';
+import type { Extensions } from '@tiptap/core';
+import type { EditorProps, ToolbarItem } from './types.js';
 import { DEFAULT_EDITOR_LABELS } from './types.js';
 
 import { useMemo, useState, useEffect, useCallback } from 'react';
@@ -95,8 +96,8 @@ export function Editor({
   );
 
   const extensions = useMemo(() => {
-    const has = (item: string) => resolvedToolbar.items.has(item as any);
-    const exts: any[] = [
+    const has = (item: ToolbarItem) => resolvedToolbar.items.has(item);
+    const exts: Extensions = [
       StarterKitExtension.configure({
         codeBlock: false,
         // Underline and Link are registered separately (below) to allow per-preset control

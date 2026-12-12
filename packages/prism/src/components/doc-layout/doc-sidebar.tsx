@@ -4,6 +4,7 @@ import { ChevronDownIcon, ChevronRightIcon } from '../../icons/controls.js';
 
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import Box from '@mui/material/Box';
+import IconButton from '@mui/material/IconButton';
 import List from '@mui/material/List';
 import ListItemButton from '@mui/material/ListItemButton';
 import Collapse from '@mui/material/Collapse';
@@ -28,16 +29,21 @@ interface DocSidebarProps {
   compact?: boolean;
 }
 
-/**
- * Maximum number of lines a long sidebar label may wrap onto
- * before ellipsis kicks in. 2 is the industry baseline for
- * compact navigation surfaces (Notion / Linear / Stripe).
- *
- * Bumped to 3 would help Russian compound words like
- * "Универсальные категории" but would noticeably loosen the
- * vertical rhythm of the sidebar.
- */
 const MAX_LABEL_LINES = 2;
+
+function navigateToItem(
+  event: React.MouseEvent<HTMLElement>,
+  item: DocSidebarItem,
+  onItemClick: DocSidebarProps['onItemClick']
+) {
+  if (!onItemClick) return;
+  if (item.href) {
+    // Let the browser handle modified clicks and opening a link in a new tab.
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    event.preventDefault();
+  }
+  onItemClick(item);
+}
 
 // useLayoutEffect logs a warning during SSR; pick the right hook so
 // consumers rendering the sidebar in a server bundle aren't noisy.
@@ -154,37 +160,32 @@ export function DocSidebar({ items, activeId, onItemClick, title, compact = fals
     return (
       <List dense disablePadding aria-label={title}>
         {leaves(items).map(({ item, path }, index) => (
-          <Tooltip key={item.id} title={path} placement="right" disableInteractive>
-            <ListItemButton
-              component={item.href ? 'a' : 'button'}
-              href={item.href}
-              aria-label={item.label}
-              aria-current={activeId === item.id ? 'page' : undefined}
-              selected={activeId === item.id}
-              onClick={(event: React.MouseEvent<HTMLElement>) => {
-                if (
-                  item.href &&
-                  (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)
-                )
-                  return;
-                if (item.href && onItemClick) event.preventDefault();
-                onItemClick?.(item);
-              }}
-              sx={{
-                minHeight: 40,
-                width: '100%',
-                px: 0.5,
-                mb: 0.5,
-                borderRadius: 1,
-                justifyContent: 'center',
-                textDecoration: 'none',
-              }}
-            >
-              <Typography component="span" variant="caption" aria-hidden="true" sx={{ fontWeight: 600 }}>
-                {item.shortLabel ?? String(index + 1).padStart(2, '0')}
-              </Typography>
-            </ListItemButton>
-          </Tooltip>
+          <li key={item.id}>
+            <Tooltip title={path} placement="right" disableInteractive>
+              <ListItemButton
+                component={item.href ? 'a' : 'button'}
+                href={item.href}
+                type={item.href ? undefined : 'button'}
+                aria-label={item.label}
+                aria-current={activeId === item.id ? 'page' : undefined}
+                selected={activeId === item.id}
+                onClick={(event: React.MouseEvent<HTMLElement>) => navigateToItem(event, item, onItemClick)}
+                sx={{
+                  minHeight: 40,
+                  width: '100%',
+                  px: 0.5,
+                  mb: 0.5,
+                  borderRadius: 1,
+                  justifyContent: 'center',
+                  textDecoration: 'none',
+                }}
+              >
+                <Typography component="span" variant="caption" aria-hidden="true" sx={{ fontWeight: 600 }}>
+                  {item.shortLabel ?? String(index + 1).padStart(2, '0')}
+                </Typography>
+              </ListItemButton>
+            </Tooltip>
+          </li>
         ))}
       </List>
     );
@@ -248,76 +249,95 @@ function SidebarNode({
   const isActive = activeId === item.id;
   const [collapsedAt, setCollapsedAt] = useState<{ activeId?: string } | null>(null);
   const revealChild = !!(
-    onReveal && collapsedAt && activeId && collapsedAt.activeId !== activeId &&
-    item.children && containsPage(item.children, activeId)
+    onReveal &&
+    collapsedAt &&
+    activeId &&
+    collapsedAt.activeId !== activeId &&
+    item.children &&
+    containsPage(item.children, activeId)
   );
   const open = !collapsedAt || revealChild;
   const isCategory = hasChildren && !item.href;
+  const linkedGroup = hasChildren && !!item.href;
+  const toggle = () => setCollapsedAt(open ? { activeId } : null);
+  const disclosure = {
+    'aria-expanded': open,
+    'aria-controls': open ? childrenId : undefined,
+  };
+  const chevron = open ? <ChevronDownIcon sx={{ fontSize: 18 }} /> : <ChevronRightIcon sx={{ fontSize: 18 }} />;
 
   return (
-    <>
-      <ListItemButton
-        component={item.href ? 'a' : 'button'}
-        href={item.href}
-        aria-current={isActive ? 'page' : undefined}
-        aria-expanded={hasChildren ? open : undefined}
-        aria-controls={hasChildren ? childrenId : undefined}
-        selected={isActive}
-        onClick={(event: React.MouseEvent<HTMLElement>) => {
-          // Native links retain copy/open-in-new-tab and modified-click behaviour.
-          if (item.href && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0))
-            return;
-          if (item.href && onItemClick) event.preventDefault();
-          if (hasChildren) setCollapsedAt(open ? { activeId } : null);
-          onItemClick?.(item);
-        }}
-        sx={{
-          pl: 1.5 + depth * 1.5,
-          pr: 1,
-          py: isCategory ? 0.75 : 0.5,
-          borderRadius: 1,
-          mx: 0.5,
-          mb: 0.25,
-          minHeight: 0,
-          alignItems: 'center',
-          width: 'calc(100% - 8px)',
-          textAlign: 'left',
-          textDecoration: 'none',
-          ...(isCategory && {
-            mt: depth === 0 ? 1 : 0.5,
-          }),
-          ...(isActive && {
-            bgcolor: (theme) => alpha(theme.palette.primary.main, 0.08),
-            color: 'primary.main',
-          }),
-        }}
-      >
-        {hasChildren && (
-          <Box
-            component="span"
-            aria-hidden="true"
-            sx={{
-              width: 20,
-              height: 20,
-              flexShrink: 0,
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              lineHeight: 1,
-            }}
-          >
-            {open ? <ChevronDownIcon sx={{ fontSize: 18 }} /> : <ChevronRightIcon sx={{ fontSize: 18 }} />}
-          </Box>
-        )}
-        <SidebarLabel
-          label={item.label}
+    <li>
+      <Box sx={{ display: 'flex', alignItems: 'center', mx: 0.5, mb: 0.25 }}>
+        <ListItemButton
+          component={item.href ? 'a' : 'button'}
+          href={item.href}
+          type={item.href ? undefined : 'button'}
+          aria-current={isActive ? 'page' : undefined}
+          {...(isCategory && disclosure)}
+          selected={isActive}
+          onClick={
+            isCategory ? toggle : (event: React.MouseEvent<HTMLElement>) => navigateToItem(event, item, onItemClick)
+          }
           sx={{
-            fontWeight: isCategory ? 600 : isActive ? 600 : 400,
-            fontSize: '0.8125rem',
-            ...(isCategory && { color: 'text.primary' }),
+            pl: 1.5 + depth * 1.5,
+            pr: 1,
+            py: isCategory ? 0.75 : 0.5,
+            borderRadius: 1,
+            minHeight: 32,
+            minWidth: 0,
+            flex: 1,
+            alignItems: 'center',
+            textAlign: 'left',
+            textDecoration: 'none',
+            ...(isCategory && {
+              mt: depth === 0 ? 1 : 0.5,
+            }),
+            ...(isActive && {
+              bgcolor: (theme) => alpha(theme.palette.primary.main, 0.08),
+              color: 'primary.main',
+            }),
           }}
-        />
-      </ListItemButton>
+        >
+          {isCategory && (
+            <Box
+              component="span"
+              aria-hidden="true"
+              sx={{
+                width: 20,
+                height: 20,
+                flexShrink: 0,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                lineHeight: 1,
+              }}
+            >
+              {chevron}
+            </Box>
+          )}
+          <SidebarLabel
+            label={item.label}
+            sx={{
+              fontWeight: isCategory ? 600 : isActive ? 600 : 400,
+              fontSize: '0.8125rem',
+              ...(isCategory && { color: 'text.primary' }),
+            }}
+          />
+        </ListItemButton>
+        {linkedGroup && (
+          <IconButton
+            type="button"
+            size="small"
+            aria-label={item.label}
+            {...disclosure}
+            onClick={toggle}
+            sx={{ width: 32, height: 32 }}
+          >
+            {chevron}
+          </IconButton>
+        )}
+      </Box>
       {hasChildren && (
         <Collapse in={open} id={childrenId} unmountOnExit onEntered={revealChild ? onReveal : undefined}>
           <List dense disablePadding>
@@ -334,7 +354,7 @@ function SidebarNode({
           </List>
         </Collapse>
       )}
-    </>
+    </li>
   );
 }
 

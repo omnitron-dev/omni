@@ -12,6 +12,8 @@
 // =============================================================================
 
 export interface PostgresServiceConfig {
+  /** Maximum wait for the first native health check, in milliseconds. */
+  startupTimeout?: number;
   image?: string; // Default: 'postgres:17-alpine'
   port?: number; // Default: 5432
   databases: Record<string, PostgresDatabaseConfig>;
@@ -64,6 +66,8 @@ export interface MigrationBinding {
 }
 
 export interface RedisServiceConfig {
+  /** Includes restoring the data set from persistent storage, in milliseconds. */
+  startupTimeout?: number;
   image?: string; // Default: 'redis:latest'
   port?: number; // Default: 6379
   password?: string | SecretRef;
@@ -248,6 +252,8 @@ export interface ContainerSpecHashMigration {
 }
 
 export interface ContainerState {
+  /** Stop timeout in Docker Config, independently checked against the declaration. */
+  stopTimeoutSeconds?: number;
   /** Actual Docker HostConfig values, not the desired-spec label. Missing means unverified. */
   resources?: { memoryBytes: number; memoryReservationBytes: number; nanoCpus: number; shmBytes: number; cpuQuota: number; cpuPeriod: number } | undefined;
   /** Read-only reason returned by the recipient for direct container lifecycle operations. */
@@ -268,6 +274,8 @@ export interface ContainerState {
   /** Last completed native check. Re-reading cached health is not a new failure. */
   healthCheck?: { completedAt: string; exitCode: number } | undefined;
   startedAt?: string | undefined;
+  /** First positive native health observation, valid only for this ID and StartedAt. */
+  nativeReadyObserved?: boolean;
   error?: string | undefined;
   /** Declared databases, extensions and buckets are separate from container liveness. */
   provisioning?: 'pending' | 'ready' | 'failed';
@@ -453,6 +461,8 @@ export interface IServiceRequirement {
  * Docker-specific provisioning for a custom service.
  */
 export interface IDockerServiceConfig {
+  /** Docker stop grace in seconds, 1..600. Applies to restart and replacement as well. */
+  stopTimeoutSeconds?: number;
   /** Docker image. Required unless `build` is specified. */
   image?: string;
 
@@ -702,6 +712,8 @@ export interface IServiceHealthCheck {
  * service to an external provider or customize Docker config.
  */
 export interface IServiceOverride {
+  /** Override the first native probe budget for this stack, in milliseconds. */
+  startupTimeout?: number;
   /** External service — skip provisioning, just connect. */
   external?: {
     host: string;
@@ -800,6 +812,9 @@ export interface ResolvedContainer {
   entrypoint?: string[] | undefined;
   /** If false, provisioning continues without waiting for this container to be healthy. */
   critical?: boolean;
+  /** First native health check budget. Does not change the Docker specification. */
+  startupTimeout?: number;
+  stopTimeoutSeconds?: number;
   healthCheck?: ContainerHealthCheck | undefined;
   labels: Record<string, string>;
   restart: string;

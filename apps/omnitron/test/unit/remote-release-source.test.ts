@@ -494,13 +494,14 @@ describe('prepared source of one registered remote release', () => {
     const pending = { ready: false, failed: [waiting], missing: [] };
     const container = { ...scope, name: 'search', containerId: 'f'.repeat(64), status: 'running', health: 'healthy' };
     const full = { ready: true, detail: 'all services ready' };
-    function reconcile(responses: unknown[]) {
+    function reconcile(responses: unknown[], confirmLease = vi.fn(async () => {})) {
       const apply = vi.fn(async (_method: string) => responses.shift());
+      const progress = vi.fn();
       const service = fixture().service;
       const provision = Reflect.get(service, 'provisionNodeInfrastructure').bind(service);
       const result = provision({ pinnedService: () => apply }, candidateNode, {}, {}, scope, source, undefined,
-        { mode: 'reconcile', managementIdentity: 'fixture-management' });
-      return { result, apply };
+        { mode: 'reconcile', managementIdentity: 'fixture-management', progress, confirmLease });
+      return { result, apply, progress, confirmLease };
     }
     it('checks the same IDs until healthy, then requires a fresh complete recipient verdict', async () => {
       vi.useFakeTimers();
@@ -545,6 +546,56 @@ describe('prepared source of one registered remote release', () => {
     const startedAt = '2026-03-01T10:11:12.000Z';
     const justCreated = { ...waiting, containerId: container.containerId, createdContainerStartedAt: startedAt };
     const unhealthy = { ...container, startedAt, health: 'unhealthy' };
+    it('never promotes an unverified initial report to a new generation during polling', async () => {
+      vi.useFakeTimers();
+      try {
+        const { result, apply } = reconcile([pending, [{ ...unhealthy, health: 'starting' }], [unhealthy], [{ ...container, startedAt }], full]);
+        await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        await vi.advanceTimersByTimeAsync(2000);
+        await expect(result).resolves.toMatchObject({ ready: false });
+        expect(apply).toHaveBeenCalledTimes(3);
+      } finally { vi.useRealTimers(); }
+    });
+    it('enforces each service deadline and rejects regression of an already ready service', async () => {
+      vi.useFakeTimers();
+      try {
+        const fast = { ...justCreated, startupRemainingMs: 3000 };
+        const slow = { ...justCreated, name: 'cache', containerId: 'c'.repeat(64), startupRemainingMs: 1_800_000 };
+        const report = { ...pending, failed: [slow, fast] };
+        const cache = { ...unhealthy, name: slow.name, containerId: slow.containerId };
+        for (const initial of [unhealthy, { ...container, startedAt }]) {
+          const { result, apply } = reconcile([report, [cache, initial], [cache, unhealthy], full]);
+          await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+          await vi.advanceTimersByTimeAsync(3000);
+          await expect(result).resolves.toMatchObject({ ready: false });
+          expect(apply).toHaveBeenCalledTimes(3);
+        }
+      } finally { vi.useRealTimers(); }
+    });
+    it('observes a 20 minute recovery on the same ID and waits for the full receiver verdict', async () => {
+      vi.useFakeTimers();
+      try {
+        const report = { ...pending, failed: [{ ...justCreated, startupRemainingMs: 1_500_000 }] };
+        const { result, apply, progress, confirmLease } = reconcile([report, ...Array.from({ length: 602 }, () => [unhealthy]), [{ ...container, startedAt }], full]);
+        await vi.advanceTimersByTimeAsync(1_300_000);
+        await expect(result).resolves.toMatchObject({ ready: true });
+        expect(apply.mock.calls.filter(([method]) => method === 'provisionStack')).toHaveLength(2);
+        expect(progress).toHaveBeenCalledWith(expect.stringContaining('search (unhealthy)'));
+        expect(progress.mock.calls.length).toBeLessThan(90);
+        expect(confirmLease).toHaveBeenCalledOnce();
+      } finally { vi.useRealTimers(); }
+    });
+    it('does not reapply a declaration after losing the lease during warmup', async () => {
+      const confirmLease = vi.fn(async () => {}).mockRejectedValueOnce(Error('lease lost'));
+      const { result, apply } = reconcile([pending, [container], full], confirmLease);
+      await expect(result).resolves.toMatchObject({ ready: false, detail: expect.stringContaining('lease lost') });
+      expect(apply.mock.calls.map(([method]) => method)).toEqual(['provisionStack', 'listContainers']);
+    });
+    it.each([0, -1, 0.1, NaN, 86_400_001])('rejects unusable native startup deadlines (%s)', async startupRemainingMs => {
+      const { result, apply } = reconcile([{ ...pending, failed: [{ ...justCreated, startupRemainingMs }] }, [{ ...container, startedAt }], full]);
+      await expect(result).resolves.toMatchObject({ ready: false });
+      expect(apply).toHaveBeenCalledTimes(1);
+    });
     it.each(['starting', 'unhealthy'])('waits for the first successful probe of a newly created %s generation', async initial => {
       vi.useFakeTimers();
       try {

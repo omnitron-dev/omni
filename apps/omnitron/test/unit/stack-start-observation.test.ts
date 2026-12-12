@@ -29,3 +29,21 @@ it('shows only changing activity in the selected target and waits for the actual
   await vi.advanceTimersByTimeAsync(500);
   expect(read).toHaveBeenCalledTimes(polls);
 });
+
+it('extends the client wait only for new matching receipts and never retries the start', async () => {
+  vi.useFakeTimers();
+  const scope = { project: 'sample', stack: 'test', release: 'build' };
+  const row: DeployProgressRecord = { ...scope, releaseId: 'build', operationId: 'current', node: 'host', app: '*',
+    status: 'waiting', progress: 0, at: '2026-03-01T10:10:00.000Z', message: 'Waiting for first probe' };
+  const read = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([row]);
+  const start = vi.fn(() => new Promise<never>(() => {}));
+  const running = observeStackStart(scope, start, read, vi.fn(), 100, 250);
+  const timedOut = expect(running).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT' });
+  await vi.advanceTimersByTimeAsync(290);
+  expect(read).toHaveBeenCalledTimes(3);
+  read.mockResolvedValue([{ ...row, stack: 'another', message: 'later' }]);
+  await vi.advanceTimersByTimeAsync(110);
+  await timedOut;
+  expect(start).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});

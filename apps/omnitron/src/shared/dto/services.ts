@@ -582,8 +582,10 @@ export interface ProvisioningServiceFailure {
   status: string;
   error: string | null;
   containerId?: string;
-  /** Docker start of the container created by this request, for observing its first successful probe. */
+  /** Docker start of this placement's verified generation, including a resumed initial probe. */
   createdContainerStartedAt?: string;
+  /** Time still available for the first native probe, measured by the recipient. */
+  startupRemainingMs?: number;
 }
 
 export interface IOmnitronInfraService {
@@ -617,7 +619,7 @@ export interface IOmnitronInfraService {
   inspectHostServices(
     data: import('./host-inspection.js').HostInspectionRequest,
   ): Promise<import('./host-inspection.js').HostInspection>;
-  listContainers(): Promise<ContainerState[]>;
+  listContainers(owner?: import('./stack-execution.js').StackExecutionScope): Promise<ContainerState[]>;
   getConnectionInfo(data: { service: string; project?: string; stack?: string }): Promise<Record<string, unknown> | null>;
   startContainer(data: { name: string }): Promise<{ success: boolean }>;
   stopContainer(data: { name: string; timeout?: number }): Promise<{ success: boolean }>;

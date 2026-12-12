@@ -82,12 +82,17 @@ describe('node-confirmed stack stop', () => {
     const creation = { protocol: 1 as const, mode: 'created' as const, scope: logical, containers: members, created: members };
     await expect(record({ ...creation, created: members.slice(1) })).rejects.toThrow(/Invalid placement/);
     const late = await service.preparePlacementProvision(logical, intent);
+    const resume = { mode: 'resume' as const, protocol: 1 as const, scope: logical, containers: members };
+    await expect(late(resume)).rejects.toThrow(/previously confirmed/);
     await expect(late(creation)).rejects.toThrow(/empty inventory/);
     await expect(record({ ...review, containers: review.containers.slice(1) })).rejects.toThrow(/inventory changed/);
     await record(creation);
     const recipient = new NodeStackStop(store, ports);
     replaceContainers([...members].reverse());
     const current = await recipient.inspect(scope);
+    const retry = await recipient.preparePlacementProvision(logical, intent);
+    await expect(retry({ ...resume, containers: members.slice(1) })).rejects.toThrow(/previously confirmed/);
+    await retry(resume);
     expect(() => confirmStoppedPlacement(logical, node, stop, current, intent)).not.toThrow();
     expect(() => confirmStoppedPlacement(logical, node, stop, current)).toThrow(/empty container inventory/);
     expect(() => confirmStoppedPlacement(logical, node, stop, current, { ...intent, placementDigest: definition })).toThrow(/empty container inventory/);

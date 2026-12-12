@@ -33,6 +33,16 @@ function fixture() {
   return { desired, native, image, probes };
 }
 
+it('verifies the enforced stop timeout separately from first health policy', () => {
+  const { desired, native, image } = fixture();
+  const slow = { ...desired, stopTimeoutSeconds: 240 };
+  expect(containerSpecHash({ ...desired, startupTimeout: 45_000 })).toBe(containerSpecHash(desired));
+  expect(containerSpecHash(slow)).not.toBe(containerSpecHash(desired));
+  expect(existingContainerMismatch(slow, native, image)).toContain('stop timeout');
+  Object.assign(native.Config, { StopTimeout: 240 });
+  expect(existingContainerMismatch(slow, native, image)).toBeNull();
+});
+
 it.each(['starting', 'unhealthy'])('verifies a %s container identity separately from readiness and checks its full configuration', async health => {
   const { desired, native, probes } = fixture();
   native.State.Health.Status = health;

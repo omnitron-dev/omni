@@ -43,6 +43,19 @@ it('inspects only managed IDs and refuses a partial observation in strict mode',
   expect(native.inspect).toHaveBeenCalledOnce();
 });
 
+it('polls only the requested stack and rejects changed ownership on the final inspection', async () => {
+  const labels = { 'omnitron.managed': 'true', 'omnitron.project': scope.project, 'omnitron.stack': scope.stack };
+  native.inspect.mockImplementation((_bin, args: string[], _options, done) => {
+    expect(args).toEqual(['inspect', database.id]);
+    done(null, { stdout: JSON.stringify([{ Id: database.id, Name: '/' + database.name, Config: { Labels: labels } }]) });
+  });
+  const read = () => listManagedContainers({ scope, orThrow: true });
+  expect(await read()).toMatchObject([{ ...scope, containerId: database.id }]);
+  expect(native.execute.mock.calls[0]![0].args).toEqual(expect.arrayContaining(['label=omnitron.stack=dev', 'label=omnitron.project=example']));
+  labels['omnitron.stack'] = 'another';
+  await expect(read()).rejects.toThrow('scope changed');
+});
+
 it('reports an unavailable native inventory separately from an empty one', async () => {
   native.execute.mockRejectedValueOnce(Error('engine unavailable')).mockResolvedValueOnce({ stdout: '' });
   await expect(inspectStackContainers(scope)).rejects.toThrow('engine unavailable');

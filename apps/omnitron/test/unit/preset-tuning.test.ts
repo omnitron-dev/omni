@@ -18,6 +18,38 @@ import { describe, it, expect } from 'vitest';
 import { postgresPreset } from '../../src/infrastructure/presets/postgres.js';
 import { redisPreset } from '../../src/infrastructure/presets/redis.js';
 import { createDefaultRegistry } from '../../src/infrastructure/presets/index.js';
+import { normalizeInfraConfig } from '../../src/infrastructure/config-normalizer.js';
+import { resolveServiceRequirement } from '../../src/infrastructure/service-resolver.js';
+
+it('keeps tuning and database setup together through the public infrastructure declarations', () => {
+  const services = normalizeInfraConfig({
+    postgres: { databases: {}, config: { maxConnections: 91, logMinDurationStatement: 0 } },
+    redis: { config: { maxmemory: '2gb', maxmemoryPolicy: 'noeviction', appendonly: false } },
+  }, createDefaultRegistry());
+  expect(resolveServiceRequirement('postgres', services['postgres']!)?.command)
+    .toEqual(expect.arrayContaining(['max_connections=91', 'log_min_duration_statement=0']));
+  expect(services['postgres']!._presetConfig?.['databases']).toEqual({});
+  expect(resolveServiceRequirement('redis', services['redis']!)?.command)
+    .toEqual(['redis-server', '--appendonly', 'no', '--maxmemory-policy', 'noeviction', '--maxmemory', '2gb']);
+  const explicit = normalizeInfraConfig({ services: {
+    cache: { preset: 'redis', config: { maxmemory: '2gb', maxmemoryPolicy: 'noeviction', appendonly: false } },
+    store: { preset: 'postgres', config: { maxConnections: 91, logMinDurationStatement: 0 } },
+  } }, createDefaultRegistry());
+  expect(explicit['cache']!.docker!.command).toEqual(services['redis']!.docker!.command);
+  expect(explicit['store']!.docker!.command).toEqual(services['postgres']!.docker!.command);
+});
+
+it('carries first-probe budgets through presets, requirements and stack overrides', () => {
+  const services = normalizeInfraConfig({
+    redis: {}, services: { index: { preset: 'redis', startupTimeout: 450_000, critical: false } },
+  }, createDefaultRegistry());
+  expect(resolveServiceRequirement('redis', services['redis']!)?.startupTimeout).toBe(1_800_000);
+  expect(resolveServiceRequirement('index', services['index']!)).toMatchObject({ startupTimeout: 450_000, critical: false });
+  expect(resolveServiceRequirement('index', services['index']!, { startupTimeout: 90_000 })?.startupTimeout).toBe(90_000);
+  for (const startupTimeout of [-1, 0, NaN, 0.1, 86_400_001]) {
+    expect(() => resolveServiceRequirement('index', { ...services['index']!, startupTimeout })).toThrow(/startupTimeout/);
+  }
+});
 
 it('passes database credentials as data and authenticates the Redis server and its health check with the same value', () => {
   const registry = createDefaultRegistry();

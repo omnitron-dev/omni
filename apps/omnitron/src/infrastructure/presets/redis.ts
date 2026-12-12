@@ -6,12 +6,26 @@
  */
 
 import type { IServicePreset } from './types.js';
+import type { RedisServiceConfig } from '../types.js';
+
+function buildCommand({ config: cfg = {} }: Pick<RedisServiceConfig, 'config'>): string[] {
+  const command = ['redis-server'];
+  command.push('--appendonly', cfg.appendonly === false ? 'no' : 'yes');
+  command.push('--maxmemory-policy', cfg.maxmemoryPolicy ?? 'allkeys-lru');
+  // No default. An eviction policy without a memory ceiling never evicts,
+  // so `maxmemory` was the one setting here that mattered — and it was the
+  // one the preset never passed at all, whatever the config said.
+  if (cfg.maxmemory) command.push('--maxmemory', cfg.maxmemory);
+  return command;
+}
 
 export const redisPreset: IServicePreset = {
   name: 'redis',
   type: 'cache',
   defaultImage: 'redis:7-alpine',
   defaultPorts: { main: 6379 },
+  // Loading a persistent data set can outlive Docker's initial health retries.
+  defaultStartupTimeout: 30 * 60_000,
   defaultSecrets: {},
 
   defaultHealthCheck: {
@@ -28,26 +42,10 @@ export const redisPreset: IServicePreset = {
     retries: 30,
   },
 
-  buildCommand(userConfig: Record<string, unknown>): string[] {
-    const cfg = (userConfig['config'] ?? {}) as {
-      maxmemory?: string;
-      maxmemoryPolicy?: string;
-      appendonly?: boolean;
-    };
-
-    const command = ['redis-server'];
-    command.push('--appendonly', cfg.appendonly === false ? 'no' : 'yes');
-    command.push('--maxmemory-policy', cfg.maxmemoryPolicy ?? 'allkeys-lru');
-    // No default. An eviction policy without a memory ceiling never evicts,
-    // so `maxmemory` was the one setting here that mattered — and it was the
-    // one the preset never passed at all, whatever the config said.
-    if (cfg.maxmemory) command.push('--maxmemory', cfg.maxmemory);
-    return command;
-  },
+  buildCommand,
 
   defaultDocker: {
-    // Mirrors `buildCommand({})`.
-    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'allkeys-lru'],
+    command: buildCommand({}),
     volumes: {
       data: { target: '/data', source: '' },
     },

@@ -432,6 +432,31 @@ For a selected single-node remote release, this read identifies both prepared ma
 
 The JSON envelope acknowledges a completed inspection. The deployment decision is inside `data`, with `ok: false`, `writeAdmission: "withheld"` and the outstanding data-owner decisions. The CLI returns exit status 1. An authenticated closed copy yields `physical.state: "verified-closed-copy"` and the Pipeline audit records the verify run ID. Retrying the same run ID rechecks the files and PostgreSQL control identities. A failed or interrupted inspection reports `unverified`.
 
+#### Budget for cold starts and database checkpoints
+
+Set `startupTimeout` in milliseconds on each service that needs time to load
+persistent data. The default is 120,000 ms and the Redis preset allows
+1,800,000 ms. Values must be whole numbers from 1 to 86,400,000.
+Set `docker.stopTimeoutSeconds` to an integer from 1 to 600 for a service that
+needs time to checkpoint. Docker records this value when it creates the
+container. If Docker has no explicit timeout, Omnitron gives containers with
+writable volumes or bind mounts 180 seconds to stop. A process that finishes
+early releases the caller immediately.
+
+The recipient measures remaining startup time from Docker's `StartedAt`.
+The controller tracks each container ID and start time, reports progress on
+changes and at least every 15 seconds while observations continue, and requires
+a fresh complete provisioning result before starting applications. A first
+probe can report `unhealthy` while a database loads. Only a verified placement
+in its initial startup window can keep waiting through this state. A restart,
+a changed ID, a failed setup hook or an expired deadline prevents acceptance.
+The CLI stops waiting after ten minutes without new progress. Check the
+recorded operation before retrying a request with an unknown outcome.
+
+Changing the stop timeout, or applying previously ignored PostgreSQL or Redis
+command settings, can require a replacement. Inspect the dry run for affected
+containers and mounts before approving a deployment.
+
 #### Prepare private data for a candidate rehearsal
 
 After a successful closed-copy inspection, an administrator can choose **Review private data copies** in the release dialog or run the commands below. The first command reports the receiver, candidate manifest, logical byte count, full stop, two physical volume identities, operation ID and confirmation digest. The second command reserves that operation and creates a third PostgreSQL and MinIO pair on the enrolled Linux receiver.

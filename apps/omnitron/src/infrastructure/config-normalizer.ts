@@ -50,7 +50,8 @@ export function expandServiceDeclarations(
         user: raw.postgres.user ?? 'postgres',
         password: typeof raw.postgres.password === 'string' ? raw.postgres.password : 'postgres',
       },
-      config: { databases: raw.postgres.databases, pgConfig: raw.postgres.config },
+      startupTimeout: raw.postgres.startupTimeout,
+      config: { ...raw.postgres.config, databases: raw.postgres.databases },
       resources: raw.postgres.resources,
     }));
   }
@@ -62,7 +63,8 @@ export function expandServiceDeclarations(
       image: raw.redis.image,
       ports: raw.redis.port ? { main: raw.redis.port } : undefined,
       ...(pass ? { secrets: { password: pass } } : {}),
-      config: { redisConfig: raw.redis.config, databases: raw.redis.databases },
+      startupTimeout: raw.redis.startupTimeout,
+      config: { ...raw.redis.config, databases: raw.redis.databases },
       resources: raw.redis.resources,
     }));
   }

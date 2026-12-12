@@ -14,6 +14,7 @@ import { MINIO_IMAGE, MINIO_RECIPE_SHA256 } from './presets/minio.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
 import { CONFIG_ROOT_PREFIX } from './shipped-config.js';
 import { nativeHealthCheck } from './health-recovery.js';
+import { stopGrace } from './container-lifecycle.js';
 import { mountSourceMatches } from './owned-container.js';
 import { HostIngressService } from './host-ingress.service.js';
 import type { CredentialVolumeState } from './service-credentials.js';
@@ -161,6 +162,7 @@ function specificationHash(config: ResolvedContainer, schema: 1 | 2): string {
     // is on the old one, and its name resolves for nobody.
     network: config.network ?? null,
     restart: config.restart,
+    ...(config.stopTimeoutSeconds !== undefined && { stopTimeoutSeconds: stopGrace(config.stopTimeoutSeconds) }),
     ...(schema === 2 && Object.keys(resources).length ? { resources } : {}),
     // What the mounted config files SAY, which the volume paths above cannot:
     // an nginx.conf rewritten in place has the same path. Only when present,
@@ -201,6 +203,8 @@ export function planContainerAction(desired: ResolvedContainer, actual: Containe
   const recreate = (reason: string): ReconcileAction => ({ type: 'recreate', service, config: desired, reason });
   if (!actual) return { type: 'create', service, config: desired };
   if (!containerResourcesMatch(desired, actual)) return recreate('resource limits differ from Docker inspection');
+  if (desired.stopTimeoutSeconds !== undefined && actual.stopTimeoutSeconds !== stopGrace(desired.stopTimeoutSeconds))
+    return recreate('stop timeout differs from Docker inspection');
   const running = actual.status === 'running';
   if (!running && actual.status !== 'created' && actual.status !== 'exited') return recreate('status: ' + actual.status);
   if (running && actual.networkAttached === false) return recreate('network-detached (running but on no network)');
@@ -352,9 +356,10 @@ async function managedContainerInventory(expected?: ReadonlySet<string>, scope?:
  * a health check: «nothing is running» and «Docker did not answer» are
  * different states. `orThrow` keeps them apart.
  */
-export async function listManagedContainers(options: { orThrow?: boolean; checkNames?: ReadonlySet<string> } = {}): Promise<ContainerState[]> {
+export async function listManagedContainers(options: { orThrow?: boolean; checkNames?: ReadonlySet<string>;
+  scope?: { project: string; stack: string } } = {}): Promise<ContainerState[]> {
   try {
-    const ownership = await managedContainerInventory(options.checkNames);
+    const ownership = await managedContainerInventory(options.checkNames, options.scope);
     if (!ownership.length) return [];
     const inspected = await inspectContainers(ownership.map(container => container.id), options.orThrow);
     if (options.orThrow) {
@@ -367,6 +372,11 @@ export async function listManagedContainers(options: { orThrow?: boolean; checkN
     for (const info of inspected) {
       if (info?.Config?.Labels?.['omnitron.managed'] !== 'true') {
         if (options.checkNames?.has((info?.Name ?? '').replace(/^\//, ''))) throw new Error('A declared container name is occupied by an unmanaged container');
+        continue;
+      }
+      if (options.scope && (info.Config.Labels['omnitron.project'] !== options.scope.project ||
+          info.Config.Labels['omnitron.stack'] !== options.scope.stack)) {
+        if (options.orThrow) throw Error('Container scope changed during native inspection');
         continue;
       }
       const failure = describeContainerFailure(info.State);
@@ -382,6 +392,7 @@ export async function listManagedContainers(options: { orThrow?: boolean; checkN
         startedAt: info.State?.StartedAt,
         ports: publishedPorts(info),
         resources: observedResources(info),
+        ...(info.Config?.StopTimeout != null && { stopTimeoutSeconds: info.Config.StopTimeout }),
         service: info.Config?.Labels?.['omnitron.service'],
         project: info.Config?.Labels?.['omnitron.project'],
         stack: info.Config?.Labels?.['omnitron.stack'],
@@ -486,9 +497,9 @@ type NativePortBindings = Record<string, Array<{ HostPort?: string; HostIp?: str
 // command lines and health-check output outside this structured response.
 const creationInspectFormat = (mounts: boolean) => `[{
   "Id":{{json .Id}},"Name":{{json .Name}},
-  "Config":{"Image":{{json .Config.Image}},"Labels":{{json .Config.Labels}}},
+  "Config":{"Image":{{json .Config.Image}},"Labels":{{json .Config.Labels}},"StopTimeout":{{json (index .Config "StopTimeout")}}},
   ${mounts ? '"Mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"Type":{{json $m.Type}},{{if eq $m.Type "volume"}}"Name":{{json $m.Name}},{{end}}"Source":{{json $m.Source}},"Destination":{{json $m.Destination}},"RW":{{json $m.RW}}}{{end}}],' : ''}
-  "State":{"Status":{{json .State.Status}}},
+  "State":{"Status":{{json .State.Status}},"StartedAt":{{json .State.StartedAt}}{{with (index .State "Health")}},"Health":{"Status":{{json .Status}}}{{end}}},
   "HostConfig":{"PortBindings":{{json .HostConfig.PortBindings}},
     "Memory":{{json .HostConfig.Memory}},"MemoryReservation":{{json .HostConfig.MemoryReservation}},
     "NanoCpus":{{json .HostConfig.NanoCpus}},"ShmSize":{{json .HostConfig.ShmSize}},
@@ -499,7 +510,7 @@ const creationInspectFormat = (mounts: boolean) => `[{
 interface NativeContainerObservation {
   Id?: string;
   Name?: string;
-  Config?: { Image?: string; Labels?: Record<string, string> };
+  Config?: { Image?: string; Labels?: Record<string, string>; StopTimeout?: number | null };
   State?: { Status?: string; StartedAt?: string; ExitCode?: number; Error?: string; OOMKilled?: boolean;
     Health?: { Status?: string; Log?: unknown[] } };
   HostConfig?: Record<string, unknown> & { PortBindings?: NativePortBindings };
@@ -531,6 +542,7 @@ export function containerObservation(info: NativeContainerObservation, name: str
         return HostIp && Number.isInteger(port) && port > 0 && port <= 65535 ? [{ address: HostIp, port }] : [];
       })])) }),
     resources: observedResources(info),
+    ...(info.Config?.StopTimeout != null && { stopTimeoutSeconds: info.Config.StopTimeout }),
     specHash: info.Config?.Labels?.[SPEC_HASH_LABEL],
     labels: info.Config?.Labels,
     ...(info.Mounts && { mounts: info.Mounts.map(mount => ({
@@ -540,6 +552,9 @@ export function containerObservation(info: NativeContainerObservation, name: str
       ...(mount.Type && { type: mount.Type }), ...(mount.Name && { name: mount.Name }),
     })) }),
     service: info.Config?.Labels?.['omnitron.service'],
+    project: info.Config?.Labels?.['omnitron.project'],
+    stack: info.Config?.Labels?.['omnitron.stack'],
+    app: info.Config?.Labels?.['omnitron.app'],
     networkAttached,
     ...(failure && { error: failure }),
   };
@@ -816,6 +831,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
   if (config.restart && config.restart !== 'no') {
     args.push('--restart', config.restart);
   }
+  if (config.stopTimeoutSeconds !== undefined) args.push('--stop-timeout', String(stopGrace(config.stopTimeoutSeconds)));
 
   // Health check
   if (config.healthCheck) {
@@ -883,6 +899,8 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
     const actual = containerObservation(raw, ref, true);
     if (actual.specHash !== labels[SPEC_HASH_LABEL]) throw Error('The Docker specification hash differs for ' + raw.Id);
     if (actual.image !== config.image) throw Error('The Docker image differs for ' + raw.Id);
+    if (config.stopTimeoutSeconds !== undefined && raw.Config?.StopTimeout !== config.stopTimeoutSeconds)
+      throw Error('The native stop timeout differs for ' + raw.Id);
     if (!Object.entries(labels).every(([key, value]) => actual.labels?.[key] === value))
       throw Error('The Docker ownership labels differ for ' + raw.Id);
     if (staged && (!actual.mounts || config.volumes.length !== actual.mounts.length ||
@@ -915,7 +933,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
       if (actual && (actual.status === 'running' || phase === 'create' && actual.status === 'created')) {
         id ??= actual.id;
         if (!containerResourcesMatch(config, actual)) {
-          if (reply === 'acknowledged') await removeContainer(actual.id);
+          if (reply === 'acknowledged') await removeContainer(actual.id, { graceful: actual.status === 'running' });
           throw Error(`Container '${config.name}' does not enforce its declared resource limits`);
         }
         if (actual.status !== 'running' || actual.publication === 'published') return actual;
@@ -1057,10 +1075,10 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
       }
     }
 
-    if (!running && (config.ports.length || Object.keys(resources).length)) {
+    if (!running && (config.ports.length || Object.keys(resources).length || config.stopTimeoutSeconds !== undefined)) {
       const actual = await waitForState('start', id, undefined, 'acknowledged');
       if (actual.publication !== 'published') {
-        await removeContainer(id);
+        await removeContainer(id, { graceful: true });
         if (unpublished) throw Error(`Docker did not publish the declared ports for ${config.name}`);
         unpublished = true;
         continue;
@@ -1100,9 +1118,23 @@ async function executeDocker(args: string[], { maxBuffer = 1024 * 1024, timeout 
   } finally { await engine.dispose(); }
 }
 
+/** Read the outgoing generation's own policy, even when replacing it with a different declaration. */
+async function shutdownTarget(ref: string, fallback: number) {
+  const byId = /^[a-f0-9]{64}$/.test(ref);
+  const native = await inspectDockerContainer(ref, true, byId ? ref : undefined);
+  if (!native) return null;
+  if (!byId && native.Name !== '/' + ref) throw Error('Docker did not confirm the requested container name');
+  // An existing stateful allocation may predate stopTimeoutSeconds. A large
+  // checkpoint can take minutes. Docker returns as soon as the process exits.
+  const persistent = native.Mounts?.some(mount => mount.RW && (mount.Type === 'volume' || mount.Type === 'bind'));
+  return { id: native.Id, seconds: stopGrace(native.Config?.StopTimeout ?? (persistent ? 180 : fallback)) };
+}
+
 export async function restartContainer(id: string): Promise<void> {
   if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Native restart requires an immutable Docker container ID');
-  await executeDocker(['container', 'restart', '--', id]);
+  const target = await shutdownTarget(id, 10);
+  if (!target) throw Error('The restart target no longer exists');
+  await executeDocker(['container', 'restart', '--timeout', String(target.seconds), '--', id], { timeout: target.seconds * 1000 + 60_000 });
 }
 
 /**
@@ -1116,17 +1148,29 @@ export async function changeNetworkAttachment(operation: 'connect' | 'disconnect
 /**
  * Stop a running container gracefully.
  */
-export async function stopContainer(nameOrId: string, timeout = 10): Promise<void> {
+export async function stopContainer(nameOrId: string, timeout?: number): Promise<void> {
   const adapter = await getAdapter();
-  await adapter.stopContainer(nameOrId, timeout);
+  if (timeout !== undefined) {
+    await adapter.stopContainer(nameOrId, timeout);
+    return;
+  }
+  const target = await shutdownTarget(nameOrId, 10);
+  if (!target) throw Error('The stop target no longer exists');
+  await adapter.stopContainer(target.id, target.seconds);
 }
 
 /**
- * Remove a container (force if running).
+ * A discarded allocation must still be stopped at removal. A running
+ * generation must be explicitly selected for graceful shutdown.
  */
 export async function removeContainer(nameOrId: string, options: { graceful?: boolean } = {}): Promise<void> {
   const adapter = await getAdapter();
-  await adapter.removeContainer(nameOrId, !options.graceful, options);
+  if (!options.graceful) {
+    await adapter.removeContainer(nameOrId, false, options);
+    return;
+  }
+  const target = await shutdownTarget(nameOrId, 30);
+  if (target) await adapter.removeContainer(target.id, false, { graceful: true, stopTimeoutSeconds: target.seconds });
 }
 
 let preparingMinio: Promise<void> | undefined;

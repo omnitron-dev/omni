@@ -103,6 +103,7 @@ function configurationMismatch(desired: ResolvedContainer, native: Native, image
   if (typeof native['State']?.StartedAt !== 'string' || !Number.isFinite(Date.parse(native['State'].StartedAt))) return 'native restart generation is unavailable';
   if (native['State']?.Status !== 'running' || native['State']?.Running !== true) return 'container is not running';
   if (config['Image'] !== desired.image) return 'image reference differs';
+  if (desired.stopTimeoutSeconds !== undefined && config.StopTimeout !== desired.stopTimeoutSeconds) return 'native stop timeout differs';
   if ((config.User ?? '') !== (image['Config'].User ?? '') || (config.WorkingDir ?? '') !== (image['Config'].WorkingDir ?? '') ||
       (config.StopSignal ?? '') !== (image['Config'].StopSignal ?? '') || config.Tty === true || config.OpenStdin === true ||
       runtime.Privileged === true || runtime.ReadonlyRootfs === true || runtime.PublishAllPorts === true || runtime.AutoRemove === true ||

@@ -14,10 +14,10 @@ const logger: any = { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn
 const services: InfrastructureService[] = [];
 beforeEach(() => { vi.clearAllMocks(); vi.useFakeTimers(); vi.setSystemTime(new Date('2026-01-02T00:00:00Z')); runtime.restart.mockResolvedValue(undefined); });
 afterEach(() => { for (const service of services.splice(0)) service.dispose(); vi.useRealTimers(); });
-function fixture() {
+function fixture(startupTimeout?: number) {
   const desired: ResolvedContainer = { name: 'fixture', image: 'fixture:1', ports: [], volumes: [], environment: {},
     labels: { 'omnitron.managed': 'true', 'omnitron.project': 'sample', 'omnitron.stack': 'dev', 'omnitron.service': 'fixture' },
-    restart: 'unless-stopped', critical: false } as ResolvedContainer;
+    restart: 'unless-stopped', critical: false, ...(startupTimeout !== undefined && { startupTimeout }) } as ResolvedContainer;
   const service: any = new InfrastructureService(logger, resolveInfrastructureDefinition({ config: { services: {} }, normalizedServices: {}, appContainers: [desired] }));
  services.push(service);
   service.createAndStart = vi.fn().mockResolvedValue(undefined);
@@ -33,6 +33,33 @@ function fixture() {
 }
 
 describe('native health evidence controls in-place recovery', () => {
+  it('lets a restoring database finish its first probe without suppressing a later real outage', async () => {
+    const { service, actual, advance } = fixture(1_800_000);
+    actual.startedAt = new Date().toISOString();
+    await service.healthSweep();
+    advance(61_000); await service.healthSweep();
+    advance(900_000); await service.healthSweep();
+    expect(runtime.restart).not.toHaveBeenCalled();
+    expect(service.getState().ready).toBe(false);
+    actual.health = 'healthy';
+    await service.healthSweep();
+    expect(service.getState().ready).toBe(true);
+    actual.health = 'unhealthy';
+    advance(1_000); await service.healthSweep();
+    advance(60_001); await service.healthSweep();
+    expect(runtime.restart).toHaveBeenCalledExactlyOnceWith(actual.containerId);
+  });
+
+  it('gives a restart of the same ID its own bounded first-probe window', async () => {
+    const { service, actual, advance } = fixture(120_000);
+    actual.health = 'healthy'; await service.healthSweep();
+    actual.health = 'unhealthy'; actual.startedAt = new Date().toISOString();
+    await service.healthSweep(); advance(61_000); await service.healthSweep();
+    expect(runtime.restart).not.toHaveBeenCalled();
+    advance(60_000); await service.healthSweep();
+    advance(60_000); await service.healthSweep();
+    expect(runtime.restart).toHaveBeenCalledExactlyOnceWith(actual.containerId);
+  });
   it.each(['docker restart', 'absent during backoff', 'foreign allocation', 'inspection failure'])(
     'revokes previously healthy readiness when the current observation is %s', async change => {
       const { service, actual } = fixture();
@@ -166,7 +193,8 @@ describe('native health evidence controls in-place recovery', () => {
     expect(service.restartBackoff.has(actual.name)).toBe(false);
   });
   it('does not mistake successful restart for recovered native health', async () => {
-    const { service, actual, advance } = fixture();
+    // Exercise repeated failures after the first-probe grace on each new incarnation.
+    const { service, actual, advance } = fixture(1_000);
     for (let attempt = 1; attempt <= 3; attempt++) {
       await service.healthSweep(); advance(60_000); await service.healthSweep();
       expect(runtime.restart).toHaveBeenCalledTimes(attempt); expect(runtime.remove).not.toHaveBeenCalled();

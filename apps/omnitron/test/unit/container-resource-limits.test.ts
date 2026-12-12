@@ -35,6 +35,26 @@ beforeEach(() => {
 });
 
 describe('the declared resource limits reach Docker and its observation', () => {
+  it('creates a container with the declared shutdown grace and checks Docker actually applied it', async () => {
+    const desired = resolveServiceRequirement('resource-fixture', { type: 'daemon', env: {}, ports: {},
+      docker: { image: 'fixture:1', stopTimeoutSeconds: 240 } })!;
+    expect(desired.stopTimeoutSeconds).toBe(240);
+    native.inspect.mockImplementation(async () => {
+      const state = inspection();
+      Object.assign(state.Config, { StopTimeout: 240 });
+      return state;
+    });
+    await createContainer(config({ stopTimeoutSeconds: 240 }));
+    const args = native.execute.mock.calls[0]![0].args;
+    expect(args.slice(args.indexOf('--stop-timeout'), args.indexOf('--stop-timeout') + 2)).toEqual(['--stop-timeout', '240']);
+    native.execute.mockClear();
+    await expect(createContainer(config({ stopTimeoutSeconds: 241 }))).rejects.toThrow(/native stop timeout/);
+  });
+  it.each([-1, 0, 0.1, 601, NaN])('refuses invalid shutdown grace %s before touching Docker', async stopTimeoutSeconds => {
+    expect(() => resolveServiceRequirement('storage', { docker: { image: 'fixture:1', stopTimeoutSeconds }, ports: {}, env: {} }))
+      .toThrow(/stopTimeoutSeconds/);
+    expect(native.execute).not.toHaveBeenCalled();
+  });
   it('carries custom service resources through the ordinary resolver and Xec argv allocator', async () => {
     const resolved = resolveServiceRequirement('resource-fixture', { type: 'daemon', env: {}, ports: {}, docker: { image: 'fixture:1', resources: limits } });
     expect(resolved?.resources).toEqual(limits);
@@ -77,8 +97,8 @@ describe('the declared resource limits reach Docker and its observation', () => 
   it.each(['Memory', 'MemoryReservation', 'NanoCpus', 'ShmSize'])('refuses a silent dropped %s limit and removes only this creation', async field => {
     native.inspect.mockImplementation(async () => inspection(host({ [field]: 0 })));
     await expect(createContainer(config({ resources: limits }))).rejects.toThrow('does not enforce');
-    expect(native.remove).toHaveBeenCalledWith(id, true, {});
-    expect(native.execute.mock.calls.map(([command]) => command.args[1])).toEqual(['create', 'start', 'inspect']);
+    expect(native.remove).toHaveBeenCalledWith(id, false, { graceful: true, stopTimeoutSeconds: 30 });
+    expect(native.execute.mock.calls.map(([command]) => command.args[1])).toEqual(['create', 'start', 'inspect', 'inspect']);
   });
   it('does not remove another allocation while verifying a failed create', async () => {
     native.inspect.mockResolvedValue({ ...inspection(), Config: { Labels: { 'omnitron.creation': 'someone-else' } } });
@@ -127,6 +147,14 @@ describe('resource identity and reconciliation', () => {
     const actual = { ...observed, status, specHash: containerSpecHash(desired) };
     expect(action(desired, actual).type).toBe(status === 'running' ? 'noop' : 'start');
     expect(action(desired, { ...actual, resources: { ...actual.resources!, memoryBytes: 0 } })).toMatchObject({ type: 'recreate', reason: 'resource limits differ from Docker inspection' });
+  });
+  it('verifies the native stop timeout independently of the intended specification label', async () => {
+    const desired = config({ stopTimeoutSeconds: 240 });
+    const current = inspection();
+    native.inspect.mockResolvedValue({ ...current, Config: { ...current.Config, StopTimeout: 240 } });
+    const actual = { ...(await getContainerState('resource-fixture', { orThrow: true }))!, specHash: containerSpecHash(desired) };
+    expect(action(desired, actual).type).toBe('noop');
+    expect(action(desired, { ...actual, stopTimeoutSeconds: 10 })).toMatchObject({ type: 'recreate', reason: 'stop timeout differs from Docker inspection' });
   });
   it('does not call explicit zero CPUs unlimited while a manual CPU quota applies', async () => {
     native.inspect.mockImplementation(async () => inspection(host({ NanoCpus: 0, CpuQuota: 50000, CpuPeriod: 100000 })));

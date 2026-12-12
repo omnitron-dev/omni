@@ -14,6 +14,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { configFilesHash, type ConfigFile } from './config-payload.js';
 import { assertArtifactVolumesBound } from './config-normalizer.js';
+import { startupBudget, stopGrace } from './container-lifecycle.js';
 import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { CONFIG_ROOT_PREFIX, shippedMountPath } from './shipped-config.js';
 import { bindService } from './service-binding.js';
@@ -432,6 +433,7 @@ export function resolveServiceRequirement(
       throw new Error(`Docker label '${key}' is reserved for Omnitron ownership`);
     }
   }
+  const startupTimeout = override?.startupTimeout === undefined ? requirement.startupTimeout : override.startupTimeout;
   const spec = applyManagedDefaults({
     name: containerName(serviceName),
     image,
@@ -441,6 +443,8 @@ export function resolveServiceRequirement(
     command: docker.command,
     entrypoint: docker.entrypoint,
     critical: requirement.critical ?? true,
+    ...(startupTimeout !== undefined && { startupTimeout: startupBudget(startupTimeout) }),
+    ...(docker.stopTimeoutSeconds !== undefined && { stopTimeoutSeconds: stopGrace(docker.stopTimeoutSeconds) }),
     healthCheck,
     labels: { ...docker.labels, ...ownershipLabels },
     restart: docker.restart ?? 'unless-stopped',

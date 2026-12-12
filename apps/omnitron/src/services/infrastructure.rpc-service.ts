@@ -16,11 +16,12 @@ import { resolveInfrastructureDefinition, type InfrastructureDefinition } from '
 import type { StackInfrastructureManager } from '../infrastructure/stack-infra-manager.js';
 import type { InfrastructureConfig, IServiceRequirement } from '../infrastructure/types.js';
 import { summariseProvisioning, provisioningVerdict, observeProvisioning } from '../infrastructure/provisioning-outcome.js';
+import { remainingStartupMs } from '../infrastructure/container-lifecycle.js';
 import { withGeneratedCredentials } from '../infrastructure/service-credentials.js';
 import { duringPhase } from '../project/deploy-phases.js';
 import { containerEndpoint, REDIS_CONTAINER_PORT, withInfrastructureScope } from '../infrastructure/service-resolver.js';
 import type { InfrastructureState, ContainerState } from '../infrastructure/types.js';
-import type { IOmnitronInfraService, ProvisioningServiceFailure } from '../shared/dto/services.js';
+import type { IOmnitronInfraService } from '../shared/dto/services.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
 import { inspectExistingInfrastructure, reviewExistingContainers } from '../infrastructure/existing-containers.js';
 import type { StackInfrastructureInput, ExistingInfrastructureReview } from '../shared/dto/project.js';
@@ -205,83 +206,7 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
-  async provisionStack(data: {
-    infrastructure?: 'reconcile' | 'preserve';
-    placement?: StackInfrastructureInput['placement'];
-    review?: string;
-    staticDigests?: Record<string, string>;
-    config: InfrastructureConfig;
-    /**
-     * What the stack's APPLICATIONS declare they need — a chain daemon, a
-     * cache, anything an app names in `omnitron.infrastructure`.
-     *
-     * Sent by the master rather than read here: the node does not have the
-     * application definitions when it is asked, and parsing them again on
-     * this side would be a second implementation of variant selection and
-     * override merging, on the side with less information.
-     */
-    services?: Record<string, IServiceRequirement> | undefined;
-    /**
-     * Which stack this is, so the node names its containers the way a local
-     * deployment of the same stack would.
-     *
-     * Without it a node prefixes everything `omnitron-`, which is fine for
-     * one stack and a collision for two: the second stack's Postgres would
-     * find the first one's container already running under the name it
-     * wants, and reconcile it towards its own spec. It also makes the names
-     * unpredictable from the master's side, and a hidden service that has to
-     * name the gateway container cannot guess.
-     */
-    project?: string | undefined;
-    stack?: string | undefined;
-    /**
-     * The stack's service overrides — `disabled`, `external`, per-service
-     * docker changes. Sent, because a node that does not receive them
-     * provisions what the operator asked it not to.
-     */
-    overrides?: Record<string, import('../infrastructure/types.js').IServiceOverride> | undefined;
-    /**
-     * Config files the services need, keyed by service name.
-     *
-     * A gateway is configured by files, and the resolver mounts them from the
-     * MASTER's project root — a path this node does not have. Without them the
-     * container comes up as bare openresty: measured on the test server, an
-     * empty `Mounts` array, a null entrypoint, zero UPSTREAM variables, and an
-     * onion answering `Welcome to OpenResty!` over Tor.
-     *
-     * Validated here rather than trusted: the sender is another daemon, and an
-     * older or tampered one is exactly the case a receiving check exists for.
-     */
-    configFiles?: import('../infrastructure/config-payload.js').ConfigPayload | undefined;
-    /**
-     * Where each service's static content already is ON THIS NODE, by service
-     * name — delivered by SSH before this call, because a build is 32 MB and
-     * an RPC argument is the wrong shape for that.
-     *
-     * A path, not content: this node checks that it exists and mounts it, and
-     * refuses one that is not under the directory this daemon owns.
-     */
-    staticRoots?: Record<string, string> | undefined;
-    /**
-     * The static ROOT of each service whose gateway serves through a link —
-     * `/opt/omnitron/stack-static/gateway`, the directory that holds the build
-     * directories and `current-<project>-<stack>`.
-     *
-     * ADDITIVE and optional on purpose. A node's omni must equal the
-     * release's, while the master's may legitimately be newer, so the two ends
-     * of this call differ by design: an old node ignores a field it does not
-     * know, and a new node that is sent none does exactly what it did before.
-     * Changing the type of `staticRoots` instead would break both directions.
-     */
-    staticLinkRoots?: Record<string, string> | undefined;
-  }): Promise<{
-    ready: boolean;
-    detail: string;
-    running: string[];
-    failed: ProvisioningServiceFailure[];
-    missing: string[];
-    preservation?: ExistingInfrastructureReview;
-  }> {
+  async provisionStack(data: StackInfrastructureInput): ReturnType<IOmnitronInfraService['provisionStack']> {
     // Named while it runs, so a stall on this node says what it was doing.
     // Test node, 2026-09-22: it went quiet for ten seconds around the end of a
     // provision and nothing here could name it — `monitoring/event-loop-watch.ts`.
@@ -444,20 +369,42 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     if (!apply && data.project && data.stack) service.resumeStack({ project: data.project, stack: data.stack });
     const state = apply ? service.getState() : await service.provision(reused ? definition : undefined, data.infrastructure === 'reconcile' ? 'reconcile' : 'start', onCreated);
     const services = { ...state.services };
+    let resumed = false;
     if (recordPlacement && allocation && definition.containers.length) {
       const { review, verifiedContainers, state: verified } = await inspectExistingInfrastructure([...definition.containers], undefined, allocation);
-      for (const { name } of verifiedContainers ?? []) {
+      const verifiedIds = new Map(verifiedContainers?.map(item => [item.name, item.id]));
+      let consistent = true;
+      let pendingProbe = false;
+      for (const { name } of definition.containers) {
         const latest = verified.services[name], previous = services[name];
-        if (!latest || !previous) continue;
-        if (latest.containerId !== previous.containerId || latest.startedAt !== previous.startedAt)
+        if (!previous) {
+          consistent = false;
+          continue;
+        }
+        if (!latest?.containerId || verifiedIds.get(name) !== latest.containerId) {
+          consistent = false;
+          services[name] = { ...previous, error: previous.error ?? 'Native placement identity and configuration could not be verified' };
+        } else if (latest.containerId !== previous.containerId || latest.startedAt !== previous.startedAt) {
+          consistent = false;
           services[name] = { ...latest, error: 'Container generation changed after provisioning' };
-        else if (latest.health === 'unhealthy' || latest.health === 'starting')
-          services[name] = { ...previous, health: latest.health };
+        } else if (latest.health === 'unhealthy' || latest.health === 'starting') {
+          pendingProbe = true;
+          services[name] = { ...previous, health: latest.health,
+            ...((previous.health === 'healthy' || previous.nativeReadyObserved) && {
+              nativeReadyObserved: true, error: previous.error ?? 'Native health regressed after provisioning',
+            }) };
+        }
       }
-      if (review.digest) await recordPlacement(review);
-      else if (verifiedContainers && created.length === verifiedContainers.length)
+      if (consistent && verifiedContainers && review.digest) await recordPlacement(review);
+      else if (consistent && verifiedContainers && pendingProbe && created.length === verifiedContainers.length)
         await recordPlacement({ protocol: 1, mode: 'created', scope: allocation, containers: verifiedContainers, created });
-      else this.logger?.warn?.({ project: data.project, stack: data.stack }, 'Container identities could not be sealed for an interrupted placement retry');
+      else if (consistent && verifiedContainers && pendingProbe && !created.length) {
+        await recordPlacement({ protocol: 1, mode: 'resume', scope: allocation, containers: verifiedContainers });
+        resumed = true;
+      } else
+        return { ready: false, detail: 'Native placement could not be confirmed', running: [], missing: [],
+          failed: definition.containers.map(({ name }) => ({ name, status: services[name]?.status ?? 'unknown',
+            error: services[name]?.error ?? 'Native placement could not be confirmed' })) };
     }
 
     // Services that are not containers.
@@ -477,10 +424,16 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
       running: [...outcome.running.map((s) => s.name), ...hosted.settled],
       failed: [
         ...outcome.failed.map(s => {
-          const startedAt = state.services[s.name]?.startedAt;
-          const justCreated = created.some(c => c.name === s.name && c.id === s.containerId);
+          const current = services[s.name];
+          const startedAt = current?.startedAt;
+          const firstProbe = current && !current.nativeReadyObserved && !current.error &&
+            (current.health === 'starting' || current.health === 'unhealthy') &&
+            (resumed || created.some(c => c.name === s.name && c.id === s.containerId));
+          const desired = definition.containers.find(container => container.name === s.name);
           return { name: s.name, status: s.status, error: s.error ?? null,
-            ...(s.containerId && { containerId: s.containerId }), ...(justCreated && startedAt && { createdContainerStartedAt: startedAt }) };
+            ...(s.containerId && { containerId: s.containerId }), ...(firstProbe && startedAt && {
+              createdContainerStartedAt: startedAt, startupRemainingMs: remainingStartupMs(startedAt, desired?.startupTimeout),
+            }) };
         }),
         ...hosted.failed,
       ],
@@ -760,8 +713,9 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
    * topology read no container's health, while every container ran.
    */
   @Public({ auth: { roles: CONTROL_PLANE_READ_ROLES } })
-  async listContainers(): Promise<ContainerState[]> {
-    const containers = observeProvisioning(await listManagedContainers({ orThrow: true }), [
+  async listContainers(owner?: StackExecutionScope): Promise<ContainerState[]> {
+    const requested = infrastructureScope(owner);
+    const containers = observeProvisioning(await listManagedContainers({ orThrow: true, ...(requested && { scope: requested }) }), [
       ...Object.values(this.getInfra()?.getState().services ?? {}), ...this.getStackObservations(),
     ]);
     const restrictions = new Map<string | undefined, string | undefined>();
@@ -860,7 +814,7 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   async removeContainer(data: { name: string }): Promise<{ success: boolean }> {
     const target = await this.managedContainer(data.name);
     const id = mutableContainerId(target);
-    await this.trackMutation(target, () => removeContainer(id));
+    await this.trackMutation(target, () => removeContainer(id, { graceful: true }));
     return { success: true };
   }
 

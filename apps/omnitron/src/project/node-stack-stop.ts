@@ -32,7 +32,8 @@ type ProvisionedPlacement = PlacementProvisionIntent & { inventory: string };
 /** Internal receiver evidence from the creation and a separate native specification review. */
 type PlacementCreation = { protocol: 1; mode: 'created'; scope: StackExecutionScope;
   containers: NodeStackStopPlan['containers']; created: NodeStackStopPlan['containers'] };
-type PlacementObservation = ExistingInfrastructureReview | PlacementCreation;
+type PlacementObservation = ExistingInfrastructureReview | PlacementCreation |
+  { protocol: 1; mode: 'resume'; scope: StackExecutionScope; containers: NodeStackStopPlan['containers'] };
 export interface StoppedReleaseEvidence {
   operationId: string; observedAt: string; release: string; manifestSha256: string;
   apps: Array<{ name: string; generation: string; artifactSha256: string }>;
@@ -165,6 +166,8 @@ export class NodeStackStop {
     return async review => {
       if (review.mode === 'created' && observed.containers.length && !record.provisioned)
         throw Error('A new placement creation must start from the confirmed empty inventory');
+      if (review.mode === 'resume' && (!record.provisioned || provisionedInventory(review.containers) !== record.provisioned.inventory))
+        throw Error('Resuming initialization requires the previously confirmed placement inventory');
       await this.recordProvisioned(scope, intent, review);
     };
   }
@@ -173,7 +176,7 @@ export class NodeStackStop {
   private async recordProvisioned(scope: StackExecutionScope, intent: PlacementProvisionIntent, review: PlacementObservation): Promise<void> {
     const inventory = provisionedInventory(review.containers);
     const verified = review.mode === 'preserve' ? review.digest && /^[a-f0-9]{64}$/.test(review.digest)
-      : review.mode === 'created' && provisionedInventory(review.created) === inventory;
+      : review.mode === 'resume' || (review.mode === 'created' && provisionedInventory(review.created) === inventory);
     if (review.protocol !== 1 || !inventory || !verified || !isDeepStrictEqual(review.scope, scope))
       throw Error('Invalid placement provisioning evidence');
     const native = await this.inspect({ ...scope, applications: true, ...(this.recipient && { audience: this.recipient.audience }) });
@@ -188,6 +191,7 @@ export class NodeStackStop {
           !isDeepStrictEqual(record.plan.audience, native.audience) ||
           native.definition !== record.plan.definition || native.execution?.phase !== 'stopped' ||
           native.execution.revision !== apps.revision || stackExecutionKey(native.execution) !== stackExecutionKey(apps) ||
+          (review.mode === 'resume' && !record.provisioned) ||
           (record.provisioned && !isDeepStrictEqual(record.provisioned, witness)))
         throw Error('The completed stop no longer owns this placement provisioning operation');
       return { ...record, provisioned: witness };

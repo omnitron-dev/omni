@@ -232,7 +232,7 @@ describe('immutable Docker allocation and startup', () => {
     await vi.advanceTimersByTimeAsync(1000);
     await expect(result).resolves.toBe(replacement);
     expect(native.start.mock.calls).toEqual([[id], [replacement]]);
-    expect(native.remove.mock.calls).toEqual([[id, true, {}]]);
+    expect(native.remove.mock.calls).toEqual([[id, false, {}]]);
   });
 
   it('validates both TCP ports and every published address on the exact running ID', async () => {
@@ -243,8 +243,9 @@ describe('immutable Docker allocation and startup', () => {
     });
     await expect(createContainer(published())).rejects.toThrow('did not publish the declared ports');
     expect(native.start.mock.calls).toEqual([[id], [id]]);
-    expect(native.inspect.mock.calls).toEqual([[id], [id]]);
-    expect(native.remove.mock.calls).toEqual([[id, true, {}], [id, true, {}]]);
+    expect(native.inspect.mock.calls).toEqual([[id], [id], [id], [id]]);
+    const cleanup = [id, false, { graceful: true, stopTimeoutSeconds: 30 }];
+    expect(native.remove.mock.calls).toEqual([cleanup, cleanup]);
   });
 
   it('rebuilds once when the managed network confirms a same-name phantom and the owned ID still has no published ports', async () => {
@@ -261,8 +262,8 @@ describe('immutable Docker allocation and startup', () => {
       : { ...observation(), Id: replacement });
     await expect(createContainer({ ...published(), network: 'fixture-net' }, { fullId: true })).resolves.toBe(replacement);
     expect(native.sweep.mock.calls).toEqual([['fixture-net', 'sample-service']]);
-    expect(native.inspect.mock.calls).toEqual([[id], [id], [replacement]]);
-    expect(native.remove.mock.calls).toEqual([[id, true, {}]]);
+    expect(native.inspect.mock.calls).toEqual([[id], [id], [id], [replacement]]);
+    expect(native.remove.mock.calls).toEqual([[id, false, { graceful: true, stopTimeoutSeconds: 30 }]]);
     expect(native.start.mock.calls).toEqual([[id], [replacement]]);
   });
 

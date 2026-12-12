@@ -126,7 +126,7 @@ export class PresetRegistry {
     // when it has one, so the `config` block actually reaches the container;
     // an explicit `docker.command` still wins, because a caller who spelled
     // out the command means it.
-    const built = preset.buildCommand?.(config.config ?? {});
+    const built = preset.buildCommand?.({ config: config.config ?? {} });
     const docker: IDockerServiceConfig = {
       image: config.image ?? preset.defaultImage,
       ...preset.defaultDocker,
@@ -166,6 +166,9 @@ export class PresetRegistry {
       docker,
       _preset: config.preset,
     };
+    const startupTimeout = config.startupTimeout === undefined ? preset.defaultStartupTimeout : config.startupTimeout;
+    if (startupTimeout !== undefined) result.startupTimeout = startupTimeout;
+    if (config.critical !== undefined) result.critical = config.critical;
     if (config.bareMetal) result.bareMetal = config.bareMetal;
     if (config.config) result._presetConfig = config.config;
     return result;

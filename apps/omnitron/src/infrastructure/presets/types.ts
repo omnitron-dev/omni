@@ -29,6 +29,8 @@ import type {
  * Carries all technology-specific knowledge: image, ports, health check, post-provision.
  */
 export interface IServicePreset {
+  /** First healthy probe deadline from the native start, in milliseconds. */
+  defaultStartupTimeout?: number;
   /** Unique preset name (e.g., 'postgres', 'mysql', 'redis', 'valkey', 'minio', 'caddy') */
   name: string;
 
@@ -50,23 +52,8 @@ export interface IServicePreset {
   /** Default credentials (e.g., { user: 'postgres', password: 'postgres' }) */
   defaultSecrets: Record<string, string>;
 
-  /**
-   * Build the container command from the user's `config` block.
-   *
-   * Without this the command is whatever `defaultDocker.command` hardcodes,
-   * and the tuning options the service config declares reach nothing. That
-   * was the state of things: `PostgresServiceConfig.config` documented six
-   * settings with defaults, the postgres preset hardcoded `max_connections`
-   * and `shared_buffers` into its command, and an operator who raised
-   * `sharedBuffers` to 4GB in omnitron.stacks.json got 256MB and no word
-   * about it. `config.config` was carried as far as `_presetConfig` and
-   * handed only to `postProvision`, which reads `databases` and nothing
-   * else.
-   *
-   * Falls back to `defaultDocker.command` when a preset does not implement
-   * it, and is overridden entirely by an explicit `docker.command`.
-   */
-  buildCommand?: (userConfig: Record<string, unknown>) => string[];
+  /** Build argv from the declaration's config block. An explicit docker.command takes precedence. */
+  buildCommand?: (settings: Pick<IPresetServiceConfig, 'config'>) => string[];
 
   /**
    * Post-provision hook — runs after the container is healthy.
@@ -116,6 +103,8 @@ export interface IPostProvisionContext {
  * ```
  */
 export interface IPresetServiceConfig {
+  startupTimeout?: number;
+  critical?: boolean;
   /** Preset name (e.g., 'postgres', 'mysql', 'redis', 'caddy') */
   preset: string;
 

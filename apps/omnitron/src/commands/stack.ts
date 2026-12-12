@@ -9,6 +9,7 @@ import { migrationHistoryAdvice, observeStackStart, reviewedDeploymentRecovery }
 
 import { log, table, note, prism } from '@xec-sh/kit';
 import { createDaemonClient, LONG_REQUEST_TIMEOUT, isRequestTimeout } from '../daemon/daemon-client.js';
+import { MAX_STARTUP_MS } from '../infrastructure/container-lifecycle.js';
 import { FIRST_WRITE_PHYSICAL_TIMEOUT_MS, isLostRpcAcknowledgement, type IProjectRpcService, type IOmnitronNodesService } from '../shared/dto/services.js';
 import { stackStartRefusals, type DeploymentRecoveryInput } from '../shared/dto/project.js';
 import { Errors } from '@omnitron-dev/titan/errors';
@@ -586,8 +587,9 @@ export async function stackStartCommand(
   stackName: string,
   opts?: import('../shared/dto/project.js').StackStartOptions & RecoveryFlags & { dryRun?: boolean; prepared?: string; deploymentReview?: string },
 ): Promise<void> {
-  // Starting a stack boots every app in it; a minute is not enough.
-  const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
+  // Only an actual start can include restoration of a persistent data set.
+  // The recipient and controller enforce the shorter per-service deadlines.
+  const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT + (opts?.dryRun || opts?.infrastructure === 'preserve' ? 0 : MAX_STARTUP_MS));
   try {
     const svc = await client.service<IProjectRpcService>('OmnitronProject');
     const recovery = recoverySelection(opts);
@@ -661,12 +663,13 @@ export async function stackStartCommand(
       ...(review?.digest ? { review: opts?.review ?? review.digest } : opts?.review ? { review: opts.review } : {}),
     });
     let observationsAvailable = true;
-    const stack = isJsonMode() ? await start() : await observeStackStart(scope, start,
+    const stack = await observeStackStart(scope, start,
       () => svc.getDeployProgress({ project: projectName, stack: stackName }), (_all, changed, available) => {
+        if (isJsonMode()) return;
         if (!available && observationsAvailable) log.warn('Transfer observations unavailable. Waiting for the stack reply.');
         observationsAvailable = available;
         for (const row of changed) emitInfo(`${row.node}  ${row.app}  ${row.status}  ${row.message}`);
-      });
+      }, 3000, LONG_REQUEST_TIMEOUT);
     const { confirmed, outcome, online, total, issues } = readStackStart(stack);
     if (opts?.infrastructure === 'preserve' && stack.infrastructureMode !== 'preserve') throw Error('Daemon did not confirm preservation authority; inspect the start operation before retrying');
     if (!confirmed) process.exitCode = 1;

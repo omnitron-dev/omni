@@ -56,7 +56,8 @@ import {
   containerResources,
   containerResourcesMatch,
 } from './container-runtime.js';
-import { CONTAINER_START_TIMEOUT, summariseProvisioning, describeProvisioning, retainProvisioningObservation } from './provisioning-outcome.js';
+import { summariseProvisioning, describeProvisioning, retainProvisioningObservation } from './provisioning-outcome.js';
+import { remainingStartupMs, startupBudget } from './container-lifecycle.js';
 import {
   OMNITRON_PG_PORT,
   OMNITRON_PG_USER,
@@ -284,11 +285,13 @@ export class InfrastructureService {
     // health probe retries until the daemon's RPC accepts
     // connections, so launching them in parallel just extends the
     // wallet's first-try wait, not its end state.
+    const failedReconciliations = new Set<string>();
     await Promise.all(
       this.desiredContainers.map(async (desired) => {
         try {
           await this.reconcileService(desired, mode, onCreated);
         } catch (err) {
+          failedReconciliations.add(desired.name);
           const error = describeError(err, 0, Object.values(desired.environment));
           this.logger.error({ service: desired.name, error }, 'Failed to provision service');
           let observed: ContainerState | null;
@@ -308,9 +311,9 @@ export class InfrastructureService {
     );
 
     // 4. Post-provisioning setup (create databases, buckets, etc.)
-    await this.postProvision();
+    await this.runPresetPostProvisionHooks(undefined, failedReconciliations);
 
-    // 4. Start health monitor
+    // 5. Start health monitor
     this.startHealthMonitor();
 
     // T#75: start the phantom-endpoint janitor. It periodically
@@ -941,7 +944,6 @@ export class InfrastructureService {
       case 'start':
         this.logger.info({ service: desired.name }, 'Starting existing service');
         await startContainer(id!);
-        await this.waitHealthy(id!);
         break;
 
       case 'recreate':
@@ -956,20 +958,25 @@ export class InfrastructureService {
         break;
 
       case 'remove':
-        await removeContainer(action.containerId);
+        await removeContainer(action.containerId, { graceful: true });
         break;
       default:
         break;
     }
 
+    const created = action.type === 'create' || action.type === 'recreate';
+    const observedStart = expectedId && (created || action.type === 'start') && desired.critical !== false
+      ? await this.waitHealthy(expectedId, desired, Boolean(onCreated)) : undefined;
     const confirmed = await getContainerState(desired.name, { orThrow: true, fullId: true });
     if (action.type === 'remove') {
       if (confirmed) throw Error(`Removal of ${desired.name} could not be confirmed`);
     } else if (!expectedId || !confirmed?.containerId?.startsWith(expectedId)) {
       throw Error(`Container identity changed while confirming ${action.type} for ${desired.name}`);
+    } else if (observedStart && confirmed.startedAt !== observedStart) {
+      throw Error(`Container generation changed while confirming ${action.type} for ${desired.name}`);
     }
     this.recordContainerObservation(desired, confirmed);
-    if ((action.type === 'create' || action.type === 'recreate') && expectedId && confirmed?.containerId === expectedId)
+    if (created && expectedId && confirmed?.containerId === expectedId)
       onCreated?.(desired.name, expectedId);
   }
 
@@ -1014,17 +1021,14 @@ export class InfrastructureService {
     const id = await createContainer(desired, { fullId: true });
     this.logger.info({ service: desired.name, containerId: id }, 'Container created');
 
-    // Wait for healthy (skip for non-critical services — they start in background)
-    if (desired.critical === false) {
-      this.logger.info({ service: desired.name }, 'Non-critical service — skipping health wait');
-    } else {
-      await this.waitHealthy(id, true);
-    }
     return id;
   }
 
-  private async waitHealthy(id: string, created = false): Promise<void> {
-    const deadline = Date.now() + CONTAINER_START_TIMEOUT;
+  private async waitHealthy(id: string, desired: ResolvedContainer, hosted: boolean): Promise<string | undefined> {
+    // Keep the native RPC bounded. The controller polls the same generation
+    // and asks this recipient to confirm the entire declaration afterwards.
+    const budget = startupBudget(desired.startupTimeout);
+    const deadline = performance.now() + (hosted ? Math.min(10_000, budget) : budget);
     let startedAt: string | undefined;
     for (;;) {
       const state = await reviewedContainerState(id, 5000).catch(() => null);
@@ -1032,14 +1036,14 @@ export class InfrastructureService {
         if (startedAt && state.startedAt !== startedAt) throw Error(`Container ${id} restarted before becoming ready`);
         startedAt = state.startedAt;
       }
-      if (state?.status === 'running' && (state.health === 'healthy' || state.health === 'none')) return;
+      if (state?.status === 'running' && (state.health === 'healthy' || (state.health === 'none' && !desired.healthCheck))) return startedAt;
       if (state?.status === 'exited' || state?.status === 'dead')
         throw Error(`Container ${id} is ${state.status} before becoming ready`);
-      const remaining = deadline - Date.now();
+      const remaining = Math.min(deadline - performance.now(), startedAt ? remainingStartupMs(startedAt, budget) : budget);
       if (remaining <= 0) {
         // The reconciler rechecks this ID by name and reports its native health to the controller.
-        if (state?.status === 'running' && (state.health === 'starting' || (created && startedAt && state.health === 'unhealthy'))) return;
-        throw Error(`Container ${id} did not become healthy within ${CONTAINER_START_TIMEOUT}ms`);
+        if (state?.status === 'running' && startedAt && (state.health === 'starting' || state.health === 'unhealthy')) return startedAt;
+        throw Error(`Container ${id} has no verified health observation before its startup deadline`);
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(2000, remaining)));
     }
@@ -1048,10 +1052,6 @@ export class InfrastructureService {
   // ===========================================================================
   // Private — Post-Provisioning
   // ===========================================================================
-
-  private async postProvision(): Promise<void> {
-    await this.runPresetPostProvisionHooks();
-  }
 
   /**
    * Generic post-provision: iterate all services, call preset hooks.
@@ -1072,6 +1072,10 @@ export class InfrastructureService {
     ownedContainerId(desired, actual);
     const previous = this.state.services[desired.name];
     const next = retainProvisioningObservation(actual, previous, this.requiresPostProvision(desired));
+    if (actual.status === 'running' && actual.health !== 'healthy' && actual.startedAt && actual.containerId &&
+        previous?.containerId === actual.containerId && previous.startedAt === actual.startedAt &&
+        (previous.health === 'healthy' || previous.nativeReadyObserved))
+      next.nativeReadyObserved = true;
     this.state.services[desired.name] = this.withSpecHashMigration(desired, next);
   }
 
@@ -1095,7 +1099,7 @@ export class InfrastructureService {
     }
   }
 
-  private async runPresetPostProvisionHooks(only?: ResolvedContainer): Promise<void> {
+  private async runPresetPostProvisionHooks(only?: ResolvedContainer, failedReconciliations?: ReadonlySet<string>): Promise<void> {
     const { execFile } = await import('node:child_process');
     const { promisify } = await import('node:util');
     const execFileAsync = promisify(execFile);
@@ -1105,7 +1109,7 @@ export class InfrastructureService {
       const preset = this.presetRegistry?.get(requirement._preset);
       if (preset && !preset.postProvision) continue;
       const container = this.desiredContainers.find((c) => c.labels['omnitron.service'] === serviceName);
-      if (!container || (only && container.name !== only.name)) continue;
+      if (!container || (only && container.name !== only.name) || failedReconciliations?.has(container.name)) continue;
 
       // Resolve secrets from requirement
       const secrets: Record<string, string> = {};
@@ -1121,9 +1125,17 @@ export class InfrastructureService {
         const actual = await getContainerState(container.name, { orThrow: true, fullId: true });
         if (!actual) throw new Error('Declared service container is absent');
         const cName = ownedContainerId(container, actual);
+        if (!preset) throw new Error(`Preset '${requirement._preset}' is unavailable; declared service setup cannot be verified`);
+        const previous = this.state.services[container.name];
+        if (previous?.containerId && (actual.containerId !== previous.containerId || actual.startedAt !== previous.startedAt))
+          throw new Error('Container generation changed before declared service setup');
+        if (actual.status === 'running' && (actual.health === 'starting' || actual.health === 'unhealthy') &&
+            !previous?.nativeReadyObserved && previous?.provisioning !== 'failed' && remainingStartupMs(actual.startedAt, container.startupTimeout) > 0) {
+          this.state.services[container.name] = this.withSpecHashMigration(container, { ...actual, provisioning: 'pending' });
+          continue;
+        }
         this.state.services[container.name] = this.withSpecHashMigration(container,
           { ...actual, provisioning: 'pending', error: 'Declared service setup is in progress' });
-        if (!preset) throw new Error(`Preset '${requirement._preset}' is unavailable; declared service setup cannot be verified`);
         if (!await waitForHealthy(cName, 30_000)) throw new Error('Container did not become healthy before declared service setup');
         await preset.postProvision!({
           containerName: container.name,
@@ -1142,7 +1154,7 @@ export class InfrastructureService {
           logger: this.logger,
         });
         const confirmed = await getContainerState(container.name, { orThrow: true, fullId: true });
-        if (!confirmed || confirmed.status !== 'running' || confirmed.health === 'unhealthy' ||
+        if (!confirmed || confirmed.status !== 'running' || confirmed.health === 'unhealthy' || confirmed.health === 'starting' ||
             confirmed.containerId !== actual.containerId || confirmed.startedAt !== actual.startedAt)
           throw new Error('Container generation changed during declared service setup');
         this.state.services[container.name] = this.withSpecHashMigration(container, { ...confirmed, provisioning: 'ready' });
@@ -1290,6 +1302,10 @@ export class InfrastructureService {
         throw err;
       }
     } else if (actual.health === 'unhealthy') {
+      if (!this.state.services[desired.name]?.nativeReadyObserved && remainingStartupMs(actual.startedAt, desired.startupTimeout) > 0) {
+        this.unhealthyEvidence.delete(desired.name);
+        return;
+      }
       const previous = this.unhealthyEvidence.get(desired.name);
       const observation = observeUnhealthy(previous, actual, Date.now());
       if (observation.evidence) this.unhealthyEvidence.set(desired.name, observation.evidence);
@@ -1316,7 +1332,7 @@ export class InfrastructureService {
 
     const state = this.state.services[desired.name];
     if (state) {
-      if (state.status === 'running' && state.health !== 'unhealthy' &&
+      if (state.status === 'running' && state.health !== 'unhealthy' && state.health !== 'starting' &&
           (state.provisioning === 'pending' || state.provisioning === 'failed') &&
           Date.now() >= (this.restartBackoff.get(desired.name)?.nextAttemptAt ?? 0)) {
         await this.runPresetPostProvisionHooks(desired);

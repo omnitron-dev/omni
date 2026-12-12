@@ -32,6 +32,25 @@ function fixture() {
 }
 
 describe('declared service setup belongs to infrastructure readiness', () => {
+  it('does not erase a reconciliation failure just because the previous generation still answers', async () => {
+    const { service, actual, outcome, hook } = fixture();
+    service.state.services[actual.name] = { ...actual, provisioning: 'pending', error: 'failed to reconcile' };
+    await service.runPresetPostProvisionHooks(undefined, new Set([actual.name]));
+    expect(hook).not.toHaveBeenCalled();
+    expect(outcome()).toMatchObject({ ready: false, failed: [{ error: 'failed to reconcile' }] });
+  });
+  it.each(['starting', 'unhealthy'] as const)('holds setup during the initial %s probe and still requires the hook', async health => {
+    const { service, actual, outcome, hook } = fixture();
+    actual.startedAt = new Date().toISOString();
+    actual.health = health;
+    await service.runPresetPostProvisionHooks();
+    expect(runtime.healthy).not.toHaveBeenCalled();
+    expect(hook).not.toHaveBeenCalled();
+    expect(outcome()).toMatchObject({ ready: false, failed: [{ error: 'container health probe is ' + health }] });
+    actual.health = 'healthy'; await service.healthSweep();
+    expect(hook).toHaveBeenCalledTimes(1);
+    expect(outcome().ready).toBe(true);
+  });
   it('keeps a failed setup distinct from a healthy native container, including handoff', async () => {
     const { service, hook, actual, outcome } = fixture();
     hook.mockRejectedValue(new Error('Required bucket policy was denied'));

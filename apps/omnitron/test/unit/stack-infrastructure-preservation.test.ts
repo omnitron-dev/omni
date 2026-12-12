@@ -276,7 +276,10 @@ describe('recipient preservation uses the existing infrastructure lifecycle', ()
     const remember = vi.fn(async () => { entered.resolve(); await saved.promise; });
     const prepare = vi.fn(async () => remember);
     const name = full.containers[0]!.name;
-    const provision = vi.fn(async () => ({ services: { [name]: { name, status: 'running', health: 'healthy' } } }));
+    const services = { [name]: { name, containerId: full.containers[0]!.id, startedAt: new Date().toISOString(), status: 'running', health: 'healthy' } };
+    native.services.mockReturnValue(services);
+    native.verifiedContainers.mockReturnValue(full.containers);
+    const provision = vi.fn(async () => ({ services }));
     const rpc = new InfrastructureRpcService(() => null, () => ({ provision, resumeStack: vi.fn(), getDesiredServices: () => [{ name }] }) as never,
       undefined, logger, undefined, undefined, undefined, prepare);
     const input = { ...scope, placement, infrastructure: 'reconcile' as const, config: { redis: { image: 'redis:7' } } };
@@ -296,15 +299,18 @@ describe('recipient preservation uses the existing infrastructure lifecycle', ()
 
   it('records verified creation IDs during a first health check and keeps application admission closed', async () => {
     const name = 'sample-dev-redis', id = '1'.repeat(64), members = [{ name, id }];
-    const startedAt = '2026-03-01T10:11:12.000Z';
+    const startedAt = new Date(Date.now() - 150_000).toISOString();
     const placement = { placementDigest: digest, stopOperationId: 'stopped' };
     native.review.mockResolvedValue({ ...observation(), digest: null });
     native.verifiedContainers.mockReturnValue(members);
+    native.services.mockReturnValue({ [name]: { name, containerId: id, startedAt, status: 'running', health: 'starting' } });
+    let health = 'starting';
+    let first = true;
     const remember = vi.fn();
     const service = {
       provision: async (_definition: unknown, _mode: string, onCreated: (name: string, id: string) => void) => {
-        onCreated(name, id);
-        return { services: { [name]: { name, containerId: id, startedAt, status: 'running', health: 'starting' } } };
+        if (first) onCreated(name, id);
+        return { services: { [name]: { name, containerId: id, startedAt, status: 'running', health } } };
       },
       resumeStack: vi.fn(), getDesiredServices: () => [{ name }],
     };
@@ -314,13 +320,27 @@ describe('recipient preservation uses the existing infrastructure lifecycle', ()
     await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false,
       failed: [{ name, containerId: id, createdContainerStartedAt: startedAt, status: 'running' }] });
     expect(remember).toHaveBeenCalledExactlyOnceWith({ protocol: 1, mode: 'created', scope, containers: members, created: members });
+    first = false;
     native.services.mockReturnValue({ [name]: { name, containerId: id, startedAt, status: 'running', health: 'unhealthy' } });
-    await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false, failed: [{ error: 'container health probe is unhealthy' }] });
+    const resumed = await rpc.provisionStack(input);
+    expect(resumed).toMatchObject({ ready: false, failed: [{ error: 'container health probe is unhealthy', createdContainerStartedAt: startedAt }] });
+    expect(remember).toHaveBeenLastCalledWith({ protocol: 1, mode: 'resume', scope, containers: members });
+    expect(resumed.failed[0]!.startupRemainingMs).toBeGreaterThan(1_640_000);
+    expect(resumed.failed[0]!.startupRemainingMs).toBeLessThanOrEqual(1_650_000);
+    health = 'healthy';
+    const regressed = await rpc.provisionStack(input);
+    expect(regressed).toMatchObject({ ready: false, failed: [{ error: 'Native health regressed after provisioning' }] });
+    expect(regressed.failed[0]).not.toHaveProperty('startupRemainingMs');
+    remember.mockClear();
     native.services.mockReturnValue({ [name]: { name, containerId: id, startedAt: '2026-03-01T10:12:15.000Z', status: 'running', health: 'healthy' } });
     await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false, failed: [{ error: 'Container generation changed after provisioning' }] });
-    remember.mockClear();
-    native.verifiedContainers.mockReturnValue(undefined);
+    expect(remember).not.toHaveBeenCalled();
+    first = true;
+    native.services.mockReturnValue({ [name]: { name, containerId: id, startedAt, status: 'running', health: 'none' } });
     await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false });
+    expect(remember).not.toHaveBeenCalled();
+    native.verifiedContainers.mockReturnValue(undefined);
+    await expect(rpc.provisionStack(input)).resolves.toMatchObject({ ready: false, failed: [{ error: expect.stringMatching(/placement/i) }] });
     expect(remember).not.toHaveBeenCalled();
   });
 

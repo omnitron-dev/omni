@@ -32,7 +32,6 @@ import { probeFields } from '../infrastructure/host-inspection.js';
 import {
   listManagedContainers,
   getContainerLogs,
-  stopContainer,
   removeContainer,
 } from '../infrastructure/container-runtime.js';
 
@@ -127,8 +126,6 @@ async function removeStandalone(infra: InfrastructureService): Promise<void> {
   for (const container of containers) {
     assertStandaloneInfrastructure();
     log.info(`Stopping ${container.name}...`);
-    if (container.status !== 'exited' && container.status !== 'created') await stopContainer(container.id, 10);
-    assertStandaloneInfrastructure();
     await removeContainer(container.id, { graceful: true });
   }
 

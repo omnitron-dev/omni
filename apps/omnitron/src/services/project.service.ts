@@ -6347,8 +6347,12 @@ export class ProjectService extends EventEmitter {
               release?.staticsDir ?? undefined,
               preservation || reconcile ? { ...(preservation ? { mode: 'preserve' as const, review: preservation.targets.find(preservedTarget => preservedTarget.node === nodeKey)?.infrastructure?.digest ?? undefined } : { mode: 'reconcile' as const }),
                 ...(release?.placement && { managementIdentity: release.placement.target.managementIdentity, leasedTarget: target,
+                  progress: (message: string) => this.deployer.emitProgress(nodeKey, '*', 'waiting', 0, message),
+                  confirmLease: () => leases.confirm(nodeKey, `confirming infrastructure on ${node.host}`),
                   ...(!preservation && release.placement.provisioning && { placement: release.placement.provisioning }) }) } : undefined,
             );
+            if (release?.placement && reconcile) this.deployer.emitProgress(nodeKey, '*', infrastructure.ready ? 'success' : 'failed',
+              infrastructure.ready ? 100 : 0, infrastructure.detail);
             if (!infrastructure.ready) {
               if (release || preservation) {
                 throw new Error(`Deployment stopped before application installation on ${nodeKey}: ${infrastructure.detail}`);
@@ -7019,7 +7023,7 @@ export class ProjectService extends EventEmitter {
     /** A release's static bundle, shipped as it was built — see `shipStackStatics`. */
     releasedStatics?: string | undefined,
     authority?: { mode: 'review' | 'preserve' | 'reconcile'; review?: string | undefined; managementIdentity?: string; leasedTarget?: DeployTarget;
-      placement?: PlacementProvisionIntent },
+      placement?: PlacementProvisionIntent; progress?: (message: string) => void; confirmLease?: () => Promise<void> },
   ): Promise<{ ready: boolean; detail: string; preservation?: import('../shared/dto/project.js').ExistingInfrastructureReview }> {
     const host = node.host;
     const port = node.port ?? 9700;
@@ -7078,8 +7082,10 @@ export class ProjectService extends EventEmitter {
 
       let report = await provision();
       if (!preserving && pinned && owner && await waitForProvisionedContainers(report, owner,
-        async () => await pinned('listContainers', undefined) as import('../infrastructure/types.js').ContainerState[])) {
+        async () => await pinned('listContainers', owner) as import('../infrastructure/types.js').ContainerState[], authority?.progress)) {
         // Only the recipient can confirm the complete verdict, including host services and setup.
+        await authority?.confirmLease?.();
+        authority?.progress?.('Native checks passed. Confirming placement, host services and setup.');
         report = await provision();
       }
       const preservation = authority?.mode === 'review' ? report as import('../shared/dto/project.js').ExistingInfrastructureReview : report?.preservation;

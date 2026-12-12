@@ -40,15 +40,22 @@ import type { IStackInfraStatus } from '../shared/dto/project.js';
 import type { ProvisioningServiceFailure } from '../shared/dto/services.js';
 import type { StackExecutionScope } from '../shared/dto/stack-execution.js';
 
-export const CONTAINER_START_TIMEOUT = 120_000;
+import { DEFAULT_STARTUP_MS, MAX_STARTUP_MS } from './container-lifecycle.js';
 
 /** A recipient may return while a background container is still running its first native probe. */
 export async function waitForProvisionedContainers(
   report: { ready?: boolean; failed?: unknown[]; missing?: string[] } | undefined, scope: StackExecutionScope,
   inspect: () => Promise<readonly ContainerState[]>,
+  progress?: (message: string) => void,
 ): Promise<boolean> {
-  if (report?.ready !== false || !Array.isArray(report.missing) || report.missing.length || !report.failed?.length) return false;
-  const pending = new Map<string, { id?: string | undefined; startedAt?: string | undefined }>();
+  if (report?.ready !== false || !Array.isArray(report.missing) || report.missing.length ||
+      !Array.isArray(report.failed) || !report.failed.length) return false;
+  const pending = new Map<string, {
+    id: string | undefined; startedAt: string | undefined; firstProbe: boolean; deadline: number; ready: boolean;
+  }>();
+  const now = performance.now();
+  let nextUpdate = now;
+  let previousState = '';
   for (const failure of report.failed) {
     const row = failure as Partial<ProvisioningServiceFailure> | null;
     if (!row || typeof row.name !== 'string' || !row.name || pending.has(row.name) || row.status !== 'running') return false;
@@ -56,23 +63,41 @@ export async function waitForProvisionedContainers(
     const startedAt = row.createdContainerStartedAt;
     if (startedAt !== undefined && (!row.containerId || typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt)))) return false;
     if (row.error !== 'container health probe is starting' && !(startedAt && row.error === 'container health probe is unhealthy')) return false;
-    pending.set(row.name, { id: row.containerId, startedAt });
+    const remaining = row.startupRemainingMs;
+    if (remaining !== undefined && (!startedAt || !Number.isSafeInteger(remaining) || remaining <= 0 || remaining > MAX_STARTUP_MS)) return false;
+    pending.set(row.name, { id: row.containerId, startedAt, firstProbe: !!startedAt,
+      deadline: now + (remaining ?? DEFAULT_STARTUP_MS), ready: false });
   }
-  const deadline = Date.now() + CONTAINER_START_TIMEOUT;
-  while (Date.now() < deadline) {
+  for (;;) {
     const containers = (await inspect()).filter(row => pending.has(row.name));
     if (containers.length !== pending.size || new Set(containers.map(row => row.name)).size !== pending.size) return false;
+    let remaining = Infinity;
     for (const row of containers) {
       const observed = pending.get(row.name)!;
       if (!row.containerId || row.project !== scope.project || row.stack !== scope.stack || (observed.id && row.containerId !== observed.id) ||
           (observed.startedAt && row.startedAt !== observed.startedAt) || row.status !== 'running' ||
-          (row.health !== 'healthy' && row.health !== 'starting' && !(observed.startedAt && row.health === 'unhealthy'))) return false;
+          (row.health !== 'healthy' && row.health !== 'starting' && !(observed.firstProbe && row.health === 'unhealthy'))) return false;
       observed.id = row.containerId;
+      observed.startedAt ??= row.startedAt;
+      if (observed.ready) {
+        if (row.health !== 'healthy') return false;
+        continue;
+      }
+      const left = observed.deadline - performance.now();
+      if (left <= 0) return false;
+      if (row.health === 'healthy') observed.ready = true;
+      else remaining = Math.min(remaining, left);
     }
-    if (containers.every(row => row.health === 'healthy')) return Date.now() < deadline;
-    await new Promise(resolve => setTimeout(resolve, 2_000));
+    if (remaining === Infinity) return true;
+    const waiting = containers.filter(row => row.health !== 'healthy').map(row => `${row.name} (${row.health})`).sort().join(', ');
+    if (progress && (previousState !== waiting || performance.now() >= nextUpdate)) {
+      progress(`Waiting for ${waiting}. Next deadline in ${Math.ceil(remaining / 1000)}s.`);
+      previousState = waiting;
+      nextUpdate = performance.now() + 15_000;
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 2_000)));
+    if ([...pending.values()].some(item => !item.ready && performance.now() >= item.deadline)) return false;
   }
-  return false;
 }
 
 export interface ServiceOutcome {

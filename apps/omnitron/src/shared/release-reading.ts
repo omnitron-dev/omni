@@ -58,9 +58,20 @@ export async function observeStackStart<T>(
   read: () => Promise<DeployProgressRecord[]>,
   update: (records: DeployProgressRecord[], changed: DeployProgressRecord[], available: boolean) => void,
   intervalMs = 3000,
+  idleMs?: number,
 ): Promise<T> {
   let active = true, initialized = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let arm: (() => void) | undefined;
+  const idle = idleMs && new Promise<never>((_, reject) => {
+    arm = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => reject(Object.assign(
+        new Error('No new stack observation before the client deadline'), { code: 'REQUEST_TIMEOUT' })), idleMs);
+    };
+    arm();
+  });
   const seen = new Map<string, string>(), current = new Map<string, DeployProgressRecord>();
   const observe = async () => {
     let available = true;
@@ -81,13 +92,14 @@ export async function observeStackStart<T>(
       initialized = true;
     } catch { available = false; }
     if (active) {
+      if (changed.length) arm?.();
       update([...current.values()].sort((a, b) => b.at.localeCompare(a.at)), changed, available);
       timer = setTimeout(() => { void observe(); }, intervalMs);
     }
   };
   void observe();
-  try { return await start(); }
-  finally { active = false; clearTimeout(timer); }
+  try { return await (idle ? Promise.race([start(), idle]) : start()); }
+  finally { active = false; clearTimeout(timer); clearTimeout(idleTimer); }
 }
 
 /** Resolve a recorded runtime target to its public stack. Unknown imported targets have no owner here. */

@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { releaseCommand } from '@xec-sh/ops/release';
+import { authenticatedRegistryCommand } from '../release-registry.js';
+import { checkPackageArchives } from './packages.js';
 import {
   assertReleaseProducerApi, preparationBuildDirectory, prepareReleaseArchive,
   releaseInstallArgs, releaseProducerInputs, verifyPreparationRuntime,
@@ -12,17 +14,19 @@ import {
 import policy from '../release-policy.mjs';
 
 /** Build, packing and acceptance have distinct inputs but one immutable archive batch. */
-export async function releasePreparation(root, commit, context) {
+export async function releasePreparation(root, commit, context, reader) {
   assertReleaseProducerApi();
+  const install = authenticatedRegistryCommand(reader);
   const cli = fileURLToPath(new URL('../bin/xec', import.meta.resolve('@xec-sh/cli')));
   return {
     build: { executable: process.execPath,
       args: [cli, 'release-build', '--source', root, '--revision', commit],
       timeoutMs: policy.preparation.recipeTimeoutMs },
     run(cwd, executable, args, options) {
-      if (executable === 'pnpm' && args[0] === 'install')
-        assert.deepEqual(args, releaseInstallArgs, 'Preparation install differs from the independent build contract');
-      return releaseCommand(cwd, executable, args, { ...options, envMode: 'replace', env: { ...context.env, ...options?.env } });
+      const dependencies = executable === 'pnpm' && args[0] === 'install';
+      if (dependencies) assert.deepEqual(args, releaseInstallArgs, 'Preparation install differs from the independent build contract');
+      return (dependencies ? install : releaseCommand)(cwd, executable, args,
+        { ...options, envMode: 'replace', env: { ...context.env, ...options?.env } });
     },
     prepareArchive: archive => prepareReleaseArchive(archive, commit),
     retainProducer: {
@@ -33,14 +37,17 @@ export async function releasePreparation(root, commit, context) {
         await verifyPreparationRuntime(preparationBuildDirectory(root, commit), context.identity);
         const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'omnitron-release-accept-'));
         try {
-          const manifest = path.join(temporary, 'archives.json'), consumer = path.join(temporary, 'consumer');
-          await fs.writeFile(manifest, JSON.stringify(artifacts), { flag: 'wx', mode: 0o600 });
+          const consumer = path.join(temporary, 'consumer');
           const globalConfig = path.join(temporary, 'global.npmrc');
           await fs.writeFile(globalConfig, '', { flag: 'wx', mode: 0o600 });
           const env = { ...context.env, OMNITRON_HOME: path.join(temporary, 'home'), NPM_CONFIG_GLOBALCONFIG: globalConfig };
           await run(source, 'pnpm', releaseInstallArgs, { signal, env, timeoutMs: 600_000 });
-          await run(source, process.execPath, [cli, 'check-packages', '--archives', manifest, '--install-consumer', consumer],
-            { signal, env, timeoutMs: policy.preparation.consumerTimeoutMs });
+          // Keep the reader in memory. Only the script-free download phase
+          // receives an npm config and it is destroyed before any rebuild.
+          const timeout = AbortSignal.timeout(policy.preparation.consumerTimeoutMs);
+          await checkPackageArchives(source, artifacts, {
+            consumer, reader, env, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+          });
           await run(source, process.execPath, ['scripts/ci/check-runtime-consumer.mjs', consumer],
             { signal, env, timeoutMs: 20 * 60_000 });
         } finally { await fs.rm(temporary, { recursive: true, force: true }); }

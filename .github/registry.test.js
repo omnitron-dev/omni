@@ -6,6 +6,15 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { checkArchive, installFrozen, managerPin } from './registry.js';
 import { registry, requireTrustedRun, withRegistrySession } from '../.xec/release/registry-reader.js';
+
+test('all external preparation jobs install the locked package manager through the private reader', async () => {
+  for (const name of ['prepare-npm', 'prepare-vendored-sdk']) {
+    const workflow = await readFile(new URL('./workflows/' + name + '.yml', import.meta.url), 'utf8');
+    assert.match(workflow, /if: github\.ref == 'refs\/heads\/main'/);
+    assert.match(workflow, /OMNITRON_REGISTRY_READ_PASSWORD: .*\n +run: node \.github\/registry\.js/);
+    assert.doesNotMatch(workflow, /pnpm\/action-setup|pnpm install|REGISTRY_PUBLISH/);
+  }
+});
 import { consumerNpm } from '../.xec/release/packages.js';
 import { transferEnvironment } from '../.xec/release/registry-transfer.js';
 import { baselineInput, restoreBaseline } from '../.xec/native-baseline.js';

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
-import { assertReleaseVersionAvailable, projectReleaseCommand, releaseRegistry } from '../../.xec/release-registry.js';
+import { assertReleaseVersionAvailable, authenticatedRegistryCommand, controllerSession, projectReleaseCommand, releaseRegistry } from '../../.xec/release-registry.js';
 
 test('registry operations remain private and never accept a different host or scope', async () => {
   const target = 'https://registry.omnitron.dev/';
@@ -27,6 +27,37 @@ test('registry operations remain private and never accept a different host or sc
 });
 
 const packages = Array.from({ length: 35 }, (_, index) => ({ name: `@fixture/package-${index}`, version: '0.3.5' }));
+
+test('controller accounts cannot authenticate another registry or an arbitrary role', async () => {
+  let touched = false;
+  const unexpected = () => { touched = true; };
+  await assert.rejects(controllerSession('.', 'http://localhost:5000/', 'publisher', unexpected), /private registry/);
+  await assert.rejects(controllerSession('.', releaseRegistry(), 'other', unexpected), /private registry/);
+  assert.equal(touched, false);
+});
+
+test('registry configuration is ephemeral, including a failed submission, and is never inherited by builds or git', async () => {
+  const files = [];
+  const run = authenticatedRegistryCommand('fixture', async (_cwd, binary, args, options) => {
+    const file = options?.env?.NPM_CONFIG_USERCONFIG;
+    if (['git', 'gh', 'node'].includes(binary) || args[0] === 'run') return assert.equal(file, undefined);
+    files.push(file);
+    assert.equal(file, options.env.npm_config_userconfig);
+    assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+    assert.match(await fs.readFile(file, 'utf8'), /registry\.omnitron\.dev\/:_authToken=fixture/);
+    if (args[0] === 'publish') throw Error('lost response');
+  });
+  const registry = releaseRegistry();
+  await run('.', 'pnpm', ['install', '--frozen-lockfile', '--ignore-scripts']);
+  await run('.', 'pnpm', ['run', 'build']);
+  for (const command of ['git', 'gh', 'node']) await run('.', command, []);
+  await assert.rejects(run('.', 'npm', ['view', 'abc', '--registry', 'https://other.invalid']), /outside/);
+  await assert.rejects(projectReleaseCommand(registry, run)('.', 'npm', [
+    'publish', 'pkg.tgz', '--access', 'public', '--registry', registry, '--@omnitron-dev:registry=' + registry,
+  ]), /lost response/);
+  assert.equal(files.length, 2);
+  for (const file of files) await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+});
 
 function document(name, versions, latest, extraTags = {}) {
   return { name, 'dist-tags': { latest, ...extraTags }, versions: Object.fromEntries(versions.map(version => [version, { name, version }])) };

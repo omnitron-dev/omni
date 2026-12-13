@@ -18,13 +18,19 @@ export async function login() {
   const password = process.env.OMNITRON_REGISTRY_READ_PASSWORD;
   delete process.env.OMNITRON_REGISTRY_READ_PASSWORD;
   if (!password) throw Error('Missing Actions registry reader');
+  const token = await registryLogin(user, password);
+  console.log('::add-mask::' + token);
+  return token;
+}
+
+export async function registryLogin(account, password) {
+  if (![user, 'reader', 'publisher'].includes(account)) throw Error('Unsupported registry account');
   const require = createRequire(join(dirname(process.execPath), '../lib/node_modules/npm/package.json'));
-  const { token } = await require('npm-profile').loginCouch(user, password, {
+  const { token } = await require('npm-profile').loginCouch(account, password, {
     registry, cache: false, retry: { retries: 1 }, timeout: 30000,
-  }).catch(() => { throw Error('Registry reader authentication failed'); });
+  }).catch(() => { throw Error('Registry authentication failed'); });
   if (typeof token !== 'string' || !/^[A-Za-z0-9._-]{24,8192}$/.test(token))
     throw Error('Invalid registry session');
-  console.log('::add-mask::' + token);
   return token;
 }
 

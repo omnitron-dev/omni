@@ -1,10 +1,51 @@
 import semver from 'semver';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { registry as projectRegistry, registryLogin, withRegistrySession } from './release/registry-reader.js';
 import { distributionTag, registryAddress, releaseCommand, ReleaseCommandError, releaseTag } from '@xec-sh/ops/release';
 
 const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-export const projectRegistry = 'https://registry.omnitron.dev/';
+export { projectRegistry };
+
+// Explicit opt-in on a controller. CI uses its separate reader and can never
+// obtain the operator's publishing identity. Do not retain CLI output on errors.
+export async function controllerSession(root, target, role, run = releaseCommand) {
+  if (target !== projectRegistry || !['reader', 'publisher'].includes(role) || process.env.GITHUB_ACTIONS === 'true')
+    throw Error('Controller accounts require the managed private registry outside Actions');
+  const name = 'OMNITRON_REGISTRY_' + role.toUpperCase();
+  const password = await run(root, 'omnitron', ['secret', 'get', name], { timeoutMs: 120000 })
+    .catch(() => { throw Error('Controller could not supply the registry ' + role); });
+  if (!password || /[\r\n]/.test(password)) throw Error('Missing controller registry account');
+  const token = await registryLogin(role, password);
+  const identity = await fetch(target + '-/whoami', {
+    headers: { authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(20000),
+  });
+  if (!identity.ok || (await identity.json()).username !== role) throw Error('Private registry account does not match the requested role');
+  return token;
+}
+
+/** Only the particular registry subprocess receives an isolated configuration.
+ * Git, package scripts, producer builds and gh must never inherit that file. */
+export function authenticatedRegistryCommand(token, run = releaseCommand) {
+  if (!token) return run;
+  return async (cwd, executable, args, options) => {
+    const install = executable === 'pnpm' && args[0] === 'install' && args.includes('--ignore-scripts');
+    if (!install && executable !== 'npm') return run(cwd, executable, args, options);
+    if (!install && (!['view', 'publish', 'pack', 'whoami'].includes(args[0]) ||
+        !args.includes('--registry') || args[args.indexOf('--registry') + 1] !== projectRegistry ||
+        args.filter(arg => /^--registry(?:=|$)/.test(arg)).length !== 1))
+      throw Error('Refusing to send registry credentials outside the private registry');
+    const dir = await mkdtemp(join(tmpdir(), 'omni-release-'));
+    try {
+      return await withRegistrySession(dir, token, file => run(cwd, executable, args, {
+        ...options, env: { ...options?.env, npm_config_userconfig: file, NPM_CONFIG_USERCONFIG: file },
+      }));
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  };
+}
 
 /** Project publication is private. Loopback is reserved for isolated acceptance. */
 export function releaseRegistry(value = projectRegistry) {

@@ -12,7 +12,8 @@ import semver from 'semver';
 import policy, { assertBuildDependencies } from '../release-policy.mjs';
 import { supersedeDraft } from '../supersede-draft.mjs';
 import { qualifyRelease, verifyQualifiedRevision } from '../qualification.mjs';
-import { assertReleaseVersionAvailable, projectReleaseCommand, releaseRegistry } from '../release-registry.js';
+import { assertReleaseVersionAvailable, authenticatedRegistryCommand, controllerSession, projectReleaseCommand, releaseRegistry } from '../release-registry.js';
+import { login } from '../release/registry-reader.js';
 import { prepareVersionQualification } from '../version-qualification.js';
 import { releaseBuildContext, finalizePreparationBuild, assertReleaseProducerApi, verifyPublicationPreparation } from '../release/build.js';
 import { releasePreparation } from '../release/recipe.js';
@@ -31,6 +32,13 @@ function publicationError(error) {
 }
 
 async function runRelease(version, operation, values, root = defaultRoot) {
+  const registry = releaseRegistry(values.registry);
+  const ci = process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined;
+  if (ci && (operation !== 'prepare' || values.managedRegistry || registry !== releaseRegistry()))
+    throw Error('Actions reader is only available to private preparation');
+  // Consume the Actions password before the first subprocess.
+  const reader = ci ? await login() : values.managedRegistry && ['plan', 'prepare', 'prepareSource', 'github'].includes(operation)
+    ? await controllerSession(root, registry, 'reader') : undefined;
   if (values.pushSource && !['prepare', 'qualify'].includes(operation)) throw Error('--push-source requires --prepare or --qualify');
   if (values.previous && !['prepare', 'qualify'].includes(operation)) throw Error('--previous requires --prepare or --qualify');
   if (values.fromQualified && (!['prepare', 'qualify'].includes(operation) || values.previous || values.pushSource))
@@ -65,6 +73,10 @@ async function runRelease(version, operation, values, root = defaultRoot) {
   if (versioning) { await assertBuildDependencies(root); assertReleaseProducerApi(); }
   const plan = await planRelease(root, version);
   console.log(`${plan.tag} · ${plan.npmTag} · ${plan.packages.length} packages · ${plan.commit}`);
+  if (operation === 'plan' && reader) {
+    await assertReleaseVersionAvailable(root, plan.packages, version, { registry, run: authenticatedRegistryCommand(reader) });
+    console.log(`${registry} confirmed availability for all ${plan.packages.length} packages`);
+  }
   if (plan.blockers.length) throw new Error(plan.blockers.join('\n'));
   if (operation === 'plan') return;
 
@@ -95,7 +107,8 @@ async function runRelease(version, operation, values, root = defaultRoot) {
       // or local release tag. Existing sealed archives use the resume path.
       const existing = path.join(root, '.release-artifacts', version, plan.commit, 'release.json');
       const sealed = await readFile(existing, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
-      if (!sealed) await assertReleaseVersionAvailable(root, plan.packages, version, { registry: values.registry });
+      if (!sealed) await assertReleaseVersionAvailable(root, plan.packages, version,
+        { registry, run: authenticatedRegistryCommand(reader) });
       await commitReleaseVersion(root, version);
       const commit = await releaseCommand(root, 'git', ['rev-parse', 'HEAD']);
       if (operation === 'prepareSource') {
@@ -103,7 +116,7 @@ async function runRelease(version, operation, values, root = defaultRoot) {
         return;
       }
       const buildContext = await releaseBuildContext(root, commit);
-      const prepared = await prepareReleaseArtifacts(root, version, await releasePreparation(root, commit, buildContext));
+      const prepared = await prepareReleaseArtifacts(root, version, await releasePreparation(root, commit, buildContext, reader));
       await finalizePreparationBuild(root, version, buildContext);
       const notes = await projectReleaseNotes(root, prepared, repository);
       await writeFile(path.join(root, '.release-artifacts', version, prepared.commit, 'NOTES.md'), notes);
@@ -126,8 +139,9 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     if (operation === 'status') { console.log(JSON.stringify({ prepared, publication }, null, 2)); return; }
     if (operation === 'push') { await pushReleaseRefs(root, version); return; }
 
-    const registry = releaseRegistry(values.registry);
-    const run = projectReleaseCommand(registry);
+    const session = values.managedRegistry && ['finish', 'publish'].includes(operation)
+      ? await controllerSession(root, registry, 'publisher') : reader;
+    const run = projectReleaseCommand(registry, authenticatedRegistryCommand(session));
     if (operation !== 'finish') await verifyRemoteReleaseTag(root, version, true);
     const finishGithub = async () => {
       console.log(await createGithubRelease(root, version, repository, await projectReleaseNotes(root, prepared, repository)));
@@ -189,6 +203,7 @@ export function command(program, options = {}) {
     .option('--from-qualified <commit>', 'Reuse qualified code after an exact metadata-only version change')
     .option('--push-source', 'Push the exact source branch for CI before qualification, without tags')
     .option('--registry <url>', 'Private Omnitron registry or an isolated loopback test registry')
+    .option('--managed-registry', 'Use the controller reader for preparation and publisher only for publication')
     .addHelpText('after', `
 Prepare accepted npm bytes: xec release VERSION --prepare
 Publish accepted bytes: xec release VERSION --finish

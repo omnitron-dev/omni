@@ -25,6 +25,12 @@ export const MASTER_SCHEMA_EXPANSIONS = [{
   name: pipelineAdmission.name,
   checksum: pipelineAdmission.checksum!,
   summary: 'Add nullable pipeline admission JSONB. Existing writers omit it; rollback retains the column and all command, review and recovery receipts.',
+}, {
+  // The reviewed body only lowers the vacuum thresholds on uncustomized
+  // tables. Neither binary relies on the storage parameters for correctness.
+  name: '019_retention_vacuum',
+  checksum: 'cb5337ed1cba23725665e0d3206edbb77efe466836368bea094fe6effeec6e8a',
+  summary: 'Tune PostgreSQL vacuum thresholds for metrics, logs and sync receipts. Existing data, table layouts and explicit operator policy are preserved. The tuning survives binary rollback.',
 }];
 
 /** Older coordinators inspect the registry without a rollback identity. They can still plan the

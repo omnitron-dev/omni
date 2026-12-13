@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { migration as retention } from '../../src/database/migrations/019_retention_vacuum.js';
+import { masterExpansionPolicies } from '../../src/database/schema-expansion-policy.js';
 import { assertSchemaHistory, planSchemaAdditions, planSchemaContinuation, type SchemaSnapshot, type SchemaTransitionPlan } from '../../src/database/schema-transition-plan.js';
 
 const base = { name: '001_initial', checksum: null, executedAt: '2026-01-01T00:00:00.000Z' };
@@ -22,6 +24,19 @@ const plan = (): SchemaTransitionPlan => ({
 });
 
 describe('exact online schema transition', () => {
+  it('admits the reviewed storage parameters and rejects a changed retention body under the same name', async () => {
+    const previous = snapshot();
+    const target = snapshot(true);
+    target.expansions = await masterExpansionPolicies('/candidate');
+    const entry = { name: retention.name, checksum: retention.checksum! };
+    target.registry = [...previous.registry, entry];
+    target.inspection.pending = [entry.name];
+    const files = { ...oldFiles, [entry.name]: 'b'.repeat(64) };
+    expect(planSchemaAdditions(previous, target, oldFiles, files)).toMatchObject([entry]);
+    target.registry = [...previous.registry, { ...entry, checksum: '0'.repeat(64) }];
+    expect(() => planSchemaAdditions(previous, target, oldFiles, files)).toThrow('no reviewed');
+  });
+
   it('prepares only an ordered, reviewed append with unchanged deployed definitions', () => {
     expect(planSchemaAdditions(snapshot(), snapshot(true), oldFiles, newFiles)).toEqual([{ ...next, fileHash: newFiles[next.name]!, summary: 'Reviewed additive definition' }]);
     expect(() => planSchemaAdditions(snapshot(), snapshot(true), oldFiles, { ...newFiles, [base.name]: '0'.repeat(64) })).toThrow('bodies');

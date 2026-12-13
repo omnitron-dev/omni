@@ -2,6 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isCancel, password, text } from '@xec-sh/kit';
+import { getExecutionSignal } from '@xec-sh/core';
 import {
   acquireReleaseLock, assertCleanReleaseTree, assertReleaseHead, commitReleaseVersion,
   createGithubRelease, discoverReleasePackages, ensureReleaseTag, loadPreparedRelease,
@@ -14,14 +15,46 @@ import { supersedeDraft } from '../supersede-draft.mjs';
 import { qualifyRelease, verifyQualifiedRevision } from '../qualification.mjs';
 import { assertReleaseVersionAvailable, authenticatedRegistryCommand, controllerSession, projectReleaseCommand, releaseRegistry } from '../release-registry.js';
 import { login } from '../release/registry-reader.js';
+import { publishedPlatform } from '../release/published.js';
+import { runStackProfile } from '../release/stack.js';
 import { prepareVersionQualification } from '../version-qualification.js';
 import { releaseBuildContext, finalizePreparationBuild, assertReleaseProducerApi, verifyPublicationPreparation } from '../release/build.js';
 import { releasePreparation } from '../release/recipe.js';
 import { projectReleaseNotes } from '../release/notes.js';
 import { receivePreparation } from '../release/receive.js';
+import { githubQualification } from '../github-qualification.mjs';
+import { saveEvidence } from '../evidence.js';
 
 const defaultRoot = fileURLToPath(new URL('../../', import.meta.url));
 const repository = policy.repository;
+
+/** Under the release lock, publish only the exact version commit to main.
+ * The worker request survives a lost reply. An existing accepted batch is
+ * never rebuilt just because the publisher lost its connection. */
+async function prepareOnGitHub(root, version, commit, retained) {
+  const ref = 'refs/heads/' + policy.branch;
+  const context = { version, commit, signal: getExecutionSignal(), name: 'Source CI' };
+  const provider = githubQualification({ root, policy, run: releaseCommand, progress: console.error });
+  const file = path.join(root, '.release-artifacts', version, 'dispatch-' + commit + '.json');
+  const saved = await readFile(file, 'utf8').then(JSON.parse, error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  const head = () => releaseCommand(root, 'git', ['ls-remote', '--refs', 'origin', ref]);
+  const expected = commit + '\t' + ref;
+  if (await head() !== expected) {
+    if (saved || retained) throw Error('The publication branch moved after preparation');
+    await releaseCommand(root, 'git', ['-c', 'push.followTags=false', 'push', 'origin', commit + ':' + ref]);
+  }
+  if (await head() !== expected) throw Error('Remote did not confirm the exact release commit');
+  const prepared = !retained && await provider.prepare(context, saved, request => saveEvidence(file, request));
+  await provider.ci(context);
+  if (await head() !== expected || await releaseCommand(root, 'git', ['rev-parse', 'HEAD']) !== commit)
+    throw Error('The release source changed during CI');
+  await assertCleanReleaseTree(root);
+  if (prepared) await receivePreparation(root, await planRelease(root, version), String(prepared.id));
+  await verifyPublicationPreparation(root, version);
+  await ensureReleaseTag(root, version);
+}
 
 function publicationError(error) {
   if (!(error?.cause instanceof ReleaseCommandError)) return error;
@@ -32,12 +65,18 @@ function publicationError(error) {
 }
 
 async function runRelease(version, operation, values, root = defaultRoot) {
-  const registry = releaseRegistry(values.registry);
+  if (values.profile !== undefined) {
+    if (!['plan', 'finish', 'published'].includes(operation) || values.registry || values.managedRegistry ||
+        values.previous || values.pushSource || values.fromQualified || process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined)
+      throw Error('Stack profiles accept only --dry-run, --finish or --published');
+    return runStackProfile(values.profile, version, operation, values);
+  }
+  const registry = releaseRegistry(values.registry ?? policy.publication.registry);
   const ci = process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined;
   if (ci && (operation !== 'prepare' || values.managedRegistry || registry !== releaseRegistry()))
     throw Error('Actions reader is only available to private preparation');
   // Consume the Actions password before the first subprocess.
-  const reader = ci ? await login() : values.managedRegistry && ['plan', 'prepare', 'prepareSource', 'github'].includes(operation)
+  const reader = ci ? await login() : values.managedRegistry && ['plan', 'prepare', 'prepareSource', 'github', 'ship'].includes(operation)
     ? await controllerSession(root, registry, 'reader') : undefined;
   if (values.pushSource && !['prepare', 'qualify'].includes(operation)) throw Error('--push-source requires --prepare or --qualify');
   if (values.previous && !['prepare', 'qualify'].includes(operation)) throw Error('--previous requires --prepare or --qualify');
@@ -63,13 +102,20 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     }
   }
   if (!version || semver.valid(version) !== version) throw new Error('Supply an exact semantic version; see xec release --help');
+  if (operation === 'published') {
+    if (values.registry) throw Error('Publication reads use the configured release sources');
+    console.log(JSON.stringify(await publishedPlatform(root, version, values), null, 2));
+    return;
+  }
   if (operation === 'supersede') {
     console.log(JSON.stringify(await supersedeDraft(root, version, values.supersede), null, 2));
     return;
   }
   // Refuse unsupported installed build dependencies before changing versions or
   // starting costly qualification. Sealed resume/publication does not rebuild.
-  const versioning = operation === 'prepare' || operation === 'prepareSource';
+  const versioning = ['prepare', 'prepareSource', 'ship'].includes(operation);
+  if (operation === 'ship' && (values.registry || process.env.GITHUB_ACTIONS === 'true'))
+    throw Error('Ship from the publisher with the reviewed registry policy');
   if (versioning) { await assertBuildDependencies(root); assertReleaseProducerApi(); }
   const plan = await planRelease(root, version);
   console.log(`${plan.tag} · ${plan.npmTag} · ${plan.packages.length} packages · ${plan.commit}`);
@@ -111,21 +157,27 @@ async function runRelease(version, operation, values, root = defaultRoot) {
         { registry, run: authenticatedRegistryCommand(reader) });
       await commitReleaseVersion(root, version);
       const commit = await releaseCommand(root, 'git', ['rev-parse', 'HEAD']);
+      if (operation === 'ship') {
+        await prepareOnGitHub(root, version, commit, !!sealed);
+        operation = 'finish';
+      }
       if (operation === 'prepareSource') {
         console.log(`Source ${commit} is ready for preparation of ${version}.`);
         return;
       }
-      const buildContext = await releaseBuildContext(root, commit);
-      const prepared = await prepareReleaseArtifacts(root, version, await releasePreparation(root, commit, buildContext, reader));
-      await finalizePreparationBuild(root, version, buildContext);
-      const notes = await projectReleaseNotes(root, prepared, repository);
-      await writeFile(path.join(root, '.release-artifacts', version, prepared.commit, 'NOTES.md'), notes);
-      await ensureReleaseTag(root, version);
-      if (values.previous || values.fromQualified) await qualify();
-      console.log(`Accepted ${prepared.artifacts.length} archives. Publish with xec release ${version} --finish.`);
-      if (!values.previous && !values.fromQualified)
-        console.log(`Runtime activation is separate: xec release ${version} --qualify --previous <commit>.`);
-      return;
+      if (operation === 'prepare') {
+        const buildContext = await releaseBuildContext(root, commit);
+        const prepared = await prepareReleaseArtifacts(root, version, await releasePreparation(root, commit, buildContext, reader));
+        await finalizePreparationBuild(root, version, buildContext);
+        const notes = await projectReleaseNotes(root, prepared, repository);
+        await writeFile(path.join(root, '.release-artifacts', version, prepared.commit, 'NOTES.md'), notes);
+        await ensureReleaseTag(root, version);
+        if (values.previous || values.fromQualified) await qualify();
+        console.log(`Accepted ${prepared.artifacts.length} archives. Publish with xec release ${version} --finish.`);
+        if (!values.previous && !values.fromQualified)
+          console.log(`Runtime activation is separate: xec release ${version} --qualify --previous <commit>.`);
+        return;
+      }
     }
 
     if (operation === 'receive') {
@@ -166,25 +218,32 @@ async function runRelease(version, operation, values, root = defaultRoot) {
         return answer;
       },
     }).catch(error => { throw publicationError(error); });
-    if (operation === 'finish') await finishGithub();
-    else console.log(`Verified ${prepared.artifacts.length} npm packages. Use --github to publish the release notes.`);
+    if (operation === 'finish' && policy.publication.require.includes('github')) await finishGithub();
+    else console.log(`Verified ${prepared.artifacts.length} private packages.`);
+    if (values.ship) {
+      const proof = await publishedPlatform(root, version, values);
+      if (proof.commit !== prepared.commit) throw Error('Published release source changed after submission');
+      console.log(JSON.stringify(proof, null, 2));
+    }
   } finally { await unlock(); }
 }
 
 
 /** Native project command; Xec owns parsing, conflicts, generated help and errors. */
 export function command(program, options = {}) {
-  const release = program.command('release [version]')
+  const release = program.command('release [version-or-id]')
     .description('Prepare and publish accepted Omnitron archives; qualify runtime activation separately')
     .allowExcessArguments(false);
   const operations = [
     ['--list', 'List public workspaces in dependency order', 'list'],
     ['--dry-run', 'Print the release plan without preparation or publication (default)', 'plan'],
+    ['--ship', 'Commit versions, push source, prepare on GitHub, require CI and publish the verified batch', 'ship'],
     ['--prepare', 'Commit versions, build and verify archives, then create a local tag', 'prepare'],
     ['--prepare-source', 'Commit package versions for preparation on an independent builder', 'prepareSource'],
     ['--receive <run-id>', 'Verify accepted archives from the GitHub npm preparation run and tag locally', 'receive'],
     ['--qualify', 'Qualify runtime activation: independent builds, CI and native transition/rollback', 'qualify'],
     ['--status', 'Recheck accepted archives and publication receipts without changing them', 'status'],
+    ['--published', 'Verify the remote tag, published release and configured registry inventory', 'published'],
     ['--finish', 'Verify accepted archives and npm access, push the tag and publish', 'finish'],
     ['--push', 'Push the prepared commit and its single annotated tag atomically', 'push'],
     ['--publish', 'Publish sealed archives from the exact remotely tagged commit', 'publish'],
@@ -204,9 +263,12 @@ export function command(program, options = {}) {
     .option('--push-source', 'Push the exact source branch for CI before qualification, without tags')
     .option('--registry <url>', 'Private Omnitron registry or an isolated loopback test registry')
     .option('--managed-registry', 'Use the controller reader for preparation and publisher only for publication')
+    .option('--profile <file>', 'Publish a verified application build to its registered project Git remote')
     .addHelpText('after', `
 Prepare accepted npm bytes: xec release VERSION --prepare
 Publish accepted bytes: xec release VERSION --finish
+Complete publisher workflow: xec release VERSION --ship --managed-registry
+Publish a private stack: xec release RELEASE_ID --profile FILE --finish
 Qualify runtime activation: xec release VERSION --qualify --previous COMMIT --push-source
 Publication never repeats the build or tests. Archives and receipts are retained
 under .release-artifacts/. An interrupted publication resumes from the same commit.

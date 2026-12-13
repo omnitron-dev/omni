@@ -1,0 +1,188 @@
+import { readFile, realpath } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import { releaseCommand } from '@xec-sh/ops/release';
+import { getExecutionSignal } from '@xec-sh/core';
+
+const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const name = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/.test(value) &&
+  !value.includes('..') && !value.endsWith('.') && !value.endsWith('.lock');
+const keys = (value, allowed) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  Object.keys(value).every(key => allowed.includes(key));
+
+export function stackProfile(value) {
+  if (!keys(value, ['schema', 'project', 'stack', 'nodeId', 'repository', 'publication', 'console']) ||
+      value.schema !== 1 || ![value.project, value.stack, value.nodeId].every(name) ||
+      typeof value.repository !== 'string' || !isAbsolute(value.repository) ||
+      !keys(value.publication, ['provider', 'remote', 'branch', 'prefix']) || value.publication.provider !== 'git' ||
+      ![value.publication.remote, value.publication.branch, value.publication.prefix].every(name))
+    throw Error('Expected an exact registered stack and Git publication profile');
+  const console = new URL(value.console);
+  if (!['https:', 'http:'].includes(console.protocol) || console.href !== console.origin + '/' ||
+      (console.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(console.hostname)))
+    throw Error('Expected the HTTPS or loopback Console origin');
+  return value;
+}
+
+function gitFor(profile, run) {
+  return (...args) => run(profile.repository, 'git', ['--no-replace-objects', ...args], {
+    signal: getExecutionSignal(), timeoutMs: 180000, env: { GIT_TERMINAL_PROMPT: '0' },
+  });
+}
+
+// The tag contains only public identifiers within this project. The producer
+// store, pin, operator account and paths never leave the controller.
+function metadata(receipt) {
+  const { project, release, commit, manifestSha256, declarationsSha256 } = receipt;
+  if (!name(project) || !name(release) || !sha(commit) || !digest(manifestSha256) || !digest(declarationsSha256))
+    throw Error('Invalid prepared release identity');
+  return { schema: 1, project, release, commit, manifestSha256, declarationsSha256 };
+}
+
+export async function publishTag(profile, receipt, operation, run = releaseCommand) {
+  const record = metadata(receipt);
+  if (record.project !== profile.project || !['plan', 'finish', 'published'].includes(operation))
+    throw Error('Invalid release operation or project');
+  const git = gitFor(profile, run);
+  const { remote, prefix, branch } = profile.publication;
+  const tag = prefix + '/' + record.release, ref = 'refs/tags/' + tag;
+  const message = 'Omnitron release v1\n\n' + JSON.stringify(record);
+  const fetchUrl = await git('remote', 'get-url', '--all', remote);
+  if (!fetchUrl || /[\r\n]/.test(fetchUrl) || fetchUrl !== await git('remote', 'get-url', '--push', '--all', remote))
+    throw Error('The publication remote must have a single matching fetch and push destination');
+  const readTag = async () => {
+    const line = await git('ls-remote', '--refs', remote, ref);
+    if (!line) return null;
+    const oid = line.split('\t')[0];
+    if (!sha(oid) || line !== oid + '\t' + ref) throw Error('Ambiguous remote release tag');
+    // Read the remote object without changing checkout, branch, FETCH_HEAD or local tags.
+    await git('fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', remote, ref);
+    if (await git('cat-file', '-t', oid) !== 'tag') throw Error('Expected an annotated application release tag');
+    const object = await git('cat-file', '-p', oid);
+    if (!object.startsWith('object ' + record.commit + '\ntype commit\ntag ' + tag + '\ntagger ') ||
+        object.slice(object.indexOf('\n\n') + 2) !== message) throw Error('Published release tag differs from the verified application archive');
+    if (await git('ls-remote', '--refs', remote, ref) !== line) throw Error('Release tag changed during verification');
+    return oid;
+  };
+  let object = await readTag();
+  if (!object && operation === 'published') throw Error('Release is not published: ' + tag);
+  if (!object) {
+    const head = await git('rev-parse', '--verify', 'refs/heads/' + branch + '^{commit}');
+    const tip = await git('ls-remote', '--refs', remote, 'refs/heads/' + branch);
+    if (head !== record.commit || tip !== head + '\trefs/heads/' + branch)
+      throw Error('Release commit must be the current local and remote release branch tip');
+    if (operation === 'finish') {
+      // Reuse a matching local tag after an interruption. Never force a ref.
+      if (!await git('tag', '--list', tag)) await git('tag', '--no-sign', '-a', tag, '-m', message, record.commit);
+      if (await git('rev-parse', ref + '^{commit}') !== record.commit ||
+          await git('tag', '--list', '--format=%(contents)', tag) !== message) throw Error('Local release tag conflicts with the prepared archive');
+      const oid = await git('rev-parse', ref);
+      let failure;
+      try { await git('-c', 'push.followTags=false', 'push', remote, oid + ':' + ref); }
+      catch (error) { failure = error; }
+      // A transport failure may have happened after the write.
+      object = await readTag();
+      if (!object) throw Error('Remote did not confirm the release tag. Retry the same publication', { cause: failure });
+    }
+  }
+  return { ...record, tag, object, published: Boolean(object) };
+}
+
+async function verifiedPreparation(service, profile, release) {
+  const { project, stack, nodeId } = profile;
+  const scope = { project, stack };
+  if (!name(release)) throw Error('Supply an exact application release ID');
+  const registered = await service.getProject({ name: project });
+  if (registered?.name !== project || await realpath(registered.path) !== await realpath(profile.repository))
+    throw Error('Publication repository differs from the registered project');
+  const attempts = await service.listRemoteReleasePreparations(scope);
+  const matching = attempts.filter(a => a.project === project && a.stack === stack && a.nodeId === nodeId &&
+    a.release === release && a.state === 'prepared' && digest(a.preparedDigest));
+  const distinct = new Set(matching.map(a => a.preparedDigest));
+  if (distinct.size !== 1) throw Error('Expected one verified source for this release and recipient');
+  const attempt = matching.find(a => a.fileTransferId && a.producer?.gates?.length &&
+    a.producer.gates.every(gate => gate.status === 'passed'));
+  if (!attempt) throw Error('Release requires a confirmed Files transfer and all producer checks');
+  const receipt = await service.checkRemoteReleaseSource({ ...scope, release, digest: attempt.preparedDigest });
+  if (receipt?.protocol !== 1 || receipt.release !== release || receipt.project !== project ||
+      receipt.stack !== stack || receipt.nodeId !== nodeId || receipt.digest !== attempt.preparedDigest ||
+      receipt.manifestSha256 !== attempt.manifestSha256) throw Error('Preparation changed on the controller');
+  return { receipt, evidence: { gates: attempt.producer.gates.length, attempt: attempt.attemptId, transfer: attempt.fileTransferId } };
+}
+
+function recoveryInput(options) {
+  const { recoveryRelease: release, recoveryRun: runId, recoveryProbe: probeCommit } = options;
+  if ([release, runId, probeCommit].every(item => item === undefined)) return;
+  if (!name(release) || !name(runId) || !sha(probeCommit)) throw Error('Supply the complete recovery release, run and probe commit');
+  return { release, runId, probeCommit };
+}
+
+export function runningRelease(stack, publication, nodeId) {
+  const { release, manifestSha256 } = publication;
+  const receipt = stack.launchConfirmation;
+  const correct = value => value?.id === release && value.manifestSha256 === manifestSha256;
+  const apps = stack.apps.map(app => {
+    const observed = receipt?.apps?.find(a => a.name === app.name && a.generation === app.generation);
+    const verified = !!observed && !!app.generation && observed.pid === app.pid && app.status === 'online' &&
+      app.health === 'healthy' && app.release?.state === 'confirmed' && app.release.releaseId === release &&
+      app.release.manifestSha256 === manifestSha256;
+    return { name: app.name, generation: app.generation, pid: app.pid, health: app.health, verified };
+  });
+  const healthy = apps.filter(app => app.verified).length;
+  const confirmed = correct(stack.selectedRelease) && correct(receipt) && receipt.nodeId === nodeId &&
+    apps.length > 0 && healthy === apps.length && receipt.apps.length === apps.length &&
+    new Set(apps.map(app => app.name)).size === apps.length && stack.infrastructure?.ready === true;
+  return { confirmed, healthy, total: apps.length, apps };
+}
+
+export async function stackOperation(service, config, release, operation, options = {}, run = releaseCommand) {
+  const profile = stackProfile(config);
+  const { project, stack, nodeId } = profile;
+  const scope = { project, stack };
+  const update = operation === 'update';
+  const review = options.review;
+  const recovery = recoveryInput(options);
+  if (review !== undefined && (!update || !digest(review))) throw Error('Invalid deployment review digest');
+  const { receipt, evidence } = await verifiedPreparation(service, profile, release);
+  const publication = await publishTag(profile, receipt, update ? 'published' : operation, run);
+  const url = new URL('/projects/' + project + '/deployments', profile.console);
+  url.searchParams.set('stack', stack);
+  const result = { publication, ...scope, nodeId, evidence, deployments: url.href };
+  if (!update) return result;
+  const current = await service.getStack(scope);
+  const running = runningRelease(current, publication, nodeId);
+  if (running.confirmed) return { ...result, running, state: 'confirmed' };
+  if (current.selectedRelease?.id === release && current.deploymentOperation?.phase === 'confirmed')
+    throw Error('The deployment ended but the current owner no longer confirms all healthy generations. Inspect ' + url.href);
+  const input = { ...scope, release, ...(recovery && { recovery }) };
+  const admission = await service.checkRelease(input);
+  const plan = admission.deployment;
+  if (!admission.ok || !plan) throw Error('Deployment not admitted: ' + admission.because + '. Inspect ' + url.href);
+  if (plan.project !== project || plan.stack !== stack || plan.release !== release || plan.nodeId !== nodeId ||
+      !digest(plan.digest) || plan.prepared !== receipt.digest || !digest(plan.rollback?.prepared) || !name(plan.rollback.release))
+    throw Error('Deployment or rollback does not match the reviewed placement');
+  if (review === undefined) return { ...result, state: admission.deploymentPhase ?? 'planned', plan };
+  if (review !== plan.digest) throw Error('Deployment review changed. Inspect the new plan before activation');
+  if (recovery && (plan.rollback.release !== recovery.release || plan.postWriteRecovery?.runId !== recovery.runId ||
+      plan.postWriteRecovery.probeCommit !== recovery.probeCommit)) throw Error('Recovery differs from the deployment review');
+  options.progress?.({ release, review, phase: admission.deploymentPhase ?? 'planned', deployments: url.href });
+  // The controller owns stop, selection, start, rollback admission and its journal.
+  // Never synthesize a stop or replay individual shell commands after a timeout.
+  await service.deployReviewedRelease({ ...input, review });
+  const after = runningRelease(await service.getStack(scope), publication, nodeId);
+  if (!after.confirmed) throw Error('Controller has not confirmed all running generations. Inspect ' + url.href);
+  return { ...result, state: 'confirmed', review, running: after };
+}
+
+export async function runStackProfile(file, release, operation, options) {
+  const profile = stackProfile(JSON.parse(await readFile(file, 'utf8')));
+  const { createDaemonClient } = await import('../../apps/omnitron/dist/daemon/daemon-client.js');
+  const client = createDaemonClient(undefined, 60 * 60_000);
+  try {
+    const service = await client.service('OmnitronProject');
+    const receipt = await stackOperation(service, profile, release, operation, {
+      ...options, progress: event => console.error(JSON.stringify(event)),
+    });
+    console.log(JSON.stringify(receipt, null, 2));
+  } finally { await client.disconnect(); }
+}

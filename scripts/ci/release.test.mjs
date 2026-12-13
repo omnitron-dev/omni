@@ -15,6 +15,9 @@ import { supersedeDraft } from '../../.xec/supersede-draft.mjs';
 import { changelogSection } from '../../.xec/release/notes.js';
 import { assertPipelineSucceeded } from '../lib/pipeline-result.mjs';
 import './release-registry.test.mjs';
+import './published-release.test.js';
+import './stack-publication.test.js';
+import './release-dispatch.test.js';
 import './build-dependencies.test.js';
 import { command as registerRelease } from '../../.xec/commands/release.js';
 
@@ -52,7 +55,9 @@ test('release uses native generated help, conflict checks and strict arguments',
   const output = [];
   await assert.rejects(releaseProgram({}, output).parseAsync(['release', '--help'], { from: 'user' }),
     error => error.code === 'commander.helpDisplayed' && error.exitCode === 0);
-  assert.match(output.join(''), /Usage:.*release \[options\] \[version\]/);
+  assert.match(output.join(''), /Usage:.*release \[options\] \[version-or-id\]/);
+  assert.match(output.join(''), /--profile <file>/);
+  assert.match(output.join(''), /--published/);
   assert.match(output.join(''), /--from-qualified <commit>/);
   assert.match(output.join(''), /Prepare accepted npm bytes: xec release VERSION --prepare/);
   assert.match(output.join(''), /Qualify runtime activation: xec release VERSION --qualify/);

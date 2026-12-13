@@ -12,11 +12,11 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
         !Number.isSafeInteger(record.id) || record.id < 1) throw Error('CI identity differs from the reviewed release');
     return record;
   };
-  async function wait(record, context, workflow, event) {
+  async function wait(record, context, workflow, event, jobsRequired) {
     let last;
     const id = record.id;
     const title = record.display_title;
-    const deadline = Date.now() + policy.qualification.timeoutMs;
+    const deadline = Date.now() + (context.timeoutMs ?? policy.qualification.timeoutMs);
     for (;;) {
       context.signal?.throwIfAborted();
       record = check(await api('actions/runs/' + id), context.commit, workflow, event);
@@ -27,7 +27,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
       last = state;
       if (record.status === 'completed') {
         if (record.conclusion !== 'success') throw Error(context.name + ' failed: ' + record.html_url);
-        const required = event === 'push' ? policy.qualification.jobs : ['systemd'];
+        const required = jobsRequired ?? (event === 'push' ? policy.qualification.jobs : ['systemd']);
         const jobs = await api('actions/runs/' + record.id + '/attempts/' + record.run_attempt + '/jobs?per_page=100');
         if (!Array.isArray(required) || required.some(name => !jobs.jobs.some(job => job.name === name && job.conclusion === 'success')))
           throw Error(context.name + ' is missing a required successful job: ' + record.html_url);
@@ -99,6 +99,50 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     if (!context.observeOnly && saved.runId !== record.id) { saved = { ...saved, runId: record.id }; await save(saved); }
     return wait(record, context, workflow, 'workflow_dispatch');
   }
+  async function prepare(context, saved, save) {
+    const workflow = 'prepare-npm.yml', route = 'actions/workflows/' + workflow;
+    const { commit, version, signal } = context;
+    if (!/^[a-f0-9]{40}$/.test(commit) || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version))
+      throw Error('Expected the committed release source and version');
+    let request = saved;
+    if (!request) {
+      const branch = await api('commits/' + encodeURIComponent(policy.branch));
+      if (branch.sha !== commit) throw Error('The publication branch moved before preparation');
+      request = { commit, version, intent: randomUUID() };
+      await save(request);
+      // Reconcile by unique title even after the API loses its dispatch reply.
+      try {
+        await api(route + '/dispatches', ['--method', 'POST', '-f', 'ref=' + policy.branch, '-f',
+          'inputs[version]=' + version, '-f', 'inputs[commit]=' + commit, '-f', 'inputs[request]=' + request.intent]);
+      } catch {
+        progress('Checking dispatch outcome for ' + request.intent);
+      }
+    }
+    if (request.commit !== commit || request.version !== version ||
+        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(request.intent) ||
+        (request.runId !== undefined && (!Number.isSafeInteger(request.runId) || request.runId < 1)))
+      throw Error('Invalid npm preparation request');
+    const title = 'npm ' + version + ' at ' + commit + ' ' + request.intent;
+    const find = async () => {
+      const reply = await api(route + '/runs?event=workflow_dispatch&head_sha=' + commit + '&per_page=100');
+      const matching = reply.workflow_runs.filter(item => item.display_title === title);
+      if (matching.length > 1) throw Error('Multiple workflows match the npm preparation request');
+      return matching[0];
+    };
+    let record = request.runId ? await api('actions/runs/' + request.runId) : await find();
+    for (let retry = 0; !record && retry < 8; retry++) {
+      signal?.throwIfAborted();
+      await poll(policy.qualification.pollMs, undefined, { signal });
+      record = await find();
+    }
+    if (!record) throw Error('Dispatch is unconfirmed. Resume the same release to inspect request ' + request.intent);
+    check(record, commit, workflow, 'workflow_dispatch');
+    if (record.display_title !== title || (request.runId && request.runId !== record.id))
+      throw Error('The preparation run identity changed');
+    if (!request.runId) await save({ ...request, runId: record.id });
+    return wait(record, { ...context, name: 'Prepare npm archives', timeoutMs: policy.preparation.recipeTimeoutMs },
+      workflow, 'workflow_dispatch', ['prepare']);
+  }
   async function downloadArtifact(context, evidence, directory, name, limit) {
     const reply = await api('actions/runs/' + evidence.id + '/artifacts?per_page=100');
     const matches = reply.artifacts.filter(artifact => artifact.name === name);
@@ -122,5 +166,5 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     await downloadArtifact(context, record, directory,
       'npm-' + context.version + '-' + context.commit + '-' + record.run_attempt, 512 * 1024 ** 2);
   }
-  return { ci, native, downloadNative, downloadPreparation };
+  return { ci, native, prepare, downloadNative, downloadPreparation };
 }

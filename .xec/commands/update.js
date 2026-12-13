@@ -5,6 +5,8 @@ import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
 import { qualifiedRuntimes } from '../qualification.mjs';
 import { githubQualification } from '../github-qualification.mjs';
 import policy from '../release-policy.mjs';
+import { publishedPlatform } from '../release/published.js';
+import { runStackProfile } from '../release/stack.js';
 import { retainNativeRuntime } from '../native-delivery.mjs';
 import { withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
@@ -24,6 +26,9 @@ async function runUpdate(operation, target, values, options) {
   const run = options.run ?? releaseCommand;
   const output = options.progress ?? console.log;
   const progress = options.onProgress ?? options.progress ?? console.error;
+  const published = version => (options.published ?? publishedPlatform)(root, version, {
+    managedRegistry: values.managedRegistry, run,
+  });
   if (values.cacheDir && (!local || target)) throw Error('--cache-dir applies only when building the current local revision');
   const inspection = operation === 'local-sync' && (values.status || values.rollback || values.reconcile);
   if (local && values.cli && !inspection) throw new UserError('Local updates require the candidate and its own CLI');
@@ -103,26 +108,28 @@ async function runUpdate(operation, target, values, options) {
       return result;
     }
     if (operation === 'plan') {
-      if (!/^[a-f0-9]{40}$/.test(target) || !values.node?.length)
-        throw Error('Plan requires a full commit, qualified Linux runtimes and explicit registered nodes');
+      if (!values.node?.length) throw Error('Select at least one registered node');
       if (new Set(values.node).size !== values.node.length || values.node.some(node => !node || node.startsWith('-') || node.trim() !== node))
         throw Error('Use distinct registered node names or IDs, not command options');
       const id = values.requestId ?? randomUUID();
       if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id)) throw Error('Invalid request ID');
-      const runtimes = values.runtime ? values.runtime.map(value => path.resolve(root, value)) : await qualifiedRuntimes(root, target);
+      const release = await published(target);
+      const commit = release.commit;
+      progress('Published ' + release.version + ' · ' + commit + ' · ' + release.sha256);
+      const runtimes = values.runtime ? values.runtime.map(value => path.resolve(root, value)) : await qualifiedRuntimes(root, commit);
       if (!runtimes.length) throw Error('No qualified native runtime is available');
       // Reject a mixed candidate before the catalog or any remote node can be changed.
       for (const runtime of runtimes) {
         const stamp = await fs.readJson(path.join(runtime, 'packages/0/dist/BUILD.json'));
-        if (stamp.commit !== target || stamp.dirty) throw Error('Runtime source differs from the requested candidate');
+        if (stamp.commit !== commit || stamp.dirty !== false) throw Error('Runtime source differs from the published release');
       }
       progress('Plan ' + id + '. If interrupted, use xec update status ' + id + '; do not replay apply.');
       let plan;
       const pipeline = Pipeline.create('platform-update-plan')
         .step('catalog', { run: async () => { await call(['fleet', 'rollout', 'import', ...runtimes]); } })
         .step('prepare', { dependsOn: ['catalog'], run: async () => {
-          plan = await call(['fleet', 'rollout', 'plan', target, ...values.node, '--stage', '--wait', '--request-id', id]);
-          if (plan?.id !== id || plan.commit !== target || plan.state !== 'planned') throw Error('Controller did not confirm the requested plan');
+          plan = await call(['fleet', 'rollout', 'plan', commit, ...values.node, '--stage', '--wait', '--request-id', id]);
+          if (plan?.id !== id || plan.commit !== commit || plan.state !== 'planned') throw Error('Controller did not confirm the requested plan');
         } });
       const result = await pipeline.run({}, { onEvent(event) {
         if (event.type === 'step-start') progress(event.step + ' · running');
@@ -130,9 +137,16 @@ async function runUpdate(operation, target, values, options) {
       } });
       if (!result.success) throw Error('Update preparation failed. Inspect xec update status ' + id + '\n' +
         result.steps.filter(step => !step.success).map(step => step.error).join('\n'));
-      return plan;
+      return { ...plan, publication: release };
     }
     if (!operation.startsWith('local-') && target && !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(target)) throw Error('Use the exact rollout UUID');
+    if (operation === 'apply') {
+      const plan = await call(['fleet', 'rollout', 'status', target]);
+      if (plan?.id !== target || plan.state !== 'planned')
+        throw Error('Only a confirmed pending plan may start. Inspect update status ' + target);
+      const release = await published(values.release);
+      if (plan.commit !== release.commit) throw Error('The plan and published release select different commits');
+    }
     const argv = operation.startsWith('local-')
       ? ['backend', 'upgrade', candidate, ...(operation === 'local-check' ? ['--check'] : [])]
       : ['fleet', 'rollout', operation, ...(target ? [target] : []), ...(['apply', 'status'].includes(operation) ? ['--wait'] : [])];
@@ -175,6 +189,13 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .description(description).allowExcessArguments(false)
     .option('--cli <executable>', 'Controller CLI for fleet operations or local status/recovery');
   const collect = (value, previous = []) => [...previous, value];
+  update.command('stack <profile> <release>').description('Review a published stack replacement or continue its exact reviewed operation')
+    .allowExcessArguments(false)
+    .option('--recovery-release <id>', 'Qualified return release preserving new writes')
+    .option('--recovery-run <id>', 'Successful recovery Pipeline')
+    .option('--recovery-probe <sha>', 'Exact recovery probe commit')
+    .option('--review <digest>', 'Start or resume the controller review returned for this release')
+    .action((profile, release, values) => runStackProfile(profile, release, 'update', values));
   update.command('fetch <commit>').description('Retain a verified native runtime from a completed CI handoff for update plan')
     .allowExcessArguments(false)
     .option('--wait', 'Wait for source CI and the specified native run to finish')
@@ -183,16 +204,18 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .requiredOption('--run <id>', 'Completed native qualification workflow run')
     .option('--reader-commit <commit>', 'Use an existing sealed local build of this exact revision to extract the archive')
     .action((commit, values) => runUpdate('fetch', commit, values, options));
-  operation('plan <commit>', 'Stage qualified runtimes on explicit registered nodes; do not activate')
+  operation('plan <version>', 'Stage only a published platform release on explicit registered nodes')
+    .option('--managed-registry', 'Read publication evidence through the controller registry reader')
     .option('--runtime <directory>', 'Sealed Linux runtime (repeat for distinct native candidates)', collect)
     .requiredOption('--node <name-or-id>', 'Registered target node (repeat for each node)', collect)
     .option('--request-id <uuid>', 'Stable operation ID for inspection after interruption')
     .action((commit, values) => runUpdate('plan', commit, values, options));
-  for (const [name, description] of [
-    ['apply', 'Apply the exact prepared fleet rollout once'],
-    ['reconcile', 'Reconcile a fleet rollout after an interrupted or unknown result'],
-  ]) operation(`${name} <plan-id>`, description)
-    .action((id, values) => runUpdate(name, id, values, options));
+  operation('apply <plan-id>', 'Recheck the publication and start a pending fleet rollout once')
+    .requiredOption('--release <version>', 'Published version from the reviewed plan')
+    .option('--managed-registry', 'Read publication evidence through the controller registry reader')
+    .action((id, values) => runUpdate('apply', id, values, options));
+  operation('reconcile <plan-id>', 'Reconcile a fleet rollout after an interrupted or unknown result')
+    .action((id, values) => runUpdate('reconcile', id, values, options));
   operation('status [plan-id]', 'Inspect fleet rollout state and receipts')
     .action((id, values) => runUpdate('status', id, values, options));
   for (const [name, description] of [

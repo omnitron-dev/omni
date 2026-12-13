@@ -1,5 +1,5 @@
 name: Prepare npm archives
-run-name: npm ${{ inputs.version }} at ${{ inputs.commit }}
+run-name: npm ${{ inputs.version }} at ${{ inputs.commit }} ${{ inputs.request }}
 on:
   workflow_dispatch:
     inputs:
@@ -9,6 +9,9 @@ on:
       commit:
         description: Exact version commit on main
         required: true
+      request:
+        description: Xec request identifier for resumable preparation
+        required: false
 permissions:
   contents: read
 

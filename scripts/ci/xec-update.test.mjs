@@ -94,42 +94,55 @@ test('Xec stages a reviewed candidate through Omnitron without activating or usi
   await fs.mkdir(path.join(runtime, 'packages/0/dist'), { recursive: true });
   await fs.writeFile(path.join(runtime, 'packages/0/dist/BUILD.json'), JSON.stringify({ commit, dirty: false }));
   const calls = [];
-  const options = { root, progress() {}, run: async (_root, executable, args) => {
+  const options = { root, progress() {}, published: async (_root, version) =>
+    ({ version, commit: version === '1.0.0' ? commit : 'b'.repeat(40), sha256: 'e'.repeat(64) }),
+    run: async (_root, executable, args) => {
     assert.equal(executable, 'omnitron');
     calls.push(args);
     assert.ok(!args.includes('--apply'));
     return JSON.stringify({ ok: true, data: args.includes('plan') ? { id, commit, state: 'planned' } : [] });
   } };
-  await runUpdate(['plan', commit, '--runtime', runtime, '--node', 'worker-a', '--request-id', id], options);
+  const plan = await runUpdate(['plan', '1.0.0', '--runtime', runtime, '--node', 'worker-a', '--request-id', id], options);
+  assert.equal(plan.publication.commit, commit);
   assert.deepEqual(calls[0], ['--json', 'fleet', 'rollout', 'import', runtime]);
   assert.deepEqual(calls[1], ['--json', 'fleet', 'rollout', 'plan', commit, 'worker-a', '--stage', '--wait', '--request-id', id]);
   const count = calls.length;
-  await assert.rejects(runUpdate(['plan', commit, '--runtime', runtime, '--node=--apply'], options), /not command options/);
-  await assert.rejects(runUpdate(['plan', 'b'.repeat(40), '--runtime', runtime, '--node', 'worker-a'], options), /Runtime source differs/);
+  await assert.rejects(runUpdate(['plan', '1.0.0', '--runtime', runtime, '--node=--apply'], options), /not command options/);
+  await assert.rejects(runUpdate(['plan', '2.0.0', '--runtime', runtime, '--node', 'worker-a'], options), /Runtime source differs/);
+  await assert.rejects(runUpdate(['plan', commit, '--runtime', runtime, '--node', 'worker-a'],
+    { ...options, published: undefined }), /canonical semver/);
   assert.equal(calls.length, count);
 });
 
 test('activation and reconciliation delegate exactly once; local check cannot imply apply', async () => {
   const id = '12345678-1234-1234-1234-123456789abc';
   const calls = [];
-  const options = { progress() {}, run: async (_root, command, args) => {
+  const commit = 'a'.repeat(40);
+  const options = { progress() {}, published: async () => ({ commit }), run: async (_root, command, args) => {
     if (args[0] === '--conditions=omnitron-source') return '{}';
     if (args.includes('backend')) assert.equal(command, '/private/runtime/node');
     else assert.equal(command, 'omnitron');
     calls.push(args);
-    return JSON.stringify({ ok: true, data: { id } });
+    return JSON.stringify({ ok: true, data: { id, commit, state: 'planned' } });
   } };
-  await runUpdate(['apply', id], options);
+  const apply = ['apply', id, '--release', '1.0.0'];
+  await runUpdate(apply, options);
   await runUpdate(['reconcile', id], options);
   await runUpdate(['local-check', '/private/runtime/packages/0/dist'], options);
   assert.deepEqual(calls, [
+    ['--json', 'fleet', 'rollout', 'status', id],
     ['--json', 'fleet', 'rollout', 'apply', id, '--wait'],
     ['--json', 'fleet', 'rollout', 'reconcile', id],
     ['/private/runtime/packages/0/dist/cli/omnitron.js', '--json', 'backend', 'upgrade', '/private/runtime/packages/0/dist', '--check'],
   ]);
   await assert.rejects(runUpdate(['apply', '--apply'], options));
   const failed = { ...options, run: async () => { throw Error('connection lost'); } };
-  await assert.rejects(runUpdate(['apply', id], failed), /connection lost/);
+  await assert.rejects(runUpdate(apply, failed), /connection lost/);
+  await assert.rejects(runUpdate(['apply', id], options), /required/);
+  await assert.rejects(runUpdate(apply, { ...options, published: async () => ({ commit: 'b'.repeat(40) }) }), /different commits/);
+  await assert.rejects(runUpdate(apply, { ...options, run: async () =>
+    JSON.stringify({ ok: true, data: { id, commit, state: 'running' } }) }), /pending plan/);
+  assert.equal(calls.filter(args => args.includes('apply')).length, 1);
 });
 
 test('local staging needs no serving backend and cannot select or activate the candidate', async () => {
@@ -166,7 +179,7 @@ test('controller refusals preserve structured receipts, nonzero status and the a
   await assert.rejects(runUpdate(['local-check', '/private/runtime/packages/0/dist', '--cli', '/old/omnitron'], options), /its own CLI/);
   assert.equal(calls.length, 2);
   const transport = new ReleaseCommandError('omnitron', 2, 'incomplete response', 'connection lost');
-  await assert.rejects(runUpdate(['apply', id], { ...options, run: async () => { throw transport; } }), error => error === transport);
+  await assert.rejects(runUpdate(['apply', id, '--release', '1.0.0'], { ...options, run: async () => { throw transport; } }), error => error === transport);
 });
 
 test('target-specific preparation refusals survive Xec with their complete review', async () => {

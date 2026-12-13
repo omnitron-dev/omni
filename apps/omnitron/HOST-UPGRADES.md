@@ -1,5 +1,50 @@
 # Controlled host upgrades
 
+## Published application releases
+
+Run Xec from a built Omnitron checkout connected to the managing daemon. Keep a
+local JSON profile per registered stack. Use the actual project path and the
+registered recipient ID. The Git provider supports private GitLab, GitHub and
+other Git remotes. The project already owns its remote transport settings.
+
+```json
+{
+  "schema": 1,
+  "project": "sample",
+  "stack": "production",
+  "nodeId": "registered-node-id",
+  "repository": "/srv/projects/sample",
+  "publication": { "provider": "git", "remote": "origin", "branch": "main", "prefix": "releases" },
+  "console": "http://localhost:9800"
+}
+```
+
+Use the immutable ID from the build. After a successful Files transfer and
+prepare-release, the command discovers the matching receipt, rechecks it on
+the registered node and requires every producer check to have passed.
+
+```sh
+pnpm exec xec release ID --profile PROFILE.json --dry-run
+pnpm exec xec release ID --profile PROFILE.json --finish
+pnpm exec xec release ID --profile PROFILE.json --published
+pnpm exec xec update stack PROFILE.json ID
+pnpm exec xec update stack PROFILE.json ID --review DIGEST
+```
+
+The annotated tag `releases/ID` binds the source commit to the manifest and
+declaration SHA-256 values. Archives remain in the verified store. Publication
+requires the current local and remote branch tips to match. A lost reply can
+be resolved by repeating the same finish command. Conflicting tags stop it.
+No application code, private settings or package contents go to a second host.
+
+For schema changes include `--recovery-release RETURN_ID --recovery-run RUN_ID
+--recovery-probe FULL_SHA` on both update commands. The first call verifies the
+release and returns the stop, rollback and review digest. Review the impact
+before the second call. The daemon owns the operation and its checkpoints.
+Inspect Deployments after an interruption and repeat the plan before resuming
+the same review. Completion requires current owner evidence for each healthy
+generation on the selected manifest.
+
 ## Managed backend rollout
 
 The local controller replaces its backend through its independent supervisor.
@@ -19,9 +64,14 @@ It uses the sealed local build of COMMIT in `OMNITRON_DEV_CACHE` to extract the 
 With `--reader-commit SHA` it can reuse an existing local build for extraction.
 The reader's file digests, source revision, clean build stamp and native runtime must match.
 The downloaded build always has to match COMMIT and the qualification run.
-Pass the returned `runtime` directory to
-`pnpm exec xec update plan COMMIT --node NODE --runtime DIRECTORY`.
-This stages the backend and reports the receiver's admission. An owner or guardian
+After publication, pass the returned `runtime` directory to
+`pnpm exec xec update plan VERSION --node NODE --runtime DIRECTORY --managed-registry`.
+VERSION is the exact published package version. The plan resolves its source
+and checks the inventory in the configured release channels before importing.
+Review the returned ID, recipients and runtime digests. Start that plan with
+`pnpm exec xec update apply ID --release VERSION --managed-registry`.
+After an interruption use `pnpm exec xec update status ID` and reconcile an
+uncertain outcome. The rollout covers the backend. An owner or guardian
 change has its own runtime update plan.
 Use `omnitron --json remote status NODE` before and after activation to compare the
 backend build, execution owner and guardian PID. The response includes the route used.

@@ -1,5 +1,6 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { releaseCommand } from '@xec-sh/ops/release';
+import { publicationMarker } from './published.js';
 
 function headingText(node) {
   return node.value ?? (node.children ?? []).map(headingText).join('');
@@ -35,7 +36,7 @@ export async function projectReleaseNotes(root, prepared, repository) {
   const body = present ? changelogSection(await releaseCommand(root, 'git', ['show', commit + ':CHANGELOG.md']), version) : '';
   const source = '[' + commit.slice(0, 8) + '](' + base + '/tree/' + commit + ')';
   const link = present ? ' · [Changelog](' + base + '/blob/' + commit + '/CHANGELOG.md)' : '';
-  const summary = artifacts.length + ' public packages · ' + source + link + '\n';
+  const summary = artifacts.length + ' packages · ' + source + link + '\n\n' + publicationMarker(prepared) + '\n';
   const notes = body ? body + '\n\n' + summary : summary;
   // GitHub limits a release body to 125,000 characters. Keep the complete source reachable.
   return Buffer.byteLength(notes, 'utf8') <= 125_000 ? notes : summary;

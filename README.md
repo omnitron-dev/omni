@@ -59,12 +59,16 @@ The repository driver is the pinned published Xec CLI. Its native project comman
 Release preparation checks the declared and installed versions of Xec Core, SSH, CLI and Ops against the [build policy](.xec/release-policy.mjs) before changing package versions. The minimum supported 0.13 release is 0.13.2.
 
 ```sh
-pnpm exec xec release <version> --dry-run
-pnpm exec xec release <version> --prepare
-pnpm exec xec release <version> --finish
+pnpm exec xec release <version> --dry-run --managed-registry
+pnpm exec xec release <version> --ship --managed-registry
+pnpm exec xec release <version> --published --managed-registry
 ```
 
-To prepare on GitHub Linux, run `pnpm exec xec release <version> --prepare-source` and push the version commit to `main`. Dispatch the read-only **Prepare npm archives** workflow with that version and full SHA. On the publisher, run `pnpm exec xec release <version> --receive <run-id>`, then `--finish` from the same checkout. The workflow runs the ordinary producer and consumer checks. The publisher verifies the successful workflow, exact source and archive integrity before creating its tag. Npm authentication stays on the publishing host.
+`--ship` commits release versions and the changelog on a clean main branch. It pushes the exact source, requests the Linux preparation workflow, waits for source CI, accepts the archives, publishes to the private registry and creates the GitHub release. Repeat the same command after an interruption. Xec records a request ID before dispatch, verifies the workflow and reuses accepted archives. The workflow has a read-only account. For local builds run `--prepare` followed by `--finish` with the same version and registry options.
+
+The managed option uses the controller's registry reader for checks and its publisher for submissions. Without it, configure the local npm client. The private destination is `https://registry.omnitron.dev/`. The [release policy](.xec/release-policy.mjs) selects the required sources for remote updates. By default the GitHub release carries the inventory digest. Every registry package must match its name, exact version, source commit and SHA-512. A missing record, draft, moved tag or disagreement stops the operation before staging. Registry-only verification checks the platform package. GitHub-only verification checks the tag and release inventory. Use [managed backend updates](apps/omnitron/HOST-UPGRADES.md) after runtime qualification.
+
+For registered private applications, use the same release command with a [stack publication profile](apps/omnitron/HOST-UPGRADES.md#published-application-releases).
 
 Preparation builds and packs once against the exact source commit. Xec retains those archives before checking three independent npm consumers: the minimal runtime, all public packages together and Lumen on its own. Rejected acceptance can retry the same producer without rebuilding or repacking. Changed source, build environment, driver or archive bytes cause refusal. The final release record appears only after acceptance and cleanup succeed.
 

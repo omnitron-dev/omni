@@ -3,10 +3,14 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import semver from 'semver';
+import { registry } from './release/registry-reader.js';
 
 const policy = {
   repository: 'omnitron-dev/omni',
   branch: 'main',
+  // Publication targets and the required observations for remote activation.
+  // Every listed source has to agree. No fallback to a branch or dist-tag.
+  publication: { registry, require: ['registry', 'github'] },
   buildDependencies: [
     // Require durable Docker identity registration after cancellation and the
     // release driver's atomic version/changelog preparation contract.

@@ -210,6 +210,7 @@ try {
     }
     const evidence = {
       ...(identity ? { identity } : {}),
+      guardian: { pid: guardianPid, artifact: config.backend.artifact },
       bundle,
       current: selection.current,
       ownerId: live.owner.id,

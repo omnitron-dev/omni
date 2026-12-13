@@ -6,7 +6,7 @@ import * as kernelDistribution from '../../src/services/kernel-distribution.js';
 import { RemoteDeployer } from '../../src/services/remote-deployer.service.js';
 import { backendHandoffAdmissionForApply } from '../../src/daemon/backend-handoff-types.js';
 import { assertKernelHandoffFence } from '../../src/daemon/backend-upgrade.js';
-import { activateManagedTarget, planManagedRollout, reconcileManagedTarget,
+import { activateManagedTarget, planManagedRollout, reconcileManagedTarget, observeSupersedingRuntime,
   type ManagedHostEvidence, type ManagedHostRequest, type ManagedRolloutObservation } from '../../src/services/managed-rollout.js';
 
 const previous = 'a'.repeat(64), candidate = 'b'.repeat(64), commit = 'c'.repeat(40);
@@ -38,6 +38,53 @@ function fixture() {
 }
 
 describe('fenced resident kernel transitions', () => {
+  const replacement = 'e'.repeat(40), artifact = 'f'.repeat(64);
+  const succeeding = (): ManagedHostEvidence => ({
+    current: artifact, priorSelection: candidate, selectionRevision: 9, ownerId: 'replacement', ownerPid: 201,
+    backendPid: 203, guardian: { pid: 202, artifact }, appsDigest: '8'.repeat(64), unhealthy: [],
+    admission: { ...plan.admission, backend: { pid: 203, controller: { ownerId: 'replacement', controllerId: 'new', epoch: 2 } } },
+    bundle: { root: '/instance/runtime', commit: replacement, version: '2',
+      managed: { platform: 'linux', arch: 'x64', nodeVersion: 'v22.23.4', backendArtifact: artifact,
+        backendPid: 203, ownerArtifact: artifact, ownerId: 'replacement', ownerPid: 201 },
+      applicationRuntime: { root: '/instance/runtime', executable: '/instance/runtime/node', commit: replacement,
+        execution: { mode: 'resident', protocol: 1, ownerId: 'replacement', pid: 201, epoch: 2 } } },
+  });
+
+  it('proves a later settled installation without attributing the lost handoff or dispatching a switch', async () => {
+    const run = vi.fn(async (_request: ManagedHostRequest) => succeeding());
+    await expect(reconcileManagedTarget(run, plan)).rejects.toThrow(/owner or application/);
+    run.mockClear();
+    expect(await observeSupersedingRuntime(run, plan, replacement)).toMatchObject({
+      artifact, commit: replacement, selectionRevision: 9, ownerId: 'replacement', ownerPid: 201, guardianPid: 202, backendPid: 203,
+    });
+    expect(run.mock.calls).toEqual([[{ operation: 'observe' }], [{ operation: 'observe' }]]);
+  });
+
+  it('keeps the original fence for ambiguous, mixed, unready or changing evidence', async () => {
+    for (const patch of [
+      (r: ManagedHostEvidence) => { r.selectionRevision = plan.selectionRevision + 2; },
+      (r: ManagedHostEvidence) => { r.current = candidate; },
+      (r: ManagedHostEvidence) => { r.bundle.commit = commit; },
+      (r: ManagedHostEvidence) => { r.ownerId = plan.ownerId; },
+      (r: ManagedHostEvidence) => { r.unhealthy = ['worker']; },
+      (r: ManagedHostEvidence) => { r.bundle.managed!.ownerArtifact = previous; },
+      (r: ManagedHostEvidence) => { r.guardian!.artifact = candidate; },
+      (r: ManagedHostEvidence) => { r.admission.backend.controller.epoch++; },
+      (r: ManagedHostEvidence) => { r.bundle.applicationRuntime!.execution!.pid++; },
+      (r: ManagedHostEvidence) => { r.appsDigest = '9'.repeat(64); },
+    ]) {
+      const changed = succeeding();
+      patch(changed);
+      const run = vi.fn(async (_request: ManagedHostRequest) => changed).mockResolvedValueOnce(succeeding());
+      await expect(observeSupersedingRuntime(run, plan, replacement)).rejects.toThrow();
+      expect(run.mock.calls.every(([request]) => request.operation === 'observe')).toBe(true);
+    }
+    const run = vi.fn(async () => succeeding());
+    await expect(observeSupersedingRuntime(run, plan, commit)).rejects.toThrow();
+    await expect(observeSupersedingRuntime(run, plan, 'main')).rejects.toThrow();
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it('reads the native CLI failure envelope after process warnings and omits eval source when a child gives no reason', () => {
     const stderr = '(node:123) Warning: experimental\n' + JSON.stringify({ ok: false, error: 'Wait for the recovery certificate' });
     expect(commandFailure(stderr, 'exit 1')).toBe('Wait for the recovery certificate');

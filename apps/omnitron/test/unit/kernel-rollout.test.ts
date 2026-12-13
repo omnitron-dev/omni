@@ -53,6 +53,10 @@ function fixture() {
       await switchRuntime();
     }),
     reconcileManagedRollout: vi.fn(async (): Promise<ManagedSelection> => 'candidate'),
+    observeSupersedingRuntime: vi.fn(async () => ({
+      commit: 'e'.repeat(40), artifact: 'd'.repeat(64), selectionRevision: 7, ownerId: 'new-owner',
+      backendPid: 101, ownerPid: 102, guardianPid: 103, appsDigest: 'c'.repeat(64),
+    })),
   };
   const authority = vi.fn<() => void>(() => {});
   const controllerOwner = vi.fn<() => string | null>(() => null);
@@ -62,6 +66,98 @@ function fixture() {
 }
 
 describe('durable managed fleet kernel controller', () => {
+  it('ends an unconfirmed operation only with a reviewed replacement and preserves its history', async () => {
+    const { service, observer, switchRuntime, driver } = fixture();
+    const plan = await ready(service, commit);
+    const replacement = 'e'.repeat(40);
+    switchRuntime.mockRejectedValueOnce(Error('lost reply'));
+    service.start(plan.id);
+    await vi.waitFor(() => expect(service.get(plan.id)?.state).toBe('uncertain'));
+    await expect(observer.plan(replacement)).rejects.toThrow(plan.id);
+    const first = observer.get()?.targets[0];
+    await expect(service.reconcileSuperseded(plan.id, replacement, async () => { throw Error('revoked'); })).rejects.toThrow(/revoked/);
+    expect(observer.get()?.state).toBe('uncertain');
+    const result = await service.reconcileSuperseded(plan.id, replacement, async () => {});
+    expect(result.state).toBe('failed');
+    expect(result.targets[0]).toMatchObject({ state: 'failed', candidate, previous, ownerId: first!.ownerId,
+      supersession: { commit: replacement, selectionRevision: 7, originalReason: first!.reason } });
+    expect(observer.get(plan.id)).toEqual(result);
+    expect(result.targets[1]?.state).toBe('ready');
+    expect(driver.reconcileManagedRollout).not.toHaveBeenCalled();
+    expect(switchRuntime).toHaveBeenCalledTimes(1);
+    expect((await ready(service, commit)).state).toBe('planned');
+    await expect(observer.reconcileSuperseded(plan.id, replacement, async () => {})).rejects.toThrow();
+    expect(service.get(plan.id)).toEqual(result);
+  });
+
+  it('commits only one of two replacement observations after the serving controller changes', async () => {
+    const { service, observer, store, switchRuntime, driver } = fixture();
+    const plan = await ready(service, commit, ['a']);
+    switchRuntime.mockRejectedValueOnce(Error('lost reply'));
+    service.start(plan.id);
+    await vi.waitFor(() => expect(service.get(plan.id)?.state).toBe('uncertain'));
+    const key = recordKey(plan.id);
+    const recorded = store.kvGetSync<{ writer: { token: string; started: number } }>(key)!;
+    recorded.writer.token = randomUUID();
+    recorded.writer.started = performance.timeOrigin - 1;
+    store.kvSetSync(key, recorded);
+    const commitChange = () => observer.reconcileSuperseded(plan.id, 'e'.repeat(40), async () => {});
+    const results = await Promise.allSettled([commitChange(), commitChange()]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(service.get(plan.id)?.targets[0]?.supersession?.commit).toBe('e'.repeat(40));
+    expect(driver.activateManagedRollout).toHaveBeenCalledOnce();
+    expect((await ready(observer, commit, ['a'])).state).toBe('planned');
+  });
+
+  it('requires an audit receipt and a current administrator for the full replacement observation', async () => {
+    const { service, switchRuntime, driver } = fixture();
+    const plan = await ready(service, commit, ['a']);
+    switchRuntime.mockRejectedValueOnce(Error('lost reply'));
+    service.start(plan.id);
+    await vi.waitFor(() => expect(service.get(plan.id)?.state).toBe('uncertain'));
+    const audit = { record: vi.fn(async () => {}) };
+    const auth = { validateSession: vi.fn(async () => ({ id: 'u', role: 'admin' })) };
+    const rpc = new NodeManagerRpcService({} as never, audit as never, undefined, auth as never);
+    rpc.setKernelRolloutService(service);
+    const context = { userId: 'u', roles: ['admin'], metadata: { sessionId: 'session' } } as never;
+    const reconcile = () => runWithAuth(context, () => rpc.reconcileSupersededKernelRollout({ id: plan.id, commit: 'e'.repeat(40) }));
+    audit.record.mockRejectedValueOnce(Error('audit unavailable'));
+    await expect(reconcile()).rejects.toThrow('audit unavailable');
+    expect(driver.observeSupersedingRuntime).not.toHaveBeenCalled();
+    const observe = driver.observeSupersedingRuntime.getMockImplementation()!;
+    driver.observeSupersedingRuntime.mockImplementationOnce(async () => {
+      auth.validateSession.mockResolvedValueOnce({ id: 'u', role: 'operator' });
+      return observe();
+    });
+    await expect(reconcile()).rejects.toThrow(/required role/);
+    expect(service.get(plan.id)?.state).toBe('uncertain');
+    expect((await reconcile()).state).toBe('failed');
+    expect(audit.record).toHaveBeenLastCalledWith(expect.objectContaining({
+      resourceId: plan.id, action: 'node.kernel.reconcile.superseded',
+    }), true);
+    expect(switchRuntime).toHaveBeenCalledOnce();
+  });
+
+  it('does not release an active writer, mismatched witness or changed registration', async () => {
+    const { service, driver, switchRuntime, nodes } = fixture();
+    const plan = await ready(service, commit, ['a']);
+    const gate = Promise.withResolvers<void>();
+    switchRuntime.mockImplementationOnce(() => gate.promise);
+    service.start(plan.id);
+    await vi.waitFor(() => expect(switchRuntime).toHaveBeenCalledOnce());
+    const observe = (sha = 'e'.repeat(40)) => service.reconcileSuperseded(plan.id, sha, async () => {});
+    await expect(observe()).rejects.toThrow();
+    expect(driver.observeSupersedingRuntime).not.toHaveBeenCalled();
+    gate.reject(Error('lost reply'));
+    await vi.waitFor(() => expect(service.get(plan.id)?.state).toBe('uncertain'));
+    await expect(observe('4'.repeat(40))).rejects.toThrow();
+    await expect(observe(commit)).rejects.toThrow();
+    nodes.nodeToDeployTarget.mockResolvedValueOnce({ host: 'different', label: 'a', expectedHostFingerprint: 'changed' });
+    await expect(observe()).rejects.toThrow();
+    expect(service.get(plan.id)?.state).toBe('uncertain');
+    await expect(service.plan(commit)).rejects.toThrow(plan.id);
+  });
+
   it('stores the redacted native refusal for CLI and Console after nested Node and SSH failures', async () => {
     const { service, observer, driver, switchRuntime, logger } = fixture();
     // Node puts the evaluated source and a caret before the error. The
@@ -413,7 +509,7 @@ describe('durable managed fleet kernel controller', () => {
     const auth = { validateSession: vi.fn(async () => ({ id: 'u', role: 'operator' })) };
     const rpc = new NodeManagerRpcService({} as never, audit as never, undefined, auth as never);
     rpc.setKernelRolloutService(service);
-    for (const method of ['listKernelBuilds','planKernelRollout','startKernelRollout','reconcileKernelRollout','inspectLegacyStageFence']) {
+    for (const method of ['listKernelBuilds','planKernelRollout','startKernelRollout','reconcileKernelRollout','reconcileSupersededKernelRollout','inspectLegacyStageFence']) {
       expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, method)?.roles).toEqual(['admin']);
     }
     expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, 'getKernelRollout')?.roles).toEqual(['admin','operator','viewer','service_role']);

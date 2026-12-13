@@ -460,6 +460,18 @@ export interface RegisteredStageRecoveryReceipt extends StageRecoveryReceipt, St
   record: NonNullable<LegacyStageFenceObservation['record']>;
 }
 
+/** A later confirmed installation cannot tell us how an older dispatch ended. */
+export interface KernelReplacement {
+  commit: string;
+  artifact: string;
+  selectionRevision: number;
+  backendPid: number;
+  ownerPid: number;
+  guardianPid: number;
+  ownerId: string;
+  appsDigest: string;
+}
+
 /** A transition of a sealed backend under its existing execution owner. */
 export interface KernelRolloutTarget {
   nodeId: string;
@@ -471,6 +483,7 @@ export interface KernelRolloutTarget {
   ownerPid: number | null;
   /** Reviewed attempts only. Absent on historical plans without cancellation authority. */
   backupOperations?: OperationReceipt[];
+  supersession?: KernelReplacement & { observedAt: string; originalReason: string | null };
   reason: string | null;
 }
 

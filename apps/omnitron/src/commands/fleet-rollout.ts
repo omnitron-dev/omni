@@ -12,7 +12,7 @@ type Request =
   | { kind: 'inspect-stage-fence'; node: string; inspector: string; recordId?: string }
   | { kind: 'plan'; commit: string; nodes: string[]; apply: boolean; wait?: boolean; stage?: boolean; requestId?: string }
   | { kind: 'apply'; id: string; wait?: boolean }
-  | { kind: 'reconcile'; id: string }
+  | { kind: 'reconcile'; id: string; supersededBy?: string }
   | { kind: 'status'; id: string | undefined; wait: boolean };
 
 function builds(entries: KernelCatalogEntry[]) {
@@ -117,7 +117,16 @@ export async function fleetRolloutCommand(request: Request): Promise<void> {
     } else if (request.kind === 'apply') {
       plan = await nodes.startKernelRollout({ id: request.id });
     } else if (request.kind === 'reconcile') {
-      plan = await nodes.reconcileKernelRollout({ id: request.id });
+      if (request.supersededBy === undefined) plan = await nodes.reconcileKernelRollout({ id: request.id });
+      else {
+        const commit = request.supersededBy;
+        if (!/^[a-f0-9]{40}$/.test(commit)) throw Error('Supply the full installed replacement commit');
+        plan = await nodes.reconcileSupersededKernelRollout({ id: request.id, commit });
+        const observed = plan?.targets.filter(t => t.supersession);
+        if (plan?.state !== 'failed' || observed?.length !== 1 || observed[0]!.state !== 'failed' ||
+            observed[0]!.supersession?.commit !== commit)
+          throw Error('Controller did not confirm the requested replacement');
+      }
     } else {
       plan = await nodes.getKernelRollout(request.id ? { id: request.id } : {});
     }
@@ -138,7 +147,8 @@ export async function fleetRolloutCommand(request: Request): Promise<void> {
       if (plan.state === 'running' || plan.state === 'planning') emitInfo(`Follow with omnitron fleet rollout status ${plan.id} --wait`);
       if (plan.state === 'uncertain') emitInfo(`Observe the recorded outcome without replaying activation with omnitron fleet rollout reconcile ${plan.id}`);
     }
-    if (['blocked', 'failed', 'uncertain'].includes(plan.state)) process.exitCode = 1;
+    if (['blocked', 'failed', 'uncertain'].includes(plan.state) &&
+        !(request.kind === 'reconcile' && request.supersededBy !== undefined)) process.exitCode = 1;
   } catch (error) {
     const message = (error as Error).message;
     if (operationId) {

@@ -1,11 +1,13 @@
 import { readFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import type { KernelReplacement } from '../shared/dto/nodes.js';
 import { commandFailure } from '../execution/command-failure.js';
 import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
 import { assertReviewableBackendActivity } from '../shared/backup-admission.js';
 import { compareExecutionIdentityEvidence, describeExecutionIdentityDrift, isExecutionIdentityEvidence, type ExecutionIdentityEvidence } from '../shared/execution-identity.js';
 import type { InstalledBundle, ManagedApplicationAccount } from './host-upgrade.js';
 import type { DeployTarget } from './remote-deployer.service.js';
-import { remoteNode } from './host-upgrade.js';
+import { assertResidentApplicationRuntime, remoteNode } from './host-upgrade.js';
 import { targetRuntime } from '../release/target-runtime.js';
 import { EXECUTION_INVENTORY } from '../orchestrator/execution-contract.js';
 import { assertBackendHandoffAdmission, type BackendHandoffAdmission } from '../daemon/backend-handoff-types.js';
@@ -54,6 +56,7 @@ export class ManagedRolloutFailure extends Error {
 
 export interface ManagedHostEvidence {
   identity?: ExecutionIdentityEvidence;
+  guardian?: { pid: number; artifact: string };
   bundle: InstalledBundle;
   current: string;
   ownerId: string;
@@ -181,6 +184,52 @@ export async function planManagedRollout(run: ManagedCall, commit: string): Prom
 }
 
 export type ManagedSelection = 'unchanged' | 'candidate' | 'rolled-back';
+
+// A switch and its one permitted rollback can advance the selection at most
+// twice. Neither a different PID nor a changed application digest establishes
+// a replacement. Require a later, distinct installation of all three roles.
+export function assertKernelReplacement(proof: KernelReplacement, plan: ManagedRolloutObservation, commit: string) {
+  const pids = [proof.backendPid, proof.ownerPid, proof.guardianPid];
+  if (!/^[a-f0-9]{40}$/.test(commit) || commit === plan.commit || proof.commit !== commit ||
+      ![proof.artifact, proof.appsDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) ||
+      proof.artifact === plan.previous || proof.artifact === plan.candidate ||
+      !Number.isSafeInteger(proof.selectionRevision) || proof.selectionRevision - plan.selectionRevision <= 2 ||
+      !Number.isSafeInteger(plan.selectionRevision) || plan.selectionRevision < 1 ||
+      typeof proof.ownerId !== 'string' || !/^[a-zA-Z0-9-]{1,128}$/.test(proof.ownerId) || proof.ownerId === plan.ownerId ||
+      new Set(pids).size !== 3 || pids.some(pid => !Number.isSafeInteger(pid) || pid <= 0 ||
+        pid === plan.backendPid || pid === plan.ownerPid))
+    throw Error('A later settled installation of the reviewed replacement was not established');
+}
+
+/** Explicit historical reconciliation only. Keep the normal switch and rollback
+ * checks strict. Both observations are made under the same remote deployment lease. */
+export async function observeSupersedingRuntime(run: ManagedCall, plan: ManagedRolloutObservation, commit: string): Promise<KernelReplacement> {
+  if (typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) || commit === plan.commit)
+    throw Error('Review the exact full commit of a different installed release');
+  const read = async () => {
+    const report = await run({ operation: 'observe' });
+    if (!report?.guardian || !Array.isArray(report.unhealthy) || report.unhealthy.length)
+      throw Error('Healthy applications and native guardian evidence are required');
+    const { bundle, guardian, current, ownerId, ownerPid, backendPid, selectionRevision, appsDigest, admission } = report;
+    const { managed, applicationRuntime } = bundle;
+    assertResidentApplicationRuntime(applicationRuntime);
+    assertBackendHandoffAdmission(admission);
+    const execution = applicationRuntime.execution!;
+    if (managed?.platform !== 'linux' || managed.backendArtifact !== current || managed.ownerArtifact !== current ||
+        guardian.artifact !== current || managed.backendPid !== backendPid || managed.ownerPid !== ownerPid ||
+        managed.ownerId !== ownerId || applicationRuntime.commit !== commit || execution.ownerId !== ownerId ||
+        execution.pid !== ownerPid || admission.backend.pid !== backendPid || admission.backend.controller.ownerId !== ownerId ||
+        admission.backend.controller.epoch !== execution.epoch || admission.backups.length)
+      throw Error('The active roles and admission do not confirm a single idle replacement');
+    const proof = { commit: bundle.commit, artifact: current, selectionRevision, backendPid, ownerPid,
+      guardianPid: guardian.pid, ownerId, appsDigest };
+    assertKernelReplacement(proof, plan, commit);
+    return { proof, admission, prior: report.priorSelection };
+  };
+  const first = await read();
+  if (!isDeepStrictEqual(first, await read())) throw Error('The observed installation changed during reconciliation');
+  return first.proof;
+}
 
 function observedState(report: ManagedHostEvidence | null, plan: ManagedRolloutObservation): ManagedSelection {
   if (!report) throw Error('No managed host evidence is available');

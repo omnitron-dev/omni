@@ -60,7 +60,7 @@ import { gunzipSync } from 'node:zlib';
 import { shellEscape } from '../shared/shell-escape.js';
 import { dataChannelRequest, fromDataChannel, sshCommandRequest } from '../execution/data-channel.js';
 import { commandFailure } from '../execution/command-failure.js';
-import { activateManagedTarget, managedApplicationCommand, managedHostCommand, planManagedRollout, reconcileManagedTarget, workingTreeConnectionProbe,
+import { activateManagedTarget, managedApplicationCommand, managedHostCommand, observeSupersedingRuntime, planManagedRollout, reconcileManagedTarget, workingTreeConnectionProbe,
   type ManagedHostEvidence, type ManagedHostRequest, type ManagedRolloutObservation, type ManagedSelection } from './managed-rollout.js';
 
 /** A node that could not be asked at all — the SSH call itself failed. */
@@ -1756,6 +1756,14 @@ export class RemoteDeployer {
     return this.underLease(target, 'managed kernel handoff', async () => {
       await this.checkManagedTarget(target);
       await activateManagedTarget(request => this.readManagedHost(target, request), plan, beforeDispatch);
+    });
+  }
+
+  async observeSupersedingRuntime(target: DeployTarget, plan: ManagedRolloutObservation, commit: string) {
+    this.assertManagedTarget(target);
+    return this.underLease(target, 'verify replacement of an uncertain kernel rollout', async () => {
+      await this.checkManagedTarget(target);
+      return observeSupersedingRuntime(request => this.readManagedHost(target, request), plan, commit);
     });
   }
 

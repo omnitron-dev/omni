@@ -147,11 +147,14 @@ test('activation and reconciliation delegate exactly once; local check cannot im
   const apply = ['apply', id, '--release', '1.0.0'];
   await runUpdate(apply, options);
   await runUpdate(['reconcile', id], options);
+  await runUpdate(['reconcile', id, '--superseded-by', commit], options);
+  await assert.rejects(runUpdate(['reconcile', id, '--superseded-by', 'main'], options), /installed replacement commit/);
   await runUpdate(['local-check', '/private/runtime/packages/0/dist'], options);
   assert.deepEqual(calls, [
     ['--json', 'fleet', 'rollout', 'status', id],
     ['--json', 'fleet', 'rollout', 'apply', id, '--wait'],
     ['--json', 'fleet', 'rollout', 'reconcile', id],
+    ['--json', 'fleet', 'rollout', 'reconcile', id, '--superseded-by', commit],
     ['/private/runtime/packages/0/dist/cli/omnitron.js', '--json', 'backend', 'upgrade', '/private/runtime/packages/0/dist', '--check'],
   ]);
   await assert.rejects(runUpdate(['apply', '--apply'], options));

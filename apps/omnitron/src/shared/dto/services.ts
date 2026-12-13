@@ -791,6 +791,7 @@ export interface IOmnitronNodesService {
   startKernelRollout(data: { id: string }): Promise<import('./nodes.js').KernelRollout>;
   getKernelRollout(data?: { id?: string }): Promise<import('./nodes.js').KernelRollout | null>;
   reconcileKernelRollout(data: { id: string }): Promise<import('./nodes.js').KernelRollout>;
+  reconcileSupersededKernelRollout(data: { id: string; commit: string }): Promise<import('./nodes.js').KernelRollout>;
   listNodes(): INodeWithStatus[];
   getNode(data: { id: string }): INodeWithStatus | null;
   addNode(data: AddNodeInput): Promise<INode>;

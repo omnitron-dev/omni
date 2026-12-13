@@ -1156,9 +1156,10 @@ rollout.command('apply <id>')
   });
 rollout.command('reconcile <id>')
   .description('Observe an uncertain backend rollout without replaying activation or rolling it back')
-  .structuredAction(async (id: string) => {
+  .option('--superseded-by <commit>', 'Verify a later installation of all three roles and close the old batch as unconfirmed')
+  .structuredAction(async (id: string, options: { supersededBy?: string }) => {
     const { fleetRolloutCommand } = await import('../commands/fleet-rollout.js');
-    await fleetRolloutCommand({ kind: 'reconcile', id });
+    await fleetRolloutCommand({ kind: 'reconcile', id, ...(options.supersededBy !== undefined && { supersededBy: options.supersededBy }) });
   });
 rollout.command('status [id]')
   .description('Show a rollout or the most recent plan')

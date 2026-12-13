@@ -193,9 +193,12 @@ async function runUpdate(operation, target, values, options) {
       const release = await published(values.release);
       if (plan.commit !== release.commit) throw Error('The plan and published release select different commits');
     }
+    if (values.supersededBy !== undefined && !/^[a-f0-9]{40}$/.test(values.supersededBy))
+      throw new UserError('Supply the full installed replacement commit');
     const argv = operation.startsWith('local-')
       ? ['backend', 'upgrade', candidate, ...(operation === 'local-check' ? ['--check'] : [])]
-      : ['fleet', 'rollout', operation, ...(target ? [target] : []), ...(['apply', 'status'].includes(operation) ? ['--wait'] : [])];
+      : ['fleet', 'rollout', operation, ...(target ? [target] : []), ...(['apply', 'status'].includes(operation) ? ['--wait'] : []),
+        ...(values.supersededBy !== undefined ? ['--superseded-by', values.supersededBy] : [])];
     const result = await call(argv);
     return result;
   };
@@ -276,6 +279,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .option('--managed-registry', 'Read publication evidence through the controller registry reader')
     .action((id, values) => runUpdate('apply', id, values, options));
   operation('reconcile <plan-id>', 'Reconcile a fleet rollout after an interrupted or unknown result')
+    .option('--superseded-by <commit>', 'Verify a later three-role installation and record the old dispatch as unconfirmed')
     .action((id, values) => runUpdate('reconcile', id, values, options));
   operation('status [plan-id]', 'Inspect fleet rollout state and receipts')
     .action((id, values) => runUpdate('status', id, values, options));

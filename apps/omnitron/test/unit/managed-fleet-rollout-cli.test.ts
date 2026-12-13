@@ -3,7 +3,7 @@ import { fleetRolloutCommand } from '../../src/commands/fleet-rollout.js';
 
 const rpc = vi.hoisted(() => ({
   listNodes: vi.fn(), planKernelRollout: vi.fn(), startKernelRollout: vi.fn(), getKernelRollout: vi.fn(), reconcileKernelRollout: vi.fn(),
-  inspectLegacyStageFence: vi.fn(), recoverLegacyStageFence: vi.fn(),
+  inspectLegacyStageFence: vi.fn(), recoverLegacyStageFence: vi.fn(), reconcileSupersededKernelRollout: vi.fn(),
 }));
 const output = vi.hoisted(() => ({ emitJson: vi.fn(() => true), emitInfo: vi.fn(), emitError: vi.fn() }));
 vi.mock('../../src/commands/output.js', () => output);
@@ -100,6 +100,22 @@ it('finishes one combined submission with the confirmed terminal receipt', async
   await fleetRolloutCommand({ kind: 'plan', commit, requestId: id, nodes: [], apply: true, wait: true });
   expect(rpc.startKernelRollout.mock.calls).toEqual([[{ id }]]);
   expect(output.emitJson).toHaveBeenCalledWith({ ...plan, state: 'succeeded' });
+});
+
+it('accepts only a replacement receipt for the exact commit and never falls back to activation or ordinary reconciliation', async () => {
+  const replacement = 'b'.repeat(40);
+  const receipt = { ...plan, state: 'failed', targets: [{ state: 'failed', supersession: { commit: replacement } }] };
+  rpc.reconcileSupersededKernelRollout.mockResolvedValue(receipt);
+  await fleetRolloutCommand({ kind: 'reconcile', id, supersededBy: replacement });
+  expect(rpc.reconcileSupersededKernelRollout.mock.calls).toEqual([[{ id, commit: replacement }]]);
+  expect(output.emitJson).toHaveBeenLastCalledWith(receipt);
+  expect(process.exitCode).toBe(0);
+  await fleetRolloutCommand({ kind: 'reconcile', id, supersededBy: commit });
+  expect(output.emitError).toHaveBeenCalledWith(expect.stringContaining('requested replacement'), { rolloutId: id });
+  await fleetRolloutCommand({ kind: 'reconcile', id, supersededBy: 'main' });
+  expect(rpc.reconcileSupersededKernelRollout).toHaveBeenCalledTimes(2);
+  expect(rpc.startKernelRollout).not.toHaveBeenCalled();
+  expect(rpc.reconcileKernelRollout).not.toHaveBeenCalled();
 });
 
 it('reconciles without submitting or replaying a handoff', async () => {

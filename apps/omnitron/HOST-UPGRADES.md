@@ -399,6 +399,32 @@ CLI and Console preserve that per-target result. Reconciliation observes outcome
 without replaying activation or restoring application data. An unprovable result
 remains uncertain and blocks a new rollout.
 
+### A different installation replaced a lost handoff
+
+First use ordinary reconciliation. If a separate maintenance operation later
+replaced all three roles, review the currently installed full commit and the
+old operation ID. Run the following from the controller.
+
+```sh
+omnitron remote status NODE
+pnpm exec xec update status ID
+pnpm exec xec update reconcile ID --superseded-by INSTALLED_COMMIT
+```
+
+The equivalent CLI command is `omnitron fleet rollout reconcile ID
+--superseded-by INSTALLED_COMMIT`. Supply the 40-character commit serving now.
+The old writer must have stopped. The registered node must show a new owner,
+a distinct artifact and a selection revision beyond both the original switch
+and its possible rollback. Two observations under the same deployment lease
+must agree on the roles, application inventory and backend admission. A changed
+endpoint, ongoing backup or unhealthy service blocks completion.
+
+The old batch ends as `failed`. Its target retains the original reason and
+the replacement evidence in `supersession`. A successful command confirms this
+recording only. The original outcome remains unknown. No remaining target
+starts and no runtime changes. After an interrupted reply inspect the same ID.
+Prepare a fresh plan for the next published version.
+
 Activation proceeds sequentially and verifies readiness and ownership between
 nodes. Business acceptance, such as a new committed replication watermark or a
 public transaction, remains an external gate. Use a separate one-node plan before

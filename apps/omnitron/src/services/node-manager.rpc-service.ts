@@ -589,6 +589,16 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return this.kernel().reconcile(data.id);
   }
 
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async reconcileSupersededKernelRollout(data: { id: string; commit: string }): Promise<KernelRollout> {
+    await this.authorizeKernel('reconcile.superseded', data.id);
+    const actor = (await this.revalidateKernelPrincipal()).context.userId;
+    return this.kernel().reconcileSuperseded(data.id, data.commit, async () => {
+      if ((await this.revalidateKernelPrincipal()).context.userId !== actor)
+        throw Error('The reviewing administrator changed during reconciliation');
+    });
+  }
+
   setUpgradeService(service: import('./node-upgrade.service.js').NodeUpgradeService | null): void {
     this.upgrades = service;
   }

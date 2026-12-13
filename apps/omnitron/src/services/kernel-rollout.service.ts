@@ -6,12 +6,12 @@ import type { KernelRollout, KernelRolloutTarget, LegacyStageFenceObservation, S
 import { readNativeFence } from './legacy-stage-fence.js';
 import type { DeployTarget, RemoteDeployer } from './remote-deployer.service.js';
 import { describeFailure } from './audit.service.js';
-import { ManagedRolloutFailure, pinnedRolloutEndpoint, type ManagedRolloutObservation, type ManagedSelection } from './managed-rollout.js';
+import { assertKernelReplacement, ManagedRolloutFailure, pinnedRolloutEndpoint, type ManagedRolloutObservation, type ManagedSelection } from './managed-rollout.js';
 import { assertBackendHandoffAdmission } from '../daemon/backend-handoff-types.js';
 
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvUpdateSync' | 'kvInsertOnceSync'>;
 type Revalidate = () => Promise<void>;
-type Driver = Pick<RemoteDeployer, 'inspectManagedRollout'> & {
+type Driver = Pick<RemoteDeployer, 'inspectManagedRollout' | 'observeSupersedingRuntime'> & {
   activateManagedRollout(target: DeployTarget, preflight: ManagedRolloutObservation, beforeDispatch: () => Promise<void>): Promise<void>;
   reconcileManagedRollout(target: DeployTarget, preflight: ManagedRolloutObservation, options: { detailed: true }): Promise<ManagedSelection>;
 };
@@ -122,6 +122,13 @@ export class KernelRolloutService {
           rollout.targets.some((node, i) => {
             if (!node || typeof node.nodeId !== 'string' || !['pending','ready','blocked','current','running','succeeded','failed','rolled-back','uncertain'].includes(node.state)) return true;
             const pin = observations[i];
+            if (node.supersession !== undefined) {
+              const proof = node.supersession;
+              if (!proof || !pin || rollout.state !== 'failed' || node.state !== 'failed' || writer ||
+                  !Number.isFinite(Date.parse(proof.observedAt)) ||
+                  (proof.originalReason !== null && typeof proof.originalReason !== 'string')) return true;
+              try { assertKernelReplacement(proof, pin.preflight, proof.commit); } catch { return true; }
+            }
             if (node.state === 'pending') return pin !== null || rollout.state !== 'planning';
             if (node.state === 'blocked') return pin !== null || !['planning','blocked'].includes(rollout.state);
             return !pin || typeof pin.endpoint !== 'string' || !validObservation(pin.preflight, rollout.commit, false) ||
@@ -353,6 +360,47 @@ export class KernelRolloutService {
       }
     }
     this.updateRunning(id, run => { run.state = 'succeeded'; run.reason = null; });
+  }
+
+  /** Never infer that an old switch completed from an unrelated later install.
+   * Record the observed successor, preserve the unconfirmed dispatch and stop
+   * the batch. A separate plan is required for every subsequent change. */
+  async reconcileSuperseded(id: string, commit: string, revalidate: Revalidate): Promise<KernelRollout> {
+    this.assertController();
+    const record = this.read(id);
+    const active = checkIndex(this.store.kvGetSync<Index>(INDEX, { strict: true }))?.active;
+    if (!record || active !== id || record.rollout.state !== 'uncertain' || !record.writer ||
+        this.mayStillRun(id, record.writer) || !hash(commit, 40) || record.rollout.commit === commit)
+      throw Error('Review a different installed commit for the active uncertain rollout after its writer exits');
+    const pending = record.rollout.targets.filter(t => t.state === 'running' || t.state === 'uncertain');
+    if (pending.length !== 1 || pending[0]!.state !== 'uncertain') throw Error('Expected one unconfirmed handoff');
+    const i = record.rollout.targets.indexOf(pending[0]!);
+    const { nodeId } = pending[0]!, pin = record.observations[i]!;
+    const registered = async () => {
+      this.assertRemoteOwner(pin.preflight.ownerId);
+      if (!this.nodes.listNodes().some(n => n.id === nodeId && !n.isLocal))
+        throw Error('The original remote recipient is unavailable');
+      return this.connection(nodeId, pin.endpoint);
+    };
+    const proof = await this.driver.observeSupersedingRuntime(await registered(), pin.preflight, commit);
+    assertKernelReplacement(proof, pin.preflight, commit);
+    await registered();
+    await revalidate();
+    this.assertController();
+    this.assertRemoteOwner(proof.ownerId);
+    return this.change(id, (current, index) => {
+      if (index.active !== id || current.revision !== record.revision || current.rollout.state !== 'uncertain' ||
+          !current.writer || this.mayStillRun(id, current.writer))
+        throw Error('Rollout changed while its replacement was being observed');
+      const target = current.rollout.targets[i]!;
+      target.supersession = { ...proof, observedAt: now(), originalReason: target.reason };
+      target.state = 'failed';
+      target.reason = 'Original handoff unconfirmed. Replaced by ' + proof.commit + ' at selection ' + proof.selectionRevision + '.';
+      current.rollout.state = 'failed';
+      current.rollout.reason = 'Superseded. No remaining targets were started. Create a new plan.';
+      current.writer = null;
+      index.active = null;
+    }).rollout;
   }
 
   async reconcile(id: string): Promise<KernelRollout> {

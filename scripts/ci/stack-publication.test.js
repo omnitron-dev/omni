@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { releaseCommand } from '@xec-sh/ops/release';
-import { publishTag, runningRelease, stackOperation, stackProfile } from '../../.xec/release/stack.js';
+import { publishTag, recoveryRequest, runningRelease, stackOperation, stackProfile } from '../../.xec/release/stack.js';
 
 async function fixture(t) {
   const repository = await mkdtemp(join(tmpdir(), 'stack-git-'));
@@ -44,6 +44,33 @@ async function fixture(t) {
   return { git, receipt, config, plan, prepared, serving, service, starts,
     invoke: (action, options, run) => stackOperation(service, config, scope.release, action, options, run) };
 }
+
+test('shipping rejects a mismatched intake before writing the release tag', async t => {
+  const { receipt, prepared, invoke } = await fixture(t);
+  const publication = { fileTransferId: 'other', digest: receipt.digest };
+  await assert.rejects(invoke('finish', { expected: { receipt, publication } }), /issuer intake/);
+  await assert.rejects(invoke('published'), /not published/);
+  publication.fileTransferId = prepared.fileTransferId;
+  assert.equal((await invoke('finish', { expected: { receipt, publication } })).publication.published, true);
+});
+
+test('recovery planning binds the serving and published releases and rejects a production QA target', async t => {
+  const { receipt, config } = await fixture(t);
+  const candidate = { ...receipt, role: 'candidate', storeRoot: '/verified/releases', sourceRoot: '/verified/source' };
+  const incumbent = { ...candidate, release: 'sample-0', manifestSha256: '1'.repeat(64) };
+  const recovery = { ...candidate, role: 'return', release: 'sample-2', manifestSha256: '3'.repeat(64) };
+  const current = { launchConfirmation: { nodeId: config.nodeId },
+    selectedRelease: { id: incumbent.release, manifestSha256: incumbent.manifestSha256 } };
+  const plan = qa => recoveryRequest(config, receipt, current, { incumbent, candidate, recovery }, '4'.repeat(40), qa);
+  const request = plan('qa');
+  assert.equal(request.recoveryRelease, recovery.release);
+  assert.equal(request.issued.candidate.manifestSha256, receipt.manifestSha256);
+  assert.deepEqual(Object.keys(request.issued.recovery).sort(), ['manifestSha256', 'sourceRoot', 'storeRoot']);
+  assert.throws(() => plan('local'), /isolated/);
+  assert.throws(() => plan(config.nodeId), /isolated/);
+  current.selectedRelease.id = recovery.release;
+  assert.throws(() => plan('qa'), /receipts/);
+});
 
 test('real Git publication, lost push reply, second checkout read and native reviewed activation', async t => {
   const { config, git, receipt, invoke, starts, plan, service } = await fixture(t);

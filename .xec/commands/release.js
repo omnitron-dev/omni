@@ -65,10 +65,19 @@ function publicationError(error) {
 }
 
 async function runRelease(version, operation, values, root = defaultRoot) {
+  const intake = [values.issuer, values.out, values.destination];
+  if (intake.some(value => value !== undefined) && (!values.profile || operation !== 'ship'))
+    throw Error('Issuer intake requires a stack profile and --ship');
   if (values.profile !== undefined) {
-    if (!['plan', 'finish', 'published'].includes(operation) || values.registry || values.managedRegistry ||
+    if (!['plan', 'finish', 'published', 'ship'].includes(operation) || values.registry || values.managedRegistry ||
         values.previous || values.pushSource || values.fromQualified || process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined)
-      throw Error('Stack profiles accept only --dry-run, --finish or --published');
+      throw Error('Stack profiles accept only --dry-run, --ship, --finish or --published');
+    if (operation === 'ship') {
+      if (!version || !intake.every(Boolean)) throw Error('Supply a release ID, --issuer, --out and --destination for application shipping');
+      const { collectCommand } = await import('../release/intake.js');
+      const expected = await collectCommand(values.profile, ...intake, version);
+      return runStackProfile(values.profile, version, 'finish', { expected });
+    }
     return runStackProfile(values.profile, version, operation, values);
   }
   const registry = releaseRegistry(values.registry ?? policy.publication.registry);
@@ -237,7 +246,7 @@ export function command(program, options = {}) {
   const operations = [
     ['--list', 'List public workspaces in dependency order', 'list'],
     ['--dry-run', 'Print the release plan without preparation or publication (default)', 'plan'],
-    ['--ship', 'Commit versions, push source, prepare on GitHub, require CI and publish the verified batch', 'ship'],
+    ['--ship', 'Build and publish with GitHub and the registry, or deliver and tag a reviewed stack build', 'ship'],
     ['--prepare', 'Commit versions, build and verify archives, then create a local tag', 'prepare'],
     ['--prepare-source', 'Commit package versions for preparation on an independent builder', 'prepareSource'],
     ['--receive <run-id>', 'Verify accepted archives from the GitHub npm preparation run and tag locally', 'receive'],
@@ -264,11 +273,15 @@ export function command(program, options = {}) {
     .option('--registry <url>', 'Private Omnitron registry or an isolated loopback test registry')
     .option('--managed-registry', 'Use the controller reader for preparation and publisher only for publication')
     .option('--profile <file>', 'Publish a verified application build to its registered project Git remote')
+    .option('--issuer <file>', 'Reviewed application intake request for --ship')
+    .option('--out <file>', 'Retain the application issuer receipt used for recovery planning')
+    .option('--destination <path>', 'Stage a qualified build through Files in the serving node’s releases directory')
     .addHelpText('after', `
 Prepare accepted npm bytes: xec release VERSION --prepare
 Publish accepted bytes: xec release VERSION --finish
 Complete publisher workflow: xec release VERSION --ship --managed-registry
-Publish a private stack: xec release RELEASE_ID --profile FILE --finish
+Ship a private stack: xec release RELEASE_ID --profile FILE --ship --issuer INPUT --out RECEIPT --destination PATH
+Publish an already prepared stack: xec release RELEASE_ID --profile FILE --finish
 Qualify runtime activation: xec release VERSION --qualify --previous COMMIT --push-source
 Publication never repeats the build or tests. Archives and receipts are retained
 under .release-artifacts/. An interrupted publication resumes from the same commit.

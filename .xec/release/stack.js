@@ -2,6 +2,8 @@ import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { getExecutionSignal } from '@xec-sh/core';
+import { saveEvidence } from '../evidence.js';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -135,6 +137,52 @@ export function runningRelease(stack, publication, nodeId) {
   return { confirmed, healthy, total: apps.length, apps };
 }
 
+export function recoveryRequest(profile, publication, current, stores, probeCommit, qaNodeId) {
+  const { project, stack, nodeId } = profile;
+  const { incumbent, candidate, recovery } = stores;
+  if (!name(qaNodeId) || ['local', nodeId].includes(qaNodeId) || !sha(probeCommit)) throw Error('Select an isolated QA node and exact probe');
+  if (current.launchConfirmation?.nodeId !== nodeId || current.selectedRelease?.id !== incumbent?.release ||
+      current.selectedRelease?.manifestSha256 !== incumbent?.manifestSha256 || candidate?.role !== 'candidate' ||
+      candidate.release !== publication.release || candidate.manifestSha256 !== publication.manifestSha256 ||
+      candidate.commit !== publication.commit || candidate.declarationsSha256 !== publication.declarationsSha256 ||
+      recovery?.role !== 'return' || new Set([candidate.release, incumbent.release, recovery.release]).size !== 3)
+    throw Error('Issuer receipts do not match the selected, published and return releases');
+  const issued = {};
+  for (const [key, entry] of Object.entries({ incumbent, candidate, recovery })) {
+    const { storeRoot, sourceRoot, manifestSha256 } = entry;
+    if (!name(entry.release) || !sha(entry.commit) || !isAbsolute(storeRoot) || !isAbsolute(sourceRoot) || !digest(manifestSha256))
+      throw Error('Incomplete issuer receipt for ' + key);
+    issued[key] = { storeRoot, sourceRoot, manifestSha256 };
+  }
+  return { project, stack, release: candidate.release, recoveryRelease: recovery.release, probeCommit, qaNodeId, issued };
+}
+
+export async function planStackRecovery(file, options) {
+  const read = async filename => JSON.parse(await readFile(filename, 'utf8'));
+  const [profile, incumbent, candidate, recovery] = await Promise.all(
+    [file, options.incumbent, options.candidate, options.recovery].map(read));
+  stackProfile(profile);
+  const { createDaemonClient } = await import('../../apps/omnitron/dist/daemon/daemon-client.js');
+  const client = createDaemonClient(undefined, 300000);
+  try {
+    const service = await client.service('OmnitronProject');
+    const { publication, deployments } = await stackOperation(service, profile, candidate.release, 'published');
+    const current = await service.getStack({ project: profile.project, stack: profile.stack });
+    const request = recoveryRequest(profile, publication, current, { incumbent, candidate, recovery }, options.probe, options.qaNode);
+    const definition = await service.planRecoveryQualification(request);
+    if (definition.steps?.length !== 1 || definition.steps[0].nodeId !== request.qaNodeId || definition.steps[0].retries !== 0 ||
+        definition.steps[0].name !== 'qualify-recovery' || !/^recovery-qualification-[a-f0-9]{64}$/.test(definition.name))
+      throw Error('Unexpected qualification definition');
+    await withKernelFileLock(options.out + '.lock', async () => {
+      const prior = await read(options.out).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (prior === undefined) await saveEvidence(options.out, definition);
+      else if (JSON.stringify(prior) !== JSON.stringify(definition)) throw Error('Existing qualification definition differs');
+    });
+    console.log(JSON.stringify({ state: 'planned', name: definition.name, node: request.qaNodeId, release: candidate.release,
+      recovery: recovery.release, probe: request.probeCommit, definition: options.out, deployments }, null, 2));
+  } finally { await client.disconnect(); }
+}
+
 export async function stackOperation(service, config, release, operation, options = {}, run = releaseCommand) {
   const profile = stackProfile(config);
   const { project, stack, nodeId } = profile;
@@ -144,6 +192,11 @@ export async function stackOperation(service, config, release, operation, option
   const recovery = recoveryInput(options);
   if (review !== undefined && (!update || !digest(review))) throw Error('Invalid deployment review digest');
   const { receipt, evidence } = await verifiedPreparation(service, profile, release);
+  if (options.expected && (receipt.digest !== options.expected.publication.digest ||
+      evidence.transfer !== options.expected.publication.fileTransferId ||
+      receipt.commit !== options.expected.receipt.commit || receipt.manifestSha256 !== options.expected.receipt.manifestSha256 ||
+      receipt.declarationsSha256 !== options.expected.receipt.declarationsSha256))
+    throw Error('Prepared release does not match the reviewed issuer intake');
   const publication = await publishTag(profile, receipt, update ? 'published' : operation, run);
   const url = new URL('/projects/' + project + '/deployments', profile.console);
   url.searchParams.set('stack', stack);

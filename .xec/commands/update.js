@@ -6,7 +6,7 @@ import { qualifiedRuntimes } from '../qualification.mjs';
 import { githubQualification } from '../github-qualification.mjs';
 import policy from '../release-policy.mjs';
 import { publishedPlatform } from '../release/published.js';
-import { runStackProfile } from '../release/stack.js';
+import { planStackRecovery, runStackProfile } from '../release/stack.js';
 import { retainNativeRuntime } from '../native-delivery.mjs';
 import { withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
@@ -189,6 +189,15 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .description(description).allowExcessArguments(false)
     .option('--cli <executable>', 'Controller CLI for fleet operations or local status/recovery');
   const collect = (value, previous = []) => [...previous, value];
+  update.command('plan-recovery <profile>').description('Prepare a native QA definition from three issuer receipts without starting a run')
+    .allowExcessArguments(false)
+    .requiredOption('--incumbent <file>', 'Serving release issuer receipt')
+    .requiredOption('--candidate <file>', 'Published candidate issuer receipt')
+    .requiredOption('--recovery <file>', 'Compatible return issuer receipt')
+    .requiredOption('--probe <sha>', 'Full application probe revision')
+    .requiredOption('--qa-node <id>', 'Enrolled isolated QA node')
+    .requiredOption('--out <file>', 'Save the definition in a private directory')
+    .action((profile, options) => planStackRecovery(profile, options));
   update.command('stack <profile> <release>').description('Review a published stack replacement or continue its exact reviewed operation')
     .allowExcessArguments(false)
     .option('--recovery-release <id>', 'Qualified return release preserving new writes')

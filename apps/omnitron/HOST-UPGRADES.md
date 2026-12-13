@@ -19,9 +19,57 @@ other Git remotes. The project already owns its remote transport settings.
 }
 ```
 
-Use the immutable ID from the build. After a successful Files transfer and
-prepare-release, the command discovers the matching receipt, rechecks it on
-the registered node and requires every producer check to have passed.
+### Ship from a reviewed build
+
+Use the immutable ID printed by the successful build Pipeline. The application
+publisher collects the verified files, transfers them through Omnitron Files,
+prepares the recipient and publishes the tag on the configured Git remote.
+Serving applications keep running during these steps.
+
+```sh
+pnpm exec xec release ID --profile PROFILE.json --ship --issuer INPUT.json \
+  --out CANDIDATE.json --destination var/lib/runtime/.omnitron/releases
+```
+
+The destination is relative to the recipient's Files system root. Use the
+registered runtime account's own releases directory. The request names a
+specific reviewed run and two clean, physical directories on the controller.
+For a producer that writes directly to a private release store, use this shape.
+
+```json
+{
+  "role": "candidate",
+  "runId": "pipeline-run-id",
+  "pipelineId": "pipeline-definition-id",
+  "revision": "64-character-reviewed-definition-digest",
+  "step": "build",
+  "commit": "40-character-project-commit",
+  "sdk": "40-character-sdk-commit",
+  "sourceRoot": "/srv/builds/sample/source",
+  "store": "/srv/builds/sample/releases",
+  "issuer": { "kind": "store" }
+}
+```
+
+The named step emits one JSON line with `phase` equal to `qualified`, the
+same `role`, `releaseId`, SHA-256 values `manifest` and `declarations` and
+integer counts `apps`, `gates` and `statics`. Place the release under
+`store/qualified-ID/ID`, including producer logs. Place the declarations at
+`store/qualified-ID/.remote-sources/SHA256.json`. The store must be private
+to the operator. Intake verifies the manifest, declaration, logs, source and
+SDK, then asks Omnitron to verify the artifacts.
+
+On macOS, a dedicated Lima producer can supply the files directly. The
+operator's trusted `issuer` object uses `kind: "lima"`, the absolute `cli`
+and `home`, `instance`, guest `mount`, filesystem `uuid` and `releases`
+directory, physical host `exchange`, its `volumeId`, `backing` volume and
+`markerSha256` for the shared STORE.json. The source and store must both
+reside on the exchange. Keep this configuration outside the application tree.
+
+If a reply is lost, repeat the same command with the same files. The private
+journal looks up the original transfer and preparation by identity. If the
+outcome cannot be proved, inspect Files or Deployments before intervening.
+For an already prepared release the shorter path starts at verification.
 
 ```sh
 pnpm exec xec release ID --profile PROFILE.json --dry-run
@@ -37,7 +85,26 @@ requires the current local and remote branch tips to match. A lost reply can
 be resolved by repeating the same finish command. Conflicting tags stop it.
 No application code, private settings or package contents go to a second host.
 
-For schema changes include `--recovery-release RETURN_ID --recovery-run RUN_ID
+### Qualify migration recovery
+
+For schema changes, retain the previous issuer receipt as SERVING.json.
+Prepare the compatible return build using its own request with role `return`.
+Generate the single-step manual qualification definition in a private directory.
+
+```sh
+pnpm exec xec release-intake PROFILE.json RETURN-INPUT.json \
+  --out RETURN.json --destination var/lib/runtime/.omnitron/releases
+pnpm exec xec update plan-recovery PROFILE.json --incumbent SERVING.json \
+  --candidate CANDIDATE.json --recovery RETURN.json --probe FULL_SHA \
+  --qa-node ISOLATED_NODE --out PRIVATE/qualification.json
+```
+
+Planning reads the issued stores and can run while Files is transferring the
+return package. The command leaves QA access and execution unchanged. Review
+and run the resulting definition through Omnitron Pipelines on the enrolled
+isolated node. Use the UUID of its successful run.
+
+Include `--recovery-release RETURN_ID --recovery-run RUN_ID
 --recovery-probe FULL_SHA` on both update commands. The first call verifies the
 release and returns the stop, rollback and review digest. Review the impact
 before the second call. The daemon owns the operation and its checkpoints.

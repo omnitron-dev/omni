@@ -11,7 +11,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { DEFAULT_DAEMON_CONFIG, DEFAULT_ECOSYSTEM } from '../../src/config/defaults.js';
 import type { BackendArtifact } from '../../src/daemon/backend-candidate.js';
 import type { ManagedRuntime } from '../../src/daemon/managed-runtime.js';
-import type { BackendBootRecord } from '../../src/daemon/backend-handoff-types.js';
+import { backendConfigurationDigest, type BackendBootRecord } from '../../src/daemon/backend-handoff-types.js';
 import type { ExecutionSnapshot } from '../../src/daemon/execution-host.js';
 import { BackendRecoveryJournal } from '../../src/daemon/backend-recovery-journal.js';
 import type { BackendRecoveryRecord } from '../../src/daemon/backend-recovery-journal.js';
@@ -20,7 +20,7 @@ import { RuntimeInstallation } from '../../src/daemon/runtime-installation.js';
 import { ExecutionJournal, writePrivateRecord } from '../../src/daemon/execution-journal.js';
 import { ProjectRegistry } from '../../src/project/registry.js';
 import { supervisorTransitionIntentDigest, type SupervisorTransition } from '../../src/daemon/supervisor-transition.js';
-import { prepareReviewedBackendRecovery, checkReviewedBackendRecovery, inspectHeldBackendRecovery, acceptColdBackendRecovery, recoverReviewedBackend } from '../../src/daemon/reviewed-backend-recovery.js';
+import { prepareCertifiedRollback, inspectCandidateRollback, rollbackCertifiedCandidate, prepareReviewedBackendRecovery, checkReviewedBackendRecovery, inspectHeldBackendRecovery, acceptColdBackendRecovery, recoverReviewedBackend } from '../../src/daemon/reviewed-backend-recovery.js';
 
 const fake = vi.hoisted(() => ({ config: undefined as ManagedRuntime | undefined, artifact: undefined as BackendArtifact | undefined,
   snapshot: vi.fn(), prepare: vi.fn(), cancel: vi.fn(), launch: vi.fn(), daemon: vi.fn(), proof: vi.fn(), candidate: vi.fn(),
@@ -80,7 +80,7 @@ afterEach(async () => {
 });
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-async function fixture() {
+async function failedActivation() {
   const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'reviewed-backend-'))); roots.push(home);
   const directory = path.join(home, 'execution'); await fs.mkdir(directory, { mode: 0o700 });
   await fs.writeFile(path.join(directory, 'owner.pid'), String(process.pid));
@@ -133,6 +133,86 @@ async function fixture() {
   const certified = { ...boot, state: certifiedState, controller, runtimeHash: runtime, registryDigest };
   const recovery = new BackendRecoveryJournal(directory); recovery.publish(certified); recovery.invalidate('Failed candidate startup'); await recovery.close();
   await instance.exclusive(async () => { instance.beginActivation('1'.repeat(64), runtime, checkpoint); });
+  return { home, directory, instance, database, boot, checkpoint, handoff, owner, registryDigest, runtime, build, entry,
+    inventory, changeInventory: () => { inventory = '9'.repeat(64); } };
+}
+
+async function publishedCandidate() {
+  const f = await failedActivation();
+  const { boot, registryDigest, instance, directory, checkpoint } = f;
+  boot.configuration = { registryDigest, sha256: backendConfigurationDigest(boot, registryDigest) };
+  await writePrivateRecord(checkpoint, boot);
+  const runtimeHash = instance.activation()!.candidate;
+  const { ticket, ...state } = boot.state;
+  const candidate: BackendRecoveryRecord = { ...boot, previousPid: 999997,
+    previousEntry: path.join(instance.releasePath(runtimeHash), 'packages/0/dist/daemon/daemon-entry.js'),
+    state: { ...state, executionInventory: '2'.repeat(64) }, controller: ticket.to, runtimeHash, registryDigest };
+  const journal = new BackendRecoveryJournal(directory);
+  try { journal.publish(candidate); } finally { await journal.close(); }
+  return { ...f, candidate };
+}
+
+it('submits a separate recovery input only for the reviewed live inventory and leaves original evidence intact', async () => {
+  const f = await publishedCandidate();
+  const bytes = await fs.readFile(f.checkpoint);
+  const review = await inspectCandidateRollback(f.checkpoint, f.home);
+  expect(review).toMatchObject({ inventory: f.inventory, originalInventory: f.boot.state.executionInventory,
+    certifiedInventory: f.candidate.state.executionInventory });
+  const backend = await import('../../src/daemon/backend-upgrade.js');
+  const recovery = vi.spyOn(backend, 'recoverBackend').mockRejectedValue(new Error('guardian boundary'));
+  try {
+    await expect(rollbackCertifiedCandidate(f.checkpoint, f.home, review.sha256)).rejects.toThrow('guardian boundary');
+    expect(recovery).toHaveBeenCalledTimes(1);
+    const input = JSON.parse(await fs.readFile(recovery.mock.calls[0]![0], 'utf8'));
+    expect(input.state).toEqual({ ...f.boot.state, executionInventory: f.inventory });
+    expect(input.configuration.sha256).toBe(backendConfigurationDigest(input, f.registryDigest));
+    expect(input.certifiedRollback.review.sha256).toBe(review.sha256);
+    expect(await fs.readFile(f.checkpoint)).toEqual(bytes);
+    await expect(prepareCertifiedRollback({ ...input, cwd: '/other' }, f.instance)).rejects.toThrow('input changed');
+    f.changeInventory();
+    await expect(prepareCertifiedRollback(input, f.instance)).rejects.toThrow('input changed');
+    expect(fake.prepare).not.toHaveBeenCalled();
+    await expect(rollbackCertifiedCandidate(f.checkpoint, f.home, review.sha256)).rejects.toThrow('review changed');
+    expect(recovery).toHaveBeenCalledTimes(1);
+  } finally { recovery.mockRestore(); }
+});
+
+it('rechecks the live owner at admission and obtains a fresh successor ticket for rollback', async () => {
+  const f = await publishedCandidate();
+  const review = await inspectCandidateRollback(f.checkpoint, f.home);
+  const backend = await import('../../src/daemon/backend-upgrade.js');
+  const recovery = vi.spyOn(backend, 'recoverBackend').mockRejectedValue(new Error('guardian boundary'));
+  try {
+    await expect(rollbackCertifiedCandidate(f.checkpoint, f.home, review.sha256)).rejects.toThrow('guardian boundary');
+    const input = JSON.parse(await fs.readFile(recovery.mock.calls[0]![0], 'utf8'));
+    const next = await f.instance.exclusive(() => prepareCertifiedRollback(input, f.instance));
+    expect(next.record.state.ticket.from).toEqual(f.boot.state.ticket.to);
+    expect(next.record.state.ticket.to.epoch).toBe(f.boot.state.ticket.to.epoch + 1);
+    expect(next.record.state.executionInventory).toBe(review.inventory);
+    expect(JSON.parse(await fs.readFile(next.file, 'utf8'))).toEqual(next.record);
+    expect(f.handoff.status().pending).toEqual(next.record.state.ticket);
+    expect(fake.prepare).toHaveBeenCalledTimes(1);
+  } finally { recovery.mockRestore(); }
+});
+
+it.each(['writer', 'registry', 'config', 'grant', 'invalid'] as const)('rejects candidate rollback with conflicting %s', async failure => {
+  const f = await publishedCandidate();
+  if (failure === 'writer') fake.native.mockReturnValue({ state: 'alive', identity: 'still-serving' });
+  if (failure === 'registry') f.candidate.registryDigest = '7'.repeat(64);
+  if (failure === 'config') f.candidate.environment = { ...f.candidate.environment, NEW: 'changed' };
+  if (failure === 'grant') f.candidate.controller = f.boot.state.ticket.from;
+  const journal = new BackendRecoveryJournal(f.directory);
+  try {
+    journal.publish(f.candidate);
+    if (failure === 'invalid') journal.invalidate('Pending mutation');
+  } finally { await journal.close(); }
+  await expect(inspectCandidateRollback(f.checkpoint, f.home)).rejects.toThrow(/certificate/);
+  expect(fake.prepare).not.toHaveBeenCalled();
+});
+
+async function fixture() {
+  const { home, directory, instance, database, boot, checkpoint, handoff, owner, registryDigest,
+    runtime, build, entry, inventory, changeInventory } = await failedActivation();
   const fence = await prepareReviewedBackendRecovery(checkpoint, home);
   const id = randomUUID(), file = path.join(home, 'runtime', `supervisor-transition-${id}.json`);
   const plan: SupervisorTransition = { protocol: 1, id, phase: 'started', createdAt: build.builtAt,
@@ -159,7 +239,7 @@ async function fixture() {
     } finally { await nextJournal.close(); }
   });
   return { home, directory, instance, database, boot, checkpoint, fence, plan, file, intent, handoff,
-    changeInventory: () => { inventory = '9'.repeat(64); }, invoke: () => recoverReviewedBackend(fake.config!, { plan: file, sha256: intent }) };
+    changeInventory, invoke: () => recoverReviewedBackend(fake.config!, { plan: file, sha256: intent }) };
 }
 
 it('restores one harmless child from a new lineage checkpoint and accepts the new real SQLite certificate', async () => {

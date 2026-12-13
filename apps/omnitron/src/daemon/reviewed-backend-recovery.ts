@@ -17,7 +17,7 @@ import { assertCleanManagedShutdown, withOwnerBootFence } from './owner-reconcil
 import { readColdUserServices, verifyColdUserServicesStopped } from './user-service-recovery.js';
 import { BackendRecoveryJournal, type BackendRecoveryRecord } from './backend-recovery-journal.js';
 import { RecoveryBusyError } from './recovery-state.js';
-import { readBackendBootRecord, checkpointInstanceHome, type BackendBootRecord } from './backend-handoff-types.js';
+import { backendConfigurationDigest, readBackendBootRecord, checkpointInstanceHome, type BackendBootRecord } from './backend-handoff-types.js';
 import { ExecutionClient } from './execution-client.js';
 import { ExecutionJournal, writePrivateRecord } from './execution-journal.js';
 import type { ExecutionSnapshot } from './execution-host.js';
@@ -250,6 +250,124 @@ export async function acceptColdBackendRecovery(installation: RuntimeInstallatio
       return decision;
     });
   });
+}
+
+/** A candidate can publish its own complete certificate before the coordinator's
+ * last inventory comparison fails. The preceding writer is then no longer the
+ * journal head. Inspect the actual grant and configuration without retiring anyone. */
+async function candidateEvidence(file: string, home: string) {
+  const facts = await originalActivation(file, home);
+  const { record, activation, selection, directory } = facts;
+  if (activation.reviewedRecovery || activation.previous === activation.candidate)
+    throw Error('Expected a pending replacement without a reviewed recovery hold');
+  if (new PidManager(record.daemonConfig.pidFile).isRunning()) throw Error('A backend still owns the daemon marker');
+  const journal = new BackendRecoveryJournal(directory, { readOnly: true });
+  let saved;
+  try { saved = journal.read(); } finally { await journal.close(); }
+  if (saved?.status !== 'ready') throw Error('A ready candidate recovery certificate is required');
+  const candidate = saved.record;
+  const { ticket } = record.state;
+  const registry = ProjectRegistry.readRecoveryDigest(path.join(home, 'data/daemon-state.db'));
+  const entry = (hash: string) => path.join(home, 'runtime/releases', hash, 'packages/0/dist/daemon/daemon-entry.js');
+  if (!HASH.test(activation.previous) || !HASH.test(activation.candidate) || record.previousEntry !== entry(activation.previous) ||
+      candidate.previousEntry !== entry(activation.candidate) || ticket.to.epoch !== ticket.from.epoch + 1 ||
+      ticket.from.ownerId !== ticket.ownerId || ticket.to.ownerId !== ticket.ownerId ||
+      Date.parse(saved.at) < Date.parse(activation.startedAt)) throw Error('Unexpected release, grant or candidate publication order');
+  if (candidate.runtimeHash !== activation.candidate || !same(candidate.controller, ticket.to) ||
+      candidate.previousPid === record.previousPid || readProcessLifetime(candidate.previousPid).state !== 'dead' ||
+      candidate.registryDigest !== registry || record.configuration?.registryDigest !== registry ||
+      record.configuration.sha256 !== backendConfigurationDigest(record, registry) ||
+      !same(candidate.state.projects.projects, record.state.projects.projects) ||
+      backendConfigurationDigest({ ...candidate, state: { ...candidate.state, executionInventory: record.state.executionInventory } }, registry) !== record.configuration.sha256)
+    throw Error('Candidate certificate does not prove the failed activation, writer exit, configuration and registry');
+  const retired = await retiredBackend(record);
+  const observed = await observeOwner(home, directory);
+  const { snapshot, native } = observed;
+  if (!same(snapshot.status.controller, candidate.controller) || !same(snapshot.status.pending, ticket) ||
+      snapshot.status.owner.id !== ticket.ownerId) throw Error('Owner no longer holds the certified candidate grant');
+  const identity = projectExecutionIdentity(snapshot);
+  if (!identity) throw Error('Current execution identity evidence is unavailable');
+  const applications = snapshot.apps.map(({ info }) => ({ name: info.name, pid: info.pid, status: info.status }));
+  const proof = { activation, selection, applications, original: facts.sha256, certificate: digest(saved), registry,
+    retired, owner: snapshot.status.owner, lifetime: native.lifetime, inventory: snapshot.inventoryDigest,
+    managed: managedOwnerDigest(observed.config) };
+  const review = { previous: activation.previous, candidate: activation.candidate, owner: proof.owner,
+    epoch: candidate.controller.epoch, certifiedAt: saved.at, previousPid: record.previousPid, failedPid: candidate.previousPid,
+    originalInventory: record.state.executionInventory, certifiedInventory: candidate.state.executionInventory,
+    inventory: proof.inventory, registry, applications,
+    sha256: digest(proof) };
+  return { facts, identity, review };
+}
+
+export async function inspectCandidateRollback(file: string, home: string) {
+  return (await candidateEvidence(file, home)).review;
+}
+
+type CandidateEvidence = Awaited<ReturnType<typeof candidateEvidence>>;
+
+function rollbackInput({ facts, review }: CandidateEvidence, createdAt: string) {
+  const record: BackendBootRecord = { ...facts.record, createdAt,
+    state: { ...facts.record.state, executionInventory: review.inventory } };
+  record.configuration = { registryDigest: review.registry, sha256: backendConfigurationDigest(record, review.registry) };
+  return { ...record, certifiedRollback: { protocol: 1, review,
+    originalCheckpoint: facts.activation.checkpoint, originalCheckpointSha256: facts.sha256, historicalExecutionDelta: 'unknown' } };
+}
+
+/** Re-check inside the guardian's installation lease. Only the owner can mint
+ * the next ticket. A concurrent handoff must never be aborted by this path. */
+export async function prepareCertifiedRollback(input: BackendBootRecord, installation: RuntimeInstallation) {
+  const activation = installation.activation();
+  if (!activation || activation.reviewedRecovery) throw Error('Certified rollback requires its pending activation');
+  const evidence = await candidateEvidence(activation.checkpoint, installation.home);
+  if (!same(input, rollbackInput(evidence, input.createdAt)))
+    throw Error('Certified rollback input changed before guardian admission');
+  const { facts, review, identity } = evidence;
+  const original = facts.record.state.ticket;
+  const client = new ExecutionClient(path.join(facts.directory, 'owner.sock'), createNullLogger());
+  const expected = { owner: review.owner, controller: original.to, pending: original, inventoryDigest: review.inventory };
+  try {
+    assertObserved(await client.connect(), expected, () => identity, 'active');
+    const { ticket, snapshot } = await client.prepareReviewedReplacement(original.to, randomUUID());
+    try {
+      if (!same(ticket.from, original.to) || ticket.ownerId !== review.owner.id)
+        throw Error('Rollback ticket belongs to another controller');
+      assertObserved(snapshot, { ...expected, pending: ticket }, () => identity, 'prepared');
+      const file = path.join(facts.directory, `handoff-${ticket.id}.json`);
+      const record = { ...input, state: { ...input.state, ticket } };
+      await writePrivateRecord(file, record);
+      return { file, record };
+    } catch (error) {
+      await client.cancelReplacement(ticket);
+      throw error;
+    }
+  } finally { await client.close(); }
+}
+
+/** Submit a new, reviewed recovery input through the resident guardian. It
+ * takes the installation lease, compares the live inventory again, obtains
+ * the next ticket from the owner and verifies the replacement before select.
+ * Neither the original checkpoint nor the journal is rewritten by the CLI. */
+export async function rollbackCertifiedCandidate(file: string, home: string, sha256: string) {
+  if (!HASH.test(sha256)) throw Error('A full certified rollback review is required');
+  const installation = await RuntimeInstallation.open(home, { existing: true });
+  if (!installation) throw Error('No runtime installation exists');
+  let source: string;
+  try {
+    source = await installation.exclusive(async () => {
+      const activation = installation.activation();
+      if (!activation || activation.checkpoint !== file || activation.reviewedRecovery)
+        throw Error('The failed activation is no longer available for rollback');
+      const artifact = await installation.artifact(activation.previous);
+      const evidence = await candidateEvidence(file, home);
+      if (evidence.review.sha256 !== sha256 || artifact.entry !== evidence.facts.record.previousEntry)
+        throw Error('Certified rollback review changed; inspect the current state again');
+      const input = path.join(evidence.facts.directory, `rollback-${randomUUID()}.json`);
+      await writePrivateRecord(input, rollbackInput(evidence, new Date().toISOString()));
+      return input;
+    });
+  } finally { await installation.close(); }
+  const { recoverBackend } = await import('./backend-upgrade.js');
+  return recoverBackend(source);
 }
 
 async function lineage(file: string, home: string) {

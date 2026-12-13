@@ -6,7 +6,7 @@ import { replaceBackend, recoverBackend, abortBackendReplacement, type BackendRe
 import { emitJson, emitError, emitInfo, emitStep } from './output.js';
 import { RuntimeInstallation, assertOrdinaryRecoveryAllowed } from '../daemon/runtime-installation.js';
 import { PidManager } from '../daemon/pid-manager.js';
-import { DEFAULT_DAEMON_CONFIG, DEFAULT_SOCKET_PATH } from '../config/defaults.js';
+import { DEFAULT_DAEMON_CONFIG, DEFAULT_SOCKET_PATH, OMNITRON_HOME } from '../config/defaults.js';
 import { getEnv } from '../shared/env-config.js';
 import { expandPath } from '../shared/paths.js';
 import { executionDirectory } from '../daemon/execution-launcher.js';
@@ -300,8 +300,25 @@ export async function backendUpgradeCommand(directory: string, options: { check?
   } catch (error) { emitError(error); process.exitCode = 1; }
 }
 
-export async function backendRecoverCommand(file?: string, options: { currentState?: boolean; check?: boolean; review?: string } = {}): Promise<void> {
+export async function backendRecoverCommand(file?: string, options: { certifiedCandidate?: boolean; currentState?: boolean; check?: boolean; review?: string } = {}): Promise<void> {
   try {
+    if (options.certifiedCandidate) {
+      if (!file || options.currentState || Boolean(options.check) === Boolean(options.review))
+        throw Error('Use an activation checkpoint with --certified-candidate and either --check or --review <sha256>');
+      const { inspectCandidateRollback, rollbackCertifiedCandidate } = await import('../daemon/reviewed-backend-recovery.js');
+      if (options.check) {
+        const result = await inspectCandidateRollback(path.resolve(file), OMNITRON_HOME);
+        if (!emitJson(result)) {
+          emitInfo(`Recover ${result.previous} on owner PID ${result.owner.pid}, epoch ${result.epoch}. Review current identities. Historical continuity is unverified.`);
+          for (const app of result.applications) emitInfo(`${app.name}  ${app.pid ?? '—'}  ${app.status}`);
+          emitInfo(`Rollback review ${result.sha256}`);
+        }
+      } else {
+        const result = await rollbackCertifiedCandidate(path.resolve(file), OMNITRON_HOME, options.review!);
+        if (!emitJson(result)) emitInfo(`Restored backend PID ${result.pid} on owner PID ${result.ownerPid}`);
+      }
+      return;
+    }
     if (options.currentState) {
       if (file || Boolean(options.check) === Boolean(options.review))
         throw Error('Choose --current-state --check or --current-state --review <sha256> without a checkpoint argument');
@@ -320,7 +337,7 @@ export async function backendRecoverCommand(file?: string, options: { currentSta
       } finally { await installation.close(); }
       return;
     }
-    if (options.check || options.review) throw Error('--check and --review require --current-state');
+    if (options.check || options.review) throw Error('--check and --review require --current-state or --certified-candidate');
     const config = { ...DEFAULT_DAEMON_CONFIG, ...savedDaemonOverrides(readSavedDaemonConfig()) };
     const result = file ? await recoverBackend(path.resolve(file)) : await recoverBackendAfterCrash(executionDirectory(config));
     if (!emitJson(result)) emitInfo(`Backend recovered as PID ${result.pid}; execution owner ${result.ownerPid}`);

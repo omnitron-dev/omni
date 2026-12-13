@@ -1058,6 +1058,43 @@ PostgreSQL restart to restore port forwarding. Recovery checks the cluster
 identifier through the container and its published SQL port, and retains the
 original transition error.
 
+## Rollback after a candidate publishes its own certificate
+
+During a hot replacement an application can restart after the original backend
+retires. The candidate can publish a new recovery certificate before the final
+inventory comparison rejects the activation. The original checkpoint then
+describes an older set of processes.
+
+Check the pending activation and use its original checkpoint path.
+
+```sh
+omnitron --json backend installation
+omnitron --json backend recover <original-checkpoint> --certified-candidate --check
+```
+
+This inspection requires the candidate to have exited, a ready candidate
+certificate and the same active owner with the committed candidate grant.
+It checks both releases, the saved controller configuration, the project
+registry and the native owner lifetime. A reviewed recovery hold excludes
+this mode.
+
+Compare the current applications and PIDs with the preflight results. Review
+the original, certified and current inventory digests. Changes during the gap
+remain unverified. If the current inventory and the previous release are the
+intended rollback state, use the returned `sha256` for that exact observation.
+
+```sh
+omnitron --json backend recover <original-checkpoint> --certified-candidate --review <sha256>
+omnitron --json backend installation
+omnitron --json status
+```
+
+The current guardian restores the previous backend with a fresh owner ticket.
+The original checkpoint stays intact. Verify the selected runtime, the cleared
+activation, the owner PID, recovery readiness and each application generation.
+After a lost reply inspect the installation and live status before taking
+further action. A changed inventory requires a fresh review.
+
 ## Cold recovery after a reviewed writer exits
 
 An `unconfirmed` hold with an admitted checkpoint can outlive the backend that

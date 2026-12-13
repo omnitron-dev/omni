@@ -488,7 +488,9 @@ export async function recoverBackend(file: string): Promise<BackendReplacementRe
     }
     const artifact = activation ? await installation.artifact(activation.previous)
       : await installation.install(path.resolve(path.dirname(path.dirname(previous.previousEntry)), '../../..'));
-    const recovery = await freshRecoveryRecord(previous);
+    const recovery = 'certifiedRollback' in previous
+      ? await (await import('./reviewed-backend-recovery.js')).prepareCertifiedRollback(previous, installation)
+      : await freshRecoveryRecord(previous);
     let candidate: ChildProcess | null = null;
     let result: BackendReplacementResult;
     try { result = await spawnReplacement(artifact, recovery.file, recovery.record, child => { candidate = child; }); }

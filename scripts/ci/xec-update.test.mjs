@@ -9,11 +9,30 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
-import { command as registerUpdate } from '../../.xec/commands/update.js';
+import { command as registerUpdate, receiverQualification } from '../../.xec/commands/update.js';
 import { locateQualifiedLocalRuntime } from '../../.xec/qualification.mjs';
 import { runtimeArtifactDigest, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 
 const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+
+test('receiver qualification binds the published commit, installed roles and exact rollback runtime', () => {
+  const baseline = { schema: 1, previous: 'c'.repeat(40), commit: 'a'.repeat(40), node: 'v22.23.4',
+    runId: 342, runtime: 'b'.repeat(64), platform: 'linux', arch: 'x64' };
+  const role = { pid: 44, commit: baseline.commit, dirty: false };
+  const receiver = { nodeId: 'target', roles: { backend: role, guardian: role, owner: role }, build: role,
+    execution: { phase: 'active', ownerRuntime: { node: baseline.node, arch: 'x64', platform: 'linux' } } };
+  const release = { commit: 'e'.repeat(40) };
+  const plan = receiverQualification(receiver, baseline, release);
+  assert.equal(plan.previous, baseline.commit);
+  assert.equal(plan.commit, release.commit);
+  assert.equal(plan.node, '22.23.4');
+  assert.equal(plan.previousQualification, '342:' + baseline.previous + ':' + baseline.runtime);
+  for (const change of [{ runId: '1' }, { node: 'v24.10.0' }, { runtime: 'short' }, { arch: 'arm64' }])
+    assert.throws(() => receiverQualification(receiver, { ...baseline, ...change }, release));
+  for (const name of Object.keys(receiver.roles))
+    assert.throws(() => receiverQualification({ ...receiver, roles: { ...receiver.roles, [name]: { ...role, dirty: true } } }, baseline, release));
+  assert.throws(() => receiverQualification(receiver, baseline, baseline));
+});
 
 async function runUpdate(args, options = {}) {
   const program = new Command().exitOverride().configureOutput({ writeOut() {}, writeErr() {} });

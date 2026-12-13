@@ -41,6 +41,23 @@ test('CI checks the exact latest push and every required job', async () => {
   await assert.rejects(driver.ci({ name: 'ci', commit }), /identity differs/);
 });
 
+test('qualification persists the exact retained receiver before a dispatch and rejects baseline drift', async () => {
+  const baseline = '100:' + 'c'.repeat(40) + ':' + 'd'.repeat(64);
+  const context = { name: 'native', node: '22.23.4', commit, previous, previousQualification: baseline };
+  let saved, posts = 0;
+  const driver = githubQualification({ root: '/unused', policy, run: async (_root, _cmd, args) => {
+    if (args[1].includes('git/ref')) return JSON.stringify({ object: { sha: commit } });
+    assert.ok(args[1].endsWith('/dispatches'));
+    assert.equal(saved.baseline, baseline);
+    assert.ok(args.includes('inputs[previous_qualification]=' + baseline));
+    posts++;
+    throw Error('ack lost');
+  } });
+  await assert.rejects(driver.native(context, undefined, record => { saved = record; }), /ack lost/);
+  await assert.rejects(driver.native({ ...context, previousQualification: baseline.replace('100:', '101:') }, saved), /baseline changed/);
+  assert.equal(posts, 1);
+});
+
 test('a lost dispatch response is reconciled without sending another workflow', async () => {
   let saved, record, posts = 0, writes = 0;
   const context = { name: 'native', node: '22.23.4', commit, previous };

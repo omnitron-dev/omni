@@ -123,6 +123,17 @@ workflow described below. They do not substitute for a managed backend handoff.
 The [operator procedure](https://omnitron.dev/docs/omnitron/backend-handoff)
 contains the operation table, exact commands and review steps.
 
+For a Linux receiver with three roles on the same baseline, run
+`pnpm exec xec update qualify VERSION --node NODE --baseline NATIVE.json --managed-registry`.
+Use the retained native receipt from the installed release. Xec reads the
+running role builds and Node version, verifies the publication, checks CI and
+requests the transition and return with the exact previous artifact. The
+checkout must have a verified local archive reader in the development cache.
+The reader defaults to the receiver revision. Set `--reader-commit SHA` to
+choose a different verified reader. Repeat the command to follow the same
+request after a lost response. It returns a sealed runtime directory without
+activating any service.
+
 To reuse a completed Linux qualification for a specific receiver, run
 `pnpm exec xec update fetch COMMIT --previous PREVIOUS --node-version VERSION --run RUN_ID`.
 The command checks source CI, the exact handoff and return, and the native archive.

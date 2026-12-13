@@ -14,6 +14,33 @@ import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transitio
 import { getExecutionSignal } from '@xec-sh/core';
 import { CommandResultError, readCommandResult } from '../../apps/omnitron/src/shared/command-result.ts';
 import { withRuntimeUpdateProgress } from '../../apps/omnitron/src/shared/runtime-update-progress.ts';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { saveEvidence } from '../evidence.js';
+import { baselineInput } from '../native-baseline.js';
+
+export function receiverQualification(status, baseline, release) {
+  const { node, previous, commit, runId, runtime } = baseline;
+  const owner = status.execution?.ownerRuntime;
+  if (baseline.schema !== 1 || baseline.platform !== 'linux' || baseline.platform !== owner?.platform ||
+      owner.node !== node || owner.arch !== baseline.arch || !Number.isSafeInteger(runId) ||
+      status.execution.phase !== 'active' || !status.nodeId || status.build?.commit !== commit ||
+      status.build.dirty !== false || !['backend', 'owner', 'guardian'].every(key => {
+        const role = status.roles?.[key];
+        return role?.commit === commit && role.dirty === false && Number.isSafeInteger(role.pid) && role.pid > 0;
+      })) throw Error('Native baseline does not describe the active receiver and its three roles');
+  const previousQualification = [runId, previous, runtime].join(':');
+  const version = node.slice(1);
+  baselineInput({ PREVIOUS: commit, CANDIDATE: release.commit, TARGET_NODE: version, PREVIOUS_QUALIFICATION: previousQualification });
+  return { commit: release.commit, previous: commit, node: version, previousQualification, name: 'Native handoff' };
+}
+
+async function retain(base, reader, provider, context, evidence) {
+  const directory = path.join(base, 'native-' + context.commit + '-' + evidence.id + '-' + evidence.attempt);
+  const localRuntime = path.join(base, [reader, process.platform, process.arch, process.version].join('-'));
+  const runtime = await withKernelFileLock(directory + '.lock', () => retainNativeRuntime({ directory, localRuntime, readerCommit: reader, evidence, context,
+    download: destination => provider.downloadNative(context, evidence, destination) }));
+  return { commit: context.commit, previous: context.previous, node: context.node, run: evidence.url, runtime };
+}
 
 /** Xec orchestrates; the daemon remains the authority for pins, roles, locks and recovery. */
 async function runUpdate(operation, target, values, options) {
@@ -47,12 +74,7 @@ async function runUpdate(operation, target, values, options) {
     await provider.ci({ ...context, name: 'Source CI' });
     const evidence = await provider.native(context, { runId });
     const base = await physicalCache(developmentCacheDirectory(cache), true);
-    const directory = path.join(base, 'native-' + target + '-' + runId + '-' + evidence.attempt);
-    const localRuntime = path.join(base, [reader, process.platform, process.arch, process.version].join('-'));
-    const { withKernelFileLock } = await import('@xec-sh/ops/utils/file-lock');
-    const runtime = await withKernelFileLock(directory + '.lock', () => retainNativeRuntime({ directory, localRuntime, readerCommit: reader, evidence, context,
-      download: destination => provider.downloadNative(context, evidence, destination) }));
-    const result = { commit: target, previous: values.previous, node: values.nodeVersion, run: evidence.url, runtime };
+    const result = await retain(base, reader, provider, context, evidence);
     output(JSON.stringify(result, null, 2));
     return result;
   }
@@ -106,6 +128,30 @@ async function runUpdate(operation, target, values, options) {
         values.review ? ['apply', values.review] : ['prepare', runtime];
       const result = await call(['runtime', 'update', ...action]);
       return result;
+    }
+    if (operation === 'qualify') {
+      if (!values.node || values.node.startsWith('-') || values.node.trim() !== values.node)
+        throw Error('Use an exact registered node name or ID');
+      const release = await published(target);
+      const baseline = await fs.readJson(path.resolve(root, values.baseline));
+      const observe = () => call(['remote', 'status', values.node]);
+      const receiver = await observe();
+      const context = { ...receiverQualification(receiver, baseline, release), signal: getExecutionSignal() };
+      const reader = values.readerCommit ?? context.previous;
+      if (!/^[a-f0-9]{40}$/.test(reader)) throw Error('Expected the exact local archive reader revision');
+      const base = await physicalCache(developmentCacheDirectory(cache), true);
+      const provider = githubQualification({ root, policy, run, progress });
+      await provider.ci({ ...context, name: 'Source CI' });
+      const file = path.join(base, ['handoff', context.commit, context.previous, baseline.runtime, context.node].join('-') + '.json');
+      const evidence = await withKernelFileLock(file + '.lock', async () => {
+        const saved = await fs.readJson(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        return provider.native(context, saved, record => saveEvidence(file, record));
+      });
+      const result = await retain(base, reader, provider, context, evidence);
+      const current = await observe();
+      receiverQualification(current, baseline, release);
+      if (current.nodeId !== receiver.nodeId) throw Error('Registered receiver changed during qualification');
+      return { ...result, nodeId: current.nodeId, publication: release };
     }
     if (operation === 'plan') {
       if (!values.node?.length) throw Error('Select at least one registered node');
@@ -213,6 +259,12 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .requiredOption('--run <id>', 'Completed native qualification workflow run')
     .option('--reader-commit <commit>', 'Use an existing sealed local build of this exact revision to extract the archive')
     .action((commit, values) => runUpdate('fetch', commit, values, options));
+  operation('qualify <version>', 'Verify a published release, rehearse a Linux transition and return, and retain the runtime')
+    .requiredOption('--node <name-or-id>', 'Read all three roles and the runtime version on this enrolled node')
+    .requiredOption('--baseline <file>', 'NATIVE.json of the deployed Linux receiver')
+    .option('--managed-registry', 'Read publication evidence through the controller registry reader')
+    .option('--reader-commit <commit>', 'Sealed local reader revision (default: receiver revision)')
+    .action((version, values) => runUpdate('qualify', version, values, options));
   operation('plan <version>', 'Stage only a published platform release on explicit registered nodes')
     .option('--managed-registry', 'Read publication evidence through the controller registry reader')
     .option('--runtime <directory>', 'Sealed Linux runtime (repeat for distinct native candidates)', collect)

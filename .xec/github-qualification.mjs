@@ -51,6 +51,9 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
   }
   async function native(context, saved, save) {
     const workflow = policy.qualification.nativeWorkflow;
+    const baseline = context.previousQualification;
+    if (baseline !== undefined && (!/^[1-9]\d*:[a-f0-9]{40}:[a-f0-9]{64}$/.test(baseline) ||
+        (saved && saved.baseline !== baseline))) throw Error('Native qualification baseline changed');
     const title = intent => 'Handoff ' + context.previous + ' → ' + context.commit +
       ' · Node ' + context.node + ' · ' + intent;
     const find = async intent => {
@@ -70,13 +73,14 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
       if (context.observeOnly) throw Error(context.name + ' has not been dispatched');
       const head = await api('git/ref/heads/' + encodeURIComponent(policy.branch));
       if (head.object.sha !== context.commit) throw Error('Native qualification requires the reviewed commit at ' + policy.branch);
-      saved = { intent: randomUUID(), submittedAt: new Date().toISOString() };
+      saved = { intent: randomUUID(), submittedAt: new Date().toISOString(), ...(baseline && { baseline }) };
       // Persist before the request. A lost response must not dispatch duplicate workflows.
       await save(saved);
       await api('actions/workflows/' + encodeURIComponent(workflow) + '/dispatches', [
         '--method', 'POST', '-f', 'ref=' + policy.branch,
         '-f', 'inputs[previous]=' + context.previous, '-f', 'inputs[candidate]=' + context.commit,
         '-f', 'inputs[node]=' + context.node, '-f', 'inputs[qualification]=' + saved.intent,
+        ...(baseline ? ['-f', 'inputs[previous_qualification]=' + baseline] : []),
       ]);
     }
     if (!record && saved?.intent && !context.observeOnly) {

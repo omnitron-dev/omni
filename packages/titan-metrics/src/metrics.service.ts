@@ -91,6 +91,8 @@ export class MetricsService implements IMetricsService {
   private lastWriteAt: string | null = null;
   private lastError: string | null = null;
   private cleanupError: string | null = null;
+  private lastCleanup: MetricsStorageStatus['lastCleanup'];
+  private retentionWakeup: ReturnType<typeof setTimeout> | null = null;
   private syncError: string | null = null;
   private started = false;
 
@@ -235,6 +237,11 @@ export class MetricsService implements IMetricsService {
       this.flushTimer.unref();
     }
 
+    // A restarting daemon must not postpone a PostgreSQL backlog by an hour.
+    if (this.storage.capabilities?.type === 'postgres') {
+      this.scheduleRetention(true);
+      return;
+    }
     // Start periodic cleanup
     const cleanupMs = this.cleanupIntervalMs;
     this.cleanupTimer = setInterval(() => { void this.cleanup().catch(() => { /* reported in cleanup */ }); }, cleanupMs);
@@ -243,8 +250,23 @@ export class MetricsService implements IMetricsService {
     }
   }
 
+  private scheduleRetention(soon: boolean): void {
+    if (!this.started || this.storage.capabilities?.type !== 'postgres') return;
+    if (this.retentionWakeup) clearTimeout(this.retentionWakeup);
+    const delay = soon ? Math.min(this.cleanupIntervalMs, 30_000) : this.cleanupIntervalMs;
+    this.retentionWakeup = setTimeout(() => {
+      this.retentionWakeup = null;
+      void this.cleanup().catch(() => { /* reported in cleanup */ });
+    }, delay);
+    this.retentionWakeup.unref?.();
+  }
+
   async stop(): Promise<void> {
     this.started = false;
+    if (this.retentionWakeup) {
+      clearTimeout(this.retentionWakeup);
+      this.retentionWakeup = null;
+    }
 
     this.collector?.stop();
 
@@ -296,9 +318,12 @@ export class MetricsService implements IMetricsService {
 
   private async runCleanup(): Promise<void> {
     try {
-      await this.storage.cleanup(this.maxAgeMs);
+      const result = await this.storage.cleanup(this.maxAgeMs);
+      if (result) this.lastCleanup = { ...result, completedAt: new Date().toISOString(), maxAgeMs: this.maxAgeMs };
       this.cleanupError = null;
+      this.scheduleRetention(Boolean(result?.more));
     } catch (error) {
+      this.scheduleRetention(true);
       this.cleanupError = this.report(error, 'cleanup');
       throw error;
     }
@@ -337,6 +362,7 @@ export class MetricsService implements IMetricsService {
       writtenSamples: this.writtenSamples, droppedSamples: this.dropped + (this.collector?.totalDropped ?? 0),
       failedWrites: this.failedWrites, lastWriteAt: this.lastWriteAt, lastError: this.lastError,
       cleanupError: this.cleanupError, syncError: this.syncError,
+      ...(this.lastCleanup && { lastCleanup: { ...this.lastCleanup } }),
     };
   }
 

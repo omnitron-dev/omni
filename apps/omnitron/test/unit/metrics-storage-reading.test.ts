@@ -24,6 +24,18 @@ describe('the same persistence reading for health, CLI and Console', () => {
     expect(metricsStorageReading({ ...status, pendingSamples: 2, oldestPendingAt: new Date(now - 65000).toISOString() }, now).severity).toBe('warning');
     expect(metricsStorageReading({ ...status, droppedSamples: 1 }).detail).toContain('1 samples lost');
   });
+  it('shows the last successful retention pass and warns when locked rows prevent progress', () => {
+    const lastCleanup = { removed: 1000, batches: 1, more: true, maxAgeMs: 604800000, completedAt: new Date(now).toISOString() };
+    const progress = metricsStorageReading({ ...status, lastCleanup });
+    expect(progress.severity).toBe('success');
+    expect(progress.detail).toContain('Retention removed 1000');
+    expect(progress.detail).toContain('Further cleanup pending');
+    const stalled = metricsStorageReading({ ...status, lastCleanup: { ...lastCleanup, removed: 0 } });
+    expect(stalled.severity).toBe('warning');
+    expect(stalled.detail).toContain('without progress');
+    expect(metricsStorageReading({ ...status, lastCleanup: { ...lastCleanup, more: false } }).detail).toContain('No expired samples');
+  });
+
   it('allows viewers to inspect storage and denies them maintenance', () => {
     const roles = (method: string) => Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, OmnitronMetricsRpcService.prototype, method).roles;
     expect(roles('getStorageStatus')).toContain('viewer');

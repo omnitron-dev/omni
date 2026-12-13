@@ -31,6 +31,12 @@ For persistent history, provide `METRICS_STORAGE_TOKEN` with a SQL adapter and y
 
 `getStorageStatus()` reports queued and in-flight work, losses and errors. Await `stop()` before disposing an independently constructed service. SQL adapters enforce their durability settings; a database commit is not proof of backups or replica availability.
 
+## PostgreSQL retention
+
+Set `retention.maxAge` to the history window. The service starts maintenance within 30 seconds and uses `retention.cleanupInterval` between completed sweeps. A timeout, a locked row or a full final page schedules another pass within 30 seconds. Each pass takes at most 32 pages of up to 1,000 expired samples. It stops issuing pages after ten seconds. Each statement has its own timeout. A timeout reduces the size of the next page.
+
+Inspect `getStorageStatus().lastCleanup` for the last successful pass, its committed row count, time and `more` flag. `cleanupError` describes the latest failure. Earlier committed pages survive an interrupted pass. PostgreSQL vacuum makes deleted space available for reuse inside the database. The filesystem allocation can remain high.
+
 ## Documentation
 
 [Public API](src/index.ts) · [Package exports](package.json) · [Omni](../../README.md)

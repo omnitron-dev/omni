@@ -6,6 +6,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { PostgresMetricsStorage, MetricsService } from '@omnitron-dev/titan-metrics';
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
 import { readMetricsWaits } from '../../src/database/metrics-waits.js';
+import { migration as vacuumPolicy } from '../../src/database/migrations/019_retention_vacuum.js';
 import { requiresTestPostgres } from './requires-test-postgres.js';
 import { databaseOfItsOwn, type OwnDatabase } from './a-database-of-its-own.js';
 
@@ -31,6 +32,27 @@ afterAll(async () => { await own?.drop(); });
 beforeEach(async () => { if (available.ok) await sql`TRUNCATE metrics_samples, sync_ingested`.execute(own.db); });
 
 describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () => {
+  it('limits vacuum thresholds on retention tables and respects a custom table policy', async () => {
+    const settings = await sql<{ relname: string; reloptions: string[] }>`
+      SELECT relname, reloptions FROM pg_class WHERE oid IN ('metrics_samples'::regclass, 'logs'::regclass, 'sync_ingested'::regclass)
+    `.execute(own.db);
+    expect(settings.rows).toHaveLength(3);
+    const defaults = await sql<{ name: string }>`
+      SELECT name FROM pg_settings WHERE name IN ('autovacuum_vacuum_scale_factor','autovacuum_vacuum_insert_scale_factor')
+        AND setting::numeric > 0.02
+    `.execute(own.db);
+    for (const row of settings.rows) {
+      for (const { name } of defaults.rows) expect(row.reloptions).toContain(name + '=0.02');
+    }
+    await own.db.transaction().execute(async tx => {
+      await sql`ALTER TABLE metrics_samples SET (autovacuum_vacuum_scale_factor = 0.008)`.execute(tx);
+      await vacuumPolicy.down!(tx);
+      await vacuumPolicy.up(tx);
+      const after = await sql<{ reloptions: string[] }>`SELECT reloptions FROM pg_class WHERE oid='metrics_samples'::regclass`.execute(tx);
+      expect(after.rows[0]!.reloptions).toContain('autovacuum_vacuum_scale_factor=0.008');
+    });
+  });
+
   it('reports a concurrent metrics table lock through bounded aggregate fields', async () => {
     const before = await count('metrics_samples');
     await own.db.transaction().execute(async transaction => {
@@ -122,6 +144,26 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     await storage.write([{ ...samples[0]!, id: 'expired', timestamp: Date.now() - 2 * 86_400_000 }]);
     await storage.cleanup(86_400_000);
     expect(await count('metrics_samples')).toBe(30);
+  });
+
+  it('resumes bounded passes without deleting fresh samples or losing track of locked rows', async () => {
+    const storage = new PostgresMetricsStorage(own.db);
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false }, retention: { maxAge: '7d' } }, storage);
+    await sql`INSERT INTO metrics_samples (id, timestamp, app, name, value, labels, series)
+      SELECT n::text, 1, 'api', 'cpu', 1, '{}', 'api-cpu' FROM generate_series(1, 32002) n`.execute(own.db);
+    await storage.write([{ id: 'recent', name: 'cpu', timestamp: Date.now(), value: 1, labels: {} }]);
+    await own.db.transaction().execute(async lock => {
+      await sql`SELECT id FROM metrics_samples WHERE id = '1' FOR UPDATE`.execute(lock);
+      await service.cleanup();
+      expect(service.getStorageStatus()).toMatchObject({ lastCleanup: { removed: 32_000, batches: 32, more: true } });
+      expect(await count('metrics_samples')).toBe(3);
+      await service.cleanup();
+      expect(service.getStorageStatus()).toMatchObject({ lastCleanup: { removed: 1, more: true } });
+      expect(await count('metrics_samples')).toBe(2);
+    });
+    await service.cleanup();
+    expect(service.getStorageStatus()).toMatchObject({ lastCleanup: { removed: 1, more: false } });
+    expect((await sql`SELECT id FROM metrics_samples`.execute(own.db)).rows).toEqual([{ id: 'recent' }]);
   });
 
   it('bounds retention lock waits and preserves history when cleanup fails', async () => {

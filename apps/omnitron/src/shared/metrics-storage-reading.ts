@@ -9,6 +9,8 @@ export function metricsStorageReading(status: MetricsStorageStatus | null | unde
   if (status.cleanupError) issues.push(`Retention failed: ${status.cleanupError}`);
   if (status.syncError) issues.push(`Post-write callback failed: ${status.syncError}`);
   if (status.droppedSamples > 0) issues.push(`${status.droppedSamples} samples lost before persistence in this process`);
+  const retention = status.lastCleanup;
+  if (retention?.more && retention.removed === 0) issues.push('Expired samples remain after a pass without progress');
   const oldest = status.oldestPendingAt ? Date.parse(status.oldestPendingAt) : NaN;
   if (status.pendingSamples > 0 && Number.isFinite(oldest) && now - oldest >= 60_000) issues.push('Database write queue is more than 60s behind');
   const commit = status.lastWriteAt ? `Last completed write ${status.lastWriteAt}` : 'No completed write in this process yet';
@@ -16,6 +18,8 @@ export function metricsStorageReading(status: MetricsStorageStatus | null | unde
     severity: issues.length ? 'warning' as const : status.lastWriteAt ? 'success' as const : 'info' as const,
     summary: issues.length ? `Metrics storage needs attention · ${status.type}` : `${status.type} · ${status.lastWriteAt ? 'database writes confirmed' : 'awaiting first write'}`,
     detail: [...issues, `${status.pendingSamples}/${status.capacity} samples awaiting write`, commit,
+      ...(retention ? [`Retention removed ${retention.removed} samples in ${retention.batches} batches at ${retention.completedAt}`,
+        retention.more ? 'Further cleanup pending' : 'No expired samples remained at that check'] : []),
       'Acknowledgements cover database commit, not backup or replica availability'].join('. '),
   };
 }

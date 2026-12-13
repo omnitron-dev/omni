@@ -27,6 +27,7 @@ export type {
   IMetricsRegistry,
   MetricsStorageCapabilities,
   MetricsStorageStatus,
+  MetricsCleanupResult,
   MetricsWriteReceipt,
 } from './types.js';
 

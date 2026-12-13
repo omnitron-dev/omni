@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Kysely, Transaction } from 'kysely';
 import type {
   IMetricsLatestOptions, IMetricsStorage, MetricSample, MetricsQueryFilter,
-  MetricsSnapshot, MetricsStorageCapabilities, MetricsTimeSeries,
+  MetricsCleanupResult, MetricsSnapshot, MetricsStorageCapabilities, MetricsTimeSeries,
 } from './types.js';
 import { buildSnapshot, normaliseAppScope, parseIntervalMs } from './storage.js';
 import { orderedLabels } from './labels.js';
@@ -91,6 +91,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   private readonly maxQueryPoints: number;
   private readonly maxQuerySeries: number;
   private readonly statementTimeoutMs: number;
+  private cleanupRows = 1_000;
   private initializing: Promise<void> | null = null;
   private initialized = false;
   // Restrict queries to Titan's table even when the connection exposes an application schema.
@@ -281,10 +282,11 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     return buildSnapshot(now, appMap);
   }
 
-  async cleanup(maxAgeMs: number): Promise<void> {
+  async cleanup(maxAgeMs: number): Promise<void | MetricsCleanupResult> {
     if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0) throw new RangeError('Metrics retention must be positive milliseconds');
     await this.initialize();
     const cutoff = Date.now() - maxAgeMs;
+    if (this.dialect === 'postgres') return this.cleanupPostgres(cutoff);
     // Small transactions bound lock/WAL pressure. The next sweep resumes
     // after this pass's time budget instead of monopolizing the database.
     const until = Date.now() + 15_000;
@@ -293,6 +295,48 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
         db.selectFrom('metrics_samples').select('id').where('timestamp', '<', cutoff).orderBy('timestamp').limit(10_000)).executeTakeFirst());
       if (Number(removed.numDeletedRows) < 10_000) break;
     } while (Date.now() < until);
+    return undefined;
+  }
+
+  private async cleanupPostgres(cutoff: number): Promise<MetricsCleanupResult> {
+    const { sql } = await import('kysely');
+    const until = performance.now() + 10_000;
+    let removed = 0;
+    let batches = 0;
+    do {
+      const limit = this.cleanupRows;
+      // The timestamp index locates the oldest page. Lock those tuples and
+      // consume their physical addresses in this statement only. Looking them
+      // up again via random text primary keys makes a cold index very costly.
+      const started = performance.now();
+      try {
+        const page = await this.withStatementTimeout(async db => {
+          const deletion = await sql`
+            WITH expired AS MATERIALIZED (
+              SELECT ctid FROM metrics_samples WHERE "timestamp" < ${cutoff}
+              ORDER BY "timestamp" LIMIT ${limit} FOR UPDATE SKIP LOCKED
+            )
+            DELETE FROM metrics_samples AS sample USING expired
+            WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${cutoff}
+          `.execute(db);
+          const count = Number(deletion.numAffectedRows);
+          // A short page can still leave rows locked by another transaction.
+          const more = count === limit || Boolean(await db.selectFrom('metrics_samples')
+            .select('timestamp').where('timestamp', '<', cutoff).orderBy('timestamp').limit(1).executeTakeFirst());
+          return { count, more };
+        });
+        batches++;
+        removed += page.count;
+        if (page.count < limit) return { removed, batches, more: page.more };
+        if (performance.now() - started < this.statementTimeoutMs / 4) {
+          this.cleanupRows = Math.min(1_000, limit * 2);
+        }
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code === '57014') this.cleanupRows = Math.max(1, Math.floor(limit / 2));
+        throw error;
+      }
+    } while (batches < 32 && performance.now() < until);
+    return { removed, batches, more: true };
   }
 
   async evictApp(app: string): Promise<void> {

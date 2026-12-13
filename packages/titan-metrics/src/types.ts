@@ -189,6 +189,14 @@ export interface IMetricsLatestOptions {
   staleAfterMs?: number;
 }
 
+/** Committed work in one bounded retention pass. A full last page is
+ * conservatively treated as backlog until the next pass proves otherwise. */
+export interface MetricsCleanupResult {
+  removed: number;
+  batches: number;
+  more: boolean;
+}
+
 /** Pluggable storage backend contract */
 export interface IMetricsStorage {
   /** Missing capabilities mean unknown, never proof of durability. */
@@ -200,7 +208,7 @@ export interface IMetricsStorage {
   /** Latest snapshot per app — optionally filtered to live apps only */
   getLatest(apps?: string[], opts?: IMetricsLatestOptions): Promise<MetricsSnapshot>;
   /** Delete data older than maxAgeMs */
-  cleanup(maxAgeMs: number): Promise<void>;
+  cleanup(maxAgeMs: number): Promise<void | MetricsCleanupResult>;
   /** Permanently drop every sample for a named app (e.g., on stack delete) */
   evictApp(app: string): Promise<void>;
 }
@@ -299,5 +307,6 @@ export interface MetricsStorageStatus extends MetricsStorageCapabilities {
   lastWriteAt: string | null;
   lastError: string | null;
   cleanupError: string | null;
+  lastCleanup?: MetricsCleanupResult & { completedAt: string; maxAgeMs: number };
   syncError: string | null;
 }

@@ -40,7 +40,48 @@ function armedIntervals(run: () => void): number[] {
 }
 
 describe('MetricsService interval options', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it('starts PostgreSQL maintenance early and retries errors and backlog until drained', async () => {
+    vi.useFakeTimers();
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>()
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ removed: 500, batches: 1, more: true })
+      .mockResolvedValue({ removed: 1, batches: 1, more: false });
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false }, retention: { maxAge: '7d' } },
+      { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup });
+    service.start();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(cleanup).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(service.getStorageStatus().cleanupError).toContain('timeout');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(service.getStorageStatus()).toMatchObject({ cleanupError: null, lastCleanup: { removed: 500, more: true, maxAgeMs: 604_800_000 } });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(cleanup).toHaveBeenLastCalledWith(604_800_000);
+    expect(service.getStorageStatus().lastCleanup?.more).toBe(false);
+    await vi.advanceTimersByTimeAsync(3_599_999);
+    expect(cleanup).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cleanup).toHaveBeenCalledTimes(4);
+    await service.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('honours shorter intervals and cannot rearm during shutdown', async () => {
+    vi.useFakeTimers();
+    const pending = Promise.withResolvers<{ removed: number; batches: number; more: boolean }>();
+    const cleanup = vi.fn(() => pending.promise);
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false }, retention: { cleanupInterval: 20 } },
+      { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup });
+    service.start();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    const stopped = service.stop();
+    pending.resolve({ removed: 50, batches: 1, more: true });
+    await stopped;
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it('joins overlapping retention passes and drains them before releasing storage', async () => {
     let finish!: () => void;

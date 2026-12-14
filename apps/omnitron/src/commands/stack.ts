@@ -1,4 +1,5 @@
 import { stackHealthReading, healthLabel } from '../shared/stack-reading.js';
+import { readinessTimeout, waitForStackHealth } from './stack-readiness.js';
 import { reviewTargetFailures } from '../shared/command-result.js';
 import { migrationHistoryAdvice, observeStackStart, reviewedDeploymentRecovery } from '../shared/release-reading.js';
 /**
@@ -222,7 +223,9 @@ export async function stackRevalidateCommand(project: string, stack: string, opt
     if (report.applied) emitSuccess('Revalidated preserved infrastructure. No applications or containers were started.');
     else emitInfo('Preview only. Run the same command with --review ' + report.digest + ' to confirm.');
   } catch (error) {
-    emitError(error);
+    if (/Unknown member: ['"]revalidateStack['"]/.test((error as Error)?.message ?? ''))
+      emitError('The connected backend does not support stack revalidation. Check omnitron status and update the backend before retrying. No containers were changed.');
+    else emitError(error);
     process.exitCode = 1;
   } finally { await client.disconnect(); }
 }
@@ -271,11 +274,16 @@ export async function stackConfirmStopCommand(project: string, stack: string, op
   } finally { await client.disconnect(); }
 }
 
-export async function stackStatusCommand(projectName: string, stackName: string): Promise<void> {
+export async function stackStatusCommand(projectName: string, stackName: string, waitHealthy?: string, review?: string): Promise<void> {
+  if (review !== undefined && waitHealthy === undefined) throw Error('Use --deployment-review with --wait-healthy');
+  const duration = waitHealthy === undefined ? 0 : readinessTimeout(waitHealthy);
   const client = createDaemonClient();
   try {
     const svc = await client.service<IProjectRpcService>('OmnitronProject');
-    const stack = await svc.getStack({ project: projectName, stack: stackName });
+    const read = () => svc.getStack({ project: projectName, stack: stackName });
+    const stack = duration ? await waitForStackHealth(read, duration, message => {
+      if (!isJsonMode()) emitInfo(message);
+    }, review) : await read();
     if (isJsonMode()) { emitJson(stack); return; }
 
     const typeLabel = stack.type === 'local' ? 'local' : stack.type === 'remote' ? 'remote(ssh)' : 'cluster';
@@ -527,7 +535,7 @@ export async function stackReleaseAdmissionCommand(project: string, stack: strin
     const confirmed = reviewedDeploymentRecovery(report, recovery);
     const accepted = report.ok || (prepare && report.state === 'requires-stop');
     if (!accepted) process.exitCode = 1;
-    const action = report.deployment ? releaseDeploymentCommand(project, stack, release, report.deployment.digest, confirmed)
+    const action = report.ok && report.deployment ? releaseDeploymentCommand(project, stack, release, report.deployment.digest, confirmed)
       : report.declarations === 'refresh-required' ? declarationRefreshCommand(project, stack, release) : undefined;
     if (!emitJson({ project, stack, release, ...(prepare && { prepared: accepted }), ...report, ...(action && { action }) })) {
       if (accepted) emitSuccess(report.because);
@@ -575,7 +583,7 @@ export async function stackPrepareRehearsalCommand(project: string, stack: strin
 function releaseDeploymentCommand(project: string, stack: string, release: string, digest: string, recovery?: DeploymentRecoveryInput): string {
   return 'omnitron stack start ' + [project, stack].map(shellEscape).join(' ') + ' --release ' + shellEscape(release) + ' --deployment-review ' + shellEscape(digest) +
     (recovery ? ' --recovery-release ' + shellEscape(recovery.release) + ' --recovery-run ' + shellEscape(recovery.runId) +
-      ' --recovery-probe ' + shellEscape(recovery.probeCommit) : '');
+      ' --recovery-probe ' + shellEscape(recovery.probeCommit) : '') + ' --wait-healthy 120';
 }
 
 export async function stackRehearseMigrationsCommand(project: string, stack: string, release: string,
@@ -604,8 +612,10 @@ export async function stackRehearseMigrationsCommand(project: string, stack: str
 export async function stackStartCommand(
   projectName: string,
   stackName: string,
-  opts?: import('../shared/dto/project.js').StackStartOptions & RecoveryFlags & { dryRun?: boolean; prepared?: string; deploymentReview?: string },
+  opts?: import('../shared/dto/project.js').StackStartOptions & RecoveryFlags & { dryRun?: boolean; prepared?: string; deploymentReview?: string; waitHealthy?: string },
 ): Promise<void> {
+  if (opts?.waitHealthy !== undefined && !opts.deploymentReview) throw Error('Use --wait-healthy with --deployment-review, or watch stack status separately');
+  const duration = opts?.waitHealthy === undefined ? 0 : readinessTimeout(opts.waitHealthy);
   // Only an actual start can include restoration of a persistent data set.
   // The recipient and controller enforce the shorter per-service deadlines.
   const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT + (opts?.dryRun || opts?.infrastructure === 'preserve' ? 0 : MAX_STARTUP_MS));
@@ -623,11 +633,16 @@ export async function stackStartCommand(
       const confirmed = reviewedDeploymentRecovery(admitted, recovery);
       if (recovery || admitted.deployment || admitted.state === 'replacement-unavailable') {
         if (!admitted.ok) process.exitCode = 1;
-        const action = confirmed && admitted.deployment && releaseDeploymentCommand(projectName, stackName, opts.release, admitted.deployment.digest, confirmed);
+        const action = admitted.ok && admitted.deployment && releaseDeploymentCommand(projectName, stackName, opts.release, admitted.deployment.digest, confirmed);
         if (!emitJson(action ? { ...admitted, action } : admitted)) {
-          if (admitted.deployment) {
-            emitInfo(`Node ${admitted.deployment.nodeId}. Return release: ${admitted.deployment.rollback.release}.`);
-            emitInfo(action ?? releaseDeploymentCommand(projectName, stackName, opts.release, admitted.deployment.digest));
+          if (admitted.deployment && action) {
+            const { nodeId, stop, rollback } = admitted.deployment;
+            emitInfo(`${projectName}/${stackName} · ${nodeId} · ${opts.release}`);
+            emitInfo(`Stop · ${stop.applications.length} applications · ${stop.containers.length} containers`);
+            if (stop.applications.length) emitInfo('Applications · ' + stop.applications.join(', '));
+            if (stop.containers.length) emitInfo('Containers · ' + stop.containers.join(', '));
+            emitInfo(`Return release: ${rollback.release}.`);
+            emitInfo(action);
           } else {
             emitError(admitted.because);
             if (admitted.migrationHistory) emitInfo(migrationHistoryAdvice(admitted.migrationHistory));
@@ -682,13 +697,18 @@ export async function stackStartCommand(
       ...(review?.digest ? { review: opts?.review ?? review.digest } : opts?.review ? { review: opts.review } : {}),
     });
     let observationsAvailable = true;
-    const stack = await observeStackStart(scope, start,
+    const started = await observeStackStart(scope, start,
       () => svc.getDeployProgress({ project: projectName, stack: stackName }), (_all, changed, available) => {
         if (isJsonMode()) return;
         if (!available && observationsAvailable) log.warn('Transfer observations unavailable. Waiting for the stack reply.');
         observationsAvailable = available;
         for (const row of changed) emitInfo(`${row.node}  ${row.app}  ${row.status}  ${row.message}`);
       }, 3000, LONG_REQUEST_TIMEOUT);
+    const stack = duration && readStackStart(started).confirmed
+      ? await waitForStackHealth(() => svc.getStack({ project: projectName, stack: stackName }), duration, message => {
+          if (!isJsonMode()) emitInfo(message);
+        }, opts?.deploymentReview)
+      : started;
     const { confirmed, outcome, online, total, issues } = readStackStart(stack);
     if (opts?.infrastructure === 'preserve' && stack.infrastructureMode !== 'preserve') throw Error('Daemon did not confirm preservation authority; inspect the start operation before retrying');
     if (!confirmed) process.exitCode = 1;
@@ -703,6 +723,7 @@ export async function stackStartCommand(
       total,
       infrastructure: stack.infrastructure,
       infrastructureMode: stack.infrastructureMode,
+      ...(duration && { health: stack.health, deploymentOperation: stack.deploymentOperation, launchConfirmation: stack.launchConfirmation }),
       ...(stack.notUp?.length ? { notUp: stack.notUp } : {}),
       ...(issues.length ? { issues } : {}),
     })) return;

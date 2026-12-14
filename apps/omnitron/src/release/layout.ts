@@ -33,22 +33,43 @@ const INTEGRITY = /^sha512-[A-Za-z0-9+/]{85}[AQgw]==$/;
 type FrameworkInput = { importer: string; name: string; dependency: Dependency };
 type Link = { importer: string; name: string; rel: string };
 
+// A peer or a snapshot can link to another workspace without a direct
+// importer edge. A pinned .tgz is already covered by archive-wide invalidation.
+const embeddedDirectory = /@(?:link:|file:(?![^()]*\.tgz(?:[()]|$)))/;
+function snapshotLinksDirectory(key: string, snapshot: unknown): boolean {
+  const peers = key.indexOf('(');
+  if (peers >= 0 && embeddedDirectory.test(key.slice(peers))) return true;
+  if (!snapshot || typeof snapshot !== 'object') return false;
+  for (const section of sections) {
+    const dependencies = (snapshot as Record<string, unknown>)[section];
+    if (!dependencies || typeof dependencies !== 'object') continue;
+    for (const entry of Object.values(dependencies)) {
+      const version = typeof entry === 'string' ? entry : entry?.version;
+      if (typeof version === 'string' && embeddedDirectory.test('@' + version)) return true;
+    }
+  }
+  return false;
+}
+
 function externalFile(importer: string, dependency: string) {
   const file = dependency.slice('file:'.length);
   const target = path.posix.normalize(path.posix.join(importer, file));
   return path.posix.isAbsolute(file) || file.includes('\\') || target === '..' || target.startsWith('../');
 }
 
-function readGraph(lockfile: string) {
+export function readReleaseGraph(lockfile: string) {
   const links: Link[] = [], packages: RegistryPackage[] = [], importers: string[] = [];
+  const localFiles: Link[] = [];
+  let workspaceWide = false;
   const vendored: VendoredPackage[] = [], frameworkInputs: FrameworkInput[] = [];
   const snapshots = new Set<string>();
   for (const document of parseAllDocuments(lockfile)) {
     if (document.errors.length) throw Error('Invalid pnpm-lock.yaml: ' + document.errors[0]!.message);
     const graph = document.toJS() as LockDocument | null;
     if (!graph) continue;
-    for (const key of Object.keys(graph.snapshots ?? {})) {
+    for (const [key, snapshot] of Object.entries(graph.snapshots ?? {})) {
       if (key.startsWith('@omnitron-dev/')) snapshots.add(key);
+      workspaceWide ||= snapshotLinksDirectory(key, snapshot);
     }
     for (const [importer, dependencies] of Object.entries(graph.importers ?? {})) {
       if (importer !== '.' && (path.posix.normalize(importer) !== importer || importer.startsWith('/') ||
@@ -59,6 +80,8 @@ function readGraph(lockfile: string) {
         if (entry.version.startsWith('file:') && externalFile(importer, entry.version))
           throw Error('File dependency resolves outside the committed project: ' + name);
         if (entry.version.startsWith('link:')) links.push({ importer, name, rel: entry.version.slice(5) });
+        workspaceWide ||= embeddedDirectory.test(entry.version);
+        if (entry.version.startsWith('file:')) localFiles.push({ importer, name, rel: entry.version.slice(5) });
         if (name.startsWith('@omnitron-dev/')) frameworkInputs.push({ importer, name, dependency: entry });
       }
     }
@@ -101,7 +124,17 @@ function readGraph(lockfile: string) {
     if (Object.keys(graph.patchedDependencies ?? {}).some(key => key.startsWith('@omnitron-dev/')))
       throw Error('Local patches of framework packages cannot be attested');
   }
-  return { links, packages, vendored, frameworkInputs, snapshots, importers: [...new Set(importers)] };
+  // Injected file: packages are root-relative. A parenthesis can start a
+  // peer suffix or be part of a directory name, even in a later lock document.
+  const ambiguous = new Set(importers.filter(name => name.includes('(')).map(name => path.posix.normalize(name.slice(0, name.indexOf('(')))));
+  const localDirectories: Link[] = [];
+  for (const { importer, name, rel } of localFiles) {
+    const suffix = rel.indexOf('(');
+    const file = suffix === -1 ? rel : rel.slice(0, suffix);
+    if (suffix >= 0 && ambiguous.has(path.posix.normalize(file))) workspaceWide = true;
+    else if (!file.endsWith('.tgz')) localDirectories.push({ importer, name, rel: path.posix.relative(importer, file) });
+  }
+  return { links, localDirectories, workspaceWide, packages, vendored, frameworkInputs, snapshots, importers: [...new Set(importers)] };
 }
 
 /**
@@ -145,7 +178,7 @@ function layoutOf(links: Link[]): LinkLayout | { refusal: string } | null {
 /** Compatibility API for projects which explicitly reproduce a linked checkout. */
 export function readLinkLayout(lockfile: string): LinkLayout | { refusal: string } {
   try {
-    return layoutOf(readGraph(lockfile).links) ?? { refusal: 'the lockfile links nothing outside the project — there is no omni checkout to lay out' };
+    return layoutOf(readReleaseGraph(lockfile).links) ?? { refusal: 'the lockfile links nothing outside the project — there is no omni checkout to lay out' };
   } catch (error) { return { refusal: (error as Error).message }; }
 }
 
@@ -154,8 +187,8 @@ export type FrameworkLayout =
   | { kind: 'registry'; packages: RegistryPackage[]; importers: string[] }
   | { kind: 'vendored'; packages: VendoredPackage[]; importers: string[] };
 
-export function readFrameworkLayout(lockfile: string, { requireCore = true } = {}): FrameworkLayout {
-  const graph = readGraph(lockfile);
+export function readFrameworkLayout(lockfile: string | ReturnType<typeof readReleaseGraph>, { requireCore = true } = {}): FrameworkLayout {
+  const graph = typeof lockfile === 'string' ? readReleaseGraph(lockfile) : lockfile;
   const linked = layoutOf(graph.links);
   if (linked && 'refusal' in linked) throw Error(linked.refusal);
   if (graph.vendored.length) {

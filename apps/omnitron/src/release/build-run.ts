@@ -22,9 +22,10 @@ import { fileURLToPath } from 'node:url';
 import { resolveProjectStacks } from '../config/project-stacks.js';
 import { ProjectRegistry } from '../project/registry.js';
 import { assembleManifest, gateOutcomesFromGates, releaseId, type ManifestInput } from './builder.js';
-import { planBuildRoot, readFrameworkLayout, resolveCheckouts } from './layout.js';
+import { planBuildRoot, readFrameworkLayout, readReleaseGraph, resolveCheckouts } from './layout.js';
+import { checkGateCoverage, packageGateSelection, prepareReleaseTests, validateTestSelection } from './test-selection.js';
 import { assertReleaseId, releasesRoot } from './load.js';
-import { releaseWorkspaceDirectory } from './workspace-source.js';
+import { releaseTestScope, releaseWorkspaceDirectory } from './workspace-source.js';
 import { readPackageGates, runPackageGates } from './package-gates.js';
 import { must, runStep, uncertainBuildStep } from './build-step.js';
 import { resolveRegistryFramework } from './registry-framework.js';
@@ -53,6 +54,10 @@ export interface ReleaseBuildOptions {
   keepSource?: boolean;
   /** Record every gate as not-run instead of running them — for a look, never for a stack. */
   skipGates?: boolean;
+  tests?: 'all' | 'affected' | 'none';
+  testBase?: string;
+  /** A journaled issuer must be building the workspace reviewed on the controller. */
+  testScope?: string;
   /** A store publication can only use artifacts from a complete, passing gate run. */
   forPublication?: boolean;
   /**
@@ -142,17 +147,11 @@ export interface BuildOutcome {
  * the omni clone. Zero links is its own refusal: an install that linked
  * nothing has built nothing against omni at all.
  */
-function linkedOutside(projectDir: string, omniDir: string): { checked: number; outside: string[] } {
-  const places = [projectDir];
-  for (const group of ['apps', 'packages']) {
-    const dir = path.join(projectDir, group);
-    if (!fs.existsSync(dir)) continue;
-    for (const name of fs.readdirSync(dir)) places.push(path.join(dir, name));
-  }
+function linkedOutside(projectDir: string, omniDir: string, importers: readonly string[]): { checked: number; outside: string[] } {
   let checked = 0;
   const outside: string[] = [];
-  for (const place of places) {
-    const scope = path.join(place, 'node_modules', '@omnitron-dev');
+  for (const importer of new Set(['.', ...importers])) {
+    const scope = path.join(projectDir, importer, 'node_modules', '@omnitron-dev');
     if (!fs.existsSync(scope)) continue;
     for (const name of fs.readdirSync(scope)) {
       const link = path.join(scope, name);
@@ -391,6 +390,9 @@ async function buildRelease(
   where: { root?: string; tmp?: string },
 ): Promise<BuildOutcome> {
   const started = Date.now();
+  validateTestSelection(options);
+  if (options.tests === 'affected' && !options.testBase)
+    throw Error('Affected tests require a selected stack release or an explicit --test-base SHA');
   const releasesDirectory = releasesRoot();
   if (process.env['OMNITRON_RELEASES_DIR'] === undefined)
     fs.mkdirSync(releasesDirectory, { recursive: true });
@@ -428,7 +430,7 @@ async function buildRelease(
   }
 
   let id: string | null = null;
-  const say = (phase: string, percent: number, more: { gates?: readonly GateOutcome[] } = {}) =>
+  const say = (phase: string, percent: number, more: Pick<BuildPhase, 'gates' | 'testPlan'> = {}) =>
     onPhase({ phase, percent, at: new Date().toISOString(), ...(id ? { releaseId: id } : {}), ...more });
   const announceFramework = (source: FrameworkSource, commit: string) =>
     say(`framework source: ${source.repository}${source.ref ? ' [' + source.ref + ']' : ''} @ ${commit}`, 2);
@@ -441,11 +443,19 @@ async function buildRelease(
   const projectSource = await readReleaseSource(repositoryPath, projectSha);
   const projectPrefix = path.relative(repositoryPath, projectPath).split(path.sep).join('/');
   const workspace = await releaseWorkspaceDirectory(repositoryPath, projectSha, projectPrefix);
+  if (options.testScope !== undefined && options.testScope !== releaseTestScope(projectPrefix, workspace))
+    throw Error('The issuer registration points to a different project directory or workspace. Review the build again');
   const workspacePath = path.join(repositoryPath, workspace);
   const lockPath = path.posix.join(workspace, 'pnpm-lock.yaml');
-  const layout = readFrameworkLayout(await git(['show', `${projectSha}:${lockPath}`], repositoryPath));
+  const graph = readReleaseGraph(await git(['show', `${projectSha}:${lockPath}`], repositoryPath));
+  const layout = readFrameworkLayout(graph);
   const workspaceManifest = JSON.parse(await git(['show', `${projectSha}:${path.posix.join(workspace, 'package.json')}`], repositoryPath));
   assertFrameworkInput(workspaceManifest, layout.kind);
+  const mode = options.tests;
+  const selectTests = mode === 'affected' || mode === 'none' ? await prepareReleaseTests({
+    mode, base: options.testBase, head: projectSha, workspace, graph,
+    catalog: workspaceManifest.omnitron?.release?.testSelection, git: args => git(args, repositoryPath),
+  }) : undefined;
   let selectedSource = projectFrameworkSource(workspaceManifest, options.frameworkSource);
   let checkout: { path: string; sha: string; layout: import('./layout.js').LinkLayout; source?: FrameworkSource } | undefined;
   let pristineProject: string | undefined;
@@ -599,7 +609,7 @@ async function buildRelease(
   const projectInstallLog = path.join(logs, 'install-project.log');
   await must('project install', step('pnpm', ['install', '--frozen-lockfile'], { cwd: plan.projectDir, logFile: projectInstallLog, timeoutMs: 30 * MINUTE }), projectInstallLog);
   if (omniDir) {
-    const links = linkedOutside(plan.projectDir, omniDir);
+    const links = linkedOutside(plan.projectDir, omniDir, graph.importers);
     if (links.checked === 0) throw new Error(`The install linked no @omnitron-dev package at all — nothing was built against omni. ${projectInstallLog}`);
     if (links.outside.length > 0) {
       throw new Error(
@@ -659,8 +669,22 @@ async function buildRelease(
   // three builds of ONE commit gave 21/21, 16/21 and 16/21, with a different
   // five red each time and `connect ETIMEDOUT` to containers that were up.
   // Recording the load turns the next hour in a diff into one glance.
+  const configDirectory = path.join(plan.repositoryDir, projectPrefix);
+  const readConfig = async () => {
+    const { loadEcosystemConfig } = await import('../config/loader.js');
+    const ecosystem = await loadEcosystemConfig(configDirectory, 'release');
+    return { ...ecosystem, stacks: resolveProjectStacks(ecosystem, configDirectory, projectName) };
+  };
+  const scopedConfig = selectTests ? await readConfig() : undefined;
+  const targetStack = options.forStack && scopedConfig?.stacks[options.forStack];
+  if (scopedConfig && options.forStack && !targetStack)
+    throw Error('Cannot resolve required checks for stack ' + options.forStack);
+  const testPlan = selectTests?.((targetStack && targetStack.release?.requiredGates) || []);
+  if (testPlan) say(`Tests ${mode}: ${testPlan.selected.length} gates selected, ${testPlan.omitted.length} omitted` +
+    (testPlan.base ? ' from ' + testPlan.base : ''), 49, { testPlan });
   const loadAtGateStart = os.loadavg() as [number, number, number];
-  const packageGates = readPackageGates(plan.projectDir);
+  const declaredGates = readPackageGates(plan.projectDir);
+  const packageGates = declaredGates && testPlan ? packageGateSelection(declaredGates, testPlan) : declaredGates;
   let gates: GateOutcome[];
   if (options.skipGates) {
     gates = [{ name: 'gates', status: 'not-run', detail: 'skipped by --skip-gates' }];
@@ -681,12 +705,14 @@ async function buildRelease(
     stillWanted();
     say('running the gates', 50);
     const gatesLog = path.join(logs, 'gates.log');
-    const r = await step('node', ['scripts/gates.mjs', '--json', `--logs=${path.join(releaseRoot, 'gate-logs')}`], {
+    const r = await step('node', ['scripts/gates.mjs', '--json', `--logs=${path.join(releaseRoot, 'gate-logs')}`,
+      ...(testPlan ? ['--only=' + testPlan.selected.join(',')] : [])], {
       cwd: plan.projectDir,
       logFile: gatesLog,
       timeoutMs: 120 * MINUTE,
     });
     gates = gateOutcomesFromGates(r.stdout, r.code, r.timedOut ? 'timed-out' : signal?.aborted || r.code === null ? 'killed' : undefined);
+    if (testPlan) gates = checkGateCoverage(gates, testPlan);
     const passed = gates.filter((g) => g.status === 'passed').length;
     say(`gates: ${passed} of ${gates.length} passed`, 80, { gates });
   }
@@ -706,10 +732,7 @@ async function buildRelease(
   }
 
   stillWanted();
-  const { loadEcosystemConfig } = await import('../config/loader.js');
-  const configDirectory = path.join(plan.repositoryDir, projectPrefix);
-  const ecosystem = await loadEcosystemConfig(configDirectory, 'release');
-  const config = { ...ecosystem, stacks: resolveProjectStacks(ecosystem, configDirectory, projectName) };
+  const config = scopedConfig ?? await readConfig();
 
   const provenance = {
     id,
@@ -717,6 +740,8 @@ async function buildRelease(
       ...(workspace !== projectPrefix && { workspace }) },
     omni: omniSource, target: await (await import('./target-runtime.js')).targetRuntime(),
     gates, omnitron, packages: builtPackages, machine, builtBy: `${os.userInfo().username}@${os.hostname()}`,
+    ...(testPlan ? { testPlan } : mode === 'all' && gates.length
+      ? { testPlan: { mode, selected: gates.map(gate => gate.name), omitted: [] } as const } : {}),
   };
   const finish = (products: Pick<ManifestInput, 'artifacts' | 'artifactFailures' | 'importedArtifacts' | 'imports' | 'statics' | 'migrations'>): BuildOutcome => {
     const manifest = assembleManifest({ ...provenance, ...products, builtAt: new Date() });

@@ -62,6 +62,7 @@ export interface ReleaseSummary {
    * to make one decision.
    */
   readonly gateList: readonly GateOutcome[];
+  readonly testPlan?: ReleaseManifest['testPlan'];
   readonly artifacts: { count: number; bytes: number; apps: string[]; failed: string[] };
   readonly statics: { stack: string; files: number; bytes: number } | null;
   /** What the release carries: artifacts, statics, gate logs. Not the clones. */
@@ -182,6 +183,7 @@ function summarise(id: string, dir: string, manifest: ReleaseManifest | null, ma
     builtBy: manifest?.builtBy ?? null,
     builtWith: manifest?.builtWith?.omnitron ?? null,
     projectCommit: manifest?.project.commit ?? null,
+    ...(manifest?.testPlan && { testPlan: manifest.testPlan }),
     omniCommit: manifest?.omni.commit ?? null,
     projectRepo: manifest?.project.repo ?? null,
     omniRepo: manifest?.omni.repo ?? null,

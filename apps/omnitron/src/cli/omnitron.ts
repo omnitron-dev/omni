@@ -601,9 +601,11 @@ stack
 stack
   .command('status <project> <stack>')
   .description('Show stack detail (apps, nodes, infrastructure, sync)')
-  .structuredAction(async (projectName, stackName) => {
+  .option('--wait-healthy <seconds>', 'Wait for two healthy observations of the same generations (1–3600 seconds)')
+  .option('--deployment-review <digest>', 'Require the confirmed deployment with this digest when waiting')
+  .structuredAction(async (projectName, stackName, options) => {
     const { stackStatusCommand } = await import('../commands/stack.js');
-    await stackStatusCommand(projectName, stackName);
+    await stackStatusCommand(projectName, stackName, options.waitHealthy, options.deploymentReview);
   });
 
 stack
@@ -762,6 +764,7 @@ stack
   .option('--recovery-run <uuid>', 'Native qualification run for the recovery release')
   .option('--recovery-probe <commit>', 'Full Git commit of the qualified application recovery probe')
   .option('--deployment-review <digest>', 'Replace a release on the selected recipient using the complete deployment review')
+  .option('--wait-healthy <seconds>', 'Confirm stable health after a reviewed deployment (1–3600 seconds)')
   .option('--review <digest>', 'Start in preserve mode only if launch and infrastructure still match this review')
   // For an operator who doubts a node's record of what an app runs: every
   // artifact is shipped and every app restarted, whatever the record says.
@@ -777,6 +780,7 @@ stack
       ...(typeof options.recoveryProbe === 'string' && { recoveryProbe: options.recoveryProbe }),
       ...(typeof options.recoveryRun === 'string' && { recoveryRun: options.recoveryRun }),
       ...(typeof options.deploymentReview === 'string' ? { deploymentReview: options.deploymentReview } : {}),
+      ...(typeof options.waitHealthy === 'string' ? { waitHealthy: options.waitHealthy } : {}),
       ...(typeof options.infrastructure === 'string' ? { infrastructure: options.infrastructure as 'preserve' | 'reconcile' } : {}),
       ...(options.dryRun === true ? { dryRun: true } : {}),
       ...(typeof options.review === 'string' ? { review: options.review } : {}),
@@ -1255,6 +1259,8 @@ const release = program
   .description('Build and inspect project releases with verified framework inputs');
 
 release.command('plan-build <project> <stack>').description('Write a reviewable Pipeline for a build on the selected issuer')
+  .option('--tests <mode>', 'Application suites: all (default), affected, none. Required checks always run.')
+  .option('--test-base <sha>', 'Compare with this full project SHA for affected tests (default: selected release)')
   .requiredOption('--issuer <name>', 'Registered build node or the name of the builder used by --workflow')
   .requiredOption('--project-commit <sha>', 'Full project Git revision')
   .requiredOption('--omni-commit <sha>', 'Full framework Git revision')
@@ -1264,17 +1270,22 @@ release.command('plan-build <project> <stack>').description('Write a reviewable 
   .option('--issuer-host <address>', 'Loopback address of the workflow builder (default 127.0.0.1)')
   .option('--issuer-fingerprint <sha256>', 'Independently verified SSH host fingerprint of the workflow builder')
   .structuredAction(async (projectName: string, stackName: string, options: { issuer: string; projectCommit: string; omniCommit: string;
-    output: string; workflow?: string; issuerPort?: string; issuerHost?: '127.0.0.1' | '::1'; issuerFingerprint?: string }) => {
+    output: string; workflow?: string; issuerPort?: string; issuerHost?: '127.0.0.1' | '::1'; issuerFingerprint?: string;
+    tests?: 'all' | 'affected' | 'none'; testBase?: string }) => {
     const { bindBuildIssuer, deploymentBuildDefinition } = await import('../services/deployment-build-pipeline.js');
+    const { issuerBuildTests } = await import('../commands/release.js');
     const { checkPipelineDefinition } = await import('../services/pipeline-definition.js');
     const { parseDefinition } = await import('../commands/pipeline.js');
     const { readFile, writeFile } = await import('node:fs/promises');
     const source = { project: projectName, stack: stackName, projectCommit: options.projectCommit, omniCommit: options.omniCommit };
+    if (options.workflow && (options.tests !== undefined || options.testBase !== undefined))
+      throw Error('A custom workflow controls its own tests. Configure the selection in its build command.');
     if (!options.workflow && (options.issuerPort || options.issuerHost || options.issuerFingerprint))
       throw Error('Issuer endpoint options require --workflow');
     const definition = options.workflow ? bindBuildIssuer(parseDefinition(await readFile(options.workflow, 'utf8')), {
       ...source, issuer: options.issuer, host: options.issuerHost ?? '127.0.0.1', port: Number(options.issuerPort), fingerprint: options.issuerFingerprint ?? '',
-    }) : deploymentBuildDefinition({ ...source, nodeId: options.issuer });
+    }) : deploymentBuildDefinition({ ...source, nodeId: options.issuer,
+      ...await issuerBuildTests(projectName, stackName, options) });
     await checkPipelineDefinition(definition);
     await writeFile(options.output, JSON.stringify(definition, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     const { emitJson } = await import('../commands/output.js');
@@ -1284,9 +1295,11 @@ release.command('plan-build <project> <stack>').description('Write a reviewable 
 release
   .command('build <project>')
   .description('Build a clean project revision with its locked framework, run gates and package the artifacts')
+  .option('--preview-tests', 'List the checks for a committed project revision without installing or building')
   .option('--detach', 'Submit to the controller and return a build ID for CLI or Console')
   .option('--publish', 'Build on the controller and publish verified artifacts to its configured release store')
   .option('--journal', 'Stream phases to stderr and return the compact manifest receipt in --json mode')
+  .option('--test-scope <digest>', 'Workspace digest supplied by a journaled issuer plan')
   .option('--issuer <node-id>', 'Run the build through a journaled Pipeline on a registered issuer')
   .option('--run-id <uuid>', 'Stable Pipeline request identity for an issuer build')
   .option('--project-commit <sha>', "The project commit to build (default: the project checkout's HEAD)")
@@ -1294,24 +1307,37 @@ release
   .option('--framework-repository <repository>', 'Override the committed SDK source repository for this build')
   .option('--framework-ref <ref>', 'Require a full refs/heads/... or refs/tags/... in the selected SDK repository')
   .option('--keep-source', 'Keep the clones after a successful build')
+  .option('--tests <mode>', 'Application suites: all (default), affected, none. Required checks always run.')
+  .option('--test-base <sha>', 'Compare with this full project SHA for affected tests (default: selected release)')
   .option('--skip-gates', 'Record every gate as not-run instead of running them — a look, never a release for a stack')
   .option('--for <stack>', "Also build this stack's static gateway bundle. Application archives target the build host.")
   .structuredAction(
     async (
       projectName: string,
-      options: { detach?: boolean; publish?: boolean; journal?: boolean; issuer?: string; runId?: string; projectCommit?: string; omniCommit?: string; frameworkRepository?: string; frameworkRef?: string; keepSource?: boolean; skipGates?: boolean; for?: string },
+      options: { previewTests?: boolean; testScope?: string; detach?: boolean; publish?: boolean; journal?: boolean; issuer?: string; runId?: string; projectCommit?: string; omniCommit?: string; frameworkRepository?: string; frameworkRef?: string; keepSource?: boolean; skipGates?: boolean; for?: string;
+        tests?: 'all' | 'affected' | 'none'; testBase?: string },
     ) => {
-      const { releaseBuildCommand } = await import('../commands/release.js');
+      const { releaseBuildCommand, issuerBuildTests } = await import('../commands/release.js');
       const { parseFrameworkSource } = await import('../shared/framework-source.js');
-      const { detach, frameworkRepository, frameworkRef, issuer, runId, ...buildOptions } = options;
+      const { detach, frameworkRepository, frameworkRef, issuer, runId, previewTests, ...buildOptions } = options;
+      if (options.testScope !== undefined && (issuer || !options.journal)) throw Error('Only the issuer can consume --test-scope with --journal');
+      if (previewTests) {
+        if (issuer || runId !== undefined || detach || options.publish || options.journal || options.keepSource ||
+            options.skipGates || options.omniCommit || frameworkRepository || frameworkRef)
+          throw Error('--preview-tests accepts only --for, --project-commit, --tests and --test-base');
+        const { previewTestsCommand } = await import('../commands/release.js');
+        await previewTestsCommand(projectName, { ...buildOptions, ...(options.for && { forStack: options.for }) });
+        return;
+      }
       if (issuer) {
         if (!options.for || !options.projectCommit || !options.omniCommit || detach || options.publish || options.journal ||
             frameworkRepository || frameworkRef || options.keepSource || options.skipGates)
-          throw Error('--issuer requires --for, --project-commit and --omni-commit, committed configuration and full gates');
+          throw Error('--issuer requires --for, --project-commit and --omni-commit, committed configuration and mandatory gates');
         const { deploymentBuildDefinition } = await import('../services/deployment-build-pipeline.js');
         const { pipelineRunCommand } = await import('../commands/pipeline.js');
         await pipelineRunCommand(deploymentBuildDefinition({ project: projectName, stack: options.for, nodeId: issuer,
-          projectCommit: options.projectCommit, omniCommit: options.omniCommit }), { ...(runId && { runId }) });
+          projectCommit: options.projectCommit, omniCommit: options.omniCommit,
+          ...await issuerBuildTests(projectName, options.for, options) }), { ...(runId && { runId }) });
         return;
       }
       if (runId !== undefined) throw Error('--run-id requires --issuer');

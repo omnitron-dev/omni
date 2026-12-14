@@ -13,6 +13,25 @@ vi.mock('../../src/daemon/daemon-client.js', async importOriginal => ({
 }));
 afterEach(() => { vi.restoreAllMocks(); resetEnvCache(); });
 describe('portable topology CLI documents', () => {
+  it('offers an exact health-checked action only after admission, even when no recovery run is needed', async () => {
+    setEnvOverride({ OMNITRON_OUTPUT: 'json' });
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const digest = '1'.repeat(64);
+    const deployment = { digest, release: 'revision', nodeId: 'edge', rollback: { release: 'prior' },
+      stop: { applications: ['api'], containers: ['db'] } };
+    try {
+      for (const ok of [true, false]) {
+        api.checkRelease.mockResolvedValueOnce({ ok, deployment, because: ok ? 'reviewed' : 'changed' });
+        await stackStartCommand('sample', 'test', { dryRun: true, release: 'revision' });
+        const result = JSON.parse(String(output.mock.lastCall?.[0]));
+        if (ok) {
+          expect(result.data.action).toContain(digest);
+          expect(result.data.action).toContain('--wait-healthy 120');
+        } else expect(result.data?.action).toBeUndefined();
+      }
+      expect(api.startStack).not.toHaveBeenCalled();
+    } finally { process.exitCode = undefined; }
+  });
   it('previews preserved containers and forwards only an explicit review to the same RPC', async () => {
     setEnvOverride({ OMNITRON_OUTPUT: 'json' });
     const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);

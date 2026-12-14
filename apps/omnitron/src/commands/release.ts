@@ -4,7 +4,7 @@
  * A deployment compiles whatever the deploying machine's disk holds. A
  * release is built from a named commit of BOTH repositories — the project,
  * and omni, whose packages are vendored into every artifact — in clean
- * clones, with every gate run against those clones, and the artifacts packed
+ * clones, with the selected gates run against those clones, and the artifacts packed
  * from them. Nothing of the developer's working tree takes part: not their
  * uncommitted edits, not their `dist`, not their omni.
  *
@@ -29,6 +29,7 @@ import { createDaemonClient, LONG_REQUEST_TIMEOUT } from '../daemon/daemon-clien
 import { describeAbsence } from './daemon-required.js';
 import { emitError, emitJson, isJsonMode } from './output.js';
 import { runReleaseBuild, type ReleaseBuildOptions } from '../release/build-run.js';
+import { selectedTestBase, validateTestSelection } from '../release/test-selection.js';
 import type { ReleaseArtifact, ReleaseManifest } from '../release/manifest.js';
 import {
   listReleases,
@@ -58,7 +59,11 @@ import {
 
 export type { ReleaseBuildOptions };
 
-const MINUTE = 60_000;
+function elapsed(ms: number) {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return seconds ? seconds + 's' : '<1s';
+  return Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's';
+}
 
 /** Compatibility hint for older services; current services return one latest record per stack. */
 const DEPLOYMENT_ROWS = 200;
@@ -198,20 +203,86 @@ export async function releaseStatusCommand(project: string, options: { inspectIn
 // build
 // ---------------------------------------------------------------------------
 
+type TestOptions = Pick<ReleaseBuildOptions, 'tests' | 'testBase' | 'skipGates'>;
+
+async function localBuildTarget(project: string, stack?: string) {
+  const { ProjectRegistry } = await import('../project/registry.js');
+  const registry = ProjectRegistry.open();
+  const target = stack ? registry.resolveStack({ project, stack }) : { project, stack };
+  const registered = registry.get(target.project);
+  if (!registered) throw Error(`Unknown project '${project}'. See omnitron project list.`);
+  return { ...target, path: registered.path };
+}
+
+/** Resolve the baseline before submitting a plan so retries compare the exact same revisions. */
+export async function pinnedBuildTests(project: string, stack: string | undefined, options: TestOptions) {
+  validateTestSelection(options);
+  if (options.tests === 'none') return { tests: 'none' as const };
+  if (options.tests !== 'affected') return {};
+  if (options.testBase) return { tests: 'affected' as const, testBase: options.testBase };
+  if (!stack) throw Error('Affected tests require a stack or --test-base with the full project SHA');
+  const client = createDaemonClient();
+  try {
+    const projects = await client.service<IProjectRpcService>('OmnitronProject');
+    const selection = (await projects.getStack({ project, stack })).selectedRelease;
+    const service = await client.service<IOmnitronReleaseService>('OmnitronRelease');
+    const testBase = await selectedTestBase(selection, id => service.get({ id }), (await localBuildTarget(project, stack)).path);
+    return { tests: 'affected' as const, testBase };
+  } finally { await client.disconnect(); }
+}
+
+export async function issuerBuildTests(project: string, stack: string, options: TestOptions & { projectCommit?: string }) {
+  const tests = await pinnedBuildTests(project, stack, options);
+  if (!tests.tests) return tests;
+  if (!options.projectCommit || !/^[a-f0-9]{40}$/.test(options.projectCommit))
+    throw Error('A scoped issuer build requires a full project commit');
+  const target = await localBuildTarget(project, stack);
+  const { releaseLocation, releaseTestScope, releaseWorkspaceDirectory } = await import('../release/workspace-source.js');
+  const { root, configuration } = await releaseLocation(target.path);
+  const workspace = await releaseWorkspaceDirectory(root, options.projectCommit, configuration);
+  return { ...tests, testScope: releaseTestScope(configuration, workspace) };
+}
+
+function showTestPlan(plan: ReleaseManifest['testPlan']): void {
+  if (!plan) return;
+  log.info(`  Tests ${plan.mode}${plan.base ? ' since ' + plan.base.slice(0, 12) : ''} · ${plan.selected.length} checks selected · ${plan.omitted.length} omitted`);
+  if (plan.changedPackages?.length) log.info('  Changed ' + plan.changedPackages.map(path => path === '.' ? 'workspace root' : path).join(', '));
+  log.info('  Selected ' + plan.selected.join(', '));
+  if (plan.omitted.length) log.info('  Omitted ' + plan.omitted.join(', '));
+}
+
+export async function previewTestsCommand(projectName: string, options: ReleaseBuildOptions): Promise<void> {
+  const tests = await pinnedBuildTests(projectName, options.forStack, options);
+  const project = await localBuildTarget(projectName, options.forStack);
+  const { previewReleaseTests } = await import('../release/test-preview.js');
+  const preview = await previewReleaseTests(project.path, { ...tests,
+    ...(project.stack && { forStack: project.stack }), ...(options.projectCommit && { projectCommit: options.projectCommit }) });
+  if (emitJson({ project: projectName, ...(options.forStack && { stack: options.forStack }), ...preview })) return;
+  log.info(`Test preview · ${projectName}${options.forStack ? '/' + options.forStack : ''} · ${preview.projectCommit}`);
+  showTestPlan(preview.testPlan);
+  if (preview.stackPolicy === 'deferred') log.warn('The build will read the stack configuration and may require additional checks.');
+  if (preview.shallow) log.warn('This checkout has limited history. Check the same range on the issuer.');
+}
+
 export async function releaseBuildCommand(projectName: string, options: ReleaseBuildOptions & { publish?: boolean; journal?: boolean } = {}, detach = false): Promise<void> {
+  const tests = await pinnedBuildTests(projectName, options.forStack, options);
   if (options.journal && (!isJsonMode() || detach || options.publish || !options.forStack || options.skipGates))
-    throw Error('--journal requires a foreground --json build with a stack and full gates');
+    throw Error('--journal requires a foreground --json build with a stack and mandatory gates');
+  if (options.testScope !== undefined && (!options.journal || !tests.tests || !/^[a-f0-9]{64}$/.test(options.testScope)))
+    throw Error('The test scope belongs to a journaled issuer build');
   if (detach || options.publish) {
     const client = createDaemonClient();
     try {
       const service = await client.service<IOmnitronReleaseService>('OmnitronRelease');
-      if (options.publish || options.frameworkSource) {
+      if (options.publish || options.frameworkSource || tests.tests) {
         const support = await service.preflight();
+        if (tests.tests && support.testSelection !== 1) throw Error('This controller cannot select tests. Update the controller or use --tests all.');
         if (options.publish && support.publish !== 1) throw new Error('This controller cannot publish builds. Configure its release store and check its version.');
         if (options.frameworkSource && support.frameworkSource !== 1) throw new Error('This controller cannot bind an explicit SDK source. Update the controller before submitting this build.');
       }
       const record = await service.build({
         project: projectName,
+        ...tests,
         ...(options.projectCommit && { projectCommit: options.projectCommit }),
         ...(options.omniCommit && { omniCommit: options.omniCommit }),
         ...(options.frameworkSource && { frameworkSource: options.frameworkSource }),
@@ -247,7 +318,13 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
   try {
-    const outcome = await runReleaseBuild(projectName, { ...options, signal: options.signal ?? stop.signal }, (p) => {
+    if (!isJsonMode() && tests.tests)
+      log.info(`Application tests · ${tests.tests}${tests.testBase ? ' since ' + tests.testBase.slice(0, 12) : ''} · required checks stay enabled`);
+    const target = options.forStack ? await localBuildTarget(projectName, options.forStack) : undefined;
+    if (options.journal && target && (target.project !== projectName || target.stack !== options.forStack))
+      throw Error('The issuer build must use the registered project and stack identities');
+    const outcome = await runReleaseBuild(target?.project ?? projectName, { ...options, ...tests,
+      ...(target?.stack && { forStack: target.stack }), signal: options.signal ?? stop.signal }, (p) => {
       if (options.journal) process.stderr.write(JSON.stringify({ at: p.at, phase: p.phase, percent: p.percent,
         ...(p.releaseId && { releaseId: p.releaseId }) }) + '\n');
       if (isJsonMode()) return;
@@ -265,11 +342,13 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
     if (checks.exitCode) process.exitCode = checks.exitCode;
     if (options.journal) {
       emitJson({ protocol: 1, project: projectName, stack: options.forStack, releaseId: m.id,
-        projectCommit: m.project.commit, omniCommit: m.omni.commit, manifestSha256: outcome.manifestSha256, checks });
+        projectCommit: m.project.commit, omniCommit: m.omni.commit, manifestSha256: outcome.manifestSha256, checks,
+        ...(m.testPlan && { testPlan: m.testPlan }), ...(options.testScope && { testScope: options.testScope }) });
       return;
     }
     if (emitJson({ ...outcome, checks })) return;
-    const summary = `Release ${outcome.id} — ${Math.round(outcome.durationMs / MINUTE)} min`;
+    const summary = `Release ${outcome.id} · ${elapsed(outcome.durationMs)}`;
+    showTestPlan(m.testPlan);
     if (checks.exitCode === 0) log.success(summary);
     else {
       log.warn(`${summary} — checks did not pass; retained for diagnosis`);
@@ -287,7 +366,7 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
     if (publication.state !== 'recorded') log.warn(`  ${publication.label}: ${publication.detail}`);
     log.info(`  manifest: ${outcome.manifestPath}`);
   } catch (err) {
-    const message = `Release build failed after ${Math.round((Date.now() - started) / MINUTE)} min: ${(err as Error).message}`;
+    const message = `Release build failed after ${elapsed(Date.now() - started)}. ${(err as Error).message}`;
     if (isJsonMode()) emitError(message, { project: projectName });
     else log.error(message);
     if (releaseRoot) {
@@ -313,6 +392,7 @@ export async function releaseJobsCommand(action: 'preflight' | 'list' | 'show' |
         if (result.store) log.info('Configured destination: ' +
           (result.store.state === 'configured' ? result.store.location : result.store.state));
         log.info('Release catalog: ' + result.root);
+        log.info('Application tests · ' + (result.testSelection === 1 ? 'all, affected, none (required checks stay enabled)' : 'all'));
         if (!result.canBuild) log.error('Missing build tools: ' + result.missingTools.join(', '));
       }
       if (!result.canBuild) process.exitCode = 1;
@@ -322,7 +402,7 @@ export async function releaseJobsCommand(action: 'preflight' | 'list' | 'show' |
       const jobs = (await service.builds()).filter(job => !id || job.request.project === id);
       if (!emitJson(jobs)) {
         if (jobs.length === 0) log.info('No build jobs');
-        for (const job of jobs) log.info(`${job.buildId}  ${job.request.project}  ${job.state}  ${job.percent}%  ${job.phase}`);
+        for (const job of jobs) log.info(`${job.buildId}  ${job.request.project}  ${job.state}  ${job.percent}%  ${job.phase}${job.request.tests ? ' · tests ' + job.request.tests : ''}`);
       }
       return;
     }
@@ -340,6 +420,9 @@ export async function releaseJobsCommand(action: 'preflight' | 'list' | 'show' |
     if (!emitJson(job)) {
       log.info(`${job.buildId}  ${job.request.project}  ${job.state}  ${job.percent}%  ${job.phase}`);
       if (job.releaseId) log.info('Release ' + job.releaseId);
+      if (job.testPlan) showTestPlan(job.testPlan);
+      else if (job.request.tests) log.info('Application tests · ' + job.request.tests + (job.request.testBase ? ' since ' + job.request.testBase.slice(0, 12) : ''));
+      if (typeof job.durationMs === 'number') log.info('Elapsed · ' + elapsed(job.durationMs));
       if (job.publication) log.info(`Published to ${job.publication.location} · index sha256 ${job.publication.indexSha256}`);
       for (const gate of job.gates) log.info(`  ${gate.name}  ${gate.status}`);
       if (job.error) log.error(job.error);
@@ -552,6 +635,7 @@ export async function releaseShowCommand(id: string): Promise<void> {
     log.info(`  ${what}: ${source.commit.slice(0, 12)} ${source.repo} — ${publication.label} (build-time snapshot)`);
     if (source.ref) log.info(`    required source ref: ${source.ref}`);
   }
+  showTestPlan(m.testPlan);
   const none = noGateRan(m.gates);
   const failed = m.gates.filter((g) => g.status !== 'passed');
   log.info(none ? '  gates: none ran' : `  gates: ${m.gates.length - failed.length} of ${m.gates.length} passed`);

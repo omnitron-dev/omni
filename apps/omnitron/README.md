@@ -130,6 +130,68 @@ architecture, Node binary, ABI and libc. The executable's SHA-256 is part of
 the release target. `omnitron release build <project> --for <stack>` also builds
 the static frontend with that stack's environment.
 
+### Choose checks before a build
+
+Start in **Projects → Deployments**, select the stack and choose **Build release**.
+Choose **Preview tests** to see which checks will run. The next build uses the
+previewed project revision and comparison commit. Changing the selection clears
+the preview. You can also preview the committed checkout from the CLI.
+The preview reads Git without installing dependencies or running the project.
+
+```sh
+omnitron release build acme --for prod --tests affected --preview-tests
+omnitron release build acme --for prod --tests affected --detach
+omnitron release job "$build_id" --follow
+```
+
+| Mode | Checks |
+| --- | --- |
+| `all` (default) | All configured checks |
+| `affected` | Required checks, changed packages and packages that depend on them |
+| `none` | Only the always-on checks and the stack's `release.requiredGates` |
+
+For a targeted build, commit a complete catalog in the workspace's `package.json`.
+Each test maps to one or more directories in the pnpm lockfile. For example, a
+change to a shared package runs the API tests if the API imports that package.
+
+```json
+{
+  "omnitron": {
+    "release": {
+      "testSelection": {
+        "always": ["build", "typecheck"],
+        "tests": {
+          "unit:api": ["apps/api"],
+          "unit:web": ["apps/web"],
+          "integration": ["apps/api", "apps/web"]
+        }
+      }
+    }
+  }
+}
+```
+
+Keep the catalog aligned with the gate names in your scripts. A custom
+`scripts/gates.mjs` must honor `--only=name1,name2` and report each selected
+result. The build evaluates the actual stack configuration. The preview reports
+`deferred` if it cannot resolve the policy from the static stack declaration.
+The finished manifest records the selection, omissions and outcomes.
+
+`affected` compares the candidate with the selected release's verified Git
+commit. Use `--test-base <full-sha>` to pin another ancestor. The issuer needs
+history through that ancestor. If its checkout is shallow, fetch the missing
+history before running the job or choose `all`. Changes to shared root files
+such as the lockfile select every test. Use the same source commits for preview
+and build. A scoped issuer plan also pins the Git-relative project and workspace
+directories. Moving the registration to another subproject stops the run before
+installation. Custom Xec workflows own their build flags.
+
+To ship a qualified build again, select its existing immutable release and
+review it on the destination. This skips the entire build. Diagnostic
+`--skip-gates` output remains ineligible for deployment.
+
+### Follow the build
+
 To watch a build on this controller, submit `omnitron release build <project> --for <stack> --detach`.
 For an enrolled Linux issuer with the project registered there, submit its pinned revisions to the controller.
 
@@ -493,8 +555,15 @@ The dialog shows the recipient, how many applications and containers will stop, 
 
 ```sh
 omnitron stack start acme prod --release "$next_release" --dry-run --json
-omnitron stack start acme prod --release "$next_release" --deployment-review "$digest" --json
+omnitron stack start acme prod --release "$next_release" --deployment-review "$digest" --wait-healthy 120 --json
 ```
+
+With `--wait-healthy`, the CLI requires two different healthy observations of the
+same application generations and checks the deployment receipt and manifest.
+The timeout starts after the start reply. A timeout leaves the running services
+alone. Resume observation without issuing a second start with
+`omnitron stack status acme prod --deployment-review "$digest" --wait-healthy 120`.
+For a local stack, use `omnitron stack status acme dev --wait-healthy 30`.
 
 Use the `deployment.digest` from the first command. The controller records the stop, selection and start. After a disconnect, reopen the dialog and choose **Continue deployment**, or repeat the CLI confirmation with the same release and digest. The controller checks the running generations before confirming an unacknowledged start. To return, review the previous release and confirm its new digest. A partial start permits a return to the recorded previous release when the recipient accounts for every remaining process.
 

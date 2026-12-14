@@ -19,6 +19,24 @@ const relative = (value: unknown): value is string => typeof value === 'string' 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const outcomes = ['passed', 'failed', 'not-run', 'timed-out', 'killed'];
 
+/** A successful release must account for every selected gate and none of the omitted ones. */
+export function readableTestPlan(value: unknown, recorded?: Set<string>, passing = false): boolean {
+  if (!object(value)) return false;
+  const { mode, base, changedPackages, selected, omitted } = value;
+  if (mode !== 'all' && mode !== 'none' && mode !== 'affected') return false;
+  if (mode === 'affected') {
+    if (!commit(base) || !Array.isArray(changedPackages) || changedPackages.length > 4096 ||
+        changedPackages.some(name => name !== '.' && !relative(name))) return false;
+  } else if (base !== undefined || changedPackages !== undefined) return false;
+  if (!Array.isArray(selected) || !Array.isArray(omitted) || !selected.length || selected.length + omitted.length > 256 ||
+      (mode === 'all' && omitted.length)) return false;
+  const names = [...selected, ...omitted];
+  if (new Set(names).size !== names.length || names.some(name => typeof name !== 'string' || !name.length)) return false;
+  if (!recorded) return true;
+  return !omitted.some(name => recorded.has(name)) &&
+    (!passing || (recorded.size === selected.length && selected.every(name => recorded.has(name))));
+}
+
 /** Safe to display as recorded evidence. Empty checksums and zero-byte artifacts stay
  * readable so admission can explain their refusal; readability never grants admission. */
 export function isReadableReleaseManifest(value: unknown): value is ReleaseManifest {
@@ -42,6 +60,8 @@ export function isReadableReleaseManifest(value: unknown): value is ReleaseManif
         ['durationMs', 'checks'].some(key => gate[key] !== undefined && (typeof gate[key] !== 'number' || !Number.isFinite(gate[key]) || gate[key] < 0))) return false;
     gates.add(gate['name']);
   }
+  if (value['testPlan'] !== undefined && !readableTestPlan(value['testPlan'], gates,
+    value['gates'].every(gate => gate.status === 'passed'))) return false;
   if (value['artifactFailures'] !== undefined && (!Array.isArray(value['artifactFailures']) || value['artifactFailures'].some(failure =>
     !object(failure) || typeof failure['app'] !== 'string' || typeof failure['error'] !== 'string'))) return false;
   if (value['statics'] !== undefined && (!object(value['statics']) || typeof value['statics']['stack'] !== 'string' || typeof value['statics']['dir'] !== 'string' ||

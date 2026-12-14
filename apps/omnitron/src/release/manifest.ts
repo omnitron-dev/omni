@@ -205,6 +205,15 @@ export interface ReleaseSource {
   readonly onRemote?: boolean | null;
 }
 
+/** Selection is provenance. Only actual gate outcomes can satisfy release admission. */
+export interface ReleaseTestPlan {
+  readonly mode: 'all' | 'affected' | 'none';
+  readonly base?: string;
+  readonly changedPackages?: readonly string[];
+  readonly selected: readonly string[];
+  readonly omitted: readonly string[];
+}
+
 export interface ReleaseManifest {
   readonly id: string;
   /** The project's repository and the commit this was built from. */
@@ -248,6 +257,7 @@ export interface ReleaseManifest {
    */
   readonly migrations?: Readonly<Record<string, string>>;
   readonly gates: readonly GateOutcome[];
+  readonly testPlan?: ReleaseTestPlan;
   /**
    * What the machine was doing while the gates ran.
    *

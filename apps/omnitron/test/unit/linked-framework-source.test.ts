@@ -34,24 +34,27 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   await command(origin, 'pnpm', 'install', '--lockfile-only', '--ignore-scripts');
   const sha = await commit(origin);
   const nominal = path.join(root, 'missing-framework'); await fs.symlink(origin, nominal);
-  await fs.mkdir(path.join(project, 'apps/worker'), { recursive: true });
+  await fs.mkdir(path.join(project, 'services/regional/worker'), { recursive: true });
   await fs.writeFile(path.join(project, '.gitignore'), 'node_modules/\ndist/\n');
   await fs.writeFile(path.join(project, 'package.json'), JSON.stringify({ name: 'consumer', private: true,
     dependencies: { '@omnitron-dev/omnitron': 'link:../missing-framework/apps/omnitron' },
     scripts: { 'test:release': 'node -e "process.exit(process.env.REJECT_RELEASE === \'1\' ? 1 : 0)"' },
     omnitron: { framework: { repository: '../selected-origin', ref: 'refs/heads/stable' }, release: { gates: ['test:release'] } } }));
-  await fs.writeFile(path.join(project, 'pnpm-workspace.yaml'), "packages: ['apps/*']\n");
-  await fs.writeFile(path.join(project, 'apps/worker/package.json'), JSON.stringify({ name: 'worker', version: '1.0.0',
-    dependencies: { '@omnitron-dev/titan': 'link:../../../missing-framework/packages/titan' }, scripts: { build: 'node build.mjs' } }));
-  await fs.writeFile(path.join(project, 'apps/worker/build.mjs'), "import fs from 'node:fs';fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/main.js','console.log(1);');");
-  await fs.writeFile(path.join(project, 'omnitron.config.mjs'), "export default {apps:[{name:'worker',cwd:'apps/worker',script:'dist/main.js'}]};");
+  await fs.writeFile(path.join(project, 'pnpm-workspace.yaml'), "packages: ['services/*/*']\n");
+  await fs.writeFile(path.join(project, 'services/regional/worker/package.json'), JSON.stringify({ name: 'worker', version: '1.0.0',
+    dependencies: { '@omnitron-dev/titan': 'link:../../../../missing-framework/packages/titan' }, scripts: { build: 'node build.mjs' } }));
+  await fs.writeFile(path.join(project, 'services/regional/worker/build.mjs'), "import fs from 'node:fs';fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/main.js','console.log(1);');");
+  await fs.writeFile(path.join(project, 'omnitron.config.mjs'), "export default {apps:[{name:'worker',cwd:'services/regional/worker',script:'dist/main.js'}]};");
   await fs.writeFile(path.join(project, 'omnitron.stacks.json'), JSON.stringify({ production: { type: 'remote', release: { mode: 'required' } } }));
   await command(project, 'pnpm', 'install', '--lockfile-only', '--ignore-scripts');
   await fs.unlink(nominal);
   await command(project, 'git', 'init', '-q'); await commit(project);
   vi.stubEnv('OMNITRON_HOME', path.join(root, 'instance')); vi.resetModules();
   const { ProjectRegistry } = await import('../../src/project/registry.js');
-  vi.spyOn(ProjectRegistry, 'open').mockReturnValue({ get: () => ({ name: 'consumer', path: project }) } as unknown as InstanceType<typeof ProjectRegistry>);
+  vi.spyOn(ProjectRegistry, 'open').mockReturnValue({
+    get: () => ({ name: 'consumer', path: project }),
+    resolveStack: (scope: { project: string; stack: string }) => scope,
+  } as unknown as InstanceType<typeof ProjectRegistry>);
   const { runReleaseBuild } = await import('../../src/release/build-run.js');
   const phases: string[] = [];
   const result = await runReleaseBuild('consumer', { omniCommit: sha, keepSource: true }, phase => phases.push(phase.phase));
@@ -61,6 +64,7 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   expect(result.manifest.artifacts).toEqual([expect.objectContaining({ app: 'worker', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) })]);
   expect(result.manifest.gates).toEqual([expect.objectContaining({ name: 'test:release', status: 'passed' })]);
   expect(phases).toContain(`framework source: ../selected-origin [refs/heads/stable] @ ${sha}`);
+  expect(phases).toContain('2 @omnitron-dev links resolve inside the omni clone');
   expect(await fs.readFile(path.join(result.root, 'src/missing-framework/packages/titan/dist/index.js'), 'utf8')).toContain('selected');
   await expect(fs.stat(nominal)).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(runReleaseBuild('consumer', { omniCommit: 'stable' })).rejects.toThrow('full --omni-commit');
@@ -78,8 +82,9 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   try {
     await releaseBuildCommand('consumer', { omniCommit: selectedSha, keepSource: true, forStack: 'production', journal: true,
       frameworkSource: { repository: '../override-origin', ref: 'refs/heads/stable' } });
-    report = JSON.parse(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')).data;
     const progress = stderr.mock.calls.map(([chunk]) => JSON.parse(String(chunk)));
+    expect(progress.find(phase => phase.error)).toBeUndefined();
+    report = JSON.parse(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')).data;
     expect(progress.some(phase => phase.phase === 'Gate 1 of 1: test:release')).toBe(true);
     expect(progress.some(phase => phase.releaseId === report.releaseId && phase.percent === 100)).toBe(true);
   } finally { stdout.mockRestore(); stderr.mockRestore(); }

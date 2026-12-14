@@ -959,6 +959,9 @@ export interface ReleasePreflightDto {
   readonly publish?: 1;
   /** Absent on controllers predating configurable SDK sources. */
   readonly frameworkSource?: 1;
+  /** This controller understands the release test policy and records the resulting plan. */
+  readonly testSelection?: 1;
+  readonly testPreview?: 1;
   readonly root: string;
   readonly canBuild: boolean;
   /** `git`, `pnpm`, `node` — those not on the daemon's PATH. */
@@ -1025,6 +1028,8 @@ export interface AttestStored {
   legalTextsUnread?: string;
 }
 export interface IOmnitronReleaseService {
+  previewTests(data: Pick<import('./releases.js').BuildRequest, 'project' | 'forStack' | 'projectCommit' | 'tests' | 'testBase'>):
+    Promise<import('../../release/test-preview.js').ReleaseTestPreview>;
   preflight(): Promise<ReleasePreflightDto>;
   list(): Promise<{ releases: import('../../release/store.js').ReleaseSummary[]; root: string }>;
   get(data: { id: string }): Promise<import('../../release/store.js').ReleaseDetail>;

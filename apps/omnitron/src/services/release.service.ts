@@ -23,11 +23,13 @@ import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { describeError } from '@omnitron-dev/titan/diagnostics';
 
 import { runReleaseBuild, type BuildPhase, type ReleaseBuildOptions } from '../release/build-run.js';
+import { validateTestSelection } from '../release/test-selection.js';
 import {
   listReleases,
   pruneReleases,
   readReleaseDetail,
   readReleaseManifest,
+  readReleaseManifestRecord,
   readReleaseLog,
   releasesRoot,
   type PruneResult,
@@ -82,6 +84,7 @@ export class ReleaseService {
           record.state = checks.exitCode === 0 ? 'done' : 'failed';
           record.error = checks.reason;
           record.gates = gates;
+          if (manifest.testPlan) record.testPlan = manifest.testPlan;
           record.percent = 100;
           record.phase = 'Recovered from release manifest';
           if (checks.exitCode === 0 && record.request.publish && !record.publication) {
@@ -125,6 +128,12 @@ export class ReleaseService {
     return readReleaseDetail(id);
   }
 
+  /** Resolving the comparison SHA never enumerates the release's files or reads its logs. */
+  testBaseline(id: string): Pick<ReleaseDetail, 'id' | 'manifest' | 'manifestSha256'> {
+    const { manifest, sha256 } = readReleaseManifestRecord(id, this.root());
+    return { id, manifest, manifestSha256: sha256 };
+  }
+
   log(id: string, name: string, lines?: number): { name: string; bytes: number; tail: string } {
     return readReleaseLog(id, name, lines ?? 200);
   }
@@ -163,9 +172,13 @@ export class ReleaseService {
     reauthorize?: () => Promise<unknown>,
   ): BuildRecord {
     // Validate before a request reaches records, audit output or an asynchronous build.
+    validateTestSelection(request);
+    if (request.tests === 'affected' && !request.testBase)
+      throw Error('Affected tests require a selected stack release or an explicit --test-base SHA');
     const frameworkSource = request.frameworkSource === undefined ? undefined : parseFrameworkSource(request.frameworkSource);
     if (request.publish !== undefined && typeof request.publish !== 'boolean') throw new Error('publish must be a boolean');
-    if (request.publish && (!this.publish || request.skipGates)) throw new Error('Publishing requires a configured release store and a full gate run');
+    if (request.publish && (!this.publish || request.skipGates))
+      throw new Error('Publishing requires a configured release store and a full gate run for the selected policy. Remove --skip-gates');
     const busy = [...this.records.values()].find(r => r.request.project === request.project && (r.state === 'queued' || r.state === 'running'));
     if (busy) {
       throw new Error(
@@ -184,6 +197,8 @@ export class ReleaseService {
         ...(request.omniCommit ? { omniCommit: request.omniCommit } : {}),
         ...(frameworkSource ? { frameworkSource } : {}),
         ...(request.forStack ? { forStack: request.forStack } : {}),
+        ...(request.tests && { tests: request.tests }),
+        ...(request.testBase && { testBase: request.testBase }),
         ...(request.skipGates ? { skipGates: true } : {}),
         ...(request.keepSource ? { keepSource: true } : {}),
         ...(request.publish && { publish: true }),
@@ -228,6 +243,8 @@ export class ReleaseService {
       ...(request.omniCommit ? { omniCommit: request.omniCommit } : {}),
       ...(frameworkSource ? { frameworkSource } : {}),
       ...(request.forStack ? { forStack: request.forStack } : {}),
+      ...(request.tests && { tests: request.tests }),
+      ...(request.testBase && { testBase: request.testBase }),
       ...(request.skipGates ? { skipGates: true } : {}),
       ...(request.keepSource ? { keepSource: true } : {}),
       ...(env ? { env } : {}),
@@ -251,6 +268,7 @@ export class ReleaseService {
         r.releaseId = outcome.id;
         r.manifestSha256 = outcome.manifestSha256;
         r.gates = safeGates(outcome.manifest.gates);
+        if (outcome.manifest.testPlan) r.testPlan = outcome.manifest.testPlan;
         if (checks.exitCode === 0 && request.publish && this.publish) {
           await reauthorize?.();
           controller.signal.throwIfAborted();
@@ -358,6 +376,7 @@ export class ReleaseService {
     record.durationMs = Date.now() - Date.parse(record.startedAt);
     if (phase.releaseId) record.releaseId = phase.releaseId;
     if (phase.gates) record.gates = [...phase.gates];
+    if (phase.testPlan) record.testPlan = phase.testPlan;
     record.history.push(phase);
     this.persist(record);
   }

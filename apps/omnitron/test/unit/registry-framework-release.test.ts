@@ -151,12 +151,16 @@ it.each(['', 'projects/consumer'])('builds and verifies a registry release from 
     const userconfig = path.join(root, 'install-user.npmrc');
     await fs.writeFile(userconfig, `${url.slice('http:'.length)}:_authToken=registry-fixture-secret\n`);
     vi.stubEnv('PNPM_CONFIG_NPMRC_AUTH_FILE', userconfig);
-    await fs.writeFile(path.join(project, 'package.json'), JSON.stringify({ name: 'consumer', private: true, dependencies: { [core]: version } }));
+    await fs.writeFile(path.join(project, 'package.json'), JSON.stringify({ name: 'consumer', private: true, dependencies: { [core]: version },
+      omnitron: { release: { testSelection: { always: ['smoke'], tests: { 'unit:worker': ['apps/worker'] } } } } }));
     await fs.writeFile(path.join(project, 'pnpm-workspace.yaml'), "packages: ['apps/*']\nminimumReleaseAge: 0\npackageImportMethod: copy\nverifyDepsBeforeRun: false\nstoreDir: " + JSON.stringify(path.join(root, 'store')) + "\nregistries:\n  default: " + JSON.stringify(url) + "\n  '@omnitron-dev': " + JSON.stringify(url) + '\n');
     await fs.writeFile(path.join(app, 'package.json'), JSON.stringify({ name: 'worker', version: '1.0.0', dependencies: { [titan]: version }, scripts: { build: 'node build.mjs' } }));
     await fs.writeFile(path.join(app, 'build.mjs'), "import fs from 'node:fs'; fs.mkdirSync('dist',{recursive:true}); fs.writeFileSync('dist/main.js', 'console.log(1)'); if (process.env.TAMPER_FRAMEWORK === '1') { fs.writeFileSync('node_modules/@omnitron-dev/titan/dist/index.js', 'exports.identity = 2;\\n'); fs.writeFileSync('node_modules/@omnitron-dev/titan/package.json',JSON.stringify({name:'replacement',version:'0.3.2'})); }");
     await fs.writeFile(path.join(project, 'omnitron.config.mjs'), "export default { apps: [{name:'worker',cwd:'apps/worker',script:'dist/main.js'}] };");
-    await fs.writeFile(path.join(project, 'scripts/gates.mjs'), "console.log(JSON.stringify({gates:[{name:'smoke',outcome:'passed'}]}));");
+    await fs.writeFile(path.join(project, 'scripts/gates.mjs'), [
+      "const names = process.argv.find(arg => arg.startsWith('--only='))?.slice(7).split(',') ?? ['smoke', 'unit:worker'];",
+      "console.log(JSON.stringify({gates:names.map(name => ({name,outcome:'passed'}))}));",
+    ].join('\n'));
     await exec('pnpm', ['install', '--lockfile-only', '--ignore-scripts'], { cwd: project, timeout: 45_000 });
     if (subdirectory) await fs.writeFile(path.join(repository, 'pnpm-lock.yaml'), 'unrelated project lock');
     await exec('git', ['init', '-q'], { cwd: repository });
@@ -176,11 +180,19 @@ it.each(['', 'projects/consumer'])('builds and verifies a registry release from 
     expect(result.manifest.artifactFailures).toBeUndefined();
     expect(result.manifest.artifacts).toEqual([expect.objectContaining({ app: 'worker', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) })]);
     expect(result.manifest.omni).toMatchObject({ commit, registry: { packages: archives.map(a => a.pin) } });
-    expect(result.manifest.gates).toEqual([{ name: 'smoke', status: 'passed' }]);
+    expect(result.manifest.gates).toEqual([{ name: 'smoke', status: 'passed' }, { name: 'unit:worker', status: 'passed' }]);
     const { loadRelease } = await import('../../src/release/load.js');
     expect((await loadRelease(result.id)).root).toBe(result.root);
     const { readReleaseId } = await import('../../src/shared/release-reading.js');
-    const second = await runReleaseBuild('consumer', {});
+    const selection = subdirectory ? { tests: 'affected' as const, testBase: result.manifest.project.commit } : { tests: 'none' as const };
+    const { releaseTestScope } = await import('../../src/release/workspace-source.js');
+    const foreign = releaseTestScope('another-project', subdirectory || '');
+    await expect(runReleaseBuild('consumer', { ...selection, testScope: foreign })).rejects.toThrow(/issuer registration/);
+    const second = await runReleaseBuild('consumer', { ...selection, testScope: releaseTestScope(subdirectory || '', subdirectory || '') });
+    expect(second.manifest.testPlan).toEqual({ mode: selection.tests, selected: ['smoke'], omitted: ['unit:worker'],
+      ...(subdirectory && { base: selection.testBase, changedPackages: [] }) });
+    expect(second.manifest.gates).toEqual([{ name: 'smoke', status: 'passed' }]);
+    expect((await loadRelease(second.id)).manifest.testPlan).toEqual(second.manifest.testPlan);
     expect(second.id).not.toBe(result.id);
     expect(readReleaseId(second.id)).toEqual(readReleaseId(result.id));
     expect(second.manifest.artifacts).toEqual(result.manifest.artifacts);

@@ -6,9 +6,16 @@ import type { GateOutcome } from './manifest.js';
 /** Read the package scripts declared as release gates from the checked-out workspace. */
 export function readPackageGates(workspace: string): string[] | undefined {
   const manifest = JSON.parse(fs.readFileSync(path.join(workspace, 'package.json'), 'utf8'));
+  return packageGateNames(manifest, fs.existsSync(path.join(workspace, 'scripts/gates.mjs')));
+}
+
+/** The local preview and the isolated build use the same script declaration. */
+export function packageGateNames(
+  manifest: { omnitron?: { release?: { gates?: unknown } }; scripts?: Record<string, unknown> }, hasRunner: boolean,
+): string[] | undefined {
   const gates: unknown = manifest.omnitron?.release?.gates;
   if (gates === undefined) return undefined;
-  if (fs.existsSync(path.join(workspace, 'scripts/gates.mjs')))
+  if (hasRunner)
     throw Error('Choose one release gate definition: package.json omnitron.release.gates or scripts/gates.mjs');
   if (!Array.isArray(gates) || !gates.length || gates.length > 64)
     throw Error('omnitron.release.gates must list 1–64 package script names');

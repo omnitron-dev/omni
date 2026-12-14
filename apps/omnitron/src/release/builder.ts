@@ -108,6 +108,7 @@ export interface ManifestInput {
   readonly importedArtifacts?: readonly ReleaseArtifact[];
   readonly imports?: ReleaseManifest['imports'];
   readonly gates: readonly GateOutcome[];
+  readonly testPlan?: ReleaseManifest['testPlan'];
   readonly omnitron: string;
   readonly target?: ReleaseManifest['builtWith']['target'];
   readonly packages: ReadonlyArray<{ name: string; distBuiltAt: string }>;
@@ -144,6 +145,7 @@ export function assembleManifest(input: ManifestInput): ReleaseManifest {
     ...(input.imports?.length ? { imports: input.imports } : {}),
     ...(input.artifactFailures.length > 0 ? { artifactFailures: input.artifactFailures } : {}),
     gates: input.gates,
+    ...(input.testPlan && { testPlan: input.testPlan }),
     ...(input.machine ? { machine: input.machine } : {}),
     builtWith: { omnitron: input.omnitron, packages: input.packages, ...(input.target ? { target: input.target } : {}) },
     builtAt: input.builtAt.toISOString(),

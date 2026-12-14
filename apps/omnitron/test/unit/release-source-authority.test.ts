@@ -12,6 +12,8 @@ import { UnixSocketTransport } from '@omnitron-dev/titan/netron/transport/unix';
 import { createAuthContextWrapper, runWithAuth } from '../../src/services/auth-context.js';
 
 const runner = vi.hoisted(() => vi.fn());
+const preview = vi.hoisted(() => vi.fn());
+vi.mock('../../src/release/test-preview.js', () => ({ previewReleaseTests: preview }));
 vi.mock('../../src/release/build-run.js', async () => ({
   ...await vi.importActual<typeof import('../../src/release/build-run.js')>('../../src/release/build-run.js'),
   runReleaseBuild: runner,
@@ -122,6 +124,53 @@ describe('release source authority before build admission', () => {
     expect(runner).toHaveBeenCalledOnce();
     expect(f.auth.validateSession).not.toHaveBeenCalled();
     expect(f.audit.record).toHaveBeenCalledOnce();
+  });
+
+  it('previews only registered committed inputs and never creates a job', async () => {
+    const f = fixture(), projects = {
+      resolveProjectStack: vi.fn(async () => ({ project: 'sample--site', stack: 'live' })),
+      projectConfigurations: vi.fn(() => [{ name: 'sample--site', path: '/registered/site' }]),
+    };
+    const rpc = new ReleaseRpcService(f.releases, f.audit as never, projects as never, f.auth as never);
+    const request = { project: 'sample', forStack: 'site/live', tests: 'none' as const };
+    const result = { testPlan: { mode: 'none', selected: ['build'], omitted: ['unit:web'] } };
+    preview.mockResolvedValueOnce(result);
+    expect((await rpc.preflight()).testPreview).toBe(1);
+    await expect(rpc.previewTests(request)).resolves.toEqual(result);
+    expect(preview).toHaveBeenCalledWith('/registered/site', { project: 'sample--site', forStack: 'live', tests: 'none' });
+    await expect(rpc.previewTests({ ...request, path: '/other' } as never)).rejects.toThrow(/only/);
+    await expect(rpc.previewTests({ ...request, testBase: 'HEAD' })).rejects.toThrow(/SHA/);
+    projects.projectConfigurations.mockReturnValue([]);
+    await expect(rpc.previewTests(request)).rejects.toThrow(/registered/);
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(runner).not.toHaveBeenCalled();
+    expect(f.audit.record).not.toHaveBeenCalled();
+  });
+
+  it('resolves imported stack identity and pins the selected release before queueing an affected build', async () => {
+    const f = fixture(), id = 'previous', manifestSha256 = 'd'.repeat(64), testBase = 'e'.repeat(40);
+    const projects = {
+      resolveProjectStack: vi.fn(async () => ({ project: 'sample--site', stack: 'live' })),
+      getStack: vi.fn(() => ({ selectedRelease: { id, manifestSha256 } })),
+      projectConfigurations: vi.fn(),
+    };
+    vi.spyOn(f.releases, 'testBaseline').mockReturnValue({ id, manifestSha256, manifest: { id, project: { commit: testBase } } } as never);
+    const rpc = new ReleaseRpcService(f.releases, f.audit as never, projects as never, f.auth as never);
+    const scope = { project: 'sample', stack: 'site/live' };
+    const job = await runWithAuth(actor('operator'), () => rpc.build({ project: scope.project, forStack: scope.stack, tests: 'affected' }));
+    expect(job.request).toEqual({ project: 'sample--site', forStack: 'live', tests: 'affected', testBase });
+    expect(runner).toHaveBeenCalledWith('sample--site', expect.objectContaining({ forStack: 'live', tests: 'affected', testBase }), expect.any(Function));
+    expect(f.audit.record).toHaveBeenCalledWith(expect.objectContaining({ details: expect.objectContaining({ tests: 'affected', testBase }) }));
+    expect(await rpc.builds(scope)).toEqual([job]);
+    expect((await rpc.preflight()).testSelection).toBe(1);
+  });
+
+  it('does not queue a partial selection with an unverified default baseline', async () => {
+    const f = fixture();
+    await expect(f.rpc.build({ project: 'sample', tests: 'affected' })).rejects.toThrow(/test-base/);
+    expect(runner).not.toHaveBeenCalled();
+    expect(f.releases.builds()).toEqual([]);
+    expect(f.audit.record).not.toHaveBeenCalled();
   });
 
   it('treats an explicit empty environment object as no override', async () => {

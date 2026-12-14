@@ -15,6 +15,8 @@ import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
 
 import { buildEnv, checkedEnv, missingTools } from '../release/build-run.js';
+import { selectedTestBase, validateTestSelection } from '../release/test-selection.js';
+import { previewReleaseTests } from '../release/test-preview.js';
 import type { ReleaseDetail, ReleaseSummary } from '../release/store.js';
 import { ADMIN_ROLES, OPERATOR_ROLES, VIEWER_ROLES } from '../shared/roles.js';
 import { parseFrameworkSource } from '../shared/framework-source.js';
@@ -26,6 +28,7 @@ import type { IOmnitronReleaseService, ReleaseDeploymentDto, ReleasePreflightDto
 
 /** The most builds or rows one call may ask for. */
 const MAX_DEPLOYMENTS = 200;
+type PreviewRequest = Parameters<IOmnitronReleaseService['previewTests']>[0];
 
 @Service({ name: 'OmnitronRelease' })
 export class ReleaseRpcService implements IOmnitronReleaseService {
@@ -57,6 +60,8 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
     return {
       root: this.releases.root(),
       frameworkSource: 1,
+      testSelection: 1,
+      testPreview: 1,
       buildSlots: this.releases.buildSlots,
       ...(store && { store }),
       ...(this.releases.canPublish && (!store || store.state === 'configured') && { publish: 1 as const }),
@@ -108,6 +113,33 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
     return this.releases.build(data.buildId);
   }
 
+  private async resolveBuild<T extends PreviewRequest>(data: T): Promise<T> {
+    if (!data?.project || typeof data.project !== 'string') throw new Error('A build needs a project name');
+    if (data.forStack !== undefined && (typeof data.forStack !== 'string' || !data.forStack.trim()))
+      throw Error('Expected a stack name');
+    validateTestSelection(data);
+    if (data.forStack && this.projects) {
+      const target = await this.projects.resolveProjectStack({ project: data.project, stack: data.forStack }, { readOnly: true });
+      data = { ...data, project: target.project, forStack: target.stack };
+      if (data.tests === 'affected' && data.testBase === undefined) {
+        const selected = this.projects.getStack(target.project, target.stack).selectedRelease;
+        const root = this.projects.projectConfigurations(target.project)?.find(entry => entry.name === target.project)?.path;
+        data = { ...data, testBase: await selectedTestBase(selected, id => this.releases.testBaseline(id), root) };
+      }
+    }
+    return data;
+  }
+
+  @Public({ auth: { roles: OPERATOR_ROLES } })
+  async previewTests(input: PreviewRequest) {
+    if (!input || Object.keys(input).some(key => !['project', 'forStack', 'projectCommit', 'tests', 'testBase'].includes(key)))
+      throw Error('A test preview accepts only project, stack, project revision and test selection');
+    const data = await this.resolveBuild(input);
+    const registration = this.projects?.projectConfigurations(data.project)?.find(entry => entry.name === data.project);
+    if (!registration) throw Error('No registered checkout for the test preview');
+    return previewReleaseTests(registration.path, data);
+  }
+
   /**
    * Start a build. Returns as soon as it has started, with the id to watch.
    *
@@ -118,7 +150,7 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
    */
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async build(data: Parameters<IOmnitronReleaseService['build']>[0]): Promise<BuildRecord> {
-    if (!data?.project || typeof data.project !== 'string') throw new Error('A build needs a project name');
+    data = await this.resolveBuild(data);
     const { currentActor } = await import('./audit.service.js');
     // An operator may build registered project code. Source and environment
     // overrides can admit arbitrary code as the daemon's OS user.
@@ -160,6 +192,8 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
         ...(data.omniCommit ? { omniCommit: data.omniCommit } : {}),
         ...(record.request.frameworkSource ? { frameworkSource: record.request.frameworkSource } : {}),
         ...(data.forStack ? { forStack: data.forStack } : {}),
+        ...(data.tests && { tests: data.tests }),
+        ...(data.testBase && { testBase: data.testBase }),
         ...(data.skipGates ? { skipGates: true } : {}),
         ...(data.publish && { publish: true }),
         envKeys: Object.keys(data.env ?? {}).sort().join(',') || '(none)',

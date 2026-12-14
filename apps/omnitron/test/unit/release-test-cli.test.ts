@@ -1,0 +1,83 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { pinnedBuildTests, releaseBuildCommand } from '../../src/commands/release.js';
+import { buildJournalReceipt, deploymentBuildDefinition, deploymentBuildInput, readActivity } from '../../src/services/deployment-build-pipeline.js';
+
+const mock = vi.hoisted(() => ({
+  build: vi.fn(), getStack: vi.fn(), get: vi.fn(), preflight: vi.fn(), disconnect: vi.fn(), error: vi.fn(),
+}));
+vi.mock('../../src/daemon/daemon-client.js', () => ({
+  createDaemonClient: () => ({ service: async () => mock, disconnect: mock.disconnect }),
+}));
+vi.mock('../../src/project/registry.js', () => ({
+  ProjectRegistry: { open: () => ({ resolveStack: (scope: unknown) => scope, get: () => ({}) }) },
+}));
+vi.mock('../../src/commands/output.js', () => ({ emitJson: () => true, emitError: mock.error, isJsonMode: () => true }));
+const scope = { project: 'example', stack: 'prod', nodeId: 'builder', projectCommit: 'a'.repeat(40), omniCommit: 'b'.repeat(40) };
+const testBase = 'c'.repeat(40);
+const manifestSha256 = 'd'.repeat(64);
+const selection = { id: 'previous', manifestSha256 };
+
+afterEach(() => { process.exitCode = undefined; vi.resetAllMocks(); });
+
+describe('release test selection at the CLI boundary', () => {
+  it('pins the actual selected manifest before admission and rejects a substituted manifest', async () => {
+    mock.getStack.mockResolvedValue({ selectedRelease: selection });
+    const manifest = { id: selection.id, project: { commit: testBase } };
+    mock.get.mockResolvedValueOnce({ ...selection, manifest }).mockResolvedValueOnce({ ...selection, manifest, manifestSha256: '0'.repeat(64) });
+    const resolve = () => pinnedBuildTests(scope.project, scope.stack, { tests: 'affected' });
+    await expect(resolve()).resolves.toEqual({ tests: 'affected', testBase });
+    await expect(resolve()).rejects.toThrow(/verified selected release/);
+    expect(mock.disconnect).toHaveBeenCalledTimes(2);
+  });
+
+  it('never asks a legacy daemon to run a different mode', async () => {
+    mock.preflight.mockResolvedValue({});
+    await releaseBuildCommand(scope.project, { tests: 'none' }, true);
+    expect(mock.error).toHaveBeenCalledWith(expect.stringContaining('cannot select tests'));
+    expect(mock.build).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('keeps the original default request and forwards the explicit choice when supported', async () => {
+    await releaseBuildCommand(scope.project, {}, true);
+    expect(mock.preflight).not.toHaveBeenCalled();
+    expect(mock.build).toHaveBeenCalledWith({ project: scope.project });
+    mock.preflight.mockResolvedValue({ testSelection: 1 });
+    await releaseBuildCommand(scope.project, { tests: 'affected', testBase }, true);
+    expect(mock.build).toHaveBeenLastCalledWith({ project: scope.project, tests: 'affected', testBase });
+  });
+
+  it('rejects unpinned and ambiguous requests', async () => {
+    await expect(pinnedBuildTests(scope.project, undefined, { tests: 'affected' })).rejects.toThrow(/stack/);
+    await expect(pinnedBuildTests(scope.project, scope.stack, { tests: 'none', testBase })).rejects.toThrow(/SHA/);
+    await expect(pinnedBuildTests(scope.project, scope.stack, { tests: 'none', skipGates: true })).rejects.toThrow(/skip-gates/);
+    expect(mock.getStack).not.toHaveBeenCalled();
+  });
+
+  it.each([{ tests: 'affected' as const, testBase }, { tests: 'none' as const }])('binds $tests to the command, review and receipt', choice => {
+    const testScope = 'e'.repeat(64);
+    expect(() => deploymentBuildDefinition({ ...scope, ...choice })).toThrow(/workspace/);
+    const def = deploymentBuildDefinition({ ...scope, ...choice, testScope });
+    expect(def.name).not.toBe(deploymentBuildDefinition({ ...scope, ...choice, testScope: 'a'.repeat(64) }).name);
+    expect(def.name).not.toBe(deploymentBuildDefinition(scope).name);
+    const step = def.steps[0]!;
+    const activity = deploymentBuildInput(step)!;
+    expect(activity).toEqual({ kind: 'build', ...scope, ...choice, testScope });
+    expect(readActivity(activity)).toEqual(activity);
+    expect(readActivity({ ...activity, testBase: 'HEAD' })).toBeUndefined();
+    if (step.kind !== 'shell') throw Error('Expected an issuer command');
+    expect(deploymentBuildInput({ ...step, run: step.run + ' --skip-gates' })).toBeUndefined();
+    const receipt = (plan?: unknown, exitCode = 0) => JSON.stringify({ ok: true, data: { protocol: 1, ...scope, releaseId: 'release-1',
+      manifestSha256, testPlan: plan, checks: { exitCode }, testScope } });
+    const plan = { mode: choice.tests, base: choice.testBase, ...(choice.testBase && { changedPackages: ['apps/api'] }),
+      selected: ['build'], omitted: ['unit'] };
+    expect(buildJournalReceipt(receipt(), activity)).toBeUndefined();
+    expect(buildJournalReceipt(receipt({ ...plan, base: 'f'.repeat(40) }), activity)).toBeUndefined();
+    expect(buildJournalReceipt(receipt({ ...plan, selected: [] }), activity)).toBeUndefined();
+    expect(buildJournalReceipt(receipt({ ...plan, omitted: ['build'] }), activity)).toBeUndefined();
+    expect(buildJournalReceipt(receipt(plan, 1), activity)).toBeUndefined();
+    expect(buildJournalReceipt(receipt(plan).replace(testScope, 'a'.repeat(64)), activity)).toBeUndefined();
+    expect(buildJournalReceipt(receipt(plan), activity))
+      .toEqual({ releaseId: 'release-1', manifestSha256 });
+  });
+});

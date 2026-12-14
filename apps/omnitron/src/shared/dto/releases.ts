@@ -1,5 +1,5 @@
 /** Release execution contracts without the build runner or service graph. */
-import type { GateOutcome, ReleaseArtifactReference, ReleaseSource } from '../../release/manifest.js';
+import type { GateOutcome, ReleaseArtifactReference, ReleaseSource, ReleaseTestPlan } from '../../release/manifest.js';
 
 /** Recorded build provenance. Neither a launch receipt nor a continuous file-integrity check. */
 export type ArtifactSourceReading = { readonly app: string } & (
@@ -24,6 +24,7 @@ export interface BuildPhase {
   readonly releaseId?: string;
   /** Filled the moment the gates answer, so the console can show them running. */
   readonly gates?: readonly GateOutcome[];
+  readonly testPlan?: ReleaseTestPlan;
 }
 
 /** What the caller asked for, as it is shown back to them. */
@@ -34,6 +35,9 @@ export interface BuildRequest {
   /** Explicit source override; omission uses the committed project configuration or package metadata. */
   readonly frameworkSource?: import('../framework-source.js').FrameworkSource | undefined;
   readonly forStack?: string | undefined;
+  /** Select optional suites only. The stack's required gates are unconditional. */
+  readonly tests?: ReleaseTestPlan['mode'] | undefined;
+  readonly testBase?: string | undefined;
   readonly skipGates?: boolean | undefined;
   readonly keepSource?: boolean | undefined;
   /** Publish the checked build to the controller's configured shared artifact store. */
@@ -56,6 +60,7 @@ export interface BuildRecord {
   finishedAt: string | null;
   durationMs: number;
   gates: GateOutcome[];
+  testPlan?: ReleaseTestPlan;
   error: string | null;
   /** Returned after the store commits the release index. */
   publication?: { indexSha256: string; location: string };

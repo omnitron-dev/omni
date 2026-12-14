@@ -110,9 +110,10 @@ async function failedActivation() {
     const ticket = await handoff.prepare(expected, candidateId); return { ticket, snapshot: snapshot() };
   });
   fake.cancel.mockImplementation(async (ticket: HandoffTicket) => handoff.abort(ticket.from, ticket));
-  fake.config = { protocol: 1, instanceHome: home, directory, cwd: home, scope: 'user', environment: { OMNITRON_HOME: home },
+  const config: ManagedRuntime = { protocol: 1, instanceHome: home, directory, cwd: home, scope: 'user', environment: { OMNITRON_HOME: home },
     owner: { artifact: 'd'.repeat(64), unit: 'test-owner.service', label: 'test-owner' },
     backend: { artifact: 'e'.repeat(64), unit: 'test-backend.service', label: 'test-backend' } };
+  fake.config = config;
   fake.proof.mockResolvedValue({ lifetime: 'fixture-native-owner' });
   fake.daemon.mockReturnValue({ status: async () => ({ pid: fake.children.at(-1)!.pid,
     execution: { owner, epoch: handoff.status().controller.epoch } }), disconnect: vi.fn() });
@@ -133,7 +134,7 @@ async function failedActivation() {
   const certified = { ...boot, state: certifiedState, controller, runtimeHash: runtime, registryDigest };
   const recovery = new BackendRecoveryJournal(directory); recovery.publish(certified); recovery.invalidate('Failed candidate startup'); await recovery.close();
   await instance.exclusive(async () => { instance.beginActivation('1'.repeat(64), runtime, checkpoint); });
-  return { home, directory, instance, database, boot, checkpoint, handoff, owner, registryDigest, runtime, build, entry,
+  return { home, directory, instance, database, boot, checkpoint, handoff, owner, registryDigest, runtime, build, entry, config,
     inventory, changeInventory: () => { inventory = '9'.repeat(64); } };
 }
 
@@ -212,11 +213,11 @@ it.each(['writer', 'registry', 'config', 'grant', 'invalid'] as const)('rejects 
 
 async function fixture() {
   const { home, directory, instance, database, boot, checkpoint, handoff, owner, registryDigest,
-    runtime, build, entry, inventory, changeInventory } = await failedActivation();
+    runtime, build, entry, inventory, changeInventory, config } = await failedActivation();
   const fence = await prepareReviewedBackendRecovery(checkpoint, home);
   const id = randomUUID(), file = path.join(home, 'runtime', `supervisor-transition-${id}.json`);
   const plan: SupervisorTransition = { protocol: 1, id, phase: 'started', createdAt: build.builtAt,
-    before: { ...fake.config, backend: { ...fake.config.backend, artifact: '2'.repeat(64) } }, after: fake.config,
+    before: { ...config, backend: { ...config.backend, artifact: '2'.repeat(64) } }, after: config,
     unit: { file: path.join(home, 'guardian.unit'), before: 'old unit', after: 'new unit' },
     backend: { runtime, pid: boot.previousPid, control: path.join(directory, 'c-original.sock'), socket: boot.daemonConfig.socketPath },
     guardianPid: 999998, owner: { id: owner.id, pid: owner.pid, inventory }, selectionRevision: fence.selection.revision,
@@ -239,7 +240,7 @@ async function fixture() {
     } finally { await nextJournal.close(); }
   });
   return { home, directory, instance, database, boot, checkpoint, fence, plan, file, intent, handoff,
-    changeInventory, invoke: () => recoverReviewedBackend(fake.config!, { plan: file, sha256: intent }) };
+    changeInventory, invoke: () => recoverReviewedBackend(config, { plan: file, sha256: intent }) };
 }
 
 it('restores one harmless child from a new lineage checkpoint and accepts the new real SQLite certificate', async () => {

@@ -6,6 +6,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { PostgresMetricsStorage, MetricsService } from '@omnitron-dev/titan-metrics';
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
 import { readMetricsWaits } from '../../src/database/metrics-waits.js';
+import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { migration as vacuumPolicy } from '../../src/database/migrations/019_retention_vacuum.js';
 import { requiresTestPostgres } from './requires-test-postgres.js';
 import { databaseOfItsOwn, type OwnDatabase } from './a-database-of-its-own.js';
@@ -46,8 +47,10 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     }
     await own.db.transaction().execute(async tx => {
       await sql`ALTER TABLE metrics_samples SET (autovacuum_vacuum_scale_factor = 0.008)`.execute(tx);
-      await vacuumPolicy.down!(tx);
-      await vacuumPolicy.up(tx);
+      // A migration must work without assuming the post-migration database schema.
+      const migrationTx = tx.$omitTables<keyof OmnitronDatabase>();
+      await vacuumPolicy.down!(migrationTx);
+      await vacuumPolicy.up(migrationTx);
       const after = await sql<{ reloptions: string[] }>`SELECT reloptions FROM pg_class WHERE oid='metrics_samples'::regclass`.execute(tx);
       expect(after.rows[0]!.reloptions).toContain('autovacuum_vacuum_scale_factor=0.008');
     });

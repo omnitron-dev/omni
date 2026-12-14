@@ -179,6 +179,33 @@ export async function measureReleaseBuild(cwd, runtime, sdkDirectory, context, o
   return { result: { ...result, sdk }, inventory };
 }
 
+/** Bind paths to the verified SDK inventory once for both preparation and consumption. */
+export async function verifiedSdkArchives(directory, revision, expected) {
+  const sdk = path.join(directory, 'sdk');
+  const manifest = path.join(sdk, 'framework-manifest.json');
+  assert.ok((await fs.lstat(sdk)).isDirectory() && (await fs.lstat(manifest)).isFile(), 'Invalid SDK inventory path');
+  const bytes = await fs.readFile(manifest);
+  assert.equal(hash(bytes), expected.manifestSha256, 'SDK inventory changed');
+  const records = JSON.parse(bytes);
+  assert.ok(Array.isArray(records) && records.length > 0, 'Empty SDK inventory');
+  assert.equal(records.length, expected.packages);
+  assert.equal(new Set(records.map(record => record.name)).size, records.length, 'Duplicate SDK package');
+  assert.equal(new Set(records.map(record => record.filename)).size, records.length, 'Duplicate SDK archive path');
+  const artifacts = [];
+  for (const entry of records) {
+    assert.equal(path.basename(entry.filename), entry.filename, 'Invalid SDK archive path');
+    assert.equal(entry.sourceRevision, revision);
+    assert.equal(entry.sourceDirty, false);
+    const file = path.join(sdk, entry.filename);
+    assert.ok((await fs.lstat(file)).isFile(), 'SDK archive must be a regular file');
+    const contents = await fs.readFile(file);
+    assert.equal(hash(contents), entry.sha256, 'SDK archive changed');
+    assert.equal('sha512-' + createHash('sha512').update(contents).digest('base64'), entry.integrity, 'SDK archive changed');
+    artifacts.push({ name: entry.name, version: entry.version, integrity: entry.integrity, file });
+  }
+  return artifacts;
+}
+
 /** Verify retained bytes with source-owned code before accepting the first build. */
 export async function verifyPreparationBuild(directory, expectedIdentity) {
   const proof = await json(path.join(directory, 'PREPARATION.json'));
@@ -187,22 +214,7 @@ export async function verifyPreparationBuild(directory, expectedIdentity) {
   assert.equal(proof.consumerVerified, true, 'Preparation consumer acceptance is incomplete');
   const { sdk: _sdk, ...runtimeResult } = proof.result;
   assert.deepEqual(await verifyPreparationRuntime(directory, expectedIdentity), runtimeResult, 'Accepted preparation differs from its producer');
-  const sdk = path.join(directory, 'sdk');
-  const bytes = await fs.readFile(path.join(sdk, 'framework-manifest.json'));
-  assert.equal(hash(bytes), proof.result.sdk.manifestSha256, 'Preparation SDK inventory changed');
-  const records = JSON.parse(bytes);
-  assert.equal(records.length, proof.result.sdk.packages);
-  assert.equal(new Set(records.map(record => record.name)).size, records.length);
-  for (const entry of records) {
-    assert.equal(path.basename(entry.filename), entry.filename, 'Invalid preparation SDK path');
-    assert.equal(entry.sourceRevision, expectedIdentity.revision);
-    assert.equal(entry.sourceDirty, false);
-    const archive = path.join(sdk, entry.filename);
-    assert.ok((await fs.lstat(archive)).isFile(), 'Preparation SDK archive must be a regular file');
-    const contents = await fs.readFile(archive);
-    assert.equal(hash(contents), entry.sha256, 'Preparation SDK archive changed');
-    assert.equal('sha512-' + createHash('sha512').update(contents).digest('base64'), entry.integrity);
-  }
+  await verifiedSdkArchives(directory, expectedIdentity.revision, proof.result.sdk);
   const inventoryBytes = await fs.readFile(path.join(directory, 'sdk-inventory.json'));
   assert.equal(hash(inventoryBytes), proof.inventorySha256, 'Preparation SDK file inventory changed');
   return { result: proof.result, inventory: JSON.parse(inventoryBytes) };

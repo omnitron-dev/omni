@@ -14,6 +14,8 @@ test('release recipe commands use native strict argument schemas and generated h
   const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
   for (const [register, name, invalid] of [
     [packagesCommand, 'check-packages', ['--archives', 'batch.json', '--revision', 'a'.repeat(40)]],
+    [packagesCommand, 'check-packages', ['--qualification', 'build', '--revision', 'a'.repeat(40)]],
+    [packagesCommand, 'check-packages', ['--archives', 'batch.json', '--qualification', 'build']],
     [buildCommand, 'release-build', ['--source', '/unused']],
     [reproduceCommand, 'reproduce', ['--revision']],
   ]) {

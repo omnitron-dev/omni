@@ -11,14 +11,14 @@ import { retainNativeRuntime } from './native-delivery.mjs';
 import { verifyRuntimeArtifact } from '../apps/omnitron/src/shared/runtime-artifact.ts';
 import os from 'node:os';
 import { verifyVersionQualification } from './version-qualification.js';
-import { preparationBuildDirectory } from './release/build.js';
+import { preparationBuildDirectory, verifiedSdkArchives } from './release/build.js';
 import { saveEvidence as save } from './evidence.js';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const read = async filename => JSON.parse(await fs.readFile(filename, 'utf8'));
 const optional = async filename => read(filename).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
 
-async function verifyBuild(directory, commit, producerNode) {
+export async function verifyQualifiedBuild(directory, commit, producerNode) {
   const proof = await read(path.join(directory, 'QUALIFICATION.json'));
   if (proof.revision !== commit || proof.independentBuilds !== 2 || proof.node !== producerNode)
     throw Error('Independent build evidence differs from the selected release or producer Node version');
@@ -30,27 +30,14 @@ async function verifyBuild(directory, commit, producerNode) {
   // Verification code comes from the reviewed checkout, never the bytes it is
   // about to inspect. This builtins-only module needs no producer Node ABI.
   await verifyRuntimeArtifact(runtime);
-  const inventory = await fs.readFile(path.join(directory, 'sdk/framework-manifest.json'));
-  if (createHash('sha256').update(inventory).digest('hex') !== proof.sdk.manifestSha256) throw Error('Qualified SDK inventory changed');
-  for (const entry of JSON.parse(inventory)) {
-    if (path.basename(entry.filename) !== entry.filename || entry.sourceRevision !== commit || entry.sourceDirty !== false)
-      throw Error('Invalid qualified SDK entry');
-    const bytes = await fs.readFile(path.join(directory, 'sdk', entry.filename));
-    if ('sha512-' + createHash('sha512').update(bytes).digest('base64') !== entry.integrity) throw Error('Qualified SDK archive changed: ' + entry.name);
-  }
-  return proof;
+  const artifacts = await verifiedSdkArchives(directory, commit, proof.sdk);
+  return { proof, artifacts };
 }
 
-async function verifyPreparedArchives(root, version, build, commit, run, signal, inspectArchives) {
+async function verifyPreparedArchives(root, version, build, commit, reproduced, run, signal, inspectArchives) {
   const prepared = await loadPreparedRelease(root, version, run);
   if (prepared.commit !== commit) throw Error('Prepared archives differ from the qualified release');
-  const records = await read(path.join(build, 'sdk/framework-manifest.json'));
-  const reproduced = records.map(entry => {
-    if (path.basename(entry.filename) !== entry.filename || entry.sourceRevision !== commit || entry.sourceDirty !== false)
-      throw Error('Invalid qualified SDK entry');
-    return { name: entry.name, version: entry.version, integrity: entry.integrity, file: path.join(build, 'sdk', entry.filename) };
-  });
-  // verifyBuild has already checked every byte of this runtime using the
+  // verifyQualifiedBuild has already checked every byte of this runtime using the
   // checkout's trusted verifier. Only then may its canonical archive inspector load.
   const inspect = inspectArchives ?? (await import(pathToFileURL(
     path.join(build, 'runtime/packages/0/dist/release/registry-framework.js')).href)).assertReproducedFrameworkArchives;
@@ -108,9 +95,10 @@ async function runQualification(root, version, options, recordedIdentity) {
         '--first', preparationBuildDirectory(root, commit), '--out', build],
         { timeoutMs: 90 * 60_000 });
     }
-    state.stages.reproducibility = await verifyBuild(build, commit, identity.node);
+    const { proof, artifacts } = await verifyQualifiedBuild(build, commit, identity.node);
+    state.stages.reproducibility = proof;
     state.stages.archiveEquivalence = await verifyPreparedArchives(
-      root, version, build, commit, run, context.signal, options.inspectArchives);
+      root, version, build, commit, artifacts, run, context.signal, options.inspectArchives);
     if (!context.observeOnly) await persist();
   } });
   pipeline.step('ci', { run: async ctx => {

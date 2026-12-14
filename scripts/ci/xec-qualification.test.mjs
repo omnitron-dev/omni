@@ -9,6 +9,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tsImport } from 'tsx/esm/api';
 import { githubQualification } from '../../.xec/github-qualification.mjs';
+import { checkPackages } from '../../.xec/commands/check-packages.js';
 import { qualifyRelease, verifyReleaseQualification } from '../../.xec/qualification.mjs';
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import './version-qualification.test.mjs';
@@ -200,7 +201,7 @@ async function preparedFixture(root, build) {
 
 /** A small sealed filesystem exercises the real runtime digest verifier. It is
  * producer evidence for this test, not a claim to be a runnable Node image. */
-async function buildFixture(directory, producerNode) {
+async function buildFixture(directory, producerNode, revision = commit) {
   const runtime = path.join(directory, 'runtime'), sdk = path.join(directory, 'sdk');
   const shared = path.join(runtime, 'packages/0/dist/shared');
   await fs.mkdir(shared, { recursive: true });
@@ -209,7 +210,7 @@ async function buildFixture(directory, producerNode) {
   const verifier = path.join(shared, 'runtime-artifact.js');
   await fs.writeFile(verifier, stripTypeScriptTypes(await fs.readFile(
     new URL('../../apps/omnitron/src/shared/runtime-artifact.ts', import.meta.url), 'utf8')));
-  await writeJson(path.join(runtime, 'packages/0/dist/BUILD.json'), { commit, dirty: false });
+  await writeJson(path.join(runtime, 'packages/0/dist/BUILD.json'), { commit: revision, dirty: false });
   await fs.writeFile(path.join(runtime, 'node'), 'fixture producer bytes: ' + producerNode);
   const hash = await runtimeArtifactDigest(runtime);
   await writeJson(path.join(runtime, 'RUNTIME.json'), { protocol: 1, sha256: hash,
@@ -220,16 +221,45 @@ async function buildFixture(directory, producerNode) {
   await writeJson(path.join(pack, 'package/package.json'), pkg);
   await fs.writeFile(path.join(pack, 'package/dist/index.js'), 'export const value = 1;');
   packFixture(pack, path.join(sdk, 'fixture.tgz'));
-  await writeJson(path.join(pack, 'package/package.json'), { ...pkg, gitHead: commit });
+  await writeJson(path.join(pack, 'package/package.json'), { ...pkg, gitHead: revision });
   packFixture(pack, path.join(directory, 'prepared.tgz'));
-  const inventory = encoded([{ name: pkg.name, version: pkg.version, filename: 'fixture.tgz', sourceRevision: commit,
-    sourceDirty: false, integrity: integrity(await fs.readFile(path.join(sdk, 'fixture.tgz'))) }]);
+  const archive = await fs.readFile(path.join(sdk, 'fixture.tgz'));
+  const inventory = encoded([{ name: pkg.name, version: pkg.version, filename: 'fixture.tgz', sourceRevision: revision,
+    sourceDirty: false, sha256: sha256(archive), integrity: integrity(archive) }]);
   await fs.writeFile(path.join(sdk, 'framework-manifest.json'), inventory);
-  const proof = { revision: commit, node: producerNode, independentBuilds: 2, sha256: hash,
-    sdk: { manifestSha256: sha256(inventory) } };
+  const proof = { revision, node: producerNode, independentBuilds: 2, sha256: hash,
+    sdk: { packages: 1, manifestSha256: sha256(inventory) } };
   await writeJson(path.join(directory, 'QUALIFICATION.json'), proof);
   return proof;
 }
+
+test('CI consumes the qualified archives for HEAD without a workspace build or a fallback pack', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qualified-consumer-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  await fs.mkdir(path.join(root, 'apps'));
+  await fs.mkdir(path.join(root, 'packages/example'), { recursive: true });
+  await writeJson(path.join(root, 'packages/example/package.json'), { name: '@fixture/qualified', version: '0.3.5' });
+  git('add', 'packages');
+  git('commit', '--quiet', '-m', 'fixture');
+  const qualification = path.join(root, 'build');
+  await buildFixture(qualification, process.version, git('rev-parse', 'HEAD'));
+  const file = path.join(qualification, 'sdk/fixture.tgz');
+  const original = await fs.readFile(file);
+  await assert.rejects(checkPackages(root, { qualification: '' }), /Empty package verification source/);
+  await checkPackages(root, { qualification });
+  assert.deepEqual(await fs.readFile(file), original);
+  await fs.appendFile(file, 'different');
+  await assert.rejects(checkPackages(root, { qualification }), /SDK archive changed/);
+  await fs.rename(file, file + '.saved');
+  await fs.writeFile(file + '.saved', original);
+  await fs.symlink('fixture.tgz.saved', file);
+  await assert.rejects(checkPackages(root, { qualification }), /regular file/);
+  git('commit', '--quiet', '--allow-empty', '-m', 'new source');
+  await assert.rejects(checkPackages(root, { qualification }), /Independent build evidence differs/);
+});
 
 async function selectedFixture(t, producerNode = foreignNode) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xec-selected-qualification-'));

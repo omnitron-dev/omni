@@ -74,6 +74,8 @@ Preparation builds and packs once against the exact source commit. Xec retains t
 
 `xec release-build`, `xec check-packages` and `xec reproduce` implement these checks. The runtime and Lumen each use an ordinary `npm install`. The complete SDK generates a fresh lockfile and installs it with `npm ci`. Each consumer verifies the installed archives and audits its dependencies. Lumen also runs SSR, MCP and browser checks against its installation.
 
+In CI, `pnpm check:reproducibility --out "$out"` retains the matching runtime and SDK in a new directory. On the same runner, `pnpm check:packages --qualification "$out" --install-consumer "$consumer"` checks the retained archives against HEAD and the producer Node version. Choose an unused path for each directory. If the receipt or package bytes have changed, the check fails before installation. This runs in parallel with workspace type checks.
+
 Finish verifies the accepted archive inventory, canonical producer/acceptance receipts and recorded source, recipe, policy and dependency lockfile. It publishes those exact bytes without repeating builds, consumer checks or runtime-tree hashing. The publisher may use a different Node version or environment from the recorded producer. Missing acceptance, failed cleanup or changed evidence prevents publication.
 
 GitHub Release notes come from the matching section of the committed changelog. Preparation writes them to `NOTES.md`, and publication regenerates them from the same commit. A release with no authored entries still lists the package count and links to its source. [Changelog](CHANGELOG.md)

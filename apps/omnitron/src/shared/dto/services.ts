@@ -433,6 +433,7 @@ export interface IProjectRpcService {
   getStackMigration(data: { project: string; stack: string; operationId: string }): Promise<import('./execution-operations.js').OperationReceipt | null>;
   resumeInstalledStack(data: { project: string; stack: string }): Promise<import('./project.js').InstalledStackResumeResult>;
   reviewStackStart(data: { project: string; stack: string } & import('./project.js').StackStartOptions): Promise<import('./project.js').StackStartReview>;
+  revalidateStack(data: { project: string; stack: string; review?: string }): Promise<import('./project.js').StackRevalidation>;
   reviewStackHostBindings(data: import('./host-bindings.js').HostBindingSelection): Promise<import('./host-bindings.js').HostBindingReview>;
   inspectMoneroWallet(data: import('./host-bindings.js').WalletMembershipRequest): Promise<import('./host-bindings.js').WalletMembershipReceipt>;
   installReviewedHostConfigs(data: import('./host-bindings.js').HostConfigInstallRequest): Promise<import('./host-bindings.js').HostConfigReceipt>;

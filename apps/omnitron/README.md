@@ -222,6 +222,29 @@ The producer checks each committed Git blob against the lockfile’s SHA-512, bu
 
 For repeated releases, use a running builder through Console or `omnitron release build … --detach`. It remembers up to 64 successful SDK reproductions. A subsequent application commit can reuse one when the upstream commit and tree, archive integrities, build environment, Node executable and ABI, pnpm, Git and target platform match. Every build still checks the selected upstream ref, rereads the committed archives and verifies the installed package files. Restarting the builder starts a fresh set of proofs.
 
+## After a local Docker restart
+
+If the same preserved containers are healthy again but a backend handoff reports
+a changed generation, an administrator can review them on the running controller.
+
+```sh
+omnitron stack revalidate acme dev
+omnitron stack revalidate acme dev --review <digest-from-preview>
+```
+
+The first command only inspects. Review the stack, container IDs and launch
+decision before confirming. The second command checks Docker again and updates
+the running monitor. Neither command starts applications, provisions containers,
+runs migrations or changes a release selection. Replacement containers, changed
+ownership, a different ingress binding or a configuration mismatch block confirmation.
+
+With `--json`, `data.launch` describes the saved startup approval. `unchanged`
+means it is current. `renew` means the previous approval matches with only the
+container observation replaced. For `separate-review-required`, confirmation
+updates monitoring alone. Review the launch separately with
+`omnitron stack start acme dev --infrastructure preserve --dry-run` before
+any restart. The running backend must support `stack revalidate`.
+
 ## Starting with existing infrastructure
 
 For a newly built or previously published release on an independently owned local

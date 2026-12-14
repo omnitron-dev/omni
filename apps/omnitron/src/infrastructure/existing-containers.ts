@@ -245,6 +245,14 @@ export function preservationFailure(summary: string, observed: ExistingInfrastru
   return new Error([summary, ...reviewCheckFailures(checks)].join('\n'));
 }
 
+/** Reproduce the same receipt for the retained declaration as for a fresh inspection. */
+export function preservationDigest(desired: readonly ResolvedContainer[], review: ExistingInfrastructureReview): string {
+  return stackDefinitionFingerprint([
+    'omnitron/infrastructure.preserve/v1', review.scope ?? null, [...desired].sort((a, b) => a.name.localeCompare(b.name)), review.containers,
+    ...(review.retainedIngress ? [review.retainedIngress] : []),
+  ]);
+}
+
 /** Project the receipt and service states from a single complete Docker observation. */
 export async function inspectExistingInfrastructure(desired: readonly ResolvedContainer[], probes = existingContainerProbes,
   scope?: { project: string; stack: string }): Promise<{ review: ExistingInfrastructureReview; state: InfrastructureState;
@@ -305,10 +313,7 @@ export async function inspectExistingInfrastructure(desired: readonly ResolvedCo
         state.services[declaration.name] = containerObservation(native, declaration.name, true);
       }
     }
-    if (review.checks.every(check => check.state === 'pass')) review.digest = stackDefinitionFingerprint([
-      'omnitron/infrastructure.preserve/v1', review.scope ?? null, [...desired].sort((a, b) => a.name.localeCompare(b.name)), review.containers,
-      ...(review.retainedIngress ? [review.retainedIngress] : []),
-    ]);
+    if (review.checks.every(check => check.state === 'pass')) review.digest = preservationDigest(desired, review);
   } catch {
     verifiedContainers.length = 0;
     review.checks.push({ code: 'infrastructure.preservation-unknown', resource: 'Infrastructure', state: 'unknown', message: 'Complete native infrastructure identity and specification could not be verified.' });

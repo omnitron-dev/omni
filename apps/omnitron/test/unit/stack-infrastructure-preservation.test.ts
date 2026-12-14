@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectService } from '../../src/services/project.service.js';
+import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
+import { preservationDigest } from '../../src/infrastructure/existing-containers.js';
+import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
 import { NodeStackStop } from '../../src/project/node-stack-stop.js';
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
@@ -59,6 +62,158 @@ function fixture() {
   });
   return { service, config, script, values };
 }
+
+describe('local preservation revalidation', () => {
+  const managers: StackInfrastructureManager[] = [];
+  afterEach(() => { for (const manager of managers.splice(0)) manager.dispose(); });
+
+  async function restarted() {
+    const f = fixture();
+    const manager = new StackInfrastructureManager(logger);
+    managers.push(manager);
+    f.service.infraManager = manager;
+    f.service.registry.resolveStack = (input: typeof scope) => input;
+    f.service.nodeStackStop = { busy: false, assertMutable: vi.fn() };
+    const stack = f.config.stacks.dev;
+    stack.infrastructure = { redis: {} };
+    const state = { generation: 'a', id: '1', unhealthy: false, ingress: false };
+    native.review.mockImplementation(async (desired: ResolvedContainer[]) => {
+      const result = observation();
+      result.containers = desired.map(({ name }) => ({ name, id: state.id.repeat(64), fingerprint: state.generation.repeat(64) }));
+      result.checks = desired.map(({ name }) => ({ code: 'infrastructure.preserved', state: 'pass', resource: name, message: 'Verified' }));
+      if (state.ingress) result.retainedIngress = { name: 'origin', id: '7'.repeat(64), generation: '2', fingerprint: digest };
+      result.digest = state.unhealthy ? null : preservationDigest(desired, result);
+      return result;
+    });
+    const saved = await f.service.reviewStackStart(scope.project, scope.stack);
+    expect(saved.digest).toMatch(/^[a-f0-9]{64}$/);
+    const owner = await manager.preserveStack(scope.project, scope.stack, stack, stack.infrastructure,
+      saved.targets[0].infrastructure.digest, new Map(), path.dirname(f.script));
+    f.service.setInfrastructurePolicy(scope.project, scope.stack, saved.digest);
+    const policy = () => f.service.infrastructurePolicy(scope.project, scope.stack).review;
+    const rpc = new ProjectRpcService(f.service, f.service.audit);
+    state.generation = 'b';
+    const provisions = vi.spyOn(manager, 'provisionStack');
+    const preserves = vi.spyOn(manager, 'preserveStack');
+    const starts = vi.spyOn(f.service, 'startStack');
+    return { ...f, rpc, owner, state, manager, saved, policy, provisions, preserves, starts };
+  }
+
+  it('renews only the Docker generation, retaining the observer and the original launch, including across handoff', async () => {
+    const f = await restarted();
+    await expect(f.manager.prepareHandoff()).rejects.toThrow('Preserved infrastructure changed');
+    const token = recoveryState.token();
+    const preview = await f.rpc.revalidateStack(scope);
+    expect(preview).toMatchObject({ applied: false, launch: 'renew', containers: [{ changed: true }], savedStart: f.saved.digest });
+    expect(recoveryState.token()).toBe(token);
+    expect(f.service.audit.record).not.toHaveBeenCalled();
+    expect(f.policy()).toBe(f.saved.digest);
+    expect(f.owner.captureRecoveryState().preservation?.digest).toBe(preview.previous);
+    const result = await f.rpc.revalidateStack({ ...scope, review: preview.digest });
+    expect(result).toEqual({ ...preview, applied: true });
+    expect(f.policy()).toBe(preview.currentStart);
+    expect(f.manager.getInstance(scope.project, scope.stack)).toBe(f.owner);
+    expect((await f.manager.prepareHandoff())[0]?.infrastructure.preservation?.digest).toBe(result.current);
+    f.manager.resumeAfterHandoff();
+    await expect(f.rpc.revalidateStack({ ...scope, review: preview.digest })).rejects.toThrow(/changed after review/);
+    expect((await f.rpc.revalidateStack(scope)).launch).toBe('unchanged');
+    for (const call of [f.provisions, f.preserves, f.starts, f.service.loadAppDefinitions, f.service.runStackMigrations,
+      f.service.orchestrator.startApp]) expect(call).not.toHaveBeenCalled();
+    expect(f.service.audit.record).toHaveBeenCalledOnce();
+    expect(JSON.stringify([result, f.service.audit.record.mock.calls])).not.toContain('never-print-this-secret');
+  });
+
+  it('does not approve a changed script even when the same containers can be observed', async () => {
+    const f = await restarted();
+    const stale = await f.rpc.revalidateStack(scope);
+    fs.appendFileSync(f.script, '\n// a new release');
+    await expect(f.rpc.revalidateStack({ ...scope, review: stale.digest })).rejects.toThrow(/changed after review/);
+    const preview = await f.rpc.revalidateStack(scope);
+    expect(preview.launch).toBe('separate-review-required');
+    await f.rpc.revalidateStack({ ...scope, review: preview.digest });
+    expect(f.policy()).toBe(f.saved.digest);
+    expect(f.owner.captureRecoveryState().preservation?.digest).toBe(preview.current);
+    expect((await f.rpc.revalidateStack(scope)).launch).toBe('separate-review-required');
+  });
+
+  it('binds the public name and the registered allocation and refuses an alias change during the final observation', async () => {
+    const f = await restarted();
+    const logical = { project: 'workspace', stack: 'local' };
+    f.service.registry.resolveStack = () => scope;
+    const preview = await f.rpc.revalidateStack(logical);
+    expect(preview).toMatchObject({ scope: logical, runtime: scope });
+    await expect(f.rpc.revalidateStack({ ...scope, review: preview.digest })).rejects.toThrow(/changed after review/);
+    const probe = native.review.getMockImplementation()!;
+    native.review.mockImplementationOnce(probe).mockImplementationOnce(async (...args) => {
+      f.service.registry.resolveStack = () => ({ ...scope, project: 'another' });
+      return probe(...args);
+    });
+    await expect(f.rpc.revalidateStack({ ...logical, review: preview.digest })).rejects.toThrow(/registration or authority/);
+    expect(f.owner.captureRecoveryState().preservation?.digest).toBe(preview.previous);
+    expect(f.policy()).toBe(f.saved.digest);
+  });
+
+  it('refuses a missing approval and cannot silently upgrade a transient preservation hold', async () => {
+    const f = await restarted();
+    f.service.setInfrastructurePolicy(scope.project, scope.stack, null);
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/approved preserve start/);
+    expect(f.policy()).toBeNull();
+    f.service.setInfrastructurePolicy(scope.project, scope.stack, null, true);
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/approved preserve start/);
+  });
+
+  it.each([{ id: '2' }, { ingress: true }, { unhealthy: true }])('rejects inventory or health drift %j', async drift => {
+    const f = await restarted();
+    Object.assign(f.state, drift);
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/identities|Cannot verify/);
+    expect(f.policy()).toBe(f.saved.digest);
+  });
+
+  it('refuses a changed service definition, a cold update, managed allocations and competing lifecycle operations', async () => {
+    const f = await restarted();
+    f.service.nodeStackStop.assertMutable.mockImplementationOnce(() => { throw Error('Unconfirmed stop'); });
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/Unconfirmed stop/);
+    f.config.stacks.dev.infrastructure.redis.port = 6381;
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/declaration/);
+    f.service.readColdBatch = () => ({});
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/local platform update/);
+    f.service.readColdBatch = () => null;
+    f.config.stacks.dev.managedOrigin = scope;
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/local stack/);
+    f.service.startsInFlight.set('sample/dev', {});
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/lifecycle ownership/);
+    expect(f.policy()).toBe(f.saved.digest);
+  });
+
+  it('reprobes at commit, keeps both receipts on failure, and releases all guards for a fresh review', async () => {
+    const f = await restarted();
+    const preview = await f.rpc.revalidateStack(scope);
+    const apply = () => f.rpc.revalidateStack({ ...scope, review: preview.digest });
+    const probe = native.review.getMockImplementation()!;
+    native.review.mockImplementationOnce(probe).mockImplementationOnce(async (...args) => {
+      await expect(f.manager.prepareHandoff()).rejects.toThrow(/ownership/);
+      await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/lifecycle ownership/);
+      f.state.generation = 'c';
+      return probe(...args);
+    });
+    await expect(apply()).rejects.toThrow(/changed during revalidation/);
+    f.state.generation = 'b';
+    vi.spyOn(f.service.daemonStateStore, 'kvUpdateSync').mockImplementationOnce(() => { throw Error('disk full'); });
+    await expect(apply()).rejects.toThrow(/disk full/);
+    expect(f.policy()).toBe(f.saved.digest);
+    expect(f.owner.captureRecoveryState().preservation?.digest).toBe(preview.previous);
+    expect(f.service.audit.record).not.toHaveBeenCalled();
+    await expect(apply()).resolves.toMatchObject({ applied: true });
+  });
+
+  it('rejects extra authority and malformed digests before inspection', async () => {
+    const f = await restarted();
+    native.review.mockClear();
+    for (const input of [{ review: null }, { review: ' ' + digest }, { force: true }, { project: '' }])
+      await expect(f.rpc.revalidateStack({ ...scope, ...input } as never)).rejects.toThrow(/exact revalidation/);
+    expect(native.review).not.toHaveBeenCalled();
+  });
+});
 
 describe('stack preservation admission', () => {
   it('reads the recorded full stop of an application-only receiver across a daemon restart', async () => {

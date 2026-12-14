@@ -247,6 +247,20 @@ export class ProjectRpcService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
+  async revalidateStack(data: { project: string; stack: string; review?: string }): Promise<import('../shared/dto/project.js').StackRevalidation> {
+    if (!data || Object.keys(data).some(key => !['project', 'stack', 'review'].includes(key)) ||
+        typeof data.project !== 'string' || !data.project.trim() || typeof data.stack !== 'string' || !data.stack.trim() ||
+        (data.review !== undefined && (typeof data.review !== 'string' || !/^[a-f0-9]{64}$/.test(data.review))))
+      throw Error('Supply a project, stack and optionally the exact revalidation digest');
+    const result = await this.projectService.revalidateStack({ project: data.project, stack: data.stack }, data.review);
+    if (result.applied) await this.audit?.record({
+      action: 'project.infrastructure.revalidate', resourceType: 'project', resourceId: result.runtime.project,
+      details: { stack: result.runtime.stack, review: result.digest, previous: result.previous, current: result.current, launch: result.launch },
+    });
+    return result;
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
   async removeProject(data: { name: string }): Promise<{ success: boolean }> {
     this.projectService.removeProject(data.name);
     await this.audit?.record({

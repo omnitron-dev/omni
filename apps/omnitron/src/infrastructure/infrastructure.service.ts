@@ -35,7 +35,7 @@ import { copyInfrastructureDefinition, type InfrastructureDefinition } from './i
 import type { PresetRegistry } from './presets/registry.js';
 import { createDefaultRegistry } from './presets/index.js';
 import { PhantomEndpointJanitor } from './phantom-endpoint-janitor.js';
-import { inspectExistingInfrastructure, planLegacyContainer, preservationFailure, preservationIssues, reviewExistingContainers } from './existing-containers.js';
+import { inspectExistingInfrastructure, planLegacyContainer, preservationDigest, preservationFailure, preservationIssues, reviewExistingContainers } from './existing-containers.js';
 import type { ExistingInfrastructureReview } from '../shared/dto/project.js';
 import { LOCAL_INFRA_HOST } from '../shared/local-infra-host.js';
 import {
@@ -418,6 +418,49 @@ export class InfrastructureService {
     const observed = await reviewExistingContainers(this.desiredContainers, undefined, this.preservation.scope);
     if (observed.digest !== this.preservation.digest) throw preservationFailure('Preserved native infrastructure changed', observed, this.preservation);
     return observed;
+  }
+
+  /** Admit a new Docker start generation only for the same approved resources and declaration. */
+  reviewRevalidation(scope: { project: string; stack: string }, current?: ExistingInfrastructureReview) {
+    const previous = this.preservation;
+    if (this.provisioning || this.definitionChanging || this.preservationPending || this.monitoringRelinquished ||
+        this.retiredStacks.has(scope.project + '/' + scope.stack) || !this.representsStack(scope) ||
+        !previous?.digest || !isDeepStrictEqual(previous.scope, scope) ||
+        previous.digest !== preservationDigest(this.desiredContainers, previous))
+      throw Error('Revalidation requires an active, unchanged preserved declaration for this stack');
+    const identities = (review: ExistingInfrastructureReview) => {
+      const ids = new Map(review.containers.map(container => [container.name, container.id]));
+      const verified = new Set(review.checks.filter(check => check.code === 'infrastructure.preserved').map(check => check.resource));
+      if (review.protocol !== 1 || review.mode !== 'preserve' || review.checks.some(check => check.state !== 'pass') ||
+          review.containers.some(item => !verified.has(item.name) || !/^[a-f0-9]{64}$/.test(item.id) || !/^[a-f0-9]{64}$/.test(item.fingerprint)) ||
+          ids.size !== this.desiredContainers.length || ids.size !== review.containers.length ||
+          new Set(ids.values()).size !== ids.size || this.desiredContainers.some(item => !ids.get(item.name)))
+        throw Error('Incomplete preserved container inventory');
+      return ids;
+    };
+    const expected = identities(previous);
+    if (current && (!isDeepStrictEqual(current.scope, scope) || !isDeepStrictEqual(previous.retainedIngress, current.retainedIngress) ||
+        !isDeepStrictEqual(expected, identities(current)) || current.digest !== preservationDigest(this.desiredContainers, current)))
+      throw Error('Container identities, ownership, ingress or declaration changed since preservation');
+    return { digest: previous.digest, containers: structuredClone(previous.containers) };
+  }
+
+  /** Keep the running monitor and its definition. A failed last inspection or policy write leaves both receipts intact. */
+  async revalidatePreservation(scope: { project: string; stack: string }, previous: string, current: string, commit: () => void): Promise<void> {
+    if (this.ownershipFrozen || this.reviewRevalidation(scope).digest !== previous)
+      throw Error('Preserved infrastructure ownership changed during revalidation');
+    this.ownershipFrozen = true;
+    try {
+      const drained = await Promise.allSettled([...this.activeSweeps, ...this.reconcileTasks.values()]);
+      if (drained.some(result => result.status === 'rejected')) throw Error('An infrastructure observation failed during revalidation');
+      const { review, state } = await inspectExistingInfrastructure(this.desiredContainers, undefined, scope);
+      if (!state.ready || !review.digest || review.digest !== current || this.reviewRevalidation(scope, review).digest !== previous)
+        throw Error('Native infrastructure changed during revalidation');
+      commit();
+      this.preservation = review;
+      delete this.state.preservationIssues;
+      Object.assign(this.state, state);
+    } finally { this.ownershipFrozen = false; }
   }
 
   /** Identify a single stack handed off by a controller predating the scoped registry. */

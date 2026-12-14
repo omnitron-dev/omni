@@ -28,7 +28,7 @@ import { infrastructureOwnership, ownsStackInfrastructure } from '../project/inf
 import { Errors } from '@omnitron-dev/titan/errors';
 import { isDeploymentRecoveryInput, recoveryFromDeployment, stackStartRefusals } from '../shared/dto/project.js';
 import { InstalledStackResume, resumeDestinations, type InstalledResumeExecution, type InstalledResumeRequest, type InstalledResumeReceipt, type ResumeDestination } from '../project/installed-stack-resume.js';
-import type { InstalledStackResumeResult, NodeStartPolicy, NodeStartPolicyRequest, StackStopProgress, StackStartOptions, StackStartReview } from '../shared/dto/project.js';
+import type { InstalledStackResumeResult, NodeStartPolicy, NodeStartPolicyRequest, StackRevalidation, StackStopProgress, StackStartOptions, StackStartReview } from '../shared/dto/project.js';
 import type { ClusterPermit, StackEffectPlan } from '../cluster/stop-authority.js';
 import { isDeepStrictEqual } from 'node:util';
 import { diagnoseContainers } from '../project/stack-diagnosis.js';
@@ -1173,12 +1173,16 @@ export class ProjectService extends EventEmitter {
   /** Refresh only local container monitoring from the current validated project config. */
   @RecoveryMutation()
   async refreshInfrastructureOwnership(projectName: string, stackName: string): Promise<{ released: string[]; adopted: string[] }> {
+    return this.withInfrastructureOwnership(() => this.refreshInfrastructureOwnershipOnce(projectName, stackName));
+  }
+
+  private async withInfrastructureOwnership<T>(work: () => Promise<T>): Promise<T> {
     this.migrations.assertIdle();
-    if (this.ownershipFrozen || this.resumingInstalled || this.rereading?.size || this.incomingReleases?.size ||
+    if (this.ownershipFrozen || this.resumingInstalled || this.rereading?.size || this.incomingReleases?.size || this.remoteDeployments?.size ||
         this.startsInFlight.size || this.stopsInFlight.size || this.nodeStackStop.busy || this.reconcilingStacks)
       throw new Error('Project lifecycle ownership is changing; retry the infrastructure refresh after it settles');
     this.ownershipFrozen = true;
-    try { return await this.refreshInfrastructureOwnershipOnce(projectName, stackName); }
+    try { return await work(); }
     finally { this.ownershipFrozen = false; }
   }
 
@@ -2075,8 +2079,61 @@ export class ProjectService extends EventEmitter {
     return this.reviewStackStartIntent(project, stackName, options);
   }
 
+  /** Recheck Docker after a restart without entering the application lifecycle. */
+  async revalidateStack(scope: RuntimeStackScope, review?: string): Promise<StackRevalidation> {
+    return this.withInfrastructureOwnership(async () => {
+      await this.requireNoColdBatch();
+      const runtime = await this.resolveProjectStack(scope, { readOnly: true });
+      const { project, stack } = runtime;
+      this.nodeStackStop.assertMutable(runtime);
+      const registeredAt = this.registry.get(project)?.registeredAt;
+      const config = this.getLoadedConfig(project);
+      const declaration = config && this.resolveStacks(config, project)[stack];
+      if (!registeredAt || !declaration || declaration.type !== 'local' || declaration.managedOrigin ||
+          !ownsStackInfrastructure(declaration) || this.placement(project, stack))
+        throw Error('Revalidation requires a registered local stack with its own infrastructure');
+      const savedStart = this.infrastructurePolicy(project, stack, declaration)?.review;
+      const owner = this.infraManager.getInstance(project, stack);
+      if (!savedStart || !owner || !this.infraManager.getPortAllocation(project, stack))
+        throw Error('A retained local allocation and an approved preserve start are required');
+      const prior: { digest: string; start?: string } = { digest: owner.reviewRevalidation(runtime).digest };
+      const start = await this.reviewStackStartIntent(project, stack, { infrastructure: 'preserve' }, { prior });
+      const target = start.targets[0];
+      const observed = target?.infrastructure;
+      if (start.targets.length !== 1 || target?.node !== 'local' || !start.digest || !prior.start || !observed?.digest)
+        throw Error('Cannot verify the current start and native infrastructure. Inspect stack start --dry-run --infrastructure preserve.');
+      const previous = owner.reviewRevalidation(runtime, observed);
+      if (previous.digest !== prior.digest) throw Error('Preservation changed during inspection');
+      const launch = savedStart === start.digest ? 'unchanged' : savedStart === prior.start ? 'renew' : 'separate-review-required';
+      const evidence = { scope, runtime, previous: previous.digest, current: observed.digest, savedStart, currentStart: start.digest, launch } as const;
+      const digest = stackDefinitionFingerprint(['omnitron/stack-revalidation/v1', registeredAt, evidence]);
+      const fingerprints = new Map(previous.containers.map(item => [item.id, item.fingerprint]));
+      const containers = observed.containers.map(({ name, id, fingerprint }) => ({ name, id, changed: fingerprints.get(id) !== fingerprint }));
+      if (review !== undefined) {
+        if (review !== digest) throw Error('Stack revalidation changed after review. Request a fresh preview.');
+        await this.infraManager.revalidatePreservation(runtime, owner, previous.digest, observed.digest, () => {
+          this.migrations.assertIdle();
+          this.nodeStackStop.assertMutable(runtime);
+          if (this.registry.get(project)?.registeredAt !== registeredAt || !isDeepStrictEqual(this.registry.resolveStack(scope), runtime) ||
+              this.getLoadedConfig(project) !== config || this.placement(project, stack) || this.infraManager.getInstance(project, stack) !== owner ||
+              this.infrastructurePolicy(project, stack, declaration)?.review !== savedStart)
+            throw Error('Stack registration or authority changed during revalidation');
+          // The old start must be reproducible with only the native receipt substituted.
+          // A new script, environment or selection still needs an independent start review.
+          if (launch === 'renew') this.daemonStateStore.kvUpdateSync<{ mode: 'preserve'; review: string }>(
+            this.infrastructurePolicyKey(project, stack), held => {
+              if (held?.mode !== 'preserve' || held.review !== savedStart) throw Error('Preserved start changed during revalidation');
+              return { mode: 'preserve', review: evidence.currentStart };
+            });
+        });
+      }
+      return { protocol: 1, ...evidence, containers, digest, applied: review !== undefined };
+    });
+  }
+
   private async reviewStackStartIntent(project: string, stackName: string, options: StackStartOptions = {}, context: {
     retained?: RuntimeRestartStack | undefined; prepare?: boolean;
+    prior?: { digest: string; start?: string };
     remoteSource?: Awaited<ReturnType<ProjectService['preparedRemoteRelease']>>;
     /** Only the caller's current inspection; never cached between preparations or starts. */
     installation?: Awaited<ReturnType<ProjectService['installedRelease']>> | undefined;
@@ -2151,12 +2208,18 @@ export class ProjectService extends EventEmitter {
         const script = entry.bootstrap ?? entry.script;
         return script ? [entry.name, createHash('sha256').update(fs.readFileSync(resolveAppPath(this.registry.get(project)!.path, entry, script))).digest('hex')] : [entry.name];
       }) : [];
-      if (report.targets.length && report.targets.every(target => target.applicationOnly || target.infrastructure?.digest)) report.digest = stackDefinitionFingerprint([
-        'omnitron/stack-start/preserve/v1', { project, stack: stackName }, this.registry.get(project)!.registeredAt,
-        stack, retained?.entries ?? entries, [...definitions], environment, release?.manifestSha256 ?? null, launch,
-        ...(remote ? ['prepared remote replacement', remote.receipt.digest] : []),
-        report.targets.map(target => [target.node, target.applicationOnly ? 'application-only' : target.infrastructure!.digest]),
-      ]);
+      if (report.targets.length && report.targets.every(target => target.applicationOnly || target.infrastructure?.digest)) {
+        const material = [
+          'omnitron/stack-start/preserve/v1', { project, stack: stackName }, this.registry.get(project)!.registeredAt,
+          stack, retained?.entries ?? entries, [...definitions], environment, release?.manifestSha256 ?? null, launch,
+          ...(remote ? ['prepared remote replacement', remote.receipt.digest] : []),
+        ];
+        report.digest = stackDefinitionFingerprint([...material,
+          report.targets.map(target => [target.node, target.applicationOnly ? 'application-only' : target.infrastructure!.digest]),
+        ]);
+        if (context.prior && report.targets.length === 1 && report.targets[0]?.node === 'local' && report.targets[0].infrastructure?.digest)
+          context.prior.start = stackDefinitionFingerprint([...material, [['local', context.prior.digest]]]);
+      }
     } catch (error) {
       // Source errors may contain credential values. Evidence contains only reviewed fingerprints and controlled diagnostics.
       if (error instanceof DeclarationRefreshRequired) {

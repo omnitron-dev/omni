@@ -4,15 +4,31 @@ import os from 'node:os';
 import path from 'node:path';
 import { setEnvOverride, resetEnvCache } from '../../src/shared/env-config.js';
 import { topologyCommand } from '../../src/commands/topology.js';
-import { stackReleaseAdmissionCommand, stackStartCommand } from '../../src/commands/stack.js';
+import { stackReleaseAdmissionCommand, stackRevalidateCommand, stackStartCommand } from '../../src/commands/stack.js';
 const api = vi.hoisted(() => ({ getTopologyWorkspace: vi.fn(), saveTopologyDraft: vi.fn(), refreshTopologyMetadata: vi.fn(),
-  checkRelease: vi.fn(), reviewStackStart: vi.fn(), startStack: vi.fn(), disconnect: vi.fn(async () => {}) }));
+  checkRelease: vi.fn(), reviewStackStart: vi.fn(), revalidateStack: vi.fn(), startStack: vi.fn(), disconnect: vi.fn(async () => {}) }));
 vi.mock('../../src/daemon/daemon-client.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/daemon/daemon-client.js')>(),
   createDaemonClient: () => ({ service: async () => api, disconnect: api.disconnect }),
 }));
 afterEach(() => { vi.restoreAllMocks(); resetEnvCache(); });
 describe('portable topology CLI documents', () => {
+  it('previews preserved containers and forwards only an explicit review to the same RPC', async () => {
+    setEnvOverride({ OMNITRON_OUTPUT: 'json' });
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const digest = '1'.repeat(64);
+    const scope = { project: 'sample', stack: 'dev' };
+    api.revalidateStack.mockResolvedValueOnce({ digest, applied: false }).mockResolvedValueOnce({ digest, applied: true });
+    const starts = api.startStack.mock.calls.length;
+    await stackRevalidateCommand('sample', 'dev', {});
+    expect(api.revalidateStack).toHaveBeenNthCalledWith(1, scope);
+    expect(JSON.parse(String(output.mock.calls[0]![0])).data).toEqual({ digest, applied: false });
+    await stackRevalidateCommand('sample', 'dev', { review: digest });
+    expect(api.revalidateStack).toHaveBeenNthCalledWith(2, { ...scope, review: digest });
+    expect(JSON.parse(String(output.mock.calls[1]![0])).data).toEqual({ digest, applied: true });
+    expect(api.startStack.mock.calls.length).toBe(starts);
+  });
+
   it('directs a lost start acknowledgement to the deployment progress for its own stack', async () => {
     api.startStack.mockRejectedValueOnce(Object.assign(new Error('Client deadline'), { code: 408 }));
     setEnvOverride({ OMNITRON_OUTPUT: 'json' });

@@ -172,6 +172,17 @@ export class StackInfrastructureManager {
     return reviewExistingContainers(await this.planStack(project, stack, config, infrastructure, definitions, directory), undefined, { project, stack });
   }
 
+  @RecoveryMutation()
+  async revalidatePreservation(scope: { project: string; stack: string }, owner: InfrastructureService,
+    previous: string, current: string, commit: () => void): Promise<void> {
+    const { project, stack } = scope;
+    return this.mutateStack(project + '/' + stack, () => {
+      if (this.getInstance(project, stack) !== owner || !this.getPortAllocation(project, stack))
+        throw Error('Preserved infrastructure allocation changed during revalidation');
+      return owner.revalidatePreservation(scope, previous, current, commit);
+    });
+  }
+
   /** Connection evidence without adopting ownership. A cold backend has no
    * in-memory allocation for disabled stacks; the canonical resolver is usable
    * only after its complete definition matches the still-running containers. */

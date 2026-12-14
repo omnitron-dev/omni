@@ -607,6 +607,15 @@ stack
   });
 
 stack
+  .command('revalidate <project> <stack>')
+  .description('Review preserved local containers after a Docker restart without starting applications')
+  .option('--review <sha256>', 'Apply the exact reviewed observation after another native inspection')
+  .structuredAction(async (projectName, stackName, options) => {
+    const { stackRevalidateCommand } = await import('../commands/stack.js');
+    await stackRevalidateCommand(projectName, stackName, options);
+  });
+
+stack
   .command('confirm-start <project> <stack>')
   .description('Confirm a previously selected release from its current recipient and running application generations')
   .requiredOption('--release <id>', 'Selected immutable release ID')

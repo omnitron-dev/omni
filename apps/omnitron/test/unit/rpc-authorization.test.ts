@@ -91,7 +91,7 @@ describe('RPC authorization metadata', () => {
     for (const method of ['listProjects', 'getProject', 'listStacks', 'getTopology', 'getTopologyInventory', 'getTopologyWorkspace'])
       expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, ProjectRpcService.prototype, method))
         .toEqual({ roles: ['admin', 'operator', 'viewer'] });
-    for (const method of ['saveTopologyDraft', 'planTopology', 'applyTopologyPlan', 'importConfiguration', 'detachConfiguration'])
+    for (const method of ['saveTopologyDraft', 'planTopology', 'applyTopologyPlan', 'importConfiguration', 'detachConfiguration', 'revalidateStack'])
       expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, ProjectRpcService.prototype, method))
         .toEqual({ roles: ['admin'] });
   });

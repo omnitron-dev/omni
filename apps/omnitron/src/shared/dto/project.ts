@@ -179,6 +179,21 @@ export interface ExistingInfrastructureReview {
   retainedIngress?: { name: string; id: string; generation: string; fingerprint: string };
 }
 
+/** A local observation can change without granting permission to launch new application bytes. */
+export interface StackRevalidation {
+  protocol: 1;
+  scope: RuntimeStackScope;
+  runtime: RuntimeStackScope;
+  previous: string;
+  current: string;
+  savedStart: string;
+  currentStart: string;
+  launch: 'unchanged' | 'renew' | 'separate-review-required';
+  containers: Array<{ name: string; id: string; changed: boolean }>;
+  digest: string;
+  applied: boolean;
+}
+
 export interface PlacementProvisionIntent {
   placementDigest: string;
   stopOperationId: string;

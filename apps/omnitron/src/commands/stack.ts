@@ -208,6 +208,25 @@ export async function stackProgressCommand(project: string, stack?: string): Pro
   finally { await client.disconnect(); }
 }
 
+export async function stackRevalidateCommand(project: string, stack: string, options: { review?: string }): Promise<void> {
+  const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
+  try {
+    const service = await client.service<IProjectRpcService>('OmnitronProject');
+    const report = await service.revalidateStack({ project, stack, ...(options.review !== undefined && { review: options.review }) });
+    if (emitJson(report)) return;
+    emitInfo('Preserved infrastructure for ' + report.runtime.project + '/' + report.runtime.stack);
+    for (const item of report.containers) emitInfo(item.name + '  ' + item.id + (item.changed ? '  observation changed' : '  unchanged'));
+    if (report.launch === 'separate-review-required') emitInfo('Application startup needs a separate review. Its saved approval stays unchanged.');
+    else if (report.launch === 'renew') emitInfo('The reviewed launch matches with only the container observation replaced.');
+    else emitInfo('Application startup approval is current.');
+    if (report.applied) emitSuccess('Revalidated preserved infrastructure. No applications or containers were started.');
+    else emitInfo('Preview only. Run the same command with --review ' + report.digest + ' to confirm.');
+  } catch (error) {
+    emitError(error);
+    process.exitCode = 1;
+  } finally { await client.disconnect(); }
+}
+
 export async function stackConfirmStartCommand(project: string, stack: string, options: { release: string; manifest: string; nodeId: string; journalRun?: string[] }): Promise<void> {
   const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
   try {

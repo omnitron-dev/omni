@@ -45,6 +45,25 @@ const inventory = () => ({ root, source,
   paths: [output, modules, path.join(root, 'pnpm-lock.yaml'), ...['built.json', 'install.json', 'active.json'].map(name => path.join(state, name))],
   guards: [path.join(source, 'package.json')] });
 const prepare = () => prepareSdkTransition(inventory());
+
+it.each(['same', 'changed', 'damaged'] as const)('retains independent SDK module bytes with a %s prior tree', async kind => {
+  const prior = await prepare();
+  await beginSdkTransition(prior);
+  await finishSdkTransition(prior, true);
+  const saved = path.join(prior.journal.snapshot, '1');
+  if (kind === 'changed') await fs.writeFile(path.join(modules, 'native.node'), 'updated ABI');
+  if (kind === 'damaged') await fs.writeFile(path.join(saved, 'native.node'), 'damaged');
+  const cp = vi.spyOn(fs, 'cp');
+  const next = await prepare();
+  const target = path.join(next.journal.snapshot, '1');
+  const sources = cp.mock.calls.map(([from]) => from);
+  expect(sources.includes(saved)).toBe(kind !== 'changed');
+  expect(sources.includes(modules)).toBe(kind !== 'same');
+  expect((await fs.stat(path.join(target, 'native.node'))).ino).not.toBe((await fs.stat(path.join(saved, 'native.node'))).ino);
+  await fs.writeFile(path.join(saved, 'native.node'), 'changed after preparation');
+  expect(await fs.readFile(path.join(target, 'native.node'), 'utf8')).toBe(kind === 'changed' ? 'updated ABI' : 'old native bytes');
+  expect(await fs.readlink(path.join(target, '.bin/tool'))).toBe('../../../../source/dist/tool');
+});
 const inputs = () => ({ ...inventory(), detached: true, intent: 'fixture selection and revisions' });
 async function stage() {
   const { journal } = await prepareSdkTransition(inputs());

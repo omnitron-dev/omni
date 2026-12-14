@@ -280,9 +280,31 @@ async function predecessor(root) {
   const prior = await load(root);
   if (prior && !sdkTransitionSettled(prior.journal.phase)) throw Error('SDK transition is unfinished; run sdk recover before another selection');
   if (prior?.journal.phase === 'superseded') await sdkAdoptionTransition(root);
-  return prior?.raw ?? null;
+  return prior;
 }
-const receiptDigest = raw => raw === null ? null : hash(raw);
+const receiptDigest = prior => prior === null ? null : hash(prior.raw);
+
+// A cross-volume copy cannot share blocks. Use the last settled snapshot on the
+// cache volume as the clone source for unchanged dependencies. Each snapshot
+// still has its own inodes, links and complete, independently checked contents.
+async function retainEntry(entry, destination, previous, signal) {
+  if (previous && path.basename(entry.path) === 'node_modules' && !entry.before.absent) {
+    const index = previous.proof.entries.findIndex(item => item.path === entry.path && same(item.before, entry.before));
+    if (index >= 0) {
+      const cached = path.join(previous.journal.snapshot, String(index));
+      if ((await stat(cached))?.isDirectory()) {
+        await copy(cached, destination);
+        if (same(await measure(destination, signal), entry.before)) return;
+        // A previous tree may have changed independently of its inventory.
+        // Only discard our uncommitted copy, then verify against the live source.
+        await fs.rm(destination, { recursive: true });
+        signal?.throwIfAborted();
+      }
+    }
+  }
+  if (!entry.before.absent) await copy(entry.path, destination);
+  if (!same(await measure(destination, signal), entry.before)) throw Error('SDK before-image copy verification failed: ' + entry.path);
+}
 /**
  * @param {{ root: string, source: string, paths: string[], guards: string[], detached?: boolean, intent?: string, signal?: AbortSignal,
  * progress?: (event: { phase: 'inventory' | 'retain' | 'verify' | 'prepared', paths: number, bytes?: number }) => void }} options
@@ -323,8 +345,8 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
     progress?.({ phase: 'retain', paths: entries.length, bytes });
     await settledMap(entries, TREE_CONCURRENCY, async (entry, index) => {
       signal?.throwIfAborted();
-      if (!entry.before.absent) await copy(entry.path, path.join(temporary, String(index)));
-      if (!same(await measure(path.join(temporary, String(index)), signal), entry.before)) throw Error('SDK before-image copy verification failed: ' + entry.path);
+      const prior = previous?.journal.cache === cache && previous.journal.source === source ? previous : null;
+      await retainEntry(entry, path.join(temporary, String(index)), prior, signal);
     });
     progress?.({ phase: 'verify', paths: entries.length, bytes });
     await verifyGuards(proof, signal);
@@ -396,7 +418,7 @@ export async function beginSdkTransition(transition, { signal, admit, fence, unf
   // run yet, so undo only this admission while we still hold both locks.
   if (signal?.aborted && proof.preparation) {
     await unfence?.();
-    if (previous !== null) await atomicBytes(state(proof.root), previous);
+    if (previous !== null) await atomicBytes(state(proof.root), previous.raw);
     else { await fs.unlink(state(proof.root)); await sync(path.dirname(state(proof.root))); }
     await fs.unlink(claim); await sync(journal.snapshot);
     journal.phase = 'prepared';

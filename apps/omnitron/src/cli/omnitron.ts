@@ -733,6 +733,7 @@ stack
 stack
   .command('prepare-release <project> <stack> <release>')
   .description('Fetch a missing release from the configured store and verify it against the target stack')
+  .option('--build-run <id>', 'Take both digests and the recipient from the successful issuer Pipeline')
   .option('--source <directory>', 'Administrator-approved separate clean controller checkout at the release commit')
   .option('--release-root <directory>', 'Physical controller directory containing canonical releases')
   .option('--manifest <sha256>', 'SHA-256 of the qualified release manifest')
@@ -1259,6 +1260,7 @@ const release = program
   .description('Build and inspect project releases with verified framework inputs');
 
 release.command('plan-build <project> <stack>').description('Write a reviewable Pipeline for a build on the selected issuer')
+  .option('--capture-for <node-id>', 'Capture portable declarations on the issuer for this declared recipient')
   .option('--tests <mode>', 'Application suites: all (default), affected, none. Required checks always run.')
   .option('--test-base <sha>', 'Compare with this full project SHA for affected tests (default: selected release)')
   .requiredOption('--issuer <name>', 'Registered build node or the name of the builder used by --workflow')
@@ -1271,13 +1273,14 @@ release.command('plan-build <project> <stack>').description('Write a reviewable 
   .option('--issuer-fingerprint <sha256>', 'Independently verified SSH host fingerprint of the workflow builder')
   .structuredAction(async (projectName: string, stackName: string, options: { issuer: string; projectCommit: string; omniCommit: string;
     output: string; workflow?: string; issuerPort?: string; issuerHost?: '127.0.0.1' | '::1'; issuerFingerprint?: string;
-    tests?: 'all' | 'affected' | 'none'; testBase?: string }) => {
+    tests?: 'all' | 'affected' | 'none'; testBase?: string; captureFor?: string }) => {
     const { bindBuildIssuer, deploymentBuildDefinition } = await import('../services/deployment-build-pipeline.js');
     const { issuerBuildTests } = await import('../commands/release.js');
     const { checkPipelineDefinition } = await import('../services/pipeline-definition.js');
     const { parseDefinition } = await import('../commands/pipeline.js');
     const { readFile, writeFile } = await import('node:fs/promises');
     const source = { project: projectName, stack: stackName, projectCommit: options.projectCommit, omniCommit: options.omniCommit };
+    if (options.workflow && options.captureFor !== undefined) throw Error('Use --capture-for in the custom workflow’s producer build command');
     if (options.workflow && (options.tests !== undefined || options.testBase !== undefined))
       throw Error('A custom workflow controls its own tests. Configure the selection in its build command.');
     if (!options.workflow && (options.issuerPort || options.issuerHost || options.issuerFingerprint))
@@ -1295,6 +1298,7 @@ release.command('plan-build <project> <stack>').description('Write a reviewable 
 release
   .command('build <project>')
   .description('Build a clean project revision with its locked framework, run gates and package the artifacts')
+  .option('--capture-for <node-id>', 'Capture portable declarations in the qualified checkout before cleanup')
   .option('--preview-tests', 'List the checks for a committed project revision without installing or building')
   .option('--detach', 'Submit to the controller and return a build ID for CLI or Console')
   .option('--publish', 'Build on the controller and publish verified artifacts to its configured release store')
@@ -1314,12 +1318,14 @@ release
   .structuredAction(
     async (
       projectName: string,
-      options: { previewTests?: boolean; testScope?: string; detach?: boolean; publish?: boolean; journal?: boolean; issuer?: string; runId?: string; projectCommit?: string; omniCommit?: string; frameworkRepository?: string; frameworkRef?: string; keepSource?: boolean; skipGates?: boolean; for?: string;
+      options: { captureFor?: string; previewTests?: boolean; testScope?: string; detach?: boolean; publish?: boolean; journal?: boolean; issuer?: string; runId?: string; projectCommit?: string; omniCommit?: string; frameworkRepository?: string; frameworkRef?: string; keepSource?: boolean; skipGates?: boolean; for?: string;
         tests?: 'all' | 'affected' | 'none'; testBase?: string },
     ) => {
       const { releaseBuildCommand, issuerBuildTests } = await import('../commands/release.js');
       const { parseFrameworkSource } = await import('../shared/framework-source.js');
       const { detach, frameworkRepository, frameworkRef, issuer, runId, previewTests, ...buildOptions } = options;
+      if (options.captureFor !== undefined && (previewTests || !options.for || detach || options.publish || options.skipGates))
+        throw Error('--capture-for requires a foreground or issuer build with --for and required checks');
       if (options.testScope !== undefined && (issuer || !options.journal)) throw Error('Only the issuer can consume --test-scope with --journal');
       if (previewTests) {
         if (issuer || runId !== undefined || detach || options.publish || options.journal || options.keepSource ||

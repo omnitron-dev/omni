@@ -5,6 +5,45 @@ import type { DeployProgressRecord, ReleaseDeploymentDto } from './dto/services.
 import { recoveryFromDeployment } from './dto/project.js';
 import type { DeploymentRecoveryInput, IProjectInfo, IStackInfo, ReleaseAdmission, ReleaseMigrationHistory } from './dto/project.js';
 import type { RuntimeReleaseEvidence } from '../config/types.js';
+import type { PipelineRun } from './dto/pipelines.js';
+import type { IProjectRpcService } from './dto/services.js';
+import type { RemoteReleasePreparationResult } from './dto/project.js';
+
+type PreparationRequest = Parameters<IProjectRpcService['prepareRemoteReleaseSource']>[0];
+const releaseDigest = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+/** Only the issuer's bound result supplies the pins. Paths are a separate, controller-local decision. */
+export function preparationFromRun(run: PipelineRun | null,
+  expected: { runId: string; project: string; stack: string; release: string },
+  locations: { sourceRoot: string; storeRoot: string; fileTransferId?: string }): PreparationRequest {
+  const { runId, project, stack, release } = expected;
+  const activity = run?.activity, step = run?.steps?.[0], evidence = step?.releaseBuild;
+  if (!runId || run?.id !== runId || run.status !== 'success' || run.steps?.length !== 1 ||
+      step?.name !== 'build-release' || step.status !== 'success' || step.exitCode !== 0 ||
+      activity?.kind !== 'build' || activity.project !== project || activity.stack !== stack ||
+      !release || activity.releaseId !== release || !activity.captureFor || activity.captureFor === 'local' ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(activity.captureFor) ||
+      !releaseDigest(activity.testScope) || !releaseDigest(activity.manifestSha256) || !releaseDigest(activity.declarationsSha256) ||
+      evidence?.releaseId !== release || evidence.captureFor !== activity.captureFor ||
+      evidence.manifestSha256 !== activity.manifestSha256 || evidence.declarationsSha256 !== activity.declarationsSha256)
+    throw Error('Select a successful issuer build with matching project, stack, release and captured declarations');
+  const { sourceRoot, storeRoot, fileTransferId } = locations;
+  if (![sourceRoot, storeRoot].every(p => typeof p === 'string' && p.startsWith('/') && p.length > 1 && !p.includes('\0')))
+    throw Error('Provide absolute controller paths for the clean source and release store');
+  if (fileTransferId !== undefined && !fileTransferId.trim()) throw Error('Provide a completed Files transfer ID or omit it');
+  return { project, stack, release, input: { sourceRoot, storeRoot, nodeId: activity.captureFor,
+    manifestSha256: activity.manifestSha256, declarationsSha256: activity.declarationsSha256 },
+    ...(fileTransferId !== undefined && { fileTransferId }) };
+}
+
+export function assertPreparationReceipt(request: PreparationRequest, receipt: RemoteReleasePreparationResult, projectCommit?: string): void {
+  const { project, stack, release, input, fileTransferId } = request;
+  if (receipt?.protocol !== 1 || (projectCommit !== undefined && receipt.commit !== projectCommit) ||
+      !releaseDigest(receipt.digest) || receipt.project !== project || receipt.stack !== stack ||
+      receipt.release !== release || receipt.nodeId !== input.nodeId || receipt.manifestSha256 !== input.manifestSha256 ||
+      receipt.declarationsSha256 !== input.declarationsSha256 || receipt.publication?.fileTransferId !== fileTransferId)
+    throw Error('The preparation receipt does not match the requested release, recipient or publication');
+}
 
 const migrationAdvice: Record<ReleaseMigrationHistory['kind'], string> = {
   'added-migrations': 'The return release predates these migrations. To preserve post-migration writes, review a compatible return release with its successful qualification run and probe commit. First-write admission requires the data owner to fence every writer, verify a physical return point, test the candidate on an isolated copy and record the writer decision before opening access.',

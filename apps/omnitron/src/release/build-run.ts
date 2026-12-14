@@ -58,6 +58,8 @@ export interface ReleaseBuildOptions {
   testBase?: string;
   /** A journaled issuer must be building the workspace reviewed on the controller. */
   testScope?: string;
+  /** Producer-only. Bind the portable declarations to the approved recipient before disposing of src/. */
+  captureFor?: string;
   /** A store publication can only use artifacts from a complete, passing gate run. */
   forPublication?: boolean;
   /**
@@ -137,6 +139,7 @@ export interface BuildOutcome {
   readonly root: string;
   readonly manifestPath: string;
   readonly manifestSha256: string;
+  readonly declarationsSha256?: string;
   readonly manifest: ReleaseManifest;
   readonly durationMs: number;
 }
@@ -391,6 +394,9 @@ async function buildRelease(
 ): Promise<BuildOutcome> {
   const started = Date.now();
   validateTestSelection(options);
+  if (options.captureFor !== undefined && (!options.forStack || options.skipGates || options.captureFor === 'local' ||
+      typeof options.captureFor !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(options.captureFor)))
+    throw Error('Source capture requires a stack, a remote recipient and required checks');
   if (options.tests === 'affected' && !options.testBase)
     throw Error('Affected tests require a selected stack release or an explicit --test-base SHA');
   const releasesDirectory = releasesRoot();
@@ -675,10 +681,13 @@ async function buildRelease(
     const ecosystem = await loadEcosystemConfig(configDirectory, 'release');
     return { ...ecosystem, stacks: resolveProjectStacks(ecosystem, configDirectory, projectName) };
   };
-  const scopedConfig = selectTests ? await readConfig() : undefined;
+  const scopedConfig = selectTests || options.captureFor ? await readConfig() : undefined;
   const targetStack = options.forStack && scopedConfig?.stacks[options.forStack];
   if (scopedConfig && options.forStack && !targetStack)
     throw Error('Cannot resolve required checks for stack ' + options.forStack);
+  if (options.captureFor && (!targetStack || targetStack.type !== 'remote' || targetStack.nodes?.length !== 1 ||
+      targetStack.nodes[0]?.nodeId !== options.captureFor))
+    throw Error('The committed stack must declare exactly the requested remote recipient');
   const testPlan = selectTests?.((targetStack && targetStack.release?.requiredGates) || []);
   if (testPlan) say(`Tests ${mode}: ${testPlan.selected.length} gates selected, ${testPlan.omitted.length} omitted` +
     (testPlan.base ? ' from ' + testPlan.base : ''), 49, { testPlan });
@@ -743,21 +752,32 @@ async function buildRelease(
     ...(testPlan ? { testPlan } : mode === 'all' && gates.length
       ? { testPlan: { mode, selected: gates.map(gate => gate.name), omitted: [] } as const } : {}),
   };
-  const finish = (products: Pick<ManifestInput, 'artifacts' | 'artifactFailures' | 'importedArtifacts' | 'imports' | 'statics' | 'migrations'>): BuildOutcome => {
+  const finish = async (products: Pick<ManifestInput, 'artifacts' | 'artifactFailures' | 'importedArtifacts' | 'imports' | 'statics' | 'migrations'>): Promise<BuildOutcome> => {
     const manifest = assembleManifest({ ...provenance, ...products, builtAt: new Date() });
     validateReleaseOrigins(manifest);
     const manifestPath = path.join(releaseRoot, 'manifest.json');
     const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
     if (Buffer.byteLength(manifestJson) > MAX_RELEASE_MANIFEST_BYTES) throw Error('Release manifest exceeds 8 MiB');
     fs.writeFileSync(manifestPath, manifestJson);
+    const manifestSha256 = createHash('sha256').update(manifestJson).digest('hex');
+    let declarationsSha256: string | undefined;
+    if (options.captureFor && options.forStack && readBuildChecks(manifest).exitCode === 0) {
+      stillWanted();
+      say('capturing portable declarations for ' + options.captureFor, 99);
+      const { captureRemoteSource } = await import('./source-capture.js');
+      const captured = await captureRemoteSource(projectName, options.forStack, manifest.id, configDirectory,
+        releasesDirectory, { nodeId: options.captureFor, manifestSha256 });
+      stillWanted();
+      declarationsSha256 = captured.declarationsSha256;
+    }
     if (!options.keepSource) fs.rmSync(path.join(releaseRoot, 'src'), { recursive: true, force: true });
     const passed = gates.filter(g => g.status === 'passed').length;
     say(`release ${manifest.id} — ${passed} of ${gates.length} gates passed, ${manifest.artifacts.length} artifact(s)`, 100, { gates });
-    return { id: manifest.id, root: releaseRoot, manifestPath, manifest, manifestSha256: createHash('sha256').update(manifestJson).digest('hex'),
+    return { id: manifest.id, root: releaseRoot, manifestPath, manifest, manifestSha256, ...(declarationsSha256 && { declarationsSha256 }),
       durationMs: Date.now() - started };
   };
 
-  const qualificationRequired = options.forPublication || (options.forStack && config.stacks[options.forStack]?.release?.mode === 'required');
+  const qualificationRequired = options.forPublication || options.captureFor || (options.forStack && config.stacks[options.forStack]?.release?.mode === 'required');
   if (!options.skipGates && qualificationRequired && readBuildChecks({ gates }).exitCode !== 0) {
     say('checks did not pass; saving the diagnostic manifest before packing', 98, { gates });
     return finish({ artifacts: [], artifactFailures: [] });

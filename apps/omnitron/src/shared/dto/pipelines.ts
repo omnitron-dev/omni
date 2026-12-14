@@ -47,7 +47,8 @@ export interface PipelineWorkspaceHistory extends PipelineWorkspace {
 
 /** Scope recorded from a native, single-purpose Pipeline definition at admission. */
 export type DeploymentPipelineActivity = { project: string; stack: string; nodeId: string } & (
-  | { kind: 'build'; projectCommit: string; omniCommit: string; tests?: 'affected' | 'none'; testBase?: string; testScope?: string; releaseId?: string; manifestSha256?: string }
+  | { kind: 'build'; projectCommit: string; omniCommit: string; tests?: 'affected' | 'none'; testBase?: string; testScope?: string;
+    captureFor?: string; releaseId?: string; manifestSha256?: string; declarationsSha256?: string }
   | { kind: 'build-workflow'; issuer: string; projectCommit: string; omniCommit: string; releaseId?: never; manifestSha256?: never }
   | { kind: 'rehearsal'; releaseId: string; manifestSha256: string; recoveryReleaseId: string; recoveryManifestSha256: string }
 );
@@ -223,7 +224,7 @@ export interface PipelineRunStepResult {
   executions?: PipelineReleaseExecution[];
   deployment?: PipelineDeploymentEvidence;
   /** Successful build on the issuer, bound to the approved project and framework revisions. */
-  releaseBuild?: { releaseId: string; manifestSha256: string };
+  releaseBuild?: { releaseId: string; manifestSha256: string; captureFor?: string; declarationsSha256?: string };
 }
 
 export interface PipelineRun {

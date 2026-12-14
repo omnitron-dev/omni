@@ -1,7 +1,7 @@
 import { stackHealthReading, healthLabel } from '../shared/stack-reading.js';
 import { readinessTimeout, waitForStackHealth } from './stack-readiness.js';
 import { reviewTargetFailures } from '../shared/command-result.js';
-import { migrationHistoryAdvice, observeStackStart, reviewedDeploymentRecovery } from '../shared/release-reading.js';
+import { assertPreparationReceipt, migrationHistoryAdvice, observeStackStart, preparationFromRun, reviewedDeploymentRecovery } from '../shared/release-reading.js';
 /**
  * Stack CLI Commands — manage stacks on the running daemon
  *
@@ -490,10 +490,13 @@ function recoverySelection(options?: RecoveryFlags): DeploymentRecoveryInput | u
 
 export async function stackReleaseAdmissionCommand(project: string, stack: string, release: string, prepare: boolean,
   options: RecoveryFlags & { source?: string; releaseRoot?: string; manifest?: string; declarations?: string; nodeId?: string; prepared?: string;
-    firstWrite?: boolean; verifyRun?: string; fileTransfer?: string } = {}): Promise<void> {
+    firstWrite?: boolean; verifyRun?: string; fileTransfer?: string; buildRun?: string } = {}): Promise<void> {
   const client = createDaemonClient(undefined, options.verifyRun ? FIRST_WRITE_PHYSICAL_TIMEOUT_MS : LONG_REQUEST_TIMEOUT);
   try {
     const recovery = recoverySelection(options);
+    if (options.buildRun !== undefined && (!options.buildRun || !prepare || !options.source || !options.releaseRoot ||
+        [options.nodeId, options.manifest, options.declarations, options.prepared].some(v => v !== undefined)))
+      throw Error('Use prepare-release --build-run with --source and --release-root. The build supplies both digests and the node ID');
     if (options.fileTransfer !== undefined && (!prepare || options.source === undefined || options.prepared !== undefined))
       throw Error('Use --file-transfer with prepare-release and a complete new remote source');
     if (recovery && (prepare || options.firstWrite || options.verifyRun !== undefined || options.prepared !== undefined ||
@@ -502,6 +505,18 @@ export async function stackReleaseAdmissionCommand(project: string, stack: strin
     if ((options.firstWrite || options.verifyRun !== undefined) && (!options.firstWrite || prepare || options.prepared !== undefined))
       throw Error('Use check-release --first-write with an optional --verify-run ID');
     const service = await client.service<IProjectRpcService>('OmnitronProject');
+    if (options.buildRun !== undefined) {
+      const pipelines = await client.service<import('../shared/dto/services.js').IOmnitronPipelinesService>('OmnitronPipelines');
+      const run = await pipelines.getRunStatus({ runId: options.buildRun });
+      const request = preparationFromRun(run, { runId: options.buildRun, project, stack, release }, {
+        sourceRoot: options.source!, storeRoot: options.releaseRoot!,
+        ...(options.fileTransfer !== undefined && { fileTransferId: options.fileTransfer }),
+      });
+      const receipt = await service.prepareRemoteReleaseSource(request);
+      assertPreparationReceipt(request, receipt, run?.activity?.kind === 'build' ? run.activity.projectCommit : undefined);
+      if (!emitJson(receipt)) emitSuccess('Prepared remote release ' + receipt.release + ' on ' + receipt.nodeId + ' (' + receipt.digest + ')');
+      return;
+    }
     if (options.firstWrite) {
       const report = await service.inspectFirstWrite({ project, stack, release, ...(options.verifyRun !== undefined && { verifyRunId: options.verifyRun }) });
       process.exitCode = 1; // The read may succeed while first-write admission is still withheld.

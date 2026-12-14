@@ -147,6 +147,8 @@ it.each(['', 'projects/consumer'])('builds and verifies a registry release from 
     vi.stubEnv('XDG_CACHE_HOME', path.join(root, 'cache'));
     await fs.mkdir(app, { recursive: true });
     await fs.mkdir(path.join(project, 'scripts'));
+    // Like the registered projects, keep generated installs and compiler output out of the source tree.
+    await fs.writeFile(path.join(project, '.gitignore'), 'node_modules/\ndist/\n');
     const url = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/';
     const userconfig = path.join(root, 'install-user.npmrc');
     await fs.writeFile(userconfig, `${url.slice('http:'.length)}:_authToken=registry-fixture-secret\n`);
@@ -157,6 +159,10 @@ it.each(['', 'projects/consumer'])('builds and verifies a registry release from 
     await fs.writeFile(path.join(app, 'package.json'), JSON.stringify({ name: 'worker', version: '1.0.0', dependencies: { [titan]: version }, scripts: { build: 'node build.mjs' } }));
     await fs.writeFile(path.join(app, 'build.mjs'), "import fs from 'node:fs'; fs.mkdirSync('dist',{recursive:true}); fs.writeFileSync('dist/main.js', 'console.log(1)'); if (process.env.TAMPER_FRAMEWORK === '1') { fs.writeFileSync('node_modules/@omnitron-dev/titan/dist/index.js', 'exports.identity = 2;\\n'); fs.writeFileSync('node_modules/@omnitron-dev/titan/package.json',JSON.stringify({name:'replacement',version:'0.3.2'})); }");
     await fs.writeFile(path.join(project, 'omnitron.config.mjs'), "export default { apps: [{name:'worker',cwd:'apps/worker',script:'dist/main.js'}] };");
+    await fs.writeFile(path.join(project, 'omnitron.stacks.json'), JSON.stringify({
+      production: { type: 'remote', apps: 'all', release: { mode: 'required', requiredGates: ['smoke'] },
+        nodes: [{ host: 'destination.invalid', nodeId: 'destination', role: 'app', port: 9700 }] },
+    }));
     await fs.writeFile(path.join(project, 'scripts/gates.mjs'), [
       "const names = process.argv.find(arg => arg.startsWith('--only='))?.slice(7).split(',') ?? ['smoke', 'unit:worker'];",
       "console.log(JSON.stringify({gates:names.map(name => ({name,outcome:'passed'}))}));",
@@ -188,7 +194,14 @@ it.each(['', 'projects/consumer'])('builds and verifies a registry release from 
     const { releaseTestScope } = await import('../../src/release/workspace-source.js');
     const foreign = releaseTestScope('another-project', subdirectory || '');
     await expect(runReleaseBuild('consumer', { ...selection, testScope: foreign })).rejects.toThrow(/issuer registration/);
-    const second = await runReleaseBuild('consumer', { ...selection, testScope: releaseTestScope(subdirectory || '', subdirectory || '') });
+    const second = await runReleaseBuild('consumer', { ...selection, testScope: releaseTestScope(subdirectory || '', subdirectory || ''),
+      forStack: 'production', captureFor: 'destination' });
+    expect(second.declarationsSha256).toMatch(/^[a-f0-9]{64}$/);
+    const declarations = await fs.readFile(path.join(store, '.remote-sources', second.declarationsSha256 + '.json'), 'utf8');
+    expect(JSON.parse(declarations)).toMatchObject({ release: second.id, manifestSha256: second.manifestSha256, project: 'consumer',
+      stack: 'production', commit: second.manifest.project.commit });
+    expect(declarations).not.toContain('registry-fixture-secret');
+    await expect(fs.stat(path.join(second.root, 'src'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(second.manifest.testPlan).toEqual({ mode: selection.tests, selected: ['smoke'], omitted: ['unit:worker'],
       ...(subdirectory && { base: selection.testBase, changedPackages: [] }) });
     expect(second.manifest.gates).toEqual([{ name: 'smoke', status: 'passed' }]);

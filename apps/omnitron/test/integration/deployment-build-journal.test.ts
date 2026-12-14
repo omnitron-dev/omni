@@ -7,12 +7,15 @@ import { PipelineService } from '../../src/services/pipeline.service.js';
 import { bindBuildIssuer, deploymentBuildDefinition } from '../../src/services/deployment-build-pipeline.js';
 import { checkPipelineDefinition } from '../../src/services/pipeline-definition.js';
 import { createPipelineTestDatabase } from '../fixtures/pipeline-database.js';
+import { preparationFromRun } from '../../src/shared/release-reading.js';
 
-it('reads the durable build by workspace before it runs and joins only its own issuer receipt', async () => {
+it.each([false, true])('reads a durable issuer build and joins only its own receipt (capture %s)', async capture => {
   const db = createPipelineTestDatabase();
-  const source = { project: 'sample', stack: 'remote', projectCommit: 'a'.repeat(40), omniCommit: 'b'.repeat(40), nodeId: 'issuer' };
+  const source = { project: 'sample', stack: 'remote', projectCommit: 'a'.repeat(40), omniCommit: 'b'.repeat(40), nodeId: 'issuer',
+    ...(capture && { captureFor: 'recipient', testScope: '4'.repeat(64) }) };
   const releaseId = 'sample-202611010101-aaaaaaaa-bbbbbbbb', manifestSha256 = 'c'.repeat(64);
-  const output = { protocol: 1, ...source, releaseId, manifestSha256 };
+  const output = { protocol: 1, ...source, releaseId, manifestSha256, ...(capture && { checks: { exitCode: 0 },
+    testPlan: { mode: 'all', selected: ['build'], omitted: [] }, declarationsSha256: '5'.repeat(64) }) };
   const execute = vi.fn(async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: output }), stderr: 'verified build phase\n', duration: 1 }));
   const executor = { execute } as unknown as ExecutionService;
   const nodes = { getNode: () => ({ id: 'issuer', host: 'issuer.invalid', sshUser: 'builder', sshPort: 22, isLocal: false, createdAt: '2026-01-01' }) as never,
@@ -38,6 +41,14 @@ it('reads the durable build by workspace before it runs and joins only its own i
     await vi.waitFor(async () => expect((await service.getRunStatus(prepared.id))?.status).toBe('success'));
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({ command: 'omnitron', shell: false, adapter: 'ssh' }));
     const observer = open();
+    if (capture) {
+      const reopened = await observer.getRunStatus(prepared.id);
+      expect(preparationFromRun(reopened, { runId: prepared.id, project: source.project, stack: source.stack, release: releaseId },
+        { sourceRoot: '/qualified', storeRoot: '/releases' }).input)
+        .toMatchObject({ nodeId: 'recipient', manifestSha256, declarationsSha256: '5'.repeat(64) });
+      expect((await observer.listWorkspace({ project: source.project, stack: source.stack, activityOnly: true })).runs[0]?.activity)
+        .toMatchObject({ captureFor: 'recipient', declarationsSha256: '5'.repeat(64) });
+    }
     expect(await observer.getRunStatus(prepared.id)).toMatchObject({ steps: [{ status: 'success', stderr: 'verified build phase\n',
       releaseBuild: { releaseId, manifestSha256 } }] });
     expect((await observer.listWorkspace({ project: source.project, stack: source.stack, activityOnly: true })).runs)

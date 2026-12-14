@@ -46,9 +46,11 @@ async function captureDeclarations(root: string, project: string, name: string, 
 
 /** Producer-only command. The controller consumes this data without executing a project
  * factory or bootstrap. The qualified checkout must already have its build dependencies. */
-export async function captureRemoteSource(project: string, stack: string, releaseId: string, root: string, store: string) {
+export async function captureRemoteSource(project: string, stack: string, releaseId: string, root: string, store: string,
+  expected?: { nodeId: string; manifestSha256: string }) {
   const source = await fs.realpath(root), storeRoot = await fs.realpath(store);
   const release = await loadRelease(releaseId, storeRoot), commit = release.manifest.project.commit;
+  if (expected && release.manifestSha256 !== expected.manifestSha256) throw Error('The qualified manifest changed before capture');
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
   const git = async (...args: string[]) => (await promisify(execFile)('git', ['-C', source, ...args])).stdout.trimEnd();
@@ -68,6 +70,9 @@ export async function captureRemoteSource(project: string, stack: string, releas
     const serialize = async () => {
       const bindings: Record<string, string> = Object.fromEntries([...names].map(key => [key, 'omnitron-capture-' + randomBytes(24).toString('hex')]));
       const payload = await captureDeclarations(source, project, stack, bindings, scratch);
+      const target = payload.config.stacks[stack];
+      if (expected && (target?.type !== 'remote' || target.nodes?.length !== 1 || target.nodes[0]?.nodeId !== expected.nodeId))
+        throw Error('Captured declarations differ from the approved recipient');
       const capture: CapturedSource = { protocol: 1, project, stack, release: release.id, commit, manifestSha256: release.manifestSha256, ...payload };
       const bytes = Buffer.from(JSON.stringify(capture, (_key, value: unknown) => portableSourceValue(source, value)));
       if (bytes.length > maxBytes || Object.values(bindings).some(value => bytes.includes(Buffer.from(value))))

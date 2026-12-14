@@ -207,6 +207,39 @@ The issuer and controller must support the journal option. The Pipeline runs the
 The final receipt identifies the exact manifest. The preparation, recovery check and launch can then refer to the same release.
 A standalone foreground build becomes visible when its verified manifest and logs reach the controller.
 
+### Prepare a remote release from its build
+
+For a remote stack with one registered recipient, add `--capture-for` to the issuer build
+or `release plan-build`. Specify the **destination** node ID. The issuer evaluates the
+portable declarations in its qualified checkout before cleaning up. This requires a
+clean Git tree after the build. Exclude generated dependencies and outputs in the
+project's committed ignore rules. Changed tracked files stop capture.
+
+```sh
+omnitron release build acme --for prod --tests affected \
+  --issuer "$builder" --capture-for "$destination" --run-id "$run_id" \
+  --project-commit "$project_commit" --omni-commit "$sdk_commit"
+```
+
+The successful Pipeline binds the release, both Git commits, recipient and SHA-256
+digests of the manifest and declarations. The build does not move files or interrupt
+the stack. Stage the release directory and the issuer store's
+`.remote-sources/<declarationsSha256>.json` in the same layout on the controller.
+Use a separate clean project checkout at the build commit. If you have an existing
+Files publication, supply its ID with `--file-transfer` to verify it on the recipient.
+
+```sh
+omnitron stack prepare-release acme prod "$release_id" --build-run "$run_id" \
+  --source "$clean_project" --release-root "$controller_store"
+omnitron stack start acme prod --release "$release_id" --dry-run
+```
+
+The controller checks the release against the recipient, registered project and
+stack policy. Preparation preserves the live selection. Review the proposed change
+and the return release before starting. For custom workflows, capture on the producer
+and use explicit preparation inputs. Only the native issuer Pipeline binds the two
+digests for `--build-run`.
+
 An existing controller-side Xec Pipeline can build on a dedicated VM through its local SSH forward.
 Use the port assigned to that VM and the host fingerprint from its trusted inventory.
 

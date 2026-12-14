@@ -231,16 +231,17 @@ export async function pinnedBuildTests(project: string, stack: string | undefine
   } finally { await client.disconnect(); }
 }
 
-export async function issuerBuildTests(project: string, stack: string, options: TestOptions & { projectCommit?: string }) {
+export async function issuerBuildTests(project: string, stack: string, options: TestOptions & { projectCommit?: string; captureFor?: string }) {
   const tests = await pinnedBuildTests(project, stack, options);
-  if (!tests.tests) return tests;
+  if (!tests.tests && options.captureFor === undefined) return tests;
   if (!options.projectCommit || !/^[a-f0-9]{40}$/.test(options.projectCommit))
     throw Error('A scoped issuer build requires a full project commit');
   const target = await localBuildTarget(project, stack);
   const { releaseLocation, releaseTestScope, releaseWorkspaceDirectory } = await import('../release/workspace-source.js');
   const { root, configuration } = await releaseLocation(target.path);
   const workspace = await releaseWorkspaceDirectory(root, options.projectCommit, configuration);
-  return { ...tests, testScope: releaseTestScope(configuration, workspace) };
+  return { ...tests, testScope: releaseTestScope(configuration, workspace),
+    ...(options.captureFor !== undefined && { captureFor: options.captureFor }) };
 }
 
 function showTestPlan(plan: ReleaseManifest['testPlan']): void {
@@ -268,7 +269,7 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
   const tests = await pinnedBuildTests(projectName, options.forStack, options);
   if (options.journal && (!isJsonMode() || detach || options.publish || !options.forStack || options.skipGates))
     throw Error('--journal requires a foreground --json build with a stack and mandatory gates');
-  if (options.testScope !== undefined && (!options.journal || !tests.tests || !/^[a-f0-9]{64}$/.test(options.testScope)))
+  if (options.testScope !== undefined && (!options.journal || (!tests.tests && !options.captureFor) || !/^[a-f0-9]{64}$/.test(options.testScope)))
     throw Error('The test scope belongs to a journaled issuer build');
   if (detach || options.publish) {
     const client = createDaemonClient();
@@ -343,6 +344,7 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
     if (options.journal) {
       emitJson({ protocol: 1, project: projectName, stack: options.forStack, releaseId: m.id,
         projectCommit: m.project.commit, omniCommit: m.omni.commit, manifestSha256: outcome.manifestSha256, checks,
+        ...(outcome.declarationsSha256 && { captureFor: options.captureFor, declarationsSha256: outcome.declarationsSha256 }),
         ...(m.testPlan && { testPlan: m.testPlan }), ...(options.testScope && { testScope: options.testScope }) });
       return;
     }
@@ -365,6 +367,8 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
     const publication = readSourcePublication({ project: m.project.onRemote ?? null, omni: m.omni.onRemote ?? null }, projectName);
     if (publication.state !== 'recorded') log.warn(`  ${publication.label}: ${publication.detail}`);
     log.info(`  manifest: ${outcome.manifestPath}`);
+    if (outcome.declarationsSha256)
+      log.info(`  declarations for ${options.captureFor}: .remote-sources/${outcome.declarationsSha256}.json`);
   } catch (err) {
     const message = `Release build failed after ${elapsed(Date.now() - started)}. ${(err as Error).message}`;
     if (isJsonMode()) emitError(message, { project: projectName });

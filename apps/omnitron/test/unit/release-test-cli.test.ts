@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pinnedBuildTests, releaseBuildCommand } from '../../src/commands/release.js';
+import type { PipelineRun } from '../../src/shared/dto/pipelines.js';
+import { assertPreparationReceipt, preparationFromRun } from '../../src/shared/release-reading.js';
 import { buildJournalReceipt, deploymentBuildDefinition, deploymentBuildInput, readActivity } from '../../src/services/deployment-build-pipeline.js';
 
 const mock = vi.hoisted(() => ({
@@ -20,6 +22,47 @@ const selection = { id: 'previous', manifestSha256 };
 afterEach(() => { process.exitCode = undefined; vi.resetAllMocks(); });
 
 describe('release test selection at the CLI boundary', () => {
+  it.each([{}, { tests: 'none' as const }, { tests: 'affected' as const, testBase }])('binds the recipient and both hashes to the reviewed job %j', choice => {
+    const testScope = '1'.repeat(64), captureFor = 'target', declarationsSha256 = '2'.repeat(64);
+    const input = { ...scope, ...choice, captureFor, testScope };
+    expect(() => deploymentBuildDefinition({ ...input, captureFor: 'local' })).toThrow(/recipient/);
+    expect(() => deploymentBuildDefinition({ ...input, captureFor: 'node extra' })).toThrow(/recipient/);
+    const step = deploymentBuildDefinition(input).steps[0]!;
+    const activity = deploymentBuildInput(step)!;
+    expect(activity).toEqual({ kind: 'build', ...input });
+    const testPlan = { mode: 'tests' in choice ? choice.tests : 'all', selected: ['build'], omitted: [],
+      ...('testBase' in choice && { base: testBase, changedPackages: ['.'] }) };
+    const captured = { releaseId: 'release-1', manifestSha256, captureFor, declarationsSha256 };
+    const receipt = (overrides: object) => JSON.stringify({ ok: true, data: { protocol: 1, ...scope, ...captured,
+      testPlan, checks: { exitCode: 0 }, testScope, ...overrides } });
+    for (const bad of [{ captureFor: 'other' }, { declarationsSha256: '' }, { captureFor: undefined }, { checks: { exitCode: 1 } }])
+      expect(buildJournalReceipt(receipt(bad), activity)).toBeUndefined();
+    const releaseBuild = buildJournalReceipt(receipt({}), activity)!;
+    expect(releaseBuild).toEqual(captured);
+    const run = { id: 'run', status: 'success', activity: readActivity(activity, releaseBuild),
+      steps: [{ name: 'build-release', status: 'success', exitCode: 0, duration: 12, releaseBuild }] } as PipelineRun;
+    const identity = { runId: 'run', project: scope.project, stack: scope.stack, release: captured.releaseId };
+    const paths = { sourceRoot: '/source', storeRoot: '/releases', fileTransferId: 'transfer' };
+    const request = preparationFromRun(run, identity, paths);
+    expect(request.input).toEqual({ nodeId: captureFor, manifestSha256, declarationsSha256, sourceRoot: '/source', storeRoot: '/releases' });
+    expect(request.fileTransferId).toBe('transfer');
+    const confirmed = { protocol: 1 as const, project: scope.project, stack: scope.stack, release: captured.releaseId, commit: scope.projectCommit,
+      nodeId: captureFor, manifestSha256, declarationsSha256, digest: '3'.repeat(64), sshFingerprint: 'fixture',
+      publication: { attemptId: 'attempt', fileTransferId: 'transfer' } };
+    assertPreparationReceipt(request, confirmed);
+    expect(() => assertPreparationReceipt(request, confirmed, 'e'.repeat(40))).toThrow(/receipt/);
+    for (const mismatch of [{ nodeId: 'other' }, { manifestSha256: declarationsSha256 }, { declarationsSha256: manifestSha256 },
+      { publication: { attemptId: 'attempt', fileTransferId: 'different' } }])
+      expect(() => assertPreparationReceipt(request, { ...confirmed, ...mismatch })).toThrow(/receipt/);
+    for (const mismatch of [{ project: 'other' }, { stack: 'other' }, { release: 'other' }, { runId: 'other' }])
+      expect(() => preparationFromRun(run, { ...identity, ...mismatch }, paths)).toThrow(/successful/);
+    expect(() => preparationFromRun({ ...run, status: 'failed' }, identity, paths)).toThrow(/successful/);
+    expect(() => preparationFromRun(run, identity, { ...paths, storeRoot: './releases' })).toThrow(/absolute/);
+    run.steps[0]!.releaseBuild = { ...releaseBuild, declarationsSha256: manifestSha256 };
+    expect(() => preparationFromRun(run, identity, paths)).toThrow(/successful/);
+    expect(readActivity(activity, { ...releaseBuild, captureFor: 'other' })).toEqual(activity);
+  });
+
   it('pins the actual selected manifest before admission and rejects a substituted manifest', async () => {
     mock.getStack.mockResolvedValue({ selectedRelease: selection });
     const manifest = { id: selection.id, project: { commit: testBase } };

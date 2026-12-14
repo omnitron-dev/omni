@@ -1,6 +1,11 @@
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
+import type { BuildRecord } from '../../src/services/release.service.js';
 
 const runner = vi.hoisted(() => vi.fn());
 const messages = vi.hoisted(() => ({ info: vi.fn(), success: vi.fn(), warn: vi.fn(), error: vi.fn() }));
@@ -79,7 +84,7 @@ it('runs independent projects concurrently and isolates queued cancellation and 
   await vi.waitFor(() => expect(service.activeBuildCount).toBe(0));
 });
 
-it('recovers job history without replaying builds or persisting environment values', async () => {
+function historyStore() {
   const rows = new Map<string, unknown>();
   const store = {
     kvKeys: async (prefix?: string) => [...rows.keys()].filter(key => key.startsWith(prefix ?? '')),
@@ -87,6 +92,11 @@ it('recovers job history without replaying builds or persisting environment valu
     kvSetSync: <T>(key: string, value: T) => { rows.set(key, structuredClone(value)); },
     kvDeleteSync: (key: string) => { rows.delete(key); },
   };
+  return { rows, store };
+}
+
+it('recovers job history without replaying builds or persisting environment values', async () => {
+  const { rows, store } = historyStore();
   const logger = { info: vi.fn(), error: vi.fn() } as unknown as ILogger;
   const service = new ReleaseService(logger, 1, store);
   runner.mockImplementation(() => new Promise(() => {}));
@@ -101,6 +111,90 @@ it('recovers job history without replaying builds or persisting environment valu
   expect(after.build(second.buildId)?.state).toBe('stopped');
   expect(after.activeBuildCount).toBe(0);
   expect(runner).toHaveBeenCalledTimes(calls);
+});
+
+describe('recovering the exact release after a controller restart', () => {
+  const id = 'sample-202611041900-aaaaaaaa-bbbbbbbb-AbCd12';
+  const manifest: ReleaseManifest = {
+    id, project: { repo: '/project', commit: 'a'.repeat(40) }, omni: { repo: '/sdk', commit: 'b'.repeat(40) },
+    builtBy: 'builder', builtAt: '2026-11-04T19:01:00Z', builtWith: { omnitron: '1.0.0', packages: [] },
+    statics: { stack: 'test', dir: 'public', files: 1, bytes: 20 },
+    artifacts: [{ app: 'api', version: '1.0.0', sha256: 'a'.repeat(64), bytes: 100 }],
+    gates: [{ name: 'build', status: 'passed', detail: 'private-detail', output: 'private-output' }],
+    testPlan: { mode: 'none', selected: ['build'], omitted: ['unit'] },
+  };
+  const logger = { info: vi.fn(), error: vi.fn() } as unknown as ILogger;
+  let root: string;
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'release-recovery-'));
+    await mkdir(join(root, id));
+  });
+  afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+  async function interruptedBuild(result = manifest, publish = false) {
+    const { rows, store } = historyStore();
+    const publisher = vi.fn();
+    const service = new ReleaseService(logger, 1, store, publisher);
+    runner.mockImplementationOnce((_project, _options, phase) => {
+      phase({ releaseId: id, phase: 'packing', percent: 84, at: new Date().toISOString(), testPlan: manifest.testPlan });
+      return new Promise(() => {});
+    });
+    const job = service.start({
+      project: 'sample', forStack: 'test', tests: 'none', publish, projectCommit: manifest.project.commit,
+      omniCommit: manifest.omni.commit, env: { PRIVATE: 'private-value' },
+    }, 'operator');
+    const raw = JSON.stringify(result, null, 2) + '\n';
+    await writeFile(join(root, id, 'manifest.json'), raw);
+    const restart = async () => {
+      const after = new ReleaseService(logger, 1, store, publisher);
+      vi.spyOn(after, 'root').mockReturnValue(root);
+      await after.restore();
+      return after.build(job.buildId);
+    };
+    return { rows, store, job, publisher, restart, digest: createHash('sha256').update(raw).digest('hex') };
+  }
+
+  it('persists the digest of the original bytes, without replaying work or storing override output', async () => {
+    const { restart, digest, rows } = await interruptedBuild();
+    const recovered = await restart();
+    expect(recovered).toMatchObject({ releaseId: id, state: 'done', manifestSha256: digest, testPlan: manifest.testPlan });
+    expect(recovered?.gates).toEqual([{ name: 'build', status: 'passed' }]);
+    expect(JSON.stringify([...rows.values()])).not.toContain('private-');
+    await rm(join(root, id, 'manifest.json'));
+    expect(await restart()).toEqual(recovered);
+    expect(runner).toHaveBeenCalledOnce();
+  });
+
+  it('keeps failed builds and unconfirmed publication out of the deployable state', async () => {
+    const failed = await interruptedBuild({ ...manifest, artifactFailures: [{ app: 'worker', error: 'private-text' }] });
+    expect(await failed.restart()).toMatchObject({ state: 'failed', manifestSha256: failed.digest, error: 'worker: Artifact build failed' });
+    const pending = await interruptedBuild(manifest, true);
+    expect(await pending.restart()).toMatchObject({ state: 'interrupted', phase: 'Publication unconfirmed', manifestSha256: pending.digest });
+    expect(pending.publisher).not.toHaveBeenCalled();
+  });
+
+  it('rejects another job, different source pins, overwritten bytes or inconsistent checkpoints', async () => {
+    const { restart, store, job } = await interruptedBuild();
+    const changes: Partial<BuildRecord>[] = [
+      { request: { ...job.request, project: 'other' } },
+      { request: { ...job.request, projectCommit: 'aaaaaaaa' + 'f'.repeat(32) } },
+      { request: { ...job.request, omniCommit: 'bbbbbbbb' + 'e'.repeat(32) } },
+      { request: { ...job.request, frameworkSource: { repository: '/foreign' } } },
+      { request: { ...job.request, forStack: 'another' } },
+      { request: { ...job.request, tests: 'all' } },
+      { testPlan: { mode: 'none', selected: ['another'], omitted: [] } },
+      { gates: [{ name: 'build', status: 'failed' }] },
+      { manifestSha256: 'c'.repeat(64) },
+      { history: [{ ...job.history[0]!, releaseId: id.slice(0, -7) }] },
+      { releaseId: '../' + id },
+    ];
+    for (const change of changes) {
+      store.kvSetSync('release:build:' + job.buildId, { ...job, ...change });
+      const restored = await restart();
+      expect(restored?.state, JSON.stringify(change)).toBe('interrupted');
+      expect(restored?.manifestSha256).toBe(change.manifestSha256);
+    }
+  });
 });
 
 it('records a verified store index only after a successful build and confirmed publication', async () => {

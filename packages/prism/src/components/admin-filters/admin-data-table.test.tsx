@@ -51,6 +51,23 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('stripes the same rows when a style tag precedes the first row', () => {
+  const { container } = renderTable();
+  const body = container.querySelector('tbody')!;
+  const colors = () => Array.from(body.querySelectorAll('tr'), row => getComputedStyle(row).backgroundColor);
+  const second = body.querySelectorAll('tr')[1]!;
+  const stripes = Array.from(document.styleSheets).flatMap(sheet => Array.from(sheet.cssRules))
+    .filter((rule): rule is CSSStyleRule => 'selectorText' in rule && typeof rule.selectorText === 'string')
+    .filter(rule => rule.selectorText.includes(':nth-') && second.matches(rule.selectorText));
+  expect(stripes.some(rule => rule.selectorText.includes(':nth-of-type(even)'))).toBe(true);
+  const original = colors();
+  expect(original).toHaveLength(3);
+  expect(original[0]).not.toBe(original[1]);
+  expect(original[0]).toBe(original[2]);
+  body.prepend(document.createElement('style'));
+  expect(colors()).toEqual(original);
+});
+
 describe('AdminDataTable — empty versus unable', () => {
   /**
    * "No data found" and "we could not load this" looked identical, and the

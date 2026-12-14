@@ -5,6 +5,155 @@ const node = { nodeId: 'edge-node', label: 'Northern region', role: 'app', host:
 const stack = { name: 'dev', type: 'remote', status: 'running', apps: [], nodes: [], config: { type: 'remote', nodes: [node] } };
 const at = '2026-08-04T12:24:00Z';
 const path = '/projects/example/deployments?stack=dev';
+
+test('previews affected checks and uses the reviewed source and baseline even when HEAD advances', async ({ page, url }) => {
+  const reviewed = '8'.repeat(40), base = 'a'.repeat(40);
+  let head = reviewed;
+  const previews = [], builds = [];
+  await stubInventory(page, {
+    'OmnitronProject.listStacks': [stack],
+    'OmnitronRelease.preflight': { canBuild: true, testSelection: 1, testPreview: 1 },
+    'OmnitronRelease.builds': [],
+    'OmnitronRelease.previewTests': input => {
+      previews.push(input);
+      return { projectCommit: head, workspace: 'apps', shallow: false, stackPolicy: 'deferred',
+        testPlan: { mode: 'affected', selected: ['compile', 'unit:api'], omitted: ['unit:site'], base, changedPackages: ['apps/api'] } };
+    },
+    'OmnitronRelease.build': input => {
+      builds.push(input);
+      return { buildId: 'previewed', request: input, state: 'queued', startedAt: at, phase: 'Waiting', history: [], gates: [], percent: 0 };
+    },
+  });
+  await page.setViewportSize({ width: 360, height: 840 });
+  await page.goto(url + path);
+  await page.getByRole('button', { name: 'Build release' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('combobox', { name: 'Application tests' }).click();
+  await page.getByRole('option', { name: 'Affected tests' }).click();
+  await dialog.getByRole('button', { name: 'Preview tests' }).click();
+  const preview = dialog.getByRole('region', { name: 'Test preview' });
+  await expect(preview.getByText(reviewed)).toBeVisible();
+  await expect(preview.getByText(base)).toBeVisible();
+  await expect(preview.getByText('Selected · compile, unit:api')).toBeVisible();
+  await expect(preview.getByText('Omitted · unit:site')).toBeVisible();
+  await expect(preview).toContainText('may require additional checks');
+  expect(await dialog.locator('.MuiDialogContent-root').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+  expect(builds).toEqual([]);
+  expect(previews).toEqual([{ project: 'example', forStack: 'dev', tests: 'affected' }]);
+  head = '9'.repeat(40);
+  await dialog.getByRole('button', { name: 'Build', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(builds).toEqual([{ project: 'example', forStack: 'dev', tests: 'affected', projectCommit: reviewed, testBase: base }]);
+});
+
+test('separates local application health from preservation drift without a deployment receipt', async ({ page, url }) => {
+  let ready = false;
+  const reason = 'sample-dev-cache: Container generation or configuration changed since the preservation review.';
+  const apps = ['api', 'mail', 'queue', 'search'].map(name => ({ name, node: 'local', status: 'healthy', checks: [] }));
+  await stubInventory(page, {
+    'OmnitronProject.listStacks': () => [{ name: 'dev', type: 'local', status: ready ? 'running' : 'degraded', nodes: [], config: { type: 'local' },
+      apps: apps.map(({ name }) => ({ name, handleKey: 'example/dev/' + name, status: 'online', health: 'healthy' })),
+      health: { observedAt: at, status: 'healthy', apps }, infrastructure: { ready, services: {} }, notUp: ready ? [] : [reason] }],
+  });
+  await page.setViewportSize({ width: 360, height: 840 });
+  await page.goto(url + path);
+  const card = page.getByRole('region', { name: 'Deployment activity' });
+  await expect(card.getByRole('alert')).toContainText('Stack degraded · Infrastructure not ready');
+  await expect(card.getByRole('alert')).toContainText(reason);
+  await expect(card.getByRole('status')).toHaveText('Applications · 4/4 healthy');
+  await expect(card).not.toContainText('Launch confirmed');
+  expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+  ready = true;
+  await page.getByRole('button', { name: 'Refresh deployments' }).click();
+  await expect(card.getByRole('alert')).toHaveCount(0);
+  await expect(card.getByRole('status')).toHaveText('Applications · 4/4 healthy');
+});
+
+test('reviews a just-finished build before its slower release list refreshes', async ({ page, url }) => {
+  const job = { buildId: 'accepted-build', request: { project: 'example', forStack: 'dev' }, state: 'done',
+    releaseId: release, manifestSha256: 'a'.repeat(64), startedAt: at, phase: 'Completed work', percent: 100, history: [], gates: [], durationMs: 500 };
+  const reviewed = [];
+  await stubInventory(page, {
+    'OmnitronProject.listStacks': [stack], 'OmnitronRelease.builds': [job],
+    'OmnitronRelease.list': { releases: [] },
+    'OmnitronRelease.get': { id: release, manifestSha256: job.manifestSha256, complete: true, project: 'example' },
+    'OmnitronProject.checkRelease': input => { reviewed.push(input); return { ok: false, because: 'Pending admission' }; },
+    'OmnitronProject.startStack': {},
+  });
+  await page.goto(url + '/projects/example/releases?stack=dev');
+  await page.getByRole('button', { name: 'Deploy…' }).click();
+  await expect(page.getByRole('dialog')).toContainText('Pending admission');
+  expect(reviewed).toEqual([{ project: 'example', stack: 'dev', release }]);
+});
+
+for (const width of [360, 1280]) test('keeps a selected build through concurrent activity, review and expiry at ' + width + 'px', async ({ page, url }) => {
+  const id = 'example-review-' + 'regional-'.repeat(6) + '202608041224-ababbbbb-dededddd';
+  const projectCommit = 'b'.repeat(40);
+  const sdkCommit = 'd'.repeat(40);
+  const testPlan = { mode: 'affected', base: 'a'.repeat(40), selected: ['compile', 'unit:' + 'api'.repeat(24)],
+    omitted: ['unit:web'], changedPackages: ['apps/' + 'application'.repeat(6)] };
+  const request = { project: 'example', forStack: 'dev', tests: 'affected', projectCommit, omniCommit: sdkCommit };
+  const job = { buildId: '8c4c9fb8-5ab7-4e80-87f2-86e44ebccf69', request, state: 'running',
+    startedAt: at, phase: 'Compiling selected applications', percent: 30, history: [], gates: [], durationMs: 500 };
+  const built = { ...job, state: 'done', releaseId: id, manifestSha256: 'f'.repeat(64), phase: 'Built selected applications', percent: 100, testPlan };
+  const other = { ...job, buildId: 'another-job', phase: 'Other build in progress', startedAt: '2026-08-04T12:25:00Z' };
+  const requests = [], reviewed = [];
+  let jobs = [];
+  await stubInventory(page, {
+    'OmnitronProject.listStacks': [stack], 'OmnitronProject.getDeployProgress': [],
+    'OmnitronRelease.list': { releases: [] },
+    'OmnitronRelease.preflight': { testSelection: 1, canBuild: true },
+    'OmnitronRelease.builds': () => jobs,
+    'OmnitronRelease.build': input => { requests.push(input); jobs = [other, job]; return job; },
+    'OmnitronRelease.get': ({ id: requested }) => ({ id: requested, manifestSha256: built.manifestSha256, complete: true,
+      project: 'example', projectCommit, omniCommit: sdkCommit, statics: { stack: 'dev' }, testPlan }),
+    'OmnitronProject.checkRelease': input => { reviewed.push(input); return { ok: false, because: 'Awaiting receiver confirmation' }; },
+    'OmnitronProject.startStack': {},
+  });
+  const fits = locator => expect.poll(() => locator.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+  await page.setViewportSize({ width, height: 840 });
+  await page.goto(url + path);
+  await page.getByRole('button', { name: 'Build release' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Project commit').fill(projectCommit);
+  await dialog.getByLabel('Framework commit').fill(sdkCommit);
+  await dialog.getByRole('combobox', { name: 'Application tests' }).click();
+  await page.getByRole('option', { name: 'Affected tests' }).click();
+  await expect(dialog.getByLabel('Compare with')).toHaveAttribute('placeholder', 'Selected release on dev');
+  await fits(dialog.locator('.MuiDialogContent-root'));
+  await dialog.getByRole('button', { name: 'Build', exact: true }).click();
+  const card = page.getByRole('region', { name: 'Deployment activity' });
+  await expect(card).toContainText(job.phase);
+  expect(requests).toEqual([request]);
+  expect(new URL(page.url()).searchParams.get('activity')).toBe('build/' + job.buildId);
+  await expect(card).not.toContainText(other.phase);
+  jobs = [other, built];
+  await page.getByRole('button', { name: 'Refresh deployments' }).click();
+  await expect(card).toContainText(built.phase);
+  await card.getByText('Affected tests · 1 omitted · 2 selected').click();
+  await expect(card.getByText(testPlan.base)).toBeVisible();
+  await fits(card);
+  await fits(card.getByText('project ' + projectCommit, { exact: true }));
+  await fits(card.getByText('omni ' + sdkCommit, { exact: true }));
+  await page.getByRole('combobox', { name: 'Release or build' }).click();
+  await fits(page.getByRole('option', { name: new RegExp(id) }));
+  await page.keyboard.press('Escape');
+  await fits(page.locator('html'));
+  await page.reload();
+  await expect(card).toContainText(built.phase);
+  await card.getByRole('button', { name: 'Deploy…' }).click();
+  await expect(dialog).toContainText('Awaiting receiver confirmation');
+  expect(reviewed).toEqual([{ project: 'example', stack: 'dev', release: id }]);
+  await expect(dialog.getByRole('button', { name: 'Deploy' })).toBeDisabled();
+  await fits(dialog.locator('.MuiDialogContent-root'));
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  jobs = [other];
+  await page.getByRole('button', { name: 'Refresh deployments' }).click();
+  await expect(card).toContainText('Selected activity has no retained record');
+  await expect(card).not.toContainText(other.phase);
+  await expect(card.getByRole('button', { name: 'Deploy…' })).toHaveCount(0);
+});
+
 const preparation = { project: 'example', stack: 'dev', release, nodeId: node.nodeId, manifestSha256: 'a'.repeat(64),
   attemptId: 'prepare-one', startedAt: at, finishedAt: at, state: 'refused', reason: 'Previous installation is still recorded.',
   fileTransferId: 'transfer-for-release', producer: { builtAt: at, gates: [{ name: 'compile', status: 'passed' }], logs: ['gates.log', 'gate-logs/compile.log'] } };
@@ -57,8 +206,14 @@ test('shows confirmed health, the original failed request and launch output in t
     confirmedAt: at, observedAt: at, startAfter: '2026-08-04T12:22:00Z', apps };
   let observed = true;
   let workerHealth = 'healthy';
+  let infrastructureReady = true;
+  const reason = 'Container generation or configuration changed since the preservation review.';
   await stubInventory(page, {
     'OmnitronProject.listStacks': () => [{ ...stack, launchConfirmation: confirmation, selectedRelease: { id: release, manifestSha256: preparation.manifestSha256 },
+      status: infrastructureReady ? 'running' : 'degraded',
+      infrastructure: { ready: infrastructureReady, services: {}, ...(!infrastructureReady && { preservationIssues: [
+        { code: 'infrastructure.preservation-drift', state: 'blocked', resource: 'sample-dev-cache', message: reason },
+      ] }) },
       placements: [{ nodeKey: confirmation.node, appsObserved: observed, apps: apps.map(app => ({ name: app.name, expected: true, process: app })) }],
       health: { observedAt: new Date().toISOString(), apps: apps.map((app, index) => ({ name: app.name, node: confirmation.node, status: index === 0 ? workerHealth : 'healthy' })) } }],
     'OmnitronProject.listRemoteReleasePreparations': [{ ...preparation, state: 'prepared', reason: undefined }],
@@ -90,6 +245,17 @@ test('shows confirmed health, the original failed request and launch output in t
   await card.getByRole('tab', { name: 'Build · Built' }).click();
   await expect(card.getByLabel('Saved build output')).toHaveText('Producer finished');
   const refresh = page.getByRole('button', { name: 'Refresh deployments' });
+  infrastructureReady = false;
+  await refresh.click();
+  await expect(card).toContainText('Stack degraded · Infrastructure not ready');
+  await expect(card).toContainText('sample-dev-cache: ' + reason);
+  await expect(badge).toHaveText('Applications · 6/6 healthy');
+  await expect(badge).not.toHaveClass(/MuiChip-colorSuccess/);
+  await expect(card.getByRole('tab', { name: 'Launch · Launch confirmed' })).toHaveCount(0);
+  infrastructureReady = true;
+  await refresh.click();
+  await expect(card).not.toContainText(reason);
+  await expect(badge).toHaveText('6/6 healthy');
   workerHealth = 'unhealthy';
   await refresh.click();
   await expect(badge).toHaveText('5/6 healthy');

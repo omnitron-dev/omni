@@ -17,12 +17,15 @@ import { fileTransferProgress } from './files/transfer-progress';
 import { LiveLogOutput } from './live-log-output';
 import { PipelineRunDetail } from './pipeline-run-detail';
 import { ReleaseBuildPanel } from './release-build-panel';
+import { ReleaseTestPlan } from './release-test-plan';
+import { StackStartNotice } from './stack-start-notice';
 
 type Preparation = Awaited<ReturnType<IProjectRpcService['listRemoteReleasePreparations']>>[number];
 type Checkpoint = NonNullable<IStackInfo['deploymentOperation']>;
 type Activity = {
   project: string; stack: string; nodeLabel?: string; releaseId?: string;
   build?: BuildRecord; producer?: PipelineRunSummary; rehearsal?: PipelineRunSummary;
+  onDeploy?: () => void;
   transfer?: NodeFileTransfer; preparation?: Preparation; operation?: Checkpoint;
   confirmation?: IStackInfo['launchConfirmation']; runtime?: IStackInfo; runtimeUnavailable?: boolean;
   progress?: readonly DeployProgressRecord[]; observationError?: string;
@@ -90,6 +93,22 @@ function ProducerArchive({ preparation, project, stack }: { preparation: Prepara
 
 const muted = (message: string) => <Typography color="text.secondary" variant="body2">{message}</Typography>;
 
+/** Local inventory mirrors preservation failures in notUp. Remote inventory may only
+ * have the structured checks. Never attribute either to the selected build. */
+function runtimeWarning(runtime?: IStackInfo) {
+  if (!runtime) return null;
+  const { infrastructure, status } = runtime;
+  const drift = infrastructure?.preservationIssues ?? [];
+  const notUp = [...new Set([...(runtime.notUp ?? []), ...drift.map(issue => issue.resource + ': ' + issue.message)])];
+  const degraded = status === 'degraded' || status === 'error';
+  // An empty local stack can have no infrastructure configured.
+  const runningWithServices = status === 'running' && (runtime.type !== 'local' || Object.keys(infrastructure?.services ?? {}).length > 0);
+  const blocked = drift.length > 0 || (infrastructure?.ready === false && (degraded || notUp.length > 0 || runningWithServices));
+  if (!blocked && !degraded && !notUp.length) return null;
+  const title = [degraded && 'Stack ' + status, blocked && 'Infrastructure not ready'].filter(Boolean).join(' · ');
+  return { title: title || 'Stack issues', status, notUp };
+}
+
 /** The parent supplies evidence matched to one immutable release and registered recipient. */
 export function DeploymentActivity(props: Activity) {
   const key = [props.project, props.stack, props.releaseId ?? props.build?.buildId ?? props.producer?.id,
@@ -97,7 +116,7 @@ export function DeploymentActivity(props: Activity) {
   return <ActivityPanel key={JSON.stringify(key)} {...props} />;
 }
 
-function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, rehearsal,
+function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, rehearsal, onDeploy,
   transfer, preparation, operation, confirmation, runtime, runtimeUnavailable, progress = [], observationError }: Activity) {
   const { can } = useAccess();
   const [inspected, inspect] = useState<string | null>(null);
@@ -115,6 +134,7 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
   const selected = inspected ?? activeStage;
   const pause = () => inspect(selected);
   const workflow = producer?.activity?.kind === 'build-workflow' ? producer.activity : undefined;
+  const source = producer?.activity?.kind === 'build' ? producer.activity : workflow;
   const issuerStatus = workflow && producer?.issuerObservation?.status;
   const issuerProblem = producer?.status === 'failed' && (issuerStatus === 'unavailable' ? 'Builder unavailable'
     : issuerStatus === 'identity-mismatch' ? 'Builder identity changed' : undefined);
@@ -131,15 +151,21 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
   const health = confirmation?.apps.map(app => live
     ? runtime!.health!.apps.find(item => item.name === app.name && item.node === confirmation.node)?.status ?? 'unknown' : app.health);
   const healthCount = health?.filter(status => status === 'healthy').length ?? 0;
+  const warning = runtimeWarning(runtimeUnavailable ? undefined : runtime);
+  const currentApps = !runtimeUnavailable && !confirmation && (warning || !hasOperation) && runtime?.health?.observedAt
+    ? runtime.health.apps : [];
+  const counted = currentApps.filter(app => app.status === 'healthy').length;
+  const launchRecorded = Boolean(warning && (confirmation || operation?.phase === 'confirmed'));
   const steps: { id: string; title: string; status: string; detail: ReactNode }[] = [
     { id: 'build', title: 'Build', status: buildState, detail: <Stack spacing={1.5}>
-      {workflow && <Stack spacing={0.5}>
-        <Typography variant="body2">Builder · {workflow.issuer}</Typography>
-        <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>Project commit · {workflow.projectCommit}</Typography>
-        <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>SDK commit · {workflow.omniCommit}</Typography>
+      {source && <Stack spacing={0.5}>
+        <Typography variant="body2">Builder · {workflow?.issuer ?? source.nodeId}</Typography>
+        <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>Project commit · {source.projectCommit}</Typography>
+        <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>SDK commit · {source.omniCommit}</Typography>
+        {source.kind === 'build' && !build && <ReleaseTestPlan request={source} />}
         {issuerProblem && producer?.issuerObservation && <Alert severity="warning">{issuerProblem} · checked {formatDate(producer.issuerObservation.observedAt)}</Alert>}
       </Stack>}
-      {build && <ReleaseBuildPanel record={build} onPause={pause} />}
+      {build && <ReleaseBuildPanel record={build} onPause={pause} onDeploy={onDeploy} />}
       {producer && <RunJournal id={producer.id} summary={producer} onPause={pause} />}
       {preparation?.producer && <ProducerArchive key={preparation.attemptId} preparation={preparation} project={project} stack={stack} />}
       {!hasBuild && muted('The controller has no build journal for this release.')}
@@ -159,9 +185,9 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
     { id: 'recovery', title: 'Recovery check', status: rehearsal?.status ?? (recoveryId ? 'Recorded' : 'No report'),
       detail: recoveryId ? <RunJournal id={recoveryId} summary={rehearsal?.id === recoveryId ? rehearsal : undefined} onPause={pause} />
         : muted('No recovery run is linked to this release.') },
-    { id: 'launch', title: 'Launch', status: confirmation ? 'confirmed' : operation?.phase ?? (progress.length ? 'Reported' : 'No report'),
+    { id: 'launch', title: 'Launch', status: launchRecorded ? 'Recorded' : confirmation ? 'confirmed' : operation?.phase ?? (progress.length ? 'Reported' : 'No report'),
       detail: <Stack spacing={1}>
-        {confirmation && <Typography variant="body2">Launch confirmed {formatDate(confirmation.confirmedAt)}</Typography>}
+        {confirmation && <Typography variant="body2">Launch {launchRecorded ? 'recorded' : 'confirmed'} {formatDate(confirmation.confirmedAt)}</Typography>}
         {confirmation && <Box component="details" sx={{ typography: 'body2', '& summary': { cursor: 'pointer' } }}>
           <summary>Application health and generations</summary>
           <Box component="ul" sx={{ pl: 2.5 }}>{confirmation.apps.map((app, i) =>
@@ -169,7 +195,7 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
         </Box>}
         {nodeId && releaseId && manifest && <LaunchAttempts project={project} stack={stack} nodeId={nodeId} release={releaseId} manifest={manifest} />}
         {operation && <>
-          <Typography variant="body2">{launchPhase[operation.phase]}</Typography>
+          <Typography variant="body2">{operation.phase === 'confirmed' && launchRecorded ? 'Launch recorded' : launchPhase[operation.phase]}</Typography>
           <Box component="details" sx={{ typography: 'caption', '& summary': { cursor: 'pointer' } }}>
             <summary>Deployment receipt</summary>
             <div>Review · {operation.review}</div><div>Return release · {operation.rollbackRelease}</div>
@@ -196,12 +222,16 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
     <Stack direction="row" useFlexGap sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
       <Typography component="h2" variant="h6">{nodeLabel ?? nodeId ?? (project + ' / ' + stack)}</Typography>
       {hasOperation && <Chip size="small" role="status" color={problem ? 'error' : issuerProblem && activeStage === 'build' ? 'warning' : health?.length && live
-        ? (healthCount === health.length ? 'success' : 'warning') : 'default'}
-        label={health?.length ? healthCount + '/' + health.length + ' healthy' + (live ? '' : ' at confirmation')
+        ? (warning ? 'default' : healthCount === health.length ? 'success' : 'warning') : 'default'}
+        label={health?.length ? (warning ? 'Applications · ' : '') + healthCount + '/' + health.length + ' healthy' + (live ? '' : ' at confirmation')
           : problem ? current.title + ' blocked' : current.title + ' · ' + labelStatus(current.status)} />}
+      {!!currentApps.length && <Chip size="small" role="status" variant="outlined"
+        label={'Applications · ' + counted + '/' + currentApps.length + ' healthy'} />}
+      {!!currentApps.length && <Typography variant="caption" color="text.secondary">Observed {formatDate(runtime!.health!.observedAt!)}</Typography>}
       {confirmation && <Typography variant="caption" color="text.secondary">{live ? 'Observed ' + formatDate(runtime!.health!.observedAt!)
         : 'Last confirmed ' + formatDate(confirmation.confirmedAt)}</Typography>}
     </Stack>
+    {warning && <StackStartNotice stack={warning} title={warning.title} />}
     {releaseId && <Typography variant="body2" sx={{ fontFamily: 'monospace', color: 'text.secondary' }}>{releaseId}</Typography>}
     {observationError && <Alert severity="warning">Updates unavailable. {observationError}</Alert>}
     {problem && <Alert severity="error">{problem}</Alert>}

@@ -19,6 +19,7 @@
 
 import type {
   BuildRecord,
+  IOmnitronReleaseService,
   ReleaseDeploymentDto,
   ReleaseDetail,
   ReleasePreflightDto,
@@ -31,6 +32,10 @@ import { deploymentsAnswer, readReleaseId, type DeploymentsAnswer } from '@omnit
 import { audit, releases } from './client';
 
 const deploymentReads = new Map<number, Promise<DeploymentsAnswer>>();
+export type TestPreviewRequest = Parameters<IOmnitronReleaseService['previewTests']>[0];
+
+const commit = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const names = (value: unknown) => Array.isArray(value) && value.every(name => typeof name === 'string');
 
 /** A summary with every later field present — `null` / empty meaning «this daemon did not report it». */
 export type ReleaseSummaryView = ReleaseSummary;
@@ -66,6 +71,7 @@ function summary(r: Partial<ReleaseSummary> & { id: string }): ReleaseSummaryVie
     omniRepo: r.omniRepo ?? null,
     onRemote: { project: r.onRemote?.project ?? null, omni: r.onRemote?.omni ?? null },
     gates: r.gates ?? { total: 0, passed: 0, failed: 0, notRun: 0 },
+    ...(r.testPlan && { testPlan: r.testPlan }),
     gateList: r.gateList ?? [],
     artifacts: r.artifacts ?? { count: 0, bytes: 0, apps: [], failed: [] },
     statics: r.statics ?? null,
@@ -109,10 +115,26 @@ export const releaseApi = {
     return ((await (scope ? releases.builds(scope) : releases.builds())) ?? []).map(build);
   },
 
+  async previewTests(request: TestPreviewRequest) {
+    const result = await releases.previewTests(request);
+    const plan = result?.testPlan;
+    if (!plan || plan.mode !== (request.tests ?? 'all') || !commit(result.projectCommit) ||
+        (request.projectCommit !== undefined && request.projectCommit !== result.projectCommit) ||
+        (plan.mode === 'affected' ? !commit(plan.base) : plan.base !== undefined) ||
+        (request.testBase !== undefined && request.testBase !== plan.base) ||
+        !names(plan.selected) || !names(plan.omitted) || (plan.changedPackages !== undefined && !names(plan.changedPackages)) ||
+        typeof result.shallow !== 'boolean' || typeof result.workspace !== 'string' ||
+        (request.forStack ? !['declared', 'deferred'].includes(result.stackPolicy) : result.stackPolicy !== 'unscoped'))
+      throw Error('The controller returned an incomplete or mismatched test preview. Review the selection and try again.');
+    return result;
+  },
+
   async preflight(): Promise<ReleasePreflightView> {
     const p = await releases.preflight();
     return {
       ...(p.publish === 1 ? { publish: 1 as const } : {}),
+      ...(p.testSelection === 1 ? { testSelection: 1 as const } : {}),
+      ...(p.testPreview === 1 ? { testPreview: 1 as const } : {}),
       ...(p.store && { store: p.store }),
       ...(p.buildSlots && { buildSlots: p.buildSlots }),
       ...(p.frameworkSource === 1 ? { frameworkSource: 1 as const } : {}),

@@ -1,6 +1,6 @@
 import { deploymentWorkspace } from 'src/utils/project-scope';
 import { stackHref, releaseHref, workspaceHref } from 'src/routes/workspace';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link as RouterLink, useSearchParams } from 'react-router-dom';
 import Link from '@mui/material/Link';
 import Typography from '@mui/material/Typography';
@@ -21,11 +21,14 @@ import { deploy, files, pipelines, project } from 'src/netron/client';
 import { releaseApi } from 'src/netron/release-wire';
 import { DeployProgressList } from 'src/components/deploy-progress';
 import { DeploymentActivity } from 'src/components/deployment-activity';
+import { ReviewBuiltRelease, type BuiltRelease } from 'src/components/deploy-release-dialog';
+import BuildReleaseDialog from './releases/build-release-dialog';
 import { deploymentActivityChoices } from 'src/utils/deployment-activity';
 import { fileTransferProgress } from 'src/components/files/transfer-progress';
 import { formatDate, formatDuration } from 'src/utils/formatters';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { useStackContext } from 'src/hooks/use-stack-context';
+import { useReleaseBuilds } from 'src/hooks/use-release-builds';
 import { useAccess } from 'src/auth/access';
 import { useProjectStore } from 'src/stores/project.store';
 import { readDeploymentProgress } from '@omnitron-dev/omnitron/release-reading';
@@ -62,20 +65,35 @@ function DeploymentWorkspace() {
   const pinnedRun = /^run\/([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/.exec(activityId ?? '')?.[1];
   const [detailsOpen, setDetailsOpen] = useState(!scoped);
   const readBuilds = scoped && can('OmnitronRelease.builds');
+  const editable = selectedStack && !stackError && !selectedStack.config?.managedOrigin;
+  const canBuild = editable && readBuilds && can('OmnitronRelease.build') && can('OmnitronRelease.preflight');
+  const canDeploy = editable && can('OmnitronRelease.get') && can('OmnitronProject.startStack');
+  const [openBuild, setOpenBuild] = useState(false);
+  const [review, setReview] = useState<BuiltRelease | null>(null);
+  useEffect(() => { setReview(null); }, [activityId, selectedStack?.runtimeScope?.project, selectedStack?.runtimeScope?.stack, fileNode?.nodeId]);
+  const preflight = usePolledResource(() => releaseApi.preflight(), {
+    enabled: Boolean(canBuild && openBuild), intervalMs: 20_000, resourceKey: JSON.stringify([canBuild, openBuild]),
+  });
   const readRuns = scoped && can('OmnitronPipelines.listWorkspace');
   const readPreparations = scoped && selectedStack?.type === 'remote' && can('OmnitronProject.listRemoteReleasePreparations');
-  const builds = usePolledResource(() => releaseApi.builds(scope), { enabled: readBuilds, intervalMs: 10_000, resourceKey: JSON.stringify([scope, readBuilds]) });
+  const builds = useReleaseBuilds(readBuilds, scope);
+  const recordsForStack = builds.records
+    .filter(job => job.request.forStack && visibleStackName(job.request.project, job.request.forStack));
   const pipelineRuns = usePolledResource(() => pipelines.listWorkspace({ ...scope, activityOnly: true, limit: 100, ...(pinnedRun && { activityRunId: pinnedRun }) }),
     { enabled: readRuns, intervalMs: 10_000, resourceKey: JSON.stringify([scope, readRuns, pinnedRun]) });
   const preparations = usePolledResource(() => project.listRemoteReleasePreparations(scope),
     { enabled: readPreparations, intervalMs: 5_000, resourceKey: JSON.stringify([scope, fileNode?.nodeId, readPreparations]) });
   const destination = fileNode?.nodeId ?? operation?.nodeId ?? preparations.data?.[0]?.nodeId;
-  const choices = deploymentActivityChoices((builds.data ?? []).filter(record => record.request.forStack && visibleStackName(record.request.project, record.request.forStack)),
+  const choices = deploymentActivityChoices(recordsForStack,
     (pipelineRuns.data?.runs ?? []).filter(run => run.activity && visibleStackName(run.activity.project, run.activity.stack) &&
       (run.activity.kind !== 'rehearsal' || !destination || run.activity.nodeId === destination)),
     (preparations.data ?? []).filter(attempt => visibleStackName(attempt.project, attempt.stack) && (!destination || destination === attempt.nodeId)), operation, activityId,
     destination && selectedStack?.launchConfirmation?.nodeId === destination ? selectedStack.launchConfirmation : undefined);
   const choice = activityId ? choices.find(item => item.key === activityId || item.aliases.has(activityId)) : choices[0];
+  const completedBuild = choice?.build?.state === 'done' && !choice.build.request.skipGates && !choice.confirmation &&
+    choice.build.releaseId && choice.build.manifestSha256 && {
+      id: choice.build.releaseId, digest: choice.build.manifestSha256, project: selectedStack?.runtimeScope?.project ?? scope.project,
+    };
   const loadingActivity = !choice && ((readStack && !inventory && !stackError) ||
     (readBuilds && builds.loading) || (readRuns && pipelineRuns.loading) || (readPreparations && preparations.loading));
   const readFiles = Boolean(readStack && fileNode && (detailsOpen || choice?.preparation?.fileTransferId) && can('OmnitronFiles.stackNodeTransfers'));
@@ -155,7 +173,21 @@ function DeploymentWorkspace() {
       {activeProject && can('OmnitronProject.listStacks') && <Button component={RouterLink}
         to={activeStack ? stackHref(activeProject, activeStack) : workspaceHref({ project: activeProject, stack: null }, '/stacks')} size="small">{activeStack ? 'Runtime' : 'Stacks'}</Button>}
       {can('OmnitronRelease.list') && <Button component={RouterLink} to={workspaceHref({ project: activeProject, stack: activeStack }, '/releases')} size="small" variant="outlined">{can('OmnitronProject.startStack') ? 'Deploy a release' : 'Releases'}</Button>}
+      {canBuild && <Button size="small" variant="contained" onClick={() => setOpenBuild(true)}>Build release</Button>}
     </Stack>} />
+    {openBuild && canBuild && (preflight.loading && !preflight.data
+      ? <Typography role="status" variant="body2">Checking build availability…</Typography>
+      : preflight.error || !preflight.data
+        ? <Alert severity="warning" closable onClose={() => setOpenBuild(false)}>Build preflight unavailable · {preflight.error}</Alert>
+        : <BuildReleaseDialog open pinned defaultProject={activeProject} defaultStack={activeStack} preflight={preflight.data}
+          activeBuilds={recordsForStack} onClose={() => setOpenBuild(false)} onStarted={record => {
+            builds.started(record);
+            const next = new URLSearchParams(params);
+            next.set('activity', 'build/' + record.buildId);
+            setParams(next, { replace: true });
+          }} />)}
+    {review && canDeploy && <ReviewBuiltRelease target={review} project={scope.project} stack={scope.stack}
+      onClose={() => setReview(null)} onConfirmed={() => { setReview(null); void refresh(); }} />}
     {activeProject && !activeStack && can('OmnitronProject.listStacks') &&
       <Typography variant="body2" color="text.secondary">Select a stack to view its reviewed deployment.</Typography>}
     {scoped && <>
@@ -164,7 +196,7 @@ function DeploymentWorkspace() {
         next.set('activity', event.target.value);
         setParams(next, { replace: true });
       }}>
-        {choices.map(item => <MenuItem key={item.key} value={item.key}>{item.releaseId ?? item.build?.buildId ??
+        {choices.map(item => <MenuItem key={item.key} value={item.key} sx={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{item.releaseId ?? item.build?.buildId ??
           (item.producer?.activity?.kind === 'build-workflow' ? item.producer.activity.issuer + ' · ' + item.producer.activity.projectCommit.slice(0, 12) : item.producer?.id ?? item.key)}
           {item.manifestSha256 && ' · ' + item.manifestSha256.slice(0, 12)}</MenuItem>)}
       </TextField>}
@@ -172,6 +204,7 @@ function DeploymentWorkspace() {
         : <DeploymentActivity key={choice?.key ?? 'unrecorded'} project={scope.project} stack={scope.stack}
         nodeLabel={fileNode?.label ?? fileNode?.nodeId} releaseId={choice?.releaseId} producer={choice?.producer}
         build={choice?.build} rehearsal={choice?.rehearsal} preparation={choice?.preparation} operation={choice?.operation}
+        onDeploy={canDeploy && completedBuild && !review ? () => setReview(completedBuild) : undefined}
         confirmation={choice?.confirmation} runtime={selectedStack} runtimeUnavailable={Boolean(stackError)}
         progress={choice && transfers.filter(row => row.operationId && row.releaseId === choice.releaseId &&
           (choice.operation && row.deploymentReview === choice.operation.review || choice.manifestSha256 && row.manifestSha256 === choice.manifestSha256 &&

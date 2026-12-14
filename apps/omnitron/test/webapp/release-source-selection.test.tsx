@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReleasePreflightView } from '../../webapp/src/netron/release-wire';
 
-const mocks = vi.hoisted(() => ({ build: vi.fn(), fetchStacks: vi.fn(), snapshot: { role: 'admin' } as { role: string } | null }));
-vi.mock('src/netron/client', () => ({ releases: { build: mocks.build } }));
-vi.mock('src/auth/access', () => ({ useAccess: () => ({ snapshot: mocks.snapshot }) }));
+const mocks = vi.hoisted(() => ({ build: vi.fn(), preview: vi.fn(), can: vi.fn(), fetchStacks: vi.fn(), snapshot: { role: 'admin' } as { role: string } | null }));
+vi.mock('src/netron/client', () => ({ releases: { build: mocks.build, previewTests: mocks.preview } }));
+vi.mock('src/auth/access', () => ({ useAccess: () => ({ snapshot: mocks.snapshot, can: mocks.can }) }));
 vi.mock('src/stores/project.store', () => {
   const state = { projects: [{ name: 'sample' }], stacksByProject: { sample: [] }, fetchStacks: mocks.fetchStacks };
   return { useProjectStore: (select: (value: typeof state) => unknown) => select(state) };
@@ -13,10 +13,212 @@ vi.mock('src/stores/project.store', () => {
 const { default: BuildReleaseDialog } = await import('../../webapp/src/pages/releases/build-release-dialog');
 const preflight: ReleasePreflightView = { root: '/private/releases', canBuild: true, missingTools: [], path: [], load: [0, 0, 0], cpus: 2, frameworkSource: 1 };
 const props = () => ({ open: true, onClose: vi.fn(), onStarted: vi.fn(), defaultProject: 'sample', preflight });
-beforeEach(() => { mocks.snapshot = { role: 'admin' }; mocks.build.mockResolvedValue({ buildId: 'private-build' }); });
+beforeEach(() => {
+  mocks.snapshot = { role: 'admin' };
+  mocks.can.mockImplementation(permission => permission === 'OmnitronRelease.previewTests');
+  mocks.build.mockResolvedValue({ buildId: 'private-build' });
+});
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 const submit = () => screen.getByRole('button', { name: 'Build' });
 function sourceOptions() { fireEvent.click(screen.getByRole('button', { name: /SDK source/ })); }
+const selective = { ...preflight, testSelection: 1 as const, publish: 1 as const };
+const previewable = { ...selective, testPreview: 1 as const };
+const preview = () => screen.getByRole('button', { name: 'Preview tests' });
+const samplePreview = { projectCommit: 'f'.repeat(40), shallow: false, workspace: 'services', stackPolicy: 'declared',
+  testPlan: { mode: 'affected', base: 'b'.repeat(40), selected: ['check', 'unit:api'], omitted: ['unit:site'] } };
+async function chooseTests(name: string) {
+  fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Application tests' }));
+  fireEvent.click(await screen.findByRole('option', { name }));
+}
+
+it('defaults to all tests when the controller advertises selection', async () => {
+  render(<BuildReleaseDialog {...props()} preflight={previewable} />);
+  fireEvent.click(submit());
+  expect(mocks.preview).not.toHaveBeenCalled();
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'all' }));
+});
+
+it('previews just the selection and pins both resolved commits, preserving build-only settings', async () => {
+  mocks.preview.mockResolvedValue({ ...samplePreview, shallow: true, stackPolicy: 'deferred' });
+  render(<BuildReleaseDialog {...props()} pinned defaultStack="prod" preflight={previewable} />);
+  await chooseTests('Affected tests');
+  fireEvent.change(screen.getByLabelText('Framework commit'), { target: { value: 'd'.repeat(40) } });
+  sourceOptions();
+  fireEvent.change(screen.getByLabelText('Environment for the gates'), { target: { value: 'TEST_PORT=8020' } });
+  fireEvent.click(screen.getByLabelText('Publish verified build to shared store'));
+  fireEvent.click(preview());
+  const display = await screen.findByRole('region', { name: 'Test preview' });
+  expect(display.textContent).toContain(samplePreview.projectCommit);
+  expect(display.textContent).toContain(samplePreview.testPlan.base);
+  expect(display.textContent).toContain('Omitted · unit:site');
+  expect(display.textContent).toContain('may require additional checks');
+  expect(display.textContent).toContain('Git history is limited');
+  expect(display.textContent).not.toContain('passed');
+  expect(mocks.preview).toHaveBeenCalledExactlyOnceWith({ project: 'sample', forStack: 'prod', tests: 'affected' });
+  expect(mocks.build).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', forStack: 'prod', tests: 'affected',
+    testBase: samplePreview.testPlan.base, projectCommit: samplePreview.projectCommit, omniCommit: 'd'.repeat(40),
+    publish: true, env: { TEST_PORT: '8020' } });
+});
+
+it.each(['all', 'none'] as const)('pins a reviewed %s selection without creating a comparison base', async mode => {
+  mocks.preview.mockResolvedValue({ ...samplePreview, stackPolicy: 'unscoped',
+    testPlan: { mode, selected: ['compile'], omitted: mode === 'all' ? [] : ['unit:web'] } });
+  render(<BuildReleaseDialog {...props()} preflight={previewable} />);
+  if (mode === 'none') await chooseTests('Required checks only');
+  fireEvent.click(preview());
+  await screen.findByText(samplePreview.projectCommit);
+  expect(mocks.preview).toHaveBeenCalledExactlyOnceWith({ project: 'sample', tests: mode });
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', tests: mode, projectCommit: samplePreview.projectCommit });
+});
+
+it('discards an older pending preview even when returning to the same selection', async () => {
+  let late!: (value: unknown) => void;
+  mocks.preview.mockImplementationOnce(() => new Promise(resolve => { late = resolve; }))
+    .mockResolvedValueOnce({ ...samplePreview, projectCommit: '9'.repeat(40) });
+  render(<BuildReleaseDialog {...props()} pinned defaultStack="prod" preflight={previewable} />);
+  await chooseTests('Affected tests');
+  fireEvent.click(preview());
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  await chooseTests('Required checks only');
+  await chooseTests('Affected tests');
+  fireEvent.click(preview());
+  await screen.findByText('9'.repeat(40));
+  await act(async () => late(samplePreview));
+  expect(screen.queryByText(samplePreview.projectCommit)).toBeNull();
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', forStack: 'prod', tests: 'affected',
+    testBase: samplePreview.testPlan.base, projectCommit: '9'.repeat(40) });
+});
+
+it('invalidates the preview when editing the source and preserves explicit commits after clearing', async () => {
+  mocks.preview.mockResolvedValue({ ...samplePreview, stackPolicy: 'unscoped' });
+  render(<BuildReleaseDialog {...props()} preflight={previewable} />);
+  await chooseTests('Affected tests');
+  expect(preview().hasAttribute('disabled')).toBe(true);
+  const project = screen.getByLabelText('Project commit');
+  fireEvent.change(screen.getByPlaceholderText('Full Git commit'), { target: { value: samplePreview.testPlan.base } });
+  fireEvent.change(project, { target: { value: 'bad' } });
+  expect(preview().hasAttribute('disabled')).toBe(true);
+  fireEvent.change(project, { target: { value: samplePreview.projectCommit } });
+  fireEvent.click(preview());
+  await screen.findByText(samplePreview.projectCommit);
+  fireEvent.click(screen.getByRole('button', { name: 'Clear preview' }));
+  expect((project as HTMLInputElement).value).toBe(samplePreview.projectCommit);
+  fireEvent.click(preview());
+  await screen.findByText(samplePreview.projectCommit);
+  fireEvent.change(project, { target: { value: 'a'.repeat(40) } });
+  expect(screen.queryByRole('region', { name: 'Test preview' })).toBeNull();
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'affected',
+    testBase: samplePreview.testPlan.base, projectCommit: 'a'.repeat(40) });
+});
+
+it('keeps a full build available when an executable runner has no test catalog', async () => {
+  mocks.preview.mockRejectedValue(Error('No declared catalog'));
+  render(<BuildReleaseDialog {...props()} preflight={previewable} />);
+  fireEvent.click(preview());
+  await screen.findByText(/No declared catalog/);
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'all' });
+});
+
+it('requires both the capability and grant, and never silently drops a reviewed commit on loss of access', async () => {
+  const p = props();
+  const view = render(<BuildReleaseDialog {...p} preflight={selective} />);
+  expect(screen.queryByRole('button', { name: 'Preview tests' })).toBeNull();
+  mocks.can.mockReturnValue(false);
+  view.rerender(<BuildReleaseDialog {...p} preflight={previewable} />);
+  expect(screen.queryByRole('button', { name: 'Preview tests' })).toBeNull();
+  mocks.can.mockReturnValue(true);
+  view.rerender(<BuildReleaseDialog {...p} preflight={previewable} />);
+  mocks.preview.mockResolvedValue({ ...samplePreview, stackPolicy: 'unscoped', testPlan: { mode: 'all', selected: ['compile'], omitted: [] } });
+  fireEvent.click(preview());
+  await screen.findByText(samplePreview.projectCommit);
+  view.rerender(<BuildReleaseDialog {...p} preflight={selective} />);
+  expect(screen.getByText(/Preview access changed/)).toBeTruthy();
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  expect(mocks.build).not.toHaveBeenCalled();
+});
+
+it('pins the deployment workspace and uses the selected release as the comparison base', async () => {
+  render(<BuildReleaseDialog {...props()} pinned defaultStack="prod" preflight={selective} />);
+  expect(screen.queryByRole('combobox', { name: 'Project' })).toBeNull();
+  await chooseTests('Affected tests');
+  expect(screen.getByPlaceholderText('Selected release on prod')).toBeTruthy();
+  fireEvent.click(submit());
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', forStack: 'prod', tests: 'affected' }));
+});
+
+it('requires the full comparison SHA when no release stack is chosen', async () => {
+  render(<BuildReleaseDialog {...props()} preflight={selective} />);
+  await chooseTests('Affected tests');
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  const input = screen.getByPlaceholderText('Full Git commit');
+  for (const invalid of ['01234567', 'X'.repeat(40), 'A'.repeat(40)]) {
+    fireEvent.change(input, { target: { value: invalid } });
+    expect(submit().hasAttribute('disabled')).toBe(true);
+  }
+  expect(mocks.build).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: ' ' + 'e'.repeat(40) + ' ' } });
+  fireEvent.click(submit());
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'affected', testBase: 'e'.repeat(40) }));
+});
+
+it('ignores a late start reply after switching to another stack', async () => {
+  const p = props();
+  let finish!: (value: unknown) => void;
+  mocks.build.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const view = render(<BuildReleaseDialog {...p} pinned defaultStack="prod" preflight={selective} />);
+  fireEvent.click(submit());
+  view.rerender(<BuildReleaseDialog {...p} pinned defaultStack="staging" preflight={selective} />);
+  await act(async () => finish({ buildId: 'old' }));
+  expect(p.onStarted).not.toHaveBeenCalled();
+  expect(p.onClose).not.toHaveBeenCalled();
+  expect(submit().hasAttribute('disabled')).toBe(false);
+});
+
+it('allows operator publication with required checks and omits the previous comparison base', async () => {
+  mocks.snapshot = { role: 'operator' };
+  render(<BuildReleaseDialog {...props()} preflight={selective} />);
+  await chooseTests('Affected tests');
+  fireEvent.change(screen.getByPlaceholderText('Full Git commit'), { target: { value: 'a'.repeat(40) } });
+  await chooseTests('Required checks only');
+  expect(screen.getByText(/Required checks still run/)).toBeTruthy();
+  fireEvent.click(screen.getByLabelText('Publish verified build to shared store'));
+  fireEvent.click(submit());
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'none', publish: true }));
+});
+
+it('preserves diagnostic requests from the legacy toggle without pretending to preview tests', async () => {
+  render(<BuildReleaseDialog {...props()} />);
+  fireEvent.click(screen.getByLabelText('Skip the gates'));
+  expect(screen.queryByRole('button', { name: 'Preview tests' })).toBeNull();
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', skipGates: true });
+});
+
+it('keeps diagnostic builds separate from a release with required checks', async () => {
+  render(<BuildReleaseDialog {...props()} preflight={previewable} />);
+  await chooseTests('Diagnostic build · skip all gates');
+  expect(screen.queryByRole('button', { name: 'Preview tests' })).toBeNull();
+  expect(screen.getByLabelText('Publish verified build to shared store').hasAttribute('disabled')).toBe(true);
+  fireEvent.click(submit());
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', skipGates: true }));
+});
+
+it('refuses a stale fast-build selection when the controller loses the capability', async () => {
+  const p = props();
+  const view = render(<BuildReleaseDialog {...p} preflight={selective} />);
+  await chooseTests('Required checks only');
+  view.rerender(<BuildReleaseDialog {...p} />);
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  expect(screen.getByText(/controller cannot select tests/)).toBeTruthy();
+  fireEvent.click(submit());
+  expect(mocks.build).not.toHaveBeenCalled();
+});
 
 it('shows the configured store destination and explains why publication is unavailable', () => {
   const p = props(), location = 's3://artifacts at http://127.0.0.1:9000 via SSH storage.example:22';

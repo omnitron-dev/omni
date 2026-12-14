@@ -33,6 +33,7 @@ import { StopIcon } from 'src/assets/icons';
 
 import { BUILD_STATE, BuildBar, GateStrip, elapsed, gateSentence } from './release-bits';
 import { LiveLogOutput } from './live-log-output';
+import { ReleaseTestPlan } from './release-test-plan';
 import { formatTimestamp } from 'src/utils/formatters';
 
 /** How many phase lines are kept on screen; the rest scroll. */
@@ -60,9 +61,9 @@ export function ReleaseBuildPanel({
   const clipboard = useCopyToClipboard();
 
   return (
-    <Card variant="outlined" sx={{ borderColor: running ? 'primary.main' : undefined }}>
+    <Card variant="outlined" sx={{ borderColor: running ? 'primary.main' : undefined, minWidth: 0, overflowWrap: 'anywhere' }}>
       <CardContent sx={{ pb: 2 }}>
-        <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center', flexWrap: 'wrap', mb: 1 }}>
+        <Stack direction="row" spacing={1.5} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', mb: 1 }}>
           <Chip label={state.label} size="small" color={state.color} sx={{ fontWeight: 600 }} />
           <Typography variant="subtitle2">{request.project}</Typography>
           <Tooltip title={clipboard.state === 'success' ? 'Copied' : 'Copy build ID'}>
@@ -93,7 +94,7 @@ export function ReleaseBuildPanel({
               {record.state === 'queued' ? 'Cancel' : 'Stop'}
             </Button></Can>
           )}
-          {record.state === 'done' && record.releaseId && onDeploy && (
+          {record.state === 'done' && !record.request.skipGates && record.releaseId && onDeploy && (
             <Can permission="OmnitronProject.startStack"><Button size="small" variant="contained" onClick={() => onDeploy(record.releaseId!)}>
               Deploy…
             </Button></Can>
@@ -111,16 +112,19 @@ export function ReleaseBuildPanel({
           </Typography>
         </Stack>
 
-        <Stack direction="row" spacing={0.75} sx={{ mt: 0.5, flexWrap: 'wrap' }}>
-          {request.forStack && <Chip size="small" variant="outlined" label={`statics: ${request.forStack}`} sx={{ height: 20, fontSize: 11 }} />}
-          {request.projectCommit && <Chip size="small" variant="outlined" label={`project ${request.projectCommit}`} sx={{ height: 20, fontSize: 11 }} />}
-          {request.omniCommit && <Chip size="small" variant="outlined" label={`omni ${request.omniCommit}`} sx={{ height: 20, fontSize: 11 }} />}
-          {request.skipGates && <Chip size="small" color="warning" variant="outlined" label="gates skipped" sx={{ height: 20, fontSize: 11 }} />}
+        <Stack direction="row" spacing={0.75} useFlexGap sx={{ mt: 0.5, flexWrap: 'wrap',
+          '& .MuiChip-root': { minHeight: 20, height: 'auto', fontSize: 11 },
+          '& .MuiChip-label': { whiteSpace: 'normal', overflowWrap: 'anywhere', userSelect: 'text' } }}>
+          {request.forStack && <Chip size="small" variant="outlined" label={`statics: ${request.forStack}`} />}
+          {request.projectCommit && <Chip size="small" variant="outlined" label={`project ${request.projectCommit}`} />}
+          {request.omniCommit && <Chip size="small" variant="outlined" label={`omni ${request.omniCommit}`} />}
+          {request.skipGates && <Chip size="small" color="warning" variant="outlined" label="gates skipped" />}
           {(request.envKeys ?? []).map((key) => (
-            <Chip key={key} size="small" variant="outlined" label={key} sx={{ height: 20, fontSize: 11, fontFamily: 'monospace' }} />
+            <Chip key={key} size="small" variant="outlined" label={key} sx={{ fontFamily: 'monospace' }} />
           ))}
         </Stack>
 
+        <ReleaseTestPlan plan={record.testPlan} request={request} />
         {request.frameworkSource && (
           <Typography variant="caption" component="div" sx={{ mt: 0.75, color: 'text.secondary', overflowWrap: 'anywhere' }}>
             SDK source: {request.frameworkSource.repository}{request.frameworkSource.ref ? ` · ${request.frameworkSource.ref}` : ''}

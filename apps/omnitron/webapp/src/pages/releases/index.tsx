@@ -4,7 +4,7 @@ import { Can, useAccess } from 'src/auth/access';
  * Audit records describe deployment history; they never identify live code.
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -17,25 +17,26 @@ import { Alert } from '@omnitron-dev/prism/components/alert';
 import { AdminDataTable, type ColumnDef } from '@omnitron-dev/prism/components/admin-filters';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 
-import type { BuildRecord, ReleaseDeploymentDto, ReleaseSummary } from '@omnitron-dev/omnitron/dto/services';
+import type { ReleaseDeploymentDto, ReleaseSummary } from '@omnitron-dev/omnitron/dto/services';
 import { stacksByRelease, type DeploymentsAnswer } from '@omnitron-dev/omnitron/release-reading';
 import { DeleteIcon, DeployIcon, PlusIcon, RefreshIcon } from 'src/assets/icons';
-import { DeployReleaseDialog } from 'src/components/deploy-release-dialog';
+import { DeployReleaseDialog, ReviewBuiltRelease, type BuiltRelease } from 'src/components/deploy-release-dialog';
 import { ReleaseBuildPanel } from 'src/components/release-build-panel';
 import { ReleaseDeploymentState, useCanReadDeploymentHistory } from 'src/components/release-deployment-state';
 import { CommitPair, GateCount, GateStrip, bytes, loadWords, ranLoaded, when } from 'src/components/release-bits';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
+import { useReleaseBuilds } from 'src/hooks/use-release-builds';
 import { releases as releaseRpc } from 'src/netron/client';
 import { releaseApi, type ReleasePreflightView } from 'src/netron/release-wire';
 import { useStackContext } from 'src/hooks/use-stack-context';
 
 import BuildReleaseDialog from './build-release-dialog';
+import { ReleaseTestPlan } from 'src/components/release-test-plan';
 import PruneReleasesDialog from './prune-releases-dialog';
 
 interface PageData {
   releases: ReleaseSummary[];
   root: string;
-  builds: BuildRecord[];
   preflight: ReleasePreflightView | null;
   /** Recorded deployment history, or why it is unavailable. */
   deployments: DeploymentsAnswer;
@@ -44,29 +45,23 @@ interface PageData {
 }
 
 /**
- * Four questions in one poll.
- *
- * Settled rather than all-or-nothing: a master whose audit database is down
- * still has releases on its disk, and a page that blanked the table because
- * one of four calls failed would be hiding what it does know.
+ * Keep the release list visible even if history or preflight cannot be read.
+ * Build status has a separate schedule while jobs run.
  */
-async function loadPage(mayBuilds: boolean, mayPreflight: boolean, mayHistory: boolean): Promise<PageData> {
-  const [list, builds, preflight, deployments] = await Promise.allSettled([
+async function loadPage(mayPreflight: boolean, mayHistory: boolean): Promise<PageData> {
+  const [list, preflight, deployments] = await Promise.allSettled([
     releaseApi.list(),
-    mayBuilds ? releaseApi.builds() : [],
     mayPreflight ? releaseApi.preflight() : null,
     mayHistory ? releaseApi.deployments(200) : { known: false as const, why: 'Deployment history is unavailable with your permissions.' },
   ]);
   const failures: string[] = [];
   if (list.status === 'rejected') failures.push(`releases: ${(list.reason as Error)?.message ?? 'unavailable'}`);
-  if (builds.status === 'rejected') failures.push(`builds: ${(builds.reason as Error)?.message ?? 'unavailable'}`);
   if (preflight.status === 'rejected') failures.push(`preflight: ${(preflight.reason as Error)?.message ?? 'unavailable'}`);
   if (deployments.status === 'rejected') failures.push(`deployments: ${(deployments.reason as Error)?.message ?? 'unavailable'}`);
   if (list.status === 'rejected') throw list.reason;
   return {
     releases: list.value.releases,
     root: list.value.root,
-    builds: builds.status === 'fulfilled' ? builds.value : [],
     preflight: preflight.status === 'fulfilled' ? preflight.value : null,
     deployments:
       deployments.status === 'fulfilled'
@@ -82,15 +77,8 @@ export default function ReleasesPage() {
   const [buildOpen, setBuildOpen] = useState(false);
   const [pruneOpen, setPruneOpen] = useState(false);
   const [deployTarget, setDeployTarget] = useState<ReleaseSummary | null>(null);
-  /**
-   * The build this page just started.
-   *
-   * Held for the seconds before a poll has seen it. Without it the panel
-   * appeared only on the next twenty-second refresh — measured: the build
-   * started, the daemon logged it, and the page showed nothing at all, which
-   * reads as «the button did not work».
-   */
-  const [justStarted, setJustStarted] = useState<BuildRecord | null>(null);
+  const [review, setReview] = useState<BuiltRelease | null>(null);
+  useEffect(() => { setReview(null); setDeployTarget(null); }, [activeProject, activeStack]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(25);
@@ -98,17 +86,10 @@ export default function ReleasesPage() {
   const mayBuilds = can('OmnitronRelease.builds');
   const mayPreflight = can('OmnitronRelease.preflight');
   const mayHistory = useCanReadDeploymentHistory();
-  const { data, loading, error, refresh } = usePolledResource(() => loadPage(mayBuilds, mayPreflight, mayHistory),
-    { intervalMs: 20_000, resourceKey: JSON.stringify([mayBuilds, mayPreflight, mayHistory]) });
-
-  const building = (data?.builds ?? []).some((b) => b.state === 'running' || b.state === 'queued') || justStarted !== null;
-  // Three seconds while something is building, twenty when nothing is: the
-  // phase and the percent are the only readings on this page that change on
-  // their own, and they change every few seconds.
-  const live = usePolledResource(async () => releaseApi.builds(), { intervalMs: 3_000, enabled: building && mayBuilds });
-  const polled = live.data ?? data?.builds ?? [];
-  const builds =
-    justStarted && !polled.some((b) => b.buildId === justStarted.buildId) ? [justStarted, ...polled] : polled;
+  const { data, loading, error, refresh } = usePolledResource(() => loadPage(mayPreflight, mayHistory),
+    { intervalMs: 20_000, resourceKey: JSON.stringify([mayPreflight, mayHistory]) });
+  const live = useReleaseBuilds(mayBuilds);
+  const builds = live.records;
 
   // Same reason as the stacks list in the build dialog: `?? []` is a new
   // array each render, and the filter below is keyed on it.
@@ -210,6 +191,7 @@ export default function ReleasesPage() {
             )}
           </Stack>
           <GateStrip gates={r.gateList} size={8} columns={7} />
+          <ReleaseTestPlan plan={r.testPlan} compact />
           {r.verified.filter(v => !activeStack || v.stack === activeStack).map((v) => (
             <Tooltip key={v.stack} title={`Recorded probe result on ${v.stack} at ${when(v.at)}. This is historical evidence, not current process identity.`} arrow>
               <Typography
@@ -267,7 +249,7 @@ export default function ReleasesPage() {
             size="small"
             variant="outlined"
             startIcon={<DeployIcon />}
-            disabled={!r.complete}
+            disabled={!r.complete || Boolean(review)}
             onClick={() => setDeployTarget(r)}
             sx={{ whiteSpace: 'nowrap' }}
           >
@@ -280,7 +262,8 @@ export default function ReleasesPage() {
 
   const visiblePage = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
   const pageRows = rows.slice(visiblePage * pageSize, visiblePage * pageSize + pageSize);
-  const projectBuilds = builds.filter(record => !activeProject || record.request.project === activeProject);
+  const projectBuilds = builds.filter(({ request }) => !activeProject || request.project === activeProject ||
+    (request.forStack && visibleStackName(request.project, request.forStack)));
   const visibleBuilds = [
     ...projectBuilds.filter(record => record.state === 'running' || record.state === 'queued'),
     ...projectBuilds.filter(record => record.state !== 'running' && record.state !== 'queued').slice(0, 3),
@@ -294,7 +277,10 @@ export default function ReleasesPage() {
         links={[{ name: 'Releases' }]}
         action={
           <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-            <IconButton data-console-command="refresh" size="small" onClick={() => void refresh()} title="Refresh">
+            <IconButton data-console-command="refresh" size="small" onClick={() => {
+              void refresh();
+              if (mayBuilds) void live.refresh();
+            }} title="Refresh">
               <RefreshIcon />
             </IconButton>
               <Can permission="OmnitronRelease.prune"><Button size="small" startIcon={<DeleteIcon />} onClick={() => setPruneOpen(true)}>
@@ -326,6 +312,7 @@ export default function ReleasesPage() {
         </Alert>
       )}
 
+      {live.error && <Alert severity="warning" variant="outlined">Build observations unavailable · {live.error}</Alert>}
       {data?.partial && (
         <Alert severity="warning" variant="outlined">
           Part of this page could not be read — {data.partial}
@@ -338,6 +325,10 @@ export default function ReleasesPage() {
         </Alert>
       )}
 
+      {review && can('OmnitronRelease.get') && can('OmnitronProject.startStack') &&
+        <ReviewBuiltRelease target={review} project={activeProject ?? review.project} stack={activeStack ?? undefined}
+          onClose={() => setReview(null)} />}
+
       {visibleBuilds.length > 0 && (
         <Stack spacing={1.5}>
           {visibleBuilds.map((record) => (
@@ -345,10 +336,14 @@ export default function ReleasesPage() {
               key={record.buildId}
               record={record}
               onStop={handleStop}
-              onDeploy={(releaseId) => {
-                const summary = all.find((r) => r.id === releaseId);
-                if (summary) setDeployTarget(summary);
-                else void refresh();
+              onDeploy={review ? undefined : (releaseId) => {
+                if (record.manifestSha256 && can('OmnitronRelease.get')) {
+                  setReview({ id: releaseId, digest: record.manifestSha256, project: record.request.project });
+                  return;
+                }
+                const summary = all.find(r => r.id === releaseId && r.project === record.request.project);
+                if (summary?.complete) setDeployTarget(summary);
+                else setActionError('The release is not available in this catalog yet. Refresh and check its status.');
               }}
             />
           ))}
@@ -391,12 +386,10 @@ export default function ReleasesPage() {
         open={buildOpen}
         onClose={() => setBuildOpen(false)}
         defaultProject={activeProject}
+        defaultStack={activeStack}
         activeBuilds={builds}
         preflight={data?.preflight ?? null}
-        onStarted={(record) => {
-          setJustStarted(record);
-          void live.refresh().then(() => refresh());
-        }}
+        onStarted={live.started}
       /></Can>
 
       <Can permission="OmnitronRelease.prune"><PruneReleasesDialog

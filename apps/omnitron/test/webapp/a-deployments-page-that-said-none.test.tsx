@@ -1,32 +1,179 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
 import { MemoryRouter } from 'react-router-dom';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
+import type { BuildRecord } from '../../src/shared/dto/releases.js';
 import '@testing-library/jest-dom/vitest';
 const mocks = vi.hoisted(() => ({ history: vi.fn(), starts: vi.fn(), progress: vi.fn(), deploy: vi.fn(), can: vi.fn(),
-  listWorkspace: vi.fn(), getRunStatus: vi.fn(),
-  state: { activeProject: 'sample', activeStack: null as string | null,
-    stacksByProject: {} as Record<string, Pick<IStackInfo, 'name' | 'deploymentOperation'>[]>,
+  listWorkspace: vi.fn(), getRunStatus: vi.fn(), build: vi.fn(), builds: vi.fn(), preflight: vi.fn(), get: vi.fn(), check: vi.fn(),
+  state: { activeProject: 'sample', activeStack: null as string | null, fetchStacks: vi.fn(), startStack: vi.fn(),
+    stackReadErrors: {}, stacksByProject: {} as Record<string, Pick<IStackInfo, 'name' | 'deploymentOperation' | 'runtimeScope'>[]>,
     projects: [{ name: 'sample', configurations: [{ runtimeProject: 'sample-extra', stacks: { prodA: 'prod' } }] }] },
 }));
 vi.mock('src/netron/client', () => ({ deploy: { getHistory: mocks.history, deployApp: mocks.deploy }, project: { getDeployProgress: mocks.progress },
+  releases: { build: mocks.build }, invokeStackLifecycle: mocks.check,
   pipelines: { listWorkspace: mocks.listWorkspace, getRunStatus: mocks.getRunStatus } }));
-vi.mock('src/netron/release-wire', () => ({ releaseApi: { deployments: mocks.starts } }));
-vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: mocks.can }) }));
+vi.mock('src/netron/release-wire', () => ({ releaseApi: { deployments: mocks.starts, builds: mocks.builds, preflight: mocks.preflight, get: mocks.get } }));
+vi.mock('src/auth/access', () => ({
+  useAccess: () => ({ can: mocks.can }),
+  Can: ({ permission, children }: { permission: string; children: React.ReactNode }) => mocks.can(permission) ? children : null,
+}));
 vi.mock('src/stores/project.store', () => ({ useProjectStore: (select: (state: typeof mocks.state) => unknown) => select(mocks.state) }));
 const { default: DeploymentsPage } = await import('../../webapp/src/pages/deployments');
+const { useReleaseBuilds } = await import('../../webapp/src/hooks/use-release-builds');
 const draw = () => render(<ThemeProvider theme={createTheme()}><MemoryRouter initialEntries={['/projects/sample/deployments' + (mocks.state.activeStack ? '?stack=' + mocks.state.activeStack : '')]}><DeploymentsPage /></MemoryRouter></ThemeProvider>);
 const start = (project: string, stack: string, release: string) => ({ project, stack, release, releaseUnnamed: false, at: '2026-10-01T00:00:00Z', source: 'operator', actorId: 'operator', projectCommit: null, omniCommit: null });
 beforeEach(() => { vi.resetAllMocks(); mocks.state.activeProject = 'sample'; mocks.state.activeStack = null;
   mocks.state.stacksByProject = {};
   mocks.can.mockReturnValue(true);
+  mocks.builds.mockResolvedValue([]);
   mocks.history.mockResolvedValue([]); mocks.starts.mockResolvedValue({ known: true, deployments: [] }); mocks.progress.mockResolvedValue([]);
 });
 afterEach(cleanup);
 
 describe('deployment operations workspace', () => {
+  const prepareBuild = (): BuildRecord => {
+    mocks.state.activeStack = 'prod';
+    mocks.state.stacksByProject.sample = [{ name: 'prod', runtimeScope: { project: 'sample-extra', stack: 'prodA' } }];
+    mocks.can.mockImplementation(permission => ['OmnitronProject.listStacks', 'OmnitronRelease.builds', 'OmnitronRelease.build',
+      'OmnitronRelease.preflight', 'OmnitronRelease.get', 'OmnitronProject.startStack'].includes(permission));
+    mocks.preflight.mockResolvedValue({ canBuild: true, testSelection: 1 });
+    return {
+      request: { project: 'sample-extra', forStack: 'prodA', tests: 'all' },
+      state: 'queued', buildId: 'my-build', startedAt: '2026-01-02T03:04:05Z', phase: 'Waiting for builder', percent: 0,
+      durationMs: 0, history: [], gates: [], error: null, releaseId: null, finishedAt: null, requestedBy: null,
+    };
+  };
+
+  it('polls fast only while the build runs and never resurrects the queued row after completion', async () => {
+    vi.useFakeTimers();
+    try {
+      const queued = prepareBuild();
+      const { result } = renderHook(() => useReleaseBuilds(true));
+      const tick = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+      await tick(0);
+      act(() => result.current.started(queued));
+      expect(result.current.records).toEqual([queued]);
+      mocks.builds.mockResolvedValue([{ ...queued, state: 'running' }]);
+      await tick(3_000);
+      expect(result.current.records[0]?.state).toBe('running');
+      mocks.builds.mockResolvedValue([{ ...queued, state: 'done' }]);
+      await tick(3_000);
+      expect(result.current.records[0]?.state).toBe('done');
+      const after = mocks.builds.mock.calls.length;
+      mocks.builds.mockResolvedValue([]);
+      await tick(19_999);
+      expect(mocks.builds).toHaveBeenCalledTimes(after);
+      await tick(1);
+      expect(result.current.records).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('retires the optimistic job if the controller never reports it again after submission', async () => {
+    const job = prepareBuild();
+    const { result } = renderHook(() => useReleaseBuilds(true, { project: 'sample', stack: 'prod' }));
+    await act(async () => result.current.started(job));
+    expect(result.current.records).toEqual([job]);
+    await act(async () => { await result.current.refresh(); await result.current.refresh(); });
+    expect(result.current.records).toEqual([]);
+  });
+
+  it('drops a pending build immediately when the visible stack or permissions change', async () => {
+    const job = prepareBuild();
+    const { result, rerender } = renderHook(({ enabled, stack }) => useReleaseBuilds(enabled, { project: 'sample', stack }),
+      { initialProps: { enabled: true, stack: 'prod' } });
+    await act(async () => result.current.started(job));
+    expect(result.current.records).toEqual([job]);
+    rerender({ enabled: true, stack: 'other' });
+    expect(result.current.records).toEqual([]);
+    await act(async () => result.current.started({ ...job, request: { project: 'sample', forStack: 'other' } }));
+    expect(result.current.records).toHaveLength(1);
+    rerender({ enabled: false, stack: 'other' });
+    expect(result.current.records).toEqual([]);
+  });
+
+  it('starts a scoped controller build and shows the returned job before the next poll, then accepts its manifest', async () => {
+    const job = prepareBuild();
+    mocks.build.mockResolvedValue(job);
+    draw();
+    expect(mocks.preflight).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Build release' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Build' }));
+    expect(await screen.findByText(job.phase)).toBeVisible();
+    expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', forStack: 'prod', tests: 'all' });
+    expect(mocks.builds).toHaveBeenCalledWith({ project: 'sample', stack: 'prod' });
+    const complete = { ...job, state: 'done', releaseId: 'tracked', manifestSha256: 'a'.repeat(64), phase: 'Ready for review', percent: 100 };
+    mocks.builds.mockResolvedValue([{ ...complete, buildId: 'other', releaseId: 'more-recent', phase: 'Other activity', startedAt: '2026-02-02' }, complete]);
+    mocks.get.mockResolvedValue({ id: 'tracked', complete: true, manifestSha256: complete.manifestSha256, project: job.request.project,
+      gates: { total: 0 }, gateList: [], artifacts: { count: 1 }, onRemote: { project: true, omni: true } });
+    mocks.check.mockResolvedValue({ ok: false, because: 'Missing verified return' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh deployments' }));
+    expect(await screen.findByText(complete.phase)).toBeVisible();
+    expect(screen.queryByText('Other activity')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Deploy…' }));
+    expect(await screen.findByText('Missing verified return')).toBeVisible();
+    expect(mocks.get).toHaveBeenCalledWith('tracked');
+    expect(mocks.check).toHaveBeenCalledWith('checkRelease', { project: 'sample', stack: 'prod', release: 'tracked' });
+    expect(screen.getByRole('button', { name: 'Deploy' })).toBeDisabled();
+    expect(mocks.state.startStack).not.toHaveBeenCalled();
+  });
+
+  it('keeps the stack pinned during review and refreshes the same activity after confirmation', async () => {
+    const done = { ...prepareBuild(), state: 'done', releaseId: 'tracked', manifestSha256: 'a'.repeat(64), phase: 'Completed tracked build' };
+    mocks.builds.mockResolvedValue([done]);
+    mocks.get.mockResolvedValue({ id: 'tracked', complete: true, manifestSha256: done.manifestSha256, project: done.request.project,
+      gates: { total: 0 }, gateList: [], artifacts: { count: 1 }, onRemote: { project: true, omni: true } });
+    mocks.check.mockResolvedValue({ ok: true, because: 'Checks passed' });
+    mocks.state.startStack.mockResolvedValue({ state: 'confirmed' });
+    draw();
+    fireEvent.click(await screen.findByRole('button', { name: 'Deploy…' }));
+    expect(await screen.findByText('Checks passed')).toBeVisible();
+    expect(screen.getByRole('combobox', { name: 'Stack' })).toHaveAttribute('aria-disabled', 'true');
+    expect(mocks.state.startStack).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Deploy' }));
+    expect(await screen.findByRole('button', { name: 'Refresh deployments' })).toBeVisible();
+    expect(screen.getByText(done.phase)).toBeVisible();
+    expect(mocks.state.startStack).toHaveBeenCalledExactlyOnceWith('sample', 'prod', { release: 'tracked' });
+    expect(mocks.state.fetchStacks).toHaveBeenCalledWith('sample');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('blocks a changed manifest before requesting deployment admission', async () => {
+    const done = { ...prepareBuild(), state: 'done', releaseId: 'tracked', manifestSha256: 'a'.repeat(64) };
+    mocks.builds.mockResolvedValue([done]);
+    mocks.get.mockResolvedValue({ id: 'tracked', complete: true, project: done.request.project, manifestSha256: 'b'.repeat(64) });
+    draw();
+    fireEvent.click(await screen.findByRole('button', { name: 'Deploy…' }));
+    expect(await screen.findByText(/no longer matches this build/)).toBeVisible();
+    expect(mocks.check).not.toHaveBeenCalled();
+  });
+
+  it('keeps the workspace readable when controller build preflight is unavailable', async () => {
+    prepareBuild();
+    mocks.preflight.mockRejectedValue(Error('Controller disconnected'));
+    draw();
+    fireEvent.click(screen.getByRole('button', { name: 'Build release' }));
+    expect(await screen.findByText(/Controller disconnected/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Build' })).not.toBeInTheDocument();
+    expect(mocks.build).not.toHaveBeenCalled();
+  });
+
+  it('shows the registered builder and the requested test base without claiming any passed tests', async () => {
+    mocks.state.activeStack = 'prod';
+    mocks.can.mockImplementation(permission => permission === 'OmnitronPipelines.listWorkspace');
+    const activity = { kind: 'build', project: 'sample', stack: 'prod', nodeId: 'issuer',
+      projectCommit: 'd'.repeat(40), omniCommit: 'c'.repeat(40), tests: 'affected', testBase: 'e'.repeat(40) };
+    mocks.listWorkspace.mockResolvedValue({ definitions: [], runs: [{ id: 'pinned', pipelineId: 'build', activity, status: 'running',
+      triggeredBy: 'operator', startedAt: '2026-01-02T03:04:05.000Z' }] });
+    draw();
+    expect(await screen.findByText('Builder · issuer')).toBeVisible();
+    expect(screen.getByText('Requested · Affected tests · from ' + activity.testBase.slice(0, 12))).toBeVisible();
+    expect(screen.queryByText(/checks passed/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Build release' })).not.toBeInTheDocument();
+  });
+
   it('shows an offline workflow builder, the pinned revisions and the original journal in Deployments', async () => {
     mocks.state.activeStack = 'prod';
     mocks.can.mockImplementation(permission => ['OmnitronPipelines.listWorkspace', 'OmnitronPipelines.getRunStatus'].includes(permission));
@@ -45,6 +192,26 @@ describe('deployment operations workspace', () => {
     expect(await screen.findByText('No build step has completed.')).toBeVisible();
     expect(screen.getByRole('link', { name: run.id })).toHaveAttribute('href', '/pipelines?view=runs&run=' + run.id);
   });
+  it('reports healthy local applications alongside the failed infrastructure review without a release receipt', () => {
+    mocks.state.activeStack = 'prod';
+    mocks.can.mockImplementation(permission => permission === 'OmnitronProject.listStacks');
+    const issue = { code: 'infrastructure.preservation-drift', state: 'blocked' as const, resource: 'sample-prod-cache',
+      message: 'Container generation or configuration changed since the preservation review.' };
+    const reason = issue.resource + ': ' + issue.message;
+    const local = { name: 'prod', type: 'local', status: 'degraded', notUp: [reason],
+      infrastructure: { ready: false, services: {}, preservationIssues: [issue] },
+      health: { status: 'healthy', observedAt: '2026-01-02T03:04:05Z',
+        apps: ['api', 'mail', 'queue', 'search'].map(name => ({ name, node: 'local', status: 'healthy' as const, checks: [] })) },
+    } satisfies Partial<IStackInfo>;
+    mocks.state.stacksByProject.sample = [local];
+    draw();
+    expect(screen.getByRole('alert')).toHaveTextContent('Stack degraded · Infrastructure not ready');
+    expect(screen.getAllByText(reason)).toHaveLength(1);
+    expect(screen.getByText('Applications · 4/4 healthy')).toBeVisible();
+    expect(screen.queryByText(/Launch confirmed/)).toBeNull();
+    expect(mocks.state.startStack).not.toHaveBeenCalled();
+  });
+
   it('reads a saved stack receipt from the existing inventory for a viewer without Pipeline access', async () => {
     mocks.state.activeStack = 'prod';
     mocks.can.mockImplementation(permission => permission === 'OmnitronProject.listStacks');

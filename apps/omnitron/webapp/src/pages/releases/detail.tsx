@@ -44,6 +44,7 @@ import { DeployIcon, RefreshIcon } from 'src/assets/icons';
 import { DeployReleaseDialog } from 'src/components/deploy-release-dialog';
 import { ReleaseAttestations } from 'src/components/release-attestations';
 import { ReleaseBuildPanel } from 'src/components/release-build-panel';
+import { ReleaseTestPlan } from 'src/components/release-test-plan';
 import { ReleaseDeploymentState } from 'src/components/release-deployment-state';
 import { ReleaseArtifactSource } from 'src/components/release-artifact-source';
 import { frameworkSourceLabel, readSourcePublication, releaseTargetLabel } from '@omnitron-dev/omnitron/release-reading';
@@ -251,6 +252,7 @@ function ReleaseDetails({ id }: { id: string }) {
             <Box sx={{ flex: 1 }} />
             <GateStrip gates={release.gateList} />
           </Stack>
+          <ReleaseTestPlan plan={release.testPlan ?? release.manifest?.testPlan} />
           {release.gateList.length > 0 && (
             <TableContainer><Table size="small">
               <TableHead>

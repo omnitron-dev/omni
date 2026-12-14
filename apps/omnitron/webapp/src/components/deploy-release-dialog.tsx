@@ -35,12 +35,14 @@ import Typography from '@mui/material/Typography';
 import type { DeploymentRecoveryInput, DeployProgressRecord, IStackInfo, ReleaseAdmission, ReleaseSummary } from '@omnitron-dev/omnitron/dto/services';
 import { migrationHistoryAdvice, observeStackStart, reviewedDeploymentRecovery } from '@omnitron-dev/omnitron/release-reading';
 import { useAccess } from 'src/auth/access';
+import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { invokeStackLifecycle, project as projectRpc } from 'src/netron/client';
 import { releaseApi } from 'src/netron/release-wire';
 import { useProjectStore } from 'src/stores/project.store';
 import { DeployIcon } from 'src/assets/icons';
 
 import { CommitPair, GateStrip, gateSentence } from './release-bits';
+import { ReleaseTestPlan } from './release-test-plan';
 import { DeployProgressList } from './deploy-progress';
 import { FirstWriteInspector } from './first-write-inspection';
 import { TopologyMetadataDialog } from './topology/topology-metadata-dialog';
@@ -57,9 +59,30 @@ export interface DeployReleaseDialogProps {
   release: ReleaseSummary | null;
   /** Pre-selected stack, when the dialog is opened from one. */
   stack?: string;
+  /** A deployment workspace keeps the stack fixed and follows the same activity after launch. */
+  onConfirmed?: () => void;
 }
 
-export function DeployReleaseDialog({ open, onClose, project, release: given, stack }: DeployReleaseDialogProps) {
+export type BuiltRelease = { id: string; digest: string; project: string };
+
+/** The fast build journal can finish before the catalog refreshes. Read the exact
+ * manifest for this job independently of the list and keep the public stack name. */
+export function ReviewBuiltRelease({ target, ...dialog }: Pick<DeployReleaseDialogProps,
+  'project' | 'stack' | 'onClose' | 'onConfirmed'> & { target: BuiltRelease }) {
+  const candidate = usePolledResource(async () => {
+    const release = await releaseApi.get(target.id);
+    if (!release.complete || release.id !== target.id || release.manifestSha256 !== target.digest ||
+        release.project !== target.project)
+      throw Error('The release no longer matches this build. Check its manifest in Releases.');
+    return release;
+  }, { intervalMs: 0, paused: true, resourceKey: JSON.stringify(target) });
+  if (candidate.loading) return <Typography role="status" variant="body2">Checking the build manifest…</Typography>;
+  if (candidate.error || !candidate.data)
+    return <Alert severity="error" onClose={dialog.onClose}>{candidate.error ?? 'Build manifest unavailable.'}</Alert>;
+  return <DeployReleaseDialog open {...dialog} release={candidate.data} />;
+}
+
+export function DeployReleaseDialog({ open, onClose, project, release: given, stack, onConfirmed }: DeployReleaseDialogProps) {
   const { can } = useAccess();
   const canRefreshDeclarations = can('OmnitronProject.refreshTopologyMetadata');
   const navigate = useNavigate();
@@ -137,7 +160,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
       setVerdict(null);
       setFailure(null);
     }
-  }, [open, stack, given?.id]);
+  }, [open, project, stack, given?.id]);
 
   useEffect(() => { setSelectedRecovery(null); }, [scope]);
 
@@ -214,7 +237,8 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
         setInspectTarget(outcome.state !== 'failed');
         return;
       }
-      openStack(target);
+      if (onConfirmed) onConfirmed();
+      else openStack(target);
     } catch (err) {
       if (selection.current === attempt) setFailure((err as Error).message);
     } finally {
@@ -276,11 +300,11 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
           <TextField
             select
             label="Stack"
-            value={target}
+            value={chosen ? target : ''}
             onChange={(e) => setTarget(e.target.value)}
             size="small"
             fullWidth
-            disabled={deploying || preparing}
+            disabled={deploying || preparing || Boolean(onConfirmed)}
             helperText={chosen?.type === 'local' ? 'Local stacks keep the selected release across restarts. Stop their applications before changing it.' : undefined}
           >
             {stacks.length === 0 && (
@@ -305,6 +329,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
             ))}
           </TextField>
 
+          <ReleaseTestPlan plan={release?.testPlan} />
           {release && release.gates.total > 0 && (
             <Box>
               <Typography variant="caption" sx={{ color: 'text.secondary' }}>

@@ -784,6 +784,8 @@ export interface IOmnitronSecretsService {
 export type { KernelRollout, KernelRolloutTarget } from './nodes.js';
 
 export interface IOmnitronNodesService {
+  /** Publish assets from verified, already prepared releases on one registered node. */
+  publishStaticAssets(data: import('./static-assets.js').FleetStaticAssetRequest): Promise<import('./static-assets.js').FleetStaticAssetReceipt>;
   recoverLegacyStageFence(data: { action: 'prepare' | 'finish'; recordId: string; nodeId: string; inspectorArtifact: string }): Promise<import('./nodes.js').RegisteredStageRecoveryReceipt>;
   inspectLegacyStageFence(data: { nodeId: string; inspectorArtifact: string; recordId?: string }): Promise<import('./nodes.js').LegacyStageFenceObservation>;
   listKernelBuilds(): Promise<import('./kernel-catalog.js').KernelCatalogEntry[]>;

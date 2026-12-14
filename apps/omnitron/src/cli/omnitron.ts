@@ -1106,6 +1106,14 @@ remote
 
 const fleet = program.command('fleet').description('Fleet-wide operations across remote servers');
 
+fleet.command('publish-assets <node-id>')
+  .description('Retain immutable public assets from prepared releases on a registered node')
+  .requiredOption('--request <file>', 'Local JSON file with owner, release pins and complete assets inventories')
+  .structuredAction(async (nodeId: string, options: { request: string }) => {
+    const { fleetPublishAssetsCommand } = await import('../commands/fleet-static-assets.js');
+    await fleetPublishAssetsCommand(nodeId, options.request);
+  });
+
 const rollout = fleet.command('rollout').description('Distribute and activate managed backends across registered servers');
 rollout.command('recover-stage-fence <node> <action>')
   .description('Prepare an observed legacy passive stage on the recipient or finish it after a proven reboot')

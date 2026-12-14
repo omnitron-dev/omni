@@ -34,6 +34,7 @@ import type {
 import { daemonPrincipal } from './daemon-principal.js';
 import type { KernelRolloutService } from './kernel-rollout.service.js';
 import type { KernelRollout } from '../shared/dto/nodes.js';
+import type { FleetStaticAssetRequest, FleetStaticAssetReceipt } from '../shared/dto/static-assets.js';
 import type { AuthService } from './auth.service.js';
 import type { NodeCheckConfig } from './remote-ops.service.js';
 import type { FleetHistoryConfig, IMeshNodeStatus, INodeIndicators, INodeSyncStatus, INodeRelayStats, INodeClusterState, INodeDaemonAnswer,
@@ -287,6 +288,29 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
       await this.nodeManager.checkAllNodes();
     }
     return this.nodeManager.getHealthSummaries(data.nodeId);
+  }
+
+  /** The caller can name a Fleet registration and release pins, never a host, key or physical source. */
+  @Public({ auth: { roles: OPERATOR_ROLES } })
+  async publishStaticAssets(data: FleetStaticAssetRequest): Promise<FleetStaticAssetReceipt> {
+    const { assetRequest, publishFleetAssets } = await import('./fleet-static-assets.js');
+    const request = assetRequest(data);
+    let receipt: FleetStaticAssetReceipt | undefined;
+    try {
+      receipt = await publishFleetAssets(request, id => this.nodeManager.nodeToDeployTarget(id), this.deployer());
+      return receipt;
+    } finally {
+      await this.audit?.record({
+        action: 'node.assets.publish', resourceType: 'node', resourceId: request.nodeId,
+        outcome: receipt ? 'ok' : 'failed',
+        details: {
+          owner: request.owner,
+          sources: request.sources.map(({ files: _files, ...pins }) => pins),
+          confirmed: !!receipt,
+          ...(receipt && { manifestSha256: receipt.manifestSha256, files: receipt.files, added: receipt.added, reused: receipt.reused }),
+        },
+      });
+    }
   }
 
   /**

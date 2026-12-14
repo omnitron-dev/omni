@@ -18,13 +18,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import {
-  immutableAssetsRoot,
-  immutableAssetsScript,
-  type StaticAssetOwner,
-  type StaticAssetSource,
-  type StaticAssetReceipt,
-} from '../../src/services/static-carry-forward.js';
+import { immutableAssetsRoot, immutableAssetsScript } from '../../src/services/static-carry-forward.js';
+import type { StaticAssetOwner, StaticAssetSource, StaticAssetReceipt } from '../../src/shared/dto/static-assets.js';
 const owner = { project: 'site', stack: 'production', app: 'api' };
 const roots: string[] = [];
 afterEach(() => {

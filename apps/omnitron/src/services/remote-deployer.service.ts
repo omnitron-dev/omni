@@ -13,7 +13,7 @@ import { assertFrozenLaunch, installFrozenApplicationCommand } from '../release/
 import { checkCanonicalArchivesCommand, stageCanonicalArchivesCommand } from '../release/canonical-archive.js';
 import { releaseOptionsForEnv } from '../release/target-runtime.js';
 import { installedReleaseCheckCommand, validOrigin } from '../release/runtime-provenance.js';
-import type { StaticAssetPublication, StaticAssetReceipt } from './static-carry-forward.js';
+import type { StaticAssetPublication, StaticAssetReceipt } from '../shared/dto/static-assets.js';
 import { checkPublicGatewayTree, GATEWAY_STATIC_ROOT } from './static-carry-forward.js';
 import { writePortableArchive } from '../release/portable-archive.js';
 import type { MaintenanceLock as HeldLock } from './maintenance-lock.js';
@@ -2390,11 +2390,14 @@ export class RemoteDeployer {
           await fs.writeFile(local, JSON.stringify(input), { mode: 0o600, flag: 'wx' });
           await this.uploadToNode(target, local, remote);
           const output = await this.sshExec(target, immutableAssetsScript(remote), 300_000);
-          const receipt = JSON.parse(output) as StaticAssetReceipt;
-          if (receipt.assetsRoot !== expectedRoot || !/^[a-f0-9]{64}$/.test(receipt.manifestSha256) ||
-              ![receipt.files, receipt.added, receipt.reused, receipt.bytes].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+          const { assetsRoot, manifestSha256, files, added, reused, bytes } = JSON.parse(output) as StaticAssetReceipt;
+          const requested = new Set(input.sources.flatMap(source => Object.keys(source.files))).size;
+          if (assetsRoot !== expectedRoot || typeof manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(manifestSha256) ||
+              ![files, added, reused, bytes].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+              files < requested || added + reused !== requested) {
             throw new Error('Invalid immutable asset publication receipt');
           }
+          const receipt = { assetsRoot, manifestSha256, files, added, reused, bytes };
           this.logger.info({ host: target.host, owner: input.owner, ...receipt }, 'Immutable public asset bytes retained');
           return receipt;
         } finally {

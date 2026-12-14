@@ -255,6 +255,54 @@ A remote release registers its boot definitions and starts the selected stack on
 
 The registration diagnostic distinguishes a pending result, a CLI timeout, a lost daemon connection and a changed configuration. If the daemon reports a partial or failed start, the receipt includes its count of online applications when available. The controller can read these diagnostics after a lost SSH reply. Raw CLI output stays on the node.
 
+### Keep public assets available across releases on a Fleet node
+
+Use this before switching the gateway on a managed Linux node that owns a local
+stack. Prepare each release on that node and keep the verified
+`preparedArtifactVolumes` entries. The gateway may mount a disabled web payload
+while the API application owns the public URLs. Use the API's registered
+project, stack and application for `owner` and the payload's read-only binding
+for each source.
+
+```sh
+omnitron --json fleet publish-assets "$node_id" --request assets.json
+```
+
+The file lives on the CLI machine. Replace the example pins with the release
+manifest and artifact SHA-256 values from preparation. Supply every file under
+the bound directory's `assets/` tree, using relative names and lowercase SHA-256
+digests from the reviewed build. A request can include the previous and next
+releases together.
+
+```json
+{
+  "owner": { "project": "site", "stack": "production", "app": "api" },
+  "sources": [{
+    "releaseId": "site-20261214",
+    "binding": "web",
+    "manifestSha256": "<64 hex digits>",
+    "artifactSha256": "<64 hex digits>",
+    "files": { "chunks/home-7e31.js": "<64 hex digits>" }
+  }]
+}
+```
+
+An operator or administrator can also call
+`IOmnitronNodesService.publishStaticAssets({ nodeId, owner, sources })` on
+`OmnitronNodes`. The `@omnitron-dev/omnitron/operations` entry point exports
+`FleetStaticAssetRequest` and `FleetStaticAssetReceipt`. The daemon resolves the
+registered connection, holds the deployment lease, checks the installed owner
+and obtains fresh volume evidence with the node's installed CLI. The node must
+support `stack check-release` and `stack prepare-release` with artifact volume
+receipts. A verified `requires-stop` result permits asset publication while the
+old gateway serves. Release selection, gateway mounts and applications stay
+unchanged.
+
+The receipt reports the pool's `manifestSha256`, total `files` and `bytes`, and
+the distinct URLs `added` or `reused` by this request. A different digest at an
+existing URL blocks publication. If confirmation is lost, verify the registered
+node and repeat the identical request. Keep the receipt with the release review.
+
 ### Prepare a remote replacement from its own release source
 
 A controller can keep serving the registered project checkout while an administrator prepares another commit of the same project for one registered remote node. On a credential-free build machine, use the qualified checkout with its build dependencies and the canonical release store. This command evaluates the configuration in release mode and captures bootstrap infrastructure declarations. Its readers have a private home and receive synthetic values for symbolic stack bindings.

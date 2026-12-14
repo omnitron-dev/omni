@@ -30,6 +30,7 @@
  */
 
 import { shellEscape } from '../shared/shell-escape.js';
+import type { StaticAssetOwner, StaticAssetPublication, StaticAssetReceipt, StaticAssetSource } from '../shared/dto/static-assets.js';
 
 /** Directory names are the first 16 hex of the archive's sha256 (`uploadStaticBundle`). */
 const BUILD_DIR = '[0-9a-f]{16}';
@@ -191,20 +192,6 @@ export function readGatewayMounts(output: string): { serving: string[]; mounted:
 }
 
 /** Stable public URLs retain their bytes independently of release-directory retention. */
-export type StaticAssetOwner = { project: string; stack: string; app: string };
-export type StaticAssetSource = { root: string; files: Record<string, string> };
-export type StaticAssetPublication = {
-  owner: StaticAssetOwner;
-  sources: StaticAssetSource[];
-};
-export type StaticAssetReceipt = {
-  assetsRoot: string;
-  manifestSha256: string;
-  files: number;
-  added: number;
-  reused: number;
-  bytes: number;
-};
 const ASSET_STORAGE = '/opt/omnitron/stack-static/assets';
 export function immutableAssetsRoot(owner: StaticAssetOwner): string {
   if (

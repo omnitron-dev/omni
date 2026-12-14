@@ -582,6 +582,20 @@ the service account's groups. Record which processes require that access and
 verify the permitted operations against the retained containers and volumes.
 [Docker Engine permissions](https://docs.docker.com/engine/install/linux-postinstall/)
 
+### Retention of control-state archives
+
+An operator-created `control-state.tar` kept alongside unit files for a cold
+transition has its own lifetime. The database backup scheduler prunes indexed
+backup records by database and origin. It does not scan host backup directories
+for standalone archives. Changing its retention count leaves these files in place.
+
+Record the transition ID, service identity, role hashes, archive checksum,
+allocated space and rollback deadline with the maintenance receipt. Keep the
+active recovery set and any sets referenced by unfinished operations. Before
+retiring an older set, verify the replacement recovery path and review the
+exact archives with the operator. A sparse archive's apparent length can
+exceed its allocated space.
+
 ## Local development rollout
 
 Finish a reviewed batch on a macOS development machine from its clean main

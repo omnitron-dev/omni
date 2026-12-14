@@ -10,11 +10,15 @@ export { buildBundle, archiveBundle } from './services/bundle-builder.js';
 export { PLATFORM_PROBE, parsePlatformProbe, planProvisioning } from './services/remote-provisioner.js';
 export { StackInfrastructureManager } from './infrastructure/stack-infra-manager.js';
 export { summariseProvisioning } from './infrastructure/provisioning-outcome.js';
-export type { IOmnitronPipelinesService, IOmnitronSecretsService } from './shared/dto/services.js';
+export type { IOmnitronNodesService, IOmnitronPipelinesService, IOmnitronSecretsService } from './shared/dto/services.js';
 export type { INodeWithStatus } from './shared/dto/nodes.js';
 
 export type { HostOperationAllowance } from './services/host-operation-barrier.js';
 
-export { immutableAssetsRoot, type StaticAssetOwner, type StaticAssetSource, type StaticAssetPublication, type StaticAssetReceipt } from './services/static-carry-forward.js';
+export { immutableAssetsRoot } from './services/static-carry-forward.js';
+export type {
+  FleetStaticAssetRequest, FleetStaticAssetSource, FleetStaticAssetReceipt,
+  StaticAssetOwner, StaticAssetSource, StaticAssetPublication, StaticAssetReceipt,
+} from './shared/dto/static-assets.js';
 export { compileCustomRoutes } from './orchestrator/http-routes.js';
 export type { RuntimeUpdatePlan, RuntimeUpdateReceipt, RuntimeUpdateStatus, VerifiedRuntimeReference } from './shared/dto/runtime-update.js';

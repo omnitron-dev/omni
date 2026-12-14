@@ -59,6 +59,77 @@ test('qualification persists the exact retained receiver before a dispatch and r
   assert.equal(posts, 1);
 });
 
+test('published updates pin a descendant runner independently of the candidate and resume the same dispatch', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'native-qualification-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  const change = async file => {
+    await fs.mkdir(path.join(root, path.dirname(file)), { recursive: true });
+    await fs.appendFile(path.join(root, file), 'change\n');
+    git('add', file);
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'fixture');
+    return git('rev-parse', 'HEAD');
+  };
+  const workflow = '.github/workflows/native.yml';
+  const ancestor = await change('README.md');
+  const candidate = await change(workflow);
+  const runner = await change('apps/omnitron/test/runtime/other-program.js');
+  const moved = await change('README.md');
+  const context = { name: 'native', commit: candidate, node: '24.10.0', previous,
+    previousQualification: '42:' + 'c'.repeat(40) + ':' + 'd'.repeat(64),
+    publication: { commit: candidate, sha256: 'e'.repeat(64) } };
+  let head = runner, artifactHead = runner, runId = 7, reported = runner, saved, record, posts = 0, downloads = 0;
+  const save = value => { saved = structuredClone(value); };
+  const driver = githubQualification({ root, policy, run: async (_root, cmd, args) => {
+    if (cmd === 'git') return git(...args);
+    assert.equal(cmd, 'gh');
+    const route = args[1];
+    if (args[0] === 'run') { downloads++; return; }
+    if (route.includes('git/ref')) return JSON.stringify({ object: { sha: head } });
+    if (route.endsWith('/dispatches')) {
+      assert.equal(saved.workflowCommit, runner);
+      assert.ok(args.includes('inputs[candidate]=' + candidate));
+      assert.ok(args.includes('ref=main'));
+      posts++;
+      record = completed({ head_sha: runner, path: workflow, event: 'workflow_dispatch',
+        display_title: 'Handoff ' + previous + ' → ' + candidate + ' · Node 24.10.0 · ' + saved.intent });
+      throw Error('response lost');
+    }
+    if (route.includes('/artifacts?')) return JSON.stringify({ artifacts: [{
+      name: 'native-' + candidate + '-24.10.0-1', size_in_bytes: 100, workflow_run: { id: runId, head_sha: artifactHead },
+    }] });
+    if (route.includes('/jobs?')) return JSON.stringify({ jobs: [{ name: 'systemd', conclusion: 'success' }] });
+    if (route.includes('/workflows/')) return JSON.stringify({ workflow_runs: [record] });
+    return JSON.stringify({ ...record, head_sha: reported });
+  } });
+  await assert.rejects(driver.native({ ...context, publication: undefined }, undefined, save), /reviewed commit/);
+  head = ancestor;
+  await assert.rejects(driver.native(context, undefined, save), /runner history/);
+  head = runner;
+  await assert.rejects(driver.native(context, undefined, save), /response lost/);
+  head = moved;
+  reported = moved;
+  await assert.rejects(driver.native(context, saved, save), /identity differs/);
+  reported = runner;
+  const evidence = await driver.native(context, saved, save);
+  assert.equal(evidence.commit, candidate);
+  assert.equal(evidence.workflowCommit, runner);
+  assert.equal(saved.runId, 7);
+  await driver.downloadNative(context, evidence, root);
+  runId = 12;
+  await assert.rejects(driver.downloadNative(context, evidence, root), /artifact is missing/);
+  runId = 7;
+  artifactHead = candidate;
+  await assert.rejects(driver.downloadNative(context, evidence, root), /artifact is missing/);
+  await assert.rejects(driver.native(context, { ...saved, workflowCommit: moved }, save), /identity differs/);
+  head = await change('.github/registry.js');
+  await assert.rejects(driver.native(context, undefined, save), /workflow or harness differs/);
+  await assert.rejects(driver.native(context, { ...saved, workflowCommit: head }, save), /workflow or harness differs/);
+  assert.equal(posts, 1);
+  assert.equal(downloads, 1);
+});
+
 test('a lost dispatch response is reconciled without sending another workflow', async () => {
   let saved, record, posts = 0, writes = 0;
   const context = { name: 'native', node: '22.23.4', commit, previous };

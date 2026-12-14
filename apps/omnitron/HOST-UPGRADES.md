@@ -134,6 +134,13 @@ choose a different verified reader. Repeat the command to follow the same
 request after a lost response. It returns a sealed runtime directory without
 activating any service.
 
+If `main` has advanced since publication, `update qualify` verifies the
+published commit is an ancestor and compares the Linux workflow, registry
+bootstrap and runtime checks at both commits. The checkout must contain both
+Git objects. The receipt records the exact runner revision in `workflowCommit`.
+Source CI, the build and the installed runtime remain pinned to `commit`.
+Repeat `update qualify` to resume a request pinned to a later runner revision.
+
 To reuse a completed Linux qualification for a specific receiver, run
 `pnpm exec xec update fetch COMMIT --previous PREVIOUS --node-version VERSION --run RUN_ID`.
 The command checks source CI, the exact handoff and return, and the native archive.

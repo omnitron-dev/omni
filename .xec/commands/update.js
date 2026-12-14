@@ -39,7 +39,8 @@ async function retain(base, reader, provider, context, evidence) {
   const localRuntime = path.join(base, [reader, process.platform, process.arch, process.version].join('-'));
   const runtime = await withKernelFileLock(directory + '.lock', () => retainNativeRuntime({ directory, localRuntime, readerCommit: reader, evidence, context,
     download: destination => provider.downloadNative(context, evidence, destination) }));
-  return { commit: context.commit, previous: context.previous, node: context.node, run: evidence.url, runtime };
+  return { commit: context.commit, previous: context.previous, node: context.node, workflowCommit: evidence.workflowCommit,
+    run: evidence.url, runtime };
 }
 
 /** Xec orchestrates; the daemon remains the authority for pins, roles, locks and recovery. */
@@ -136,7 +137,7 @@ async function runUpdate(operation, target, values, options) {
       const baseline = await fs.readJson(path.resolve(root, values.baseline));
       const observe = () => call(['remote', 'status', values.node]);
       const receiver = await observe();
-      const context = { ...receiverQualification(receiver, baseline, release), signal: getExecutionSignal() };
+      const context = { ...receiverQualification(receiver, baseline, release), publication: release, signal: getExecutionSignal() };
       const reader = values.readerCommit ?? context.previous;
       if (!/^[a-f0-9]{40}$/.test(reader)) throw Error('Expected the exact local archive reader revision');
       const base = await physicalCache(developmentCacheDirectory(cache), true);

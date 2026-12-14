@@ -49,11 +49,37 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     if (!runs[0]) throw Error('No CI run for ' + context.commit + '. Push the reviewed source, then repeat xec release --qualify.');
     return wait(check(runs[0], context.commit, workflow, 'push'), context, workflow, 'push');
   }
+  // Only an already published update can use a later runner. The workflow builds
+  // detached source trees at its exact candidate and receiver inputs. Check the
+  // bootstrap and harness that still execute from the dispatch checkout.
+  async function checkNativeRunner(context, sha) {
+    if (sha === context.commit) return;
+    if (!context.previousQualification || context.publication?.commit !== context.commit ||
+        !/^[a-f0-9]{64}$/.test(context.publication?.sha256) ||
+        ![context.commit, sha].every(value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)))
+      throw Error('Native qualification requires the reviewed commit at ' + policy.branch);
+    const git = args => run(root, 'git', ['--no-replace-objects', ...args], { signal: context.signal });
+    if (await git(['merge-base', '--all', context.commit, sha]) !== context.commit)
+      throw Error('Native qualification requires the published commit in the runner history');
+    const changes = await git(['diff-tree', '--no-commit-id', '-r', '--name-status', '--no-renames',
+      '--no-ext-diff', '--no-textconv', context.commit, sha, '--', ':(glob)**/.gitattributes',
+      '.github/workflows/' + policy.qualification.nativeWorkflow, '.github/registry.js', '.xec/release',
+      'package.json', 'apps/omnitron/package.json', 'apps/omnitron/scripts', 'apps/omnitron/data/operations',
+      'apps/omnitron/test/package.json', 'apps/omnitron/test/runtime']);
+    // The runner names its entry points and imports explicitly, without test
+    // discovery. An additional standalone script cannot replace an existing one.
+    if (changes.split('\n').some(line => line && !/^A\tapps\/omnitron\/test\/runtime\/[a-z0-9-]+\.m?js$/.test(line)))
+      throw Error('Native qualification workflow or harness differs from the published release');
+  }
   async function native(context, saved, save) {
     const workflow = policy.qualification.nativeWorkflow;
     const baseline = context.previousQualification;
     if (baseline !== undefined && (!/^[1-9]\d*:[a-f0-9]{40}:[a-f0-9]{64}$/.test(baseline) ||
         (saved && saved.baseline !== baseline))) throw Error('Native qualification baseline changed');
+    const dispatch = !saved?.runId && !saved?.intent && !context.observeOnly;
+    const workflowCommit = dispatch ? (await api('git/ref/heads/' + encodeURIComponent(policy.branch))).object.sha
+      : saved?.workflowCommit ?? context.commit;
+    await checkNativeRunner(context, workflowCommit);
     const title = intent => 'Handoff ' + context.previous + ' → ' + context.commit +
       ' · Node ' + context.node + ' · ' + intent;
     const find = async intent => {
@@ -62,18 +88,16 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
           '/runs?event=workflow_dispatch&per_page=100&page=' + page);
         const matches = reply.workflow_runs.filter(item => item.display_title === title(intent));
         if (matches.length > 1) throw Error('Ambiguous native qualification; refusing to select an arbitrary run');
-        if (matches[0]) return check(matches[0], context.commit, workflow, 'workflow_dispatch');
+        if (matches[0]) return check(matches[0], workflowCommit, workflow, 'workflow_dispatch');
         if (reply.workflow_runs.length < 100) break;
       }
     };
     let record;
-    if (saved?.runId) record = check(await api('actions/runs/' + saved.runId), context.commit, workflow, 'workflow_dispatch');
+    if (saved?.runId) record = check(await api('actions/runs/' + saved.runId), workflowCommit, workflow, 'workflow_dispatch');
     else if (saved?.intent) record = await find(saved.intent);
     if (!record && !saved?.intent) {
       if (context.observeOnly) throw Error(context.name + ' has not been dispatched');
-      const head = await api('git/ref/heads/' + encodeURIComponent(policy.branch));
-      if (head.object.sha !== context.commit) throw Error('Native qualification requires the reviewed commit at ' + policy.branch);
-      saved = { intent: randomUUID(), submittedAt: new Date().toISOString(), ...(baseline && { baseline }) };
+      saved = { intent: randomUUID(), workflowCommit, submittedAt: new Date().toISOString(), ...(baseline && { baseline }) };
       // Persist before the request. A lost response must not dispatch duplicate workflows.
       await save(saved);
       await api('actions/workflows/' + encodeURIComponent(workflow) + '/dispatches', [
@@ -101,7 +125,8 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     }
     if ((saved.runId && saved.runId !== record.id) || record.display_title !== title(saved.intent)) throw Error('Native qualification input identity differs');
     if (!context.observeOnly && saved.runId !== record.id) { saved = { ...saved, runId: record.id }; await save(saved); }
-    return wait(record, context, workflow, 'workflow_dispatch');
+    const result = await wait(record, { ...context, commit: workflowCommit }, workflow, 'workflow_dispatch');
+    return { ...result, commit: context.commit, workflowCommit };
   }
   async function prepare(context, saved, save) {
     const workflow = 'prepare-npm.yml', route = 'actions/workflows/' + workflow;
@@ -152,14 +177,19 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     const matches = reply.artifacts.filter(artifact => artifact.name === name);
     const artifact = matches[0];
     if (matches.length !== 1 || artifact.expired || !Number.isSafeInteger(artifact.size_in_bytes) ||
-        artifact.size_in_bytes < 1 || artifact.size_in_bytes > limit || artifact.workflow_run?.head_sha !== context.commit)
+        artifact.size_in_bytes < 1 || artifact.size_in_bytes > limit || artifact.workflow_run?.head_sha !== context.commit ||
+        (artifact.workflow_run.id !== undefined && artifact.workflow_run.id !== evidence.id))
       throw Error('Qualified artifact is missing, expired or ambiguous');
     progress('Receiving ' + name + ' · ' + artifact.size_in_bytes + ' bytes');
     await run(root, 'gh', ['run', 'download', String(evidence.id), '--repo', repo, '--name', name, '--dir', directory],
       { timeoutMs: policy.qualification.timeoutMs, signal: context.signal });
   }
   async function downloadNative(context, evidence, directory) {
-    return downloadArtifact(context, evidence, directory,
+    const workflowCommit = evidence.workflowCommit ?? context.commit;
+    if ((workflowCommit !== context.commit || evidence.commit !== undefined) && evidence.commit !== context.commit)
+      throw Error('Native qualification candidate differs from the published release');
+    await checkNativeRunner(context, workflowCommit);
+    return downloadArtifact({ ...context, commit: workflowCommit }, evidence, directory,
       'native-' + context.commit + '-' + context.node + '-' + evidence.attempt, 2 * 1024 ** 3);
   }
   async function downloadPreparation(context, runId, directory) {

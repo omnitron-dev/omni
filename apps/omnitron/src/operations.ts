@@ -16,8 +16,9 @@ export type { INodeWithStatus } from './shared/dto/nodes.js';
 export type { HostOperationAllowance } from './services/host-operation-barrier.js';
 
 export { immutableAssetsRoot } from './services/static-carry-forward.js';
+export { publishLocalAssets } from './services/local-static-assets.js';
 export type {
-  FleetStaticAssetRequest, FleetStaticAssetSource, FleetStaticAssetReceipt,
+  LocalStaticAssetRequest, FleetStaticAssetRequest, FleetStaticAssetSource, FleetStaticAssetReceipt,
   StaticAssetOwner, StaticAssetSource, StaticAssetPublication, StaticAssetReceipt,
 } from './shared/dto/static-assets.js';
 export { compileCustomRoutes } from './orchestrator/http-routes.js';

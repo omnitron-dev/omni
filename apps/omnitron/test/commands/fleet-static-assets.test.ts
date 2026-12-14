@@ -5,13 +5,14 @@ import { join } from 'node:path';
 import { fleetPublishAssetsCommand } from '../../src/commands/fleet-static-assets.js';
 
 const mock = vi.hoisted(() => ({
-  publish: vi.fn(), service: vi.fn(), disconnect: vi.fn(), available: vi.fn(),
+  publish: vi.fn(), local: vi.fn(), service: vi.fn(), disconnect: vi.fn(), available: vi.fn(),
   error: vi.fn(), json: vi.fn(), success: vi.fn(),
 }));
 vi.mock('../../src/daemon/daemon-client.js', () => ({
   LONG_REQUEST_TIMEOUT: 600_000, createDaemonClient: () => ({ service: mock.service, disconnect: mock.disconnect }),
 }));
 vi.mock('../../src/commands/daemon-required.js', () => ({ requireDaemon: mock.available }));
+vi.mock('../../src/services/local-static-assets.js', () => ({ publishLocalAssets: mock.local }));
 vi.mock('../../src/commands/output.js', () => ({ emitError: mock.error, emitJson: mock.json, emitSuccess: mock.success }));
 
 const owner = { project: 'site', stack: 'production', app: 'api' };
@@ -63,7 +64,34 @@ it('does not retry a lost confirmation or claim success', async () => {
   await fleetPublishAssetsCommand('registered', file);
   expect(mock.publish).toHaveBeenCalledOnce();
   expect(mock.error).toHaveBeenCalledWith('Publication is unconfirmed');
+  expect(mock.local).not.toHaveBeenCalled();
   expect(mock.json).not.toHaveBeenCalled();
   expect(mock.disconnect).toHaveBeenCalledOnce();
   expect(process.exitCode).toBe(1);
+});
+
+it('publishes only on the explicit local path without contacting the controller', async () => {
+  mock.local.mockResolvedValue({ ...receipt, nodeId: 'local' });
+  await fleetPublishAssetsCommand(undefined, file, true);
+  expect(mock.local.mock.calls).toEqual([[{ owner, sources }]]);
+  expect(mock.json).toHaveBeenCalledWith({ ...receipt, nodeId: 'local' });
+  expect(mock.available).not.toHaveBeenCalled();
+  expect(mock.service).not.toHaveBeenCalled();
+  expect(mock.disconnect).not.toHaveBeenCalled();
+});
+
+it.each([[undefined, false], ['registered', true]] as const)('rejects missing and conflicting destinations %#', async (id, local) => {
+  await fleetPublishAssetsCommand(id, file, local);
+  expect(process.exitCode).toBe(1);
+  expect(mock.local).not.toHaveBeenCalled();
+  expect(mock.publish).not.toHaveBeenCalled();
+});
+
+it('never falls back to a controller after a local failure', async () => {
+  mock.local.mockRejectedValue(Error('Unconfirmed'));
+  await fleetPublishAssetsCommand(undefined, file, true);
+  expect(process.exitCode).toBe(1);
+  expect(mock.local).toHaveBeenCalledOnce();
+  expect(mock.publish).not.toHaveBeenCalled();
+  expect(mock.json).not.toHaveBeenCalled();
 });

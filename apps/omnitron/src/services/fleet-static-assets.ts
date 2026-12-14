@@ -5,6 +5,7 @@ import { isReleaseId } from '../release/load.js';
 import type { IStackInfo, PreparedArtifactVolume, ReleaseAdmission } from '../shared/dto/project.js';
 import type {
   FleetStaticAssetReceipt, FleetStaticAssetRequest, FleetStaticAssetSource, StaticAssetOwner, StaticAssetSource,
+  StaticAssetPublication, StaticAssetReceipt,
 } from '../shared/dto/static-assets.js';
 import { assertResidentApplicationRuntime, type InstalledBundle } from './host-upgrade.js';
 import { managedApplicationCommand } from './managed-rollout.js';
@@ -53,7 +54,15 @@ type Admission = ReleaseAdmission & { project: string; stack: string; release: s
 type StackRead = (action: 'status' | 'check-release' | 'prepare-release', release?: string) =>
   Promise<{ code: number; data: unknown }>;
 
-function stackReader(deployer: RemoteDeployer, target: DeployTarget, bundle: InstalledBundle, owner: StaticAssetOwner): StackRead {
+/** Implementations hold the same machine lease across both inspections, the owner checks and the write. */
+interface AssetHost {
+  inspect(): Promise<InstalledBundle>;
+  confirmRegistration?(): Promise<void>;
+  read(command: string, timeoutMs: number): Promise<{ code: number; stdout: string }>;
+  publish(input: StaticAssetPublication): Promise<StaticAssetReceipt>;
+}
+
+function stackReader(host: AssetHost, bundle: InstalledBundle, owner: StaticAssetOwner): StackRead {
   const managed = bundle.managed, account = managed?.applicationAccount;
   assertResidentApplicationRuntime(bundle.applicationRuntime);
   if (!managed || managed.platform !== 'linux' || !account || !digest(managed.backendArtifact) ||
@@ -67,7 +76,7 @@ function stackReader(deployer: RemoteDeployer, target: DeployTarget, bundle: Ins
       args: [path.join(bundle.root, 'dist/cli/omnitron.js'), '--json', 'stack', action, owner.project, owner.stack,
         ...(release ? [release] : [])],
     });
-    const { code, stdout } = await deployer.readFromNode(target, command, 120_000);
+    const { code, stdout } = await host.read(command, 120_000);
     const reply: unknown = JSON.parse(stdout);
     if (!record(reply) || reply['ok'] !== true || !record(reply['data']))
       throw new AssetRefusal('The installed stack command returned no verified result');
@@ -122,21 +131,17 @@ async function verifiedSource(read: StackRead, owner: StaticAssetOwner, source: 
   throw new AssetRefusal('A unique verified artifact volume is required for ' + source.releaseId);
 }
 
-export async function publishFleetAssets(
+export async function publishVerifiedAssets(
   request: FleetStaticAssetRequest,
-  resolve: (id: string) => Promise<DeployTarget>,
-  deployer: RemoteDeployer,
+  withHost: (run: (host: AssetHost) => Promise<FleetStaticAssetReceipt>) => Promise<FleetStaticAssetReceipt>,
 ): Promise<FleetStaticAssetReceipt> {
   const { nodeId, owner } = request;
-  let stage = 'resolve the registered node';
+  let stage = 'verify the node and acquire the machine deployment lease';
   try {
-    const target = { ...await resolve(nodeId) };
-    if (target.registrationId !== nodeId) throw new AssetRefusal('Fleet registration mismatch');
-    stage = 'acquire the machine deployment lease';
-    return await deployer.underLease(target, 'publish verified immutable assets', async () => {
+    return await withHost(async host => {
       stage = 'verify the installed runtime';
-      const bundle = await deployer.inspectInstalledBundle(target);
-      const read = stackReader(deployer, target, bundle, owner);
+      const bundle = await host.inspect();
+      const read = stackReader(host, bundle, owner);
       stage = 'verify the static asset owner';
       await verifyOwner(read, owner);
       const sources: StaticAssetSource[] = [];
@@ -145,14 +150,12 @@ export async function publishFleetAssets(
         sources.push(await verifiedSource(read, owner, source));
       }
       stage = 'confirm the registered deployment identity';
-      if (!isDeepStrictEqual(target, await resolve(nodeId)) ||
-          !isDeepStrictEqual(bundle, await deployer.inspectInstalledBundle(target)))
-        throw new AssetRefusal('Fleet registration or runtime changed during asset verification');
+      await host.confirmRegistration?.();
+      if (!isDeepStrictEqual(bundle, await host.inspect()))
+        throw new AssetRefusal('Managed runtime changed during asset verification');
       await verifyOwner(read, owner);
       stage = 'confirm publication of immutable assets';
-      // Reuses the held machine lease and the existing native execution fence and pending manifest.
-      const { assetsRoot, manifestSha256, files, bytes, added, reused } =
-        await deployer.carryPreviousBuildForward(target, { owner, sources });
+      const { assetsRoot, manifestSha256, files, bytes, added, reused } = await host.publish({ owner, sources });
       return { nodeId, owner, assetsRoot, manifestSha256, files, bytes, added, reused };
     });
   } catch (error) {
@@ -160,4 +163,24 @@ export async function publishFleetAssets(
     // eslint-disable-next-line preserve-caught-error -- Raw transport errors can carry unmasked SSH and process output across Netron.
     throw Error('Could not ' + stage + '. Publication is unconfirmed. Verify the node before retrying the same inventory.');
   }
+}
+
+export async function publishFleetAssets(
+  request: FleetStaticAssetRequest,
+  resolve: (id: string) => Promise<DeployTarget>,
+  deployer: RemoteDeployer,
+): Promise<FleetStaticAssetReceipt> {
+  return publishVerifiedAssets(request, async run => {
+    const target = { ...await resolve(request.nodeId) };
+    if (target.registrationId !== request.nodeId) throw new AssetRefusal('Fleet registration mismatch');
+    return deployer.underLease(target, 'publish verified immutable assets', () => run({
+      inspect: () => deployer.inspectInstalledBundle(target),
+      read: async (command, timeout) => deployer.readFromNode(target, command, timeout),
+      confirmRegistration: async () => {
+        if (!isDeepStrictEqual(target, await resolve(request.nodeId)))
+          throw new AssetRefusal('Fleet registration changed during asset verification');
+      },
+      publish: input => deployer.carryPreviousBuildForward(target, input),
+    }));
+  });
 }

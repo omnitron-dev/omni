@@ -326,6 +326,33 @@ the distinct URLs `added` or `reused` by this request. A different digest at an
 existing URL blocks publication. If confirmation is lost, verify the registered
 node and repeat the identical request. Keep the receipt with the release review.
 
+#### Publish from the managed Linux host
+
+If the controller predates asset publication, an enrolled Linux administrator
+can run the operation on the host itself. Open the audited terminal from the
+controller with `omnitron node ssh <node>`. On that host, check that the
+installed CLI lists `--local` in `omnitron fleet publish-assets --help`.
+Use the same reviewed JSON file, available locally on that host.
+
+```sh
+omnitron --json fleet publish-assets --local --request assets.json
+```
+
+The Linux CLI needs this command. The running node daemon needs the existing
+stack status, release check and preparation operations with verified volume
+receipts. The controller can keep running its current version. Use the
+administrator's default managed instance with its enrolled application account.
+The host command checks the resident owner and invokes the live backend's CLI
+as that account. No SSH credential or service account selector belongs in the
+request. The SDK equivalent is `publishLocalAssets({ owner, sources })` from
+`@omnitron-dev/omnitron/operations`.
+
+Choose either a node ID or `--local`. Neither mode retries in the other
+location. A local receipt has `nodeId: "local"`. Keep it with the terminal's
+node record. A competing deployment, unresolved execution, unfinished host
+operation or changed owner blocks publication. Resolve the pending operation
+through its normal recovery procedure before trying again.
+
 ### Prepare a remote replacement from its own release source
 
 A controller can keep serving the registered project checkout while an administrator prepares another commit of the same project for one registered remote node. On a credential-free build machine, use the qualified checkout with its build dependencies and the canonical release store. This command evaluates the configuration in release mode and captures bootstrap infrastructure declarations. Its readers have a private home and receive synthetic values for symbolic stack bindings.

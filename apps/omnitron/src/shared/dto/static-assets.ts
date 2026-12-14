@@ -20,5 +20,6 @@ export type FleetStaticAssetSource = {
   artifactSha256: string;
   files: Record<string, string>;
 };
-export type FleetStaticAssetRequest = { nodeId: string; owner: StaticAssetOwner; sources: FleetStaticAssetSource[] };
+export type LocalStaticAssetRequest = { owner: StaticAssetOwner; sources: FleetStaticAssetSource[] };
+export type FleetStaticAssetRequest = LocalStaticAssetRequest & { nodeId: string };
 export type FleetStaticAssetReceipt = StaticAssetReceipt & Pick<FleetStaticAssetRequest, 'nodeId' | 'owner'>;

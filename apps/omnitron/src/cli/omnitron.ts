@@ -1115,12 +1115,13 @@ remote
 
 const fleet = program.command('fleet').description('Fleet-wide operations across remote servers');
 
-fleet.command('publish-assets <node-id>')
-  .description('Retain immutable public assets from prepared releases on a registered node')
+fleet.command('publish-assets [node-id]')
+  .description('Retain immutable public assets on one Fleet node or on this managed Linux host')
+  .option('--local', 'Run on the enrolled Linux host as its administrator, without a Fleet node ID')
   .requiredOption('--request <file>', 'Local JSON file with owner, release pins and complete assets inventories')
-  .structuredAction(async (nodeId: string, options: { request: string }) => {
+  .structuredAction(async (nodeId: string | undefined, options: { request: string; local?: boolean }) => {
     const { fleetPublishAssetsCommand } = await import('../commands/fleet-static-assets.js');
-    await fleetPublishAssetsCommand(nodeId, options.request);
+    await fleetPublishAssetsCommand(nodeId, options.request, options.local);
   });
 
 const rollout = fleet.command('rollout').description('Distribute and activate managed backends across registered servers');

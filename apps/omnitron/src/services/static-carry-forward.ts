@@ -205,6 +205,16 @@ export function immutableAssetsRoot(owner: StaticAssetOwner): string {
   return `${ASSET_STORAGE}/${owner.project}/${owner.stack}/${owner.app}/public`;
 }
 
+/** Only report the public receipt after accounting for each distinct requested URL. */
+export function verifiedAssetReceipt(input: StaticAssetPublication, output: string): StaticAssetReceipt {
+  const { assetsRoot, manifestSha256, files, added, reused, bytes } = JSON.parse(output) as StaticAssetReceipt;
+  const requested = new Set(input.sources.flatMap(source => Object.keys(source.files))).size;
+  if (assetsRoot !== immutableAssetsRoot(input.owner) || typeof manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(manifestSha256) ||
+      ![files, added, reused, bytes].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      files < requested || added + reused !== requested) throw Error('Invalid immutable asset publication receipt');
+  return { assetsRoot, manifestSha256, files, added, reused, bytes };
+}
+
 /** Self-contained destination program. Every writer MUST hold the native exclusive execution fence. */
 function immutableAssetProgram(input: StaticAssetPublication, storage: string, replaying = false): StaticAssetReceipt {
   // This function is serialized and executed as CommonJS on the destination host.

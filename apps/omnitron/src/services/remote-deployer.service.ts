@@ -2374,8 +2374,8 @@ export class RemoteDeployer {
   async carryPreviousBuildForward(target: DeployTarget, root: string, fresh: string): Promise<void>;
   async carryPreviousBuildForward(target: DeployTarget, input: string | StaticAssetPublication, fresh?: string): Promise<void | StaticAssetReceipt> {
     if (typeof input !== 'string') {
-      const { immutableAssetsRoot, immutableAssetsScript } = await import('./static-carry-forward.js');
-      const expectedRoot = immutableAssetsRoot(input.owner);
+      const { immutableAssetsRoot, immutableAssetsScript, verifiedAssetReceipt } = await import('./static-carry-forward.js');
+      immutableAssetsRoot(input.owner);
       // The native execution fence serializes every publisher, including reentrant calls.
       return this.underLease(target, 'retain immutable public assets', async () => {
         await this.assertNoPendingHostOperations(target);
@@ -2390,14 +2390,7 @@ export class RemoteDeployer {
           await fs.writeFile(local, JSON.stringify(input), { mode: 0o600, flag: 'wx' });
           await this.uploadToNode(target, local, remote);
           const output = await this.sshExec(target, immutableAssetsScript(remote), 300_000);
-          const { assetsRoot, manifestSha256, files, added, reused, bytes } = JSON.parse(output) as StaticAssetReceipt;
-          const requested = new Set(input.sources.flatMap(source => Object.keys(source.files))).size;
-          if (assetsRoot !== expectedRoot || typeof manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(manifestSha256) ||
-              ![files, added, reused, bytes].every((n) => Number.isSafeInteger(n) && n >= 0) ||
-              files < requested || added + reused !== requested) {
-            throw new Error('Invalid immutable asset publication receipt');
-          }
-          const receipt = { assetsRoot, manifestSha256, files, added, reused, bytes };
+          const receipt = verifiedAssetReceipt(input, output);
           this.logger.info({ host: target.host, owner: input.owner, ...receipt }, 'Immutable public asset bytes retained');
           return receipt;
         } finally {

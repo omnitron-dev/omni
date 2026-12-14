@@ -164,20 +164,35 @@ function command(program, args, cwd, capture = false, signal) {
 }
 
 const inspectionPnpmOptions = ['--config.pmOnFail=ignore', '--config.ignore-pnpmfile=true', '--config.offline=true'];
-async function inspectionPnpmVersion(root, signal) {
+async function inspectionPnpm(root, signal, allowAlternate = true) {
   // Even `pnpm list` can bootstrap package-manager metadata. Use pnpm's
   // externally managed mode only after checking the selected executable against
   // the project's pin. Never download a package manager during SDK inspection.
-  const version = await command('pnpm', [...inspectionPnpmOptions, '--version'], root, true, signal);
+  const query = program => command(program, [...inspectionPnpmOptions, '--version'], root, true, signal);
+  const version = await query('pnpm');
   const { pm, warnings } = getWantedPackageManager(await readJson(path.join(root, 'package.json')));
-  if (warnings.length || pm && (pm.name !== 'pnpm' || pm.version !== version))
-    throw Error('Read-only SDK inspection requires the installed pnpm to match an exact project package-manager pin; ' +
-      `selected pnpm ${version}, requested ${pm?.name ?? 'unknown'}@${pm?.version ?? 'unknown'}`);
-  return version;
+  if (!warnings.length && (!pm || pm.name === 'pnpm' && pm.version === version)) return { program: 'pnpm', version };
+  // A second running workspace can pin a different pnpm. Only use an
+  // operator-supplied executable for inspection, never a workspace shim,
+  // package-manager bootstrap, or a version chosen by the inspected project.
+  const alternate = process.env.OMNITRON_SDK_INSPECTION_PNPM;
+  if (allowAlternate && !warnings.length && pm?.name === 'pnpm' && alternate) {
+    if (!path.isAbsolute(alternate)) throw Error('OMNITRON_SDK_INSPECTION_PNPM must be an absolute executable path');
+    const program = await fs.realpath(alternate);
+    if (inside(root, program)) throw Error('The inspection pnpm must be outside the inspected workspace');
+    const installed = await query(program);
+    if (installed === pm.version) return { program, version: installed };
+  }
+  throw Error('Read-only SDK inspection requires the installed pnpm to match an exact project package-manager pin; ' +
+    `selected pnpm ${version}, requested ${pm?.name ?? 'unknown'}@${pm?.version ?? 'unknown'}`);
+}
+async function inspectionPnpmVersion(root, signal) {
+  // Recovery and reuse bind the writer's actual pnpm for both workspaces.
+  return (await inspectionPnpm(root, signal, false)).version;
 }
 async function readOnlyPnpm(root, args, signal, capture = true) {
-  await inspectionPnpmVersion(root, signal);
-  return command('pnpm', [...inspectionPnpmOptions, ...args], root, capture, signal);
+  const { program } = await inspectionPnpm(root, signal);
+  return command(program, [...inspectionPnpmOptions, ...args], root, capture, signal);
 }
 
 async function inventory(root) {
@@ -482,22 +497,24 @@ async function installedWorkspacePackage(root, importer, name) {
   throw Error('Workspace dependency ' + name + ' is not installed for ' + importer);
 }
 
-async function verifyLinks(root, profile, importers, baseline) {
+async function verifyLinks(root, profile, importers, baseline, { runningPeer = false } = {}) {
   importers ??= await inventory(root);
   const locked = profile ? null : baseline ?? await distributionBaseline(root, await distributionLock(root), importers);
   const installed = profile ? null : await registryInstallation(root);
   const moduleRoots = new Set();
-  if (locked?.vendored) {
+  if (runningPeer || locked?.vendored) {
+    if (runningPeer && !inside(root, installed.store))
+      throw Error('The virtual store is outside the verified workspace');
     moduleRoots.add(installed.nodeLinker === 'hoisted' ? installed.modules : installed.store);
     const frameworkRows = entries => Object.fromEntries(Object.entries(entries ?? {}).filter(([name]) => name.startsWith(scope)));
     for (const section of ['packages', 'snapshots']) {
       if (!isDeepStrictEqual(frameworkRows(installed.lock[section]), frameworkRows(locked.graph[section])))
-        throw Error('pnpm installed framework ' + section + ' differ from the committed vendored lock');
+        throw Error('pnpm installed framework ' + section + ' differ from the committed ' + locked.mode + ' lock');
     }
   }
   let verified = 0;
   for (const { directory, manifest } of importers.values()) {
-    if (locked?.vendored && installed.nodeLinker === 'hoisted') {
+    if ((runningPeer || locked?.vendored) && installed.nodeLinker === 'hoisted') {
       const modules = path.join(directory, 'node_modules');
       if (await fs.lstat(modules).catch(error => { if (error.code !== 'ENOENT') throw error; }))
         moduleRoots.add(await physicalInstallationDirectory(modules));
@@ -547,6 +564,15 @@ async function verifyLinks(root, profile, importers, baseline) {
     }
   }
   if (locked?.vendored) await locked.vendored.verifyInstallation([...importers.values()], [...moduleRoots], locked.graph);
+  else if (runningPeer) {
+    const { isolatedFrameworkPackages } = await import('../dist/release/vendored-sdk.js');
+    const packages = await isolatedFrameworkPackages(root, [...importers.values()], [...moduleRoots], locked.graph);
+    for (const { metadata: { name, version } } of packages) {
+      const entry = locked.graph.packages[name + '@' + version];
+      if (entry?.resolution?.type || !/^sha512-[A-Za-z0-9+/]{85}[AQgw]==$/.test(entry?.resolution?.integrity ?? ''))
+        throw Error('Running framework dependency lacks a locked registry archive: ' + name);
+    }
+  }
   if (locked) await verifyDistributionInputs(root, locked);
   return verified;
 }
@@ -846,7 +872,7 @@ async function requireStopped(root, stack) {
 
 // A configuration below the project may inherit its frozen installation.
 // Never infer that from the absence of an active development profile alone.
-async function verifyVendoredConsumer(base, configurations, running) {
+async function verifyDistributionConsumer(base, configurations, running) {
   for (const stack of running) {
     const scope = stack.runtimeScope?.project;
     const matches = configurations.filter(item => item.runtimeProject === scope);
@@ -863,11 +889,16 @@ async function verifyVendoredConsumer(base, configurations, running) {
       }
     }
   }
-  const sdk = await inspectSdk(base);
-  if (sdk.mode !== 'vendored' || !sdk.projectCommit || !sdk.verifiedImports)
+  const revision = await checkoutRevision(base);
+  const distribution = await distributionLock(base);
+  if (typeof revision !== 'string' || !distribution ||
+      await committedSdkFile(base, revision, 'pnpm-lock.yaml') !== distribution)
+    throw Error('A running consumer must use its committed SDK lock');
+  const sdk = await inspectSdkBindings(base, undefined, { runningPeer: true });
+  if (!['vendored', 'registry'].includes(sdk.mode) || !sdk.verifiedImports)
     throw Error('No verified project SDK archives');
-  if (!inside(base, (await registryInstallation(base)).store))
-    throw Error('The virtual store is outside the verified workspace');
+  if (await checkoutRevision(base) !== revision || await distributionLock(base) !== distribution)
+    throw Error('The running consumer revision or lock changed during verification');
 }
 
 async function verifyRunningConsumers(root, source, preview = false) {
@@ -895,7 +926,7 @@ async function verifyRunningConsumers(root, source, preview = false) {
         else needsProof = true;
       }
       if (needsProof) {
-        try { await verifyVendoredConsumer(base, configurations, running); }
+        try { await verifyDistributionConsumer(base, configurations, running); }
         catch (error) {
           throw Error('Cannot prove SDK isolation for running project ' + project.name + ': ' + error.message, { cause: error });
         }
@@ -1799,6 +1830,10 @@ async function inspectBuild(active, stack) {
 }
 
 export async function inspectSdk(projectDirectory = process.cwd(), stack) {
+  return inspectSdkBindings(projectDirectory, stack);
+}
+
+async function inspectSdkBindings(projectDirectory, stack, options) {
   const root = await fs.realpath(projectDirectory);
   await assertSourceAvailable(root);
   const dir = statePath(root);
@@ -1815,7 +1850,7 @@ export async function inspectSdk(projectDirectory = process.cwd(), stack) {
     if (stack) throw Error('Inspecting application refresh requires a local development SDK');
     const consumers = await inventory(root);
     const baseline = await distributionBaseline(root, distribution, consumers);
-    return { mode: baseline.mode, verifiedImports: await verifyLinks(root, null, consumers, baseline),
+    return { mode: baseline.mode, verifiedImports: await verifyLinks(root, null, consumers, baseline, options),
       ...(baseline.vendored && { projectCommit: baseline.vendored.projectCommit, frameworkCommit: baseline.vendored.frameworkCommit }),
       ...(transition && { transition }) };
   }

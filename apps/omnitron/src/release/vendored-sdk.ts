@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { readFrameworkLayout, type VendoredPackage } from './layout.js';
 import { verifyCommittedArchive } from './vendored-framework.js';
-import { inspectFrameworkContents, verifyFrameworkPackageFiles } from './registry-framework.js';
+import { bundledDependencyNames, inspectFrameworkContents, verifyFrameworkPackageFiles } from './registry-framework.js';
 import { installedGraph, requiresInstalledDependency, type InstalledPackage } from './installed-graph.js';
 import { resolveInstalledDependency } from './package-resolution.js';
 
@@ -48,11 +48,16 @@ function verifySnapshotBindings(graph: InstalledPackage[], roots: { directory: s
     const pkg = lock.packages[locator], prefix = node.metadata.name + '@';
     if (!pkg || !snapshot || !(locator.startsWith(prefix) || pkg.name === node.metadata.name) ||
         (pkg.version ?? locator.slice(prefix.length)) !== node.metadata.version)
-      throw Error('Installed dependency differs from its committed snapshot: ' + name + ' → ' + ref);
+      throw Error(`Installed dependency differs from its committed snapshot: ${name} → ${ref} (found ${node.metadata.name}@${node.metadata.version})`);
+    const bundled = node.metadata.name.startsWith('@omnitron-dev/') ? bundledDependencyNames(node.metadata) : [];
     for (const [dependency, target] of node.dependencies) {
       const next = snapshot.optionalDependencies?.[dependency] ?? snapshot.dependencies?.[dependency];
-      // Bundled files have their own archive proof. Optional peers can be
-      // present through hoisting even when pnpm did not lock a binding here.
+      // pnpm may record an independent graph for a package shipped inside
+      // the SDK. Never use that graph for the archive's private copy.
+      // installedGraph still follows every physical edge, including bundles.
+      if (bundled.includes(dependency) && !dependency.startsWith('@omnitron-dev/') &&
+          graph[target]!.root === path.join(node.root, 'node_modules', dependency) &&
+          graph[target]!.metadata.name === dependency) continue;
       if (next !== undefined) visit(target, dependency, next);
     }
   }
@@ -105,39 +110,50 @@ export async function inspectVendoredSdk(root: string, distribution: string, pro
       for (const pkg of layout.packages) await verifyWorkingArchive(root, pkg, sizes.get(pkg.name)!);
     },
     async verifyInstallation(importers: SdkImporter[], allowedModules: string[], lock: SdkLock) {
-      const workspaces = new Set(importers.map(importer => importer.directory)), roots = new Set<string>();
-      const bindings: { directory: string; name: string; ref: string }[] = [];
-      for (const { directory, manifest } of importers) {
-        const importer = lock.importers[path.relative(root, directory).split(path.sep).join('/') || '.']!;
-        const locked = { ...importer.dependencies, ...importer.optionalDependencies, ...importer.devDependencies };
-        const declared = { ...manifest.dependencies, ...manifest.optionalDependencies, ...manifest.peerDependencies, ...manifest.devDependencies };
-        for (const name of Object.keys(declared)) {
-          const location = await resolveInstalledDependency(directory, name);
-          if (!location) {
-            if (requiresInstalledDependency(manifest, name)) throw Error('Missing installed dependency: ' + directory + ' → ' + name);
-            continue;
-          }
-          const real = await fs.realpath(location);
-          if (workspaces.has(real)) continue;
-          roots.add(real);
-          if (locked[name]) bindings.push({ directory: real, name, ref: locked[name].version });
-        }
-      }
-      const graph = await installedGraph([...roots], undefined, [root, ...allowedModules]);
-      verifySnapshotBindings(graph, bindings, lock);
-      for (const node of graph) {
-        for (const [name, target] of node.dependencies) {
-          if (name.startsWith('@omnitron-dev/') && graph[target]!.metadata.name !== name)
-            throw Error('Installed dependency resolves to a different framework package: ' + name);
-        }
+      for (const node of await isolatedFrameworkPackages(root, importers, allowedModules, lock)) {
         const name = node.metadata.name;
-        if (!name.startsWith('@omnitron-dev/')) continue;
-        if (!allowedModules.some(base => node.root.startsWith(base + path.sep)))
-          throw Error('Installed framework dependency escapes the pnpm installation: ' + name);
         const evidence = verified.get(name);
         if (!evidence) throw Error('Installed framework package is absent from the committed SDK lock: ' + name);
         await verifyFrameworkPackageFiles(evidence, node.root);
       }
     },
   };
+}
+
+/** Shared installation proof for running consumers. Registry isolation checks
+ * physical resolution and locked identities. Vendored SDKs also verify bytes. */
+export async function isolatedFrameworkPackages(root: string, importers: SdkImporter[], allowedModules: string[], lock: SdkLock) {
+  const workspaces = new Set(importers.map(importer => importer.directory)), roots = new Set<string>();
+  const bindings: { directory: string; name: string; ref: string }[] = [];
+  for (const { directory, manifest } of importers) {
+    const importer = lock.importers[path.relative(root, directory).split(path.sep).join('/') || '.']!;
+    const locked = { ...importer.dependencies, ...importer.optionalDependencies, ...importer.devDependencies };
+    const declared = { ...manifest.dependencies, ...manifest.optionalDependencies, ...manifest.peerDependencies, ...manifest.devDependencies };
+    for (const name of Object.keys(declared)) {
+      const location = await resolveInstalledDependency(directory, name);
+      if (!location) {
+        if (requiresInstalledDependency(manifest, name)) throw Error('Missing installed dependency: ' + directory + ' → ' + name);
+        continue;
+      }
+      const real = await fs.realpath(location);
+      if (workspaces.has(real)) continue;
+      roots.add(real);
+      if (locked[name]) bindings.push({ directory: real, name, ref: locked[name].version });
+    }
+  }
+  const graph = await installedGraph([...roots], undefined, [root, ...allowedModules]);
+  verifySnapshotBindings(graph, bindings, lock);
+  const framework: InstalledPackage[] = [];
+  for (const node of graph) {
+    for (const [name, target] of node.dependencies) {
+      if (name.startsWith('@omnitron-dev/') && graph[target]!.metadata.name !== name)
+        throw Error('Installed dependency resolves to a different framework package: ' + name);
+    }
+    const name = node.metadata.name;
+    if (!name.startsWith('@omnitron-dev/')) continue;
+    if (!allowedModules.some(base => node.root.startsWith(base + path.sep)))
+      throw Error('Installed framework dependency escapes the pnpm installation: ' + name);
+    framework.push(node);
+  }
+  return framework;
 }

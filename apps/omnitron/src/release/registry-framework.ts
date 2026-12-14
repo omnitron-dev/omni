@@ -64,6 +64,19 @@ function archiveManifest(bytes: Buffer | undefined, label: string): PackageManif
   return value;
 }
 
+export function bundledDependencyNames(metadata: PackageManifest): string[] {
+  const declaration = metadata.bundledDependencies ?? metadata.bundleDependencies ?? [];
+  if (metadata.bundledDependencies !== undefined && metadata.bundleDependencies !== undefined)
+    throw Error('Use only one bundled dependency declaration');
+  const declared = declaration === true ? Object.keys({ ...metadata.dependencies, ...metadata.optionalDependencies })
+    : declaration === false ? [] : declaration;
+  if (!Array.isArray(declared) || new Set(declared).size !== declared.length || declared.some(name =>
+    typeof name !== 'string' || !packageName(name) ||
+    !Object.hasOwn({ ...metadata.dependencies, ...metadata.optionalDependencies }, name)))
+    throw Error('Invalid bundled dependency declaration');
+  return declared;
+}
+
 /** Bind each included package to a declared edge, retaining npm's hoisted or
  * nested resolution. The same edges can later point into a portable closure. */
 function archiveNodes(files: Map<string, FileEvidence>, records: Map<string, Buffer>, metadata: PackageManifest): Map<string, ArchiveNode> {
@@ -84,15 +97,7 @@ function archiveNodes(files: Map<string, FileEvidence>, records: Map<string, Buf
     // archive evidence intact for comparisons between independent builds.
     nodes.get(directory)!.files.set(file, { ...evidence });
   }
-  const declaration = metadata.bundledDependencies ?? metadata.bundleDependencies ?? [];
-  if (metadata.bundledDependencies !== undefined && metadata.bundleDependencies !== undefined)
-    throw Error('Use only one bundled dependency declaration');
-  const declared = declaration === true ? Object.keys({ ...metadata.dependencies, ...metadata.optionalDependencies })
-    : declaration === false ? [] : declaration;
-  if (!Array.isArray(declared) || new Set(declared).size !== declared.length || declared.some(name =>
-    typeof name !== 'string' || !packageName(name) ||
-    !Object.hasOwn({ ...metadata.dependencies, ...metadata.optionalDependencies }, name)))
-    throw Error('Invalid bundled dependency declaration');
+  const declared = bundledDependencyNames(metadata);
   const resolve = (directory: string, name: string): string | undefined => {
     let current = directory || '.';
     while (true) {

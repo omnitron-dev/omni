@@ -7,6 +7,7 @@ import { create } from 'tar';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { installedGraph, materializeGraph } from '../../src/release/installed-graph.js';
 import { inspectFrameworkArchive, verifiedFramework } from '../../src/release/registry-framework.js';
+import { isolatedFrameworkPackages } from '../../src/release/vendored-sdk.js';
 
 const name = '@omnitron-dev/kb', version = '0.3.1', commit = 'ab'.repeat(20);
 let root: string, directory: string;
@@ -28,6 +29,39 @@ beforeEach(async () => {
   }
 });
 afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }); });
+
+it('distinguishes a bundled dependency from the independent lock graph without trusting redirected files', async () => {
+  const base = await fs.realpath(root);
+  const modules = path.join(base, 'node_modules');
+  const pkg = path.join(modules, name);
+  await fs.mkdir(path.dirname(pkg), { recursive: true });
+  await fs.rename(directory, pkg);
+  const importer = { directory: base, manifest: { dependencies: { [name]: version } } };
+  const key = name + '@' + version;
+  const lock = {
+    importers: { '.': { dependencies: { [name]: { version } } } },
+    packages: { [key]: {}, 'parser@1.0.0': {}, 'matcher@2.0.0': {} },
+    snapshots: {
+      [key]: { dependencies: { parser: '1.0.0' } },
+      'parser@1.0.0': { dependencies: { matcher: '2.0.0' } },
+      'matcher@2.0.0': {},
+    },
+  };
+  const check = () => isolatedFrameworkPackages(base, [importer], [modules], lock);
+  await expect(check()).resolves.toMatchObject([{ root: pkg }]);
+  const manifest = path.join(pkg, 'package.json');
+  const original = await fs.readFile(manifest, 'utf8');
+  await fs.writeFile(manifest, JSON.stringify({ name, version, dependencies: { parser: '1.0.0' } }));
+  await expect(check()).rejects.toThrow(/matcher → 2.0.0/);
+  await fs.writeFile(manifest, original);
+  const nested = path.join(pkg, 'node_modules/parser/node_modules/matcher');
+  const external = await fs.mkdtemp(path.join(os.tmpdir(), 'redirected-matcher-'));
+  try {
+    await fs.rename(nested, path.join(external, 'matcher'));
+    await fs.symlink(path.join(external, 'matcher'), nested, 'dir');
+    await expect(check()).rejects.toThrow('escapes the frozen checkouts');
+  } finally { await fs.rm(external, { recursive: true, force: true }); }
+});
 
 async function evidence() {
   const file = path.join(root, 'archive.tgz');

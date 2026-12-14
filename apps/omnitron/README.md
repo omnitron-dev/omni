@@ -670,6 +670,10 @@ use the ordinary bare-metal plan.
 
 Administrators can inspect a prepared set of public Bitcoin Core and Monero units on a registered node while the services remain inactive. The inspection records the service identities, unit hashes and canonical config path occupancy. [Passive host binding inspection](../../.xec/host-bindings/README.md)
 
+## Repeated application failures
+
+For a classic development server that requires an operator to repair its inputs, set `restartPolicy: { afterExhaustion: 'manual' }` on that application. The initial restart attempts still use the configured window and backoff. Once they run out, the owner reports the crash and leaves the application available for inspection and an explicit start. The default `'retry'` policy opens another window after ten minutes. This setting also applies to application launch failures. A running bootstrap application's internal processes keep their own supervision policy.
+
 ## Source SDK development
 
 Use a complete Omni checkout with its ordinary frozen installation. From a consumer project:
@@ -702,7 +706,9 @@ omnitron sdk dev /path/to/omni --project-dir /path/to/project --no-watch --reuse
 
 For a stopped stack, append `--stack dev --start-stopped --review "$launchDigest"` using its separate working-tree start review. The CLI rechecks SDK reuse under both workspace locks and again immediately before recording the start request. If the project, installation or build proof has changed, the command exits before taking a snapshot, installing, rebuilding or asking the owner to start. The `--reuse-only` option requires `--no-watch` and is exclusive with `--prepared`.
 
-When `snapshotRequired` is true and an owner is available, `--check` also inspects other running local source stacks. A peer can keep serving from its committed SDK archives if the installed packages and lock verify, the virtual store belongs to the project, and each running configuration resolves unambiguously to that installation. Shared paths, shadowing dependency roots and unknown bindings block selection. The writer repeats these checks and still requires the target source applications to be stopped.
+When `snapshotRequired` is true and an owner is available, `--check` also inspects other running local source stacks. A peer can keep serving from vendored or registry archives when its working lock matches Git, the pnpm receipts and resolved dependency graph agree, and its virtual store belongs to the project. Each running configuration must resolve unambiguously to that installation. Omnitron follows nested dependencies, including the private copies shipped in SDK archives. Shared paths, shadowing dependency roots and unknown bindings block selection. The writer repeats these checks and still requires the target source applications to be stopped.
+
+If a running peer pins another pnpm version, set `OMNITRON_SDK_INSPECTION_PNPM` to the absolute path of its installed executable outside the workspace. Inspection checks the version before using it offline. The target workspace and SDK checkout still need their pinned pnpm on the writer's path.
 
 Prepare the development selection while its applications are serving. Use the same mounted development cache for preparation and selection.
 

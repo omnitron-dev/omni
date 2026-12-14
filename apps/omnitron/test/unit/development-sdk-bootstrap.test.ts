@@ -345,10 +345,17 @@ async function installVendored(nodeLinker: string) {
     'commit', '-qm', 'Pin SDK archives'], { cwd: consumer });
 }
 
-it('proves a running peer inherits verified archives and rejects ambiguous, shadowed or changed bindings', async () => {
+it.each(['vendored', 'registry'])('proves a running peer inherits verified %s archives and rejects redirected bindings', async mode => {
   const peer = consumer;
   const manifest = await json(path.join(peer, 'package.json'));
-  await installVendored('isolated');
+  if (mode === 'vendored') await installVendored('isolated');
+  else {
+    await installRegistry();
+    await exec('git', ['init', '-q'], { cwd: peer });
+    await exec('git', ['add', '.'], { cwd: peer });
+    await exec('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '-qm', 'Pin registry distribution'], { cwd: peer });
+  }
   consumer = path.join(root, 'target');
   await workspace(consumer);
   await write(path.join(consumer, 'package.json'), { ...manifest, name: 'target' });
@@ -374,7 +381,9 @@ it('proves a running peer inherits verified archives and rejects ambiguous, shad
   vi.stubEnv('OMNITRON_SOCKET', path.join(root, 'fixture.sock'));
   const check = () => inspectDevelopmentSdkSelection(consumer, source);
   try {
+    const before = await filesystemSnapshot(peer);
     await expect(check()).resolves.toMatchObject({ action: 'rebind', snapshotRequired: true });
+    expect(await filesystemSnapshot(peer)).toEqual(before);
     await expect(select(source)).rejects.toThrow('Stop target/dev');
     configurations.push({ path: peer, runtimeProject: 'peer-local' });
     await expect(check()).rejects.toThrow('ambiguous running configuration');
@@ -386,8 +395,21 @@ it('proves a running peer inherits verified archives and rejects ambiguous, shad
     configurations.push({ path: source, runtimeProject: 'shared' });
     await expect(check()).rejects.toThrow('before changing shared SDK outputs');
     configurations.pop();
-    await fs.appendFile(path.join(peer, 'vendor/lumen-ast.tgz'), 'drift');
-    await expect(check()).rejects.toThrow(/Cannot prove SDK isolation.*working SDK archive/);
+    if (mode === 'vendored') {
+      await fs.appendFile(path.join(peer, 'vendor/lumen-ast.tgz'), 'drift');
+      await expect(check()).rejects.toThrow(/Cannot prove SDK isolation.*working SDK archive/);
+    } else {
+      const lock = path.join(peer, 'pnpm-lock.yaml');
+      const original = await fs.readFile(lock);
+      await fs.appendFile(lock, '\n# Uncommitted\n');
+      await expect(check()).rejects.toThrow(/Cannot prove SDK isolation.*committed SDK lock/);
+      await fs.writeFile(lock, original);
+      const direct = await fs.realpath(path.join(peer, 'node_modules/@omnitron-dev/lumen'));
+      const indirect = path.join(path.dirname(direct), 'lumen-ast');
+      await fs.unlink(indirect);
+      await fs.symlink(path.join(source, 'packages/lumen-ast'), indirect);
+      await expect(check()).rejects.toThrow(/Cannot prove SDK isolation.*escapes the frozen checkouts/);
+    }
     expect(await exists(active())).toBe(false);
   } finally { vi.doUnmock('@omnitron-dev/omnitron/operations'); }
 }, 120_000);
@@ -612,8 +634,39 @@ it('refuses a different package-manager pin without bootstrapping or changing fi
   await write(file, manifest);
   const before = await filesystemSnapshot(root);
   await expect(inspectSdk(consumer)).rejects.toThrow(/installed pnpm to match an exact project package-manager pin/);
+  vi.stubEnv('OMNITRON_SDK_INSPECTION_PNPM', './pnpm');
+  await expect(inspectSdk(consumer)).rejects.toThrow(/absolute executable path/);
+  vi.stubEnv('OMNITRON_SDK_INSPECTION_PNPM', file);
+  await expect(inspectSdk(consumer)).rejects.toThrow(/outside the inspected workspace/);
+  vi.stubEnv('OMNITRON_SDK_INSPECTION_PNPM', process.execPath);
+  await expect(inspectSdk(consumer)).rejects.toThrow();
   expect(await filesystemSnapshot(root)).toEqual(before);
 }, 45_000);
+
+it('uses the verified second pnpm for all read-only commands including the scratch lock check', async () => {
+  await installOverriddenRegistry();
+  const before = await filesystemSnapshot(root);
+  const alternate = await fs.realpath(process.execPath);
+  vi.stubEnv('OMNITRON_SDK_INSPECTION_PNPM', alternate);
+  const spawn = childProcess.spawn;
+  const commands = new Set<string>();
+  const spy = vi.spyOn(childProcess, 'spawn').mockImplementation((program, args, options) => {
+    if (program === 'pnpm' && Array.isArray(args) && args.includes('--version')) return spawn(alternate, ['--version'], options);
+    if (program === alternate && Array.isArray(args) && args.includes('--config.pmOnFail=ignore')) {
+      expect(args).toContain('--config.offline=true');
+      expect(args).toContain('--config.ignore-pnpmfile=true');
+      for (const name of ['list', 'config', 'install']) if (args.includes(name)) commands.add(name);
+      return spawn('pnpm', args, options);
+    }
+    return spawn(program, args, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    await expect(inspectSdk(consumer)).resolves.toMatchObject({ mode: 'registry', verifiedImports: 1 });
+    expect(commands).toEqual(new Set(['list', 'config', 'install']));
+  } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  expect(await filesystemSnapshot(root)).toEqual(before);
+}, 60_000);
 
 it('refuses pnpm without the read-only frozen-store capability without retrying an install', async () => {
   await installOverriddenRegistry();

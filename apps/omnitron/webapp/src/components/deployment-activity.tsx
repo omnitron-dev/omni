@@ -26,6 +26,7 @@ type Activity = {
   project: string; stack: string; nodeLabel?: string; releaseId?: string;
   build?: BuildRecord; producer?: PipelineRunSummary; rehearsal?: PipelineRunSummary;
   onDeploy?: () => void;
+  issuerAction?: ReactNode;
   transfer?: NodeFileTransfer; preparation?: Preparation; operation?: Checkpoint;
   confirmation?: IStackInfo['launchConfirmation']; runtime?: IStackInfo; runtimeUnavailable?: boolean;
   progress?: readonly DeployProgressRecord[]; observationError?: string;
@@ -116,7 +117,7 @@ export function DeploymentActivity(props: Activity) {
   return <ActivityPanel key={JSON.stringify(key)} {...props} />;
 }
 
-function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, rehearsal, onDeploy,
+function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, rehearsal, onDeploy, issuerAction,
   transfer, preparation, operation, confirmation, runtime, runtimeUnavailable, progress = [], observationError }: Activity) {
   const { can } = useAccess();
   const [inspected, inspect] = useState<string | null>(null);
@@ -230,6 +231,7 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
       {!!currentApps.length && <Typography variant="caption" color="text.secondary">Observed {formatDate(runtime!.health!.observedAt!)}</Typography>}
       {confirmation && <Typography variant="caption" color="text.secondary">{live ? 'Observed ' + formatDate(runtime!.health!.observedAt!)
         : 'Last confirmed ' + formatDate(confirmation.confirmedAt)}</Typography>}
+      {issuerAction}
     </Stack>
     {warning && <StackStartNotice stack={warning} title={warning.title} />}
     {releaseId && <Typography variant="body2" sx={{ fontFamily: 'monospace', color: 'text.secondary' }}>{releaseId}</Typography>}

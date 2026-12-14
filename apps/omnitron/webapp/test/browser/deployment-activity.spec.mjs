@@ -6,6 +6,114 @@ const stack = { name: 'dev', type: 'remote', status: 'running', apps: [], nodes:
 const at = '2026-08-04T12:24:00Z';
 const path = '/projects/example/deployments?stack=dev';
 
+test('retains a preview across preflight failures on the Releases page', async ({ page, url }) => {
+  let offline = false;
+  const reviewed = '4'.repeat(40), builds = [];
+  await stubInventory(page, {
+    'OmnitronRelease.preflight': () => offline ? Error('Temporary outage') : { canBuild: true, testSelection: 1, testPreview: 1 },
+    'OmnitronRelease.list': { releases: [] }, 'OmnitronRelease.builds': [],
+    'OmnitronRelease.previewTests': { projectCommit: reviewed, workspace: 'apps', shallow: false, stackPolicy: 'declared',
+      testPlan: { mode: 'none', selected: ['compile'], omitted: ['unit:site'] } },
+    'OmnitronRelease.build': input => {
+      builds.push(input);
+      return { buildId: 'pinned', request: input, state: 'queued', startedAt: at, phase: 'Waiting', history: [], gates: [], percent: 0 };
+    },
+  });
+  await page.clock.install();
+  await page.goto(url + '/projects/example/releases?stack=dev');
+  await page.getByRole('button', { name: 'Build', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('combobox', { name: 'Application tests' }).click();
+  await page.getByRole('option', { name: 'Required checks only' }).click();
+  await dialog.getByRole('button', { name: 'Preview tests' }).click();
+  await expect(dialog.getByText(reviewed)).toBeVisible();
+  offline = true;
+  await page.clock.fastForward(21000);
+  await expect(dialog).toContainText('Temporary outage');
+  await expect(dialog.getByRole('button', { name: 'Build', exact: true })).toBeDisabled();
+  offline = false;
+  await dialog.getByRole('button', { name: 'Retry checks' }).click();
+  await expect(dialog.getByText(reviewed)).toBeVisible();
+  await dialog.getByRole('button', { name: 'Build', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(builds).toEqual([{ project: 'example', forStack: 'dev', projectCommit: reviewed, tests: 'none' }]);
+});
+
+for (const role of ['operator', 'admin']) test('keeps issuer preparation separate from deployment for ' + role, async ({ page, url }) => {
+  const runId = '13ef0e1d-550b-43c5-abc8-46dc287dabcf';
+  await page.clock.install();
+  const scope = { project: 'example', stack: 'dev' };
+  const artifact = { releaseId: release, captureFor: node.nodeId, manifestSha256: 'a'.repeat(64), declarationsSha256: 'b'.repeat(64) };
+  const activity = { ...scope, kind: 'build', nodeId: 'builder', ...artifact, projectCommit: '1'.repeat(40),
+    omniCommit: '2'.repeat(40), testScope: 'f'.repeat(64) };
+  const run = { id: runId, status: 'success', startedAt: at, completedAt: at, activity, triggeredBy: 'builder' };
+  const history = [], changes = [], checks = [];
+  const receipt = { ...scope, protocol: 1, digest: 'e'.repeat(64), nodeId: node.nodeId, release, commit: activity.projectCommit,
+    manifestSha256: artifact.manifestSha256, declarationsSha256: artifact.declarationsSha256,
+    publication: { attemptId: 'attempt', fileTransferId: 'transfer' } };
+  await stubInventory(page, {
+    'OmnitronProject.listStacks': [stack],
+    'OmnitronPipelines.listWorkspace': { definitions: [], runs: [run] },
+    'OmnitronPipelines.getRunStatus': { ...run, steps: [{ name: 'build-release', status: 'success', exitCode: 0, duration: 25, releaseBuild: artifact }] },
+    'OmnitronProject.listRemoteReleasePreparations': () => history,
+    'OmnitronProject.prepareRemoteReleaseSource': input => {
+      changes.push(input);
+      history.push({ ...scope, state: 'prepared', attemptId: 'attempt', release, manifestSha256: artifact.manifestSha256, nodeId: node.nodeId,
+        startedAt: at, finishedAt: at, preparedDigest: receipt.digest, fileTransferId: 'transfer' });
+      return receipt;
+    },
+    'OmnitronProject.checkRelease': input => {
+      checks.push(input);
+      return { ok: true, deployment: { ...scope, release, prepared: receipt.digest, nodeId: node.nodeId, digest: 'c'.repeat(64),
+        stop: { applications: ['api'], containers: ['redis'] }, rollback: { release: 'return' } } };
+    },
+    'OmnitronProject.deployReviewedRelease': input => changes.push(input),
+    'OmnitronProject.startStack': input => changes.push(input),
+  }, 'online', { role });
+  await page.setViewportSize({ width: 360, height: 840 });
+  await page.goto(url + path);
+  const card = page.getByRole('region', { name: 'Deployment activity' });
+  await expect(card).toContainText('Build · Built');
+  const prepare = card.getByRole('button', { name: 'Prepare…' });
+  if (role === 'operator') {
+    await expect(prepare).toHaveCount(0);
+    expect(changes).toEqual([]);
+    return;
+  }
+  await prepare.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText(release);
+  await expect(dialog).toContainText(node.nodeId);
+  await expect(dialog.getByText(activity.projectCommit.slice(0, 12), { exact: true })).toBeVisible();
+  await expect(dialog.getByText(artifact.manifestSha256)).toBeHidden();
+  await dialog.getByText('Build details').click();
+  await expect(dialog.getByText(artifact.manifestSha256)).toBeVisible();
+  await expect(dialog.getByText(artifact.declarationsSha256)).toBeVisible();
+  expect(await dialog.locator('.MuiDialogContent-root').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+  await dialog.getByText('Build details').click();
+  await dialog.getByLabel(/Source directory/).fill('/archive/source');
+  await dialog.getByLabel(/Release store/).fill('/archive/releases');
+  await dialog.getByLabel(/Files transfer/).fill('transfer');
+  expect(await dialog.locator('.MuiDialogContent-root').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+  await dialog.getByRole('button', { name: 'Prepare', exact: true }).click();
+  await expect(dialog).toContainText('Release prepared');
+  expect(checks).toEqual([]);
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await card.getByRole('button', { name: 'Review deployment…' }).click();
+  const confirm = dialog.getByRole('button', { name: 'Stop and deploy' });
+  await expect(confirm).toBeEnabled();
+  await expect(dialog.getByText(receipt.digest)).toBeHidden();
+  await dialog.getByText('Build details').click();
+  await expect(dialog.getByText(receipt.digest)).toBeVisible();
+  history[0].preparedDigest = '9'.repeat(64);
+  await page.clock.fastForward(6_000);
+  await expect(dialog).toContainText('registration is no longer current');
+  await expect(confirm).toBeDisabled();
+  expect(checks).toEqual([{ ...scope, release }]);
+  expect(changes).toEqual([{ ...scope, release, fileTransferId: 'transfer', input: { sourceRoot: '/archive/source', storeRoot: '/archive/releases',
+    nodeId: node.nodeId, manifestSha256: artifact.manifestSha256, declarationsSha256: artifact.declarationsSha256 } }]);
+});
+
 test('previews affected checks and uses the reviewed source and baseline even when HEAD advances', async ({ page, url }) => {
   const reviewed = '8'.repeat(40), base = 'a'.repeat(40);
   let head = reviewed;

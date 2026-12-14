@@ -2,6 +2,21 @@ import type { BuildRecord, PipelineRunSummary, IProjectRpcService, IStackInfo } 
 type RemoteReleasePreparationAttempt = Awaited<ReturnType<IProjectRpcService['listRemoteReleasePreparations']>>[number];
 type StackDeploymentProgress = NonNullable<IStackInfo['deploymentOperation']>;
 
+/** The issuer is the build host. Only captureFor identifies the registered recipient. */
+export function capturedBuild(run: PipelineRunSummary | undefined, scope: { project: string; stack: string }, nodeId?: string) {
+  const a = run?.activity;
+  if (!run?.id || run.status !== 'success' || a?.kind !== 'build' || a.project !== scope.project || a.stack !== scope.stack ||
+    !a.releaseId || !nodeId || nodeId === 'local' || a.captureFor !== nodeId || !a.manifestSha256 || !a.declarationsSha256 ||
+    !a.testScope || ![a.manifestSha256, a.declarationsSha256, a.testScope].every(value => /^[0-9a-f]{64}$/.test(value)) ||
+    ![a.projectCommit, a.omniCommit].every(value => /^[0-9a-f]{40}$/.test(value))) return null;
+  return {
+    runId: run.id, issuer: a.nodeId, project: a.project, stack: a.stack, release: a.releaseId, nodeId,
+    projectCommit: a.projectCommit, omniCommit: a.omniCommit, manifestSha256: a.manifestSha256,
+    declarationsSha256: a.declarationsSha256, testScope: a.testScope,
+  };
+}
+export type CapturedBuild = NonNullable<ReturnType<typeof capturedBuild>>;
+
 export interface DeploymentActivityChoice {
   key: string;
   aliases: Set<string>;

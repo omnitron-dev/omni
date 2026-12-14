@@ -38,11 +38,13 @@ import { useAccess } from 'src/auth/access';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { invokeStackLifecycle, project as projectRpc } from 'src/netron/client';
 import { releaseApi } from 'src/netron/release-wire';
+import type { CapturedBuild } from 'src/utils/deployment-activity';
 import { useProjectStore } from 'src/stores/project.store';
 import { DeployIcon } from 'src/assets/icons';
 
 import { CommitPair, GateStrip, gateSentence } from './release-bits';
 import { ReleaseTestPlan } from './release-test-plan';
+import { IssuerIdentity } from './prepare-issuer-release-dialog';
 import { DeployProgressList } from './deploy-progress';
 import { FirstWriteInspector } from './first-write-inspection';
 import { TopologyMetadataDialog } from './topology/topology-metadata-dialog';
@@ -57,6 +59,9 @@ export interface DeployReleaseDialogProps {
    * — which is the same decision reached from the other side.
    */
   release: ReleaseSummary | null;
+  /** Remote issuer stores may live outside the controller's default release catalog. */
+  prepared?: CapturedBuild & { prepared: string };
+  preparedCurrent?: boolean;
   /** Pre-selected stack, when the dialog is opened from one. */
   stack?: string;
   /** A deployment workspace keeps the stack fixed and follows the same activity after launch. */
@@ -82,7 +87,7 @@ export function ReviewBuiltRelease({ target, ...dialog }: Pick<DeployReleaseDial
   return <DeployReleaseDialog open {...dialog} release={candidate.data} />;
 }
 
-export function DeployReleaseDialog({ open, onClose, project, release: given, stack, onConfirmed }: DeployReleaseDialogProps) {
+export function DeployReleaseDialog({ open, onClose, project, release: given, prepared, preparedCurrent = true, stack, onConfirmed }: DeployReleaseDialogProps) {
   const { can } = useAccess();
   const canRefreshDeclarations = can('OmnitronProject.refreshTopologyMetadata');
   const navigate = useNavigate();
@@ -119,7 +124,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
   // builds are left out — there is nothing in them to deploy — and so are
   // other projects', which could not be admitted anyway.
   useEffect(() => {
-    if (!open || given) return undefined;
+    if (!open || given || prepared) return undefined;
     let current = true;
     setLoadingReleases(true);
     setAvailable([]); setPicked('');
@@ -136,22 +141,28 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
     return () => {
       current = false;
     };
-  }, [open, given, project]);
+  }, [open, given, prepared, project]);
 
   const release = given ?? available.find((r) => r.id === picked) ?? null;
   // The effect below needs the identity of the release, not the object: a
   // new array from every poll would otherwise re-ask the daemon for a
   // verdict it has already given.
-  const releaseId = given?.id ?? picked.trim();
-  const scope = JSON.stringify([project, target, releaseId]);
+  const releaseId = prepared?.release ?? given?.id ?? picked.trim();
+  const scope = JSON.stringify([project, target, releaseId, prepared]);
   const recovery = selectedRecovery?.scope === scope ? selectedRecovery : null;
   const recoveryId = recovery?.release;
   const runId = recovery?.runId;
   const probeCommit = recovery?.probeCommit;
   const key = JSON.stringify([scope, recoveryId, runId, probeCommit]);
-  const verdict = answer?.key === key ? answer : null;
+  const admission = answer?.key === key ? answer : null;
+  const review = admission?.deployment;
+  const mismatch = prepared && admission?.ok && (!review || review.project !== prepared.project || review.stack !== prepared.stack ||
+    review.release !== prepared.release || review.nodeId !== prepared.nodeId || review.prepared !== prepared.prepared || !/^[a-f0-9]{64}$/.test(review.digest));
+  const verdict: ReleaseAdmission | null = mismatch
+    ? { ok: false, because: 'The deployment review does not match the prepared source and recipient. Check Registration.' }
+    : admission;
   const deployment = verdict?.deployment;
-  const canDeploy = !deployment || can('OmnitronProject.deployReviewedRelease');
+  const canDeploy = preparedCurrent && (!deployment || can('OmnitronProject.deployReviewedRelease'));
 
   useEffect(() => {
     if (open) {
@@ -247,7 +258,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
   };
 
   const chosen = stacks.find((s) => s.name === target);
-  const needsPreparation = !recovery && (verdict?.state === 'unprepared' || verdict?.state === 'missing');
+  const needsPreparation = !prepared && !recovery && (verdict?.state === 'unprepared' || verdict?.state === 'missing');
   const needsDeclarations = verdict?.declarations === 'refresh-required';
   const needsInspection = inspectTarget || verdict?.state === 'requires-stop';
   const requiresRelease = chosen?.config?.release?.mode === 'required';
@@ -257,7 +268,9 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
       <DialogTitle>Deploy a release</DialogTitle>
       <DialogContent>
         <Stack spacing={2.5} sx={{ mt: 1 }}>
-          {!given && (
+          {prepared && <IssuerIdentity source={prepared} digest={prepared.prepared} />}
+          {!preparedCurrent && !deploying && <Alert severity="warning">The reviewed registration is no longer current. Recheck the deployment before continuing.</Alert>}
+          {!given && !prepared && (
             <Autocomplete
               freeSolo
               size="small"
@@ -304,7 +317,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
             onChange={(e) => setTarget(e.target.value)}
             size="small"
             fullWidth
-            disabled={deploying || preparing || Boolean(onConfirmed)}
+            disabled={deploying || preparing || Boolean(onConfirmed) || Boolean(prepared)}
             helperText={chosen?.type === 'local' ? 'Local stacks keep the selected release across restarts. Stop their applications before changing it.' : undefined}
           >
             {stacks.length === 0 && (
@@ -369,7 +382,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, st
                   <Typography variant="caption">Proof SHA-256 · {deployment.postWriteRecovery.proofDigest}</Typography>
                 </>}
                 {deployment.recoveryOf && <Typography variant="body2">Recover the previous release after an incomplete start.</Typography>}
-                {!canDeploy && <Typography variant="body2">An administrator must confirm this replacement.</Typography>}
+                {preparedCurrent && !canDeploy && <Typography variant="body2">An administrator must confirm this replacement.</Typography>}
               </Stack> : <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{verdict.because}</Typography>}
               {verdict.migrationHistory && <Typography variant="body2">{migrationHistoryAdvice(verdict.migrationHistory)}</Typography>}
               {needsDeclarations && verdict.declarationReason && verdict.declarationReason !== verdict.because &&

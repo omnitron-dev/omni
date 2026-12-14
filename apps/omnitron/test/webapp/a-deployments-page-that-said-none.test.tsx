@@ -7,7 +7,7 @@ import type { IStackInfo } from '../../src/shared/dto/project.js';
 import type { BuildRecord } from '../../src/shared/dto/releases.js';
 import '@testing-library/jest-dom/vitest';
 const mocks = vi.hoisted(() => ({ history: vi.fn(), starts: vi.fn(), progress: vi.fn(), deploy: vi.fn(), can: vi.fn(),
-  listWorkspace: vi.fn(), getRunStatus: vi.fn(), build: vi.fn(), builds: vi.fn(), preflight: vi.fn(), get: vi.fn(), check: vi.fn(),
+  listWorkspace: vi.fn(), getRunStatus: vi.fn(), build: vi.fn(), builds: vi.fn(), preflight: vi.fn(), preview: vi.fn(), get: vi.fn(), check: vi.fn(),
   state: { activeProject: 'sample', activeStack: null as string | null, fetchStacks: vi.fn(), startStack: vi.fn(),
     stackReadErrors: {}, stacksByProject: {} as Record<string, Pick<IStackInfo, 'name' | 'deploymentOperation' | 'runtimeScope'>[]>,
     projects: [{ name: 'sample', configurations: [{ runtimeProject: 'sample-extra', stacks: { prodA: 'prod' } }] }] },
@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({ history: vi.fn(), starts: vi.fn(), progress: v
 vi.mock('src/netron/client', () => ({ deploy: { getHistory: mocks.history, deployApp: mocks.deploy }, project: { getDeployProgress: mocks.progress },
   releases: { build: mocks.build }, invokeStackLifecycle: mocks.check,
   pipelines: { listWorkspace: mocks.listWorkspace, getRunStatus: mocks.getRunStatus } }));
-vi.mock('src/netron/release-wire', () => ({ releaseApi: { deployments: mocks.starts, builds: mocks.builds, preflight: mocks.preflight, get: mocks.get } }));
+vi.mock('src/netron/release-wire', () => ({ releaseApi: { deployments: mocks.starts, builds: mocks.builds, preflight: mocks.preflight, previewTests: mocks.preview, get: mocks.get } }));
 vi.mock('src/auth/access', () => ({
   useAccess: () => ({ can: mocks.can }),
   Can: ({ permission, children }: { permission: string; children: React.ReactNode }) => mocks.can(permission) ? children : null,
@@ -27,6 +27,7 @@ const draw = () => render(<ThemeProvider theme={createTheme()}><MemoryRouter ini
 const start = (project: string, stack: string, release: string) => ({ project, stack, release, releaseUnnamed: false, at: '2026-10-01T00:00:00Z', source: 'operator', actorId: 'operator', projectCommit: null, omniCommit: null });
 beforeEach(() => { vi.resetAllMocks(); mocks.state.activeProject = 'sample'; mocks.state.activeStack = null;
   mocks.state.stacksByProject = {};
+  mocks.state.stackReadErrors = {};
   mocks.can.mockReturnValue(true);
   mocks.builds.mockResolvedValue([]);
   mocks.history.mockResolvedValue([]); mocks.starts.mockResolvedValue({ known: true, deployments: [] }); mocks.progress.mockResolvedValue([]);
@@ -158,6 +159,54 @@ describe('deployment operations workspace', () => {
     expect(await screen.findByText(/Controller disconnected/)).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Build' })).not.toBeInTheDocument();
     expect(mocks.build).not.toHaveBeenCalled();
+  });
+
+  it('retains an affected preview through a failed poll and follows a submitted build through another outage', async () => {
+    vi.useFakeTimers();
+    try {
+      const job = prepareBuild();
+      mocks.can.mockReturnValue(true);
+      mocks.preflight.mockResolvedValue({ canBuild: true, testSelection: 1, testPreview: 1 });
+      const projectCommit = 'a'.repeat(40), base = 'b'.repeat(40);
+      mocks.preview.mockResolvedValue({ projectCommit, testPlan: { mode: 'affected', base, selected: ['compile'], omitted: [] } });
+      let finish!: (job: BuildRecord) => void;
+      mocks.build.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const tick = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+      draw();
+      fireEvent.click(screen.getByRole('button', { name: 'Build release' }));
+      await tick(0);
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Application tests' }));
+      fireEvent.click(screen.getByRole('option', { name: 'Affected tests' }));
+      await tick(500);
+      fireEvent.click(screen.getByRole('button', { name: 'Preview tests' }));
+      await tick(0);
+      mocks.preflight.mockRejectedValueOnce(Error('Connection lost'));
+      await tick(20_000);
+      expect(screen.getByText(/Connection lost/)).toBeVisible();
+      expect(screen.getByText(projectCommit)).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Build' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry checks' }));
+      await tick(0);
+      expect(screen.getByRole('button', { name: 'Build' })).toBeEnabled();
+      mocks.state.stackReadErrors = { sample: 'Stack unavailable' };
+      await tick(10_000);
+      expect(screen.getByRole('dialog')).toHaveTextContent('Stack unavailable');
+      expect(screen.getByRole('button', { name: 'Build' })).toBeDisabled();
+      mocks.state.fetchStacks.mockImplementation(() => { mocks.state.stackReadErrors = {}; });
+      fireEvent.click(screen.getByRole('button', { name: 'Retry checks' }));
+      await tick(0);
+      expect(mocks.state.fetchStacks).toHaveBeenCalledWith('sample');
+      expect(mocks.preview).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', { name: 'Build' }));
+      expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', forStack: 'prod', tests: 'affected', testBase: base, projectCommit });
+      mocks.preflight.mockRejectedValueOnce(Error('Connection lost'));
+      await tick(10_000);
+      expect(screen.getByRole('dialog')).toBeVisible();
+      await act(async () => finish(job));
+      await tick(500);
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.getByText(job.phase)).toBeVisible();
+    } finally { vi.useRealTimers(); }
   });
 
   it('shows the registered builder and the requested test base without claiming any passed tests', async () => {

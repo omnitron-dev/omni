@@ -125,6 +125,35 @@ it('keeps a full build available when an executable runner has no test catalog',
   expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'all' });
 });
 
+it('requires a new preview or an explicit clear after a failed affected preview', async () => {
+  mocks.preview.mockRejectedValueOnce(Error('Repository unavailable')).mockResolvedValueOnce(samplePreview);
+  render(<BuildReleaseDialog {...props()} pinned defaultStack="prod" preflight={previewable} />);
+  await chooseTests('Affected tests');
+  fireEvent.click(preview());
+  await screen.findByText(/Repository unavailable/);
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  fireEvent.click(submit());
+  expect(mocks.build).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry preview' }));
+  await screen.findByRole('region', { name: 'Test preview' });
+  expect(mocks.preview).toHaveBeenCalledTimes(2);
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', forStack: 'prod', tests: 'affected',
+    projectCommit: samplePreview.projectCommit, testBase: samplePreview.testPlan.base });
+});
+
+it('keeps mandatory checks only after explicitly dismissing a mismatched preview', async () => {
+  mocks.preview.mockResolvedValue(samplePreview);
+  render(<BuildReleaseDialog {...props()} pinned defaultStack="prod" preflight={previewable} />);
+  await chooseTests('Required checks only');
+  fireEvent.click(preview());
+  await screen.findByText(/mismatched test preview/);
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Clear preview' }));
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', forStack: 'prod', tests: 'none' });
+});
+
 it('requires both the capability and grant, and never silently drops a reviewed commit on loss of access', async () => {
   const p = props();
   const view = render(<BuildReleaseDialog {...p} preflight={selective} />);
@@ -141,6 +170,12 @@ it('requires both the capability and grant, and never silently drops a reviewed 
   expect(screen.getByText(/Preview access changed/)).toBeTruthy();
   expect(submit().hasAttribute('disabled')).toBe(true);
   expect(mocks.build).not.toHaveBeenCalled();
+  mocks.preview.mockRejectedValue(Error('HEAD moved'));
+  view.rerender(<BuildReleaseDialog {...p} preflight={previewable} />);
+  expect(screen.getByText(samplePreview.projectCommit)).toBeTruthy();
+  expect(mocks.preview).toHaveBeenCalledTimes(1);
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', tests: 'all', projectCommit: samplePreview.projectCommit });
 });
 
 it('pins the deployment workspace and uses the selected release as the comparison base', async () => {

@@ -17,6 +17,20 @@ vi.mock('src/stores/project.store', () => {
 const { DeployReleaseDialog } = await import('../../webapp/src/components/deploy-release-dialog');
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
+it.each(['prepared', 'nodeId', 'release', 'stack', 'project', 'digest'])('blocks review when the issuer %s no longer matches', async field => {
+  const prepared = { release: 'external', project: 'sample', stack: 'test', prepared: 'a'.repeat(64), nodeId: 'receiver', issuer: 'builder',
+    projectCommit: 'c'.repeat(40), omniCommit: 'd'.repeat(40), runId: 'run-1', testScope: 'f'.repeat(64),
+    manifestSha256: '7'.repeat(64), declarationsSha256: '9'.repeat(64) };
+  rpc.can.mockReturnValue(true);
+  rpc.check.mockResolvedValue({ ok: true, deployment: { ...prepared, digest: '0'.repeat(64), [field]: 'other' } });
+  render(<MemoryRouter><DeployReleaseDialog project="sample" stack="test" open onClose={vi.fn()} release={null} prepared={prepared} /></MemoryRouter>);
+  await screen.findByText(/does not match the prepared source/);
+  expect(screen.queryByRole('button', { name: 'Stop and deploy' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Deploy' }).hasAttribute('disabled')).toBe(true);
+  expect(rpc.list).not.toHaveBeenCalled();
+  expect(rpc.start).not.toHaveBeenCalled();
+});
+
 it('explains an additive history refusal before allowing a deployment', async () => {
   rpc.can.mockReturnValue(true);
   rpc.list.mockResolvedValue({ releases: [] });

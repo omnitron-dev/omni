@@ -31,7 +31,7 @@ import Typography from '@mui/material/Typography';
 import type { BuildRecord, IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 import { parseFrameworkSource } from '@omnitron-dev/omnitron/release-source';
 import { releaseApi, type ReleasePreflightView, type TestPreviewRequest } from 'src/netron/release-wire';
-import { usePolledResource } from 'src/hooks/use-polled-resource';
+import { type PolledResource, usePolledResource } from 'src/hooks/use-polled-resource';
 import { releases as releaseRpc } from 'src/netron/client';
 import { useProjectStore } from 'src/stores/project.store';
 import { ChevronRightIcon } from 'src/assets/icons';
@@ -78,9 +78,11 @@ export interface BuildReleaseDialogProps {
   onStarted: (record: BuildRecord) => void;
   /** The machine as the daemon reads it now — the load the gates would run under. */
   preflight?: ReleasePreflightView | null;
+  /** Failed reads retain the last capabilities for editing, never for submission. */
+  availability?: Pick<PolledResource<ReleasePreflightView>, 'error' | 'refresh'>;
 }
 
-export default function BuildReleaseDialog({ open, onClose, defaultProject, defaultStack, pinned, onStarted, preflight, activeBuilds = [] }: BuildReleaseDialogProps) {
+export default function BuildReleaseDialog({ open, onClose, defaultProject, defaultStack, pinned, onStarted, preflight, availability, activeBuilds = [] }: BuildReleaseDialogProps) {
   const { snapshot, can } = useAccess();
   const projects = useProjectStore((s) => s.projects);
   const stacksByProject = useProjectStore((s) => s.stacksByProject);
@@ -99,6 +101,8 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
   const [tests, setTests] = useState<keyof typeof TEST_MODES | 'diagnostic'>('all');
   const [testBase, setTestBase] = useState('');
   const [requestedPreview, setRequestedPreview] = useState<string | null>(null);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
+  const [checking, setChecking] = useState(false);
   const [keepSource, setKeepSource] = useState(false);
   const [publish, setPublish] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -137,6 +141,14 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
   // only. Chosen rather than left empty because a release without the static
   // bundle is refused by exactly that stack, at the end, after the build.
   const forStack = pinned ? defaultStack ?? '' : pickedStack ?? stacks.find(s => s.config?.release?.mode === 'required')?.name ?? '';
+  const stackError = useProjectStore(s => forStack ? s.stackReadErrors?.[project] : null);
+  const unavailable = availability?.error || stackError;
+  const retryChecks = async () => {
+    setChecking(true);
+    try {
+      await Promise.all([availability?.error && availability.refresh(), stackError && fetchStacks(project)]);
+    } finally { setChecking(false); }
+  };
   const supportsTests = preflight?.testSelection === 1;
   const skipGates = tests === 'diagnostic';
   const base = testBase.trim();
@@ -156,13 +168,15 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
   const previewKey = JSON.stringify([open, snapshot?.userId, project, forStack, projectCommit.trim(), tests, base]);
   const requested = requestedPreview === previewKey;
   useEffect(() => { setRequestedPreview(null); }, [previewKey]);
+  // Hide the preview while access is unavailable. A restored grant alone must
+  // never resolve HEAD again and substitute a revision the operator didn't see.
   const preview = usePolledResource(() => releaseApi.previewTests(selection), {
-    enabled: canPreview && requested, paused: true, intervalMs: 0, resourceKey: canPreview && requested ? previewKey : null,
+    enabled: canPreview && requested, paused: true, intervalMs: 0, resourceKey: requested ? previewKey + previewAttempt : null,
   });
   const reviewed = canPreview && requested ? preview.data : null;
-  const waiting = requested && (!canPreview || preview.loading);
+  const waiting = requested && (!canPreview || preview.loading || (tests !== 'all' && !reviewed));
   const invalidPreviewCommit = !!selection.projectCommit && !/^[0-9a-f]{40}$/.test(selection.projectCommit);
-  const buildBlocked = !project || Boolean(existing) || starting || preflight?.canBuild === false || invalidBase ||
+  const buildBlocked = !project || Boolean(existing) || starting || Boolean(unavailable) || checking || preflight?.canBuild === false || invalidBase ||
     waiting || missingCapability || (publish && (preflight?.publish !== 1 || skipGates)) || (pinned && (!forStack || project !== defaultProject));
 
   const { env, bad } = useMemo(() => parseEnv(envText), [envText]);
@@ -229,6 +243,12 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
             {pinned && <strong>{project} / {forStack} · </strong>}
             The controller builds the release. Review it before deploying.
           </Typography>
+          {unavailable && <Alert severity="warning" sx={{ overflowWrap: 'anywhere' }}
+            action={<Button size="small" color="inherit" disabled={starting || checking} onClick={retryChecks}>
+              {checking ? 'Checking…' : 'Retry checks'}
+            </Button>}>
+            {availability?.error ? 'Build preflight unavailable' : 'Stack unavailable'} · {unavailable}
+          </Alert>}
           {preflight?.canBuild === false && <Alert severity="error">The controller cannot build. Missing tools · {preflight.missingTools.join(', ')}</Alert>}
           {pinned && existing && <Alert severity="info">Build {existing.buildId} · {existing.phase}</Alert>}
           {preflight?.load && preflight.cpus !== null && preflight.load[0] > preflight.cpus && (
@@ -340,14 +360,21 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
               forStack ? 'Leave blank to use the selected release, or enter a full Git commit.' : undefined}
           />}
           {(canPreview || requested) && <Box sx={{ overflowWrap: 'anywhere' }}>
-            <Button size="small" disabled={starting || (!requested && (!project || invalidBase || invalidPreviewCommit))}
+            <Button size="small" disabled={starting || (!requested && (!project || invalidBase || invalidPreviewCommit || Boolean(unavailable) || checking))}
               onClick={() => setRequestedPreview(requested ? null : previewKey)}>
               {requested ? 'Clear preview' : 'Preview tests'}
             </Button>
             {requested && (!canPreview
               ? <Alert severity="warning">Preview access changed. Clear the preview to continue.</Alert>
               : preview.loading ? <Typography variant="body2" role="status">Reading test selection…</Typography>
-              : preview.error ? <Alert severity="warning">Test preview unavailable · {preview.error}</Alert>
+              : preview.error ? <Alert severity="warning">
+                  Test preview unavailable · {preview.error}
+                  <Typography variant="body2">{tests === 'all'
+                    ? 'Build will run all tests without a preview.'
+                    : 'Retry or clear the preview to build with the current inputs.'}</Typography>
+                  <Button size="small" color="inherit" disabled={starting || Boolean(unavailable) || checking}
+                    onClick={() => setPreviewAttempt(attempt => attempt + 1)}>Retry preview</Button>
+                </Alert>
               : reviewed && <Box component="section" aria-label="Test preview" aria-live="polite">
                 <Typography variant="body2">Next build · <code>{reviewed.projectCommit}</code></Typography>
                 {reviewed.workspace && <Typography variant="caption">Workspace · {reviewed.workspace}</Typography>}

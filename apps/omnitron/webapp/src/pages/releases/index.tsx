@@ -27,7 +27,7 @@ import { CommitPair, GateCount, GateStrip, bytes, loadWords, ranLoaded, when } f
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { useReleaseBuilds } from 'src/hooks/use-release-builds';
 import { releases as releaseRpc } from 'src/netron/client';
-import { releaseApi, type ReleasePreflightView } from 'src/netron/release-wire';
+import { releaseApi } from 'src/netron/release-wire';
 import { useStackContext } from 'src/hooks/use-stack-context';
 
 import BuildReleaseDialog from './build-release-dialog';
@@ -37,7 +37,6 @@ import PruneReleasesDialog from './prune-releases-dialog';
 interface PageData {
   releases: ReleaseSummary[];
   root: string;
-  preflight: ReleasePreflightView | null;
   /** Recorded deployment history, or why it is unavailable. */
   deployments: DeploymentsAnswer;
   /** What could not be read, when the rest could. */
@@ -48,21 +47,18 @@ interface PageData {
  * Keep the release list visible even if history or preflight cannot be read.
  * Build status has a separate schedule while jobs run.
  */
-async function loadPage(mayPreflight: boolean, mayHistory: boolean): Promise<PageData> {
-  const [list, preflight, deployments] = await Promise.allSettled([
+async function loadPage(mayHistory: boolean): Promise<PageData> {
+  const [list, deployments] = await Promise.allSettled([
     releaseApi.list(),
-    mayPreflight ? releaseApi.preflight() : null,
     mayHistory ? releaseApi.deployments(200) : { known: false as const, why: 'Deployment history is unavailable with your permissions.' },
   ]);
   const failures: string[] = [];
   if (list.status === 'rejected') failures.push(`releases: ${(list.reason as Error)?.message ?? 'unavailable'}`);
-  if (preflight.status === 'rejected') failures.push(`preflight: ${(preflight.reason as Error)?.message ?? 'unavailable'}`);
   if (deployments.status === 'rejected') failures.push(`deployments: ${(deployments.reason as Error)?.message ?? 'unavailable'}`);
   if (list.status === 'rejected') throw list.reason;
   return {
     releases: list.value.releases,
     root: list.value.root,
-    preflight: preflight.status === 'fulfilled' ? preflight.value : null,
     deployments:
       deployments.status === 'fulfilled'
         ? deployments.value
@@ -86,8 +82,11 @@ export default function ReleasesPage() {
   const mayBuilds = can('OmnitronRelease.builds');
   const mayPreflight = can('OmnitronRelease.preflight');
   const mayHistory = useCanReadDeploymentHistory();
-  const { data, loading, error, refresh } = usePolledResource(() => loadPage(mayPreflight, mayHistory),
-    { intervalMs: 20_000, resourceKey: JSON.stringify([mayPreflight, mayHistory]) });
+  const { data, loading, error, refresh } = usePolledResource(() => loadPage(mayHistory),
+    { intervalMs: 20_000, resourceKey: JSON.stringify([mayHistory]) });
+  const availability = usePolledResource(() => releaseApi.preflight(),
+    { enabled: mayPreflight, intervalMs: 20_000, resourceKey: Number(mayPreflight) });
+  const preflight = availability.data;
   const live = useReleaseBuilds(mayBuilds);
   const builds = live.records;
 
@@ -268,7 +267,7 @@ export default function ReleasesPage() {
     ...projectBuilds.filter(record => record.state === 'running' || record.state === 'queued'),
     ...projectBuilds.filter(record => record.state !== 'running' && record.state !== 'queued').slice(0, 3),
   ];
-  const canBuild = data?.preflight?.canBuild !== false;
+  const canBuild = !mayPreflight || Boolean(preflight?.canBuild && !availability.error);
   const totalBytes = rows.reduce((sum, r) => sum + r.bytes, 0);
 
   return (
@@ -279,6 +278,7 @@ export default function ReleasesPage() {
           <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
             <IconButton data-console-command="refresh" size="small" onClick={() => {
               void refresh();
+              if (mayPreflight) void availability.refresh();
               if (mayBuilds) void live.refresh();
             }} title="Refresh">
               <RefreshIcon />
@@ -297,12 +297,15 @@ export default function ReleasesPage() {
         }
       />
 
-      {data?.preflight && !data.preflight.canBuild && (
+      {availability.error && !buildOpen && <Alert severity="warning" action={<Button onClick={availability.refresh}>Retry checks</Button>}>
+        Build preflight unavailable · {availability.error}
+      </Alert>}
+      {preflight && !preflight.canBuild && (
         <Alert severity="error" variant="outlined">
-          This master cannot run a release build: <strong>{data.preflight.missingTools.join(', ')}</strong>{' '}
-          {data.preflight.missingTools.length === 1 ? 'is' : 'are'} not on the daemon&apos;s PATH. A daemon started by
-          launchd has the system PATH, not a shell&apos;s. It looked in: {data.preflight.path.slice(0, 6).join(', ')}
-          {data.preflight.path.length > 6 ? ', …' : ''}
+          This master cannot run a release build: <strong>{preflight.missingTools.join(', ')}</strong>{' '}
+          {preflight.missingTools.length === 1 ? 'is' : 'are'} not on the daemon&apos;s PATH. A daemon started by
+          launchd has the system PATH, not a shell&apos;s. It looked in: {preflight.path.slice(0, 6).join(', ')}
+          {preflight.path.length > 6 ? ', …' : ''}
         </Alert>
       )}
 
@@ -388,7 +391,8 @@ export default function ReleasesPage() {
         defaultProject={activeProject}
         defaultStack={activeStack}
         activeBuilds={builds}
-        preflight={data?.preflight ?? null}
+        preflight={preflight}
+        availability={availability}
         onStarted={live.started}
       /></Can>
 

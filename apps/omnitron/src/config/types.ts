@@ -667,8 +667,13 @@ export interface IEcosystemAppEntry {
    * from a directory other than the project root.
    */
   cwd?: string;
-  /** Per-app restart policy override */
-  restartPolicy?: IRestartPolicy;
+  /** Application launch failures and classic process exits. Child process
+   * supervision inside a running bootstrap application has its own policy. */
+  restartPolicy?: IRestartPolicy & {
+    /** After exhausting the restart window, retry after cooldown (default)
+     * or leave the application crashed until explicitly started. */
+    afterExhaustion?: 'retry' | 'manual';
+  };
   /** Startup timeout in ms (overrides global resources.timeout). Useful for apps with slow init (e.g. blockchain wallet connections) */
   startupTimeout?: number;
   /**

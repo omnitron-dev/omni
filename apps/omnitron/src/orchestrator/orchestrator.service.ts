@@ -3586,6 +3586,10 @@ export class OrchestratorService extends EventEmitter {
       handle.status = 'crashed';
       this.logger.error({ app: entry.name }, 'Max restarts exceeded');
       this.emit('app:escalated', entry.name);
+      if (entry.restartPolicy?.afterExhaustion === 'manual') {
+        this.clearCoolDown(entry.name);
+        return;
+      }
     }
     const delay = exhausted ? 10 * 60_000 : this.calculateBackoff(
       recent, policy.backoff ?? config.supervision.backoff,

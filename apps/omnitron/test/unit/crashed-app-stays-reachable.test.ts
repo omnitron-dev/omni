@@ -60,13 +60,13 @@ function orchestrator() {
 const entry: IEcosystemAppEntry = { name: 'demo', script: './demo.js' } as IEcosystemAppEntry;
 
 /** Run `demo` into the ground until the budget escalates it to `crashed`. */
-async function driveToCrashed(orch: any, cfg: IEcosystemConfig) {
+async function driveToCrashed(orch: any, cfg: IEcosystemConfig, application = entry) {
   const attempts = { n: 0 };
   orch.launchClassicMode = async () => {
     attempts.n++;
     throw new Error('Worker startup timed out after 30000ms');
   };
-  await expect(orch.startApp(entry, cfg)).rejects.toThrow();
+  await expect(orch.startApp(application, cfg)).rejects.toThrow();
   // Past every backoff the policy can produce, well short of the cool-down.
   await vi.advanceTimersByTimeAsync(30_000);
   expect(orch.handles.get('demo').status, 'the budget escalated it').toBe('crashed');
@@ -119,6 +119,24 @@ describe('a crashed app keeps answering the operator during its cool-down', () =
     // Past the cool-down. A stop means stay down.
     await vi.advanceTimersByTimeAsync(11 * 60_000);
     expect(attempts.n, 'a stopped app must not come back on its own').toBe(before);
+  });
+
+  it('retains the failed state after one configured recovery window and admits an explicit restart', async () => {
+    const orch = orchestrator();
+    const cfg = config(2);
+    const application: IEcosystemAppEntry = { ...entry, restartPolicy: { afterExhaustion: 'manual' } };
+    const escalated = vi.fn();
+    orch.on('app:escalated', escalated);
+    const attempts = await driveToCrashed(orch, cfg, application);
+    expect(attempts.n).toBe(3);
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(attempts.n).toBe(3);
+    expect(escalated).toHaveBeenCalledTimes(1);
+    expect(orch.getAppStatus('demo')).toBe('crashed');
+    await expect(orch.startApp(application, cfg)).rejects.toThrow('Worker startup timed out');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(attempts.n).toBe(6);
+    expect(escalated).toHaveBeenCalledTimes(2);
   });
 
   it('still heals on its own when nobody intervenes', async () => {

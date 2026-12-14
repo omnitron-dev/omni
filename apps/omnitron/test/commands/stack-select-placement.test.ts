@@ -101,7 +101,10 @@ it('uses one reviewed deployment from the ordinary start command and dry run', a
   rpc.checkRelease.mockResolvedValue(admission);
   await stackStartCommand(input.project, input.stack, { release: input.release, dryRun: true });
   expect(rpc.checkRelease).toHaveBeenCalledWith(input);
-  expect(output.emitJson).toHaveBeenCalledWith(admission);
+  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith({
+    ...admission,
+    action: `omnitron stack start 'sample' 'prod' --release 'release-2' --deployment-review '${digest}' --wait-healthy 120`,
+  });
   expect(rpc.deployReviewedRelease).not.toHaveBeenCalled();
   rpc.deployReviewedRelease.mockResolvedValue({ status: 'running', apps: [{ name: 'main', status: 'online' }] });
   await stackStartCommand(input.project, input.stack, { release: input.release, deploymentReview: digest });
@@ -111,14 +114,32 @@ it('uses one reviewed deployment from the ordinary start command and dry run', a
   expect(output.emitError).not.toHaveBeenCalled();
 });
 
-it('keeps a refused replacement visible without issuing a preservation or start request', async () => {
-  rpc.checkRelease.mockResolvedValue({ ok: false, state: 'replacement-unavailable', because: 'Missing return release' });
+it('shows the refusal without a launch command or an implicit start request', async () => {
+  const refusal = { ok: false, state: 'replacement-unavailable', because: 'Missing return release' };
+  rpc.checkRelease.mockResolvedValue(refusal);
   await stackStartCommand('sample', 'prod', { release: 'release-2', dryRun: true });
+  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith({ ...refusal });
+  expect(output.emitJson.mock.calls[0]).toEqual([expect.not.objectContaining({ action: expect.anything() })]);
   expect(process.exitCode).toBe(1);
   await stackStartCommand('sample', 'prod', { release: 'release-2', deploymentReview: 'f'.repeat(64), workingTree: true });
   expect(rpc.reviewStackStart).not.toHaveBeenCalled();
   expect(rpc.startStack).not.toHaveBeenCalled();
   expect(rpc.deployReviewedRelease).not.toHaveBeenCalled();
+});
+
+it('shows the same reviewed command in human output together with the restart scope and return release', async () => {
+  const digest = '3'.repeat(64);
+  rpc.checkRelease.mockResolvedValue({ ok: true, deployment: { digest, nodeId: 'receiver', rollback: { release: 'release-1' },
+    stop: { applications: ['api', 'worker'], containers: ['db'] } } });
+  output.emitJson.mockReturnValueOnce(false);
+  await stackStartCommand('sample', 'prod', { release: 'release-2', dryRun: true });
+  expect(output.emitInfo).toHaveBeenCalledWith('Stop · 2 applications · 1 container');
+  expect(output.emitInfo).toHaveBeenCalledWith('Applications · api, worker');
+  expect(output.emitInfo).toHaveBeenCalledWith('Containers · db');
+  expect(output.emitInfo).toHaveBeenCalledWith('Return release · release-1');
+  expect(output.emitInfo).toHaveBeenCalledWith(`omnitron stack start 'sample' 'prod' --release 'release-2' --deployment-review '${digest}' --wait-healthy 120`);
+  expect(rpc.deployReviewedRelease).not.toHaveBeenCalled();
+  expect(rpc.startStack).not.toHaveBeenCalled();
 });
 
 it('explains an additive-history refusal in check-release and preserves its evidence in a JSON dry run', async () => {

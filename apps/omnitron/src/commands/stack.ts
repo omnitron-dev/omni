@@ -653,10 +653,11 @@ export async function stackStartCommand(
           if (admitted.deployment && action) {
             const { nodeId, stop, rollback } = admitted.deployment;
             emitInfo(`${projectName}/${stackName} · ${nodeId} · ${opts.release}`);
-            emitInfo(`Stop · ${stop.applications.length} applications · ${stop.containers.length} containers`);
+            const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+            emitInfo(`Stop · ${count(stop.applications.length, 'application')} · ${count(stop.containers.length, 'container')}`);
             if (stop.applications.length) emitInfo('Applications · ' + stop.applications.join(', '));
             if (stop.containers.length) emitInfo('Containers · ' + stop.containers.join(', '));
-            emitInfo(`Return release: ${rollback.release}.`);
+            emitInfo(`Return release · ${rollback.release}`);
             emitInfo(action);
           } else {
             emitError(admitted.because);

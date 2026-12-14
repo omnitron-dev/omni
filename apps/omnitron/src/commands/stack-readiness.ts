@@ -19,7 +19,7 @@ export async function waitForStackHealth(
   let previous: { identity: string; at: number } | undefined;
   let progress = 'Waiting for an owner observation';
   const timeout = () => Error('Health not confirmed within ' + timeoutMs / 1000 + 's. ' + progress +
-    '. Inspect stack status before retrying a deployment.');
+    (/[.!?]$/.test(progress) ? '' : '.') + ' Inspect stack status before retrying a deployment.');
   while (performance.now() < deadline) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stack = await Promise.race([read(), new Promise<never>((_, reject) => {

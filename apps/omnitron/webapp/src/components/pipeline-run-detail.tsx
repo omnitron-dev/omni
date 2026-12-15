@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { Box, Chip, LinearProgress, Stack, Typography } from '@mui/material';
 import { Alert } from '@omnitron-dev/prism/components/alert';
+import { deploymentConfirmed } from '@omnitron-dev/omnitron/deployment-target';
 import type { PipelineRun } from '@omnitron-dev/omnitron/dto/services';
 import { formatDate, formatDuration } from 'src/utils/formatters';
 import { LiveLogOutput } from './live-log-output';
@@ -57,6 +58,15 @@ export function PipelineRunDetail({
         {run.id}
       </Typography>
       {activeRun(run) && <LinearProgress aria-label="Automation in progress" />}
+      {run.deployment && <Stack spacing={0.5} sx={{ overflowWrap: 'anywhere' }}>
+        <Typography variant="subtitle2">Deployment · {run.deployment.project} / {run.deployment.stack}</Typography>
+        <Typography variant="body2">Revision {run.deployment.revision}</Typography>
+        <Typography variant="body2">Node {targetLabel(run.deployment.nodeId)}</Typography>
+        <Typography variant="caption" color="text.secondary">Artifact SHA-256 {run.deployment.artifact}</Typography>
+        {run.status === 'success' && (deploymentConfirmed(run, run.deployment)
+          ? <Alert severity="success" variant="outlined">Deployment confirmed by the workflow receipt.</Alert>
+          : <Alert severity="warning" variant="outlined">Deployment unconfirmed. The workflow returned no matching receipt.</Alert>)}
+      </Stack>}
       {issuer && <Typography variant="body2">{lastCompleted
         ? `Last completed build step · ${lastCompleted.name} · ${formatDate(lastCompleted.completedAt!)}`
         : 'No build step has completed.'}</Typography>}

@@ -21,6 +21,7 @@ import { deploy, files, pipelines, project } from 'src/netron/client';
 import { releaseApi } from 'src/netron/release-wire';
 import { DeployProgressList } from 'src/components/deploy-progress';
 import { DeploymentActivity } from 'src/components/deployment-activity';
+import { RegisteredDeploymentActivity, RegisteredDeploymentButton, useRegisteredDeployment } from 'src/components/registered-deployment';
 import { DeployReleaseDialog, ReviewBuiltRelease, type BuiltRelease } from 'src/components/deploy-release-dialog';
 import { PrepareIssuerReleaseDialog } from 'src/components/prepare-issuer-release-dialog';
 import BuildReleaseDialog from './releases/build-release-dialog';
@@ -61,9 +62,20 @@ function DeploymentWorkspace() {
   const fileNode = selectedStack?.type === 'remote' && selectedStack.config?.nodes?.length === 1 ? selectedStack.config.nodes[0] : undefined;
   const scope = { project: activeProject!, stack: activeStack! };
   const scoped = Boolean(activeProject && activeStack);
+  const runtime = scoped && fileNode?.nodeId && selectedStack?.runtimeScope && !stackError
+    ? { project: selectedStack.runtimeScope.project, stack: selectedStack.runtimeScope.stack, nodeId: fileNode.nodeId } : undefined;
   const [params, setParams] = useSearchParams();
   const activityId = params.get('activity');
-  const pinnedRun = /^run\/([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/.exec(activityId ?? '')?.[1];
+  const pinned = /^(run|workflow)\/([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/.exec(activityId ?? '');
+  const pinnedRun = pinned?.[1] === 'run' ? pinned[2] : undefined;
+  const workflow = pinned?.[1] === 'workflow' ? pinned[2] : undefined;
+  const registered = useRegisteredDeployment(workflow ? undefined : runtime);
+  const followWorkflow = (id?: string) => {
+    const next = new URLSearchParams(params);
+    if (id) next.set('activity', 'workflow/' + id);
+    else next.delete('activity');
+    setParams(next, { replace: !id });
+  };
   const [detailsOpen, setDetailsOpen] = useState(!scoped);
   const readBuilds = scoped && can('OmnitronRelease.builds');
   // The store keeps the last inventory on a failed poll. Keep the draft open
@@ -154,7 +166,7 @@ function DeploymentWorkspace() {
     setRefreshing(true);
     try { await Promise.all([detailsOpen && section === 'stacks' && history.refresh(), detailsOpen && section === 'legacy' && legacy.refresh(),
       readProgress && progress.refresh(), readStack && fetchStacks(activeProject!), readFiles && nodeFiles.refresh(),
-      readBuilds && builds.refresh(), readRuns && pipelineRuns.refresh(), readPreparations && preparations.refresh()]); }
+      readBuilds && builds.refresh(), readRuns && pipelineRuns.refresh(), readPreparations && preparations.refresh(), registered.refresh?.()]); }
     finally { setRefreshing(false); }
   };
   const changePageSize = (size: number) => { setPageSize(size); setPage(0); };
@@ -196,6 +208,18 @@ function DeploymentWorkspace() {
       {can('OmnitronRelease.list') && <Button component={RouterLink} to={workspaceHref({ project: activeProject, stack: activeStack }, '/releases')} size="small" variant="outlined">{can('OmnitronProject.startStack') ? 'Deploy a release' : 'Releases'}</Button>}
       {canBuild && <Button size="small" variant="contained" disabled={Boolean(stackError)} onClick={() => setOpenBuild(true)}>Build release</Button>}
     </Stack>} />
+    {registered.selection && <Stack direction="row" spacing={1.5} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
+      <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
+        Registered deployment · {registered.selection.deployment.revision.slice(0, 12)} · {fileNode?.label ?? fileNode?.nodeId}
+      </Typography>
+      <RegisteredDeploymentButton selection={registered.selection} disabled={refreshing} nodeLabel={fileNode?.label} onStarted={followWorkflow} />
+    </Stack>}
+    {registered.ambiguous && <Alert severity="warning" variant="outlined">
+      Multiple workflows target this stack. Select the exact revision in <Link component={RouterLink} to="/pipelines">Pipelines</Link>.
+    </Alert>}
+    {registered.error && <Alert severity="warning" variant="outlined">
+      Registered deployment unavailable. {registered.error}
+    </Alert>}
     {openBuild && canBuild && (preflight.loading && !preflight.data
       ? <Typography role="status" variant="body2">Checking build availability…</Typography>
       : !preflight.data
@@ -220,7 +244,9 @@ function DeploymentWorkspace() {
       onConfirmed={() => { setPreparedReview(null); void refresh(); }} />}
     {activeProject && !activeStack && can('OmnitronProject.listStacks') &&
       <Typography variant="body2" color="text.secondary">Select a stack to view its reviewed deployment.</Typography>}
-    {scoped && <>
+    {scoped && workflow && <RegisteredDeploymentActivity runId={workflow} destination={runtime}
+      nodeLabel={fileNode?.label} onClose={() => followWorkflow()} />}
+    {scoped && !workflow && <>
       {(choices.length > 1 || activityId) && <TextField select size="small" label="Release or build" value={choice?.key ?? ''} onChange={event => {
         const next = new URLSearchParams(params);
         next.set('activity', event.target.value);

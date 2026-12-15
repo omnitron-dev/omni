@@ -333,3 +333,81 @@ test('an older controller cannot mix global history into a project', async ({ pa
   await expect(page.getByText(/Workspace pipeline history is unavailable/)).toBeVisible();
   expect(globalReads).toBe(0);
 });
+
+test('opens an exact registered workflow from Deployments and follows one durable start across tabs', async ({ page, context, url }) => {
+  const scope = { project: 'example-public', stack: 'site', nodeId: 'bbb1b8c0-61d2-4ffc-b6f8-124908466122' };
+  const target = { ...scope, operator: 'e'.repeat(40), revision: '1'.repeat(40), artifact: 'a'.repeat(64) };
+  const node = { nodeId: target.nodeId, role: 'app', host: 'site.invalid', port: 9700 };
+  const summary = { name: 'Publish site', id: 'publish-site', revision: '3'.repeat(64), deployment: target, stepCount: 1 };
+  const step = { name: 'publish', kind: 'xec', nodeId: target.nodeId };
+  const digest = '5'.repeat(64);
+  const catalog = [], preparations = [], starts = [];
+  const hold = Promise.withResolvers();
+  let run;
+  const readings = {
+    'OmnitronProject.listStacks': [{ name: 'dev', type: 'remote', apps: [], status: 'running',
+      config: { type: 'remote', nodes: [node] }, runtimeScope: { project: target.project, stack: target.stack } }],
+    'OmnitronProject.getDeployProgress': [],
+    'OmnitronPipelines.listPipelines': query => {
+      catalog.push(query);
+      return { items: [summary], total: 1 };
+    },
+    'OmnitronPipelines.getPipeline': { ...summary,
+      steps: [{ ...step, run: 'console.log("Publish")', env: { OMNITRON_DEPLOYMENT_TARGET: JSON.stringify(target) } }] },
+    'OmnitronPipelines.listRuns': [],
+    'OmnitronPipelines.prepareRun': query => {
+      preparations.push(query);
+      run = { id: query.runId, pipelineId: summary.id, deployment: target, startedAt: '2026-12-15T10:00:00Z',
+        triggeredBy: 'operator', status: 'awaiting-review', params: {}, steps: [{ ...step, duration: 0, status: 'pending' }],
+        review: { protocol: 1, definitionRevision: summary.revision, digest, parameterNames: [], projects: [] } };
+      return run;
+    },
+    'OmnitronPipelines.getRunStatus': () => run,
+    'OmnitronPipelines.startRun': async query => {
+      starts.push(query);
+      await hold.promise;
+      run = { ...run, status: 'success', steps: [{ ...step, status: 'success', duration: 120, exitCode: 0,
+        output: 'Published site\n' + JSON.stringify({ status: 'confirmed', deployment: target }) }] };
+      return new Error('Start reply lost');
+    },
+  };
+  const peer = await context.newPage();
+  await stubInventory(page, readings, 'online', { role: 'admin' });
+  await stubInventory(peer, readings, 'online', { role: 'admin' });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto(url + '/projects/example/deployments?stack=dev');
+  const review = { name: 'Review deployment', exact: true };
+  const deploy = { name: 'Deploy', exact: true };
+  await page.getByRole('button', review).click();
+  expect(catalog).toEqual([{ deployment: scope, limit: 2 }]);
+  await expect(page.getByRole('button', deploy)).toBeEnabled();
+  await expect(page.getByRole('dialog')).toContainText(target.revision);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  const saved = await page.getByRole('link', { name: /Inspect run/ }).getAttribute('href');
+  expect(saved).toBe('/pipelines?view=runs&run=' + run.id);
+  await peer.goto(url + saved);
+  await peer.reload();
+  await peer.getByRole('button', review).click();
+  try {
+    await page.getByRole('button', deploy).click();
+    await expect.poll(() => starts.length).toBe(1);
+    await peer.getByRole('button', deploy).click();
+    await expect(peer.getByText(/Another tab is starting/)).toBeVisible();
+    await expect(peer.getByRole('button', deploy)).toBeDisabled();
+  } finally {
+    hold.resolve();
+  }
+  await expect(page).toHaveURL(url + '/projects/example/deployments?stack=dev&activity=workflow%2F' + run.id);
+  const activity = page.getByRole('region', { name: 'Registered deployment' });
+  await expect(activity.getByText(/Deployment confirmed by the workflow receipt/)).toBeVisible();
+  await page.reload();
+  await expect(activity.getByLabel('publish stdout')).toContainText('Published site');
+  await expect(activity.getByRole('link', { name: 'Open in Pipelines' })).toHaveAttribute('href', saved);
+  // A reassigned recipient must not inherit the pinned log viewer.
+  node.nodeId = '9eaed27c-892b-40a1-b80c-3783017bbcb4';
+  await page.reload();
+  await expect(activity.getByText(/No matching run/)).toBeVisible();
+  await expect(activity.getByLabel('publish stdout')).toHaveCount(0);
+  expect(preparations).toEqual([{ id: summary.id, expectedRevision: summary.revision, runId: run.id }]);
+  expect(starts).toEqual([{ runId: run.id, expectedDigest: digest }]);
+});

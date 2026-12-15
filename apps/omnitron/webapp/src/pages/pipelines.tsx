@@ -23,6 +23,7 @@ import { Can, useAccess } from 'src/auth/access';
 import { PlayIcon, RefreshIcon, PlusIcon, CloseIcon } from 'src/assets/icons';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { PipelineEditor } from 'src/components/pipeline-editor';
+import { RegisteredDeploymentButton } from 'src/components/registered-deployment';
 import { defaultStepDirectory } from 'src/components/pipeline-graph';
 import { pipelines, nodes } from 'src/netron/client';
 import { formatDate, formatDuration } from 'src/utils/formatters';
@@ -89,12 +90,6 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   const [pageSize, setPageSize] = useState(25);
   const { definitions: readDefinitions, runs: readRuns, detail: readDetail } = reads;
   const readNodes = can('OmnitronNodes.listNodes');
-  const targets = usePolledResource(() => nodes.listNodes(), {
-    intervalMs: 30_000,
-    enabled: readNodes && Boolean(runDefinition || selectedRun), resourceKey: Number(readNodes),
-  });
-  const targetLabel = (id?: string) =>
-    !id || id === 'local' ? 'Local daemon host' : (targets.data?.find((node) => node.id === id)?.name ?? id);
   const definitionsPage = { offset: section === 'definitions' ? page * pageSize : 0, limit: pageSize };
   const pageKey = JSON.stringify(definitionsPage);
   const scoped = usePolledResource(() => pipelines.listWorkspace({ ...workspace!, limit: 100, definitionsPage }), {
@@ -108,6 +103,12 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   const definitionTotal = workspace ? scoped.data?.definitionTotal : automations.data?.total;
   const historyData = workspace ? scoped.data?.runs : history.data;
   const definitions = automationData ?? [];
+  const targets = usePolledResource(() => nodes.listNodes(), {
+    intervalMs: 30_000, resourceKey: Number(readNodes),
+    enabled: readNodes && Boolean(runDefinition || selectedRun || (section === 'definitions' && definitions.some(item => item.deployment))),
+  });
+  const targetLabel = (id?: string) =>
+    !id || id === 'local' ? 'Local daemon host' : (targets.error ? id : targets.data?.find((node) => node.id === id)?.name ?? id);
   const runs = historyData ?? [];
   const total = section === 'definitions' ? definitionTotal : historyData?.length;
   useEffect(() => {
@@ -170,7 +171,13 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
         </Button>
       ),
     },
-    { key: 'description', header: 'Description', render: (item) => item.description || '—' },
+    { key: 'description', header: 'Description', render: (item) => item.deployment
+      ? <Stack sx={{ overflowWrap: 'anywhere' }}>
+          <Typography variant="body2">Deploy {item.deployment.project} / {item.deployment.stack}</Typography>
+          <Typography variant="caption" color="text.secondary" title={item.deployment.revision}>
+            {item.deployment.revision.slice(0, 12)} · {targetLabel(item.deployment.nodeId)}
+          </Typography>
+        </Stack> : item.description || '—' },
     { key: 'stepCount', header: 'Steps', render: (item) => item.stepCount },
     {
       key: 'actions',
@@ -178,7 +185,10 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
       align: 'right',
       render: (item) => (
         <Stack direction="row" sx={{ justifyContent: 'flex-end', gap: 1 }}>
-          <Can permission="OmnitronPipelines.executePipeline">
+          {item.deployment
+            ? <RegisteredDeploymentButton selection={{ id: item.id, revision: item.revision, deployment: item.deployment }}
+                workspace={workspace} nodeLabel={targetLabel(item.deployment.nodeId)} disabled={pending || Boolean(automationError)} />
+            : <Can permission="OmnitronPipelines.executePipeline">
             <Button
               size="small"
               startIcon={<PlayIcon />}
@@ -187,7 +197,7 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
             >
               Run
             </Button>
-          </Can>
+          </Can>}
           <Can permission="OmnitronPipelines.deletePipeline">
             <IconButton size="small" title={`Delete ${item.name}`} disabled={pending} onClick={() => setRemove(item)}>
               <CloseIcon />
@@ -458,7 +468,11 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
                 })}>Continue remaining steps</Button>
               </Can>
             </Stack>}
-            {run.status === 'awaiting-review' && (
+            {run.status === 'awaiting-review' && run.deployment && run.review && (
+              <RegisteredDeploymentButton existing={run} selection={{ id: run.pipelineId, revision: run.review.definitionRevision,
+                deployment: run.deployment }} workspace={workspace} nodeLabel={targetLabel(run.deployment.nodeId)} disabled={pending || Boolean(detail.error)} />
+            )}
+            {run.status === 'awaiting-review' && !run.deployment && (
               <Can permission="OmnitronPipelines.startRun">
                 <Button sx={{ mt: 2 }} variant="contained" disabled={pending} onClick={() => act(async () => {
                   const definition = await pipelines.getPipeline({ id: run.pipelineId, ...(workspace && { workspace }) });

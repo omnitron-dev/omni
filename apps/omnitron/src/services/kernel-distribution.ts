@@ -7,7 +7,7 @@ import { shellEscape } from '../shared/shell-escape.js';
 import { resolveKernelBuild } from './kernel-catalog.js';
 import { loadRuntimeExtractor } from '../release/runtime-extractor.js';
 import { publishRuntimeTree, syncRuntimeEntries } from '../daemon/runtime-publication.js';
-import { managedApplicationCommand, pinnedRolloutEndpoint } from './managed-rollout.js';
+import { assertRolloutOwnerAvailable, managedApplicationCommand, pinnedRolloutEndpoint, type RolloutOwnerPolicy } from './managed-rollout.js';
 import { DEFAULT_LEASE_TIMING } from './node-deploy-lease.js';
 import { remoteNode } from './host-upgrade.js';
 import type { RemoteDeployer, DeployTarget } from './remote-deployer.service.js';
@@ -36,13 +36,13 @@ export async function stageCatalogRuntime(
   deployer: Pick<RemoteDeployer, 'inspectInstalledBundle' | 'readFromNode' | 'uploadToNode'>,
   target: DeployTarget,
   commit: string,
-  excludeOwnerId?: string,
+  owners: RolloutOwnerPolicy = {},
   completedScope?: string,
 ) {
   if (!target.expectedHostFingerprint) throw Error('A pinned SSH host key is required for kernel distribution');
   const bundle = await deployer.inspectInstalledBundle(target);
   if (!bundle.managed) throw Error('Kernel distribution requires independently supervised services');
-  if (excludeOwnerId !== undefined && bundle.managed.ownerId === excludeOwnerId) throw Error('The target resolves to the coordinating execution owner');
+  assertRolloutOwnerAvailable(bundle.managed.ownerId, owners);
   const managed = bundle.managed;
   if (!managed.ownerId || !/^[a-f0-9]{64}$/.test(managed.ownerArtifact) ||
       ![managed.ownerPid, managed.backendPid].every(pid => Number.isSafeInteger(pid) && pid > 0))

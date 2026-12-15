@@ -66,6 +66,115 @@ function fixture() {
 }
 
 describe('durable managed fleet kernel controller', () => {
+  it('stages and hands off an independent node while preserving the lost dispatch across SQLite connections', async () => {
+    const { service, observer, driver, switchRuntime, store } = fixture();
+    const original = await ready(service, commit, ['a', 'b']);
+    const reviewed = await ready(observer, commit, ['a']);
+    switchRuntime.mockRejectedValueOnce(Error('lost reply'));
+    service.start(original.id);
+    await vi.waitFor(() => expect(observer.get(original.id)?.state).toBe('uncertain'));
+    driver.reconcileManagedRollout.mockRejectedValueOnce(Error('no terminal evidence'));
+    await expect(observer.reconcile(original.id)).rejects.toThrow('no terminal evidence');
+    const before = store.kvGetSync(recordKey(original.id));
+    expect(service.get(original.id)?.targets.map(t => t.state)).toEqual(['uncertain', 'ready']);
+    await expect(service.plan(commit, ['b', 'a'], undefined, true)).rejects.toThrow(original.id);
+    expect(() => observer.start(reviewed.id)).toThrow(original.id);
+    const next = await observer.plan(commit, ['b'], undefined, true);
+    await vi.waitFor(() => expect(service.get(next.id)?.state).toBe('planned'));
+    expect(driver.inspectManagedRollout).toHaveBeenLastCalledWith(expect.objectContaining({ host: 'b' }), commit,
+      expect.objectContaining({ stage: true, fencedOwners: new Map([['owner-a', original.id]]) }));
+    service.start(next.id);
+    await vi.waitFor(() => expect(observer.get()?.state).toBe('succeeded'));
+    expect(driver.activateManagedRollout.mock.calls.map(([target]) => target.host)).toEqual(['a', 'b']);
+    expect(store.kvGetSync(recordKey(original.id))).toEqual(before);
+    expect(store.kvGetSync('fleet:kernel:v1:index')).toEqual({ latest: next.id, active: original.id });
+    await expect(observer.plan(commit, ['a'])).rejects.toThrow(original.id);
+    expect((await service.reconcile(original.id)).targets.map(t => t.state)).toEqual(['succeeded', 'ready']);
+    expect(observer.get()?.id).toBe(next.id);
+    expect((await ready(observer, commit, ['a'])).state).toBe('planned');
+  });
+
+  it('rejects aliases at review, before staging and on re-admission of an earlier plan', async () => {
+    const { service, observer, driver, switchRuntime, nodes, proof } = fixture();
+    driver.inspectManagedRollout.mockResolvedValueOnce(proof('a'));
+    const alias = await ready(observer, commit, ['b']);
+    const original = await ready(service, commit, ['a']);
+    switchRuntime.mockRejectedValueOnce(Error('lost reply'));
+    service.start(original.id);
+    await vi.waitFor(() => expect(observer.get(original.id)?.state).toBe('uncertain'));
+    expect(() => observer.start(alias.id)).toThrow(original.id);
+    driver.inspectManagedRollout.mockClear();
+    for (const target of [{ host: 'other', expectedHostFingerprint: 'pin-a' }, { host: 'A.', expectedHostFingerprint: 'new-key' }]) {
+      nodes.nodeToDeployTarget.mockResolvedValueOnce(target);
+      const blocked = await observer.plan(commit, ['b'], undefined, true);
+      await vi.waitFor(() => expect(service.get(blocked.id)?.targets[0]?.reason).toContain(original.id));
+    }
+    expect(driver.inspectManagedRollout).not.toHaveBeenCalled();
+    driver.inspectManagedRollout.mockResolvedValueOnce(proof('a'));
+    expect((await ready(service, commit, ['b'])).targets[0]?.reason).toContain(original.id);
+    expect(driver.activateManagedRollout).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases only the proven operation when reconciling during another handoff', async () => {
+    const { service, observer, driver, switchRuntime, store } = fixture();
+    const first = await ready(service, commit, ['a']);
+    const second = await ready(observer, commit, ['b']);
+    const gate = Promise.withResolvers<void>();
+    switchRuntime.mockRejectedValueOnce(Error('lost reply')).mockImplementationOnce(() => gate.promise);
+    service.start(first.id);
+    await vi.waitFor(() => expect(observer.get(first.id)?.state).toBe('uncertain'));
+    observer.start(second.id);
+    await vi.waitFor(() => expect(driver.activateManagedRollout).toHaveBeenCalledTimes(2));
+    expect(store.kvGetSync('fleet:kernel:v1:index')).toEqual({ latest: second.id, active: [first.id, second.id] });
+    expect((await service.reconcileSuperseded(first.id, 'e'.repeat(40), async () => {})).state).toBe('failed');
+    await expect(service.plan(commit, ['a'])).rejects.toThrow(second.id);
+    gate.resolve();
+    await vi.waitFor(() => expect(service.get(second.id)?.state).toBe('succeeded'));
+    expect(service.get(first.id)?.targets[0]?.supersession?.originalReason).toContain('lost reply');
+  });
+
+  it('retains two independent losses and fails closed on incomplete pins, missing records or duplicate holders', async () => {
+    const { service, observer, switchRuntime, store } = fixture();
+    const index = 'fleet:kernel:v1:index';
+    const first = await ready(service, commit, ['a']);
+    const second = await ready(observer, commit, ['b']);
+    switchRuntime.mockRejectedValue(Error('lost reply'));
+    for (const plan of [first, second]) {
+      service.start(plan.id);
+      await vi.waitFor(() => expect(observer.get(plan.id)?.state).toBe('uncertain'));
+    }
+    await expect(observer.plan(commit, ['a'])).rejects.toThrow(first.id);
+    await expect(service.plan(commit, ['b'])).rejects.toThrow(second.id);
+    expect((await observer.reconcile(second.id)).state).toBe('succeeded');
+    const item = store.kvGetSync<{ observations: {endpoint: string}[] }>(recordKey(first.id))!;
+    item.observations[0]!.endpoint = '[""]';
+    store.kvSetSync(recordKey(first.id), item);
+    await expect(observer.plan(commit, ['b'])).rejects.toThrow(/recipient|endpoint/i);
+    store.kvSetSync(index, { latest: second.id, active: [first.id, first.id] });
+    expect(() => observer.get()).toThrow('Corrupt');
+    store.kvSetSync(index, { latest: second.id, active: [randomUUID(), first.id] });
+    await expect(observer.plan(commit, ['b'])).rejects.toThrow(/missing|corrupt/i);
+  });
+
+  it('refuses both clearance and another writer if a lost outcome cannot identify a unique recipient', async () => {
+    const { service, observer, driver, switchRuntime, store } = fixture();
+    const original = await ready(service, commit);
+    switchRuntime.mockRejectedValueOnce(Error('lost reply'));
+    service.start(original.id);
+    await vi.waitFor(() => expect(observer.get(original.id)?.state).toBe('uncertain'));
+    const record = store.kvGetSync<{ rollout: typeof original }>(recordKey(original.id))!;
+    for (const state of ['ready', 'uncertain'] as const) {
+      for (const target of record.rollout.targets) target.state = state;
+      store.kvSetSync(recordKey(original.id), record);
+      await expect(observer.plan(commit, ['b'])).rejects.toThrow('Corrupt kernel rollout dispatch');
+      await expect(service.reconcile(original.id)).rejects.toThrow('Corrupt kernel rollout dispatch');
+      await expect(service.reconcileSuperseded(original.id, 'e'.repeat(40), async () => {})).rejects.toThrow('Corrupt kernel rollout dispatch');
+      expect(store.kvGetSync(recordKey(original.id))).toEqual(record);
+    }
+    expect(driver.reconcileManagedRollout).not.toHaveBeenCalled();
+    expect(driver.observeSupersedingRuntime).not.toHaveBeenCalled();
+  });
+
   it('ends an unconfirmed operation only with a reviewed replacement and preserves its history', async () => {
     const { service, observer, switchRuntime, driver } = fixture();
     const plan = await ready(service, commit);
@@ -458,6 +567,8 @@ describe('durable managed fleet kernel controller', () => {
     expect(observer.start(plan.id).state).toBe('uncertain');
     expect(driver.activateManagedRollout).not.toHaveBeenCalled();
     await expect(observer.plan(commit)).rejects.toThrow(plan.id);
+    expect((await ready(observer, commit, ['a'])).state).toBe('planned');
+    expect(store.kvGetSync(key)).toEqual({ ...original, writer });
     driver.reconcileManagedRollout.mockResolvedValueOnce('rolled-back');
     expect((await observer.reconcile(plan.id)).targets[0]?.state).toBe('rolled-back');
     expect(driver.activateManagedRollout).not.toHaveBeenCalled();
@@ -482,7 +593,7 @@ describe('durable managed fleet kernel controller', () => {
       store.kvSetSync(key, { ...record, writer: { token: 'f7c8e9c4-0d96-4bf9-ab32-42d44d824981', pid: worker.pid, started: 1, birth } });
       store.kvSetSync('fleet:kernel:v1:index', { latest: plan.id, active: plan.id });
       expect(observer.get(plan.id)?.state).toBe('running');
-      await expect(observer.plan(commit)).rejects.toThrow(plan.id);
+      await expect(observer.plan(commit, ['a'])).rejects.toThrow(plan.id);
       await expect(observer.reconcile(plan.id)).rejects.toThrow();
     }
     worker.kill('SIGTERM'); await closed;

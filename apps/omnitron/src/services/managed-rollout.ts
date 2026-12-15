@@ -48,6 +48,25 @@ export function pinnedRolloutEndpoint(target: DeployTarget): string {
   return JSON.stringify([target.expectedHostFingerprint, target.host, target.sshPort ?? 22, target.username ?? '', target.daemonPort ?? 9700]);
 }
 
+/** Changing the login, registration or daemon port cannot release a pending SSH recipient. */
+export function rolloutRecipient(endpoint: string) {
+  let pin: unknown;
+  try { pin = JSON.parse(endpoint); } catch { throw Error('Invalid kernel rollout endpoint'); }
+  const port = (value: number) => Number.isInteger(value) && value >= 1 && value <= 65535;
+  if (!Array.isArray(pin) || pin.length !== 5 || typeof pin[0] !== 'string' || !pin[0].trim() ||
+      typeof pin[1] !== 'string' || !pin[1].trim() || !port(pin[2]) || typeof pin[3] !== 'string' || !port(pin[4]))
+    throw Error('Invalid kernel rollout endpoint');
+  return { fingerprint: pin[0] as string, address: JSON.stringify([pin[1].trim().toLowerCase().replace(/\.$/, ''), pin[2]]) };
+}
+
+export type RolloutOwnerPolicy = { excludeOwnerId?: string; fencedOwners?: ReadonlyMap<string, string> };
+
+export function assertRolloutOwnerAvailable(ownerId: string, policy: RolloutOwnerPolicy) {
+  if (policy.excludeOwnerId === ownerId) throw Error('The target resolves to the coordinating execution owner');
+  const id = policy.fencedOwners?.get(ownerId);
+  if (id) throw Error('Reconcile the unconfirmed kernel rollout for this execution owner: ' + id);
+}
+
 export class ManagedRolloutFailure extends Error {
   constructor(message: string, readonly outcome: 'unchanged' | 'rolled-back' | 'uncertain', options?: ErrorOptions) {
     super(message, options);

@@ -396,15 +396,36 @@ Normal pool recycling can invalidate a reviewed inventory. Before dispatch, a
 stale owner/PID/inventory/selection refuses the operation without handing off.
 Prepare a fresh guardian or fleet plan and review its new identities. Retain the
 old receipt. Once dispatch may have occurred, follow the original running
-operation or reconcile its uncertain outcome before planning further work.
+operation or reconcile its uncertain outcome before updating that recipient.
 
 Reconciliation distinguishes the original runtime with its original PID/revision
 (unchanged) from a verified return after activation (`rolled-back`). An unchanged
 target is recorded as `failed` with its evidence, rather than as a rollback. A failed
 batch can include an earlier successful target and unattempted later targets.
 CLI and Console preserve that per-target result. Reconciliation observes outcomes
-without replaying activation or restoring application data. An unprovable result
-remains uncertain and blocks a new rollout.
+without replaying activation or restoring application data.
+
+### Updating a different node after a lost reply
+
+The controller runs one preflight or activation at a time. If a handoff
+remains uncertain, keep the original ID. To update an independent machine,
+select it explicitly in **Plan update** or run
+`omnitron fleet rollout plan COMMIT NODE --stage --wait`. Review and apply the
+new plan as usual. A fleet-wide request that includes the unresolved node
+still stops. Use `omnitron fleet rollout status ID` to reopen the original
+receipt after the latest view has moved to the new plan.
+
+The controller retains the dispatched node ID, SSH address and port, host
+key and execution owner. A match on any of these identities blocks the
+recipient, including aliases and plans reviewed before the lost reply.
+The receiver's owner is checked before uploading an archive. A live writer
+or ambiguous dispatch evidence still blocks the queue. Interrupted work
+between dispatches requires `omnitron fleet rollout reconcile ID`.
+
+The journal preserves each unresolved dispatch separately. Reconciliation
+settles only the selected ID. Unattempted nodes require a fresh plan. Before
+rolling back to a controller with a single rollout slot, reconcile outstanding
+operations. That controller refuses an index with multiple pending IDs.
 
 ### A different installation replaced a lost handoff
 

@@ -6,7 +6,8 @@ import type { KernelRollout, KernelRolloutTarget, LegacyStageFenceObservation, S
 import { readNativeFence } from './legacy-stage-fence.js';
 import type { DeployTarget, RemoteDeployer } from './remote-deployer.service.js';
 import { describeFailure } from './audit.service.js';
-import { assertKernelReplacement, ManagedRolloutFailure, pinnedRolloutEndpoint, type ManagedRolloutObservation, type ManagedSelection } from './managed-rollout.js';
+import { assertKernelReplacement, assertRolloutOwnerAvailable, ManagedRolloutFailure, pinnedRolloutEndpoint, rolloutRecipient,
+  type ManagedRolloutObservation, type ManagedSelection } from './managed-rollout.js';
 import { assertBackendHandoffAdmission } from '../daemon/backend-handoff-types.js';
 
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvUpdateSync' | 'kvInsertOnceSync'>;
@@ -33,7 +34,9 @@ function validObservation(p: ManagedRolloutObservation, commit: string, requireA
   return p && p.commit === commit && hash(p.previous, 64) && hash(p.candidate, 64) && hash(p.appsDigest, 64) &&
     typeof p.ownerId === 'string' && p.ownerId.length > 0 && positive(p.ownerPid) && positive(p.backendPid) && positive(p.selectionRevision);
 }
-type Index = { latest: string; active: string | null };
+// Keep a single intent in the original slot. Older controllers reject an array
+// and cannot accidentally drop an unresolved intent on rollback.
+type Index = { latest: string; active: string | string[] | null };
 type Writer = { token: string; pid: number; started: number; birth: string | null; lifetime?: string | null };
 type Record = {
   rollout: KernelRollout;
@@ -46,8 +49,62 @@ type Record = {
 };
 
 function checkIndex(index: Index | null) {
-  if (index !== null && (!uuid(index.latest) || (index.active !== null && !uuid(index.active)))) throw Error('Corrupt kernel rollout index');
+  if (index === null) return null;
+  const { active } = index;
+  if (!uuid(index.latest) || (Array.isArray(active)
+    ? active.length < 2 || active.length > 128 || !active.every(uuid) || new Set(active).size !== active.length
+    : active !== null && !uuid(active))) throw Error('Corrupt kernel rollout index');
   return index;
+}
+
+function holders(index: Index | null) {
+  const active = index?.active;
+  return Array.isArray(active) ? active : active ? [active] : [];
+}
+
+function release(index: Index, id: string) {
+  const retained = holders(index).filter(other => other !== id);
+  index.active = retained.length > 1 ? retained : retained[0] ?? null;
+}
+
+// Dispatch is serial. A lost reply must identify exactly one target, preceded
+// only by successes and followed only by targets that never ran.
+function dispatchIndex(rollout: KernelRollout) {
+  const { targets, state, id } = rollout;
+  const i = targets.findIndex(node => node.state === 'uncertain' || node.state === 'running');
+  if (i === -1 && state === 'running') return i; // Worker stopped between dispatches.
+  if (!targets[i]?.nodeId || targets[i].state !== state ||
+      targets.some((node, j) => j < i ? node.state !== 'succeeded' : j > i && !['ready', 'current'].includes(node.state)))
+    throw Error('Corrupt kernel rollout dispatch: ' + id);
+  return i;
+}
+
+/** Derived only from committed dispatch evidence. The registry may have
+ * removed or renamed a target, or enrolled the same machine a second time. */
+class RecipientFences {
+  readonly fencedOwners = new Map<string, string>();
+  private readonly fingerprints = new Map<string, string>();
+  private readonly addresses = new Map<string, string>();
+
+  retain(record: Record, requested: string[]) {
+    const { id, targets } = record.rollout;
+    const i = dispatchIndex(record.rollout);
+    const pin = record.observations[i];
+    if (!pin) throw Error('Reconcile the interrupted kernel rollout between dispatches: ' + id);
+    if (requested.includes(targets[i]!.nodeId)) throw Error('Reconcile the unconfirmed kernel rollout for this node: ' + id);
+    const { fingerprint, address } = this.checkEndpoint(pin.endpoint);
+    assertRolloutOwnerAvailable(pin.preflight.ownerId, this);
+    this.fencedOwners.set(pin.preflight.ownerId, id);
+    this.fingerprints.set(fingerprint, id);
+    this.addresses.set(address, id);
+  }
+
+  checkEndpoint(endpoint: string) {
+    const recipient = rolloutRecipient(endpoint);
+    const id = this.fingerprints.get(recipient.fingerprint) ?? this.addresses.get(recipient.address);
+    if (id) throw Error('Reconcile the unconfirmed kernel rollout for this SSH recipient: ' + id);
+    return recipient;
+  }
 }
 
 // Distinguish a reused PID from the original controller. When an OS cannot
@@ -140,7 +197,7 @@ export class KernelRolloutService {
     return result;
   }
 
-  /** All records and the active pointer share one FULL synchronous SQLite transaction. */
+  /** All records and the active set share one FULL synchronous SQLite transaction. */
   private change(id: string, update: (record: Record, index: Index) => void | boolean) {
     let updated!: Record;
     this.store.kvUpdateSync<Index>(INDEX, index => {
@@ -168,7 +225,7 @@ export class KernelRolloutService {
       this.abandonPlanning(rollout);
     }
     if (rollout.state === 'running' && record.writer && !this.mayStillRun(record.rollout.id, record.writer)) {
-      rollout.state = 'uncertain'; rollout.reason = 'The originating rollout worker stopped. Reconcile the recorded dispatch before starting another rollout.';
+      rollout.state = 'uncertain'; rollout.reason = 'The originating rollout worker stopped. Reconcile the recorded dispatch before updating that node.';
       for (const target of rollout.targets) if (target.state === 'running') { target.state = 'uncertain'; target.reason = rollout.reason; }
     }
     return rollout;
@@ -182,6 +239,34 @@ export class KernelRolloutService {
     }
   }
 
+  /** Called inside the index transaction. One preflight or activation may run
+   * at a time. An interrupted handoff keeps its own recipient fenced until
+   * reconciliation. Concurrent reconciliation can only shrink this snapshot. */
+  private claim(index: Index, id: string, requested: string[], planning: boolean) {
+    const fences = new RecipientFences();
+    const retained: string[] = [];
+    for (const key of holders(index)) {
+      const held = this.read(key);
+      if (!held?.writer) throw Error('Missing or corrupt kernel rollout holder: ' + key);
+      const state = held.rollout.state;
+      if (state === 'planning' && planning && !this.mayStillRun(key, held.writer)) {
+        if (key !== id) {
+          this.abandonPlanning(held.rollout); held.rollout.updatedAt = now(); held.revision++; held.writer = null;
+          this.store.kvSetSync(recordKey(key), held);
+        }
+        continue;
+      }
+      if (state !== 'uncertain' && !(state === 'running' && !this.mayStillRun(key, held.writer)))
+        throw Error('Another kernel rollout holds the controller: ' + key);
+      fences.retain(held, requested);
+      retained.push(key);
+    }
+    if (retained.length >= 128) throw Error('Reconcile a pending kernel rollout before claiming another recipient');
+    index.latest = id;
+    index.active = retained.length ? [...retained, id] : id;
+    return fences;
+  }
+
   async plan(commit: string, nodeIds?: string[], id: string = randomUUID(), stage = false, revalidate?: Revalidate): Promise<KernelRollout> {
     this.assertController();
     if (typeof stage !== 'boolean') throw Error('stage must be boolean');
@@ -189,7 +274,7 @@ export class KernelRolloutService {
     if (nodeIds !== undefined && (!Array.isArray(nodeIds) || nodeIds.length === 0 || nodeIds.length > 128 ||
         nodeIds.some(nodeId => typeof nodeId !== 'string' || !nodeId || nodeId.length > 256) || new Set(nodeIds).size !== nodeIds.length))
       throw Error('Select one to 128 distinct node IDs in rollout order');
-    let pending: Record | undefined;
+    let pending: { rollout: KernelRollout; fences: RecipientFences } | undefined;
     this.store.kvUpdateSync<Index>(INDEX, index => {
       checkIndex(index);
       const existing = this.read(id);
@@ -199,29 +284,23 @@ export class KernelRolloutService {
         if (!index) throw Error('Missing kernel rollout index');
         if (existing.rollout.state !== 'planning' || this.mayStillRun(id, existing.writer!)) return index;
       }
-      if (index?.active) {
-        const held = this.read(index.active);
-        if (!held || held.rollout.state !== 'planning' || this.mayStillRun(index.active, held.writer!))
-          throw Error('Another kernel rollout holds the controller: ' + index.active);
-        if (index.active !== id) {
-          this.abandonPlanning(held.rollout); held.rollout.updatedAt = now(); held.revision++; held.writer = null;
-          this.store.kvSetSync(recordKey(index.active), held);
-        }
-      }
       const nodes = this.nodes.listNodes();
       const ids = existing?.rollout.targets.map(n => n.nodeId) ?? nodeIds ??
         nodes.filter(n => !n.isLocal).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)).map(n => n.id);
       if (!ids.length || ids.length > 128) throw Error('Select between one and 128 remote nodes');
+      const next = index ?? { latest: id, active: null };
+      const fences = this.claim(next, id, ids, true);
       const at = now();
       const rollout: KernelRollout = { id, commit, stage, createdAt: existing?.rollout.createdAt ?? at, updatedAt: at, state: 'planning', reason: null,
         targets: ids.map(nodeId => ({ nodeId, name: nodes.find(n => n.id === nodeId)?.name ?? nodeId, state: 'pending', reason: null,
           previous: null, candidate: null, ownerId: null, ownerPid: null, backupOperations: [] })) };
-      pending = { rollout, requestNodes: nodeIds ?? null, observations: ids.map(() => null), writer: this.writer, revision: (existing?.revision ?? -1) + 1 };
-      if (stage && (!existing || existing.stageEndpoints)) pending.stageEndpoints = existing?.stageEndpoints ?? ids.map(() => null);
-      this.store.kvSetSync(recordKey(id), pending);
-      return { latest: id, active: id };
+      const record: Record = { rollout, requestNodes: nodeIds ?? null, observations: ids.map(() => null), writer: this.writer, revision: (existing?.revision ?? -1) + 1 };
+      if (stage && (!existing || existing.stageEndpoints)) record.stageEndpoints = existing?.stageEndpoints ?? ids.map(() => null);
+      pending = { rollout, fences };
+      this.store.kvSetSync(recordKey(id), record);
+      return next;
     });
-    if (pending) this.launch(id, () => this.qualify(pending!.rollout, revalidate));
+    if (pending) this.launch(id, () => this.qualify(pending!.rollout, pending!.fences, revalidate));
     return this.get(id)!;
   }
 
@@ -237,7 +316,7 @@ export class KernelRolloutService {
     if (this.controllerOwner() === owner) throw Error('This SSH target is the initiating controller. Use the supervised local backend upgrade.');
   }
 
-  private async qualify(rollout: KernelRollout, revalidate?: Revalidate) {
+  private async qualify(rollout: KernelRollout, fences: RecipientFences, revalidate?: Revalidate) {
     const fingerprints = new Set<string>(), owners = new Set<string>();
     const { id, commit } = rollout;
     for (const [i, target] of rollout.targets.entries()) {
@@ -249,12 +328,13 @@ export class KernelRolloutService {
         if (node.isLocal) throw Error('Use local backend upgrade with its independent supervisor. The controller cannot certify its own handoff over this RPC.');
         const connection = await this.nodes.nodeToDeployTarget(target.nodeId);
         const endpoint = pinnedRolloutEndpoint(connection);
+        fences.checkEndpoint(endpoint);
         if (fingerprints.has(connection.expectedHostFingerprint!)) throw Error('Another target has the same SSH host key');
         fingerprints.add(connection.expectedHostFingerprint!);
         if (rollout.stage) {
           await revalidate?.();
           this.change(id, (record, index) => {
-            if (index.active !== id || record.writer?.token !== this.writer.token || record.rollout.state !== 'planning')
+            if (!holders(index).includes(id) || record.writer?.token !== this.writer.token || record.rollout.state !== 'planning')
               throw Error('Kernel preflight writer was fenced');
             if (!record.stageEndpoints) throw Error('Interrupted legacy staging has no recorded recipient. Review the node and create a fresh stage plan.');
             if (record.stageEndpoints[i] !== null && record.stageEndpoints[i] !== endpoint)
@@ -266,10 +346,12 @@ export class KernelRolloutService {
         const localOwner = this.controllerOwner();
         const observed = rollout.stage ? await this.driver.inspectManagedRollout(connection, commit, {
           stage: true, ...(localOwner && { excludeOwnerId: localOwner }),
+          ...(fences.fencedOwners.size && { fencedOwners: fences.fencedOwners }),
           ...(revalidate && { beforeStage: async () => { await revalidate(); this.assertController(); } }),
         }) : await this.driver.inspectManagedRollout(connection, commit);
         if (!validObservation(observed, commit)) throw Error('Invalid runtime or owner evidence');
         this.assertRemoteOwner(observed.ownerId);
+        assertRolloutOwnerAvailable(observed.ownerId, fences);
         if (owners.has(observed.ownerId)) throw Error('Another target resolves to this execution owner');
         owners.add(observed.ownerId);
         pin = { endpoint, preflight: observed };
@@ -277,14 +359,14 @@ export class KernelRolloutService {
           backupOperations: structuredClone(observed.admission.backups), state: observed.previous === observed.candidate ? 'current' : 'ready' });
       } catch (error) { target.state = 'blocked'; target.reason = describeFailure(error); }
       this.change(id, (record, index) => {
-        if (index.active !== id || record.writer?.token !== this.writer.token || record.rollout.state !== 'planning')
+        if (!holders(index).includes(id) || record.writer?.token !== this.writer.token || record.rollout.state !== 'planning')
           throw Error('Kernel preflight writer was fenced');
         record.rollout.targets[i] = target; record.observations[i] = pin;
         if (i === rollout.targets.length - 1) {
           const blocked = record.rollout.targets.some(n => n.state === 'blocked');
           record.rollout.state = blocked ? 'blocked' : 'planned';
           record.rollout.reason = blocked ? 'At least one selected target could not be qualified. No handoff is authorized.' : null;
-          record.writer = null; index.active = null;
+          record.writer = null; release(index, id);
         }
       });
     }
@@ -298,8 +380,12 @@ export class KernelRolloutService {
       if (run.rollout.state !== 'planned') throw Error('Only a reviewed ready plan can start. Reconcile uncertain outcomes or create a new plan.');
       if (run.observations.some(pin => !pin || !validObservation(pin.preflight, run.rollout.commit)))
         throw Error('This historical plan has no reviewed backup admission. Prepare a new plan before activation.');
-      if (index.active) throw Error('Another kernel rollout holds the controller: ' + index.active);
-      index.latest = id; index.active = id; run.writer = this.writer; run.rollout.state = 'running'; execute = true;
+      const fences = this.claim(index, id, run.rollout.targets.map(node => node.nodeId), false);
+      for (const pin of run.observations) {
+        fences.checkEndpoint(pin!.endpoint);
+        assertRolloutOwnerAvailable(pin!.preflight.ownerId, fences);
+      }
+      run.writer = this.writer; run.rollout.state = 'running'; execute = true;
       return true;
     });
     if (execute) this.launch(id, () => this.execute(record, revalidate));
@@ -308,10 +394,10 @@ export class KernelRolloutService {
 
   private updateRunning(id: string, update: (run: KernelRollout) => void) {
     return this.change(id, (record, index) => {
-      if (index.active !== id || record.writer?.token !== this.writer.token || record.rollout.state !== 'running')
+      if (!holders(index).includes(id) || record.writer?.token !== this.writer.token || record.rollout.state !== 'running')
         throw Error('Kernel rollout writer was fenced');
       update(record.rollout);
-      if (!['running','uncertain'].includes(record.rollout.state)) index.active = null;
+      if (!['running','uncertain'].includes(record.rollout.state)) release(index, id);
     });
   }
 
@@ -368,14 +454,12 @@ export class KernelRolloutService {
   async reconcileSuperseded(id: string, commit: string, revalidate: Revalidate): Promise<KernelRollout> {
     this.assertController();
     const record = this.read(id);
-    const active = checkIndex(this.store.kvGetSync<Index>(INDEX, { strict: true }))?.active;
-    if (!record || active !== id || record.rollout.state !== 'uncertain' || !record.writer ||
+    const active = holders(checkIndex(this.store.kvGetSync<Index>(INDEX, { strict: true })));
+    if (!record || !active.includes(id) || record.rollout.state !== 'uncertain' || !record.writer ||
         this.mayStillRun(id, record.writer) || !hash(commit, 40) || record.rollout.commit === commit)
       throw Error('Review a different installed commit for the active uncertain rollout after its writer exits');
-    const pending = record.rollout.targets.filter(t => t.state === 'running' || t.state === 'uncertain');
-    if (pending.length !== 1 || pending[0]!.state !== 'uncertain') throw Error('Expected one unconfirmed handoff');
-    const i = record.rollout.targets.indexOf(pending[0]!);
-    const { nodeId } = pending[0]!, pin = record.observations[i]!;
+    const i = dispatchIndex(record.rollout);
+    const { nodeId } = record.rollout.targets[i]!, pin = record.observations[i]!;
     const registered = async () => {
       this.assertRemoteOwner(pin.preflight.ownerId);
       if (!this.nodes.listNodes().some(n => n.id === nodeId && !n.isLocal))
@@ -389,7 +473,7 @@ export class KernelRolloutService {
     this.assertController();
     this.assertRemoteOwner(proof.ownerId);
     return this.change(id, (current, index) => {
-      if (index.active !== id || current.revision !== record.revision || current.rollout.state !== 'uncertain' ||
+      if (!holders(index).includes(id) || current.revision !== record.revision || current.rollout.state !== 'uncertain' ||
           !current.writer || this.mayStillRun(id, current.writer))
         throw Error('Rollout changed while its replacement was being observed');
       const target = current.rollout.targets[i]!;
@@ -399,7 +483,7 @@ export class KernelRolloutService {
       current.rollout.state = 'failed';
       current.rollout.reason = 'Superseded. No remaining targets were started. Create a new plan.';
       current.writer = null;
-      index.active = null;
+      release(index, id);
     }).rollout;
   }
 
@@ -409,7 +493,7 @@ export class KernelRolloutService {
     if (!record) throw Error('No kernel rollout ' + id);
     if (record.rollout.state !== 'uncertain' && !(record.rollout.state === 'running' && record.writer && !this.mayStillRun(record.rollout.id, record.writer)))
       throw Error('Only an uncertain rollout or one whose original writer exited can be reconciled');
-    const i = record.rollout.targets.findIndex(n => n.state === 'running' || n.state === 'uncertain');
+    const i = dispatchIndex(record.rollout);
     let result: ManagedSelection | undefined;
     if (i !== -1) {
       const pin = record.observations[i]!;
@@ -420,7 +504,7 @@ export class KernelRolloutService {
       } catch (error) {
         const reason = 'Reconciliation could not certify this node: ' + describeFailure(error);
         this.change(id, (current, index) => {
-          if (index.active !== id || current.revision !== record.revision) return false;
+          if (!holders(index).includes(id) || current.revision !== record.revision) return false;
           current.rollout.state = 'uncertain'; current.rollout.reason = reason;
           current.rollout.targets[i]!.state = 'uncertain'; current.rollout.targets[i]!.reason = reason;
           return true;
@@ -430,7 +514,7 @@ export class KernelRolloutService {
     }
     this.assertController();
     return this.change(id, (current, index) => {
-      if (index.active !== id || current.revision !== record.revision) throw Error('Rollout changed while its node was being observed');
+      if (!holders(index).includes(id) || current.revision !== record.revision) throw Error('Rollout changed while its node was being observed');
       if (result) {
         const target = current.rollout.targets[i]!;
         target.state = result === 'candidate' ? 'succeeded' : result === 'rolled-back' ? 'rolled-back' : 'failed';
@@ -443,7 +527,7 @@ export class KernelRolloutService {
       const complete = current.rollout.targets.every(n => n.state === 'succeeded');
       current.rollout.state = complete ? 'succeeded' : 'failed';
       current.rollout.reason = complete ? 'Confirmed by reconciliation' : 'Reconciled. Create a new plan for remaining targets.';
-      current.writer = null; index.active = null;
+      current.writer = null; release(index, id);
     }).rollout;
   }
 }

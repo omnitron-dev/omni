@@ -203,8 +203,13 @@ it('rejects an SSH alias of the coordinating owner before staging or uploading a
     inspectInstalledBundle: vi.fn().mockResolvedValue({ managed: { ownerId: 'coordinator-owner' } }),
     readFromNode: vi.fn(), uploadToNode: vi.fn(),
   };
-  await expect(stageCatalogRuntime(sender, { host: 'alias', expectedHostFingerprint: 'pinned' }, commit, 'coordinator-owner'))
+  await expect(stageCatalogRuntime(sender, { host: 'alias', expectedHostFingerprint: 'pinned' }, commit, { excludeOwnerId: 'coordinator-owner' }))
     .rejects.toThrow('coordinating execution owner');
+  const policy = { excludeOwnerId: 'another-owner', fencedOwners: new Map([['coordinator-owner', 'pending-id']]) };
+  for (const scope of [undefined, 'a'.repeat(64)]) {
+    await expect(stageCatalogRuntime(sender, { host: 'alias', expectedHostFingerprint: 'new-key' }, commit, policy, scope))
+      .rejects.toThrow('pending-id');
+  }
   expect(sender.readFromNode).not.toHaveBeenCalled();
   expect(sender.uploadToNode).not.toHaveBeenCalled();
 });
@@ -261,7 +266,7 @@ it('revalidates administrator authority after recovery inspection before clearin
   });
   try {
     await expect(driver.inspectManagedRollout(target, commit, { stage: true, beforeStage: authority })).rejects.toThrow('Session revoked');
-    expect(observed).toHaveBeenCalledExactlyOnceWith(driver, target, commit, undefined, scope);
+    expect(observed).toHaveBeenCalledExactlyOnceWith(driver, target, commit, { stage: true, beforeStage: authority }, scope);
     expect(authority).toHaveBeenCalledTimes(1);
   } finally { observed.mockRestore(); }
 });

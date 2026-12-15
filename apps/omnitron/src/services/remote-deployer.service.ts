@@ -61,7 +61,7 @@ import { shellEscape } from '../shared/shell-escape.js';
 import { dataChannelRequest, fromDataChannel, sshCommandRequest } from '../execution/data-channel.js';
 import { commandFailure } from '../execution/command-failure.js';
 import { activateManagedTarget, managedApplicationCommand, managedHostCommand, observeSupersedingRuntime, planManagedRollout, reconcileManagedTarget, workingTreeConnectionProbe,
-  type ManagedHostEvidence, type ManagedHostRequest, type ManagedRolloutObservation, type ManagedSelection } from './managed-rollout.js';
+  type ManagedHostEvidence, type ManagedHostRequest, type ManagedRolloutObservation, type ManagedSelection, type RolloutOwnerPolicy } from './managed-rollout.js';
 
 /** A node that could not be asked at all — the SSH call itself failed. */
 const UNREADABLE = -3;
@@ -1729,7 +1729,7 @@ export class RemoteDeployer {
   }
 
   async inspectManagedRollout(target: DeployTarget, commit: string,
-    options: { stage?: boolean; excludeOwnerId?: string; beforeStage?: () => Promise<void> } = {}): Promise<ManagedRolloutObservation> {
+    options: RolloutOwnerPolicy & { stage?: boolean; beforeStage?: () => Promise<void> } = {}): Promise<ManagedRolloutObservation> {
     this.assertManagedTarget(target);
     if (!/^[0-9a-f]{40}$/.test(commit)) throw Error('A full lowercase Git commit is required');
     const inspect = () => planManagedRollout(request => this.readManagedHost(target, request), commit);
@@ -1741,12 +1741,12 @@ export class RemoteDeployer {
     return this.underLease(target, 'stage managed kernel', async () => {
       await this.checkManagedTarget(target);
       await options.beforeStage?.();
-      const expected = await stageCatalogRuntime(this, target, commit, options.excludeOwnerId);
+      const expected = await stageCatalogRuntime(this, target, commit, options);
       const plan = await inspect();
       if (plan.candidate !== expected) throw Error('Installed runtime differs from the qualified catalog artifact');
       return plan;
     }, async scope => {
-      await stageCatalogRuntime(this, target, commit, options.excludeOwnerId, scope);
+      await stageCatalogRuntime(this, target, commit, options, scope);
       await options.beforeStage?.();
     });
   }

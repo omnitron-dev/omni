@@ -3,7 +3,8 @@
 import type { GateOutcome, ReleaseManifest } from '../release/manifest.js';
 import type { DeployProgressRecord, ReleaseDeploymentDto } from './dto/services.js';
 import { recoveryFromDeployment } from './dto/project.js';
-import type { DeploymentRecoveryInput, IProjectInfo, IStackInfo, ReleaseAdmission, ReleaseMigrationHistory } from './dto/project.js';
+import type { DeploymentRecoveryInput, IProjectInfo, IStackInfo, ReleaseAdmission, ReleaseMigrationHistory, StackStartReview } from './dto/project.js';
+import { reviewTargetFailures } from './command-result.js';
 import type { RuntimeReleaseEvidence } from '../config/types.js';
 import type { PipelineRun } from './dto/pipelines.js';
 import type { IProjectRpcService } from './dto/services.js';
@@ -17,6 +18,55 @@ export function validProducerGates(gates: unknown): gates is string[] {
     gates.every(gate => typeof gate === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,63}$/.test(gate));
 }
 const releaseDigest = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+/** Preservation is all-or-nothing. A target count is diagnostic, never permission
+ * to start a subset or to perform a replacement under a different review. */
+export function readPreservationReview(
+  review: StackStartReview,
+  scope: { project: string; stack: string; release?: string; prepared?: string; workingTree?: boolean },
+  admission?: ReleaseAdmission,
+) {
+  const targets = Array.isArray(review?.targets) ? review.targets : [];
+  const total = targets.length;
+  const reasons = new Set<string>();
+  if (admission && !admission.ok) reasons.add(admission.because || 'The release was refused.');
+  if (admission?.declarations === 'refresh-required') reasons.add(admission.declarationReason || 'Refresh the release declarations first.');
+  // Prepared reviews name the resolved allocation, which may differ from its
+  // logical name. Match the exact prepared source for that allocation.
+  const matches = review?.protocol === 1 && review.infrastructure === 'preserve' &&
+    (scope.prepared === undefined ? review.project === scope.project && review.stack === scope.stack
+      : releaseDigest(scope.prepared) && review.selection?.preparedSource === scope.prepared) &&
+    (!review.digest && !review.selection || (
+      (!scope.release || review.selection?.release === scope.release) &&
+      (!scope.workingTree || review.selection?.workingTree === true)));
+  if (!matches) reasons.add('The controller did not confirm a preservation review for this selection.');
+  if (!total) reasons.add('The controller returned no preservation targets.');
+  const nodes = new Set<string>();
+  let verified = 0;
+  for (const target of targets) {
+    const node = target?.node;
+    if (typeof node !== 'string' || !node.trim() || nodes.has(node)) {
+      reasons.add('The review contains an unnamed or repeated target.');
+      continue;
+    }
+    nodes.add(node);
+    const infra = target.infrastructure;
+    const ready = target.applicationOnly === true ? !infra
+      : infra?.protocol === 1 && infra.mode === 'preserve' && releaseDigest(infra.digest) &&
+        Array.isArray(infra.checks) && infra.checks.every(check => check?.state === 'pass');
+    if (ready && !target.reason && !target.refreshDeclarations) {
+      verified++;
+      continue;
+    }
+    const failures = reviewTargetFailures([target]);
+    if (!failures.length) reasons.add(node + ': preservation could not be verified.');
+    for (const failure of failures) reasons.add(failure);
+  }
+  if (total && verified === total && !releaseDigest(review?.digest)) reasons.add('The complete review digest is missing or invalid.');
+  const status = !reasons.size ? 'verified' : verified && verified < total ? 'partial' : 'blocked';
+  const summary = 'Infrastructure preservation' + (status === 'verified' ? '' : ' ' + status) + ' · ' + verified + '/' + total + ' targets verified';
+  return { status, verified, total, summary, reasons: [...reasons], matches } as const;
+}
 
 /** Only the issuer's bound result supplies the pins. Paths are a separate, controller-local decision. */
 export function preparationFromRun(run: PipelineRun | null,

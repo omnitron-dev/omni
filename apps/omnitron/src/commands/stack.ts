@@ -1,7 +1,6 @@
 import { stackHealthReading, healthLabel } from '../shared/stack-reading.js';
 import { readinessTimeout, waitForStackHealth } from './stack-readiness.js';
-import { reviewTargetFailures } from '../shared/command-result.js';
-import { assertPreparationReceipt, migrationHistoryAdvice, observeStackStart, preparationFromRun, reviewedDeploymentRecovery } from '../shared/release-reading.js';
+import { assertPreparationReceipt, migrationHistoryAdvice, observeStackStart, preparationFromRun, readPreservationReview, reviewedDeploymentRecovery } from '../shared/release-reading.js';
 /**
  * Stack CLI Commands — manage stacks on the running daemon
  *
@@ -12,7 +11,7 @@ import { log, table, note, prism } from '@xec-sh/kit';
 import { createDaemonClient, LONG_REQUEST_TIMEOUT, isRequestTimeout } from '../daemon/daemon-client.js';
 import { MAX_STARTUP_MS } from '../infrastructure/container-lifecycle.js';
 import { FIRST_WRITE_PHYSICAL_TIMEOUT_MS, isLostRpcAcknowledgement, type IProjectRpcService, type IOmnitronNodesService } from '../shared/dto/services.js';
-import { stackStartRefusals, type DeploymentRecoveryInput } from '../shared/dto/project.js';
+import { stackStartRefusals, type DeploymentRecoveryInput, type ReleaseAdmission } from '../shared/dto/project.js';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { emitJson, emitError, emitStep, emitSuccess, emitInfo, isJsonMode } from './output.js';
 import { shellEscape } from '../shared/shell-escape.js';
@@ -665,18 +664,22 @@ export async function stackStartCommand(
     if (opts?.deploymentReview !== undefined && (!opts.release || !/^[a-f0-9]{64}$/.test(opts.deploymentReview) || opts.dryRun ||
         opts.review || opts.prepared || opts.workingTree || opts.allowDirty || opts.reinstall || opts.infrastructure))
       throw Error('Use --deployment-review only with the exact --release from check-release');
+    let admitted: ReleaseAdmission | undefined;
     if (opts?.dryRun && opts.release && !opts.infrastructure && !opts.prepared && !opts.workingTree && !opts.allowDirty && !opts.reinstall && !opts.review) {
-      const admitted = await svc.checkRelease({ project: projectName, stack: stackName, release: opts.release, ...(recovery && { recovery }) });
+      admitted = await svc.checkRelease({ project: projectName, stack: stackName, release: opts.release, ...(recovery && { recovery }) });
       const confirmed = reviewedDeploymentRecovery(admitted, recovery);
       if (recovery || admitted.deployment || admitted.state === 'replacement-unavailable') {
-        if (!admitted.ok) process.exitCode = 1;
-        const action = admitted.ok && admitted.deployment && releaseDeploymentCommand(projectName, stackName, opts.release, admitted.deployment.digest, confirmed);
-        if (!emitJson(action ? { ...admitted, action } : admitted)) {
+        const action = admitted.ok && admitted.state !== 'replacement-unavailable' && admitted.deployment &&
+          /^[a-f0-9]{64}$/.test(admitted.deployment.digest) &&
+          releaseDeploymentCommand(projectName, stackName, opts.release, admitted.deployment.digest, confirmed);
+        const refusal = !admitted.ok && admitted.because || 'The controller did not confirm a complete replacement review.';
+        if (!action) process.exitCode = 1;
+        if (!(action ? emitJson({ ...admitted, action }) : emitJson({ ...admitted, ok: false }, refusal))) {
           if (admitted.deployment && action) {
             printReplacementSummary(projectName, stackName, admitted.deployment);
             emitInfo(action);
           } else {
-            emitError(admitted.because);
+            emitError(refusal);
             if (admitted.migrationHistory) emitInfo(migrationHistoryAdvice(admitted.migrationHistory));
           }
         }
@@ -692,30 +695,37 @@ export async function stackStartCommand(
       ? await svc.reviewPreparedStackStart({ project: projectName, stack: stackName, release: opts.release!, digest: opts.prepared })
       : opts?.dryRun || opts?.infrastructure === 'preserve'
         ? await svc.reviewStackStart({ project: projectName, stack: stackName, ...opts, infrastructure: 'preserve' }) : null;
-    if (review && (review.protocol !== 1 || review.infrastructure !== 'preserve')) throw Error('Controller did not confirm preservation capability; no start was requested');
-    if (opts?.dryRun && review) {
-      if (!review.digest) process.exitCode = 1;
-      const refresh = review.targets.find(target => target.refreshDeclarations)?.refreshDeclarations;
+    const scope = { project: projectName, stack: stackName, ...(opts?.release && { release: opts.release }) };
+    const preservation = review && readPreservationReview(review, { ...scope,
+      ...(opts?.prepared !== undefined && { prepared: opts.prepared }), ...(opts?.workingTree && { workingTree: true }) }, admitted);
+    if (opts?.dryRun) {
+      if (!review || !preservation || !Array.isArray(review.targets)) throw Error('The controller returned no preservation review. No start was requested.');
+      const refusal = preservation.status === 'verified' ? undefined : [preservation.summary, ...preservation.reasons].join('\n');
+      if (refusal) process.exitCode = 1;
+      const refresh = preservation.matches && review.targets.find(target => target?.refreshDeclarations)?.refreshDeclarations;
       const action = refresh && declarationRefreshCommand(projectName, stackName, refresh.release);
-      if (!emitJson({ ...review, ...(action && { action }) })) {
+      if (!emitJson({ ...review, digest: refusal ? null : review.digest, preservation, ...(action && { action }) }, refusal)) {
+        if (refusal) emitError(refusal);
+        else emitSuccess(preservation.summary);
         for (const target of review.targets) {
+          if (!target) continue;
           if (target.applicationOnly) emitInfo(`${target.node}: application launch only. Infrastructure is managed separately.`);
-          if (target.reason) emitInfo(`${target.node}: ${target.reason}`);
-          for (const check of target.infrastructure?.checks ?? []) emitInfo(`${target.node}: ${check.resource}: ${check.state}: ${check.message}`);
+          for (const check of target.infrastructure?.checks ?? []) {
+            if (check.state === 'pass') emitInfo(`${target.node}: ${check.resource}: ${check.state}: ${check.message}`);
+          }
         }
         if (action) emitInfo('Administrator: ' + action);
-        if (review.digest) emitInfo(`Review digest: ${review.digest}`);
+        if (!refusal) emitInfo(`Review digest: ${review.digest}`);
       }
       return;
     }
-    if (opts?.infrastructure === 'preserve' && (!review?.digest || (opts.review !== undefined && opts.review !== review.digest))) {
+    if (opts?.infrastructure === 'preserve' && (preservation?.status !== 'verified' || !review?.digest || (opts.review !== undefined && opts.review !== review.digest))) {
       const reason = review?.targets.some(target => target.refreshDeclarations) ? 'declarations-refresh-required' : 'infrastructure-review-changed';
       throw Errors.conflict(['Current infrastructure or launch differs from the review; no start was requested. Inspect again, or reconcile separately.',
-        ...reviewTargetFailures(review?.targets)].join('\n'), { reason });
+        ...(preservation?.reasons ?? [])].join('\n'), { reason });
     }
     emitStep(`Starting stack ${projectName}/${stackName}...`);
 
-    const scope = { project: projectName, stack: stackName, ...(opts?.release && { release: opts.release }) };
     const start = () => opts?.deploymentReview
       ? svc.deployReviewedRelease({ project: projectName, stack: stackName, release: opts.release!, review: opts.deploymentReview, ...(recovery && { recovery }) })
       : svc.startStack({

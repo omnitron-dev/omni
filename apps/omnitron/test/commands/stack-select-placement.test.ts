@@ -118,8 +118,7 @@ it('shows the refusal without a launch command or an implicit start request', as
   const refusal = { ok: false, state: 'replacement-unavailable', because: 'Missing return release' };
   rpc.checkRelease.mockResolvedValue(refusal);
   await stackStartCommand('sample', 'prod', { release: 'release-2', dryRun: true });
-  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith({ ...refusal });
-  expect(output.emitJson.mock.calls[0]).toEqual([expect.not.objectContaining({ action: expect.anything() })]);
+  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(refusal, refusal.because);
   expect(process.exitCode).toBe(1);
   await stackStartCommand('sample', 'prod', { release: 'release-2', deploymentReview: 'f'.repeat(64), workingTree: true });
   expect(rpc.reviewStackStart).not.toHaveBeenCalled();
@@ -151,7 +150,29 @@ it('explains an additive-history refusal in check-release and preserves its evid
   expect(output.emitInfo).toHaveBeenCalledWith(expect.stringMatching(/physical return point/));
   expect(process.exitCode).toBe(1);
   await stackStartCommand('sample', 'prod', { release: 'next', dryRun: true });
-  expect(output.emitJson).toHaveBeenLastCalledWith(refusal);
+  expect(output.emitJson).toHaveBeenLastCalledWith(refusal, refusal.because);
+  expect(rpc.startStack).not.toHaveBeenCalled();
+  expect(rpc.deployReviewedRelease).not.toHaveBeenCalled();
+});
+
+it('summarizes refused targets and each failing check in human output without offering an unverified review', async () => {
+  rpc.checkRelease.mockResolvedValue({ ok: true, because: 'Release verified' });
+  rpc.reviewStackStart.mockResolvedValue({ project: 'sample', stack: 'prod', protocol: 1, infrastructure: 'preserve',
+    selection: { release: 'next' }, digest: null, targets: [{ node: 'first', applicationOnly: true },
+      { node: 'second', infrastructure: { checks: [{ resource: 'gateway', state: 'blocked', message: 'Receipt expired' }] } }] });
+  output.emitJson.mockReturnValueOnce(false);
+  await stackStartCommand('sample', 'prod', { release: 'next', dryRun: true });
+  expect(output.emitError).toHaveBeenCalledExactlyOnceWith('Infrastructure preservation partial · 1/2 targets verified\nsecond: gateway: Receipt expired');
+  expect(output.emitInfo).not.toHaveBeenCalledWith(expect.stringContaining('Review digest'));
+  expect(process.exitCode).toBe(1);
+  expect(rpc.startStack).not.toHaveBeenCalled();
+});
+
+it('never starts a stack when the controller returns no dry-run receipt', async () => {
+  rpc.reviewStackStart.mockResolvedValueOnce(null);
+  await stackStartCommand('sample', 'prod', { dryRun: true });
+  expect(process.exitCode).toBe(1);
+  expect(output.emitError).toHaveBeenCalled();
   expect(rpc.startStack).not.toHaveBeenCalled();
   expect(rpc.deployReviewedRelease).not.toHaveBeenCalled();
 });

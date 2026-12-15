@@ -33,7 +33,7 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 
 import type { DeploymentRecoveryInput, DeployProgressRecord, IStackInfo, ReleaseAdmission, ReleaseSummary } from '@omnitron-dev/omnitron/dto/services';
-import { migrationHistoryAdvice, observeStackStart, reviewedDeploymentRecovery } from '@omnitron-dev/omnitron/release-reading';
+import { migrationHistoryAdvice, observeStackStart, readPreservationReview, reviewedDeploymentRecovery } from '@omnitron-dev/omnitron/release-reading';
 import { useAccess } from 'src/auth/access';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { invokeStackLifecycle, project as projectRpc } from 'src/netron/client';
@@ -87,6 +87,24 @@ export function ReviewBuiltRelease({ target, ...dialog }: Pick<DeployReleaseDial
   return <DeployReleaseDialog open {...dialog} release={candidate.data} />;
 }
 
+type ReleaseDecision = ReleaseAdmission & {
+  key: string;
+  preservation?: Pick<ReturnType<typeof readPreservationReview>, 'status' | 'summary' | 'reasons'>;
+};
+
+/** Ordinary deployments follow the saved stack policy. This read neither
+ * grants reconciliation nor substitutes for a replacement plan. */
+async function reviewDecision(decision: ReleaseDecision, scope: { project: string; stack: string; release: string }, inspect: boolean): Promise<ReleaseDecision> {
+  if (decision.ok && decision.state === 'replacement-unavailable') return { ...decision, ok: false };
+  if (!inspect || decision.deployment || decision.declarations || decision.state) return decision;
+  try {
+    const review = await invokeStackLifecycle('reviewStackStart', { ...scope, infrastructure: 'preserve' });
+    return { ...decision, preservation: readPreservationReview(review, scope, decision) };
+  } catch {
+    return { ...decision, preservation: { status: 'blocked', summary: 'Infrastructure preservation could not be checked.', reasons: [] } };
+  }
+}
+
 export function DeployReleaseDialog({ open, onClose, project, release: given, prepared, preparedCurrent = true, stack, onConfirmed }: DeployReleaseDialogProps) {
   const { can } = useAccess();
   const canRefreshDeclarations = can('OmnitronProject.refreshTopologyMetadata');
@@ -106,7 +124,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
   const [picked, setPicked] = useState('');
   const [selectedRecovery, setSelectedRecovery] = useState<(DeploymentRecoveryInput & { scope: string }) | null>(null);
   const [target, setTarget] = useState(stack ?? '');
-  const [answer, setVerdict] = useState<(ReleaseAdmission & { key: string }) | null>(null);
+  const [answer, setVerdict] = useState<ReleaseDecision | null>(null);
   const [checking, setChecking] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [metadataTarget, setMetadataTarget] = useState<string | null>(null);
@@ -153,16 +171,23 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
   const recoveryId = recovery?.release;
   const runId = recovery?.runId;
   const probeCommit = recovery?.probeCommit;
-  const key = JSON.stringify([scope, recoveryId, runId, probeCommit]);
+  const chosen = stacks.find((s) => s.name === target);
+  const mode = chosen?.infrastructureMode;
+  const key = JSON.stringify([scope, recoveryId, runId, probeCommit, mode]);
   const admission = answer?.key === key ? answer : null;
+  const inspectPreservation = !prepared && !recovery && can('OmnitronProject.reviewStackStart');
+  const preservation = admission?.preservation;
+  const preservationBlocked = preservation && preservation.status !== 'verified';
   const review = admission?.deployment;
   const mismatch = prepared && admission?.ok && (!review || review.project !== prepared.project || review.stack !== prepared.stack ||
     review.release !== prepared.release || review.nodeId !== prepared.nodeId || review.prepared !== prepared.prepared || !/^[a-f0-9]{64}$/.test(review.digest));
   const verdict: ReleaseAdmission | null = mismatch
     ? { ok: false, because: 'The deployment review does not match the prepared source and recipient. Check Registration.' }
     : admission;
-  const deployment = verdict?.deployment;
-  const canDeploy = preparedCurrent && (!deployment || can('OmnitronProject.deployReviewedRelease'));
+  const deployment = verdict?.ok ? verdict.deployment : undefined;
+  const preservationRequired = verdict?.ok && mode === 'preserve' && preservationBlocked;
+  const canDeploy = preparedCurrent && !preservationRequired && (!deployment || can('OmnitronProject.deployReviewedRelease'));
+  const policyAction = mode === 'reconcile' ? 'Deploy and reconcile' : mode === 'preserve' ? 'Deploy with saved review' : 'Deploy with stack policy';
 
   useEffect(() => {
     if (open) {
@@ -193,10 +218,11 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
     const timeout = window.setTimeout(() => {
       const requested = recoveryId && runId && probeCommit ? { release: recoveryId, runId, probeCommit } : undefined;
       void invokeStackLifecycle('checkRelease', { project, stack: target, release: releaseId, ...(requested && { recovery: requested }) })
-      .then((response) => {
+      .then(async (response) => {
         if (current) {
           reviewedDeploymentRecovery(response, requested);
-          setVerdict({ ...response, key });
+          const decision = await reviewDecision({ ...response, key }, { project, stack: target, release: releaseId }, inspectPreservation);
+          if (current) setVerdict(decision);
         }
       })
       .catch((err: Error) => {
@@ -207,7 +233,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
       });
     }, 250);
     return () => { current = false; selection.current = generation + 1; window.clearTimeout(timeout); };
-  }, [open, project, target, releaseId, recoveryId, runId, probeCommit, key]);
+  }, [open, project, target, releaseId, recoveryId, runId, probeCommit, key, inspectPreservation]);
 
   const checkAfterAction = async (prepare: boolean) => {
     const request = selection.current;
@@ -221,7 +247,9 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
       const response = await invokeStackLifecycle('checkRelease', { project, stack: target, release: releaseId,
         ...(prepare && { prepare }), ...(requested && { recovery: requested }) });
       reviewedDeploymentRecovery(response, requested);
-      if (request === selection.current) setVerdict({ ...response, key });
+      if (request !== selection.current) return;
+      const decision = await reviewDecision({ ...response, key }, { project, stack: target, release: releaseId }, inspectPreservation);
+      if (request === selection.current) setVerdict(decision);
     } catch (err) {
       if (request === selection.current) setFailure((err as Error).message);
     } finally {
@@ -257,10 +285,9 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
     }
   };
 
-  const chosen = stacks.find((s) => s.name === target);
   const needsPreparation = !prepared && !recovery && (verdict?.state === 'unprepared' || verdict?.state === 'missing');
   const needsDeclarations = verdict?.declarations === 'refresh-required';
-  const needsInspection = inspectTarget || verdict?.state === 'requires-stop';
+  const needsInspection = inspectTarget || verdict?.state === 'requires-stop' || preservationRequired;
   const requiresRelease = chosen?.config?.release?.mode === 'required';
 
   return (
@@ -364,7 +391,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
           )}
 
           {verdict && !preparing && (
-            <Alert severity={needsDeclarations || deployment ? 'warning' : verdict.ok ? 'success' : verdict.state && verdict.state !== 'replacement-unavailable' ? 'info' : 'error'}
+            <Alert severity={needsDeclarations || deployment || (verdict.ok && preservationBlocked) ? 'warning' : verdict.ok ? 'success' : verdict.state && verdict.state !== 'replacement-unavailable' ? 'info' : 'error'}
               action={needsDeclarations && canRefreshDeclarations
                 ? <Button color="inherit" size="small" onClick={() => setMetadataTarget(key)}>Update declarations…</Button> : undefined}>
               {deployment ? <Stack spacing={0.5} sx={{ overflowWrap: 'anywhere' }}>
@@ -384,6 +411,15 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
                 {deployment.recoveryOf && <Typography variant="body2">Recover the previous release after an incomplete start.</Typography>}
                 {preparedCurrent && !canDeploy && <Typography variant="body2">An administrator must confirm this replacement.</Typography>}
               </Stack> : <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{verdict.because}</Typography>}
+              {preservation && <Stack spacing={0.5} sx={{ mt: 1, overflowWrap: 'anywhere' }}>
+                <Typography variant="body2" sx={{ fontWeight: 'bold' }}>{preservation.summary}</Typography>
+                {preservation.reasons.filter(reason => reason !== verdict.because).map(reason => <Typography variant="body2" key={reason}>{reason}</Typography>)}
+                {verdict.ok && <Typography variant="body2">
+                  {mode === 'preserve' ? 'This stack requires preservation. The controller rechecks the saved review before starting.'
+                    : mode === 'reconcile' ? 'Deploy reconciles the declared infrastructure and may replace resources.'
+                    : 'The stack policy was not reported. Deployment follows the saved policy and may replace resources.'}
+                </Typography>}
+              </Stack>}
               {verdict.migrationHistory && <Typography variant="body2">{migrationHistoryAdvice(verdict.migrationHistory)}</Typography>}
               {needsDeclarations && verdict.declarationReason && verdict.declarationReason !== verdict.because &&
                 <Typography variant="body2">{verdict.declarationReason}</Typography>}
@@ -432,7 +468,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
            {...(needsInspection && { component: RouterLink, to: stackHref(project, target) })}
           onClick={needsInspection ? onClose : needsPreparation ? () => void checkAfterAction(true) : handleDeploy}
         >
-          {deploying ? 'Deploying…' : preparing ? 'Preparing…' : needsInspection ? 'Inspect stack' : verdict?.state === 'missing' ? 'Fetch and verify' : needsPreparation ? 'Prepare release' : verdict?.deploymentPhase ? 'Continue deployment' : deployment ? 'Stop and deploy' : 'Deploy'}
+          {deploying ? 'Deploying…' : preparing ? 'Preparing…' : needsInspection ? 'Inspect stack' : verdict?.state === 'missing' ? 'Fetch and verify' : needsPreparation ? 'Prepare release' : deployment && verdict?.deploymentPhase ? 'Continue deployment' : deployment ? 'Stop and deploy' : verdict?.ok && preservation ? policyAction : 'Deploy'}
         </Button>
       </DialogActions>
       {open && canRefreshDeclarations && metadataTarget === key && <TopologyMetadataDialog

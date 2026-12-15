@@ -9,7 +9,8 @@ vi.mock('src/netron/client', () => ({ invokeStackLifecycle: rpc.check, daemonCli
 vi.mock('src/netron/release-wire', () => ({ releaseApi: { list: rpc.list } }));
 vi.mock('src/stores/project.store', () => {
   const state = {
-    stacksByProject: { sample: [{ name: 'test', type: 'remote', status: 'running' }] },
+    stacksByProject: { sample: [{ name: 'test', type: 'remote', status: 'running', infrastructureMode: 'reconcile' }],
+      retained: [{ name: 'test', type: 'local', status: 'running', infrastructureMode: 'preserve' }] },
     stackReadErrors: {}, startStack: rpc.start, fetchStacks: vi.fn(),
   };
   return { useProjectStore: (select: (value: typeof state) => unknown) => select(state) };
@@ -185,6 +186,88 @@ const requiresDeclarations = {
   declarationReason: 'Verified declarations are missing for app api.',
 };
 const renderRelease = (project = 'sample') => <MemoryRouter><DeployReleaseDialog open onClose={vi.fn()} project={project} stack="test" release={null} /></MemoryRouter>;
+
+it.each([false, true])('shows the exact preservation refusal and keeps reconciliation a separate choice (partial=%s)', async partial => {
+  rpc.can.mockImplementation(permission => permission === 'OmnitronProject.reviewStackStart');
+  rpc.list.mockResolvedValue({ releases: [] });
+  rpc.progress.mockResolvedValue([]);
+  rpc.start.mockResolvedValue({ state: 'confirmed' });
+  const scope = { project: 'sample', stack: 'test', release: 'current' };
+  const targets = [{ node: 'east', reason: 'Host identity unavailable' }, ...(partial ? [{ node: 'west', applicationOnly: true }] : [])];
+  rpc.check.mockResolvedValueOnce({ ok: true, because: 'Release accepted' })
+    .mockResolvedValueOnce({ ...scope, selection: { release: scope.release }, protocol: 1, infrastructure: 'preserve', digest: null, targets });
+  render(renderRelease());
+  fireEvent.change(screen.getByRole('combobox', { name: 'Release ID' }), { target: { value: scope.release } });
+  await screen.findByText('Infrastructure preservation ' + (partial ? 'partial · 1/2' : 'blocked · 0/1') + ' targets verified');
+  expect(screen.getByText('east: Host identity unavailable')).toBeTruthy();
+  expect(screen.getByText(/may replace resources/)).toBeTruthy();
+  expect(rpc.check.mock.calls).toEqual([['checkRelease', scope], ['reviewStackStart', { ...scope, infrastructure: 'preserve' }]]);
+  expect(rpc.start).not.toHaveBeenCalled();
+  expect(screen.queryByRole('button', { name: 'Stop and deploy' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Deploy and reconcile' }));
+  await waitFor(() => expect(rpc.start).toHaveBeenCalledExactlyOnceWith('sample', 'test', { release: 'current' }));
+});
+
+it('discards a late preservation review and never treats its digest as a replacement confirmation', async () => {
+  rpc.can.mockReturnValue(true);
+  rpc.list.mockResolvedValue({ releases: [] });
+  const admission = { ok: true, because: 'Release accepted' };
+  const review = { project: 'sample', stack: 'test', protocol: 1, infrastructure: 'preserve' };
+  let finish!: (value: unknown) => void;
+  rpc.check.mockResolvedValueOnce(admission).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(admission).mockResolvedValueOnce({ ...review, selection: { release: 'second' },
+      digest: '1'.repeat(64), targets: [{ node: 'new', applicationOnly: true }] });
+  render(renderRelease());
+  const input = screen.getByRole('combobox', { name: 'Release ID' });
+  fireEvent.change(input, { target: { value: 'first' } });
+  await waitFor(() => expect(rpc.check).toHaveBeenCalledTimes(2));
+  fireEvent.change(input, { target: { value: 'second' } });
+  finish({ ...review, digest: null, targets: [{ node: 'old', reason: 'Former refusal' }] });
+  await screen.findByText('Infrastructure preservation · 1/1 targets verified');
+  expect(screen.queryByText(/Former refusal/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Stop and deploy' })).toBeNull();
+  expect(rpc.start).not.toHaveBeenCalled();
+});
+
+it('keeps the ordinary deployment available without the optional preservation read grant', async () => {
+  rpc.can.mockReturnValue(false);
+  rpc.list.mockResolvedValue({ releases: [] });
+  rpc.check.mockResolvedValue({ ok: true, because: 'Release accepted' });
+  render(renderRelease());
+  fireEvent.change(screen.getByRole('combobox', { name: 'Release ID' }), { target: { value: 'current' } });
+  await screen.findByText('Release accepted');
+  expect(rpc.check).toHaveBeenCalledExactlyOnceWith('checkRelease', { project: 'sample', stack: 'test', release: 'current' });
+  expect(screen.getByRole('button', { name: 'Deploy' }).hasAttribute('disabled')).toBe(false);
+});
+
+it('does not offer reconciliation or start when a retained stack fails preservation', async () => {
+  rpc.can.mockReturnValue(true);
+  rpc.list.mockResolvedValue({ releases: [] });
+  rpc.check.mockResolvedValueOnce({ ok: true, because: 'Release accepted' })
+    .mockResolvedValueOnce({ project: 'retained', stack: 'test', selection: { release: 'candidate' }, protocol: 1,
+      infrastructure: 'preserve', digest: null, targets: [{ node: 'local', reason: 'Unverified host resource' }] });
+  render(renderRelease('retained'));
+  fireEvent.change(screen.getByRole('combobox', { name: 'Release ID' }), { target: { value: 'candidate' } });
+  await screen.findByText('local: Unverified host resource');
+  expect(screen.getByText(/stack requires preservation/)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Deploy/ })).toBeNull();
+  expect(screen.getByRole('link', { name: 'Inspect stack' })).toBeTruthy();
+  expect(rpc.start).not.toHaveBeenCalled();
+});
+
+it('shows both a refused release and its target reason without enabling any deployment', async () => {
+  rpc.can.mockReturnValue(true);
+  rpc.list.mockResolvedValue({ releases: [] });
+  rpc.check.mockResolvedValueOnce({ ok: false, because: 'Release manifest unavailable' })
+    .mockResolvedValueOnce({ project: 'sample', stack: 'test', protocol: 1, infrastructure: 'preserve', digest: null,
+      targets: [{ node: 'preflight', reason: 'Cannot confirm the launch' }] });
+  render(renderRelease());
+  fireEvent.change(screen.getByRole('combobox', { name: 'Release ID' }), { target: { value: 'candidate' } });
+  await screen.findByText('preflight: Cannot confirm the launch');
+  expect(screen.getByText('Release manifest unavailable')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Deploy' }).hasAttribute('disabled')).toBe(true);
+  expect(rpc.start).not.toHaveBeenCalled();
+});
 
 it('lets an authorized operator refresh the exact release before reviewing the running target', async () => {
   rpc.can.mockImplementation(permission => permission === 'OmnitronProject.refreshTopologyMetadata');

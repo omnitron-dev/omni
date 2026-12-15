@@ -7,7 +7,8 @@
  *
  * In JSON mode every command emits a single JSON object/array on stdout
  * suitable for `jq` / shell pipelines, with no spinners, ANSI codes, or
- * conversational prose. Errors land on stderr as `{"ok": false, "error": ...}`.
+ * conversational prose. Completed reviews keep their receipts on stdout,
+ * including refusals. Execution errors land on stderr as `{"ok": false, "error": ...}`.
  *
  * In TUI mode commands keep their human-friendly output unchanged.
  */
@@ -73,16 +74,17 @@ export function finishJsonModeGuard(): void {
 }
 
 /**
- * Emit a successful JSON result and return true if JSON mode is active.
+ * Emit a JSON result and return true if JSON mode is active. A refusal keeps
+ * the full structured review available alongside its machine-readable verdict.
  * Caller can use the boolean to skip subsequent TUI rendering:
  *
  *   if (emitJson({ apps })) return;
  *   // …pretty-print path here…
  */
-export function emitJson(payload: unknown): boolean {
+export function emitJson(payload: unknown, refusal?: string): boolean {
   if (!isJsonMode()) return false;
   emittedJson = true;
-  process.stdout.write(JSON.stringify({ ok: true, data: payload }) + '\n');
+  process.stdout.write(JSON.stringify({ ok: refusal === undefined, error: refusal, data: payload }) + '\n');
   return true;
 }
 

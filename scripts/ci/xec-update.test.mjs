@@ -450,15 +450,16 @@ test('partial removal and an expired deadline retain a separate cleanup receipt 
   const fixture = await finalizationFixture(t, {
     build: () => { builds++; },
     native: () => ({ installed: ++calls }),
-    cleanup: async (_options, tree) => {
-      if (++removals === 1) { await fs.rm(path.join(tree, 'source'), { recursive: true }); throw Error('native timeout after 300000ms'); }
+    cleanup: async ({ timeoutMs }, tree) => {
+      assert.equal(timeoutMs, 30 * 60_000);
+      if (++removals === 1) { await fs.rm(path.join(tree, 'source'), { recursive: true }); throw Error('native timeout after ' + timeoutMs + 'ms'); }
     },
   });
   const options = fixtureOptions(fixture), cleanup = ['local-cleanup', '--cache-dir', fixture.cache];
   assert.deepEqual(await runUpdate(['local-stage', '--cache-dir', fixture.cache], options), { installed: 1 });
   await assert.rejects(runUpdate(cleanup, options), /still require cleanup/);
   const failed = (await runUpdate([...cleanup, '--status'], options)).jobs[0];
-  assert.equal(failed.state, 'failed'); assert.equal(failed.attempts, 1); assert.match(failed.error, /300000ms/);
+  assert.equal(failed.state, 'failed'); assert.equal(failed.attempts, 1); assert.match(failed.error, /1800000ms/);
   assert.equal((await verifyRuntimeArtifact(fixture.directory)).sha256.length, 64);
   const retried = (await runUpdate(cleanup, options)).jobs[0];
   assert.equal(retried.state, 'cleaned'); assert.equal(retried.id, failed.id); assert.equal(retried.attempts, 2);

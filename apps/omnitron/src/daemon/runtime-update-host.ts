@@ -677,10 +677,11 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         if (!retained?.review.digest || retained.path !== stack.path) throw Error('Retained stack review is incomplete');
         const selection: RuntimeUpdateSelection = retained.selection ? { kind: 'release', ...retained.selection } : { kind: 'working-tree' };
         const renewal = renewals.get(projectKey(stack.runtimeScope));
-        if (renewal) assertRenewalAuthority(stack, retained.review.digest, renewal, infrastructure);
-        else assertReviewedBoot(stack, retained.review.digest, protocol);
-        targets.push({ ...stack, savedSelection: stack.selection, selection, startReview: retained.review.digest,
-          ...(renewal && { preservationRenewal: renewal }) });
+        const target = { ...stack, savedSelection: stack.selection, selection, startReview: retained.review.digest,
+          ...(renewal && { preservationRenewal: renewal }) };
+        if (renewal) assertRenewalAuthority(target, target.startReview, renewal, infrastructure);
+        else assertReviewedBoot(stack, target.startReview, protocol);
+        targets.push(target);
       }
       const watching = await watches(stacks.targets);
       for (const id of new Set([before.backend, before.owner, before.guardian, web.artifact].filter((artifact): artifact is string => typeof artifact === 'string'))) {

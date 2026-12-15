@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { preservationDigest } from '../../src/infrastructure/existing-containers.js';
-import { assertRenewalReceipt, preservedLaunchMaterial, renewalOwnerInventory, reviewRetainedPreservation, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
+import { localStackInventory } from '../../src/project/local-stack-inventory.js';
+import { assertRenewalAuthority, assertRenewalReceipt, preservedLaunchMaterial, renewalOwnerInventory, reviewRetainedPreservation, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
 import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
 import type { RuntimeRestartStack, RuntimeUpdateStack } from '../../src/shared/dto/runtime-update.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
@@ -141,6 +142,45 @@ describe('local preservation revalidation', () => {
     expect(f.starts).not.toHaveBeenCalled();
     fs.appendFileSync(f.script, '\n// different launch');
     await expect(inspect()).rejects.toThrow(/launches differ/);
+  });
+
+  it('keeps the imported catalogue observation distinct from the retained working-tree launch', async () => {
+    const { stack, retained, monitor, f } = await legacyRedis();
+    const project = { name: 'suite', displayName: 'Suite', registeredAt: retained.registeredAt,
+      path: '/registered', totalStacks: 1, runningStacks: 1, enabledStacks: ['local'],
+      configurations: [{ name: 'import', path: retained.path, runtimeProject: scope.project, stacks: { dev: 'local' } }] };
+    const inventory = localStackInventory({ online: true, projects: [project] },
+      [{ project: project.name, path: project.path, stacks: [{
+        name: 'local', type: 'local', status: stack.status, config: retained.definition, runtimeScope: scope,
+        infrastructureMode: 'preserve', infrastructureReview: stack.infrastructureReview, infrastructure: { ready: false, services: {} },
+        nodes: [], apps: [], portRange: null, startedAt: null, uptime: 0, attachedAt: null,
+      }] }],
+      { pid: 10, appsTotal: 0, appsOnline: 0, apps: [], execution: {
+        mode: 'resident', handoffSupported: true, connection: { status: 'connected', observedAt: null, error: null },
+        blockers: { terminalSessions: 0, fileTransfers: 0, pipelineRuns: 0, releaseBuilds: 0 },
+      } });
+    const original = inventory.targets[0]!;
+    expect(original.selection).toEqual({ kind: 'unreported' });
+    expect(retained.review.selection).toEqual({ workingTree: true });
+    const inspect = () => reviewRetainedPreservation(original, retained, monitor, [[scope.project, { config: f.config, loadedAt: 1 }]]);
+    const renewal = await inspect();
+    expect(renewal.startupWait?.previousMs).toBe(120_000);
+    expect(original.selection).toEqual({ kind: 'unreported' });
+    const reviewed = { ...original, savedSelection: original.selection, selection: { kind: 'working-tree' as const },
+      startReview: retained.review.digest!, preservationRenewal: renewal };
+    const infra = { containers: renewal.containers, schemaScope: 'all' as const, database: null, digest };
+    expect(() => assertRenewalAuthority(reviewed, reviewed.startReview, renewal, infra)).not.toThrow();
+    expect(() => assertRenewalAuthority({ ...reviewed, selection: original.selection }, reviewed.startReview, renewal, infra)).toThrow();
+    const release = { kind: 'release' as const, id: 'another', manifestSha256: digest };
+    expect(() => assertRenewalAuthority({ ...reviewed, savedSelection: release }, reviewed.startReview, renewal, infra)).toThrow();
+    original.apps.push({ name: 'api', handleKey: 'sample/dev/api', status: 'online', pid: 42, generation: 'current', health: 'healthy', release });
+    await expect(inspect()).rejects.toThrow(/working tree/);
+    original.apps.pop();
+    for (const selection of [undefined, {}, { release: 'another' }, { workingTree: true, release: 'another' }] as const) {
+      if (selection) retained.review.selection = selection;
+      else delete retained.review.selection;
+      await expect(inspect()).rejects.toThrow(/working tree/);
+    }
   });
 
   it.each(['explicit', 'override', 'app override', 'command', 'previous', 'native', 'ingress', 'digest', 'selection'] as const)(

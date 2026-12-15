@@ -9,6 +9,10 @@ import { readPrivateRecord, writePrivateRecord } from '../apps/omnitron/src/daem
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const states = ['building', 'queued', 'removing', 'failed', 'cleaned'];
+// On external volumes unlinking the locked dependency tree can take as long
+// as materializing it. Give a competing collector time to write its receipt.
+export const workspaceOperationMs = 30 * 60_000;
+export const workspaceLockSeconds = workspaceOperationMs / 1000 + 60;
 const registry = base => path.join(base, '.runtime-workspaces');
 const stat = file => fs.lstat(file, { bigint: true }).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
 
@@ -93,7 +97,7 @@ export async function cleanWorkspace(base, id, run = releaseCommand, wait = 0, s
           if (!info.isDirectory() || String(info.dev) !== job.device || String(info.ino) !== job.inode ||
               await fs.realpath(tree) !== tree) throw Error('The build workspace was replaced: ' + id);
           await writePrivateRecord(file, next);
-          await run(directory, '/bin/rm', ['-rf', '--', tree], { timeoutMs: 5 * 60_000, ...(signal && { signal }) });
+          await run(directory, '/bin/rm', ['-rf', '--', tree], { timeoutMs: workspaceOperationMs, ...(signal && { signal }) });
           if (await stat(tree)) throw Error('Build workspace removal is unconfirmed: ' + id);
         }
         next.state = 'cleaned';
@@ -169,6 +173,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   if (newJob && !uuid.test(newJob)) throw Error('Invalid published workspace identity');
   // A newly registered job can arrive as the older worker finishes its final scan.
   // Its own worker waits for that sweep, independently of the command which published it.
-  const result = await localCleanup(base, { waitForWorker: newJob ? 360 : 0 });
+  const result = await localCleanup(base, { waitForWorker: newJob ? workspaceLockSeconds : 0 });
   if (result.jobs.some(job => ['failed', 'invalid'].includes(job.state))) process.exitCode = 1;
 }

@@ -7,7 +7,7 @@ import { preservationDigest, PreservedDeclarationChanged, reviewPreservedInvento
 import type { InfrastructureConfig, ResolvedContainer } from '../infrastructure/types.js';
 import { DEFAULT_STARTUP_MS } from '../infrastructure/container-lifecycle.js';
 import { redisPreset } from '../infrastructure/presets/redis.js';
-import type { RuntimePreservationRenewal, RuntimeRestartConfiguration, RuntimeRestartStack, RuntimeUpdateIdentity, RuntimeUpdateInfrastructure, RuntimeUpdateStack } from '../shared/dto/runtime-update.js';
+import type { ReviewedRuntimeUpdateStack, RuntimePreservationRenewal, RuntimeRestartConfiguration, RuntimeRestartStack, RuntimeUpdateIdentity, RuntimeUpdateInfrastructure, RuntimeUpdateStack } from '../shared/dto/runtime-update.js';
 import { ownsStackInfrastructure } from './infrastructure-ownership.js';
 import { stackDefinitionFingerprint } from './node-stack-stop.js';
 
@@ -152,7 +152,11 @@ export async function reviewRetainedPreservation(stack: RuntimeUpdateStack, sour
     // Only the typed declaration mismatch reaches this point. Scope, ingress,
     // positive native health, labels and all container IDs have already matched.
     if (typeof detail !== 'string') {
-      if (stack.selection.kind !== 'working-tree' || !stack.infrastructureReview || source.selection)
+      // A catalogue without selectedRelease reports "unreported". Only the
+      // independent retained review can establish a working-tree launch.
+      if (!['unreported', 'working-tree'].includes(stack.selection.kind) || !stack.infrastructureReview ||
+          source.selection !== null || !isDeepStrictEqual(source.review.selection, { workingTree: true }) ||
+          stack.apps.some(app => app.release !== null))
         throw Error(scope + ' — Inherited startup waits require a reviewed working tree', { cause: error });
       const previous = reviewPreservedInventory(stack.runtimeScope, monitor.containers, monitor.preservation);
       return finishRenewal(source, stack.infrastructureReview, previous, detail);
@@ -162,10 +166,11 @@ export async function reviewRetainedPreservation(stack: RuntimeUpdateStack, sour
 }
 
 /** The independent cold preview must also have selected retain for each exact container. */
-export function assertRenewalAuthority(stack: RuntimeUpdateStack, start: string, renewal: RuntimePreservationRenewal, infra: RuntimeUpdateInfrastructure) {
+export function assertRenewalAuthority(stack: ReviewedRuntimeUpdateStack, start: string, renewal: RuntimePreservationRenewal, infra: RuntimeUpdateInfrastructure) {
   const sha = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
   const wait = renewal.startupWait;
-  if (wait && (stack.selection.kind !== 'working-tree' || wait.previousMs !== DEFAULT_STARTUP_MS ||
+  if (wait && (stack.selection.kind !== 'working-tree' || !['unreported', 'working-tree'].includes(stack.savedSelection?.kind) ||
+      stack.apps.some(app => app.release !== null) || wait.previousMs !== DEFAULT_STARTUP_MS ||
       wait.currentMs !== 1_800_000 || wait.currentMs !== redisPreset.defaultStartupTimeout ||
       !Array.isArray(renewal.containers) || !renewal.containers.some(item => item.name === wait.name)))
     throw Error('Invalid inherited Redis startup wait');

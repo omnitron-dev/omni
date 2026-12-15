@@ -660,6 +660,13 @@ declaration with it. Explicit timeouts and service overrides need a separate
 review. The Redis health check still requires PONG. Neither the database nor
 the container is replaced by this renewal.
 
+A catalogue can omit the release for a local source stack. The plan keeps
+`savedSelection.kind` as `unreported` in that case. For a Redis wait renewal
+the retained launch must explicitly confirm a working tree, with no selected
+release and no application reporting a confirmed release. The reviewed
+`selection.kind` then reads `working-tree`. Both observations are checked
+again before shutdown.
+
 A refused preservation review identifies the node, the affected resource and
 the failed check. Run `omnitron stack start <project> <stack> --dry-run --infrastructure preserve`
 to inspect the full report while applications are serving. For a service
@@ -777,6 +784,9 @@ removes the checkout. Use `xec update local-cleanup --status` with the same
 `OMNITRON_DEV_CACHE` to inspect the cleanup receipt. Run `xec update local-cleanup`
 to retry pending work. The installation and update plan have their own receipts.
 `local-check` and `local-apply` wait for cleanup of any checkout they build.
+On a slow external volume each cleanup attempt has the same 30-minute limit
+as dependency installation. An interrupted attempt retains its receipt.
+Retrying checks the recorded device, directory identity and lock again.
 Applying a reviewed digest uses the installation identified by its plan.
 
 Preparation stages the candidate alongside the running installation. The plan

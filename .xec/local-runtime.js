@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getExecutionSignal } from '@xec-sh/core';
-import { buildInWorkspace, cleanWorkspace, physicalCache, scheduleLocalCleanup, syncDirectory } from './local-runtime-cleanup.js';
+import { buildInWorkspace, cleanWorkspace, physicalCache, scheduleLocalCleanup, syncDirectory, workspaceLockSeconds, workspaceOperationMs } from './local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
 import { locateQualifiedLocalRuntime } from './qualification.mjs';
 
@@ -60,7 +60,7 @@ export async function withLocalRuntime(root, cache, run, progress, use, { deferC
       const env = { ...process.env, OMNITRON_HOME: path.join(stage, 'home'), TZ: 'UTC',
         PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH,
         TURBO_CACHE_DIR: process.env.TURBO_CACHE_DIR || path.join(base, 'turbo') };
-      const command = (exe, args) => run(source, exe, args, { env, timeoutMs: 30 * 60_000 });
+      const command = (exe, args) => run(source, exe, args, { env, timeoutMs: workspaceOperationMs });
       progress('Preparing local runtime ' + revision);
       await command('git', ['init', '--quiet']);
       await command('git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);
@@ -93,7 +93,7 @@ export async function withLocalRuntime(root, cache, run, progress, use, { deferC
     try { await schedule(base, job); }
     catch (error) { progress('Workspace cleanup was not scheduled: ' + error.message + '. Retry with xec update local-cleanup using the same cache.'); }
   } else if (job) {
-    const cleanup = await cleanWorkspace(base, job, run, 360, signal);
+    const cleanup = await cleanWorkspace(base, job, run, workspaceLockSeconds, signal);
     if (cleanup?.state !== 'cleaned') {
       const cause = Error(cleanup?.error ?? 'Workspace cleanup is unconfirmed');
       if (failure) throw new AggregateError([failure, cause], 'Local build and workspace cleanup failed');

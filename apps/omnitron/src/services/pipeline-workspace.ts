@@ -5,7 +5,11 @@ import type { OmnitronDatabase } from '../database/schema.js';
 import type { PipelineWorkspace } from '../shared/dto/pipelines.js';
 
 export function pinnedPipelineDefinition(db: Kysely<OmnitronDatabase>) {
-  return dialectOf(db) === 'postgres' ? sql`(admission ->> 'definition')::jsonb` : sql`(admission ->> 'definition')`;
+  switch (dialectOf(db)) {
+    case 'postgres': return sql`(admission ->> 'definition')::jsonb`;
+    case 'sqlite': return sql`(admission ->> 'definition')`;
+    default: throw Error('Unsupported pipeline database');
+  }
 }
 
 /** Match declared targets in current definitions and in the graph each run actually admitted. */

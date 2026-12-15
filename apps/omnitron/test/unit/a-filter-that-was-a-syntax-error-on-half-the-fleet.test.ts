@@ -27,6 +27,8 @@ import { Kysely, SqliteDialect, DummyDriver, PostgresAdapter, PostgresIntrospect
 
 import { LogCollectorService } from '../../src/services/log-collector.service.js';
 import { dialectOf, jsonContains } from '../../src/database/dialect.js';
+import { pinnedPipelineDefinition } from '../../src/services/pipeline-workspace.js';
+import type { OmnitronDatabase } from '../../src/database/schema.js';
 
 /** The slave's own `logs` DDL, in shape: TEXT columns, JSON as text. */
 const sqliteDb = () => {
@@ -54,10 +56,10 @@ const sqliteDb = () => {
 };
 
 /** A Postgres that compiles statements and runs none. */
-const postgresDb = () =>
-  new Kysely<any>({
+const postgresDb = (adapter = new PostgresAdapter()) =>
+  new Kysely<OmnitronDatabase>({
     dialect: {
-      createAdapter: () => new PostgresAdapter(),
+      createAdapter: () => adapter,
       createDriver: () => new DummyDriver(),
       createIntrospector: (db: any) => new PostgresIntrospector(db),
       createQueryCompiler: () => new PostgresQueryCompiler(),
@@ -140,6 +142,31 @@ describe('the total counts the rows it returned', () => {
 });
 
 describe('the dialect decides how to ask', () => {
+  it('reads a PostgreSQL connection created by another sealed runtime, also inside a transaction', async () => {
+    // ESM evaluates distinct module URLs independently, as it does for two installed archives.
+    const source = new URL('./dialect/postgres/postgres-adapter.js?bridge', import.meta.resolve('kysely'));
+    const { PostgresAdapter: BridgeAdapter } = await import(/* @vite-ignore */ source.href);
+    const adapter = new BridgeAdapter();
+    expect(adapter).not.toBeInstanceOf(PostgresAdapter);
+    const db = postgresDb(adapter);
+    try {
+      expect(dialectOf(db)).toBe('postgres');
+      await db.transaction().execute(async trx => {
+        expect(dialectOf(trx)).toBe('postgres');
+        expect(pinnedPipelineDefinition(trx).compile(trx).sql).toBe("(admission ->> 'definition')::jsonb");
+        expect(jsonContains(trx, 'labels', { env: 'prod' }).compile(trx).sql).toContain('@>');
+      });
+    } finally { await db.destroy(); }
+  });
+
+  it('rejects a driver with only a matching name before issuing engine-specific JSON queries', () => {
+    for (const name of ['SqliteAdapter', 'PostgresAdapter', 'OtherAdapter']) {
+      const db = { getExecutor: () => ({ adapter: { constructor: { name } } }) } as never;
+      expect(dialectOf(db)).toBe('unknown');
+      expect(() => pinnedPipelineDefinition(db)).toThrow('Unsupported pipeline database');
+    }
+  });
+
   it('names each engine from the object itself', () => {
     expect(dialectOf(sqliteDb())).toBe('sqlite');
     expect(dialectOf(postgresDb())).toBe('postgres');

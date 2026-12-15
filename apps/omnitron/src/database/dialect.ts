@@ -25,7 +25,7 @@
  * portable form would give up an index on the side that has the volume.
  */
 
-import { sql, PostgresAdapter, type Kysely } from 'kysely';
+import { sql, PostgresAdapter, SqliteAdapter, type Kysely } from 'kysely';
 
 export type SqlDialect = 'postgres' | 'sqlite' | 'unknown';
 
@@ -40,8 +40,17 @@ export type SqlDialect = 'postgres' | 'sqlite' | 'unknown';
 export function dialectOf(db: Kysely<any>): SqlDialect {
   try {
     const adapter = db.getExecutor().adapter;
+    // During schema expansion the previous runtime owns the connection.
+    // Its copy of Kysely has different class identities. Check the foreign
+    // adapter's contract as well as its name. Other SQL dialects can also
+    // support RETURNING.
     if (adapter instanceof PostgresAdapter) return 'postgres';
-    return adapter?.constructor?.name === 'SqliteAdapter' ? 'sqlite' : 'unknown';
+    if (adapter instanceof SqliteAdapter) return 'sqlite';
+    if (adapter?.supportsReturning !== true || typeof adapter.acquireMigrationLock !== 'function' ||
+        typeof adapter.releaseMigrationLock !== 'function') return 'unknown';
+    if (adapter.constructor.name === 'PostgresAdapter' && adapter.supportsTransactionalDdl === true) return 'postgres';
+    if (adapter.constructor.name === 'SqliteAdapter' && adapter.supportsTransactionalDdl === false) return 'sqlite';
+    return 'unknown';
   } catch {
     return 'unknown';
   }

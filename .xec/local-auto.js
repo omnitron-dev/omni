@@ -107,6 +107,12 @@ export async function verifyDevelopment(receipt, status, readConsole, fresh) {
   return { commit: plan.target.commit, online: apps.length, ownerId: acceptance.ownerId };
 }
 
+export async function inspectDevelopment(sync, verify) {
+  const previous = acceptedDevelopment((await sync({ status: true })).receipt);
+  const live = await verify(previous, false);
+  return { state: 'verified', digest: previous.digest, live };
+}
+
 export async function synchronizeDevelopment({ head, ancestor, sync, progress, verify, dryRun = false, expected }) {
   const commit = await head();
   if (!sha(commit) || (expected && commit !== expected)) throw Error('The requested local revision is no longer current');
@@ -147,9 +153,6 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
       throw Error('Automatic sync needs a clean primary main checkout');
     return (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
   };
-  if (!process.env.OMNITRON_DEV_CACHE) throw Error('Set OMNITRON_DEV_CACHE to the private development volume');
-  const base = await physicalCache(developmentCacheDirectory(process.env.OMNITRON_DEV_CACHE), true);
-  const file = path.join(base, 'last-local-auto.json');
   const verify = async (receipt, fresh) => {
     const status = await run(root, 'omnitron', ['--json', 'status'], { timeoutMs: 30_000, env: controllerEnvironment() });
     return verifyDevelopment(receipt, readCommandResult(status, 'status', 0), async url => {
@@ -158,6 +161,10 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
       return reply.json();
     }, fresh);
   };
+  if (values.status) return inspectDevelopment(sync, verify);
+  if (!process.env.OMNITRON_DEV_CACHE) throw Error('Set OMNITRON_DEV_CACHE to the private development volume');
+  const base = await physicalCache(developmentCacheDirectory(process.env.OMNITRON_DEV_CACHE), true);
+  const file = path.join(base, 'last-local-auto.json');
   return withKernelFileLock(file + '.lock', async () => {
     const result = await synchronizeDevelopment({ head, ancestor: async (old, commit) => {
       await git(['merge-base', '--is-ancestor', old, commit]);

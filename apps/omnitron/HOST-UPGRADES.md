@@ -677,6 +677,9 @@ An HTTP failure after acceptance does not authorize a second restart.
 Keep the installed `omnitron` launcher on your normal shell PATH. For
 controller operations, Xec skips the package manager's `node_modules` shims.
 The workspace environment remains available to compilers and tests.
+Use `pnpm exec xec update local-auto --status` to compare the running
+installation with its last acceptance without building a new revision.
+The result reports the live commit even during work on a newer checkout.
 
 For a local working tree, an earlier Redis preset may have inherited the
 two-minute infrastructure wait. The current preset waits up to 30 minutes for

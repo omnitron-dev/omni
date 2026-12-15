@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { controllerEnvironment } from '../../.xec/controller-cli.js';
-import { acceptedDevelopment, automaticReview, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
+import { acceptedDevelopment, automaticReview, inspectDevelopment, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
 
 const old = 'a'.repeat(40), revision = 'b'.repeat(40);
 const id = letter => letter.repeat(64);
@@ -55,6 +55,17 @@ const fixture = () => {
     } };
   return { previous, input, calls, review, accepted };
 };
+
+test('live inspection works without building or preparing another revision and never infers the source is current', async () => {
+  const { review, calls, previous } = fixture();
+  const result = await inspectDevelopment(review.sync, async (receipt, fresh) => {
+    assert.equal(fresh, false);
+    assert.equal(receipt.digest, previous.digest);
+    return { commit: receipt.plan.target.commit };
+  });
+  assert.deepEqual(result, { state: 'verified', digest: previous.digest, live: { commit: old } });
+  assert.deepEqual(calls, [{ status: true }]);
+});
 
 test('reconciles the exact accepted receipt after lost acknowledgement, no repeated apply on the next call', async () => {
   const { review, calls } = fixture();

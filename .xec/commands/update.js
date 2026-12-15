@@ -301,6 +301,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
   update.command('local-auto').description('Sync a clean descendant of the last accepted dev installation with unchanged scope')
     .allowExcessArguments(false)
     .option('--commit <sha>', 'Limit this run to the exact approved revision')
+    .addOption(program.createOption('--status', 'Verify live roles, CLI, Console and apps against the last acceptance without a build').conflicts(['commit', 'dryRun']))
     .option('--dry-run', 'Prepare and compare the restart with the accepted scope without stopping services')
     .action(async values => {
       const progress = options.onProgress ?? console.error;

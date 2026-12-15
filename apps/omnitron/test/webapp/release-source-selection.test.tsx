@@ -74,6 +74,18 @@ it.each(['all', 'none'] as const)('pins a reviewed %s selection without creating
   expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', tests: mode, projectCommit: samplePreview.projectCommit });
 });
 
+it('shows producer requirements separately when local suites are omitted', async () => {
+  mocks.preview.mockResolvedValue({ ...samplePreview, requiredProducerGates: ['test:issuer', 'build'],
+    testPlan: { mode: 'none', selected: ['build'], omitted: ['unit:site'] } });
+  render(<BuildReleaseDialog {...props()} pinned defaultStack="prod" preflight={previewable} />);
+  await chooseTests('Required checks only');
+  fireEvent.click(preview());
+  const section = await screen.findByRole('region', { name: 'Required producer checks' });
+  expect(section.textContent).toContain('test:issuer, build');
+  expect(section.textContent).toContain('Import will check');
+  expect(section.textContent).not.toContain('passed');
+});
+
 it('discards an older pending preview even when returning to the same selection', async () => {
   let late!: (value: unknown) => void;
   mocks.preview.mockImplementationOnce(() => new Promise(resolve => { late = resolve; }))

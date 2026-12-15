@@ -279,7 +279,9 @@ export async function previewTestsCommand(projectName: string, options: ReleaseB
   if (emitJson({ project: projectName, ...(options.forStack && { stack: options.forStack }), ...preview })) return;
   log.info(`Test preview · ${projectName}${options.forStack ? '/' + options.forStack : ''} · ${preview.projectCommit}`);
   showTestPlan(preview.testPlan);
-  if (preview.stackPolicy === 'deferred') log.warn('The build will read the stack configuration and may require additional checks.');
+  if (preview.requiredProducerGates)
+    log.info('  Required from the original producer · ' + preview.requiredProducerGates.join(', ') + ' (verified at import)');
+  if (preview.stackPolicy === 'deferred') log.warn('The build will read the stack configuration and may require additional checks or producer evidence.');
   if (preview.shallow) log.warn('This checkout has limited history. Check the same range on the issuer.');
 }
 

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { validProducerGates } from '../shared/release-reading.js';
 import type { ReleaseArtifact, ReleaseArtifactReference, ReleaseManifest } from './manifest.js';
 import { validOrigin, type ReleaseArtifactOrigin } from './installed-origin.js';
 import { assertReleaseRepositoryIdentities, isSafeRepositoryIdentity } from './repository-identity.js';
@@ -236,8 +237,7 @@ export function validateReleaseOrigins(manifest: ReleaseManifest): void {
 }
 
 export function validateProducerGates(gates: readonly string[]): void {
-  if (!Array.isArray(gates) || !gates.length || gates.length > 256 || new Set(gates).size !== gates.length ||
-      gates.some(gate => typeof gate !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,63}$/.test(gate)))
+  if (!validProducerGates(gates))
     throw Error('requiredProducerGates must list 1–256 distinct gate names');
 }
 

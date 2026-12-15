@@ -10,6 +10,12 @@ import type { IProjectRpcService } from './dto/services.js';
 import type { RemoteReleasePreparationResult } from './dto/project.js';
 
 type PreparationRequest = Parameters<IProjectRpcService['prepareRemoteReleaseSource']>[0];
+
+/** These names refer to the original producer manifest, never to the consumer test selection. */
+export function validProducerGates(gates: unknown): gates is string[] {
+  return Array.isArray(gates) && gates.length > 0 && gates.length <= 256 && new Set(gates).size === gates.length &&
+    gates.every(gate => typeof gate === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,63}$/.test(gate));
+}
 const releaseDigest = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 
 /** Only the issuer's bound result supplies the pins. Paths are a separate, controller-local decision. */

@@ -34,7 +34,11 @@ it('previews the committed workspace without loading code, installing, or deepen
     await writeFile(join(workspace, 'scripts/gates.mjs'), trap);
     await writeFile(join(app, 'omnitron.config.ts'), trap);
     const overrides = join(app, 'omnitron.stacks.json');
-    await writeFile(overrides, JSON.stringify({ stage: { release: { requiredGates: ['api'] } } }));
+    await writeFile(overrides, JSON.stringify({
+      stage: { release: { requiredGates: ['api'] } },
+      imported: { release: { requiredProducerGates: ['unit:producer', 'build'] } },
+      invalid: { release: { requiredProducerGates: ['build', 'build'] } },
+    }));
     const base = await commit('before'), head = await commit('after');
     const receipt = { id: 'stage', manifestSha256: 'c'.repeat(64) };
     const registered = { directory: 'workspace/apps/web', workspace: 'workspace' };
@@ -98,6 +102,10 @@ it('previews the committed workspace without loading code, installing, or deepen
     expect(await previewReleaseTests(app, { tests: 'none', projectCommit: base, forStack: 'stage' }))
       .toMatchObject({ projectCommit: base, testPlan: { selected: ['build', 'api'], omitted: ['web', 'storage'] } });
     expect(await previewReleaseTests(app)).toMatchObject({ stackPolicy: 'unscoped', testPlan: { mode: 'all', omitted: [] } });
+    expect(await previewReleaseTests(app, { tests: 'none', forStack: 'imported' })).toMatchObject({
+      requiredProducerGates: ['unit:producer', 'build'], testPlan: { selected: ['build'], omitted: ['web', 'api', 'storage'] },
+    });
+    await expect(previewReleaseTests(app, { forStack: 'invalid' })).rejects.toThrow(/requiredProducerGates/);
     await expect(previewReleaseTests(app, { projectCommit: '--HEAD' })).rejects.toThrow(/full project SHA/);
     expect(await git('status', '--porcelain')).toBe(dirty);
 

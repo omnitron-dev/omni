@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { BuildRequest } from '../shared/dto/releases.js';
 import { readReleaseGraph } from './layout.js';
+import { validateProducerGates } from './origin.js';
 import type { ReleaseTestPlan } from './manifest.js';
 import { packageGateNames } from './package-gates.js';
 import { packageGateSelection, prepareReleaseTests, readTestCatalog, validateTestSelection } from './test-selection.js';
@@ -16,6 +17,8 @@ export interface ReleaseTestPreview {
   shallow: boolean;
   workspace: string;
   testPlan: ReleaseTestPlan;
+  /** Required evidence on imported bytes. Preview never claims that evidence is present. */
+  requiredProducerGates?: string[];
   /** Only the static stack declaration can be read without executing application code. */
   stackPolicy: 'unscoped' | 'declared' | 'deferred';
 }
@@ -46,6 +49,7 @@ export async function previewReleaseTests(projectPath: string, options: PreviewO
   const shallow = await git(['rev-parse', '--is-shallow-repository']) === 'true';
   let stackPolicy: ReleaseTestPreview['stackPolicy'] = options.forStack ? 'deferred' : 'unscoped';
   let required: string[] = [];
+  let requiredProducerGates: string[] | undefined;
   if (options.forStack && available.has(stackFile)) {
     const stacks = JSON.parse(await blob(stackFile));
     if (Object.hasOwn(stacks, options.forStack)) {
@@ -53,6 +57,8 @@ export async function previewReleaseTests(projectPath: string, options: PreviewO
       const gates = stacks[options.forStack]?.release?.requiredGates ?? [];
       if (!Array.isArray(gates) || gates.some(gate => typeof gate !== 'string')) throw Error('Invalid requiredGates in ' + stackFile);
       required = gates;
+      requiredProducerGates = stacks[options.forStack]?.release?.requiredProducerGates;
+      if (requiredProducerGates !== undefined) validateProducerGates(requiredProducerGates);
     }
   }
   const mode = options.tests ?? 'all';
@@ -74,5 +80,5 @@ export async function previewReleaseTests(projectPath: string, options: PreviewO
     testPlan = select(required);
     if (scripts) testPlan = { ...testPlan, selected: packageGateSelection(scripts, testPlan) };
   }
-  return { projectCommit, shallow, workspace, stackPolicy, testPlan };
+  return { projectCommit, shallow, workspace, stackPolicy, testPlan, ...(requiredProducerGates && { requiredProducerGates }) };
 }

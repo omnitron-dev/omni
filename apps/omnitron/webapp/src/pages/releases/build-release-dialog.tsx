@@ -379,7 +379,12 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
                 <Typography variant="body2">Next build · <code>{reviewed.projectCommit}</code></Typography>
                 {reviewed.workspace && <Typography variant="caption">Workspace · {reviewed.workspace}</Typography>}
                 <ReleaseTestPlan plan={reviewed.testPlan} expanded />
-                {reviewed.stackPolicy === 'deferred' && <Alert severity="info">The stack may require additional checks when the build reads its configuration.</Alert>}
+                {reviewed.requiredProducerGates && <Box component="section" aria-label="Required producer checks" sx={{ my: 1 }}>
+                  <Typography variant="body2">Required from the original producer · {reviewed.requiredProducerGates.length}</Typography>
+                  <Typography variant="body2" component="code">{reviewed.requiredProducerGates.join(', ')}</Typography>
+                  <Typography variant="body2" color="text.secondary">Import will check the original manifest. Changing local tests keeps these requirements.</Typography>
+                </Box>}
+                {reviewed.stackPolicy === 'deferred' && <Alert severity="info">The stack may require additional checks or producer evidence when the build reads its configuration.</Alert>}
                 {reviewed.shallow && <Alert severity="warning">Git history is limited. Verify the same range on the builder.</Alert>}
               </Box>)}
           </Box>}

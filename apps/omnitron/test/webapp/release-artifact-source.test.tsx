@@ -21,6 +21,8 @@ describe('release source details', () => {
     const result = { projectCommit: request.projectCommit, shallow: false, workspace: '', stackPolicy: 'declared', testPlan: plan };
     for (const response of [
       { ...result, projectCommit: 'd'.repeat(40) }, { ...result, stackPolicy: 'unscoped' },
+      { ...result, requiredProducerGates: ['ok', 'ok'] }, { ...result, requiredProducerGates: ['bad\nname'] },
+      { ...result, stackPolicy: 'deferred', requiredProducerGates: ['build'] },
       { ...result, testPlan: { ...plan, base: 'b'.repeat(40) } }, { ...result, testPlan: { ...plan, mode: 'none' } },
       { ...result, testPlan: { ...plan, base: undefined } }, { ...result, testPlan: { ...plan, selected: undefined } },
     ]) {

@@ -27,7 +27,7 @@ import type {
   StoredAttestation,
 } from '@omnitron-dev/omnitron/dto/services';
 
-import { deploymentsAnswer, readReleaseId, type DeploymentsAnswer } from '@omnitron-dev/omnitron/release-reading';
+import { deploymentsAnswer, readReleaseId, validProducerGates, type DeploymentsAnswer } from '@omnitron-dev/omnitron/release-reading';
 
 import { audit, releases } from './client';
 
@@ -124,6 +124,7 @@ export const releaseApi = {
         (request.testBase !== undefined && request.testBase !== plan.base) ||
         !names(plan.selected) || !names(plan.omitted) || (plan.changedPackages !== undefined && !names(plan.changedPackages)) ||
         typeof result.shallow !== 'boolean' || typeof result.workspace !== 'string' ||
+        (result.requiredProducerGates !== undefined && (result.stackPolicy !== 'declared' || !validProducerGates(result.requiredProducerGates))) ||
         (request.forStack ? !['declared', 'deferred'].includes(result.stackPolicy) : result.stackPolicy !== 'unscoped'))
       throw Error('The controller returned an incomplete or mismatched test preview. Review the selection and try again.');
     return result;

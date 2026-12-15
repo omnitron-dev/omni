@@ -1,0 +1,74 @@
+# Check a three-role Linux release
+
+Run `pnpm exec xec host-update` before scheduling a maintenance window. It
+compares the registered receiver with a published release, a successful Linux
+handoff rehearsal and the retained rollback build. It supports systemd user
+and system installations. All modes leave the receiver running.
+
+## Inputs
+
+Use the project checkout and the same physical development cache throughout.
+Set `VERSION` to the exact published package version, `NODE` to the registered
+name or UUID and `BASELINE` to the current Linux build's retained `NATIVE.json`.
+Keep the adjacent `runtime.tgz` and `runtime/`. Set `SCOPE` to `user` or `system`
+according to the existing service installation. Omit `--managed-registry` if
+the operator already uses a configured registry reader.
+
+If a qualification and a single-node stage already exist, reuse their exact
+outputs. Otherwise run the two preparation commands separately. Qualification
+may start CI. Staging installs the candidate passively and records a Fleet plan.
+
+```sh
+pnpm exec xec update qualify "$VERSION" --node "$NODE" --baseline "$BASELINE" --managed-registry
+# Set RUNTIME to the returned runtime directory.
+pnpm exec xec update plan "$VERSION" --node "$NODE" --runtime "$RUNTIME" --managed-registry
+# Set ROLLOUT to the returned plan ID.
+```
+
+For a lost Fleet reply, inspect the existing run with
+`pnpm exec xec update status "$ROLLOUT"`. A blocked or uncertain stage requires
+its own [Fleet recovery](../../apps/omnitron/HOST-UPGRADES.md) before proceeding.
+
+## Read, save and recheck
+
+```sh
+pnpm exec xec host-update "$VERSION" --node "$NODE" --scope "$SCOPE" \
+  --baseline "$BASELINE" --runtime "$RUNTIME" --rollout "$ROLLOUT" --managed-registry --dry-run
+```
+
+Inspect `plan.host`, `unlisted`, `absent`, `unreported` and `remaining`. The dry
+run lists every observed stack. To save a local assessment, replace
+`--dry-run` with `--save` and add one `--stack PROJECT/STACK` for each affected
+stack. For example, use `--stack example/site --stack example/mail` for two
+stacks. Any missing or extra stack prevents saving. A stack that cannot be
+interrupted blocks the maintenance window.
+
+To check the same assessment before the window, replace `--save` with
+`--check DIGEST`, using the returned 64-character digest and the same stack
+list. The command re-reads the local plan in
+`.release-artifacts/host-update/DIGEST.json`, rechecks publication and CI,
+rehashes both retained builds and their archives, and compares two samples of
+Fleet and remote status. A changed role, owner epoch, app generation, sampled
+PID, restart count or release binding invalidates the saved plan. Inspect the
+drift with a new dry run. The check never dispatches another CI workflow.
+
+## Scope of the result
+
+The digest covers the canonical JSON plan. `activationAuthorized` is always
+`false`. Fleet stages the backend. Its apply command cannot switch the owner
+and guardian. The CLI can confirm an independent service pair and the running
+role identities. It cannot prove the systemd manager, unit contents, mounted
+state, backup recoverability or a complete stop inventory from remote status.
+`requestedScope` records the operator's input. For pools, `sampled: true`
+identifies one live PID and `restarts: null` means the count is unavailable.
+`online` describes process state only. An unreported application needs
+separate evidence for its source and recovery.
+
+Before stopping anything, verify the native service identities, retain the
+previous definitions and private state, and review the complete application,
+volume and recovery plans. Follow the
+[Linux service procedures](../../apps/omnitron/HOST-UPGRADES.md#linux-service-identity)
+for the actual manager. Dedicated system services additionally require
+[native system-pair review](../../apps/omnitron/HOST-UPGRADES.md#cold-maintenance-of-a-registered-dedicated-system-pair)
+including an inverse transition. Keep the existing services running if any
+stack cannot be recovered under the new owner.

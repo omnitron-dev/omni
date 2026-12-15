@@ -651,6 +651,15 @@ pnpm exec xec update local-sync --review <plan-sha256>
 pnpm exec xec update local-sync --status
 ```
 
+For a local working tree, an earlier Redis preset may have inherited the
+two-minute infrastructure wait. The current preset waits up to 30 minutes for
+startup. When the same containers have restarted, the plan can record this
+change in `preservationRenewal.startupWait`. It must reproduce both launch
+digests, the complete earlier declaration without the default and the current
+declaration with it. Explicit timeouts and service overrides need a separate
+review. The Redis health check still requires PONG. Neither the database nor
+the container is replaced by this renewal.
+
 A refused preservation review identifies the node, the affected resource and
 the failed check. Run `omnitron stack start <project> <stack> --dry-run --infrastructure preserve`
 to inspect the full report while applications are serving. For a service

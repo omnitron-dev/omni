@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { preservationDigest } from '../../src/infrastructure/existing-containers.js';
-import { assertRenewalReceipt, renewalOwnerInventory, reviewRetainedPreservation, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
+import { assertRenewalReceipt, preservedLaunchMaterial, renewalOwnerInventory, reviewRetainedPreservation, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
+import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
 import type { RuntimeRestartStack, RuntimeUpdateStack } from '../../src/shared/dto/runtime-update.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
@@ -69,7 +70,7 @@ describe('local preservation revalidation', () => {
   const managers: StackInfrastructureManager[] = [];
   afterEach(() => { for (const manager of managers.splice(0)) manager.dispose(); });
 
-  async function restarted() {
+  async function restarted(unified = false) {
     const f = fixture();
     const manager = new StackInfrastructureManager(logger);
     managers.push(manager);
@@ -77,7 +78,7 @@ describe('local preservation revalidation', () => {
     f.service.registry.resolveStack = (input: typeof scope) => input;
     f.service.nodeStackStop = { busy: false, assertMutable: vi.fn() };
     const stack = f.config.stacks.dev;
-    stack.infrastructure = { redis: {} };
+    stack.infrastructure = unified ? { services: { redis: { preset: 'redis' } } } : { redis: {} };
     const state = { generation: 'a', id: '1', unhealthy: false, ingress: false };
     native.review.mockImplementation(async (desired: ResolvedContainer[]) => {
       const result = observation();
@@ -101,8 +102,8 @@ describe('local preservation revalidation', () => {
     return { ...f, rpc, owner, state, manager, saved, policy, provisions, preserves, starts };
   }
 
-  async function restartReview() {
-    const f = await restarted();
+  async function restartReview(unified = false) {
+    const f = await restarted(unified);
     const monitor = f.owner.captureRecoveryState();
     const retained: RuntimeRestartStack = { ...scope, ...f.service.registry.get(), definition: f.config.stacks.dev, selection: null,
       environment: await f.service.stackEnvFor(), declarations: [], entries: f.config.apps, launches: f.config.apps,
@@ -112,6 +113,51 @@ describe('local preservation revalidation', () => {
     const renewal = reviewRuntimePreservation(stack, retained, monitor);
     return { f, retained, monitor, stack, renewal };
   }
+
+  async function legacyRedis(unified = true) {
+    const { f, retained, monitor, stack } = await restartReview(unified);
+    const redis = monitor.containers[0]!;
+    expect(redis.startupTimeout).toBe(1_800_000);
+    delete redis.startupTimeout;
+    const sealPrevious = () => {
+      const previous = monitor.preservation!;
+      previous.digest = preservationDigest(monitor.containers, previous);
+      stack.infrastructureReview = stackDefinitionFingerprint([...preservedLaunchMaterial(retained, null), [['local', previous.digest]]]);
+    };
+    sealPrevious();
+    const inspect = () => reviewRetainedPreservation(stack, retained, monitor, [[scope.project, { config: f.config, loadedAt: 1 }]]);
+    return { f, redis, retained, monitor, stack, inspect, sealPrevious };
+  }
+
+  it.each([true, false])('replays both full receipts for the inherited Redis startup wait (unified=%s)', async unified => {
+    const { f, redis, retained, monitor, stack, inspect } = await legacyRedis(unified);
+    const before = structuredClone(monitor);
+    expect(() => reviewRuntimePreservation(stack, retained, monitor)).toThrow(/declaration digest/);
+    const renewal = await inspect();
+    expect(renewal).toMatchObject({ savedStart: stack.infrastructureReview, currentStart: retained.review.digest,
+      startupWait: { name: redis.name, previousMs: 120_000, currentMs: 1_800_000 } });
+    expect(() => assertRenewalReceipt(renewal, retained.review, stack.infrastructureReview!)).not.toThrow();
+    expect(monitor).toEqual(before);
+    expect(f.starts).not.toHaveBeenCalled();
+    fs.appendFileSync(f.script, '\n// different launch');
+    await expect(inspect()).rejects.toThrow(/launches differ/);
+  });
+
+  it.each(['explicit', 'override', 'app override', 'command', 'previous', 'native', 'ingress', 'digest', 'selection'] as const)(
+    'refuses to combine the inherited wait with %s drift', async kind => {
+      const { redis, retained, monitor, stack, inspect, sealPrevious } = await legacyRedis();
+      if (kind === 'explicit') monitor.config.services!['redis']!.startupTimeout = 1_800_000;
+      if (kind === 'override' || kind === 'app override')
+        monitor.serviceOverrides = { [kind === 'override' ? 'redis' : 'undefined/redis']: { startupTimeout: 1_800_000 } };
+      if (kind === 'command') redis.command = ['redis-server', '--appendonly', 'no'];
+      if (kind === 'previous') redis.startupTimeout = 120_000;
+      if (kind === 'native') monitor.preservation!.containers[0]!.id = '3'.repeat(64);
+      if (kind === 'ingress') monitor.preservation!.retainedIngress = { name: 'edge', id: '7'.repeat(64), generation: '2', fingerprint: digest };
+      if (kind === 'selection') stack.selection = { kind: 'release', id: 'other', manifestSha256: digest };
+      sealPrevious();
+      if (kind === 'digest') retained.review.digest = digest;
+      await expect(inspect()).rejects.toThrow();
+    });
 
   it('distinguishes a missing observation, a different owner and a changed inventory from the same owner', () => {
     const initial = { ownerId: 'owner', processInventory: { epoch: 4, digest } };
@@ -178,9 +224,13 @@ describe('local preservation revalidation', () => {
     for (const call of [f.provisions, f.preserves, f.starts, f.service.runStackMigrations]) expect(call).not.toHaveBeenCalled();
   });
 
-  it.each(['target', 'restore-before', 'restore-after', 'different-generation', 'different-authority', 'revoked'])(
-    'replays both launch digests before persisting cold-start authority (%s)', async phase => {
-      const { f, retained, renewal } = await restartReview();
+  it.each(['target', 'restore-before', 'restore-after', 'different-generation', 'different-authority', 'revoked']
+    .flatMap(phase => [true, false].map(inherited => ({ phase, inherited }))))(
+    'replays both launch digests before persisting cold-start authority ($phase, inherited=$inherited)', async ({ phase, inherited }) => {
+      const fixture = inherited ? await legacyRedis() : await restartReview();
+      const { f, retained } = fixture;
+      const renewal = 'inspect' in fixture ? await fixture.inspect() : fixture.renewal;
+      if (inherited) f.service.setInfrastructurePolicy(scope.project, scope.stack, renewal.savedStart);
       const direction = phase.startsWith('restore') ? 'previous' : 'target';
       const cold = { scope, direction, digest, preservationRenewal: renewal, review: renewal.currentStart, ownerId: 'new-owner' };
       if (phase === 'restore-after') f.service.setInfrastructurePolicy(scope.project, scope.stack, renewal.currentStart);

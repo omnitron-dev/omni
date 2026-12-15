@@ -86,7 +86,10 @@ export interface ReviewedRuntimeUpdateStack extends RuntimeUpdateStack {
   preservationRenewal?: RuntimePreservationRenewal;
 }
 
-export type RuntimePreservationRenewal = Pick<StackRevalidation, 'previous' | 'current' | 'savedStart' | 'currentStart' | 'containers'>;
+export type RuntimePreservationRenewal = Pick<StackRevalidation, 'previous' | 'current' | 'savedStart' | 'currentStart' | 'containers'> & {
+  /** Controller wait policy only. Both native receipts still include their original declarations. */
+  startupWait?: { name: string; previousMs: number; currentMs: number };
+};
 
 export interface RuntimeUpdateExcludedStack extends StackExecutionScope {
   reason: 'remote' | 'disabled';

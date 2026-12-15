@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolveAppPath } from '../config/app-path.js';
 import type { InfrastructureHandoffState } from '../infrastructure/infrastructure.service.js';
 import { preservationDigest, PreservedDeclarationChanged, reviewPreservedInventory } from '../infrastructure/existing-containers.js';
-import type { ResolvedContainer } from '../infrastructure/types.js';
+import type { InfrastructureConfig, ResolvedContainer } from '../infrastructure/types.js';
+import { DEFAULT_STARTUP_MS } from '../infrastructure/container-lifecycle.js';
+import { redisPreset } from '../infrastructure/presets/redis.js';
 import type { RuntimePreservationRenewal, RuntimeRestartConfiguration, RuntimeRestartStack, RuntimeUpdateIdentity, RuntimeUpdateInfrastructure, RuntimeUpdateStack } from '../shared/dto/runtime-update.js';
 import { ownsStackInfrastructure } from './infrastructure-ownership.js';
 import { stackDefinitionFingerprint } from './node-stack-stop.js';
@@ -58,6 +60,14 @@ export function reviewRuntimePreservation(stack: RuntimeUpdateStack, source: Run
       !monitor?.monitoring || monitor.preservationPending || monitor.retiredStacks?.includes(scope.project + '/' + scope.stack))
     throw Error('A preserved local allocation and both native reviews are required to renew infrastructure');
   const previous = reviewPreservedInventory(scope, monitor.containers, monitor.preservation, native);
+  return finishRenewal(source, savedStart, previous);
+}
+
+function finishRenewal(source: RuntimeRestartStack, savedStart: string, previous: ReturnType<typeof reviewPreservedInventory>,
+  startupWait?: RuntimePreservationRenewal['startupWait']): RuntimePreservationRenewal {
+  const review = source.review;
+  const native = review.targets[0]!.infrastructure!;
+  if (!native.digest || !review.digest) throw Error('Incomplete retained start review');
   const material = preservedLaunchMaterial(source, source.selection?.manifestSha256 ?? null);
   const digest = (observation: string) => stackDefinitionFingerprint([...material, [['local', observation]]]);
   if (savedStart !== digest(previous.digest) || review.digest !== digest(native.digest) || previous.digest === native.digest)
@@ -65,7 +75,8 @@ export function reviewRuntimePreservation(stack: RuntimeUpdateStack, source: Run
   const fingerprints = new Map(previous.containers.map(item => [item.id, item.fingerprint]));
   const containers = native.containers.map(({ name, id, fingerprint }) => ({ name, id, changed: fingerprints.get(id) !== fingerprint }));
   if (!containers.some(item => item.changed)) throw Error('No container generation changed');
-  return { previous: previous.digest, current: native.digest, savedStart, currentStart: review.digest, containers };
+  return { previous: previous.digest, current: native.digest, savedStart, currentStart: review.digest, containers,
+    ...(startupWait && { startupWait }) };
 }
 
 // Only field names from the native contract can cross the private boundary.
@@ -73,10 +84,18 @@ export function reviewRuntimePreservation(stack: RuntimeUpdateStack, source: Run
 const publicFields = ['image', 'ports', 'environment', 'volumes', 'command', 'entrypoint', 'critical', 'startupTimeout',
   'stopTimeoutSeconds', 'healthCheck', 'labels', 'restart', 'shmSize', 'resources', 'extraHosts', 'configDigest', 'network'] satisfies Array<keyof ResolvedContainer>;
 
-/** Reconstruct the rejected review for diagnosis only. Never accept an
- * alternative spec, even if the only change is JSON property order. */
+function inheritedRedis(config: InfrastructureConfig, overrides: InfrastructureHandoffState['serviceOverrides']) {
+  if (overrides?.['redis'] || overrides?.['undefined/redis']) return false;
+  const service = config.services?.['redis'];
+  return service ? !config.redis && 'preset' in service && service.preset === 'redis' && service.startupTimeout === undefined
+    : !!config.redis && config.redis.startupTimeout === undefined;
+}
+
+/** The legacy Redis preset had no startup wait. Re-resolve the entire current
+ * declaration, remove exactly the inherited field on a copy and reproduce the
+ * original digest. A change to even the byte order of another field fails. */
 async function declarationDifference(source: RuntimeRestartStack, monitor: InfrastructureHandoffState,
-  projects: RuntimeRestartConfiguration['projects']): Promise<string> {
+  projects: RuntimeRestartConfiguration['projects']): Promise<string | NonNullable<RuntimePreservationRenewal['startupWait']>> {
   const receipt = source.review.targets[0]?.infrastructure;
   const entries = projects.filter(([project]) => project === source.project);
   if (!receipt?.digest || source.selection || entries.length !== 1) return 'A separate launch review is required.';
@@ -89,9 +108,25 @@ async function declarationDifference(source: RuntimeRestartStack, monitor: Infra
   const effective = mergeInferredInfrastructure(buildInfraFromRequirements(requirementsFromDefinitions(definitions)),
     mergeInfrastructure(entries[0]![1].config, source.definition));
   const manager = new StackInfrastructureManager(createNullLogger());
-  const next = await manager.planStack(source.project, source.stack, source.definition, effective, definitions, source.path);
+  const next = await manager.planStack(source.project, source.stack, source.definition, effective, definitions, source.path)
+    .finally(() => manager.dispose());
   if (preservationDigest(next, receipt) !== receipt.digest)
     return 'The candidate resolver could not reproduce the retained declaration digest.';
+  const approved = monitor.preservation;
+  const [redis, duplicate] = next.filter(item => item.labels?.['omnitron.service'] === 'redis');
+  const currentMs = redisPreset.defaultStartupTimeout;
+  if (approved?.digest && redis && !duplicate && !redis.labels?.['omnitron.app'] &&
+      currentMs === 1_800_000 && redis.startupTimeout === currentMs &&
+      inheritedRedis(monitor.config, monitor.serviceOverrides) && inheritedRedis(effective, source.definition.serviceOverrides)) {
+    const original = next.map(item => {
+      if (item !== redis) return item;
+      const copy = { ...item };
+      delete copy.startupTimeout;
+      return copy;
+    });
+    if (preservationDigest(original, approved) === approved.digest)
+      return { name: redis.name, previousMs: DEFAULT_STARTUP_MS, currentMs };
+  }
   const differences: string[] = [];
   for (const prior of monitor.containers) {
     const current = next.find(item => item.name === prior.name);
@@ -114,6 +149,14 @@ export async function reviewRetainedPreservation(stack: RuntimeUpdateStack, sour
       throw Error(scope + ' — ' + (error instanceof Error ? error.message : 'Native restart review failed'), { cause: error });
     const detail = await declarationDifference(source, monitor, projects).catch(() =>
       'The candidate resolver could not verify the changed declaration.');
+    // Only the typed declaration mismatch reaches this point. Scope, ingress,
+    // positive native health, labels and all container IDs have already matched.
+    if (typeof detail !== 'string') {
+      if (stack.selection.kind !== 'working-tree' || !stack.infrastructureReview || source.selection)
+        throw Error(scope + ' — Inherited startup waits require a reviewed working tree', { cause: error });
+      const previous = reviewPreservedInventory(stack.runtimeScope, monitor.containers, monitor.preservation);
+      return finishRenewal(source, stack.infrastructureReview, previous, detail);
+    }
     throw Error(scope + ' — ' + error.message + '. ' + detail, { cause: error });
   }
 }
@@ -121,6 +164,11 @@ export async function reviewRetainedPreservation(stack: RuntimeUpdateStack, sour
 /** The independent cold preview must also have selected retain for each exact container. */
 export function assertRenewalAuthority(stack: RuntimeUpdateStack, start: string, renewal: RuntimePreservationRenewal, infra: RuntimeUpdateInfrastructure) {
   const sha = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  const wait = renewal.startupWait;
+  if (wait && (stack.selection.kind !== 'working-tree' || wait.previousMs !== DEFAULT_STARTUP_MS ||
+      wait.currentMs !== 1_800_000 || wait.currentMs !== redisPreset.defaultStartupTimeout ||
+      !Array.isArray(renewal.containers) || !renewal.containers.some(item => item.name === wait.name)))
+    throw Error('Invalid inherited Redis startup wait');
   if (!stack.enabled || stack.infrastructureMode !== 'preserve' || !sha(renewal.savedStart) || !sha(start) ||
       stack.infrastructureReview !== renewal.savedStart || start !== renewal.currentStart ||
       renewal.savedStart === start || !sha(renewal.previous) || !sha(renewal.current) || renewal.previous === renewal.current ||

@@ -105,6 +105,37 @@ describe('one local cold admission', () => {
     expect(store.kvGetSync('lifecycle:infrastructure:runtime-tenant/dev:2026-11-13T12:00:00Z')).toBeNull();
   });
 
+  it('binds a preserved generation renewal to the retained launch, native IDs and both one-shot directions', async () => {
+    const original = makePlan();
+    const container = { name: 'database', id: sha('e') };
+    const preservationRenewal = { previous: sha('1'), current: sha('2'), savedStart: sha('a'), currentStart: review,
+      containers: [{ ...container, changed: true }] };
+    const stack = { ...original.stacks[0]!, infrastructureMode: 'preserve', infrastructureReview: sha('a'), preservationRenewal };
+    const plan = { ...original, stacks: [stack], configuration: { sha256: sha('3'), basis: 'retained-next-start' },
+      infrastructure: { ...original.infrastructure, containers: [container] } };
+    for (const phase of ['starting', 'restoring']) {
+      await save(phase, plan);
+      const permit = await reviewedColdStart(home, await batch(), scope, registered(), 'local', true, publicScope, async () => owner);
+      expect(permit?.preservationRenewal).toEqual(preservationRenewal);
+      claimColdStart(store, permit!);
+      expect(() => claimColdStart(store, permit!)).toThrow('already attempted');
+    }
+    for (const change of [{ infrastructureReview: review }, { infrastructureMode: 'reconcile' }, { startReview: sha('e') },
+      { preservationRenewal: { ...preservationRenewal, previous: sha('2') } },
+      { preservationRenewal: { ...preservationRenewal, containers: [{ ...container, changed: false }] } }]) {
+      await save('starting', { ...plan, stacks: [{ ...stack, ...change }] });
+      await expect(batch()).rejects.toThrow('native restart authority');
+    }
+    for (const containers of [[], [container, container], [{ ...container, id: sha('0') }], [{ ...container, name: 'other' }]]) {
+      const changed = { ...plan, infrastructure: { ...plan.infrastructure, containers } };
+      await save('restoring', changed);
+      await expect(batch()).rejects.toThrow('native restart authority');
+    }
+    const changed = { ...plan, configuration: undefined };
+    await save('starting', changed);
+    await expect(batch()).rejects.toThrow('retained launch');
+  });
+
   it('uses the fixed controller with the old owner for retained rollback and still requires a new native owner lifetime', async () => {
     const plan = { ...makePlan(), configuration: { sha256: sha('e'), basis: 'retained-next-start' } };
     await save('restoring', plan);

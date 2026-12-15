@@ -1,5 +1,6 @@
 import { readColdBatch, reviewedColdStart, claimColdStart, type ColdStartPermit } from '../project/cold-stack-start.js';
 import { readRestartConfiguration, restartLaunchIntent } from '../project/runtime-restart.js';
+import { assertRenewalReceipt, preservedLaunchMaterial } from '../project/preservation-renewal.js';
 import { assertAttemptedApplicationOwner, deferredRuntimeApplications, interruptedApplicationStack, type RuntimeApplicationResumeRequest } from '../project/deferred-runtime-apps.js';
 import type { RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import type { HostStartupObservation, IOmnitronInfraService } from '../shared/dto/services.js';
@@ -2120,15 +2121,19 @@ export class ProjectService extends EventEmitter {
             throw Error('Stack registration or authority changed during revalidation');
           // The old start must be reproducible with only the native receipt substituted.
           // A new script, environment or selection still needs an independent start review.
-          if (launch === 'renew') this.daemonStateStore.kvUpdateSync<{ mode: 'preserve'; review: string }>(
-            this.infrastructurePolicyKey(project, stack), held => {
-              if (held?.mode !== 'preserve' || held.review !== savedStart) throw Error('Preserved start changed during revalidation');
-              return { mode: 'preserve', review: evidence.currentStart };
-            });
+          if (launch === 'renew') this.renewPreservedStart(runtime, savedStart, evidence.currentStart);
         });
       }
       return { protocol: 1, ...evidence, containers, digest, applied: review !== undefined };
     });
+  }
+
+  private renewPreservedStart(scope: RuntimeStackScope, previous: string, current: string) {
+    this.daemonStateStore.kvUpdateSync<{ mode: 'preserve'; review: string }>(
+      this.infrastructurePolicyKey(scope.project, scope.stack), held => {
+        if (held?.mode !== 'preserve' || held.review !== previous) throw Error('Preserved start changed during revalidation');
+        return { mode: 'preserve', review: current };
+      });
   }
 
   private async reviewStackStartIntent(project: string, stackName: string, options: StackStartOptions = {}, context: {
@@ -2204,16 +2209,11 @@ export class ProjectService extends EventEmitter {
         }
       }
       // Bind launch bytes as well as declarations; release installation verification binds the full payload closure.
-      const launch = stack.type === 'local' ? entries.map(entry => {
-        const script = entry.bootstrap ?? entry.script;
-        return script ? [entry.name, createHash('sha256').update(fs.readFileSync(resolveAppPath(this.registry.get(project)!.path, entry, script))).digest('hex')] : [entry.name];
-      }) : [];
       if (report.targets.length && report.targets.every(target => target.applicationOnly || target.infrastructure?.digest)) {
-        const material = [
-          'omnitron/stack-start/preserve/v1', { project, stack: stackName }, this.registry.get(project)!.registeredAt,
-          stack, retained?.entries ?? entries, [...definitions], environment, release?.manifestSha256 ?? null, launch,
-          ...(remote ? ['prepared remote replacement', remote.receipt.digest] : []),
-        ];
+        const registration = this.registry.get(project)!;
+        const material = preservedLaunchMaterial({ project, stack: stackName, registeredAt: registration.registeredAt, path: registration.path,
+          definition: stack, entries: retained?.entries ?? entries, declarations: [...definitions], environment },
+        release?.manifestSha256 ?? null, remote?.receipt.digest, entries);
         report.digest = stackDefinitionFingerprint([...material,
           report.targets.map(target => [target.node, target.applicationOnly ? 'application-only' : target.infrastructure!.digest]),
         ]);
@@ -2260,7 +2260,11 @@ export class ProjectService extends EventEmitter {
     const policy = this.infrastructurePolicy(projectName, stackName);
     if (policy && opts?.infrastructure === 'reconcile' && (opts.source === 'boot' || opts.source === 'auto-resume'))
       throw Error('Automatic starts cannot expand preserved infrastructure authority');
-    if (cold && policy && policy.review !== cold.review) throw Error('Local update cannot expand an existing preserved infrastructure review');
+    if (cold?.preservationRenewal) {
+      if (!policy || policy.review !== cold.preservationRenewal.savedStart &&
+          !(cold.direction === 'previous' && policy.review === cold.review))
+        throw Error('Saved preservation policy differs from the reviewed native restart');
+    } else if (cold && policy && policy.review !== cold.review) throw Error('Local update cannot expand an existing preserved infrastructure review');
     const mode = cold ? 'preserve' : opts?.infrastructure ?? policy?.mode ?? 'reconcile';
     const review = cold?.review ?? opts?.review ?? (mode === 'preserve' ? policy?.review : undefined);
     if (mode === 'preserve' && (!review || !/^[a-f0-9]{64}$/.test(review)))
@@ -2408,8 +2412,11 @@ export class ProjectService extends EventEmitter {
     if (infrastructure?.mode === 'reconcile' && !infrastructure.explicitReconcile && this.infrastructurePolicy(projectName, stackName, stackConfig))
       throw Errors.conflict(stackStartRefusals['infrastructure-review-required'], { reason: 'infrastructure-review-required' });
     if (infrastructure?.mode === 'preserve') {
+      const renewal = infrastructure.cold?.preservationRenewal;
+      const priorNative: { digest: string; start?: string } | undefined = renewal && { digest: renewal.previous };
       if (infrastructure.cold && infrastructure.retained) claimColdStart(this.daemonStateStore, infrastructure.cold);
       preservation = await this.reviewStackStartIntent(projectName, stackName, { infrastructure: 'preserve', ...(releaseId && { release: releaseId }), ...(workingTree && { workingTree: true }) }, {
+        ...(priorNative && { prior: priorNative }),
         ...(bound && { remoteSource: bound }), retained: infrastructure.retained, prepare: Boolean(infrastructure.cold && infrastructure.retained),
       });
       if (!preservation.digest || preservation.digest !== infrastructure.review) {
@@ -2422,6 +2429,14 @@ export class ProjectService extends EventEmitter {
         if (!intent || intent.digest !== infrastructure.cold.digest || intent.direction !== infrastructure.cold.direction ||
           !['starting', 'verifying', 'restoring'].includes(intent.phase)) throw Error('The local update changed during stack start review');
         if (!infrastructure.retained) claimColdStart(this.daemonStateStore, infrastructure.cold);
+        if (renewal) {
+          if (!infrastructure.retained) throw Error('Renewal requires the exact retained next start');
+          assertRenewalReceipt(renewal, preservation, priorNative?.start);
+          // Restoration can follow either side of this atomic compare-and-swap.
+          const held = this.infrastructurePolicy(projectName, stackName);
+          if (!(intent.direction === 'previous' && held?.review === renewal.currentStart))
+            this.renewPreservedStart(infrastructure.cold.scope, renewal.savedStart, renewal.currentStart);
+        }
       } else this.setInfrastructurePolicy(projectName, stackName, preservation.digest);
     }
 

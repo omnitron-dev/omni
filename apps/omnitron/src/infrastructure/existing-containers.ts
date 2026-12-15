@@ -253,6 +253,31 @@ export function preservationDigest(desired: readonly ResolvedContainer[], review
   ]);
 }
 
+/** Both a running monitor and a reviewed owner replacement require the same
+ * native inventory. A healthy replacement with new IDs is never a renewal. */
+export function reviewPreservedInventory(scope: { project: string; stack: string }, desired: readonly ResolvedContainer[],
+  previous?: ExistingInfrastructureReview, current?: ExistingInfrastructureReview) {
+  if (!previous?.digest || !isDeepStrictEqual(previous.scope, scope) || previous.digest !== preservationDigest(desired, previous) ||
+      !desired.length || desired.some(container => container.labels?.['omnitron.project'] !== scope.project ||
+        container.labels?.['omnitron.stack'] !== scope.stack))
+    throw Error('Revalidation requires an active, unchanged preserved declaration for this stack');
+  const identities = (review: ExistingInfrastructureReview) => {
+    const ids = new Map(review.containers.map(container => [container.name, container.id]));
+    const verified = new Set(review.checks.filter(check => check.code === 'infrastructure.preserved').map(check => check.resource));
+    if (review.protocol !== 1 || review.mode !== 'preserve' || review.checks.some(check => check.state !== 'pass') ||
+        review.containers.some(item => !verified.has(item.name) || !/^[a-f0-9]{64}$/.test(item.id) || !/^[a-f0-9]{64}$/.test(item.fingerprint)) ||
+        ids.size !== desired.length || ids.size !== review.containers.length ||
+        new Set(ids.values()).size !== ids.size || desired.some(item => !ids.get(item.name)))
+      throw Error('Incomplete preserved container inventory');
+    return ids;
+  };
+  const expected = identities(previous);
+  if (current && (!isDeepStrictEqual(current.scope, scope) || !isDeepStrictEqual(previous.retainedIngress, current.retainedIngress) ||
+      !isDeepStrictEqual(expected, identities(current)) || current.digest !== preservationDigest(desired, current)))
+    throw Error('Container identities, ownership, ingress or declaration changed since preservation');
+  return { digest: previous.digest, containers: structuredClone(previous.containers) };
+}
+
 /** Project the receipt and service states from a single complete Docker observation. */
 export async function inspectExistingInfrastructure(desired: readonly ResolvedContainer[], probes = existingContainerProbes,
   scope?: { project: string; stack: string }): Promise<{ review: ExistingInfrastructureReview; state: InfrastructureState;

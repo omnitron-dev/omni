@@ -51,6 +51,14 @@ test('rollback scope admits partial startup and refuses a new stack, application
   for (const change of [{ path: '/other' }, { runtimeScope: { project: 'other', stack: 'dev' } },
     { apps: [app('new')] }, { selection: { ...selection, id: 'v2' } }])
     assert.throws(() => assertRollbackStackScope(plan, { targets: [{ ...partial.targets[0], ...change }], excluded: [] }));
+  const savedStart = 'b'.repeat(64), currentStart = 'c'.repeat(64);
+  const renewal = { stacks: [{ ...plan.stacks[0], infrastructureMode: 'preserve', infrastructureReview: savedStart,
+    startReview: currentStart, preservationRenewal: { savedStart, currentStart } }] };
+  const rollback = (infrastructureReview, infrastructureMode = 'preserve') =>
+    assertRollbackStackScope(renewal, { targets: [{ ...partial.targets[0], infrastructureMode, infrastructureReview }], excluded: [] });
+  for (const receipt of [savedStart, currentStart]) assert.doesNotThrow(() => rollback(receipt));
+  for (const receipt of [null, 'd'.repeat(64)]) assert.throws(() => rollback(receipt), /Preservation authority changed/);
+  assert.throws(() => rollback(savedStart, 'reconcile'), /Preservation authority changed/);
 });
 
 test('live rollback needs a private hold even with an empty plan and releases its exact attempt if native stop fails', async () => {

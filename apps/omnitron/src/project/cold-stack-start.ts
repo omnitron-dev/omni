@@ -4,10 +4,11 @@ import { compareProcessLifetimes, readProcessLifetime } from '@omnitron-dev/comm
 import { readPrivateRecord, ExecutionJournal } from '../daemon/execution-journal.js';
 import { readManagedRuntime, verifyManagedIsolation } from '../daemon/managed-runtime.js';
 import { RuntimeInstallation } from '../daemon/runtime-installation.js';
+import { assertRenewalAuthority } from './preservation-renewal.js';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import { stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { RUNTIME_UPDATE_TERMINAL_PHASES, reviewedRuntimeConsole } from '../shared/dto/runtime-update.js';
-import type { RuntimeUpdateOwner, RuntimeUpdatePlan, RuntimeUpdateReceipt, ReviewedRuntimeUpdateStack } from '../shared/dto/runtime-update.js';
+import type { RuntimePreservationRenewal, RuntimeUpdateOwner, RuntimeUpdatePlan, RuntimeUpdateReceipt, ReviewedRuntimeUpdateStack } from '../shared/dto/runtime-update.js';
 
 const sha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 type Direction = 'target' | 'previous';
@@ -21,6 +22,7 @@ export interface ColdBatch {
 }
 export interface ColdStartPermit extends RuntimeUpdateOwner {
   digest: string; direction: Direction; scope: StackExecutionScope; review: string;
+  preservationRenewal?: RuntimePreservationRenewal;
 }
 const terminal = new Set<string>(RUNTIME_UPDATE_TERMINAL_PHASES);
 const targetPhases = new Set(['starting', 'verifying']);
@@ -44,6 +46,11 @@ export async function readColdBatch(instance: string): Promise<ColdBatch | null>
   for (const stack of plan.stacks) {
     const key = stackExecutionKey(stack.runtimeScope);
     if (scopes.has(key) || !sha(stack.startReview) || stack.enabled !== true || !path.isAbsolute(stack.path)) throw Error('Ambiguous or disabled local stack admission');
+    const renewal = stack.preservationRenewal;
+    if (renewal) {
+      if (!plan.configuration) throw Error('Renewal requires a retained launch');
+      assertRenewalAuthority(stack, stack.startReview, renewal, plan.infrastructure);
+    }
     scopes.add(key);
   }
   const direction = previousPhases.has(receipt.phase) ? 'previous' : 'target';
@@ -93,7 +100,8 @@ export async function reviewedColdStart(instance: string, batch: ColdBatch, scop
   }
   const target = batch.stacks.find(entry => stackExecutionKey(entry.runtimeScope) === stackExecutionKey(scope));
   if (kind !== 'local' || !target || target.path !== registration.path || stackExecutionKey(target) !== stackExecutionKey(logical)) throw Error('Stack registration differs from the reviewed local update');
-  return { digest: batch.digest, direction: batch.direction, scope, review: target.startReview, ...await observe(instance, batch) };
+  return { digest: batch.digest, direction: batch.direction, scope, review: target.startReview,
+    ...(target.preservationRenewal && { preservationRenewal: target.preservationRenewal }), ...await observe(instance, batch) };
 }
 
 /** Durable exactly-once attempt, even across a backend crash. Recovery uses the opposite direction. */

@@ -1,5 +1,5 @@
 import type { DaemonStatusDto, IAppDefinition, IEcosystemAppEntry, IEcosystemConfig, IStackConfig, ProcessInfoDto } from '../../config/types.js';
-import type { IProjectInfo, IStackInfo, SelectedRelease, StackStartReview } from './project.js';
+import type { IProjectInfo, IStackInfo, SelectedRelease, StackRevalidation, StackStartReview } from './project.js';
 import type { StackExecutionScope } from './stack-execution.js';
 import type { OperationReceipt } from './execution-operations.js';
 
@@ -82,7 +82,11 @@ export interface RuntimeUpdateStack extends StackExecutionScope {
 export interface ReviewedRuntimeUpdateStack extends RuntimeUpdateStack {
   savedSelection: RuntimeUpdateSelection;
   startReview: string;
+  /** Only a native generation changed. Both launch digests are explicitly reviewed. */
+  preservationRenewal?: RuntimePreservationRenewal;
 }
+
+export type RuntimePreservationRenewal = Pick<StackRevalidation, 'previous' | 'current' | 'savedStart' | 'currentStart' | 'containers'>;
 
 export interface RuntimeUpdateExcludedStack extends StackExecutionScope {
   reason: 'remote' | 'disabled';

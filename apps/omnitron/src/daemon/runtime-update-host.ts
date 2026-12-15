@@ -11,6 +11,8 @@ import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
 import { assertReviewableBackendActivity, retainReviewedBackups } from '../shared/backup-admission.js';
 import { LAUNCHD_LABEL, OWNER_LAUNCHD_LABEL } from '../commands/service-units.js';
 import { localStackInventory } from '../project/local-stack-inventory.js';
+import { assertRenewalAuthority, reviewRuntimePreservation } from '../project/preservation-renewal.js';
+import { assertBackendHandoffReview } from './backend-handoff-types.js';
 import { sourceControllerJournalCheck } from './controller-journal-compatibility.js';
 import type { LocalRuntimeInventory } from '../shared/dto/runtime-update.js';
 import { readRestartConfiguration, saveRestartConfiguration, restartConfigurationDigest, restartIntentDigest, restartLaunchIntent, assertRestartOwnerDefaults } from '../project/runtime-restart.js';
@@ -43,6 +45,7 @@ interface ColdStartObservation {
   runtimeRestartProtocol?: number | null;
   coldConsoleProtocol?: number | null;
   preparedConsoleProtocol?: number | null;
+  preservationRenewalProtocol?: number | null;
   infrastructure: {
     coverage: string;
     reason?: string;
@@ -62,7 +65,8 @@ const runtimeInspections = new WeakMap<VerifiedRuntimeReference, Awaited<ReturnT
 
 /** Both the foreground stack stop and native restart use the candidate's own cold-start prediction. */
 export async function reviewRuntimeInfrastructure(artifact: string, call: RuntimeUpdateCall,
-  { requireLive = false, separateConsole = false } = {}): Promise<{ current: string | null; infrastructure: RuntimeUpdateInfrastructure; preparedConsoleProtocol?: 1 }> {
+  { requireLive = false, separateConsole = false } = {}): Promise<{ current: string | null; infrastructure: RuntimeUpdateInfrastructure;
+    preparedConsoleProtocol?: 1; preservationRenewalProtocol?: 1 }> {
   const response = await call<ColdStartObservation>(['backend', 'select', artifact, '--check']);
   const infra = response.infrastructure;
   if (separateConsole && response.coldConsoleProtocol !== 1)
@@ -81,6 +85,7 @@ export async function reviewRuntimeInfrastructure(artifact: string, call: Runtim
   return {
     current: response.current,
     ...(response.preparedConsoleProtocol === 1 && { preparedConsoleProtocol: 1 }),
+    ...(response.preservationRenewalProtocol === 1 && { preservationRenewalProtocol: 1 }),
     infrastructure: {
       schemaScope: response.schemaScope,
       ...(response.coldStackAdmissionProtocol === 1 && { coldStackAdmissionProtocol: 1 }),
@@ -194,6 +199,9 @@ export function assertRollbackStackScope(plan: RuntimeUpdatePlan, current: Local
     if (!before || before.enabled !== stack.enabled || before.path !== stack.path || !isDeepStrictEqual(before.runtimeScope, stack.runtimeScope))
       throw Error('Local stack scope changed since the reviewed update: ' + projectKey(stack));
     if (before.savedSelection) assertSameSavedSelection(before, stack);
+    if (before.preservationRenewal && (stack.infrastructureMode !== 'preserve' ||
+        ![before.infrastructureReview, before.startReview].includes(stack.infrastructureReview)))
+      throw Error('Preservation authority changed before rollback: ' + projectKey(stack));
     const handles = new Set(before.apps.map(app => app.handleKey));
     if (stack.apps.some(app => !handles.has(app.handleKey))) throw Error('An application is outside the reviewed rollback scope: ' + projectKey(stack));
   }
@@ -429,6 +437,47 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     runtimeControl(service => service.runtimeRestart({ stacks: stacks.map(stack => stack.runtimeScope) }));
   const retainedReview = async (stacks: RuntimeUpdateStack[]): Promise<RuntimeRestartReview> =>
     runtimeControl(service => service.runtimeRestartReview({ stacks: stacks.map(stack => stack.runtimeScope) }));
+  // The immutable old approval is held by the serving monitor, not by the
+  // current Docker inspection. Fetch both through the incumbent's existing
+  // private protocols, retaining only public digests and IDs in the plan.
+  const preservationRenewals = async (stacks: RuntimeUpdateStack[], configuration: RuntimeRestartConfiguration,
+    before: RuntimeUpdateIdentity, capability: 1 | undefined) => {
+    const stale = stacks.filter(stack => stack.infrastructureMode === 'preserve' && stack.infrastructureReview &&
+      stack.infrastructureReview !== configuration.stacks.find(item => projectKey(item) === projectKey(stack.runtimeScope))?.review.digest);
+    const renewals = new Map<string, ReturnType<typeof reviewRuntimePreservation>>();
+    if (!stale.length || !capability) return renewals;
+    const processes = before.processInventory;
+    if (!processes || processes.digest !== configuration.inventoryDigest || before.ownerId !== configuration.ownerId)
+      throw Error('The retained review and execution owner inventory differ');
+    await runtimeControl(async (service, status) => {
+      if (status.retired || status.ticketId || status.backendHandoffReviewProtocol !== 1 ||
+          status.runtime?.owner?.id !== before.ownerId || status.runtime.epoch !== processes.epoch)
+        throw Error('A stable private handoff review is required for a preserved restart');
+      const observation = await service.handoffReview();
+      assertBackendHandoffReview(observation, { pid: before.backendPid, entry: status.entry, instanceHome: home,
+        ownerId: before.ownerId, epoch: processes.epoch, inventory: processes.digest, runtimeHash: before.backend });
+      const record = observation.record;
+      if (record.registryDigest !== configuration.registryDigest)
+        throw Error('The project registry changed during preservation review');
+      for (const stack of stale) {
+        const key = projectKey(stack.runtimeScope);
+        const retained = configuration.stacks.filter(item => projectKey(item) === key);
+        const monitors = record.state.projects.infrastructure.filter(item => item.key === stack.runtimeScope.project + '/' + stack.runtimeScope.stack);
+        if (retained.length !== 1 || monitors.length !== 1 || !monitors[0]?.allocation)
+          throw Error('The retained launch or its infrastructure monitor is ambiguous');
+        renewals.set(key, reviewRuntimePreservation(stack, retained[0]!, monitors[0].infrastructure));
+      }
+    }, before.backendPid);
+    return renewals;
+  };
+  const recheckRenewals = async (plan: RuntimeUpdatePlan, configuration: RuntimeRestartConfiguration) => {
+    if (!plan.stacks.some(item => item.preservationRenewal)) return;
+    const fresh = await preservationRenewals(plan.stacks, configuration, plan.before, 1);
+    for (const stack of plan.stacks) {
+      if (!isDeepStrictEqual(stack.preservationRenewal, fresh.get(projectKey(stack.runtimeScope))))
+        throw Error('Native renewal changed after review for ' + projectKey(stack));
+    }
+  };
   const sameRetainedIntent = async (plan: RuntimeUpdatePlan, current: RuntimeRestartConfiguration): Promise<boolean> => {
     if (!plan.configuration) return false;
     const retained = await readRestartConfiguration(home, plan.configuration.sha256);
@@ -523,8 +572,12 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       const observed = new Map(stacks.targets.map(stack => [projectKey(stack), stack]));
       const results = plan.stacks.map(prior => {
         const now = observed.get(projectKey(prior));
-        if (!now || now.enabled !== prior.enabled || now.infrastructureMode !== prior.infrastructureMode || now.infrastructureReview !== prior.infrastructureReview || now.path !== prior.path || !isDeepStrictEqual(now.runtimeScope, prior.runtimeScope) ||
+        if (!now || now.enabled !== prior.enabled || now.infrastructureMode !== prior.infrastructureMode || now.path !== prior.path || !isDeepStrictEqual(now.runtimeScope, prior.runtimeScope) ||
             now.apps.length !== prior.apps.length) throw new RuntimeObservationConflict('Stack intent differs from the plan: ' + projectKey(prior));
+        if (prior.preservationRenewal && now.infrastructureReview === prior.infrastructureReview && now.status !== 'running')
+          throw new RuntimeObservationPending('applications', 'Waiting for native renewal of ' + projectKey(prior));
+        if (now.infrastructureReview !== (prior.preservationRenewal ? prior.startReview : prior.infrastructureReview))
+          throw new RuntimeObservationConflict('Preservation review differs from the plan: ' + projectKey(prior));
         if (now.status !== 'running') throw new RuntimeObservationPending('applications', 'Waiting for ' + projectKey(prior));
         assertSameSavedSelection(prior, now);
         for (const app of prior.apps) {
@@ -603,7 +656,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         candidate = { id: manifest.sha256, directory: installed(manifest.sha256), build: { commit: await runtimeBuildCommit(installed(manifest.sha256)), dirty: false } };
       } else candidate = await call<{ id: string; directory: string; build: BuildStamp }>(['backend', 'install', runtime]);
       if (candidate.id !== manifest.sha256 || candidate.directory !== installed(candidate.id) || !cleanBuild(candidate.build) || candidate.build.commit !== await runtimeBuildCommit(runtime, true)) throw Error('Installed candidate or Console differs from the sealed checkout');
-      const { infrastructure, preparedConsoleProtocol } = await reviewRuntimeInfrastructure(candidate.id, call,
+      const { infrastructure, preparedConsoleProtocol, preservationRenewalProtocol } = await reviewRuntimeInfrastructure(candidate.id, call,
         { separateConsole: web.artifact !== null && web.artifact !== candidate.id });
       if (before.backend !== candidate.id) {
         await assertBackendMigrationsCompatible(path.join(installed(candidate.id), cliDist), path.join(installed(before.backend), cliDist), infrastructure.schemaScope);
@@ -619,13 +672,17 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       const backupOperations = await backupReview(review.backups, reviewed?.backupOperations);
       if (configuration.ownerId !== before.ownerId) throw Error('Retained configuration belongs to another owner');
       await verifyPreviousOwnerDefaults(configuration);
+      const renewals = await preservationRenewals(stacks.targets, configuration, before, preservationRenewalProtocol);
       const targets: ReviewedRuntimeUpdateStack[] = [];
       for (const stack of stacks.targets) {
         const retained = configuration.stacks.find(value => value.project === stack.runtimeScope.project && value.stack === stack.runtimeScope.stack);
         if (!retained?.review.digest || retained.path !== stack.path) throw Error('Retained stack review is incomplete');
         const selection: RuntimeUpdateSelection = retained.selection ? { kind: 'release', ...retained.selection } : { kind: 'working-tree' };
-        assertReviewedBoot(stack, retained.review.digest, protocol);
-        targets.push({ ...stack, savedSelection: stack.selection, selection, startReview: retained.review.digest });
+        const renewal = renewals.get(projectKey(stack.runtimeScope));
+        if (renewal) assertRenewalAuthority(stack, retained.review.digest, renewal, infrastructure);
+        else assertReviewedBoot(stack, retained.review.digest, protocol);
+        targets.push({ ...stack, savedSelection: stack.selection, selection, startReview: retained.review.digest,
+          ...(renewal && { preservationRenewal: renewal }) });
       }
       const watching = await watches(stacks.targets);
       for (const id of new Set([before.backend, before.owner, before.guardian, web.artifact].filter((artifact): artifact is string => typeof artifact === 'string'))) {
@@ -666,6 +723,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         throw Error('Console changed before runtime admission');
       const reviewed = await retainedReview(plan.stacks);
       if (!await sameRetainedIntent(plan, reviewed.configuration)) throw Error('Retained next-start intent changed before backup admission');
+      await recheckRenewals(plan, reviewed.configuration);
       await backupReview(reviewed.backups, plan.backupOperations);
       const configuration = await runtimeControl(service => service.runtimeRestartPrepare({ planDigest,
         stacks: plan.stacks.map(stack => stack.runtimeScope), configurationSha256: restartConfigurationDigest(reviewed.configuration),
@@ -698,12 +756,22 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           const configuration = await retainedConfiguration(plan.stacks);
           if (!await sameRetainedIntent(plan, configuration))
             throw Error('Retained next-start intent changed before shutdown');
+          await recheckRenewals(plan, configuration);
           await verifyPreviousOwnerDefaults(configuration);
         }
         const infra = await coldPreview(plan.target.artifact);
         if (!isDeepStrictEqual(infra, plan.infrastructure)) throw Error('Cold-start infrastructure changed before shutdown');
       }
       const status = await call<RuntimeUpdateStatusObservation>(['status']);
+      if (plan?.stacks.some(stack => stack.preservationRenewal)) {
+        const observed = await inventory(status);
+        for (const prior of plan.stacks.filter(stack => stack.preservationRenewal)) {
+          const current = observed.targets.find(item => projectKey(item) === projectKey(prior));
+          if (!current?.enabled || current.infrastructureMode !== 'preserve' || current.infrastructureReview !== prior.infrastructureReview ||
+              !isDeepStrictEqual(current.runtimeScope, prior.runtimeScope) || current.path !== prior.path)
+            throw Error('Saved preservation changed before shutdown for ' + projectKey(prior));
+        }
+      }
       if (rollbackPlan) {
         const stacks = await inventory(status);
         assertRollbackStackScope(rollbackPlan, stacks);

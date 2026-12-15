@@ -31,6 +31,7 @@ async function main() {
     }
     process.stdout.write(JSON.stringify({ protocol: 1, schemaExpansionProtocol: 1,
       coldStackAdmissionProtocol: 1, runtimeRestartProtocol: 1, coldConsoleProtocol: 1, preparedConsoleProtocol: 1,
+      preservationRenewalProtocol: 1,
       coldInfrastructureProtocol: 1, ...(coldInfrastructure && { coldInfrastructure }),
       infrastructureAdoptionProtocol: 1, ...(infrastructureAdoption && { infrastructureAdoption }),
       executionRequirements: REQUIRED_OWNER_CAPABILITIES, build: OWN_BUILD }) + '\n');

@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { preservationDigest } from '../../src/infrastructure/existing-containers.js';
+import { assertRenewalReceipt, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
+import type { RuntimeRestartStack, RuntimeUpdateStack } from '../../src/shared/dto/runtime-update.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
 import { NodeStackStop } from '../../src/project/node-stack-stop.js';
@@ -98,6 +100,68 @@ describe('local preservation revalidation', () => {
     const starts = vi.spyOn(f.service, 'startStack');
     return { ...f, rpc, owner, state, manager, saved, policy, provisions, preserves, starts };
   }
+
+  async function restartReview() {
+    const f = await restarted();
+    const monitor = f.owner.captureRecoveryState();
+    const retained: RuntimeRestartStack = { ...scope, ...f.service.registry.get(), definition: f.config.stacks.dev, selection: null,
+      environment: await f.service.stackEnvFor(), declarations: [], entries: f.config.apps, launches: f.config.apps,
+      review: await f.service.reviewStackStart(scope.project, scope.stack) };
+    const stack: RuntimeUpdateStack = { ...scope, runtimeScope: scope, path: retained.path, enabled: true, status: 'degraded',
+      infrastructureMode: 'preserve', infrastructureReview: f.policy(), selection: { kind: 'working-tree' }, apps: [] };
+    const renewal = reviewRuntimePreservation(stack, retained, monitor);
+    return { f, retained, monitor, stack, renewal };
+  }
+
+  it('reproduces the same renewal from a legacy monitor and a retained launch without changing running state', async () => {
+    const { f, retained, monitor, stack, renewal } = await restartReview();
+    const { previous, current, savedStart, currentStart, containers } = await f.rpc.revalidateStack(scope);
+    expect(renewal).toEqual({ previous, current, savedStart, currentStart, containers });
+    expect(JSON.stringify(renewal)).not.toContain('never-print');
+    expect(() => assertRenewalReceipt(renewal, retained.review, savedStart)).not.toThrow();
+    expect(() => assertRenewalReceipt(renewal, retained.review, currentStart)).toThrow();
+    expect(() => assertRenewalReceipt({ ...renewal, containers: [] }, retained.review, savedStart)).toThrow();
+    for (const change of [{ enabled: false }, { infrastructureReview: null }, { infrastructureReview: digest },
+      { path: '/another' }, { runtimeScope: { ...scope, stack: 'other' } }])
+      expect(() => reviewRuntimePreservation({ ...stack, ...change }, retained, monitor)).toThrow();
+    for (const change of [{ registeredAt: 'other' }, { environment: {} }, { entries: [] }])
+      expect(() => reviewRuntimePreservation(stack, { ...retained, ...change }, monitor)).toThrow();
+    for (const change of [{ monitoring: false }, { preservationPending: true as const }, { containers: [] }])
+      expect(() => reviewRuntimePreservation(stack, retained, { ...monitor, ...change })).toThrow();
+    for (const change of [{ ingress: true }, { ingress: false, id: '2' }, { id: '1', unhealthy: true }]) {
+      Object.assign(f.state, change);
+      const review = await f.service.reviewStackStart(scope.project, scope.stack);
+      expect(() => reviewRuntimePreservation(stack, { ...retained, review }, monitor)).toThrow();
+    }
+    fs.appendFileSync(f.script, '\n// different bytes');
+    expect(() => reviewRuntimePreservation(stack, retained, monitor)).toThrow();
+    expect(() => f.service.renewPreservedStart(scope, digest, currentStart)).toThrow();
+    expect(f.policy()).toEqual(savedStart);
+    for (const call of [f.provisions, f.preserves, f.starts, f.service.runStackMigrations]) expect(call).not.toHaveBeenCalled();
+  });
+
+  it.each(['target', 'restore-before', 'restore-after', 'different-generation', 'different-authority', 'revoked'])(
+    'replays both launch digests before persisting cold-start authority (%s)', async phase => {
+      const { f, retained, renewal } = await restartReview();
+      const direction = phase.startsWith('restore') ? 'previous' : 'target';
+      const cold = { scope, direction, digest, preservationRenewal: renewal, review: renewal.currentStart, ownerId: 'new-owner' };
+      if (phase === 'restore-after') f.service.setInfrastructurePolicy(scope.project, scope.stack, renewal.currentStart);
+      if (phase === 'different-generation') f.state.generation = 'd';
+      if (phase === 'different-authority') f.service.setInfrastructurePolicy(scope.project, scope.stack, digest);
+      const initial = f.policy();
+      f.service.readColdBatch = async () => phase === 'revoked' ? null :
+        { direction, digest, phase: direction === 'target' ? 'starting' : 'restoring' };
+      const stopBeforeLaunch = vi.fn(() => { throw Error('before launch'); });
+      f.service.staticDirOf = stopBeforeLaunch;
+      const run = () => f.service.runStackStart(scope.project, scope.stack, 'boot', false, undefined, {}, false, false,
+        { mode: 'preserve', review: cold.review, cold, retained });
+      const refused = phase.startsWith('different') || phase === 'revoked';
+      await expect(run()).rejects.toThrow(refused ? /no startup effects|changed/ : 'before launch');
+      expect(f.policy()).toBe(refused ? initial : renewal.currentStart);
+      expect(stopBeforeLaunch).toHaveBeenCalledTimes(refused ? 0 : 1);
+      await expect(run()).rejects.toThrow('already attempted');
+      expect(f.provisions).not.toHaveBeenCalled();
+    });
 
   it('renews only the Docker generation, retaining the observer and the original launch, including across handoff', async () => {
     const f = await restarted();

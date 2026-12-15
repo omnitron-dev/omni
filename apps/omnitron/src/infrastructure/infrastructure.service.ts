@@ -35,7 +35,7 @@ import { copyInfrastructureDefinition, type InfrastructureDefinition } from './i
 import type { PresetRegistry } from './presets/registry.js';
 import { createDefaultRegistry } from './presets/index.js';
 import { PhantomEndpointJanitor } from './phantom-endpoint-janitor.js';
-import { inspectExistingInfrastructure, planLegacyContainer, preservationDigest, preservationFailure, preservationIssues, reviewExistingContainers } from './existing-containers.js';
+import { inspectExistingInfrastructure, planLegacyContainer, reviewPreservedInventory, preservationFailure, preservationIssues, reviewExistingContainers } from './existing-containers.js';
 import type { ExistingInfrastructureReview } from '../shared/dto/project.js';
 import { LOCAL_INFRA_HOST } from '../shared/local-infra-host.js';
 import {
@@ -422,27 +422,10 @@ export class InfrastructureService {
 
   /** Admit a new Docker start generation only for the same approved resources and declaration. */
   reviewRevalidation(scope: { project: string; stack: string }, current?: ExistingInfrastructureReview) {
-    const previous = this.preservation;
     if (this.provisioning || this.definitionChanging || this.preservationPending || this.monitoringRelinquished ||
-        this.retiredStacks.has(scope.project + '/' + scope.stack) || !this.representsStack(scope) ||
-        !previous?.digest || !isDeepStrictEqual(previous.scope, scope) ||
-        previous.digest !== preservationDigest(this.desiredContainers, previous))
+        this.retiredStacks.has(scope.project + '/' + scope.stack))
       throw Error('Revalidation requires an active, unchanged preserved declaration for this stack');
-    const identities = (review: ExistingInfrastructureReview) => {
-      const ids = new Map(review.containers.map(container => [container.name, container.id]));
-      const verified = new Set(review.checks.filter(check => check.code === 'infrastructure.preserved').map(check => check.resource));
-      if (review.protocol !== 1 || review.mode !== 'preserve' || review.checks.some(check => check.state !== 'pass') ||
-          review.containers.some(item => !verified.has(item.name) || !/^[a-f0-9]{64}$/.test(item.id) || !/^[a-f0-9]{64}$/.test(item.fingerprint)) ||
-          ids.size !== this.desiredContainers.length || ids.size !== review.containers.length ||
-          new Set(ids.values()).size !== ids.size || this.desiredContainers.some(item => !ids.get(item.name)))
-        throw Error('Incomplete preserved container inventory');
-      return ids;
-    };
-    const expected = identities(previous);
-    if (current && (!isDeepStrictEqual(current.scope, scope) || !isDeepStrictEqual(previous.retainedIngress, current.retainedIngress) ||
-        !isDeepStrictEqual(expected, identities(current)) || current.digest !== preservationDigest(this.desiredContainers, current)))
-      throw Error('Container identities, ownership, ingress or declaration changed since preservation');
-    return { digest: previous.digest, containers: structuredClone(previous.containers) };
+    return reviewPreservedInventory(scope, this.desiredContainers, this.preservation, current);
   }
 
   /** Keep the running monitor and its definition. A failed last inspection or policy write leaves both receipts intact. */

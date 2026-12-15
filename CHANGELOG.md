@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.23] - 2026-12-15
+
+### Added
+
+- Run `pnpm exec xec update local-auto --status` to compare the installed CLI, backend, execution owner, guardian and served Console with the last accepted development update. The command also checks the running applications. It works with uncommitted source changes and does not build or restart anything.
+
+### Fixed
+
+- Xec update commands now use the installed controller CLI even when the package manager puts a workspace executable first on `PATH`.
+- Pipeline history queries use PostgreSQL syntax when the database adapter and the caller load separate copies of Kysely. This fixes failures while reading deployment history across runtime versions.
+- Linux upgrade rehearsals can replay a historical receiver build made by a later, verified workflow revision. The check still binds the archive to its source commit, workflow run and attempt.
+
+## [0.4.22] - 2026-12-15
+
+### Added
+
+- Preview a release with `omnitron release build <project> --for <stack> --preview-tests --tests affected`. The CLI and Console show selected and omitted suites. Projects can also allow `--tests none` while retaining their required checks.
+- Deployments can capture build inputs on the issuer, review the exact recipient and follow the same Pipeline run across reconnects. The CLI can follow that run and its output.
+- `xec update local-auto` can repeat a reviewed local development update when the stacks, watchers and infrastructure still match. `xec host-update` reviews a staged Linux runtime and its rollback candidate before a maintenance window.
+- Fleet can publish immutable assets on a managed Linux host and recheck the identities of preserved Docker containers without restarting the applications.
+
+### Changed
+
+- Release admission checks the original producer's required gates. The publisher reconciles interrupted uploads and checks the complete package inventory against the registry and GitHub.
+- Expired PostgreSQL metrics are removed in short, resumable batches. Local builds check available space and clean up their own temporary workspaces.
+
+### Fixed
+
+- Deployment health samples now belong to the running application generation. Reconnecting to a build preserves the original run and its recorded manifest digest.
+- Local updates wait for Docker to confirm the prepared Console before stopping the serving processes. An interrupted allocation can be reconciled by its original identity.
+
+## [0.4.21] - 2026-12-13
+
+### Fixed
+
+- `omnitron fleet rollout reconcile --superseded-by` can close an unresolved handoff after a later installation replaced all three roles. Fleet checks the replacement twice, records the old rollout as failed and leaves the running services untouched.
+
+## [0.4.20] - 2026-12-13
+
+### Added
+
+- `omnitron status` and `omnitron remote status` show the requesting CLI, the versions and commits reported by each role, and child process names, PIDs and states under each application.
+- `xec release --ship` can deliver a reviewed application build through Files, prepare the receiver and publish a Git tag before activation. `xec update plan-recovery` prepares a migration rehearsal from retained build receipts.
+- `xec update qualify` rehearses a Linux upgrade and rollback against the running node's published baseline before any live role changes.
+
+### Changed
+
+- SDK packages use `registry.omnitron.dev`. Before preparing a remote update, Xec checks that the private registry and GitHub agree on the source commit and package checksums.
+- Services can set `startupTimeout` in milliseconds and `docker.stopTimeoutSeconds` for graceful shutdown. The Redis preset allows up to 30 minutes to load persisted data.
+- Prism shares responsive layout and controls across pages. Documentation navigation separates links from controls that expand a section.
+
+### Fixed
+
+- The execution owner delegates durable log writes to a worker so SQLite contention no longer blocks its event loop. Deployments reads startup logs from the confirmed receiver.
+- A local runtime update can resume reviewed applications skipped during startup without restarting the applications that are already serving traffic.
+- Netron releases completed HTTP peers and preserves positional RPC arguments. Lumen now resolves document paths consistently in navigation, search and Markdown mirrors.
+
 ## [0.4.19] - 2026-11-27
 
 ### Added

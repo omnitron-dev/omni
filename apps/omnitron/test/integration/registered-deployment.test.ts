@@ -44,7 +44,7 @@ async function prepare(script: string, params?: Record<string, string>) {
     ...(params && { params }) }, 'operator');
   return { runId: prepared.id, expectedDigest: prepared.review!.digest, ...(params && { params }) };
 }
-const receipt = 'console.log(JSON.stringify(' + JSON.stringify({ deployment: target, status: 'confirmed' }) + '))';
+const receipt = 'console.log(JSON.stringify({deployment: JSON.parse(process.env.OMNITRON_DEPLOYMENT_TARGET), status:"confirmed"}))';
 
 async function execute(request: Awaited<ReturnType<typeof prepare>>) {
   let run = await service.startRun(request, 'operator');
@@ -96,6 +96,27 @@ it('refuses a replaced node between review and dispatch', async () => {
   const request = await prepare(receipt);
   createdAt = '2026-03-01';
   await expect(service.startRun(request, 'operator')).rejects.toThrow(/recipient changed/);
+});
+
+it('advances only the reviewed definition on SQLite and preserves the actual release on old receipts', async () => {
+  const first = await service.createPipeline(definition('portal', receipt));
+  const request = { runId: randomUUID(), id: first.id, expectedRevision: first.revision };
+  const admission = await service.prepareRun(request, 'operator');
+  const launched = await execute({ runId: request.runId, expectedDigest: admission.review!.digest });
+  expect(deploymentConfirmed(launched, target)).toBe(true);
+  const stale = await service.prepareRun({ ...request, runId: randomUUID() }, 'operator');
+  const next = { ...target, revision: 'd'.repeat(40), artifact: 'e'.repeat(64) };
+  const changed = await service.updatePipeline(first.id, definition('portal', receipt, next), first.revision);
+  expect(changed.revision).not.toBe(first.revision);
+  await service.createPipeline({ name: 'other', steps: [{ name: 'build', run: 'echo ok' }] });
+  for (const query of [{}, { name: 'portal' }, { deployment: scope }]) {
+    const catalog = await service.listPipelines(query);
+    expect(catalog.items.find(row => row.id === first.id)?.revision).toBe(changed.revision);
+  }
+  await expect(service.updatePipeline(first.id, definition('portal', receipt), first.revision)).rejects.toThrow(/changed/);
+  await expect(service.startRun({ runId: stale.id, expectedDigest: stale.review!.digest }, 'operator')).rejects.toThrow(/changed/);
+  expect((await service.getRunStatus(launched.id))?.deployment).toEqual(target);
+  expect((await service.listPipelines({ deployment: scope })).items[0]?.deployment).toEqual(next);
 });
 
 it('serializes distinct workflows addressing the same recipient while retaining their separate admissions', async () => {

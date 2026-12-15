@@ -23,6 +23,7 @@ import { ensurePrivateDir } from '../shared/private-files.js';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { redactDiagnosticText } from '@omnitron-dev/titan/diagnostics';
 import type { OmnitronDatabase, PipelinesTable, PipelineRunsTable } from '../database/schema.js';
+import { dialectOf } from '../database/dialect.js';
 import { sshConfig } from '../execution/execution.service.js';
 import type { NodeManagerService } from './node-manager.service.js';
 import type { ProjectService } from './project.service.js';
@@ -275,8 +276,12 @@ export class PipelineService {
       throw new Error('Review the current definition before updating it');
     await checkPipelineDefinition(def);
     return this.db.transaction().execute(async (trx) => {
-      const current = await trx.selectFrom('pipelines').selectAll().where('id', '=', id)
-        .forUpdate().executeTakeFirst();
+      // SQLite serializes writers and rejects an upgrade of a stale read
+      // snapshot. FOR UPDATE is PostgreSQL syntax. Keep both the transaction
+      // and the original revision check on either backend.
+      const read = trx.selectFrom('pipelines').selectAll().where('id', '=', id);
+      const sqlite = dialectOf(this.db) === 'sqlite';
+      const current = await (sqlite ? read : read.forUpdate()).executeTakeFirst();
       if (!current) throw new Error(`Pipeline '${id}' not found`);
       if (this.mapPipeline(current).revision !== expectedRevision)
         throw new Error('Pipeline changed after review. Reload and review the current definition');
@@ -286,7 +291,8 @@ export class PipelineService {
         steps: JSON.stringify(def.steps),
         triggers: JSON.stringify(def.triggers ?? []),
         updatedAt: new Date(Math.max(Date.now(), new Date(current.updatedAt).getTime() + 1)),
-      }).where('id', '=', id).returningAll().executeTakeFirstOrThrow();
+      }).where('id', '=', id).$if(sqlite, q => q.where('updatedAt', '=', current.updatedAt))
+        .returningAll().executeTakeFirstOrThrow();
       return this.mapPipeline(row);
     });
   }
@@ -1027,8 +1033,10 @@ export class PipelineService {
     });
   }
   private mapPipeline(row: Selectable<PipelinesTable>): Pipeline {
+    // Preserve the persisted wire order. A query may also return pagination
+    // columns, which cannot change a revision or be part of a pinned graph.
     const definition = {
-      ...row,
+      id: row.id, name: row.name, description: row.description,
       steps: (typeof row.steps === 'string' ? JSON.parse(row.steps) : row.steps) as unknown as Pipeline['steps'],
       triggers: (typeof row.triggers === 'string'
         ? JSON.parse(row.triggers)

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { acceptedDevelopment, automaticReview, synchronizeDevelopment } from '../../.xec/local-auto.js';
+import { acceptedDevelopment, automaticReview, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
 
 const old = 'a'.repeat(40), revision = 'b'.repeat(40);
 const id = letter => letter.repeat(64);
@@ -30,6 +30,10 @@ const fixture = () => {
   const input = prepared(next), calls = [];
   let status = { receipt: previous, prepared: input };
   const review = { head: async () => revision, progress: () => {}, ancestor: async (a, b) => assert.deepEqual([a,b], [old,revision]),
+    async verify(receipt, fresh) {
+      assert.equal(receipt.digest, accepted.digest);
+      assert.equal(fresh, calls.filter(c => c.status).length === 3);
+    },
     async sync(args) {
       calls.push(args);
       if (args.status) return status;
@@ -46,6 +50,31 @@ test('reconciles the exact accepted receipt after lost acknowledgement, no repea
   assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
   assert.equal((await synchronizeDevelopment(review)).state, 'current');
   assert.equal(calls.filter(call => call.review).length, 1);
+});
+
+test('an accepted receipt alone never proves the live CLI, roles, generations or served Console', async () => {
+  const { accepted, review, calls } = fixture();
+  const build = { commit: revision, dirty: false };
+  const status = { cli: build, build, execution: { phase: 'active', owner: { id: 'two' }, observedAgeMs: 200,
+    connection: { status: 'connected' }, ownerBuild: build, supervision: { guardianBuild: build } },
+    apps: [{ name: 'demo/dev/api', status: 'online', generation: 'first' }] };
+  const read = async url => { assert.equal(url, 'http://127.0.0.1:9999/BUILD.json'); return build; };
+  assert.equal((await verifyDevelopment(accepted, status, read, true)).online, 1);
+  for (const change of [s => { s.cli = undefined; }, s => { s.build = { ...build, dirty: true }; },
+    s => { s.execution.ownerBuild = { ...build, commit: old }; }, s => { s.execution.supervision = null; },
+    s => { s.execution.observedAgeMs = 5001; }, s => { s.execution.owner.id = 'other'; },
+    s => { s.apps[0].status = 'stopped'; }, s => s.apps.pop()]) {
+    const next = structuredClone(status);
+    change(next);
+    await assert.rejects(verifyDevelopment(accepted, next, read, false));
+  }
+  status.apps[0].generation = 'hot-reload';
+  await assert.rejects(verifyDevelopment(accepted, status, read, true));
+  await verifyDevelopment(accepted, status, read, false);
+  review.verify = (receipt, fresh) => verifyDevelopment(receipt, status, async () => ({ ...build, commit: old }), fresh);
+  await assert.rejects(synchronizeDevelopment(review), /console differs/);
+  await assert.rejects(synchronizeDevelopment(review), /console differs/);
+  assert.equal(calls.filter(c => c.review).length, 1);
 });
 
 test('review never applies after a changed head, parallel plan or dry run', async () => {

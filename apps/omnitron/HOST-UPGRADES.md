@@ -667,6 +667,14 @@ excluded stacks can restart. A changed selection or backup requires explicit
 review. Lost responses are checked against the exact accepted digest. Inspect
 `local-sync --status` for interrupted operations before trying another batch.
 
+Both `accepted` and `current` require a fresh owner observation, the same
+clean build from the installed CLI, all three running roles and the local
+Console, and an online generation for each accepted application. The first
+check after activation also matches the exact accepted generations. A later
+check permits generation changes from the source watchers. If verification
+fails, inspect the live status and receipt before taking any recovery action.
+An HTTP failure after acceptance does not authorize a second restart.
+
 For a local working tree, an earlier Redis preset may have inherited the
 two-minute infrastructure wait. The current preset waits up to 30 minutes for
 startup. When the same containers have restarted, the plan can record this

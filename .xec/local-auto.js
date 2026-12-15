@@ -5,6 +5,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { physicalCache } from './local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
 import { saveEvidence } from './evidence.js';
+import { readCommandResult } from '../apps/omnitron/src/shared/command-result.ts';
 import path from 'node:path';
 
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -78,11 +79,42 @@ export function automaticReview(previous, prepared, revision) {
     watches: next.watches.length };
 }
 
-export async function synchronizeDevelopment({ head, ancestor, sync, progress, dryRun = false, expected }) {
+export async function verifyDevelopment(receipt, status, readConsole, fresh) {
+  const { plan, acceptance } = acceptedDevelopment(receipt);
+  const { execution } = status;
+  if (execution?.phase !== 'active' || execution.owner?.id !== acceptance.ownerId ||
+      execution.connection?.status !== 'connected' || !Number.isFinite(execution.observedAgeMs) ||
+      execution.observedAgeMs < 0 || execution.observedAgeMs > 5000)
+    throw Error('Cannot verify a fresh snapshot of the accepted execution owner');
+  const { address, port } = plan.consolePublication ?? {};
+  if (!['127.0.0.1', '::1', 'localhost'].includes(address) || !Number.isInteger(port) || port < 1 || port > 65535)
+    throw Error('Expected a local Console endpoint');
+  const consoleBuild = await readConsole('http://' + (address === '::1' ? '[::1]' : address) + ':' + port + '/BUILD.json');
+  for (const [role, build] of Object.entries({ cli: status.cli, backend: status.build, owner: execution.ownerBuild,
+    guardian: execution.supervision?.guardianBuild, console: consoleBuild })) {
+    if (build?.commit !== plan.target.commit || build.dirty !== false)
+      throw Error('Running ' + role + ' differs from the accepted revision');
+  }
+  const apps = acceptance.stacks.flatMap(stack => stack.apps);
+  same(status.apps.map(a => a.name).sort(), apps.map(a => a.handleKey).sort(), 'running application names');
+  for (const app of apps) {
+    const current = status.apps.find(a => a.name === app.handleKey);
+    // Source watchers may legitimately replace an app between two invocations.
+    if (current.status !== 'online' || !current.generation || (fresh && current.generation !== app.generation))
+      throw Error('Cannot confirm the active generation of ' + app.handleKey);
+  }
+  return { commit: plan.target.commit, online: apps.length, ownerId: acceptance.ownerId };
+}
+
+export async function synchronizeDevelopment({ head, ancestor, sync, progress, verify, dryRun = false, expected }) {
   const commit = await head();
   if (!sha(commit) || (expected && commit !== expected)) throw Error('The requested local revision is no longer current');
   const previous = acceptedDevelopment((await sync({ status: true })).receipt);
-  if (previous.plan.target.commit === commit) return { state: 'current', commit, digest: previous.digest };
+  if (previous.plan.target.commit === commit) {
+    const live = await verify(previous, false);
+    same(await head(), commit, 'current source revision');
+    return { state: 'current', commit, digest: previous.digest, live };
+  }
   await ancestor(previous.plan.target.commit, commit);
   const candidate = await sync({});
   const review = automaticReview(previous, candidate, commit);
@@ -100,8 +132,9 @@ export async function synchronizeDevelopment({ head, ancestor, sync, progress, d
   if (failure && !(result.receipt?.digest === review.digest && result.receipt?.phase === 'accepted')) throw failure;
   const receipt = acceptedDevelopment(result.receipt, review.digest);
   same(receipt.plan.target.commit, commit, 'accepted revision');
+  const live = await verify(receipt, true);
   const current = await head();
-  return { state: commit === current ? 'accepted' : 'superseded', ...review, current, updatedAt: receipt.updatedAt };
+  return { state: commit === current ? 'accepted' : 'superseded', ...review, current, updatedAt: receipt.updatedAt, live };
 }
 
 export async function localAuto(root, values, sync, { run = releaseCommand, onProgress = console.error } = {}) {
@@ -116,10 +149,18 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
   if (!process.env.OMNITRON_DEV_CACHE) throw Error('Set OMNITRON_DEV_CACHE to the private development volume');
   const base = await physicalCache(developmentCacheDirectory(process.env.OMNITRON_DEV_CACHE), true);
   const file = path.join(base, 'last-local-auto.json');
+  const verify = async (receipt, fresh) => {
+    const status = await run(root, 'omnitron', ['--json', 'status'], { timeoutMs: 30_000 });
+    return verifyDevelopment(receipt, readCommandResult(status, 'status', 0), async url => {
+      const reply = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'error', cache: 'no-store' });
+      if (!reply.ok) throw Error('Console build check returned HTTP ' + reply.status);
+      return reply.json();
+    }, fresh);
+  };
   return withKernelFileLock(file + '.lock', async () => {
     const result = await synchronizeDevelopment({ head, ancestor: async (old, commit) => {
       await git(['merge-base', '--is-ancestor', old, commit]);
-    }, sync, progress: onProgress, dryRun: values.dryRun, expected: values.commit });
+    }, sync, verify, progress: onProgress, dryRun: values.dryRun, expected: values.commit });
     if (!values.dryRun) await saveEvidence(file, { ...result, observedAt: new Date().toISOString() });
     return result;
   }, 0);

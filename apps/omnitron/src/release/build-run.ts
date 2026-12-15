@@ -34,7 +34,7 @@ import { checkoutFrameworkSource, projectFrameworkSource, assertFrameworkInput }
 import type { FrameworkSource } from '../shared/framework-source.js';
 import { OWN_BUILD } from '../shared/build-stamp.js';
 import { readBuildChecks } from '../shared/release-reading.js';
-import { importReleaseArtifacts } from './import-artifacts.js';
+import { importReleaseArtifacts, producerGateRequirements } from './import-artifacts.js';
 import { MAX_RELEASE_MANIFEST_BYTES, validateReleaseOrigins } from './origin.js';
 import { readReleaseSource } from './source.js';
 export { readReleaseSource } from './source.js';
@@ -795,7 +795,8 @@ async function buildRelease(
     info: (msg) => fs.appendFileSync(artifactsLog, `${msg}\n`),
   });
   let integrityFailure: unknown;
-  const imported = await importReleaseArtifacts(apps.filter(app => app.releaseFrom), path.join(releaseRoot, 'artifacts'));
+  const imported = await importReleaseArtifacts(apps.filter(app => app.releaseFrom), path.join(releaseRoot, 'artifacts'),
+    undefined, producerGateRequirements(config, options.forStack));
   const releaseCheckouts = [plan.repositoryDir, ...(plan.omniDir ? [plan.omniDir] : [])];
   const packed = await builder.buildAll(apps.filter(app => !app.releaseFrom), { releaseCheckouts, env, migrationPrograms,
     ...(registry && { verifyFrameworkPackage: async (name, directory) => {

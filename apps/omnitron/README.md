@@ -265,6 +265,33 @@ To ship a qualified build again, select its existing immutable release and
 review it on the destination. This skips the entire build. Diagnostic
 `--skip-gates` output remains ineligible for deployment.
 
+### Require checks on imported applications
+
+For a stack whose applications all use `releaseFrom`, declare the producer's
+checks separately from the consumer's own checks in the stack configuration.
+
+```ts
+release: {
+  mode: 'required',
+  requiredGates: ['build', 'test'],
+  requiredProducerGates: ['build', 'unit', 'integration'],
+}
+```
+
+The consumer runs `build` and `test`. The original release of every imported
+payload must already record successful `build`, `unit` and `integration` outcomes.
+This includes disabled applications mounted through `artifactVolumes`. Each
+intermediate import must still have passed all its recorded checks. An omitted
+producer test blocks the import even if the consumer ran a test with the same
+name. Rebuild the producer with the missing checks and pin its new manifest.
+
+The builder checks the target stack selected with `--for`. Without a target,
+each application must satisfy every stack that selects it. Admission repeats
+the checks against the pinned producer manifests embedded in the release.
+The policy requires a nonempty list of distinct gate names and verified origins
+for all selected artifacts. Omit it for stacks that build their own applications.
+Use a builder and controller supporting this field before relying on it.
+
 ### Follow the build
 
 To watch a build on this controller, submit `omnitron release build <project> --for <stack> --detach`.

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { artifactReleaseContext, artifactReleaseContexts, importedReleaseRefusal, validateReleaseOrigins } from '../../src/release/origin.js';
 import { decideStackRelease, type ReleaseArtifactReference, type ReleaseManifest } from '../../src/release/manifest.js';
-import { importReleaseArtifacts } from '../../src/release/import-artifacts.js';
+import { importReleaseArtifacts, producerGateRequirements } from '../../src/release/import-artifacts.js';
 import { loadRelease } from '../../src/release/load.js';
 import { defineEcosystem } from '../../src/config/define-ecosystem.js';
 import { loadEcosystemConfigFile } from '../../src/config/loader.js';
@@ -157,6 +157,80 @@ describe('independent release artifact provenance', () => {
     const middle = { ...consumer(), gates: [{ name: 'integration', status: 'not-run' as const }] };
     expect(importedReleaseRefusal(consumer(middle, 'events', 'outer'), ['events'])).toContain('integration');
     expect(decideStackRelease(consumer(), undefined, ['missing'])).toEqual({ action: 'refuse', because: "the release carries no artifact for 'missing'" });
+  });
+});
+
+describe('explicit requirements on the producer of imported bytes', () => {
+  const policy = { mode: 'required' as const, requiredGates: ['test'], requiredProducerGates: ['contract'] };
+  const qualified = () => ({ ...producer(), gates: [{ name: 'contract', status: 'passed' as const }] });
+  const partial = () => ({ ...producer(), testPlan: { mode: 'none' as const, selected: ['test'], omitted: ['contract'] } });
+
+  it('does not count consumer checks as producer checks, including with a valid omitted test plan', () => {
+    const abbreviated = consumer(partial());
+    const mirrored = { ...abbreviated, gates: [...abbreviated.gates, ...qualified().gates] };
+    expect(decideStackRelease(mirrored, undefined, ['collector']).action).toBe('promote');
+    expect(decideStackRelease(mirrored, policy, ['collector'])).toMatchObject({ action: 'refuse', because: expect.stringContaining('contract') });
+    expect(decideStackRelease(consumer(qualified()), policy, ['collector']).action).toBe('promote');
+    expect(decideStackRelease(consumer(qualified()), { ...policy, requiredGates: ['contract'] }, ['collector']).action).toBe('refuse');
+  });
+
+  it('requires provenance for every selected application even if the consumer passed the gate', () => {
+    const selected = consumer(qualified());
+    const mixed = { ...selected, artifacts: [...selected.artifacts, ...producer().artifacts], gates: [...selected.gates, ...qualified().gates] };
+    expect(decideStackRelease(mixed, policy, ['collector']).action).toBe('promote');
+    expect(decideStackRelease(mixed, policy, ['collector', 'worker']).action).toBe('refuse');
+    expect(decideStackRelease(mixed, policy, []).action).toBe('refuse');
+    expect(decideStackRelease(mixed, undefined, ['worker']).action).toBe('promote');
+  });
+
+  it('checks the original producer through aliases while keeping the intermediary checks mandatory', () => {
+    const bundle = consumer(qualified());
+    const outer = (source: ReleaseManifest) => consumer(source, 'site', 'outer');
+    expect(decideStackRelease(outer(bundle), policy, ['site']).action).toBe('promote');
+    expect(decideStackRelease(outer({ ...consumer(partial()), gates: qualified().gates }), policy, ['site']).action).toBe('refuse');
+    expect(decideStackRelease(outer({ ...bundle, gates: [{ name: 'test', status: 'failed' }] }), policy, ['site']).action).toBe('refuse');
+  });
+
+  it('refuses invalid producer policies without coercion', () => {
+    for (const value of [null, [], 'contract', [''], ['contract', 'contract'], [1], [' contract']]) {
+      const decision = decideStackRelease(consumer(qualified()), { ...policy, requiredProducerGates: value as never }, ['collector']);
+      expect(decision).toMatchObject({ action: 'refuse', because: expect.stringContaining('requiredProducerGates') });
+    }
+  });
+
+  it('checks the actual producer before copying and repeats admission from embedded evidence alone', async () => {
+    const requirements = new Map([['collector', policy.requiredProducerGates]]);
+    const f = await store(partial());
+    const entries = [{ name: 'collector', releaseFrom: f.ref }];
+    await expect(importReleaseArtifacts(entries, f.destination, f.root, requirements)).rejects.toThrow('contract');
+    expect(await fs.readdir(f.destination)).toEqual([]);
+    const g = await store(qualified());
+    const imported = await importReleaseArtifacts([{ name: 'collector', releaseFrom: g.ref }], g.destination, g.root, requirements);
+    const release = { ...consumer(), ...imported };
+    await fs.rm(g.source, { recursive: true });
+    expect(decideStackRelease(release, policy, ['collector']).action).toBe('promote');
+    expect(decideStackRelease(release, { ...policy, requiredProducerGates: ['additional'] }, ['collector']).action).toBe('refuse');
+  });
+
+  it('binds requested stacks and mounted artifacts, merging only shared requirements for an unscoped build', () => {
+    const ref = consumer().artifacts[0]!.origin!;
+    const config = defineEcosystem({ apps: [{ name: 'collector', releaseFrom: ref }, { name: 'web', enabled: false, releaseFrom: ref },
+      { name: 'local', script: 'local.js' }], stacks: {
+      dev: { type: 'local' as const, apps: ['local'] },
+      preview: { type: 'local' as const, apps: ['collector'], release: { ...policy, requiredProducerGates: ['smoke'] } },
+      prod: { type: 'local' as const, apps: ['collector'], release: policy, infrastructure: {
+        artifactVolumes: { static: { app: 'web', service: 'gateway', directory: 'dist/public', target: '/srv/site' } },
+      } },
+    } });
+    expect(producerGateRequirements(config, 'dev').size).toBe(0);
+    const scoped = producerGateRequirements(config, 'prod');
+    expect(scoped.get('collector')).toEqual(['contract']);
+    expect(scoped.get('web')).toEqual(['contract']);
+    const combined = producerGateRequirements(config);
+    expect(combined.get('collector')).toEqual(['smoke', 'contract']);
+    expect(combined.get('web')).toEqual(['contract']);
+    expect(combined.has('local')).toBe(false);
+    expect(() => producerGateRequirements({ ...config, stacks: { dev: { type: 'local', apps: ['local'], release: policy } } })).toThrow('releaseFrom');
   });
 });
 

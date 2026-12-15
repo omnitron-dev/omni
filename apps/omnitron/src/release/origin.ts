@@ -235,12 +235,37 @@ export function validateReleaseOrigins(manifest: ReleaseManifest): void {
   artifactReleaseContexts(manifest);
 }
 
+export function validateProducerGates(gates: readonly string[]): void {
+  if (!Array.isArray(gates) || !gates.length || gates.length > 256 || new Set(gates).size !== gates.length ||
+      gates.some(gate => typeof gate !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,63}$/.test(gate)))
+    throw Error('requiredProducerGates must list 1–256 distinct gate names');
+}
+
+/** The validated origin chain determines which manifest produced the actual bytes. */
+export function assertProducerGates(producer: ReleaseManifest, gates: readonly string[]): void {
+  validateProducerGates(gates);
+  const passed = new Set(producer.gates.filter(gate => gate.status === 'passed').map(gate => gate.name));
+  for (const name of gates) if (!passed.has(name))
+    throw Error(`Producer ${producer.id} lacks a passed gate '${name}'`);
+}
+
 /** Dependencies are independent releases: consumer gates never stand in for producer gates. */
-export function importedReleaseRefusal(manifest: ReleaseManifest, apps: readonly string[], requireOnRemote = false): string | null {
+export function importedReleaseRefusal(manifest: ReleaseManifest, apps: readonly string[], requireOnRemote = false,
+  requiredProducerGates?: readonly string[]): string | null {
+  if (requiredProducerGates !== undefined) {
+    validateProducerGates(requiredProducerGates);
+    if (!apps.length) return 'requiredProducerGates requires at least one imported application';
+  }
   const records = evidence(manifest), checked = new Set<ReleaseManifest>();
   const visit = (source: ReleaseManifest, app: string): string | null => {
     const artifact = oneArtifact(source, app);
-    if (!artifact.origin) return null;
+    if (!artifact.origin) {
+      if (requiredProducerGates !== undefined) {
+        if (source === manifest) return 'requiredProducerGates requires a verified producer for ' + app;
+        assertProducerGates(source, requiredProducerGates);
+      }
+      return null;
+    }
     context(source, app, records);
     const producer = records.get(source)!.get(artifact.origin.manifestSha256)!;
     if (!checked.has(producer)) {

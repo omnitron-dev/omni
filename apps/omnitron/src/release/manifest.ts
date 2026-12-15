@@ -301,6 +301,8 @@ export interface StackAttestation {
 export interface StackReleasePolicy {
   /** Gates that must have RUN and PASSED at build time. Absence is refusal. */
   readonly requiredGates: readonly string[];
+  /** Require imported artifacts and these checks on the original producer of each payload. */
+  readonly requiredProducerGates?: readonly string[];
   /** Applications the stack expects to receive. */
   readonly requiredApps: readonly string[];
   /**
@@ -353,7 +355,7 @@ export function decideRelease(
   }
 
   try {
-    const refusal = importedReleaseRefusal(manifest, policy.requiredApps);
+    const refusal = importedReleaseRefusal(manifest, policy.requiredApps, false, policy.requiredProducerGates);
     if (refusal) return { action: 'refuse', because: refusal };
   } catch (error) {
     return { action: 'refuse', because: 'invalid imported release: ' + (error instanceof Error ? error.message : String(error)) };
@@ -464,6 +466,8 @@ export function decideRelease(
 export interface StackReleaseRequirements {
   readonly mode: 'required' | 'optional';
   readonly requiredGates?: readonly string[];
+  /** For import-only stacks. Includes payloads mounted through artifactVolumes. */
+  readonly requiredProducerGates?: readonly string[];
   /** Refuse a release whose commits no remote branch contains. */
   readonly requireOnRemote?: boolean;
   readonly verifiedOn?: { readonly stack: string; readonly gates: readonly string[] };
@@ -525,6 +529,7 @@ export function decideStackRelease(
     {
       requiredGates,
       requiredApps: stackApps,
+      ...(requirements?.requiredProducerGates !== undefined && { requiredProducerGates: requirements.requiredProducerGates }),
       ...(requirements?.verifiedOn ? { verifiedOn: requirements.verifiedOn } : {}),
     },
     attestations,

@@ -2,18 +2,49 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import type { IEcosystemAppEntry } from '../config/types.js';
+import type { IEcosystemAppEntry, IEcosystemConfig } from '../config/types.js';
+import { mergeInfrastructure } from '../infrastructure/merge-config.js';
+import { artifactVolumeEntries } from './artifact-volumes.js';
 import { assertReleaseId, loadRelease, releasesRoot } from './load.js';
 import { decideStackRelease, type ReleaseArtifact, type ReleaseManifestImport } from './manifest.js';
-import { artifactReleaseContext, assertImportableArtifact, assertReleaseArtifactReference } from './origin.js';
+import { artifactReleaseContext, assertImportableArtifact, assertProducerGates, assertReleaseArtifactReference, validateProducerGates } from './origin.js';
 import { sha256File } from './portable-archive.js';
+
+/** An unscoped build can serve multiple stacks. Only combine checks for the same consumer alias. */
+export function producerGateRequirements(config: IEcosystemConfig, forStack?: string): Map<string, string[]> {
+  const requirements = new Map<string, string[]>();
+  for (const [name, stack] of Object.entries(config.stacks ?? {})) {
+    if (forStack !== undefined && name !== forStack) continue;
+    const gates = stack.release?.requiredProducerGates;
+    if (gates === undefined) continue;
+    validateProducerGates(gates);
+    if (stack.apps !== undefined && stack.apps !== 'all' && !Array.isArray(stack.apps))
+      throw Error('Invalid applications for requiredProducerGates on ' + name);
+    const selected = config.apps.filter(app => app.enabled !== false &&
+      (!stack.apps || stack.apps === 'all' || stack.apps.includes(app.name)));
+    const mounted = artifactVolumeEntries(mergeInfrastructure(config, stack), config.apps, false);
+    if (!selected.length && !mounted.length) throw Error('requiredProducerGates requires at least one imported application on ' + name);
+    for (const entry of [...selected, ...mounted]) {
+      if (!entry.releaseFrom) throw Error('requiredProducerGates requires releaseFrom for ' + name + '/' + entry.name);
+      const combined = [...new Set([...(requirements.get(entry.name) ?? []), ...gates])];
+      validateProducerGates(combined);
+      requirements.set(entry.name, combined);
+    }
+  }
+  return requirements;
+}
 
 /** Materialize exact admitted producer archives in the normal release directory.
  * No extraction, rebuilding, dependency installation or producer application code executes. */
-export async function importReleaseArtifacts(entries: readonly IEcosystemAppEntry[], destination: string, store = releasesRoot()): Promise<{
+export async function importReleaseArtifacts(entries: readonly IEcosystemAppEntry[], destination: string, store = releasesRoot(),
+  requirements: ReadonlyMap<string, readonly string[]> = new Map()): Promise<{
   artifacts: ReleaseArtifact[]; imports: ReleaseManifestImport[];
 }> {
   const artifacts: ReleaseArtifact[] = [], imports = new Map<string, ReleaseManifestImport>(), names = new Set<string>();
+  for (const alias of requirements.keys()) {
+    if (!entries.some(entry => entry.name === alias && entry.enabled !== false && entry.releaseFrom))
+      throw Error('requiredProducerGates requires a verified import for ' + alias);
+  }
   const directory = await fs.realpath(destination);
   if (directory !== path.resolve(destination) || !(await fs.lstat(directory)).isDirectory()) throw Error('Release artifacts need a physical destination');
   for (const entry of entries) {
@@ -31,6 +62,8 @@ export async function importReleaseArtifacts(entries: readonly IEcosystemAppEntr
     if (decision.action === 'refuse') throw Error('Cannot import ' + ref.release + '/' + ref.app + ': ' + decision.because);
     const producer = artifactReleaseContext(source.manifest, ref.app);
     assertImportableArtifact(producer.manifest, producer.artifact);
+    const gates = requirements.get(entry.name);
+    if (gates !== undefined) assertProducerGates(producer.manifest, gates);
     const artifact = source.manifest.artifacts.find(item => item.app === ref.app)!;
     const file = source.files.find(item => item.app === ref.app)!;
     // Preserve the producer's bytes exactly; JSON serialization would change its admitted digest.

@@ -464,6 +464,8 @@ export interface RegisteredStageRecoveryReceipt extends StageRecoveryReceipt, St
 export interface KernelReplacement {
   commit: string;
   artifact: string;
+  /** Immediate predecessor in the settled native selection when both subsequent slots prove independent installs. */
+  interveningArtifact?: string;
   selectionRevision: number;
   backendPid: number;
   ownerPid: number;

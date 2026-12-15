@@ -204,16 +204,21 @@ export async function planManagedRollout(run: ManagedCall, commit: string): Prom
 
 export type ManagedSelection = 'unchanged' | 'candidate' | 'rolled-back';
 
-// A switch and its one permitted rollback can advance the selection at most
-// twice. Neither a different PID nor a changed application digest establishes
-// a replacement. Require a later, distinct installation of all three roles.
+// The lost plan can only select its candidate at r+1, then its original
+// artifact at r+2. At exactly r+2 we need BOTH native selection slots to
+// exclude that pair. A changed PID alone never proves supersession.
 export function assertKernelReplacement(proof: KernelReplacement, plan: ManagedRolloutObservation, commit: string) {
   const pids = [proof.backendPid, proof.ownerPid, proof.guardianPid];
+  const delta = proof.selectionRevision - plan.selectionRevision;
+  const prior = proof.interveningArtifact;
+  if (!Number.isSafeInteger(plan.selectionRevision) || plan.selectionRevision < 1 || !Number.isSafeInteger(proof.selectionRevision) ||
+      delta < 2 || (delta === 2 ? typeof prior !== 'string' || !/^[a-f0-9]{64}$/.test(prior) ||
+        [plan.previous, plan.candidate, proof.artifact].includes(prior) : prior !== undefined))
+    throw Error('Cannot prove independent installations at selection revisions ' + plan.selectionRevision + ' and ' +
+      proof.selectionRevision + '. Check the current and previous sealed artifacts.');
   if (!/^[a-f0-9]{40}$/.test(commit) || commit === plan.commit || proof.commit !== commit ||
       ![proof.artifact, proof.appsDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) ||
       proof.artifact === plan.previous || proof.artifact === plan.candidate ||
-      !Number.isSafeInteger(proof.selectionRevision) || proof.selectionRevision - plan.selectionRevision <= 2 ||
-      !Number.isSafeInteger(plan.selectionRevision) || plan.selectionRevision < 1 ||
       typeof proof.ownerId !== 'string' || !/^[a-zA-Z0-9-]{1,128}$/.test(proof.ownerId) || proof.ownerId === plan.ownerId ||
       new Set(pids).size !== 3 || pids.some(pid => !Number.isSafeInteger(pid) || pid <= 0 ||
         pid === plan.backendPid || pid === plan.ownerPid))
@@ -241,6 +246,8 @@ export async function observeSupersedingRuntime(run: ManagedCall, plan: ManagedR
         admission.backend.controller.epoch !== execution.epoch || admission.backups.length)
       throw Error('The active roles and admission do not confirm a single idle replacement');
     const proof = { commit: bundle.commit, artifact: current, selectionRevision, backendPid, ownerPid,
+      ...(selectionRevision - plan.selectionRevision === 2 && report.priorSelection !== null &&
+        { interveningArtifact: report.priorSelection }),
       guardianPid: guardian.pid, ownerId, appsDigest };
     assertKernelReplacement(proof, plan, commit);
     return { proof, admission, prior: report.priorSelection };

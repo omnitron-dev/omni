@@ -60,6 +60,24 @@ describe('fenced resident kernel transitions', () => {
     expect(run.mock.calls).toEqual([[{ operation: 'observe' }], [{ operation: 'observe' }]]);
   });
 
+  it('can prove two independent selections only with two matching observations of both native slots', async () => {
+    const selectionRevision = plan.selectionRevision + 2;
+    const priorSelection = '6'.repeat(64);
+    const report = { ...succeeding(), selectionRevision, priorSelection };
+    const run = vi.fn(async (_request: ManagedHostRequest) => report);
+    await expect(observeSupersedingRuntime(run, plan, replacement)).resolves.toMatchObject({
+      selectionRevision, artifact, interveningArtifact: priorSelection,
+    });
+    expect(run.mock.calls).toEqual([[{ operation: 'observe' }], [{ operation: 'observe' }]]);
+    for (const prior of [candidate, previous, artifact, null, 'malformed']) {
+      await expect(observeSupersedingRuntime(async () => ({ ...report, priorSelection: prior }), plan, replacement)).rejects.toThrow(/selection revisions/);
+    }
+    await expect(observeSupersedingRuntime(async () => ({ ...report, selectionRevision: selectionRevision - 1 }), plan, replacement))
+      .rejects.toThrow(/selection revisions/);
+    run.mockResolvedValueOnce(report).mockResolvedValueOnce({ ...report, priorSelection: '7'.repeat(64) });
+    await expect(observeSupersedingRuntime(run, plan, replacement)).rejects.toThrow(/changed during/);
+  });
+
   it('keeps the original fence for ambiguous, mixed, unready or changing evidence', async () => {
     for (const patch of [
       (r: ManagedHostEvidence) => { r.selectionRevision = plan.selectionRevision + 2; },

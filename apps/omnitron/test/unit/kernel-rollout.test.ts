@@ -175,6 +175,23 @@ describe('durable managed fleet kernel controller', () => {
     expect(driver.observeSupersedingRuntime).not.toHaveBeenCalled();
   });
 
+  it('persists the intermediate selection for audit and rejects a damaged two-slot proof on reread', async () => {
+    const { service, observer, switchRuntime, driver, store } = fixture();
+    const plan = await ready(service, commit);
+    switchRuntime.mockRejectedValueOnce(Error('lost reply'));
+    service.start(plan.id);
+    await vi.waitFor(() => expect(service.get(plan.id)?.state).toBe('uncertain'));
+    const proof = { ...await driver.observeSupersedingRuntime(), selectionRevision: 4, interveningArtifact: '7'.repeat(64) };
+    driver.observeSupersedingRuntime.mockResolvedValueOnce(proof);
+    await service.reconcileSuperseded(plan.id, proof.commit, async () => {});
+    expect(observer.get(plan.id)?.targets[0]?.supersession).toMatchObject(proof);
+    const saved = store.kvGetSync<{ rollout: { targets: Array<{ supersession: typeof proof }> } }>(recordKey(plan.id))!;
+    saved.rollout.targets[0]!.supersession.interveningArtifact = candidate;
+    store.kvSetSync(recordKey(plan.id), saved);
+    expect(() => observer.get(plan.id)).toThrow(/Corrupt kernel rollout/);
+    expect(switchRuntime).toHaveBeenCalledTimes(1);
+  });
+
   it('ends an unconfirmed operation only with a reviewed replacement and preserves its history', async () => {
     const { service, observer, switchRuntime, driver } = fixture();
     const plan = await ready(service, commit);

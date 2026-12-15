@@ -137,10 +137,11 @@ never guesses a recipient from a project name. In a terminal, review the source,
 operator revision, artifact and recipient before confirming.
 
 ```sh
-omnitron deploy acme --stack prod
+omnitron deploy acme --stack prod --logs
 ```
 
-Use `--dry-run` for a read-only preview. In CI, prepare one request and pass its
+Omit `--logs` for compact progress. Use `--dry-run` for a read-only preview.
+In CI, prepare one request and pass its
 returned `runId` and `review` to the same command. Save the ID before dispatch
 so the original operation remains observable if the connection drops.
 

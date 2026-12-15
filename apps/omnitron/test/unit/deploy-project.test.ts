@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
 import { deployProjectCommand } from '../../src/commands/deploy-project.js';
+import { log } from '@xec-sh/kit';
 
 const { service, native } = vi.hoisted(() => ({
   service: { listPipelines: vi.fn(), getPipeline: vi.fn(), prepareRun: vi.fn(), startRun: vi.fn(), getRunStatus: vi.fn(),
@@ -42,6 +43,7 @@ beforeEach(() => {
   service.startRun.mockResolvedValue(confirmed);
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   resetEnvCache();
   process.exitCode = undefined;
@@ -96,6 +98,27 @@ it('accepts the original confirmed receipt without another start', async () => {
   service.getRunStatus.mockResolvedValue(confirmed);
   expect(await attempt()).toMatchObject({ ok: true, data: { runId } });
   expect(service.startRun).not.toHaveBeenCalled();
+});
+
+it('reconnects to observe, printing complete redacted lines once without terminal escapes', async () => {
+  vi.useFakeTimers();
+  setEnvOverride({ OMNITRON_OUTPUT: 'human' });
+  const info = vi.spyOn(log, 'info').mockImplementation(() => {});
+  vi.spyOn(log, 'success').mockImplementation(() => {});
+  const running = (output: string) => ({ ...prepared, status: 'running', steps: [{ ...step, output }] });
+  service.startRun.mockResolvedValue(running('one\npar'));
+  service.getRunStatus.mockResolvedValueOnce(prepared).mockRejectedValueOnce(Error('timeout'))
+    .mockResolvedValueOnce(running('one\npart\u001b[34mial\u001b[0m\n'))
+    .mockResolvedValueOnce({ ...confirmed, steps: [{ ...confirmed.steps[0],
+      output: 'one\npart\u001b[34mial\u001b[0m\n' + confirmed.steps[0]!.output }] });
+  const work = deployProjectCommand('shop', { ...options, logs: true });
+  await vi.advanceTimersByTimeAsync(4000);
+  await work;
+  expect(info.mock.calls.filter(([message]) => message === 'one')).toHaveLength(1);
+  expect(info.mock.calls.filter(([message]) => message === 'partial')).toHaveLength(1);
+  expect(info.mock.calls.flat().join('')).not.toContain('\u001b');
+  expect(service.startRun).toHaveBeenCalledTimes(1);
+  expect(service.getRunStatus).toHaveBeenCalledTimes(4);
 });
 it('rejects a success for another artifact even when the run ID is unchanged', async () => {
   service.startRun.mockResolvedValue({ ...confirmed, steps: [{ ...confirmed.steps[0],

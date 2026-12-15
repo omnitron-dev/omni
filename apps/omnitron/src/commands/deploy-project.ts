@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { stripVTControlCharacters } from 'node:util';
 import { confirm } from '@xec-sh/kit';
 import type { PipelineRun, RegisteredDeploymentTarget } from '../shared/dto/pipelines.js';
 import type { IProjectRpcService, IOmnitronPipelinesService } from '../shared/dto/services.js';
@@ -24,6 +25,7 @@ interface Options {
   recoveryProbe?: string;
   recoveryRun?: string;
   waitHealthy?: string;
+  logs?: boolean;
 }
 
 const sha256 = /^[0-9a-f]{64}$/;
@@ -87,18 +89,52 @@ async function followWorkflow(plan: Awaited<ReturnType<typeof resolveWorkflow>>,
     });
     current = reviewedRun(reply, request, plan.target, expectedDigest);
   }
+  const observing = () => ['pending', 'running', 'cancelling'].includes(current.status);
+  const streams = { output: '', stderr: '' };
   let previous = '';
-  let lost = 0;
-  while (['pending', 'running', 'cancelling'].includes(current.status)) {
+  function render() {
     const step = current.steps[0];
     const progress = [step?.name, current.status, step?.startedAt].filter(Boolean).join(' · ');
     if (progress !== previous) emitInfo(progress);
     previous = progress;
-    if (performance.now() >= deadline) throw Error('Observation timed out. Execution may still be active.');
-    await delay(1000);
+    if (!step || !options.logs) return;
+    for (const key of ['output', 'stderr'] as const) {
+      const text = step[key];
+      if (!text) continue;
+      // The server withholds partial secrets while the stream is open. Print
+      // only complete lines. Once a bounded tail rolls, mark any lost context.
+      const end = observing() ? text.lastIndexOf('\n') + 1 : text.length;
+      const snapshot = text.slice(0, end);
+      if (!snapshot || snapshot === streams[key]) continue;
+      const before = streams[key];
+      let offset = before.length;
+      if (!snapshot.startsWith(before)) {
+        const first = snapshot.indexOf('\n') + 1;
+        // Only drop a proven overlap of complete lines. A repeated last
+        // message alone could hide unrelated output between two samples.
+        const suffix = first ? before.lastIndexOf('\n' + snapshot.slice(first, first + 64)) : -1;
+        offset = suffix >= 0 && snapshot.startsWith(before.slice(suffix + 1), first) ? first + before.length - suffix - 1 : 0;
+        if (!offset) emitInfo('Journal window changed. Showing the retained tail.');
+      }
+      const visible = stripVTControlCharacters(snapshot.slice(offset)).replace(/[^\P{Cc}\n\t]/gu, '').trimEnd();
+      if (visible) emitInfo(visible);
+      streams[key] = snapshot;
+    }
+  }
+  render();
+  let lost = 0;
+  while (observing()) {
     try {
-      current = reviewedRun(await read(), request, plan.target, expectedDigest);
-      lost = 0;
+      // Hold one Netron connection for the watch. Only reconnect for observation.
+      await withPipelines(async svc => {
+        while (observing()) {
+          if (performance.now() >= deadline) throw Error('Observation timed out. Execution may still be active.');
+          await delay(1000);
+          current = reviewedRun(await svc.getRunStatus({ runId }), request, plan.target, expectedDigest);
+          lost = 0;
+          render();
+        }
+      });
     } catch (error) {
       if (!await unacknowledged(error) || ++lost > 3) throw error;
     }
@@ -171,6 +207,8 @@ export async function deployProjectCommand(project: string | undefined, options:
     const { stack, release, review, dryRun, nodeId, waitHealthy, recoveryRelease, recoveryRun, recoveryProbe, buildRun } = options;
     const scope = { project, stack, ...(nodeId !== undefined && { nodeId }) };
     if (!validDeploymentScope(scope)) throw Error('Use deploy <project> --stack <stack> and an optional registered --node-id.');
+    if (options.logs && (dryRun || options.prepare || release !== undefined || isJsonMode()))
+      throw Error('Use --logs in terminal mode while running a registered deployment.');
     if (review !== undefined && (dryRun || options.prepare || !sha256.test(review))) throw Error('Use the exact review digest without --dry-run or --prepare.');
     if (options.prepare && (dryRun || (release !== undefined && buildRun === undefined)))
       throw Error('Use --prepare for a registered workflow or a captured --build-run without --dry-run.');

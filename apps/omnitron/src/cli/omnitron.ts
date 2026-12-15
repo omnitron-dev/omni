@@ -1582,6 +1582,7 @@ const deploy = program.command('deploy [project]')
   .option('--prepare', 'Bind a workflow request or prepare an issuer release and review its return plan')
   .option('--review <digest>', 'Require this exact run admission or native deployment digest')
   .option('--run-id <uuid>', 'Durable request ID for a registered workflow. Reuse after a lost reply')
+  .option('--logs', 'Follow the registered worker journal in the terminal')
   .option('--wait-healthy <seconds>', 'Time to confirm stable generations after a native release (default 120)')
   .structuredAction(async (deploymentProject, options) => {
     const { deployProjectCommand } = await import('../commands/deploy-project.js');

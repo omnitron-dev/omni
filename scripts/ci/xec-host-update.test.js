@@ -119,6 +119,30 @@ for (const scope of ['system', 'user']) test('host plan for ' + scope + ' is rep
   await assert.rejects(invoke(scope, ...verify), /digest differs/);
 });
 
+test('host review pins both the original build and the release that reused it', async t => {
+  const { invoke, status } = await fixture(t);
+  const app = status.apps[0];
+  const consumer = { app: 'worker', releaseId: 'v124', manifestSha256: 'a'.repeat(64) };
+  const producer = { state: 'confirmed', releaseId: 'v123', launchId: app.generation,
+    manifestSha256: 'd'.repeat(64), artifactSha256: 'e'.repeat(64), treeSha256: 'f'.repeat(64) };
+  app.release = { ...producer, consumer };
+  const save = () => invoke('system', ...stack, '--save');
+  const saved = await save();
+  const check = () => invoke('system', ...stack, '--check', saved.digest);
+  assert.equal(saved.plan.host.apps[0].origin.releaseId, producer.releaseId);
+  assert.deepEqual(saved.plan.host.apps[0].origin.consumer, consumer);
+  assert.equal((await check()).mode, 'rechecked');
+  for (const selection of [undefined, { ...consumer, releaseId: 'v125' }, { ...consumer, manifestSha256: 'b'.repeat(64) }]) {
+    app.release = { ...producer, consumer: selection };
+    await assert.rejects(check(), /plan changed/);
+  }
+  for (const selection of [null, { ...consumer, app: 'other' }, { ...consumer, releaseId: '..' },
+    { ...consumer, manifestSha256: 'bad' }, { ...consumer, extra: true }]) {
+    app.release = { ...producer, consumer: selection };
+    await assert.rejects(save(), /consumer/i);
+  }
+});
+
 test('host readiness refuses inconsistent supervision, stage, activity, drift, CI and rollback', async t => {
   const { invoke, status, stage, samples, handoff, baseline } = await fixture(t);
   const attempt = () => invoke('user', ...stack, '--save');

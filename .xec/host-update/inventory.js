@@ -1,5 +1,6 @@
 import semver from 'semver';
 import { BACKEND_ACTIVITY_COUNTERS } from '../../apps/omnitron/src/shared/dto/backend.ts';
+import { validReleaseConsumer } from '../../apps/omnitron/src/shared/release-consumer.ts';
 
 export const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
@@ -41,8 +42,12 @@ function application(app) {
     if (!component(release.releaseId) || !digest(release.manifestSha256) || !digest(release.artifactSha256) ||
         !digest(release.treeSha256) || release.launchId !== generation)
       throw Error('Release evidence does not match the serving generation of ' + name);
+    const { consumer } = release;
+    if (consumer !== undefined && !validReleaseConsumer(consumer, name))
+      throw Error('Invalid release consumer for ' + name);
     origin = { state: 'confirmed', releaseId: release.releaseId, manifestSha256: release.manifestSha256,
-      artifactSha256: release.artifactSha256, treeSha256: release.treeSha256 };
+      artifactSha256: release.artifactSha256, treeSha256: release.treeSha256,
+      ...(consumer && { consumer: { app: consumer.app, releaseId: consumer.releaseId, manifestSha256: consumer.manifestSha256 } }) };
   } else if (release?.state !== 'unreported') throw Error('Unverified installed release for ' + name);
   return { name, generation, pid, instances, critical, mode: app.mode, restarts: app.restarts, children, origin };
 }

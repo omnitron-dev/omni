@@ -5,6 +5,7 @@ import type { DeployProgressRecord, ReleaseDeploymentDto } from './dto/services.
 import { recoveryFromDeployment } from './dto/project.js';
 import type { DeploymentRecoveryInput, IProjectInfo, IStackInfo, ReleaseAdmission, ReleaseMigrationHistory, StackStartReview } from './dto/project.js';
 import { reviewTargetFailures } from './command-result.js';
+import { validReleaseConsumer } from './release-consumer.js';
 import type { RuntimeReleaseEvidence } from '../config/types.js';
 import type { PipelineRun } from './dto/pipelines.js';
 import type { IProjectRpcService } from './dto/services.js';
@@ -466,10 +467,7 @@ export function readStackRelease(stack: Pick<IStackInfo, 'type' | 'status' | 'no
     const validPid = Number.isSafeInteger(app.pid) && app.pid! > 0;
     const validIdentity = hasGeneration ? validGeneration && (app.pid == null || validPid) : validPid;
     const consumer = evidence?.state === 'confirmed' ? evidence.consumer : undefined;
-    const validConsumer = consumer === undefined || (consumer && typeof consumer === 'object' && !Array.isArray(consumer) &&
-      Object.keys(consumer).sort().join(',') === 'app,manifestSha256,releaseId' &&
-      typeof consumer.releaseId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(consumer.releaseId) && !consumer.releaseId.includes('..') &&
-      /^[a-f0-9]{64}$/.test(consumer.manifestSha256) && consumer.app === app.name.split('/').at(-1));
+    const validConsumer = consumer === undefined || validReleaseConsumer(consumer, app.name);
     if (evidence?.state === 'confirmed' && app.status === 'online' && validIdentity &&
       evidence.basis === 'verified-launch' && typeof evidence.releaseId === 'string' && evidence.releaseId.length > 0 &&
       /^[a-f0-9]{64}$/.test(evidence.manifestSha256) && /^[a-f0-9]{64}$/.test(evidence.artifactSha256) &&

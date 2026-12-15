@@ -50,7 +50,10 @@ list. The command re-reads the local plan in
 rehashes both retained builds and their archives, and compares two samples of
 Fleet and remote status. A changed role, owner epoch, app generation, sampled
 PID, restart count or release binding invalidates the saved plan. Inspect the
-drift with a new dry run. The check never dispatches another CI workflow.
+drift with a new dry run. For reused builds, the review records both the original
+producer in `origin` and the selected release in `origin.consumer`. Changing or
+losing the selection invalidates the review even if the process still runs the
+same bytes. The check never dispatches another CI workflow.
 
 ## Scope of the result
 

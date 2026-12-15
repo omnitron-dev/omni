@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Host update reviews now track the selected release when an application reuses a previous build. A different selection invalidates the review even if the process and artifact stay the same.
 - Release preparation stops before a version bump when the changelog has no authored entries. GitHub releases link to the exact version heading, and the publisher verifies the published text alongside the package inventory.
 
 ## [0.4.23] - 2026-12-15

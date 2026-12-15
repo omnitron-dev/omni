@@ -1,0 +1,126 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { releaseCommand } from '@xec-sh/ops/release';
+import { physicalCache } from './local-runtime-cleanup.js';
+import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
+import { saveEvidence } from './evidence.js';
+import path from 'node:path';
+
+const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const digest = plan => createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+const same = (a, b, field) => {
+  if (!isDeepStrictEqual(a, b)) throw Error('Automatic review stopped at ' + field + '. Review the new local-sync plan.');
+};
+
+// The native updater owns every admission check, installation and rollback.
+// This layer can only narrow the scope of a previously accepted dev restart.
+function scope(plan) {
+  if (plan?.protocol !== 1 || plan.before?.scope !== 'user' || !plan.consolePublication ||
+      !hash(plan.configuration?.sha256) || plan.configuration.basis !== 'retained-next-start' ||
+      !hash(plan.infrastructure?.digest) || !Array.isArray(plan.watches) ||
+      !plan.stacks?.length || plan.backupOperations?.length !== 0)
+    throw Error('Expected a local user installation with Console, reviewed infrastructure and no backup operations');
+  const { address, port } = plan.consolePublication;
+  return { instance: plan.instance, address, port, excluded: plan.excluded, watches: plan.watches,
+    // Each owner's retained record includes its own PID inventory. Compare
+    // the launch reviews here. Native apply revalidates the full private record.
+    infrastructure: plan.infrastructure,
+    stacks: plan.stacks.map(stack => {
+      if (!stack.enabled || stack.status !== 'running' || stack.selection?.kind !== 'working-tree' ||
+          stack.infrastructureMode !== 'preserve' || !hash(stack.startReview) || !stack.apps?.length ||
+          stack.apps.some(a => a.release || !a.handleKey))
+        throw Error('Automatic sync only supports local working trees with preserved infrastructure');
+      return { project: stack.project, stack: stack.stack, location: stack.path, scope: stack.runtimeScope,
+        startReview: stack.startReview, handles: stack.apps.map(a => a.handleKey).sort() };
+    }) };
+}
+
+export function acceptedDevelopment(receipt, expected) {
+  const { plan, acceptance: accepted } = receipt ?? {};
+  if (receipt?.phase !== 'accepted' || receipt.protocol !== 1 || !plan || digest(plan) !== receipt.digest ||
+      !sha(plan.target?.commit) || !hash(plan.target.artifact) || !accepted?.ownerId ||
+      (expected && receipt.digest !== expected)) throw Error('A confirmed local-sync receipt is required. Inspect local-sync --status.');
+  if (![accepted.backend, accepted.owner, accepted.guardian, accepted.console?.artifact].every(id => id === plan.target.artifact) ||
+      accepted.console.commit !== plan.target.commit || !hash(accepted.console.containerId))
+    throw Error('The accepted roles and Console must belong to one verified build');
+  same(accepted.watches, plan.watches, 'accepted watchers');
+  same(accepted.stacks.length, plan.stacks.length, 'accepted stack count');
+  for (const stack of plan.stacks) {
+    const match = accepted.stacks.find(s => s.project === stack.project && s.stack === stack.stack);
+    same(match?.selection, stack.selection, 'accepted release selection');
+    same(match.apps.map(a => a.handleKey).sort(), stack.apps.map(a => a.handleKey).sort(), 'accepted apps');
+    if (match.apps.some(a => a.health !== 'healthy' || !a.generation || a.release))
+      throw Error('A healthy dev generation is required for every application');
+  }
+  return receipt;
+}
+
+export function automaticReview(previous, prepared, revision) {
+  const { plan, digest: id } = prepared ?? {};
+  if (!plan || prepared.protocol !== 1 || digest(plan) !== id || !hash(plan.target?.artifact) ||
+      !sha(revision) || plan.target.commit !== revision || prepared.phase || plan.target.artifact === previous.plan.target.artifact)
+    throw Error('Expected a fresh local-sync plan for the clean source revision');
+  if (plan.stacks.some(stack => stack.preservationRenewal ||
+      stack.apps.some(a => a.status !== 'online' || !a.generation || a.health !== 'healthy')))
+    throw Error('Review new infrastructure or unavailable applications before a restart');
+  const { before } = plan;
+  const { target } = previous.plan;
+  if (![before.backend, before.owner, before.guardian, before.console].every(id => id === target.artifact) ||
+      ![before.backendCommit, before.ownerCommit, before.consoleCommit].every(commit => commit === target.commit) ||
+      before.ownerId !== previous.acceptance.ownerId || plan.consolePublication?.containerId !== previous.acceptance.console.containerId)
+    throw Error('The running installation differs from the accepted return point');
+  const old = scope(previous.plan), next = scope(plan);
+  for (const key of Object.keys(old)) same(next[key], old[key], key);
+  return { digest: id, from: target.commit, to: revision, stacks: next.stacks.map(s =>
+    ({ project: s.project, stack: s.stack, apps: s.handles.length })), containers: next.infrastructure.containers.length,
+    watches: next.watches.length };
+}
+
+export async function synchronizeDevelopment({ head, ancestor, sync, progress, dryRun = false, expected }) {
+  const commit = await head();
+  if (!sha(commit) || (expected && commit !== expected)) throw Error('The requested local revision is no longer current');
+  const previous = acceptedDevelopment((await sync({ status: true })).receipt);
+  if (previous.plan.target.commit === commit) return { state: 'current', commit, digest: previous.digest };
+  await ancestor(previous.plan.target.commit, commit);
+  const candidate = await sync({});
+  const review = automaticReview(previous, candidate, commit);
+  progress('Dev restart ' + JSON.stringify(review));
+  if (dryRun) return { state: 'reviewed', ...review };
+  const latest = await sync({ status: true });
+  acceptedDevelopment(latest.receipt, previous.digest);
+  same(latest.prepared?.digest, review.digest, 'prepared plan');
+  same(await head(), commit, 'source revision');
+  // Never replay an activation after a lost response. An exact accepted receipt
+  // can complete the operation, all other phases require native inspection.
+  let failure;
+  try { await sync({ review: review.digest }); } catch (error) { failure = error; }
+  const result = await sync({ status: true });
+  if (failure && !(result.receipt?.digest === review.digest && result.receipt?.phase === 'accepted')) throw failure;
+  const receipt = acceptedDevelopment(result.receipt, review.digest);
+  same(receipt.plan.target.commit, commit, 'accepted revision');
+  const current = await head();
+  return { state: commit === current ? 'accepted' : 'superseded', ...review, current, updatedAt: receipt.updatedAt };
+}
+
+export async function localAuto(root, values, sync, { run = releaseCommand, onProgress = console.error } = {}) {
+  const git = args => run(root, 'git', args, { timeoutMs: 30_000 });
+  const head = async () => {
+    if (await git(['branch', '--show-current']) !== 'main' ||
+        await git(['rev-parse', '--absolute-git-dir']) !== path.join(root, '.git') ||
+        (await git(['status', '--porcelain'])).trim())
+      throw Error('Automatic sync needs a clean primary main checkout');
+    return (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+  };
+  if (!process.env.OMNITRON_DEV_CACHE) throw Error('Set OMNITRON_DEV_CACHE to the private development volume');
+  const base = await physicalCache(developmentCacheDirectory(process.env.OMNITRON_DEV_CACHE), true);
+  const file = path.join(base, 'last-local-auto.json');
+  return withKernelFileLock(file + '.lock', async () => {
+    const result = await synchronizeDevelopment({ head, ancestor: async (old, commit) => {
+      await git(['merge-base', '--is-ancestor', old, commit]);
+    }, sync, progress: onProgress, dryRun: values.dryRun, expected: values.commit });
+    if (!values.dryRun) await saveEvidence(file, { ...result, observedAt: new Date().toISOString() });
+    return result;
+  }, 0);
+}

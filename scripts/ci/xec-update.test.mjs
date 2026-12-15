@@ -422,6 +422,11 @@ function simulateSpace(t, bytes) {
 }
 
 test('low space retries only registered scratch and admits the next commit after remeasuring actual free space', cleanupOptions, async t => {
+  const inherited = process.env.OMNITRON_DEV_CACHE_BACKING;
+  delete process.env.OMNITRON_DEV_CACHE_BACKING;
+  t.after(() => {
+    if (inherited !== undefined) process.env.OMNITRON_DEV_CACHE_BACKING = inherited;
+  });
   const prior = await finalizationFixture(t);
   const stage = ['local-stage', '--cache-dir', prior.cache];
   await runUpdate(stage, fixtureOptions(prior));

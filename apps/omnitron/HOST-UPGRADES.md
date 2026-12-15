@@ -656,6 +656,17 @@ pnpm exec xec update local-sync --review <plan-sha256>
 pnpm exec xec update local-sync --status
 ```
 
+For a qualified development batch, `pnpm exec xec update local-auto` performs
+the same preparation, review, activation and final receipt check in one run.
+Set `OMNITRON_DEV_CACHE` to a private mounted build directory first. Use
+`--dry-run` to inspect the comparison or `--commit SHA` to bind a specific
+clean revision. Only descendants on the primary main checkout qualify.
+The previous receipt must be accepted and include Console. Only healthy
+working trees with identical launch reviews, infrastructure, watches and
+excluded stacks can restart. A changed selection or backup requires explicit
+review. Lost responses are checked against the exact accepted digest. Inspect
+`local-sync --status` for interrupted operations before trying another batch.
+
 For a local working tree, an earlier Redis preset may have inherited the
 two-minute infrastructure wait. The current preset waits up to 30 minutes for
 startup. When the same containers have restarted, the plan can record this

@@ -17,6 +17,7 @@ import { withRuntimeUpdateProgress } from '../../apps/omnitron/src/shared/runtim
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
 import { baselineInput } from '../native-baseline.js';
+import { localAuto } from '../local-auto.js';
 
 export function receiverQualification(status, baseline, release) {
   const { node, previous, commit, runId, runtime } = baseline;
@@ -295,6 +296,16 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .option('--cache-dir <directory>', 'Private retained build directory')
     .option('--status', 'Show workspace receipts without running cleanup')
     .action(values => runUpdate('local-cleanup', undefined, values, options));
+  update.command('local-auto').description('Sync a clean descendant of the last accepted dev installation with unchanged scope')
+    .allowExcessArguments(false)
+    .option('--commit <sha>', 'Limit this run to the exact approved revision')
+    .option('--dry-run', 'Prepare and compare the restart with the accepted scope without stopping services')
+    .action(async values => {
+      const progress = options.onProgress ?? console.error;
+      const result = await localAuto(options.root ?? process.cwd(), values,
+        input => runUpdate('local-sync', undefined, input, { ...options, progress: () => {}, onProgress: progress }), options);
+      (options.progress ?? console.log)(JSON.stringify(result, null, 2));
+    });
   operation('local-sync', 'Prepare or apply a reviewed local batch, including Console and selected stacks')
     .option('--cache-dir <directory>', 'Private retained build directory for the current local revision')
     .option('--review <sha256>', 'Apply or recover exactly this reviewed local plan')

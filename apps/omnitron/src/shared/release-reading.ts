@@ -82,6 +82,29 @@ export function readStackStart(stack: Pick<IStackInfo, 'status' | 'apps' | 'notU
   return { confirmed: outcome === 'confirmed', outcome, online, total, issues } as const;
 }
 
+/** A reviewed start attests one recipient and its exact process generations.
+ * A pool can have no main PID. A later launch of the same release has its own identity. */
+export function matchesReviewedLaunch(stack: IStackInfo, nodeId: string): boolean {
+  const { selectedRelease: selected, launchConfirmation: launch, placements, apps } = stack;
+  const [node] = placements ?? [];
+  if (!selected || !launch || launch.id !== selected.id || launch.manifestSha256 !== selected.manifestSha256 ||
+      !nodeId || launch.nodeId !== nodeId || placements?.length !== 1 || !node?.appsObserved || node.nodeKey !== launch.node ||
+      !Array.isArray(launch.apps) || !apps.length || launch.apps.length !== apps.length || node.apps.length !== apps.length) return false;
+  const logical = new Map(apps.map(app => [app.name, app]));
+  const proofs = new Map(launch.apps.map(app => [app.name, app]));
+  if (logical.size !== apps.length || proofs.size !== apps.length) return false;
+  for (const { name, expected, process } of node.apps) {
+    const app = logical.get(name), proof = proofs.get(name);
+    if (!expected || !app || !proof || !process?.generation || process.status !== 'online' || app.status !== 'online' ||
+        !process.name || proof.handle !== process.name || app.handleKey !== process.name ||
+        proof.generation !== process.generation || app.generation !== process.generation ||
+        !(process.pid === null || (Number.isSafeInteger(process.pid) && process.pid > 0)) ||
+        proof.pid !== process.pid || app.pid !== process.pid) return false;
+    logical.delete(name);
+  }
+  return logical.size === 0;
+}
+
 export function isDeploymentInFlight(status: string): boolean {
   return status !== 'success' && status !== 'failed' && status !== 'unconfirmed';
 }

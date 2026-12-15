@@ -1,5 +1,5 @@
 import type { IStackInfo } from '../shared/dto/project.js';
-import { readStackRelease, readStackStart } from '../shared/release-reading.js';
+import { matchesReviewedLaunch, readStackRelease, readStackStart } from '../shared/release-reading.js';
 
 export function readinessTimeout(value: string): number {
   if (!/^[1-9]\d{0,3}$/.test(value) || Number(value) > 3600)
@@ -32,10 +32,11 @@ export async function waitForStackHealth(
     const actual = releaseEvidence.releases[0];
     const matches = !selected || (runningRelease === 'confirmed' && releaseEvidence.releases.length === 1 &&
       actual?.releaseId === selected.id && actual.manifestSha256 === selected.manifestSha256);
-    const launch = stack.launchConfirmation;
-    const reviewed = !review || (operation?.phase === 'confirmed' && !!selected && !!launch &&
+    const stop = stack.stopOperation;
+    const reviewed = !review || (operation?.phase === 'confirmed' && !!selected &&
+      stop?.deploymentReview === review && !!stop.id && stop.id === operation.stopId && stop.phase === 'stopped' && stop.intentCommitted &&
       operation.release === selected.id && operation.manifestSha256 === selected.manifestSha256 &&
-      launch.id === selected.id && launch.nodeId === operation.nodeId && launch.manifestSha256 === selected.manifestSha256);
+      matchesReviewedLaunch(stack, operation.nodeId));
     const rows = stack.type === 'local'
       ? stack.apps.map(app => ({ node: 'local', name: app.name, process: app, expected: true }))
       : (stack.placements ?? []).flatMap(node => node.apps.map(app => ({
@@ -47,14 +48,15 @@ export async function waitForStackHealth(
     const ready = rows.filter(row => {
       const health = byApp.get(key(row));
       return row.expected && row.process?.status === 'online' && row.process.generation &&
-        health?.status === 'healthy' && health.checks.every(probe => probe.status === 'pass');
+        health?.status === 'healthy' && health.checks.every(probe => probe.name && probe.status === 'pass') &&
+        new Set(health.checks.map(probe => probe.name)).size === health.checks.length;
     });
     const at = Date.parse(stack.health?.observedAt ?? '');
     const complete = matches && reviewed && stack.health?.status === 'healthy' && readStackStart(stack).confirmed &&
       stack.infrastructure.ready && rows.length > 0 && ready.length === rows.length &&
       checks.length === rows.length && byApp.size === rows.length && new Set(rows.map(key)).size === rows.length &&
       stack.apps.length > 0 && stack.apps.every(app => rows.some(row => row.name === app.name)) && Number.isFinite(at);
-    const identity = JSON.stringify([selected?.id, selected?.manifestSha256,
+    const identity = JSON.stringify([selected?.id, selected?.manifestSha256, operation?.nodeId, operation?.stopId,
       rows.map(row => JSON.stringify([key(row), row.process?.generation, row.process?.pid, row.process?.restarts])).sort()]);
     const stable = complete && identity === previous?.identity && at > previous.at;
     const issue = !stack.infrastructure.ready ? 'infrastructure unconfirmed' : stack.status;

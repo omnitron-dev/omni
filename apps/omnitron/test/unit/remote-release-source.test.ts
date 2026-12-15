@@ -729,6 +729,7 @@ describe('prepared source of one registered remote release', () => {
       },
     };
     let launched: { id: string; manifestSha256: string; artifactSha256: string } | undefined;
+    let observedPid = 102;
     let loseLaunchReply = false;
     let retained: StoppedReleaseEvidence | undefined;
     let receiverMode: 'reconcile' | 'preserve' = 'reconcile';
@@ -736,7 +737,7 @@ describe('prepared source of one registered remote release', () => {
       if (method === 'status') {
         const generation = inv.execution.apps[0]!.generation;
         return { apps: launched && inv.execution.phase === 'running' ? [{
-          name: 'sample/deployed/main', pid: 102, status: 'online', generation, instances: 1, cpu: 0, memory: 0, restarts: 0, uptime: 5000,
+          name: 'sample/deployed/main', pid: observedPid, status: 'online', generation, instances: 1, cpu: 0, memory: 0, restarts: 0, uptime: 5000,
           release: { state: 'confirmed', basis: 'verified-launch', releaseId: launched.id, manifestSha256: launched.manifestSha256,
             artifactSha256: launched.artifactSha256, launchId: generation, observedAt: new Date().toISOString() },
         }] : [] };
@@ -1342,9 +1343,25 @@ describe('prepared source of one registered remote release', () => {
         try {
           f.registration.registeredAt = '2026-02-01T00:00:00Z';
           expect((await rpc.getStack(scope)).deploymentOperation).toBeUndefined();
+          await expect(rpc.deployReviewedRelease(confirmation)).rejects.toThrow(/superseded/i);
         } finally { f.registration.registeredAt = registeredAt; }
         expect(journal.inspect(scope).placement!.activated).toBe(true);
-        await expect(rpc.deployReviewedRelease(confirmation)).resolves.toMatchObject({ status: 'running' });
+        const confirmed = (await rpc.getStack(scope)).launchConfirmation!;
+        const originalStop = (await rpc.getStack(scope)).stopOperation!;
+        try {
+          store.kvSetSync(stopKey, { ...originalStop, deploymentReview: 'a'.repeat(64) });
+          await expect(rpc.deployReviewedRelease(confirmation)).rejects.toThrow(/superseded/i);
+        } finally { store.kvSetSync(stopKey, originalStop); }
+        const app = inv.execution.apps[0]!, generation = app.generation;
+        app.generation = 'another-launch';
+        await expect(rpc.deployReviewedRelease(confirmation)).rejects.toThrow(/launch/i);
+        app.generation = generation;
+        observedPid++;
+        await expect(rpc.deployReviewedRelease(confirmation)).rejects.toThrow(/launch/i);
+        observedPid--;
+        await expect(rpc.deployReviewedRelease(confirmation)).resolves.toMatchObject({
+          status: 'running', launchConfirmation: confirmed, deploymentOperation: { ...progress, phase: 'confirmed' },
+        });
         expect(stopCount()).toBe(1);
         expect(launches).toHaveLength(2);
         const back = await rpc.checkRelease({ ...scope, release: id });

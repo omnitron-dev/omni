@@ -58,3 +58,15 @@ it('a deliberately stopped stack is not an unhealthy application', () => {
   const stopped = { ...info, status: 'stopped', apps: info.apps.map(app => ({ ...app, status: 'stopped' })) } as IStackInfo;
   expect(observeStackHealth(stopped, new Map(), at).health?.status).toBe('not-running');
 });
+
+it('does not transfer health between pool generations with no main PID or restart counter change', async () => {
+  const previous = { ...info, apps: info.apps.map(app => ({ ...app, generation: 'old', pid: null, restarts: 0 })) };
+  const current = { ...previous, apps: previous.apps.map(app => ({ ...app, generation: 'current' })) };
+  const service: ProjectService = Object.assign(Object.create(ProjectService.prototype), {
+    orchestrator: { getHealth: async () => ({ 'sample/dev/api': good, 'sample/dev/worker': good }) },
+    getStack: () => current,
+  });
+  const result = await service.withRemoteAppStatuses('sample', previous);
+  expect(result.health?.status).toBe('unknown');
+  expect(result.apps.map(app => app.health)).toEqual(['unknown', 'unknown']);
+});

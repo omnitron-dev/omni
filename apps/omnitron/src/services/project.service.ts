@@ -160,7 +160,7 @@ import {
   type DeployProgressRecord,
 } from './remote-deployer.service.js';
 import { withNodeLeases } from './node-deploy-lease.js';
-import { publicDeploymentStack, readDeploymentProgress } from '../shared/release-reading.js';
+import { matchesReviewedLaunch, publicDeploymentStack, readDeploymentProgress } from '../shared/release-reading.js';
 import { DEFAULT_MAINTENANCE_TIMING, MaintenanceLock } from './maintenance-lock.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
 
@@ -4170,22 +4170,33 @@ export class ProjectService extends EventEmitter {
       await this.selectRemotePlacement({ ...request, review: op.selectionDigest! }, digest);
       advance({ phase: 'selected' });
     }
-    const selected = route();
-    if (selected?.receipt.digest !== op.selectionDigest || selected?.selected?.prepared !== plan.prepared ||
-        selected.selected.release !== release || selected.sourceStop.id !== op.stopId) throw Error('This deployment has been superseded');
+    // The selected manifest can outlive this operation. A new stop or a new
+    // registration invalidates the old authority even while the bytes match.
+    const { stopId, selectionDigest } = op;
+    const currentDeployment = (phase: RemoteDeploymentOperation['phase']) => {
+      const live = route(), stop = currentStop();
+      const progress = live && this.deploymentProgress(project, stack, live, stop);
+      if (!live?.selected || live.receipt.digest !== selectionDigest || live.selected.prepared !== plan.prepared ||
+          live.selected.release !== release || live.sourceStop.id !== stopId ||
+          stop?.deploymentReview !== digest || stop.phase !== 'stopped' || !stop.intentCommitted || stop.keepInfrastructure ||
+          progress?.review !== digest || progress.phase !== phase || progress.manifestSha256 !== live.selected.manifestSha256)
+        throw Error('This deployment has been superseded or its stop and selection are no longer confirmed');
+      return { live, selected: live.selected, progress };
+    };
+    const { selected } = currentDeployment(op.phase);
     if (op.phase === 'selected') {
       advance({ phase: 'starting' });
       await this.startStack(project, stack, { source: 'operator', release, infrastructure: 'reconcile' }, digest);
     }
     // Once submitted, a start is observed rather than reissued after a disconnect or controller restart.
-    const info = await this.confirmRemoteRelease(scope, release, selected.selected.manifestSha256);
-    const live = route();
-    if (!live || live.receipt.digest !== op.selectionDigest) throw Error('The deployment has been superseded');
-    info.launchConfirmation = live.confirmation ?? await this.confirmReviewedStart(scope, live, info);
+    const info = await this.confirmRemoteRelease(scope, release, selected.manifestSha256);
+    const { live } = currentDeployment(op.phase);
+    if (live.confirmation) info.launchConfirmation = live.confirmation;
+    else if (op.phase !== 'confirmed') info.launchConfirmation = await this.confirmReviewedStart(scope, live, info);
+    if (!matchesReviewedLaunch(info, plan.nodeId))
+      throw Error('The current processes no longer confirm the reviewed launch. Inspect the original receipt and stack status.');
     if (op.phase !== 'confirmed') advance({ phase: 'confirmed' });
-    const deploymentOperation = this.deploymentProgress(project, stack, live, currentStop());
-    if (deploymentOperation) info.deploymentOperation = deploymentOperation;
-    else delete info.deploymentOperation;
+    info.deploymentOperation = currentDeployment('confirmed').progress;
     return info;
   }
 
@@ -7866,7 +7877,7 @@ export class ProjectService extends EventEmitter {
     // Re-read lifecycle after the asynchronous health observation.
     const current = this.getStack(projectName, info.name);
     const unchanged = new Set(info.apps.filter(a => current.apps.some(b => b.handleKey === a.handleKey &&
-      b.pid === a.pid && b.status === a.status && b.restarts === a.restarts)).map(a => a.handleKey));
+      b.generation === a.generation && b.pid === a.pid && b.status === a.status && b.restarts === a.restarts)).map(a => a.handleKey));
     const bound = health && Object.fromEntries(Object.entries(health).filter(([name]) => unchanged.has(name)));
     return observeStackHealth(current, new Map([['local', bound]]), new Date().toISOString());
   }

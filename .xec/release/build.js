@@ -318,7 +318,7 @@ export async function verifyPublicationPreparation(root, version, run = releaseC
   // No runtime tree or derived SDK copies are published. Their independent
   // verification remains in verifyPreparationBuild/verifyReleaseQualification.
   return { prepared, publication: { kind: 'accepted-npm-archives', commit: prepared.commit,
-    version, receipt, producerNode: identity.node, artifacts: prepared.artifacts.length } };
+    version, receipt: local ? receipt : portable, producerNode: identity.node, artifacts: prepared.artifacts.length } };
 }
 
 /** Called only after Xec has accepted the exact batch and confirmed all cleanup. */

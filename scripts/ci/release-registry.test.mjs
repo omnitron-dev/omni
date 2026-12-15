@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
 import { assertReleaseVersionAvailable, authenticatedRegistryCommand, controllerSession, projectReleaseCommand, releaseRegistry } from '../../.xec/release-registry.js';
+import { reconcileUploads, releaseProgress, uploadProgress } from '../../.xec/release/progress.js';
 
 test('registry operations remain private and never accept a different host or scope', async () => {
   const target = 'https://registry.omnitron.dev/';
@@ -24,6 +25,58 @@ test('registry operations remain private and never accept a different host or sc
     [...args, '--access=public'], [...args, '--registry=https://example.com/']])
     assert.throws(() => run('.', 'npm', bad));
   assert.equal(calls.length, 1);
+});
+
+test('local status reports the exact workflow before any archives exist and cannot dispatch it again', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'omni-dispatch-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const version = '1.0.0', commit = 'c'.repeat(40), intent = '12c4183c-fdfd-43fa-ad41-61581a107db9';
+  const status = () => releaseProgress(root, { version, commit, packages: [{ name: 'pkg' }] }, releaseRegistry());
+  assert.equal((await status()).phase, 'no-sealed-archives');
+  const dir = path.join(root, '.release-artifacts', version);
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, 'dispatch-' + commit + '.json');
+  await fs.writeFile(file, JSON.stringify({ version, commit, intent }));
+  assert.equal((await status()).dispatch.intent, intent);
+  await fs.writeFile(file, JSON.stringify({ version, commit, intent, runId: 41, detail: 'private' }));
+  const waiting = await status();
+  assert.equal(waiting.phase, 'waiting-for-preparation');
+  assert.equal(waiting.localOnly, true);
+  assert.equal(waiting.dispatch.url, 'https://github.com/omnitron-dev/omni/actions/runs/41');
+  assert.ok(!JSON.stringify(waiting).includes('private'));
+  await fs.writeFile(file, 'null');
+  await assert.rejects(status(), /Invalid npm preparation request/);
+});
+
+test('a lost registry response never permits a second upload even after a transient 404', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'omni-upload-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const name = '@omnitron-dev/sample', version = '1.0.0', registry = releaseRegistry();
+  const file = path.join(dir, 'sample.tgz'), integrity = 'sha512-' + Buffer.alloc(64).toString('base64');
+  const batch = { artifacts: [{ name, version, file, integrity }] };
+  const journal = path.join(dir, 'publication.jsonl');
+  const dispatched = { name, registry, integrity, state: 'dispatching' };
+  const write = records => fs.writeFile(journal, records.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const missing = async () => { throw new ReleaseCommandError('npm', 1, '{"error":{"code":"E404"}}', ''); };
+  const visible = async (_cwd, cmd, args) => {
+    assert.equal(cmd, 'npm');
+    assert.equal(args[0], 'view');
+    return JSON.stringify({ name, version, dist: { integrity } });
+  };
+  for (const tail of [[], [{ name, registry, state: 'unconfirmed', code: 'ECONNRESET' }]]) {
+    await write([dispatched, ...tail]);
+    assert.deepEqual((await uploadProgress(batch, registry)).uncertain, [name]);
+    await assert.rejects(reconcileUploads(dir, batch, registry, missing), /outcome unknown/);
+    const guarded = await reconcileUploads(dir, batch, registry, visible);
+    assert.throws(() => guarded(dir, 'npm', ['publish', file]), /Refusing to repeat/);
+    await guarded(dir, 'npm', ['view', name]);
+  }
+  await write([dispatched, { name, registry, state: 'unconfirmed', code: 'E403' }]);
+  assert.equal(await reconcileUploads(dir, batch, registry, missing), missing);
+  await write([{ ...dispatched, registry: 'http://127.0.0.1:8123/' }]);
+  assert.equal((await uploadProgress(batch, registry)).unattempted, 1);
+  await write([{ ...dispatched, integrity: 'foreign' }]);
+  await assert.rejects(reconcileUploads(dir, batch, registry, visible), /journal differs/);
 });
 
 const packages = Array.from({ length: 35 }, (_, index) => ({ name: `@fixture/package-${index}`, version: '0.3.5' }));

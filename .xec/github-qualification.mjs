@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
+export function verifyPreparationRequest(request, { commit, version }) {
+  if (!request || request.commit !== commit || request.version !== version ||
+      typeof request.intent !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(request.intent) ||
+      (request.runId !== undefined && (!Number.isSafeInteger(request.runId) || request.runId < 1)))
+    throw Error('Invalid npm preparation request');
+  return { commit, version, intent: request.intent, runId: request.runId };
+}
+
 /** GitHub is one explicitly selected executor, never the source of release identity. */
 export function githubQualification({ root, policy, run, progress = () => {}, poll = delay }) {
   const repo = policy.repository;
@@ -12,6 +20,13 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
         !Number.isSafeInteger(record.id) || record.id < 1) throw Error('CI identity differs from the reviewed release');
     return record;
   };
+  async function verifyJobs(record, name, required) {
+    if (!Number.isSafeInteger(record.run_attempt) || record.run_attempt < 1)
+      throw Error(name + ' has no valid workflow attempt');
+    const jobs = await api('actions/runs/' + record.id + '/attempts/' + record.run_attempt + '/jobs?per_page=100');
+    if (!Array.isArray(required) || required.some(job => !jobs.jobs.some(item => item.name === job && item.conclusion === 'success')))
+      throw Error(name + ' is missing a required successful job: ' + record.html_url);
+  }
   async function wait(record, context, workflow, event, jobsRequired) {
     let last;
     const id = record.id;
@@ -28,9 +43,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
       if (record.status === 'completed') {
         if (record.conclusion !== 'success') throw Error(context.name + ' failed: ' + record.html_url);
         const required = jobsRequired ?? (event === 'push' ? policy.qualification.jobs : ['systemd']);
-        const jobs = await api('actions/runs/' + record.id + '/attempts/' + record.run_attempt + '/jobs?per_page=100');
-        if (!Array.isArray(required) || required.some(name => !jobs.jobs.some(job => job.name === name && job.conclusion === 'success')))
-          throw Error(context.name + ' is missing a required successful job: ' + record.html_url);
+        await verifyJobs(record, context.name, required);
         return { id: record.id, attempt: record.run_attempt, url: record.html_url, commit: record.head_sha };
       }
       if (context.observeOnly && !context.waitForRun) throw Error(context.name + ' is still running: ' + record.html_url);
@@ -133,7 +146,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     const { commit, version, signal } = context;
     if (!/^[a-f0-9]{40}$/.test(commit) || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version))
       throw Error('Expected the committed release source and version');
-    let request = saved;
+    let request = saved === undefined ? undefined : verifyPreparationRequest(saved, context);
     if (!request) {
       const branch = await api('commits/' + encodeURIComponent(policy.branch));
       if (branch.sha !== commit) throw Error('The publication branch moved before preparation');
@@ -147,10 +160,6 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
         progress('Checking dispatch outcome for ' + request.intent);
       }
     }
-    if (request.commit !== commit || request.version !== version ||
-        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(request.intent) ||
-        (request.runId !== undefined && (!Number.isSafeInteger(request.runId) || request.runId < 1)))
-      throw Error('Invalid npm preparation request');
     const title = 'npm ' + version + ' at ' + commit + ' ' + request.intent;
     const find = async () => {
       const reply = await api(route + '/runs?event=workflow_dispatch&head_sha=' + commit + '&per_page=100');
@@ -197,6 +206,12 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     const record = check(await api('actions/runs/' + runId), context.commit, 'prepare-npm.yml', 'workflow_dispatch');
     if (String(record.id) !== runId || record.status !== 'completed' || record.conclusion !== 'success' ||
         !Number.isSafeInteger(record.run_attempt) || record.run_attempt < 1) throw Error('The selected npm preparation run has not succeeded');
+    if (context.preparation && (record.id !== context.preparation.id || record.run_attempt !== context.preparation.attempt ||
+        context.preparation.commit !== record.head_sha)) throw Error('The accepted npm preparation attempt changed');
+    if (context.request && (context.request.runId && record.id !== context.request.runId ||
+        record.display_title !== 'npm ' + context.version + ' at ' + context.commit + ' ' + context.request.intent))
+      throw Error('The preparation run does not match the saved dispatch request');
+    await verifyJobs(record, 'Prepare npm archives', ['prepare']);
     await downloadArtifact(context, record, directory,
       'npm-' + context.version + '-' + context.commit + '-' + record.run_attempt, 512 * 1024 ** 2);
   }

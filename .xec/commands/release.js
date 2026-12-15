@@ -7,7 +7,7 @@ import {
   acquireReleaseLock, assertCleanReleaseTree, assertReleaseHead, commitReleaseVersion,
   createGithubRelease, discoverReleasePackages, ensureReleaseTag, loadPreparedRelease,
   planRelease, prepareReleaseArtifacts, publishPreparedRelease,
-  pushReleaseRefs, registryArtifactMatches, releaseCommand, ReleaseCommandError, verifyRemoteReleaseTag,
+  pushReleaseRefs, releaseCommand, ReleaseCommandError, verifyRemoteReleaseTag,
 } from '@xec-sh/ops/release';
 import semver from 'semver';
 import policy, { assertBuildDependencies } from '../release-policy.mjs';
@@ -15,7 +15,8 @@ import { supersedeDraft } from '../supersede-draft.mjs';
 import { qualifyRelease, verifyQualifiedRevision } from '../qualification.mjs';
 import { assertReleaseVersionAvailable, authenticatedRegistryCommand, controllerSession, projectReleaseCommand, releaseRegistry } from '../release-registry.js';
 import { login } from '../release/registry-reader.js';
-import { publishedPlatform } from '../release/published.js';
+import { confirmBatch, publicationSources, publishedPlatform } from '../release/published.js';
+import { preparationDispatch, reconcileUploads, releaseProgress } from '../release/progress.js';
 import { runStackProfile } from '../release/stack.js';
 import { prepareVersionQualification } from '../version-qualification.js';
 import { releaseBuildContext, finalizePreparationBuild, assertReleaseProducerApi, verifyPublicationPreparation } from '../release/build.js';
@@ -35,10 +36,7 @@ async function prepareOnGitHub(root, version, commit, retained) {
   const ref = 'refs/heads/' + policy.branch;
   const context = { version, commit, signal: getExecutionSignal(), name: 'Source CI' };
   const provider = githubQualification({ root, policy, run: releaseCommand, progress: console.error });
-  const file = path.join(root, '.release-artifacts', version, 'dispatch-' + commit + '.json');
-  const saved = await readFile(file, 'utf8').then(JSON.parse, error => {
-    if (error.code !== 'ENOENT') throw error;
-  });
+  const { file, saved } = await preparationDispatch(root, version, commit);
   const head = () => releaseCommand(root, 'git', ['ls-remote', '--refs', 'origin', ref]);
   const expected = commit + '\t' + ref;
   if (await head() !== expected) {
@@ -51,7 +49,7 @@ async function prepareOnGitHub(root, version, commit, retained) {
   if (await head() !== expected || await releaseCommand(root, 'git', ['rev-parse', 'HEAD']) !== commit)
     throw Error('The release source changed during CI');
   await assertCleanReleaseTree(root);
-  if (prepared) await receivePreparation(root, await planRelease(root, version), String(prepared.id));
+  if (prepared) await receivePreparation(root, { ...await planRelease(root, version), preparation: prepared }, String(prepared.id));
   await verifyPublicationPreparation(root, version);
   await ensureReleaseTag(root, version);
 }
@@ -81,6 +79,7 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     return runStackProfile(values.profile, version, operation, values);
   }
   const registry = releaseRegistry(values.registry ?? policy.publication.registry);
+  const sources = publicationSources();
   const ci = process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined;
   if (ci && (operation !== 'prepare' || values.managedRegistry || registry !== releaseRegistry()))
     throw Error('Actions reader is only available to private preparation');
@@ -125,14 +124,21 @@ async function runRelease(version, operation, values, root = defaultRoot) {
   const versioning = ['prepare', 'prepareSource', 'ship'].includes(operation);
   if (operation === 'ship' && (values.registry || process.env.GITHUB_ACTIONS === 'true'))
     throw Error('Ship from the publisher with the reviewed registry policy');
-  if (versioning) { await assertBuildDependencies(root); assertReleaseProducerApi(); }
+  if (versioning || operation === 'plan' && reader) { await assertBuildDependencies(root); assertReleaseProducerApi(); }
   const plan = await planRelease(root, version);
+  if (plan.blockers.length) throw new Error(plan.blockers.join('\n'));
+  if (operation === 'status') {
+    console.log(JSON.stringify(await releaseProgress(root, plan, registry), null, 2));
+    return;
+  }
   console.log(`${plan.tag} · ${plan.npmTag} · ${plan.packages.length} packages · ${plan.commit}`);
   if (operation === 'plan' && reader) {
+    if (await releaseCommand(root, 'git', ['branch', '--show-current']) !== policy.branch)
+      throw new Error('Prepare from a clean ' + policy.branch + ' branch');
+    await verifyRemoteReleaseTag(root, version);
     await assertReleaseVersionAvailable(root, plan.packages, version, { registry, run: authenticatedRegistryCommand(reader) });
     console.log(`${registry} confirmed availability for all ${plan.packages.length} packages`);
   }
-  if (plan.blockers.length) throw new Error(plan.blockers.join('\n'));
   if (operation === 'plan') return;
 
   const unlock = await acquireReleaseLock(root);
@@ -162,6 +168,7 @@ async function runRelease(version, operation, values, root = defaultRoot) {
       // or local release tag. Existing sealed archives use the resume path.
       const existing = path.join(root, '.release-artifacts', version, plan.commit, 'release.json');
       const sealed = await readFile(existing, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+      if (operation === 'ship') await verifyRemoteReleaseTag(root, version);
       if (!sealed) await assertReleaseVersionAvailable(root, plan.packages, version,
         { registry, run: authenticatedRegistryCommand(reader) });
       await commitReleaseVersion(root, version);
@@ -195,27 +202,17 @@ async function runRelease(version, operation, values, root = defaultRoot) {
       console.log(`Accepted ${prepared.artifacts.length} archives from GitHub run ${values.receive}. Publish with xec release ${version} --finish.`);
       return;
     }
-    const { prepared, publication } = await verifyPublicationPreparation(root, version);
+    const { prepared } = await verifyPublicationPreparation(root, version);
     if (!await assertReleaseHead(root, version)) throw new Error('Missing local release tag; finish --prepare first');
-    if (operation === 'status') { console.log(JSON.stringify({ prepared, publication }, null, 2)); return; }
     if (operation === 'push') { await pushReleaseRefs(root, version); return; }
 
     const session = values.managedRegistry && ['finish', 'publish'].includes(operation)
       ? await controllerSession(root, registry, 'publisher') : reader;
-    const run = projectReleaseCommand(registry, authenticatedRegistryCommand(session));
     if (operation !== 'finish') await verifyRemoteReleaseTag(root, version, true);
-    const finishGithub = async () => {
-      console.log(await createGithubRelease(root, version, repository, await projectReleaseNotes(root, prepared, repository)));
-    };
-    if (operation === 'github') {
-      for (const artifact of prepared.artifacts) {
-        if (!await registryArtifactMatches(root, artifact, { registry, run })) throw new Error(`npm has not confirmed ${artifact.name}`);
-      }
-      await finishGithub();
-      return;
-    }
-    await publishPreparedRelease(root, version, {
-      registry, run, progress: console.log,
+    if (operation !== 'github') await publishPreparedRelease(root, version, {
+      registry, progress: console.log,
+      run: await reconcileUploads(root, prepared, registry,
+        projectReleaseCommand(registry, authenticatedRegistryCommand(session))),
       beforeUpload: operation === 'finish' ? async () => {
         await pushReleaseRefs(root, version);
         await verifyRemoteReleaseTag(root, version, true);
@@ -223,17 +220,18 @@ async function runRelease(version, operation, values, root = defaultRoot) {
       otp: async () => {
         if (!process.stdin.isTTY) throw new Error('An npm one-time password requires an interactive terminal');
         const answer = await password({ message: 'npm one-time password' });
-        if (isCancel(answer)) throw new Error('Publication interrupted. Preserve the archives and use --resume');
+        if (isCancel(answer)) throw new Error('Publication interrupted. Preserve the archives and repeat the same command');
         return answer;
       },
     }).catch(error => { throw publicationError(error); });
-    if (operation === 'finish' && policy.publication.require.includes('github')) await finishGithub();
-    else console.log(`Verified ${prepared.artifacts.length} private packages.`);
-    if (values.ship) {
-      const proof = await publishedPlatform(root, version, values);
-      if (proof.commit !== prepared.commit) throw Error('Published release source changed after submission');
-      console.log(JSON.stringify(proof, null, 2));
-    }
+    const github = operation === 'github' || (operation === 'finish' && sources.includes('github'));
+    const observer = values.managedRegistry && operation !== 'github' ? await controllerSession(root, registry, 'reader') : reader;
+    const observe = authenticatedRegistryCommand(observer);
+    const proof = await confirmBatch(root, prepared, { registry, run: observe,
+      submitGithub: github ? async () => createGithubRelease(root, version, repository,
+        await projectReleaseNotes(root, prepared, repository), observe) : undefined,
+    });
+    console.log(JSON.stringify(proof, null, 2));
   } finally { await unlock(); }
 }
 
@@ -251,12 +249,12 @@ export function command(program, options = {}) {
     ['--prepare-source', 'Commit package versions for preparation on an independent builder', 'prepareSource'],
     ['--receive <run-id>', 'Verify accepted archives from the GitHub npm preparation run and tag locally', 'receive'],
     ['--qualify', 'Qualify runtime activation: independent builds, CI and native transition/rollback', 'qualify'],
-    ['--status', 'Recheck accepted archives and publication receipts without changing them', 'status'],
+    ['--status', 'Read local preparation, workflow and registry receipts as JSON, even during a run', 'status'],
     ['--published', 'Verify the remote tag, published release and configured registry inventory', 'published'],
     ['--finish', 'Verify accepted archives and npm access, push the tag and publish', 'finish'],
     ['--push', 'Push the prepared commit and its single annotated tag atomically', 'push'],
     ['--publish', 'Publish sealed archives from the exact remotely tagged commit', 'publish'],
-    ['--resume', 'Resume interrupted publication with the same sealed archives', 'publish'],
+    ['--resume', 'Resume registry publication only. For a complete shipment repeat --ship', 'publish'],
     ['--github', 'Create the GitHub release after verifying every npm archive', 'github'],
     ['--supersede <directory>', 'Archive an unsubmitted local draft from its preserved checkout', 'supersede'],
   ];
@@ -283,8 +281,10 @@ Complete publisher workflow: xec release VERSION --ship --managed-registry
 Ship a private stack: xec release RELEASE_ID --profile FILE --ship --issuer INPUT --out RECEIPT --destination PATH
 Publish an already prepared stack: xec release RELEASE_ID --profile FILE --finish
 Qualify runtime activation: xec release VERSION --qualify --previous COMMIT --push-source
-Publication never repeats the build or tests. Archives and receipts are retained
-under .release-artifacts/. An interrupted publication resumes from the same commit.
+Check local progress: xec release VERSION --status
+Verify published inventory: xec release VERSION --published --managed-registry
+Repeat the original --ship or --finish on the same commit after interruption.
+Accepted archives are retained under .release-artifacts/ and never rebuilt.
 Npm acceptance does not qualify a runtime transition or activate applications.
 `)
     .action((version, values) => runRelease(version,

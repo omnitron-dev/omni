@@ -40,7 +40,7 @@ test('release notes preserve authored Markdown and only the references used by t
 
 const run = promisify(execFile);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
-const first = '@omnitron-dev/base';
+const first = '@omnitron-dev/omnitron';
 const second = '@omnitron-dev/client';
 const version = '0.2.0-rc.1';
 
@@ -59,6 +59,7 @@ test('release uses native generated help, conflict checks and strict arguments',
   assert.match(output.join(''), /Usage:.*release \[options\] \[version-or-id\]/);
   assert.match(output.join(''), /--profile <file>/);
   assert.match(output.join(''), /--published/);
+  assert.match(output.join(''), /Check local progress: xec release VERSION --status/);
   assert.match(output.join(''), /--from-qualified <commit>/);
   assert.match(output.join(''), /Prepare accepted npm bytes: xec release VERSION --prepare/);
   assert.match(output.join(''), /Qualify runtime activation: xec release VERSION --qualify/);
@@ -191,6 +192,10 @@ const fs = require('node:fs');
 const [cmd, op, tag] = process.argv.slice(2);
 const state = process.env.FIXTURE_GITHUB_STATE;
 if (cmd === 'api' && op.endsWith('/actions/runs/7101')) console.log(fs.readFileSync(state + '.run', 'utf8'));
+else if (cmd === 'api' && op.endsWith('/actions/runs/7101/attempts/2/jobs?per_page=100'))
+  console.log(JSON.stringify({ jobs: [{ name: 'prepare', conclusion: 'success' }] }));
+else if (cmd === 'api' && op.includes('/commits/refs%2Ftags%2F'))
+  console.log(JSON.parse(fs.readFileSync(state + '.run')).head_sha);
 else if (cmd === 'api' && op.endsWith('/actions/runs/7101/artifacts?per_page=100')) console.log(fs.readFileSync(state + '.artifacts', 'utf8'));
 else if (cmd === 'run' && op === 'download' && tag === '7101') {
   const expected = JSON.parse(fs.readFileSync(state + '.artifacts')).artifacts[0].name;
@@ -201,9 +206,11 @@ else if (cmd === 'api') { if (fs.existsSync(state)) console.log(fs.readFileSync(
 else if (cmd === 'release' && op === 'create' && process.argv.includes('--verify-tag')) {
   fs.writeFileSync(state, tag, { flag: 'wx' });
   fs.copyFileSync(process.argv[process.argv.indexOf('--notes-file') + 1], state + '.body');
+  process.exit(1); // GitHub accepted the release, but its reply was lost.
 }
 else if (cmd === 'release' && op === 'view' && fs.readFileSync(state, 'utf8') === tag) {
-  console.log(JSON.stringify({ tagName: tag, isPrerelease: true, isDraft: false, url: 'https://github.com/omnitron-dev/omni/releases/tag/' + tag }));
+  console.log(JSON.stringify({ tagName: tag, isPrerelease: true, isDraft: false, url: 'https://github.com/omnitron-dev/omni/releases/tag/' + tag,
+    publishedAt: '2026-01-01T00:00:00Z', body: fs.readFileSync(state + '.body', 'utf8') }));
 } else process.exit(1);
 `, { mode: 0o600 });
   const buildRecord = path.join(temp, 'build-record');
@@ -228,7 +235,7 @@ else if (cmd === 'release' && op === 'view' && fs.readFileSync(state, 'utf8') ==
   const driverSource = await fs.readFile(cliDriver, 'utf8');
   const fixtureDriver = driverSource
     .replace('receivePreparation(root, plan, values.receive)', 'receivePreparation(root, plan, values.receive, fixtureRun)')
-    .replace('await projectReleaseNotes(root, prepared, repository)))', 'await projectReleaseNotes(root, prepared, repository), fixtureRun))');
+    .replace('authenticatedRegistryCommand(observer)', 'authenticatedRegistryCommand(observer, fixtureRun)');
   assert.equal(fixtureDriver.match(/, fixtureRun\)/g)?.length, 2);
   await fs.writeFile(cliDriver, fixtureDriver + `
 function fixtureRun(cwd, executable, args, options) {
@@ -366,6 +373,8 @@ for (const name of ['base', 'client']) writeFileSync('packages/' + name + '/inde
   await git('add', '--', 'packages/client/package.json', 'pnpm-lock.yaml');
   await git('commit', '-qm', 'Fix internal workspace peer');
   await assert.rejects(release('--prepare', '--registry', registry), /synthetic consumer rejection/);
+  const status = async () => JSON.parse((await release('--status', '--registry', registry)).stdout);
+  assert.equal((await status()).phase, 'awaiting-acceptance');
   const preparedBuild = await fs.readFile(buildRecord, 'utf8');
   assert.notEqual(preparedBuild, workspace, 'the build must run in the clean export');
   const producerDirectory = path.join(workspace, '.release-artifacts', version, await git('rev-parse', 'HEAD'));
@@ -408,6 +417,11 @@ for (const name of ['base', 'client']) writeFileSync('packages/' + name + '/inde
   await assert.rejects(release('--receive', '7101'), /CI identity differs/);
   await fs.writeFile(githubState + '.run', JSON.stringify(workflow));
   const accepted = await fs.readFile(portable);
+  const dispatch = path.join(workspace, '.release-artifacts', version, 'dispatch-' + commit + '.json');
+  const intent = 'ce09037e-2426-4b57-b75b-931654eaa87d';
+  await fs.writeFile(dispatch, JSON.stringify({ version, commit, runId: 7101, intent }));
+  await assert.rejects(release('--receive', '7101'), /saved dispatch request/);
+  await fs.writeFile(githubState + '.run', JSON.stringify({ ...workflow, display_title: 'npm ' + version + ' at ' + commit + ' ' + intent }));
   await fs.writeFile(portable, JSON.stringify({ ...JSON.parse(accepted), consumerVerified: false }));
   await assert.rejects(release('--receive', '7101'), /consumer acceptance is incomplete/);
   await assert.rejects(fs.stat(producerDirectory), { code: 'ENOENT' });
@@ -415,6 +429,9 @@ for (const name of ['base', 'client']) writeFileSync('packages/' + name + '/inde
   await fs.writeFile(portable, accepted);
   await release('--receive', '7101');
   await release('--receive', '7101');
+  const prepared = await status();
+  assert.equal(prepared.phase, 'prepared');
+  assert.equal(prepared.publication.receipt, path.join(producerDirectory, 'PREPARATION.json'));
   assert.equal(await git('rev-parse', 'refs/tags/v' + version + '^{commit}'), commit);
   const manifest = JSON.parse(await fs.readFile(path.join(workspace, '.release-artifacts', version, commit, 'release.json')));
   assert.deepEqual(manifest.artifacts.map(p => p.name), [first, second]);
@@ -429,13 +446,24 @@ for (const name of ['base', 'client']) writeFileSync('packages/' + name + '/inde
   assert.equal(await git('ls-remote', '--tags', 'origin', 'refs/tags/unrelated'), '');
   assert.equal((await git('ls-remote', 'origin', 'refs/heads/main')).split(/\s/)[0], commit);
   assert.equal(store.size, 1);
+  const paused = await status();
+  assert.equal(paused.phase, 'partial-publication');
+  assert.deepEqual(paused.uploads.waiting, [first]);
+  assert.deepEqual(paused.uploads.rejected, [{ name: second, code: 'E403' }]);
   await assert.rejects(supersedeDraft(next, version, workspace, async (cwd, executable, args) => (await exec(executable, args, cwd)).stdout.trim()), /publication receipts/);
   interrupt = false;
   await release('--finish', '--registry', registry);
+  const complete = await status();
+  assert.equal(complete.phase, 'registry-receipts-complete');
+  assert.equal(complete.uploads.confirmed, 2);
   assert.equal(await fs.readFile(githubState, 'utf8'), 'v' + version);
   const preparedNotes = await fs.readFile(path.join(producerDirectory, 'NOTES.md'), 'utf8');
   assert.equal(await fs.readFile(githubState + '.body', 'utf8'), preparedNotes);
   assert.match(preparedNotes, /Preserve the release receipt/);
+  await fs.writeFile(githubState + '.body', 'Partial release without inventory');
+  await assert.rejects(release('--github', '--registry', registry), /Missing or ambiguous GitHub package inventory/);
+  await fs.writeFile(githubState + '.body', preparedNotes);
+  await release('--github', '--registry', registry);
   assert.doesNotMatch(preparedNotes, /Original release|Committed history/);
   assert.equal(store.size, 2);
   const receipts = (await fs.readFile(path.join(workspace, '.release-artifacts', version, commit, 'publication.jsonl'), 'utf8'))

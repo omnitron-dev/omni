@@ -28,7 +28,9 @@ function fixture(change = {}) {
     throw Error('Unexpected API request ' + url);
   };
   const provider = githubQualification({ root: '.', policy, run, poll: async () => {} });
-  return { saved, prepare: () => provider.prepare(context, saved.at(-1), async data => saved.push(data)), count: () => requests };
+  return { saved, prepare: () => provider.prepare(context, saved.at(-1), async data => saved.push(data)),
+    download: (preparation, request) => provider.downloadPreparation({ ...context, preparation, request }, '21', '/unused'),
+    count: () => requests };
 }
 
 test('lost preparation dispatch response and repeated commands reuse the same immutable run', async () => {
@@ -47,4 +49,27 @@ test('unknown outcome cannot redispatch and only successful exact preparation is
     { record: { head_sha: 'b'.repeat(40) } }, { record: { path: '.github/workflows/other.yml' } }]) {
     await assert.rejects(fixture(change).prepare());
   }
+});
+
+test('a corrupt dispatch receipt cannot authorize a second request', async () => {
+  for (const saved of [null, false, 0, {}, { ...context, intent: 'invalid' }]) {
+    const remote = fixture();
+    remote.saved.push(saved);
+    await assert.rejects(remote.prepare(), /Invalid npm preparation request/);
+    assert.equal(remote.count(), 0);
+  }
+});
+
+test('a different attempt or skipped job cannot be downloaded after the original preparation passed', async () => {
+  const remote = fixture();
+  const accepted = await remote.prepare();
+  await assert.rejects(remote.download({ ...accepted, attempt: 2 }), /attempt changed/);
+  await assert.rejects(remote.download({ ...accepted, id: 99 }), /attempt changed/);
+  const request = remote.saved.at(-1);
+  await assert.rejects(remote.download(accepted, { ...request, runId: 23 }), /saved dispatch request/);
+  await assert.rejects(remote.download(accepted, { ...request, intent: 'another' }), /saved dispatch request/);
+  const skipped = fixture({ job: 'skipped' });
+  skipped.saved.push(...remote.saved);
+  await assert.rejects(skipped.download(accepted), /missing a required successful job/);
+  await assert.rejects(skipped.download(), /missing a required successful job/);
 });

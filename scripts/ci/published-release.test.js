@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { packageIdentity, publicationMarker, publishedPlatform } from '../../.xec/release/published.js';
+import { confirmBatch, packageIdentity, publicationMarker, publishedPlatform } from '../../.xec/release/published.js';
 
 const commit = 'a'.repeat(40), version = '1.2.3', moved = 'b'.repeat(40);
 const artifacts = ['@omnitron-dev/omnitron', '@omnitron-dev/titan'].map((name, i) => ({
@@ -57,4 +57,27 @@ test('only the configured providers are read and unsupported policy fails closed
   }
   for (const require of [[], ['gitlab'], ['github', 'github']])
     await assert.rejects(publishedPlatform('.', version, { publication: { require } }), /Invalid platform/);
+});
+
+test('publisher rechecks the exact accepted inventory before GitHub and rejects an old partial release', async () => {
+  let submissions = 0;
+  const submitGithub = async () => { submissions++; return 'https://github.com/example/platform/releases/tag/v1.2.3'; };
+  for (const npm of [{ gitHead: moved }, { dist: { integrity: artifacts[0].integrity } }]) {
+    await assert.rejects(confirmBatch('.', batch, { ...provider({ npm }), submitGithub }), /Registry/);
+  }
+  assert.equal(submissions, 0);
+  const subset = publicationMarker({ ...batch, artifacts: artifacts.slice(0, 1) });
+  // The remaining archive and the published inventory agree with each other.
+  const stale = provider({ github: { body: subset } });
+  assert.equal((await publishedPlatform('.', version, stale)).packages, 1);
+  await assert.rejects(confirmBatch('.', batch, { ...stale, submitGithub }), /GitHub inventory differs/);
+  const alteredNames = { ...packageIdentity(batch), names: [artifacts[0].name, '@omnitron-dev/other'] };
+  const body = '<!-- omnitron-release-v1 ' + Buffer.from(JSON.stringify(alteredNames)).toString('base64url') + ' -->';
+  await assert.rejects(confirmBatch('.', batch, { ...provider({ github: { body } }), submitGithub }), /GitHub inventory differs/);
+  const verified = await confirmBatch('.', batch, { ...provider(), submitGithub });
+  assert.deepEqual(verified.sources, ['registry', 'github']);
+  assert.equal(verified.sha256, packageIdentity(batch).sha256);
+  const registry = provider();
+  assert.deepEqual((await confirmBatch('.', batch, registry)).sources, ['registry']);
+  assert.ok(registry.calls.every(([cmd]) => cmd === 'npm'));
 });

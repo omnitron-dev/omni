@@ -54,9 +54,7 @@ To use a source checkout from another application, follow the [Omnitron SDK work
 
 ## Releases and runtime changes
 
-The repository driver is the pinned published Xec CLI. Its native project commands own release/update arguments, generated help and validation; `pnpm exec xec release --help` and `pnpm exec xec update --help` describe the supported operations. Turbo supplies the build graph and cache.
-
-Release preparation checks the declared and installed versions of Xec Core, SSH, CLI and Ops against the [build policy](.xec/release-policy.mjs) before changing package versions. The minimum supported 0.13 release is 0.13.2.
+Use the pinned Xec CLI on a clean `main` checkout. Choose an unused semantic version. The managed dry run checks the branch, remote tag, [build dependencies](.xec/release-policy.mjs) and version availability for every package. It reserves nothing.
 
 ```sh
 pnpm exec xec release <version> --dry-run --managed-registry
@@ -64,9 +62,24 @@ pnpm exec xec release <version> --ship --managed-registry
 pnpm exec xec release <version> --published --managed-registry
 ```
 
-`--ship` commits release versions and the changelog on a clean main branch. It pushes the exact source, requests the Linux preparation workflow, waits for source CI, accepts the archives, publishes to the private registry and creates the GitHub release. Repeat the same command after an interruption. Xec records a request ID before dispatch, verifies the workflow and reuses accepted archives. The workflow has a read-only account. For local builds run `--prepare` followed by `--finish` with the same version and registry options.
+`--ship` commits versions and the changelog, pushes the exact source, requests Linux preparation and waits for source CI. It accepts the archives, publishes them to Verdaccio at `https://registry.omnitron.dev/` and creates the GitHub release. The controller supplies a reader for verification and a publisher for uploads. GitHub Actions has read access only. Without `--managed-registry`, configure your npm client for this private registry.
 
-The managed option uses the controller's registry reader for checks and its publisher for submissions. Without it, configure the local npm client. The private destination is `https://registry.omnitron.dev/`. The [release policy](.xec/release-policy.mjs) selects the required sources for remote updates. By default the GitHub release carries the inventory digest. Every registry package must match its name, exact version, source commit and SHA-512. A missing record, draft, moved tag or disagreement stops the operation before staging. Registry-only verification checks the platform package. GitHub-only verification checks the tag and release inventory. Use [managed backend updates](apps/omnitron/HOST-UPGRADES.md) after runtime qualification.
+The publisher checks every accepted package name, exact version, Git commit and SHA-512 against the registry before creating the GitHub release. It then rechecks the GitHub tag and complete inventory, including on retries. `--published` independently reads the [configured release sources](.xec/release-policy.mjs). By default the GitHub inventory must agree with the registry. Registry-only verification checks the platform package. GitHub-only verification checks the tag and release inventory.
+
+### Inspect or resume a release
+
+Run `pnpm exec xec release <version> --status` in the same clean checkout. This reads local receipts as JSON, including the GitHub run link when known. It works while another terminal holds the publisher lock. Keep `.release-artifacts/` and the version commit intact.
+
+| Local observation | Next action |
+| --- | --- |
+| `waiting-for-preparation` | Repeat the same `--ship` command. Xec looks up the saved request and checks the successful workflow attempt. An unconfirmed dispatch stays pending. |
+| `awaiting-acceptance` | For a local preparation, repeat `--prepare` to retest the retained archives. |
+| `partial-publication` | Repeat the original `--ship` or `--finish` with the same registry options. Resolve rejected access first. For `uploads.uncertain`, Xec waits for evidence of the original upload before allowing publication to proceed. |
+| `registry-receipts-complete` | Run `--published --managed-registry` to verify live publication. If GitHub creation was interrupted, repeat `--ship` or `--finish`. |
+
+For a local build, use `--prepare` followed by `--finish` with the same version and registry options. `--resume` covers only the registry stage. Use `pnpm exec xec release --help` for individual operations.
+
+### Applications and package checks
 
 For registered private applications, `xec release ID --ship --profile PROFILE.json --issuer INPUT.json --out RECEIPT.json --destination PATH` stages the reviewed build with Files and publishes its identity through the project's Git remote. See [stack profiles, resumption and migration recovery](apps/omnitron/HOST-UPGRADES.md#published-application-releases).
 
@@ -80,7 +93,9 @@ Finish verifies the accepted archive inventory, canonical producer/acceptance re
 
 GitHub Release notes come from the matching section of the committed changelog. Preparation writes them to `NOTES.md`, and publication regenerates them from the same commit. A release with no authored entries still lists the package count and links to its source. [Changelog](CHANGELOG.md)
 
-Runtime qualification is a separate operation:
+### Qualify a runtime update
+
+Use [managed backend updates](apps/omnitron/HOST-UPGRADES.md) after runtime qualification.
 
 ```sh
 pnpm exec xec release <version> --qualify --previous <full-commit> --push-source

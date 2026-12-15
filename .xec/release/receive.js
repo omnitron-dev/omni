@@ -5,11 +5,13 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { githubQualification } from '../github-qualification.mjs';
 import policy from '../release-policy.mjs';
 import { verifyPublicationPreparation } from './build.js';
+import { preparationDispatch } from './progress.js';
 
 /** Called under Xec's release lock. A retry can adopt only the same sealed batch. */
 export async function receivePreparation(root, plan, runId, run = releaseCommand) {
   const { version, commit, packages } = plan;
   assert.ok(packages.every(pkg => pkg.version === version), 'First commit all release versions');
+  const { saved } = await preparationDispatch(root, version, commit);
   const parent = path.join(root, '.release-artifacts', version);
   await fs.mkdir(parent, { recursive: true, mode: 0o700 });
   const target = path.join(parent, commit);
@@ -18,7 +20,7 @@ export async function receivePreparation(root, plan, runId, run = releaseCommand
     ...packages.map(pkg => encodeURIComponent(pkg.name) + '.tgz')].sort();
   let installed = false;
   try {
-    await githubQualification({ root, policy, run }).downloadPreparation(plan, runId, staging);
+    await githubQualification({ root, policy, run }).downloadPreparation({ ...plan, request: saved }, runId, staging);
     const entries = await fs.readdir(staging, { withFileTypes: true });
     assert.ok(entries.every(entry => entry.isFile()), 'Preparation contains a nonregular file');
     assert.deepEqual(entries.map(entry => entry.name).sort(), files, 'Preparation file inventory differs');

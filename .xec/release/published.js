@@ -9,6 +9,13 @@ const integrity = /^sha512-[A-Za-z0-9+/]{86}==$/;
 const scoped = /^@omnitron-dev\/[a-z0-9][a-z0-9._-]*$/;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+export function publicationSources(publication = policy.publication) {
+  const sources = publication.require;
+  if (!Array.isArray(sources) || !sources.length || sources.some(source => !['registry', 'github'].includes(source)) ||
+      new Set(sources).size !== sources.length) throw Error('Invalid platform release sources');
+  return sources;
+}
+
 // Only immutable names and content identifiers cross the publication boundary.
 // Signing paths, response bodies, operator credentials and local filenames stay out.
 export function packageIdentity({ version, commit, artifacts }) {
@@ -71,14 +78,36 @@ async function registryIdentity(root, version, names, registry, run) {
   return packageIdentity({ version, commit, artifacts });
 }
 
+// A publisher has stronger evidence than a downstream consumer. A GitHub
+// release covering just a subset of the accepted archives can agree with the
+// registry for that subset and still be an incomplete publication.
+export async function confirmBatch(root, prepared, { registry, run = releaseCommand,
+  repository = policy.repository, submitGithub }) {
+  const expected = packageIdentity(prepared);
+  const { version, commit, names, sha256 } = expected;
+  const target = releaseRegistry(registry);
+  const actual = await registryIdentity(root, version, names, target, projectReleaseCommand(target, run));
+  if (actual.commit !== commit || actual.sha256 !== sha256)
+    throw Error('Registry inventory differs from the accepted archives');
+  const sources = ['registry'];
+  let url;
+  if (submitGithub) {
+    url = await submitGithub();
+    const github = await githubIdentity(root, version, repository, run);
+    if (github.commit !== commit || github.sha256 !== sha256 || github.names.length !== names.length ||
+        github.names.some(name => !names.includes(name)))
+      throw Error('GitHub inventory differs from the accepted archives');
+    sources.push('github');
+  }
+  return { version, commit, sources, packages: names.length, sha256, url };
+}
+
 // Every configured witness is mandatory. A missing release is never a reason
 // to substitute a branch tip or an older registry channel.
 export async function publishedPlatform(root, version, { managedRegistry, run = releaseCommand,
   publication = policy.publication, repository = policy.repository } = {}) {
   releaseTag(version);
-  const sources = publication.require;
-  if (!Array.isArray(sources) || !sources.length || sources.some(source => !['registry', 'github'].includes(source)) ||
-      new Set(sources).size !== sources.length) throw Error('Invalid platform release sources');
+  const sources = publicationSources(publication);
   const github = sources.includes('github') ? await githubIdentity(root, version, repository, run) : undefined;
   let registry;
   if (sources.includes('registry')) {

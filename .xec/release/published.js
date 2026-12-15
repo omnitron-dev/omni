@@ -54,7 +54,7 @@ async function githubIdentity(root, version, repository, run) {
   // target_commitish can be a branch. Resolve the real tag to a commit on this repository.
   const actual = await gh(['api', 'repos/' + repository + '/commits/' + encodeURIComponent('refs/tags/' + tag), '--jq', '.sha']);
   if (actual !== index.commit) throw Error('GitHub tag no longer selects the published commit');
-  return { version, commit: actual, names: index.names, sha256: index.sha256 };
+  return { version, commit: actual, names: index.names, sha256: index.sha256, body: release.body };
 }
 
 async function registryIdentity(root, version, names, registry, run) {
@@ -82,7 +82,7 @@ async function registryIdentity(root, version, names, registry, run) {
 // release covering just a subset of the accepted archives can agree with the
 // registry for that subset and still be an incomplete publication.
 export async function confirmBatch(root, prepared, { registry, run = releaseCommand,
-  repository = policy.repository, submitGithub }) {
+  repository = policy.repository, submitGithub, notes }) {
   const expected = packageIdentity(prepared);
   const { version, commit, names, sha256 } = expected;
   const target = releaseRegistry(registry);
@@ -92,11 +92,15 @@ export async function confirmBatch(root, prepared, { registry, run = releaseComm
   const sources = ['registry'];
   let url;
   if (submitGithub) {
-    url = await submitGithub();
+    if (typeof notes !== 'string' || !notes.trim()) throw Error('Missing accepted GitHub release notes');
+    url = await submitGithub(notes);
     const github = await githubIdentity(root, version, repository, run);
     if (github.commit !== commit || github.sha256 !== sha256 || github.names.length !== names.length ||
         github.names.some(name => !names.includes(name)))
       throw Error('GitHub inventory differs from the accepted archives');
+    const normalize = text => text.replaceAll('\r\n', '\n').trimEnd();
+    if (normalize(github.body) !== normalize(notes))
+      throw Error('GitHub release notes differ from the accepted changelog for ' + releaseTag(version));
     sources.push('github');
   }
   return { version, commit, sources, packages: names.length, sha256, url };

@@ -21,7 +21,7 @@ import { runStackProfile } from '../release/stack.js';
 import { prepareVersionQualification } from '../version-qualification.js';
 import { releaseBuildContext, finalizePreparationBuild, assertReleaseProducerApi, verifyPublicationPreparation } from '../release/build.js';
 import { releasePreparation } from '../release/recipe.js';
-import { projectReleaseNotes } from '../release/notes.js';
+import { projectReleaseNotes, releaseSection } from '../release/notes.js';
 import { receivePreparation } from '../release/receive.js';
 import { githubQualification } from '../github-qualification.mjs';
 import { saveEvidence } from '../evidence.js';
@@ -132,6 +132,8 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     return;
   }
   console.log(`${plan.tag} · ${plan.npmTag} · ${plan.packages.length} packages · ${plan.commit}`);
+  const pending = plan.packages.some(pkg => pkg.version !== version);
+  if (operation === 'plan') await releaseSection(root, plan.commit, version, pending);
   if (operation === 'plan' && reader) {
     if (await releaseCommand(root, 'git', ['branch', '--show-current']) !== policy.branch)
       throw new Error('Prepare from a clean ' + policy.branch + ' branch');
@@ -164,6 +166,9 @@ async function runRelease(version, operation, values, root = defaultRoot) {
       if (await releaseCommand(root, 'git', ['branch', '--show-current']) !== policy.branch) {
         throw new Error('Prepare from a clean ' + policy.branch + ' branch');
       }
+      if (await releaseCommand(root, 'git', ['rev-parse', 'HEAD']) !== plan.commit)
+        throw Error('Release source changed before preparation');
+      await releaseSection(root, plan.commit, version, pending);
       // An occupied historical version must fail before a build, version commit
       // or local release tag. Existing sealed archives use the resume path.
       const existing = path.join(root, '.release-artifacts', version, plan.commit, 'release.json');
@@ -173,6 +178,7 @@ async function runRelease(version, operation, values, root = defaultRoot) {
         { registry, run: authenticatedRegistryCommand(reader) });
       await commitReleaseVersion(root, version);
       const commit = await releaseCommand(root, 'git', ['rev-parse', 'HEAD']);
+      await releaseSection(root, commit, version);
       if (operation === 'ship') {
         await prepareOnGitHub(root, version, commit, !!sealed);
         operation = 'finish';
@@ -197,6 +203,7 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     }
 
     if (operation === 'receive') {
+      await releaseSection(root, plan.commit, version);
       const { prepared } = await receivePreparation(root, plan, values.receive);
       await ensureReleaseTag(root, version);
       console.log(`Accepted ${prepared.artifacts.length} archives from GitHub run ${values.receive}. Publish with xec release ${version} --finish.`);
@@ -204,6 +211,7 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     }
     const { prepared } = await verifyPublicationPreparation(root, version);
     if (!await assertReleaseHead(root, version)) throw new Error('Missing local release tag; finish --prepare first');
+    const notes = await projectReleaseNotes(root, prepared, repository);
     if (operation === 'push') { await pushReleaseRefs(root, version); return; }
 
     const session = values.managedRegistry && ['finish', 'publish'].includes(operation)
@@ -227,9 +235,8 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     const github = operation === 'github' || (operation === 'finish' && sources.includes('github'));
     const observer = values.managedRegistry && operation !== 'github' ? await controllerSession(root, registry, 'reader') : reader;
     const observe = authenticatedRegistryCommand(observer);
-    const proof = await confirmBatch(root, prepared, { registry, run: observe,
-      submitGithub: github ? async () => createGithubRelease(root, version, repository,
-        await projectReleaseNotes(root, prepared, repository), observe) : undefined,
+    const proof = await confirmBatch(root, prepared, { registry, run: observe, notes,
+      submitGithub: github ? body => createGithubRelease(root, version, repository, body, observe) : undefined,
     });
     console.log(JSON.stringify(proof, null, 2));
   } finally { await unlock(); }

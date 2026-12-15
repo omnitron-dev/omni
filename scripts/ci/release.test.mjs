@@ -29,13 +29,39 @@ test('release notes preserve authored Markdown and only the references used by t
     '~~~md', '## [1.2.2]', '~~~', '', '## [1.2.2]', '', 'Earlier changes.', '',
     '[1.2.3]: https://example.org/release', '[unused]: https://example.org/unused',
   ].join('\r\n');
-  const notes = changelogSection(document, '1.2.3');
+  const { body: notes } = changelogSection(document, '1.2.3');
   assert.match(notes, /### Fixed/);
   assert.match(notes, /~~~md\r\n## \[1\.2\.2\]\r\n~~~/);
   assert.match(notes, /\[guide\]: https:\/\/example\.org\/guide/);
   assert.doesNotMatch(notes, /Pending changes|Earlier changes|unused/);
-  assert.equal(changelogSection(document, '2.0.0'), '');
+  assert.throws(() => changelogSection(document, '2.0.0'), /Missing release notes/);
   assert.throws(() => changelogSection(document + '\n## 1.2.3\n', '1.2.3'), /Duplicate/);
+});
+
+test('a version bump requires real changes under the first Unreleased heading', () => {
+  const pending = '## [Unreleased]\n\n';
+  const history = '\n\n## [1.0.0] - 2026-01-01\n\nOriginal release.';
+  const check = source => changelogSection(source, '1.1.0', true);
+  for (const empty of ['', '   ', '### Fixed', '<!-- draft -->', '~~~md\n- Example\n~~~', '[doc]: https://example.org']) {
+    assert.throws(() => check(pending + empty + history), /Missing release notes/);
+  }
+  const valid = pending + '- Added export.';
+  assert.equal(check(valid + history).body, '- Added export.');
+  assert.throws(() => check(history + '\n\n' + valid), /first/);
+  assert.throws(() => check(valid + '\n\n' + pending), /Duplicate/);
+  assert.throws(() => check(valid + history.replace('1.0.0', '1.1.0')), /Duplicate/);
+  assert.throws(() => check(valid + '\n\n<!-- omnitron-release-v1 fake -->'), /Reserved/);
+  assert.throws(() => check(pending + '[doc]: https://example.org\n\n- Added [doc][doc].'), /Move Markdown/);
+  assert.throws(() => check(pending + 'Ю'.repeat(63_000)), /Shorten/);
+});
+
+test('resuming a release requires its dated section and links to its exact heading', () => {
+  const pending = '## [Unreleased]\r\n\r\n- Future change.\r\n\r\n';
+  const current = '## [0.4.23] - 2026-12-15\r\n\r\n- Updated CLI.';
+  assert.deepEqual(changelogSection(pending + current, '0.4.23'), { body: '- Updated CLI.', anchor: '0423---2026-12-15' });
+  assert.throws(() => changelogSection(pending + current, '0.4.24'), /Missing release notes/);
+  assert.throws(() => changelogSection(current.replace(' - 2026-12-15', ''), '0.4.23'), /YYYY-MM-DD/);
+  assert.throws(() => changelogSection(current + '\n\n' + current, '0.4.23'), /Duplicate/);
 });
 
 const run = promisify(execFile);
@@ -351,6 +377,18 @@ for (const name of ['base', 'client']) writeFileSync('packages/' + name + '/inde
   assert.equal(await git('rev-parse', 'HEAD'), before);
   assert.equal(await git('status', '--porcelain'), '');
   assert.equal(await fs.stat(path.join(workspace, '.release-artifacts')).catch(() => null), null);
+  const logPath = path.join(workspace, 'CHANGELOG.md');
+  const authored = await fs.readFile(logPath, 'utf8');
+  await fs.writeFile(logPath, authored.replace('- Preserve the release receipt.', '<!-- pending -->'));
+  await git('commit', '-qam', 'Missing release notes');
+  const missingHead = await git('rev-parse', 'HEAD');
+  await assert.rejects(release('--dry-run'), /Missing release notes/);
+  await assert.rejects(release('--prepare-source', '--registry', registry), /Missing release notes/);
+  assert.equal(await git('rev-parse', 'HEAD'), missingHead);
+  assert.equal(await git('status', '--porcelain'), '');
+  assert.equal(store.size, 0);
+  await fs.writeFile(logPath, authored);
+  await git('commit', '-qam', 'Document changes');
   await release('--prepare-source', '--registry', registry);
   assert.equal(await fs.stat(buildRecord).catch(() => null), null);
   await assert.rejects(git('rev-parse', 'refs/tags/v' + version));
@@ -460,8 +498,11 @@ for (const name of ['base', 'client']) writeFileSync('packages/' + name + '/inde
   const preparedNotes = await fs.readFile(path.join(producerDirectory, 'NOTES.md'), 'utf8');
   assert.equal(await fs.readFile(githubState + '.body', 'utf8'), preparedNotes);
   assert.match(preparedNotes, /Preserve the release receipt/);
+  assert.ok(preparedNotes.includes('/blob/' + commit + '/CHANGELOG.md#020-rc1---'));
   await fs.writeFile(githubState + '.body', 'Partial release without inventory');
   await assert.rejects(release('--github', '--registry', registry), /Missing or ambiguous GitHub package inventory/);
+  await fs.writeFile(githubState + '.body', preparedNotes.replace('Preserve the release receipt.', 'Wrong notes.'));
+  await assert.rejects(release('--github', '--registry', registry), /release notes differ/);
   await fs.writeFile(githubState + '.body', preparedNotes);
   await release('--github', '--registry', registry);
   assert.doesNotMatch(preparedNotes, /Original release|Committed history/);

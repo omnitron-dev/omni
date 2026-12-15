@@ -61,20 +61,28 @@ test('only the configured providers are read and unsupported policy fails closed
 
 test('publisher rechecks the exact accepted inventory before GitHub and rejects an old partial release', async () => {
   let submissions = 0;
-  const submitGithub = async () => { submissions++; return 'https://github.com/example/platform/releases/tag/v1.2.3'; };
+  const notes = 'Release details\n\n' + marker + '\n';
+  const submitGithub = async body => {
+    assert.equal(body, notes);
+    submissions++;
+    return 'https://github.com/example/platform/releases/tag/v1.2.3';
+  };
+  await assert.rejects(confirmBatch('.', batch, { ...provider(), submitGithub }), /Missing accepted/);
   for (const npm of [{ gitHead: moved }, { dist: { integrity: artifacts[0].integrity } }]) {
-    await assert.rejects(confirmBatch('.', batch, { ...provider({ npm }), submitGithub }), /Registry/);
+    await assert.rejects(confirmBatch('.', batch, { ...provider({ npm }), submitGithub, notes }), /Registry/);
   }
   assert.equal(submissions, 0);
   const subset = publicationMarker({ ...batch, artifacts: artifacts.slice(0, 1) });
   // The remaining archive and the published inventory agree with each other.
   const stale = provider({ github: { body: subset } });
   assert.equal((await publishedPlatform('.', version, stale)).packages, 1);
-  await assert.rejects(confirmBatch('.', batch, { ...stale, submitGithub }), /GitHub inventory differs/);
+  await assert.rejects(confirmBatch('.', batch, { ...stale, submitGithub, notes }), /GitHub inventory differs/);
   const alteredNames = { ...packageIdentity(batch), names: [artifacts[0].name, '@omnitron-dev/other'] };
   const body = '<!-- omnitron-release-v1 ' + Buffer.from(JSON.stringify(alteredNames)).toString('base64url') + ' -->';
-  await assert.rejects(confirmBatch('.', batch, { ...provider({ github: { body } }), submitGithub }), /GitHub inventory differs/);
-  const verified = await confirmBatch('.', batch, { ...provider(), submitGithub });
+  await assert.rejects(confirmBatch('.', batch, { ...provider({ github: { body } }), submitGithub, notes }), /GitHub inventory differs/);
+  await assert.rejects(confirmBatch('.', batch, { ...provider(), submitGithub, notes }), /release notes differ/);
+  const matching = provider({ github: { body: notes.trimEnd().replaceAll('\n', '\r\n') } });
+  const verified = await confirmBatch('.', batch, { ...matching, submitGithub, notes });
   assert.deepEqual(verified.sources, ['registry', 'github']);
   assert.equal(verified.sha256, packageIdentity(batch).sha256);
   const registry = provider();

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Release preparation stops before a version bump when the changelog has no authored entries. GitHub releases link to the exact version heading, and the publisher verifies the published text alongside the package inventory.
+
 ## [0.4.23] - 2026-12-15
 
 ### Added

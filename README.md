@@ -91,7 +91,7 @@ In CI, `pnpm check:reproducibility --out "$out"` retains the matching runtime an
 
 Finish verifies the accepted archive inventory, canonical producer/acceptance receipts and recorded source, recipe, policy and dependency lockfile. It publishes those exact bytes without repeating builds, consumer checks or runtime-tree hashing. The publisher may use a different Node version or environment from the recorded producer. Missing acceptance, failed cleanup or changed evidence prevents publication.
 
-GitHub Release notes come from the matching section of the committed changelog. Preparation writes them to `NOTES.md`, and publication regenerates them from the same commit. A release with no authored entries still lists the package count and links to its source. [Changelog](CHANGELOG.md)
+Add a short description of each user-visible change under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md). The release plan checks this section before a version bump. Xec moves the entries into a dated section with the package versions. Retries use that section from the exact release commit. Preparation writes `NOTES.md`. Publication links directly to the version heading and verifies the text returned by GitHub.
 
 ### Qualify a runtime update
 

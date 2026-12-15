@@ -442,8 +442,13 @@ pnpm exec xec update reconcile ID --superseded-by INSTALLED_COMMIT
 The equivalent CLI command is `omnitron fleet rollout reconcile ID
 --superseded-by INSTALLED_COMMIT`. Supply the 40-character commit serving now.
 The old writer must have stopped. The registered node must show a new owner,
-a distinct artifact and a selection revision beyond both the original switch
-and its possible rollback. Two observations under the same deployment lease
+a distinct artifact and a later selection revision. The original operation can
+select its candidate once and return to its previous artifact once. At exactly
+two advances, Fleet also records the immediate predecessor from the settled
+registry. The two slots must be distinct and both must differ from both artifacts
+of the old operation. Missing or ambiguous history keeps the operation open.
+Beyond two advances, the old operation cannot account for the revision.
+Two observations under the same deployment lease
 must agree on the roles, application inventory and backend admission. A changed
 endpoint, ongoing backup or unhealthy service blocks completion.
 
@@ -787,6 +792,31 @@ to retry pending work. The installation and update plan have their own receipts.
 On a slow external volume each cleanup attempt has the same 30-minute limit
 as dependency installation. An interrupted attempt retains its receipt.
 Retrying checks the recorded device, directory identity and lock again.
+
+Before building a missing local revision, Xec checks available space for
+the current user on the cache volume. For a sparse disk image, also set
+`OMNITRON_DEV_CACHE_BACKING` to a physical directory on the volume holding
+the image. The smaller available value governs admission. On macOS an
+unmounted volume under `/Volumes` stops cache creation.
+
+`xec update local-cleanup --status` reports `space.freeBytes`,
+`space.reserveBytes`, `space.requiredBytes` and `space.sufficient` for a
+new build in an existing cache. A fresh checkout needs 2 GiB of estimated
+working space plus 1 GiB of headroom. The remaining estimates are 1,792 MiB
+at dependency installation, 1 GiB at compilation and 512 MiB at sealing.
+The 1 GiB reserve applies throughout, including publication. Xec samples
+free space every two seconds during installation, compilation and sealing.
+If the reserve runs out, Xec cancels the command and waits for it to settle.
+These checks cannot reserve blocks against other processes.
+
+Only one new build can use a cache at a time. On low space Xec retries
+registered workspace cleanup and measures space again before starting a
+checkout. An active producer, a replaced tree or a linked receipt prevents
+removal of that workspace. Cleanup leaves sealed runtimes, SDK snapshots,
+native archives, shared dependency caches and unregistered paths intact.
+If space is still low, inspect the report and retry after freeing space.
+Reusing a verified runtime and recovering an installed version do not need
+the scratch budget.
 
 If Docker loses the reply to a Console create, the local update observes
 the original request for up to 20 minutes in total, while the old applications

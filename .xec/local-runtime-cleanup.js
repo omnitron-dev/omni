@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { readPrivateRecord, writePrivateRecord } from '../apps/omnitron/src/daemon/execution-journal.ts';
+import { checkCacheVolume, localBuildSpace, requireBuildSpace } from './local-runtime-space.js';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const states = ['building', 'queued', 'removing', 'failed', 'cleaned'];
@@ -29,7 +30,10 @@ async function privateDirectory(directory) {
 }
 
 export async function physicalCache(requested, create = false) {
-  if (create) await fs.mkdir(requested, { recursive: true, mode: 0o700 });
+  if (create) {
+    await checkCacheVolume(requested);
+    await fs.mkdir(requested, { recursive: true, mode: 0o700 });
+  }
   const info = await stat(requested);
   if (!info && !create) return requested;
   if (!info?.isDirectory() || (info.mode & 0o077n) !== 0n || process.getuid && info.uid !== BigInt(process.getuid()))
@@ -41,15 +45,59 @@ async function readJob(queue, id) {
   if (!uuid.test(id)) throw Error('Invalid runtime workspace identity');
   const directory = path.join(queue, id);
   await privateDirectory(directory);
-  const job = await readPrivateRecord(path.join(directory, 'job.json'));
+  const file = path.join(directory, 'job.json');
+  const receipt = await stat(file);
+  if (receipt && receipt.nlink !== 1n) throw Error('Invalid linked workspace receipt: ' + id);
+  const job = await readPrivateRecord(file);
   if (job && (job.protocol !== 1 || job.id !== id || !/^[a-f0-9]{40}$/.test(job.revision) ||
       !/^\d+$/.test(job.device) || !/^\d+$/.test(job.inode) || !states.includes(job.state) ||
       !Number.isSafeInteger(job.attempts) || job.attempts < 0)) throw Error('Invalid runtime workspace receipt: ' + id);
   return job;
 }
 
+const busyLock = error => /^Kernel lock was not acquired \(exit (?:1|75)\):/.test(error.message);
+
+async function ensureCheckoutSpace(base, run, signal, progress) {
+  if ((await localBuildSpace(base)).sufficient) return;
+  progress('Low build space. Retrying registered workspace cleanup in ' + base);
+  const report = await localCleanup(base, { run, signal });
+  if (report.busy) {
+    // The preceding stage may still be retiring a large checkout. Wait for
+    // its lock or enough actual space, without blocking cancellation for 30m.
+    progress('Waiting for the active cleanup worker to free space');
+    const deadline = performance.now() + workspaceOperationMs;
+    while (performance.now() < deadline) {
+      signal.throwIfAborted();
+      if ((await localBuildSpace(base)).sufficient) return;
+      try {
+        await withKernelFileLock(path.join(registry(base), 'cleanup.lock'), async () => {}, 1);
+        break;
+      } catch (error) { if (!busyLock(error)) throw error; }
+    }
+  }
+  requireBuildSpace(base, 'checkout', await localBuildSpace(base));
+}
+
+/** The revision lock cannot protect a shared disk from simultaneous builds of different commits. */
+export async function buildInWorkspace(base, revision, onJob, build, progress, { run, signal = new AbortController().signal } = {}) {
+  let entered = false;
+  try {
+    return await withKernelFileLock(path.join(base, '.runtime-build.lock'), async () => {
+      entered = true;
+      signal.throwIfAborted();
+      await ensureCheckoutSpace(base, run, signal, progress);
+      signal.throwIfAborted();
+      return produce(base, revision, onJob, build, progress);
+    }, 0);
+  } catch (error) {
+    if (!entered && busyLock(error)) throw Error('Another local runtime is building in ' + base +
+      '. Inspect xec update local-cleanup --status and retry after the build finishes.');
+    throw error;
+  }
+}
+
 /** Only the producer holds this job's kernel lock while the checkout can still be written. */
-export async function buildInWorkspace(base, revision, onJob, build, progress) {
+async function produce(base, revision, onJob, build, progress) {
   const queue = registry(base);
   await fs.mkdir(queue, { recursive: true, mode: 0o700 });
   await privateDirectory(queue);
@@ -74,8 +122,6 @@ export async function buildInWorkspace(base, revision, onJob, build, progress) {
   });
 }
 
-const busyLock = error => /^Kernel lock was not acquired \(exit (?:1|75)\):/.test(error.message);
-
 /** Recursive removal is confined to the recorded inode beneath the private job directory. Its receipt survives partial removal. */
 export async function cleanWorkspace(base, id, run = releaseCommand, wait = 0, signal) {
   const queue = registry(base);
@@ -95,9 +141,12 @@ export async function cleanWorkspace(base, id, run = releaseCommand, wait = 0, s
         const info = await stat(tree);
         if (info) {
           if (!info.isDirectory() || String(info.dev) !== job.device || String(info.ino) !== job.inode ||
-              await fs.realpath(tree) !== tree) throw Error('The build workspace was replaced: ' + id);
+              info.dev !== (await privateDirectory(directory)).dev || (info.mode & 0o077n) !== 0n ||
+              (process.getuid && info.uid !== BigInt(process.getuid())) || await fs.realpath(tree) !== tree)
+            throw Error('The build workspace was replaced: ' + id);
           await writePrivateRecord(file, next);
-          await run(directory, '/bin/rm', ['-rf', '--', tree], { timeoutMs: workspaceOperationMs, ...(signal && { signal }) });
+          const boundary = process.platform === 'darwin' ? '-x' : '--one-file-system';
+          await run(directory, '/bin/rm', ['-rf', boundary, '--', tree], { timeoutMs: workspaceOperationMs, ...(signal && { signal }) });
           if (await stat(tree)) throw Error('Build workspace removal is unconfirmed: ' + id);
         }
         next.state = 'cleaned';
@@ -130,7 +179,8 @@ async function inspectJobs(queue) {
 export async function localCleanup(base, { status = false, run = releaseCommand, signal, waitForWorker = 0 } = {}) {
   const queue = registry(base);
   let jobs = await inspectJobs(queue);
-  if (status || !jobs.some(job => job.state !== 'cleaned' && job.state !== 'invalid')) return { cache: base, jobs };
+  if (status) return { cache: base, jobs, space: await stat(base) ? await localBuildSpace(base) : null };
+  if (!jobs.some(job => job.state !== 'cleaned' && job.state !== 'invalid')) return { cache: base, jobs };
   let entered = false;
   try {
     await withKernelFileLock(path.join(queue, 'cleanup.lock'), async () => {

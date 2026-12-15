@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getExecutionSignal } from '@xec-sh/core';
 import { buildInWorkspace, cleanWorkspace, physicalCache, scheduleLocalCleanup, syncDirectory, workspaceLockSeconds, workspaceOperationMs } from './local-runtime-cleanup.js';
+import { localBuildSpace, requireBuildSpace, runBuildPhase } from './local-runtime-space.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
 import { locateQualifiedLocalRuntime } from './qualification.mjs';
 
@@ -60,29 +61,32 @@ export async function withLocalRuntime(root, cache, run, progress, use, { deferC
       const env = { ...process.env, OMNITRON_HOME: path.join(stage, 'home'), TZ: 'UTC',
         PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH,
         TURBO_CACHE_DIR: process.env.TURBO_CACHE_DIR || path.join(base, 'turbo') };
-      const command = (exe, args) => run(source, exe, args, { env, timeoutMs: workspaceOperationMs });
+      const command = (exe, args, execution = signal) => run(source, exe, args, { env, timeoutMs: workspaceOperationMs, signal: execution });
+      const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution => command(exe, args, execution));
       progress('Preparing local runtime ' + revision);
       await command('git', ['init', '--quiet']);
       await command('git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);
       await command('git', ['checkout', '--quiet', '--detach', revision]);
       progress('Installing locked dependencies');
-      await command('pnpm', ['install', '--frozen-lockfile']);
+      await phase('install', 'pnpm', ['install', '--frozen-lockfile']);
       await command(process.execPath, ['--input-type=module', '--eval',
         "import { assertBuildDependencies } from './.xec/release-policy.mjs'; await assertBuildDependencies(process.cwd());"]);
       progress('Building backend, Console and their dependencies');
-      await command('pnpm', ['exec', 'turbo', 'run', 'build',
+      await phase('build', 'pnpm', ['exec', 'turbo', 'run', 'build',
         '--filter=@omnitron-dev/omnitron', '--filter=@omnitron/console']);
       // Turbo can correctly reuse identical output across source commits. Bind both public entry points to this checkout.
       for (const outputDir of ['apps/omnitron/dist', 'apps/omnitron/webapp/dist'])
         await command(process.execPath, ['apps/omnitron/scripts/stamp-build.mjs', outputDir]);
       if ((await command('git', ['status', '--porcelain'])).trim()) throw Error('Local build changed its source checkout');
       progress('Sealing native runtime');
-      await command(process.execPath, ['apps/omnitron/scripts/freeze-backend.mjs', 'apps/omnitron', output]);
+      await phase('seal', process.execPath, ['apps/omnitron/scripts/freeze-backend.mjs', 'apps/omnitron', output]);
       await verify(output);
+      requireBuildSpace(base, 'publish', await localBuildSpace(base, 'publish'));
+      signal.throwIfAborted();
       await fs.rename(output, destination);
       await syncDirectory(base);
       return dist;
-    }, progress);
+    }, progress, { run, signal });
   });
 
   const signal = getExecutionSignal() ?? new AbortController().signal;

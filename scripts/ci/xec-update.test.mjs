@@ -362,9 +362,10 @@ test('local sync consumes the completed native release build without another bui
 async function finalizationFixture(t, hooks = {}) {
   const cache = await fs.mkdtemp(path.join(os.tmpdir(), 'xec-runtime-finalization-'));
   t.after(() => fs.rm(cache, { recursive: true, force: true }));
-  const commit = 'd'.repeat(40);
+  const commit = hooks.commit ?? 'd'.repeat(40);
   const run = async (root, executable, args, options) => {
     if (executable === '/bin/rm') {
+      assert.deepEqual(args.slice(0, -1), ['-rf', process.platform === 'darwin' ? '-x' : '--one-file-system', '--']);
       await hooks.cleanup?.(options, args.at(-1));
       await fs.rm(args.at(-1), { recursive: true, force: true });
       return '';
@@ -375,7 +376,7 @@ async function finalizationFixture(t, hooks = {}) {
     }
     if (args[0] === 'rev-parse') return commit;
     if (args[0] === 'status') return '';
-    if (executable === 'pnpm' && args[0] === 'install') await hooks.build?.();
+    if (executable === 'pnpm' && args[0] === 'install') await hooks.build?.(options);
     if (executable === process.execPath && args[0] === '--input-type=module' && args[2]?.includes('assertStandaloneNodeConfiguration')) {
       await hooks.producer?.();
     }
@@ -411,6 +412,178 @@ const pending = cache => localCleanup(cache, { status: true });
 const defer = { deferCleanup: true, schedule: async () => {} };
 const fixtureOptions = fixture => ({ root: process.cwd(), run: fixture.run, scheduleCleanup: defer.schedule });
 const cleanupOptions = { ...finalizationOptions, timeout: 30_000 };
+
+const GiB = 1024 ** 3;
+function simulateSpace(t, bytes) {
+  t.mock.method(fs, 'statfs', async (directory, options) => {
+    assert.equal(options.bigint, true);
+    return { blocks: 16n * BigInt(GiB), bsize: 1n, bavail: BigInt(bytes(directory)) };
+  });
+}
+
+test('low space retries only registered scratch and admits the next commit after remeasuring actual free space', cleanupOptions, async t => {
+  const prior = await finalizationFixture(t);
+  const stage = ['local-stage', '--cache-dir', prior.cache];
+  await runUpdate(stage, fixtureOptions(prior));
+  const legacy = path.join(prior.cache, '.build-unregistered');
+  await fs.mkdir(legacy);
+  let free = 3 * GiB - 1;
+  const actions = [];
+  simulateSpace(t, () => free);
+  const next = await finalizationFixture(t, {
+    commit: 'e'.repeat(40),
+    cleanup: () => { actions.push('clean'); free++; },
+    build: () => actions.push('build'),
+  });
+  const status = await runUpdate(['local-cleanup', '--cache-dir', prior.cache, '--status'], fixtureOptions(next));
+  assert.deepEqual(status.space, { cacheFreeBytes: free, freeBytes: free, reserveBytes: GiB, requiredBytes: 3 * GiB, sufficient: false });
+  assert.equal(status.jobs[0].state, 'queued');
+  assert.deepEqual(actions, []);
+  await runUpdate(stage, fixtureOptions(next));
+  assert.deepEqual(actions, ['clean', 'build']);
+  assert.equal((await pending(prior.cache)).jobs.find(job => job.id === status.jobs[0].id).state, 'cleaned');
+  await verifyRuntimeArtifact(prior.directory);
+  assert((await fs.stat(legacy)).isDirectory());
+});
+
+test('a successful cleanup with no reclaimed blocks cannot authorize another install, but verified cache hits remain usable', cleanupOptions, async t => {
+  const prior = await finalizationFixture(t);
+  const stage = ['local-stage', '--cache-dir', prior.cache];
+  await runUpdate(stage, fixtureOptions(prior));
+  simulateSpace(t, () => GiB);
+  const next = await finalizationFixture(t, { commit: 'e'.repeat(40), build: () => assert.fail('installed under pressure') });
+  await assert.rejects(runUpdate(stage, fixtureOptions(next)), /Insufficient space.*checkout.*1024 MiB available.*3072 MiB required/);
+  assert.deepEqual((await pending(prior.cache)).jobs.map(job => job.state), ['cleaned']);
+  assert.deepEqual((await runUpdate(stage, fixtureOptions(prior))).command, ['backend', 'install', prior.directory]);
+});
+
+test('a new checkout can wait for an active cleanup without deleting the same tree twice', cleanupOptions, async t => {
+  let free = 4 * GiB;
+  simulateSpace(t, () => free);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let attempts = 0;
+  const first = await finalizationFixture(t, { cleanup: async () => {
+    attempts++;
+    entered.resolve();
+    await release.promise;
+    free = 4 * GiB;
+  } });
+  const next = await finalizationFixture(t, {
+    commit: 'e'.repeat(40),
+    build: () => assert.equal(free, 4 * GiB),
+    cleanup: () => assert.fail('duplicate removal'),
+  });
+  const stage = ['local-stage', '--cache-dir', first.cache];
+  await runUpdate(stage, fixtureOptions(first));
+  const { jobs: [previous] } = await pending(first.cache);
+  free = GiB;
+  const worker = localCleanup(first.cache, { run: first.run });
+  await entered.promise;
+  await runUpdate(stage, { ...fixtureOptions(next), progress: text => {
+    if (text.includes('Waiting for the active cleanup')) release.resolve();
+  } });
+  assert.equal((await worker).jobs.find(job => job.id === previous.id).state, 'cleaned');
+  assert.equal((await pending(first.cache)).jobs.find(job => job.id !== previous.id).state, 'queued');
+  assert.equal(attempts, 1);
+});
+
+test('only one new commit can spend the free space and the active workspace remains locked', cleanupOptions, async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const first = await finalizationFixture(t, { build: async () => { entered.resolve(); await release.promise; } });
+  const second = await finalizationFixture(t, { commit: 'e'.repeat(40), build: () => assert.fail('second install started') });
+  const stage = ['local-stage', '--cache-dir', first.cache];
+  const started = runUpdate(stage, fixtureOptions(first));
+  await entered.promise;
+  try {
+    await assert.rejects(runUpdate(stage, fixtureOptions(second)), /Another local runtime is building/);
+    assert.deepEqual((await pending(first.cache)).jobs.map(job => job.state), ['building']);
+  } finally { release.resolve(); }
+  await started;
+  await runUpdate(stage, fixtureOptions(first));
+});
+
+test('a long installation stops on reserve exhaustion and never publishes or installs its incomplete runtime', cleanupOptions, async t => {
+  let free = 4 * GiB, settled = false;
+  simulateSpace(t, () => free);
+  const fixture = await finalizationFixture(t, {
+    build: async ({ signal }) => {
+      free = GiB - 1;
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      settled = true;
+    },
+    native: () => assert.fail('attempted to install a cancelled build'),
+  });
+  await assert.rejects(runUpdate(['local-stage', '--cache-dir', fixture.cache], fixtureOptions(fixture)), /Insufficient space.*install/);
+  assert.equal(settled, true);
+  assert.deepEqual((await pending(fixture.cache)).jobs.map(job => job.state), ['queued']);
+  await assert.rejects(fs.stat(fixture.directory), { code: 'ENOENT' });
+});
+
+test('a smaller backing filesystem can refuse the build without touching a checkout', cleanupOptions, async t => {
+  const fixture = await finalizationFixture(t, { build: () => assert.fail('build on a full backing disk') });
+  const backing = await fs.realpath(os.tmpdir());
+  const saved = process.env.OMNITRON_DEV_CACHE_BACKING;
+  process.env.OMNITRON_DEV_CACHE_BACKING = backing;
+  t.after(() => {
+    if (saved === undefined) delete process.env.OMNITRON_DEV_CACHE_BACKING;
+    else process.env.OMNITRON_DEV_CACHE_BACKING = saved;
+  });
+  simulateSpace(t, directory => directory === backing ? 2 * GiB : 8 * GiB);
+  await assert.rejects(runUpdate(['local-stage', '--cache-dir', fixture.cache], fixtureOptions(fixture)),
+    error => error.message.includes('on ' + backing) && error.message.includes('2048 MiB available'));
+  const status = await pending(fixture.cache);
+  assert.equal(status.space.cacheFreeBytes, 8 * GiB);
+  assert.equal(status.space.backingFreeBytes, 2 * GiB);
+  assert.deepEqual(status.jobs, []);
+});
+
+test('pressure cleanup leaves a linked receipt, a non-private tree and unrelated cache contents intact', cleanupOptions, async t => {
+  const first = await finalizationFixture(t);
+  const stage = ['local-stage', '--cache-dir', first.cache];
+  await runUpdate(stage, fixtureOptions(first));
+  const { jobs: [job] } = await pending(first.cache);
+  const root = path.join(first.cache, '.runtime-workspaces', job.id);
+  const file = path.join(root, 'job.json'), tree = path.join(root, 'tree');
+  const linked = path.join(first.cache, 'preserve.json');
+  await fs.link(file, linked);
+  const next = await finalizationFixture(t, {
+    commit: 'e'.repeat(40),
+    cleanup: () => assert.fail('unsafe cleanup requested'),
+    build: () => assert.fail('unsafe admission'),
+  });
+  simulateSpace(t, () => GiB);
+  await assert.rejects(runUpdate(stage, fixtureOptions(next)), /Insufficient space/);
+  assert.equal((await pending(first.cache)).jobs[0].state, 'invalid');
+  assert.deepEqual(JSON.parse(await fs.readFile(linked, 'utf8')), job);
+  await fs.unlink(linked);
+  await fs.chmod(tree, 0o755);
+  await assert.rejects(runUpdate(stage, fixtureOptions(next)), /Insufficient space/);
+  assert.match((await pending(first.cache)).jobs[0].error, /replaced/);
+  assert((await fs.stat(tree)).isDirectory());
+  await verifyRuntimeArtifact(first.directory);
+});
+
+test('space lost between short commands blocks sealing and publication before native delivery', cleanupOptions, async t => {
+  let free = 4 * GiB;
+  simulateSpace(t, () => free);
+  for (const phase of ['seal', 'publish']) {
+    free = 4 * GiB;
+    const fixture = await finalizationFixture(t, { native: () => assert.fail('unsafe native delivery') });
+    const options = fixtureOptions(fixture);
+    const sealed = [];
+    options.run = async (cwd, executable, args, execution) => {
+      const output = await fixture.run(cwd, executable, args, execution);
+      if (phase === 'seal' && executable === 'pnpm' && args.includes('turbo')) free = GiB;
+      if (args[0]?.endsWith('/freeze-backend.mjs')) { sealed.push(phase); free = GiB - 1; }
+      return output;
+    };
+    await assert.rejects(runUpdate(['local-stage', '--cache-dir', fixture.cache], options), new RegExp('Insufficient space.*' + phase));
+    assert.deepEqual(sealed, phase === 'seal' ? [] : ['publish']);
+    await assert.rejects(fs.stat(fixture.directory), { code: 'ENOENT' });
+  }
+});
 
 test('public stage and sync deliver the verified bytes and release the revision lock while recursive removal is blocked', cleanupOptions, async t => {
   let builds = 0, installations = 0;

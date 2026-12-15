@@ -113,7 +113,8 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
     return this.releases.build(data.buildId);
   }
 
-  private async resolveBuild<T extends PreviewRequest>(data: T): Promise<T> {
+  private async resolveBuild<T extends PreviewRequest>(data: T) {
+    let baseRelease: import('../shared/dto/project.js').SelectedRelease | undefined;
     if (!data?.project || typeof data.project !== 'string') throw new Error('A build needs a project name');
     if (data.forStack !== undefined && (typeof data.forStack !== 'string' || !data.forStack.trim()))
       throw Error('Expected a stack name');
@@ -122,22 +123,31 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
       const target = await this.projects.resolveProjectStack({ project: data.project, stack: data.forStack }, { readOnly: true });
       data = { ...data, project: target.project, forStack: target.stack };
       if (data.tests === 'affected' && data.testBase === undefined) {
-        const selected = this.projects.getStack(target.project, target.stack).selectedRelease;
+        const projects = this.projects;
+        const stack = projects.getStack(target.project, target.stack);
+        const selected = stack.selectedRelease;
         const root = this.projects.projectConfigurations(target.project)?.find(entry => entry.name === target.project)?.path;
-        data = { ...data, testBase: await selectedTestBase(selected, id => this.releases.testBaseline(id), root) };
+        data = { ...data, testBase: await selectedTestBase(selected, id => {
+          const local = this.releases.testBaseline(id);
+          if (selected && stack.type === 'remote' && (!local.manifest || local.manifestSha256 !== selected.manifestSha256))
+            return projects.remoteTestBaseline(target.project, target.stack, selected);
+          return local;
+        }, root) };
+        if (selected) baseRelease = { id: selected.id, manifestSha256: selected.manifestSha256 };
       }
     }
-    return data;
+    return { data, baseRelease };
   }
 
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async previewTests(input: PreviewRequest) {
     if (!input || Object.keys(input).some(key => !['project', 'forStack', 'projectCommit', 'tests', 'testBase'].includes(key)))
       throw Error('A test preview accepts only project, stack, project revision and test selection');
-    const data = await this.resolveBuild(input);
+    const { data, baseRelease } = await this.resolveBuild(input);
     const registration = this.projects?.projectConfigurations(data.project)?.find(entry => entry.name === data.project);
     if (!registration) throw Error('No registered checkout for the test preview');
-    return previewReleaseTests(registration.path, data);
+    const preview = await previewReleaseTests(registration.path, data);
+    return baseRelease ? { ...preview, baseRelease } : preview;
   }
 
   /**
@@ -150,7 +160,7 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
    */
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async build(data: Parameters<IOmnitronReleaseService['build']>[0]): Promise<BuildRecord> {
-    data = await this.resolveBuild(data);
+    data = (await this.resolveBuild(data)).data;
     const { currentActor } = await import('./audit.service.js');
     // An operator may build registered project code. Source and environment
     // overrides can admit arbitrary code as the daemon's OS user.

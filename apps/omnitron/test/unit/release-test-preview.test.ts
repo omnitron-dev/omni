@@ -1,3 +1,5 @@
+import 'reflect-metadata';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +8,9 @@ import { expect, it } from 'vitest';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
 import { previewReleaseTests } from '../../src/release/test-preview.js';
 import { selectedTestBase } from '../../src/release/test-selection.js';
+import { ReleaseRpcService } from '../../src/services/release.rpc-service.js';
+import { ProjectService } from '../../src/services/project.service.js';
+import { remoteReleaseSourceKey } from '../../src/release/remote-source.js';
 
 it('previews the committed workspace without loading code, installing, or deepening a shallow checkout', async () => {
   const root = await mkdtemp(join(tmpdir(), 'preview-'));
@@ -48,6 +53,48 @@ it('previews the committed workspace without loading code, installing, or deepen
     const full = await previewReleaseTests(app, options);
     expect(full).toEqual({ projectCommit: head, shallow: false, workspace: 'workspace', stackPolicy: 'declared',
       testPlan: { mode: 'affected', base, changedPackages: ['apps/web'], selected: ['build', 'web', 'api'], omitted: ['storage'] } });
+
+    // The retained release may never have existed in the default controller store.
+    const id = 'previous-deadbeef', storeRoot = join(root, 'external');
+    const raw = JSON.stringify({ id, project: { repo: 'https://example.invalid/site.git', commit: base, ...registered },
+      omni: { repo: 'https://example.invalid/platform.git', commit: 'b'.repeat(40) },
+      builtWith: { omnitron: 'fixture', packages: [] }, gates: [{ name: 'build', status: 'passed' }], artifacts: [] });
+    const manifestSha256 = createHash('sha256').update(raw).digest('hex');
+    const selectedRelease = { id, manifestSha256 }, selected = { release: id, manifestSha256, nodeId: 'node', pin: 'pin', prepared: '1'.repeat(64) };
+    const saved = { release: id, registration: 'registration', recipient: selected.pin, input: { storeRoot, nodeId: 'node', manifestSha256 } };
+    const scope = { project: 'site', stack: 'stage' };
+    const projects = Object.assign(Object.create(ProjectService.prototype), {
+      resolveProjectStack: async () => scope,
+      getStack: () => ({ selectedRelease, type: 'remote' }),
+      projectConfigurations: () => [{ name: scope.project, path: app }],
+      placement: () => ({ registration: 'registration', selected }),
+      daemonStateStore: { kvGetSync: (key: string) => key === remoteReleaseSourceKey('site', 'stage', selected.prepared) ? saved : null },
+    });
+    let shadow = false;
+    const rpc = new ReleaseRpcService({ testBaseline: () => shadow
+      ? { id, manifest: { id, project: { commit: head, ...registered } }, manifestSha256: '0'.repeat(64) }
+      : { id, manifest: null, manifestSha256: null } } as never, undefined, projects);
+    const implicit = { project: scope.project, forStack: scope.stack, tests: 'affected' as const };
+    const file = join(storeRoot, id, 'manifest.json');
+    await mkdir(join(storeRoot, id), { recursive: true });
+    await writeFile(file, raw);
+    await expect(rpc.previewTests(implicit)).resolves.toEqual({ ...full, baseRelease: selectedRelease });
+    shadow = true;
+    await expect(rpc.previewTests(implicit)).resolves.toEqual({ ...full, baseRelease: selectedRelease });
+    selected.manifestSha256 = '5'.repeat(64);
+    await expect(rpc.previewTests(implicit)).rejects.toThrow(/selection changed/);
+    selected.manifestSha256 = manifestSha256;
+    for (const field of ['registration', 'recipient', 'release'] as const) {
+      const was = saved[field];
+      saved[field] = 'other';
+      await expect(rpc.previewTests(implicit)).rejects.toThrow(/source|selection/);
+      saved[field] = was;
+    }
+    await writeFile(file, raw.replace(base, head));
+    await expect(rpc.previewTests(implicit)).rejects.toThrow(/test-base/);
+    await rm(file);
+    await expect(rpc.previewTests(implicit)).rejects.toThrow(/test-base/);
+    await expect(rpc.previewTests({ ...implicit, testBase: base })).resolves.toEqual(full);
     expect(await previewReleaseTests(app, { tests: 'none', projectCommit: base, forStack: 'stage' }))
       .toMatchObject({ projectCommit: base, testPlan: { selected: ['build', 'api'], omitted: ['web', 'storage'] } });
     expect(await previewReleaseTests(app)).toMatchObject({ stackPolicy: 'unscoped', testPlan: { mode: 'all', omitted: [] } });

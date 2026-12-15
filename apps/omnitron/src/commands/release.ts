@@ -203,7 +203,7 @@ export async function releaseStatusCommand(project: string, options: { inspectIn
 // build
 // ---------------------------------------------------------------------------
 
-type TestOptions = Pick<ReleaseBuildOptions, 'tests' | 'testBase' | 'skipGates'>;
+type TestOptions = Pick<ReleaseBuildOptions, 'tests' | 'testBase' | 'skipGates' | 'projectCommit'>;
 
 async function localBuildTarget(project: string, stack?: string) {
   const { ProjectRegistry } = await import('../project/registry.js');
@@ -224,8 +224,26 @@ export async function pinnedBuildTests(project: string, stack: string | undefine
   const client = createDaemonClient();
   try {
     const projects = await client.service<IProjectRpcService>('OmnitronProject');
-    const selection = (await projects.getStack({ project, stack })).selectedRelease;
+    const info = await projects.getStack({ project, stack });
+    const selection = info.selectedRelease;
     const service = await client.service<IOmnitronReleaseService>('OmnitronRelease');
+    // A prepared remote deployment may retain its only manifest in another store.
+    // The controller can open that exact receipt without disclosing its path.
+    if (info.type === 'remote' && selection && (await service.preflight()).testPreview === 1) {
+      const preview = await service.previewTests({ project, forStack: stack, tests: 'affected',
+        ...(options.projectCommit && { projectCommit: options.projectCommit }) });
+      if (preview.baseRelease !== undefined) {
+        const base = preview.testPlan?.base;
+        if (preview.baseRelease?.id !== selection.id || preview.baseRelease.manifestSha256 !== selection.manifestSha256 ||
+            typeof selection.manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(selection.manifestSha256) ||
+            typeof preview.projectCommit !== 'string' || !/^[a-f0-9]{40}$/.test(preview.projectCommit) || preview.testPlan?.mode !== 'affected' ||
+            typeof base !== 'string' || !/^[a-f0-9]{40}$/.test(base) ||
+            (options.projectCommit !== undefined && options.projectCommit !== preview.projectCommit))
+          throw Error('The controller preview does not match the selected release. Retry or use --test-base with a verified full Git commit');
+        return { tests: 'affected' as const, testBase: base };
+      }
+      // Controllers predating the selection receipt can still verify a local manifest below.
+    }
     const testBase = await selectedTestBase(selection, id => service.get({ id }), (await localBuildTarget(project, stack)).path);
     return { tests: 'affected' as const, testBase };
   } finally { await client.disconnect(); }

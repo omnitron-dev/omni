@@ -5,7 +5,7 @@ import { assertPreparationReceipt, preparationFromRun } from '../../src/shared/r
 import { buildJournalReceipt, deploymentBuildDefinition, deploymentBuildInput, readActivity } from '../../src/services/deployment-build-pipeline.js';
 
 const mock = vi.hoisted(() => ({
-  build: vi.fn(), getStack: vi.fn(), get: vi.fn(), preflight: vi.fn(), disconnect: vi.fn(), error: vi.fn(),
+  build: vi.fn(), getStack: vi.fn(), get: vi.fn(), preflight: vi.fn(), previewTests: vi.fn(), disconnect: vi.fn(), error: vi.fn(),
 }));
 vi.mock('../../src/daemon/daemon-client.js', () => ({
   createDaemonClient: () => ({ service: async () => mock, disconnect: mock.disconnect }),
@@ -79,6 +79,32 @@ describe('release test selection at the CLI boundary', () => {
     expect(mock.error).toHaveBeenCalledWith(expect.stringContaining('cannot select tests'));
     expect(mock.build).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(1);
+  });
+
+  it('pins the remote comparison to the controller preview and refuses a changed selection', async () => {
+    mock.getStack.mockResolvedValue({ type: 'remote', selectedRelease: selection });
+    mock.preflight.mockResolvedValue({ testPreview: 1 });
+    const request = { tests: 'affected' as const, projectCommit: scope.projectCommit };
+    const preview = { baseRelease: selection, testPlan: { mode: 'affected', base: testBase }, projectCommit: scope.projectCommit };
+    mock.previewTests.mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ ...preview, baseRelease: { ...selection, manifestSha256: '0'.repeat(64) } })
+      .mockResolvedValueOnce({ ...preview, projectCommit: '0'.repeat(40) })
+      .mockResolvedValueOnce({ ...preview, testPlan: { mode: 'affected', base: 'abbrev' } });
+    const resolve = () => pinnedBuildTests(scope.project, scope.stack, request);
+    await expect(resolve()).resolves.toEqual({ tests: 'affected', testBase });
+    expect(mock.previewTests).toHaveBeenCalledWith({ project: scope.project, forStack: scope.stack, ...request });
+    for (let attempt = 0; attempt < 3; attempt++) await expect(resolve()).rejects.toThrow(/test-base/);
+    expect(mock.get).not.toHaveBeenCalled();
+    expect(mock.build).not.toHaveBeenCalled();
+  });
+
+  it('checks a local manifest instead of trusting a legacy preview with no selection receipt', async () => {
+    mock.getStack.mockResolvedValue({ type: 'remote', selectedRelease: selection });
+    mock.preflight.mockResolvedValue({ testPreview: 1 });
+    mock.previewTests.mockResolvedValue({ testPlan: { mode: 'affected', base: '0'.repeat(40) } });
+    mock.get.mockResolvedValue({ ...selection, manifest: { id: selection.id, project: { commit: testBase } } });
+    await expect(pinnedBuildTests(scope.project, scope.stack, { tests: 'affected' })).resolves.toEqual({ tests: 'affected', testBase });
+    expect(mock.get).toHaveBeenCalledWith({ id: selection.id });
   });
 
   it('keeps the original default request and forwards the explicit choice when supported', async () => {

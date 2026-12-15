@@ -69,6 +69,7 @@ import type { PipelineService } from './pipeline.service.js';
 import { loadIssuedRecoverySources, recoveryQualificationInputs } from '../project/recovery-sources.js';
 import { defineEcosystem } from '../config/define-ecosystem.js';
 import { readCapturedSourceSync } from '../release/source-data.js';
+import { readReleaseManifestRecord } from '../release/store.js';
 
 import { configurationInfo, publicStackName, validateConfigurationNames, type ConfigurationImport, type RuntimeStackScope } from '../project/configuration-catalog.js';
 import { nodePlacement, observeStack } from '../project/stack-observation.js';
@@ -3416,12 +3417,29 @@ export class ProjectService extends EventEmitter {
       ...(retryOnDisconnect ? [{ retryOnDisconnect: true }] : []));
   }
 
-  private placementConfiguration(project: string, stack: string, placement: RemotePlacement): IEcosystemConfig | undefined {
+  private placementSourceRecord(project: string, stack: string, placement: RemotePlacement) {
     const selected = placement.selected;
-    if (!selected) return undefined;
+    if (!selected) throw Error('No active remote release selection');
     const saved = this.daemonStateStore.kvGetSync<PreparedRemoteSourceRecord>(remoteReleaseSourceKey(project, stack, selected.prepared), { strict: true });
     if (!saved || saved.release !== selected.release || saved.registration !== placement.registration || saved.recipient !== selected.pin ||
         saved.input.nodeId !== selected.nodeId || saved.input.manifestSha256 !== selected.manifestSha256) throw Error('Active remote release source is missing or has changed');
+    return saved;
+  }
+
+  /** Read only the selected preparation's bounded manifest. No inspection, remote calls or filesystem search. */
+  remoteTestBaseline(project: string, stack: string, expected: import('../shared/dto/project.js').SelectedRelease) {
+    const placement = this.placement(project, stack);
+    if (!placement?.selected || placement.selected.release !== expected.id || placement.selected.manifestSha256 !== expected.manifestSha256)
+      throw Error('Remote selection changed. Retry the preview or use --test-base with a verified full Git commit');
+    const saved = this.placementSourceRecord(project, stack, placement);
+    const { manifest, sha256 } = readReleaseManifestRecord(expected.id, saved.input.storeRoot);
+    return { id: expected.id, manifest, manifestSha256: sha256 };
+  }
+
+  private placementConfiguration(project: string, stack: string, placement: RemotePlacement): IEcosystemConfig | undefined {
+    const selected = placement.selected;
+    if (!selected) return undefined;
+    const saved = this.placementSourceRecord(project, stack, placement);
     const key = selected.prepared;
     const prior = this.placementConfigurations?.get(key);
     if (prior) return prior;

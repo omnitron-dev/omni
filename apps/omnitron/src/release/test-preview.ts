@@ -10,6 +10,8 @@ type PreviewOptions = Pick<BuildRequest, 'tests' | 'testBase' | 'projectCommit' 
 
 /** A local estimate, never admission evidence. The real build resolves the executable ecosystem again. */
 export interface ReleaseTestPreview {
+  /** Exact selection used for an implicit comparison. Never exposes controller paths. */
+  baseRelease?: import('../shared/dto/project.js').SelectedRelease;
   projectCommit: string;
   shallow: boolean;
   workspace: string;

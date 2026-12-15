@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/access",
-  "version": "0.4.22",
+  "version": "0.4.23",
   "description": "Dependency-free role hierarchies and permission policies for browsers and servers",
   "type": "module",
   "license": "MIT",

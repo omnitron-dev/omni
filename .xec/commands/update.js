@@ -18,6 +18,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
 import { baselineInput } from '../native-baseline.js';
 import { localAuto } from '../local-auto.js';
+import { controllerEnvironment } from '../controller-cli.js';
 
 export function receiverQualification(status, baseline, release) {
   const { node, previous, commit, runId, runtime } = baseline;
@@ -94,6 +95,7 @@ async function runUpdate(operation, target, values, options) {
     const observe = operation === 'local-sync' && argv[2] !== 'status';
     const executeCommand = observe ? withRuntimeUpdateProgress(run, progress) : run;
     try { response = await executeCommand(root, executable, [...prefix, '--json', ...argv], {
+      ...(executable === 'omnitron' && { env: controllerEnvironment() }),
       timeoutMs: observe ? 60 * 60_000 : 30 * 60_000, ...(signal && { signal }),
     }); }
     catch (error) {

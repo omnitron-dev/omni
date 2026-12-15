@@ -1,11 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { controllerEnvironment } from '../../.xec/controller-cli.js';
 import { acceptedDevelopment, automaticReview, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
 
 const old = 'a'.repeat(40), revision = 'b'.repeat(40);
 const id = letter => letter.repeat(64);
 const digest = plan => createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+test('operator commands skip workspace shims while preserving user search order and build environment', () => {
+  const workspace = path.resolve('node_modules/.bin'), parent = path.resolve('../node_modules/.bin/');
+  const installed = path.resolve('/operator/bin'), other = path.resolve('/system/bin');
+  const before = process.env.PATH;
+  assert.deepEqual(controllerEnvironment([workspace, parent, '', '.', installed, workspace, installed, other].join(path.delimiter)),
+    { PATH: [installed, other].join(path.delimiter) });
+  assert.throws(() => controllerEnvironment([workspace, '..', ''].join(path.delimiter)), /installed Omnitron/);
+  assert.equal(process.env.PATH, before);
+});
 const fixture = () => {
   const plan = { protocol: 1, target: { commit: old, artifact: id('1') }, before: { scope: 'user' },
     instance: '/dev-instance', consolePublication: { address: '127.0.0.1', port: 9999, containerId: id('4') },

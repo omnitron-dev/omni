@@ -1,4 +1,5 @@
 import semver from 'semver';
+import { controllerEnvironment } from './controller-cli.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +17,7 @@ export async function controllerSession(root, target, role, run = releaseCommand
   if (target !== projectRegistry || !['reader', 'publisher'].includes(role) || process.env.GITHUB_ACTIONS === 'true')
     throw Error('Controller accounts require the managed private registry outside Actions');
   const name = 'OMNITRON_REGISTRY_' + role.toUpperCase();
-  const password = await run(root, 'omnitron', ['secret', 'get', name], { timeoutMs: 120000 })
+  const password = await run(root, 'omnitron', ['secret', 'get', name], { timeoutMs: 120000, env: controllerEnvironment() })
     .catch(() => { throw Error('Controller could not supply the registry ' + role); });
   if (!password || /[\r\n]/.test(password)) throw Error('Missing controller registry account');
   const token = await registryLogin(role, password);

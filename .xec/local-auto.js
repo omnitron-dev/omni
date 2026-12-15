@@ -5,6 +5,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { physicalCache } from './local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
 import { saveEvidence } from './evidence.js';
+import { controllerEnvironment } from './controller-cli.js';
 import { readCommandResult } from '../apps/omnitron/src/shared/command-result.ts';
 import path from 'node:path';
 
@@ -150,7 +151,7 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
   const base = await physicalCache(developmentCacheDirectory(process.env.OMNITRON_DEV_CACHE), true);
   const file = path.join(base, 'last-local-auto.json');
   const verify = async (receipt, fresh) => {
-    const status = await run(root, 'omnitron', ['--json', 'status'], { timeoutMs: 30_000 });
+    const status = await run(root, 'omnitron', ['--json', 'status'], { timeoutMs: 30_000, env: controllerEnvironment() });
     return verifyDevelopment(receipt, readCommandResult(status, 'status', 0), async url => {
       const reply = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'error', cache: 'no-store' });
       if (!reply.ok) throw Error('Console build check returned HTTP ' + reply.status);

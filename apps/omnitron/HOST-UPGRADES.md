@@ -674,6 +674,9 @@ check after activation also matches the exact accepted generations. A later
 check permits generation changes from the source watchers. If verification
 fails, inspect the live status and receipt before taking any recovery action.
 An HTTP failure after acceptance does not authorize a second restart.
+Keep the installed `omnitron` launcher on your normal shell PATH. For
+controller operations, Xec skips the package manager's `node_modules` shims.
+The workspace environment remains available to compilers and tests.
 
 For a local working tree, an earlier Redis preset may have inherited the
 two-minute infrastructure wait. The current preset waits up to 30 minutes for

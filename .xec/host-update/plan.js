@@ -7,6 +7,7 @@ import { releaseCommand, releaseTag } from '@xec-sh/ops/release';
 import { readCommandResult } from '../../apps/omnitron/src/shared/command-result.ts';
 import { receiverQualification } from '../commands/update.js';
 import { saveEvidence } from '../evidence.js';
+import { controllerEnvironment } from '../controller-cli.js';
 import { githubQualification } from '../github-qualification.mjs';
 import { retainNativeRuntime } from '../native-delivery.mjs';
 import policy from '../release-policy.mjs';
@@ -79,7 +80,7 @@ export async function hostPlan(version, values, options = {}) {
   const saved = check && await evidence(receipt(check));
   if (check && planDigest(saved) !== check) throw Error('Saved host plan digest differs');
   const call = async args => readCommandResult(await run(root, 'omnitron', ['--json', ...args],
-    { signal, timeoutMs: 60_000 }), args.join(' '));
+    { signal, timeoutMs: 60_000, env: controllerEnvironment() }), args.join(' '));
   const observe = async () => {
     const stage = await call(['fleet', 'rollout', 'status', rollout]);
     const status = await call(['remote', 'status', node]);

@@ -155,6 +155,25 @@ The admission pins the workflow and registered node, including its host key.
 A changed registration requires a fresh review. A lost reply never authorizes
 a second start. Check the original run before initiating another deployment.
 
+In Console, administrators can use **Review deployment** in **Pipelines →
+Automations**. **Projects → Deployments** also offers the action for a single
+registered workflow that matches the exact runtime project, stack and node.
+Review saves a request. **Deploy** follows that run and its logs across reloads.
+Open **Pipelines → Runs** to inspect or cancel an outstanding review.
+
+For a successful issuer build with captured declarations, prepare its controller
+source and verify the return plan in one call. This writes a preparation
+receipt while the applications keep serving. Pass `--file-transfer` only when
+linking an existing completed Files transfer.
+
+```sh
+omnitron --json deploy acme --stack prod --prepare --build-run "$build_run" \
+  --source "$clean_source" --release-root "$store"
+```
+
+Use the returned `release` and `review` to approve the exact replacement.
+If preparation returns an error, inspect recorded attempts before retrying.
+
 For a native immutable replacement, use the release ID. Preview the stop
 scope, return release and migration evidence. Execution uses the exact
 deployment digest and waits for stable health and matching launch receipts.

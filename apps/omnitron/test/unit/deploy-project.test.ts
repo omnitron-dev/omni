@@ -4,14 +4,18 @@ import { resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
 import { deployProjectCommand } from '../../src/commands/deploy-project.js';
 
 const { service, native } = vi.hoisted(() => ({
-  service: { listPipelines: vi.fn(), getPipeline: vi.fn(), prepareRun: vi.fn(), startRun: vi.fn(), getRunStatus: vi.fn() },
+  service: { listPipelines: vi.fn(), getPipeline: vi.fn(), prepareRun: vi.fn(), startRun: vi.fn(), getRunStatus: vi.fn(),
+    prepareRemoteReleaseSource: vi.fn(), checkRelease: vi.fn() },
   native: vi.fn(),
 }));
 vi.mock('../../src/daemon/daemon-client.js', () => ({
+  LONG_REQUEST_TIMEOUT: 600_000,
   createDaemonClient: () => ({ service: async () => service, disconnect: async () => {} }),
   isRequestTimeout: (error: unknown) => (error as Error).message === 'timeout',
 }));
-vi.mock('../../src/commands/stack.js', () => ({ stackStartCommand: native }));
+vi.mock('../../src/commands/stack.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/commands/stack.js')>(), stackStartCommand: native,
+}));
 
 const scope = { project: 'shop', stack: 'live', nodeId: randomUUID() };
 const deployment = { ...scope, operator: 'f'.repeat(40), revision: 'a'.repeat(40), artifact: 'b'.repeat(64) };
@@ -101,11 +105,36 @@ it('rejects a success for another artifact even when the run ID is unchanged', a
 });
 it('keeps native admission, return selection and stable-generation checks on the existing path', async () => {
   const request = { stack: 'prod', release: 'candidate', recoveryRelease: 'return', recoveryRun: runId, recoveryProbe: 'd'.repeat(40) };
-  await deployProjectCommand('shop', request);
+  await deployProjectCommand('shop', { ...request, dryRun: true });
   expect(native).toHaveBeenCalledWith('shop', 'prod', expect.objectContaining({ dryRun: true, release: 'candidate' }));
   await deployProjectCommand('shop', { ...request, review: item.revision });
   expect(native).toHaveBeenCalledWith('shop', 'prod', expect.objectContaining({
     deploymentReview: item.revision, waitHealthy: '120', recoveryRun: runId, recoveryRelease: 'return', recoveryProbe: request.recoveryProbe,
   }));
   expect(service.listPipelines).not.toHaveBeenCalled();
+});
+
+it('does not treat a preview as a successful noninteractive deploy', async () => {
+  expect(await attempt({ stack: scope.stack })).toMatchObject({ ok: false, outcome: 'not-started' });
+  expect(service.listPipelines).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('prepares a pinned issuer run and checks the matching return plan without starting it (%s)', async match => {
+  const release = 'shop-release', digest = 'e'.repeat(64);
+  const build = { releaseId: release, captureFor: scope.nodeId, manifestSha256: '1'.repeat(64), declarationsSha256: '2'.repeat(64) };
+  service.getRunStatus.mockResolvedValue({ id: runId, status: 'success', activity: { ...build, ...scope, kind: 'build',
+    projectCommit: deployment.revision, nodeId: 'issuer', testScope: '3'.repeat(64) },
+    steps: [{ name: 'build-release', status: 'success', exitCode: 0, releaseBuild: build }] });
+  service.prepareRemoteReleaseSource.mockResolvedValue({ ...scope, protocol: 1, release, commit: deployment.revision, digest,
+    manifestSha256: build.manifestSha256, declarationsSha256: build.declarationsSha256, publication: { fileTransferId: 'transfer' } });
+  service.checkRelease.mockResolvedValue({ ok: true, deployment: { ...scope, release, digest: item.revision,
+    prepared: match ? digest : 'a'.repeat(64), rollback: { release: 'old' }, stop: { applications: ['api'], containers: ['db'] } } });
+  const result = await attempt({ stack: scope.stack, prepare: true, buildRun: runId, fileTransfer: 'transfer',
+    source: '/clean/source', releaseRoot: '/verified/store' });
+  expect(service.prepareRemoteReleaseSource).toHaveBeenCalledWith(expect.objectContaining({ release,
+    input: expect.objectContaining({ nodeId: scope.nodeId, manifestSha256: build.manifestSha256 }), fileTransferId: 'transfer' }));
+  expect(result.ok).toBe(match);
+  if (match) expect(result.data).toMatchObject({ status: 'prepared', buildRun: runId, release, review: item.revision });
+  else expect(result.error).toMatch(/differs/);
+  expect(native).not.toHaveBeenCalled();
 });

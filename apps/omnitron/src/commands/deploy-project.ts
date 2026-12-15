@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { confirm } from '@xec-sh/kit';
 import type { PipelineRun, RegisteredDeploymentTarget } from '../shared/dto/pipelines.js';
+import type { IProjectRpcService, IOmnitronPipelinesService } from '../shared/dto/services.js';
+import { reviewedDeploymentRecovery } from '../shared/release-reading.js';
 import { deploymentConfirmed, matchesDeploymentRequest, registeredDeploymentTarget, sameDeploymentTarget, validDeploymentScope } from '../shared/deployment-target.js';
 import { emitError, emitInfo, emitJson, emitSuccess, isJsonMode } from './output.js';
 import { unacknowledged, withPipelines } from './pipeline.js';
@@ -14,6 +16,10 @@ interface Options {
   review?: string;
   runId?: string;
   release?: string;
+  buildRun?: string;
+  source?: string;
+  releaseRoot?: string;
+  fileTransfer?: string;
   recoveryRelease?: string;
   recoveryProbe?: string;
   recoveryRun?: string;
@@ -103,23 +109,77 @@ async function followWorkflow(plan: Awaited<ReturnType<typeof resolveWorkflow>>,
     emitSuccess('Confirmed ' + plan.target.revision + ' · ' + runId);
 }
 
+async function nativeDeployment(project: string, stack: string, options: Options) {
+  const { buildRun, source, releaseRoot, fileTransfer, release, review, waitHealthy } = options;
+  const { prepareCapturedRelease, printReplacementSummary, recoverySelection, stackStartCommand } = await import('./stack.js');
+  if (options.runId !== undefined || options.nodeId !== undefined || release !== undefined && !release.trim() ||
+      (waitHealthy !== undefined && !review))
+    throw Error('A native release uses its own recipient and operation. Use --wait-healthy only with --review.');
+  if (buildRun !== undefined && (!options.prepare || !buildRun || !source || !releaseRoot))
+    throw Error('Use --build-run with --prepare, --source and --release-root.');
+  const recovery = recoverySelection(options);
+  const qualified = recovery ? { recoveryRelease: recovery.release, recoveryRun: recovery.runId, recoveryProbe: recovery.probeCommit } : {};
+  const start = (id: string, digest: string) => stackStartCommand(project, stack, {
+    release: id, deploymentReview: digest, waitHealthy: waitHealthy ?? '120', ...qualified });
+  if (release && review) {
+    await start(release, review);
+    return;
+  }
+  if (release && options.dryRun) {
+    await stackStartCommand(project, stack, { release, dryRun: true, ...qualified });
+    return;
+  }
+  const { createDaemonClient, LONG_REQUEST_TIMEOUT } = await import('../daemon/daemon-client.js');
+  const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
+  const inspect = async () => {
+    const service = await client.service<IProjectRpcService>('OmnitronProject');
+    const staged = buildRun ? await prepareCapturedRelease(service,
+      await client.service<IOmnitronPipelinesService>('OmnitronPipelines'), { project, stack, ...(release && { release }) },
+      { buildRun, source: source!, releaseRoot: releaseRoot!, ...(fileTransfer !== undefined && { fileTransfer }) }) : undefined;
+    const candidate = staged?.release ?? release!;
+    const admission = await service.checkRelease({ project, stack, release: candidate, ...(recovery && { recovery }) });
+    reviewedDeploymentRecovery(admission, recovery);
+    const plan = admission.deployment;
+    if (!admission.ok || !plan) throw Error('Replacement unavailable. ' + admission.because);
+    if (plan.project !== project || plan.stack !== stack || plan.release !== candidate || !sha256.test(plan.digest) ||
+        !plan.rollback?.release || !plan.nodeId || !sha256.test(plan.prepared) ||
+        (staged && (plan.nodeId !== staged.nodeId || plan.prepared !== staged.digest)))
+      throw Error('Replacement review differs from the selected release, prepared input or recipient.');
+    return { plan, staged };
+  };
+  const { plan, staged } = await inspect().finally(() => client.disconnect());
+  printReplacementSummary(project, stack, plan);
+  if (staged) {
+    if (!emitJson({ status: 'prepared', release: staged.release, commit: staged.commit, manifestSha256: staged.manifestSha256,
+      buildRun, review: plan.digest, deployment: plan }))
+      emitInfo('Ready for --release ' + staged.release + ' --review ' + plan.digest);
+    return;
+  }
+  const approved = await confirm({ message: 'Apply this replacement and stop the listed resources?', initialValue: false,
+    input: process.stdin, output: process.stderr });
+  if (approved === true) {
+    await start(plan.release, plan.digest);
+    return;
+  }
+  process.exitCode = typeof approved === 'symbol' ? 130 : 1;
+  emitInfo('No deployment started.');
+}
+
 export async function deployProjectCommand(project: string | undefined, options: Options): Promise<void> {
   let runId: string | undefined;
   try {
-    const { stack, release, review, dryRun, nodeId, waitHealthy, recoveryRelease, recoveryRun, recoveryProbe } = options;
+    const { stack, release, review, dryRun, nodeId, waitHealthy, recoveryRelease, recoveryRun, recoveryProbe, buildRun } = options;
     const scope = { project, stack, ...(nodeId !== undefined && { nodeId }) };
     if (!validDeploymentScope(scope)) throw Error('Use deploy <project> --stack <stack> and an optional registered --node-id.');
     if (review !== undefined && (dryRun || options.prepare || !sha256.test(review))) throw Error('Use the exact review digest without --dry-run or --prepare.');
-    if (options.prepare && (release !== undefined || dryRun)) throw Error('Use --prepare for a registered workflow only, without --dry-run.');
-    if (release !== undefined) {
-      if (!release.trim() || nodeId !== undefined || options.runId !== undefined || (waitHealthy !== undefined && !review))
-        throw Error('A native release uses its own recipient and operation. Use --wait-healthy only with --review.');
-      const { stackStartCommand } = await import('./stack.js');
-      await stackStartCommand(scope.project, scope.stack, { release,
-        ...(recoveryRelease !== undefined && { recoveryRelease }), ...(recoveryRun !== undefined && { recoveryRun }),
-        ...(recoveryProbe !== undefined && { recoveryProbe }),
-        ...(review ? { deploymentReview: review, waitHealthy: waitHealthy ?? '120' } : { dryRun: true }),
-      });
+    if (options.prepare && (dryRun || (release !== undefined && buildRun === undefined)))
+      throw Error('Use --prepare for a registered workflow or a captured --build-run without --dry-run.');
+    if (buildRun === undefined && [options.source, options.releaseRoot, options.fileTransfer].some(option => option !== undefined))
+      throw Error('Source locations and transfers require --build-run.');
+    if (!review && !dryRun && !options.prepare && (!process.stdin.isTTY || isJsonMode()))
+      throw Error('For non-interactive deployment use --dry-run, --prepare or a pinned --review.');
+    if (release !== undefined || buildRun !== undefined) {
+      await nativeDeployment(scope.project, scope.stack, options);
       return;
     }
     if ([recoveryRelease, recoveryProbe, recoveryRun, waitHealthy].some(option => option !== undefined))
@@ -131,7 +191,7 @@ export async function deployProjectCommand(project: string | undefined, options:
     const { target } = plan;
     emitInfo(target.project + '/' + target.stack + ' · ' + plan.name + ' · ' + target.nodeId);
     emitInfo('Source ' + target.revision + '\nOperator ' + target.operator + '\nArtifact ' + target.artifact + '\nDefinition ' + plan.definitionRevision);
-    if (dryRun || (!review && !options.prepare && (!process.stdin.isTTY || isJsonMode()))) {
+    if (dryRun) {
       if (!emitJson({ ...plan, status: 'preview' })) emitInfo('Use --prepare to bind a run to the current recipient.');
       return;
     }
@@ -140,7 +200,9 @@ export async function deployProjectCommand(project: string | undefined, options:
     await followWorkflow(plan, runId, options);
   } catch (error) {
     const hint = runId ? ' Inspect omnitron pipeline status ' + runId + ' before retrying.' : '';
-    emitError((error as Error).message + hint, runId ? { runId, outcome: 'unconfirmed' } : { outcome: 'not-started' });
+    emitError((error as Error).message + hint, runId ? { runId, outcome: 'unconfirmed' }
+      : options.buildRun !== undefined ? { buildRun: options.buildRun, outcome: 'preparation-unconfirmed' }
+        : { outcome: 'not-started' });
     process.exitCode = 1;
   }
 }

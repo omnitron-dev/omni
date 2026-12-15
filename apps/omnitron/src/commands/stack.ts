@@ -481,11 +481,26 @@ interface RecoveryFlags {
   recoveryProbe?: string;
 }
 
-function recoverySelection(options?: RecoveryFlags): DeploymentRecoveryInput | undefined {
+export function recoverySelection(options?: RecoveryFlags): DeploymentRecoveryInput | undefined {
   if (options?.recoveryRelease === undefined && options?.recoveryRun === undefined && options?.recoveryProbe === undefined) return undefined;
   if (!options.recoveryRelease?.trim() || !options.recoveryRun?.trim() || !options.recoveryProbe || !/^[a-f0-9]{40}$/.test(options.recoveryProbe))
     throw Error('Supply --recovery-release, --recovery-run and a full Git SHA for --recovery-probe');
   return { release: options.recoveryRelease, runId: options.recoveryRun, probeCommit: options.recoveryProbe };
+}
+
+export async function prepareCapturedRelease(service: IProjectRpcService,
+  pipelines: import('../shared/dto/services.js').IOmnitronPipelinesService,
+  scope: { project: string; stack: string; release?: string },
+  input: { buildRun: string; source: string; releaseRoot: string; fileTransfer?: string }) {
+  const run = await pipelines.getRunStatus({ runId: input.buildRun });
+  const build = run?.activity?.kind === 'build' ? run.activity : undefined;
+  const request = preparationFromRun(run, { ...scope, runId: input.buildRun, release: scope.release ?? build?.releaseId ?? '' }, {
+    sourceRoot: input.source, storeRoot: input.releaseRoot,
+    ...(input.fileTransfer !== undefined && { fileTransferId: input.fileTransfer }),
+  });
+  const receipt = await service.prepareRemoteReleaseSource(request);
+  assertPreparationReceipt(request, receipt, build?.projectCommit);
+  return receipt;
 }
 
 export async function stackReleaseAdmissionCommand(project: string, stack: string, release: string, prepare: boolean,
@@ -507,13 +522,10 @@ export async function stackReleaseAdmissionCommand(project: string, stack: strin
     const service = await client.service<IProjectRpcService>('OmnitronProject');
     if (options.buildRun !== undefined) {
       const pipelines = await client.service<import('../shared/dto/services.js').IOmnitronPipelinesService>('OmnitronPipelines');
-      const run = await pipelines.getRunStatus({ runId: options.buildRun });
-      const request = preparationFromRun(run, { runId: options.buildRun, project, stack, release }, {
-        sourceRoot: options.source!, storeRoot: options.releaseRoot!,
-        ...(options.fileTransfer !== undefined && { fileTransferId: options.fileTransfer }),
+      const receipt = await prepareCapturedRelease(service, pipelines, { project, stack, release }, {
+        buildRun: options.buildRun, source: options.source!, releaseRoot: options.releaseRoot!,
+        ...(options.fileTransfer !== undefined && { fileTransfer: options.fileTransfer }),
       });
-      const receipt = await service.prepareRemoteReleaseSource(request);
-      assertPreparationReceipt(request, receipt, run?.activity?.kind === 'build' ? run.activity.projectCommit : undefined);
       if (!emitJson(receipt)) emitSuccess('Prepared remote release ' + receipt.release + ' on ' + receipt.nodeId + ' (' + receipt.digest + ')');
       return;
     }
@@ -624,6 +636,16 @@ export async function stackRehearseMigrationsCommand(project: string, stack: str
   } finally { await client.disconnect(); }
 }
 
+export function printReplacementSummary(projectName: string, stackName: string,
+  { nodeId, release, stop, rollback }: import('../shared/dto/project.js').RemoteReleaseDeployment) {
+  emitInfo(`${projectName}/${stackName} · ${nodeId} · ${release}`);
+  const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+  emitInfo(`Stop · ${count(stop.applications.length, 'application')} · ${count(stop.containers.length, 'container')}`);
+  if (stop.applications.length) emitInfo('Applications · ' + stop.applications.join(', '));
+  if (stop.containers.length) emitInfo('Containers · ' + stop.containers.join(', '));
+  emitInfo(`Return release · ${rollback.release}`);
+}
+
 export async function stackStartCommand(
   projectName: string,
   stackName: string,
@@ -651,13 +673,7 @@ export async function stackStartCommand(
         const action = admitted.ok && admitted.deployment && releaseDeploymentCommand(projectName, stackName, opts.release, admitted.deployment.digest, confirmed);
         if (!emitJson(action ? { ...admitted, action } : admitted)) {
           if (admitted.deployment && action) {
-            const { nodeId, stop, rollback } = admitted.deployment;
-            emitInfo(`${projectName}/${stackName} · ${nodeId} · ${opts.release}`);
-            const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
-            emitInfo(`Stop · ${count(stop.applications.length, 'application')} · ${count(stop.containers.length, 'container')}`);
-            if (stop.applications.length) emitInfo('Applications · ' + stop.applications.join(', '));
-            if (stop.containers.length) emitInfo('Containers · ' + stop.containers.join(', '));
-            emitInfo(`Return release · ${rollback.release}`);
+            printReplacementSummary(projectName, stackName, admitted.deployment);
             emitInfo(action);
           } else {
             emitError(admitted.because);

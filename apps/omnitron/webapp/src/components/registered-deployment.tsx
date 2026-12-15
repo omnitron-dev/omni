@@ -3,7 +3,7 @@ import { Link as RouterLink, useNavigate } from 'react-router-dom';
 import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Link, Stack, Typography } from '@mui/material';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import type { Pipeline, PipelineRun, RegisteredDeploymentTarget as Target, PipelineWorkspace } from '@omnitron-dev/omnitron/dto/services';
-import { matchesDeploymentRequest, registeredDeploymentTarget, sameDeploymentTarget, validDeploymentScope } from '@omnitron-dev/omnitron/deployment-target';
+import { checkedDeploymentCatalog, matchesDeploymentRequest, matchesDeploymentScope, registeredDeploymentTarget, sameDeploymentTarget, validDeploymentScope } from '@omnitron-dev/omnitron/deployment-target';
 import { useAccess } from 'src/auth/access';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { pipelines } from 'src/netron/client';
@@ -14,8 +14,7 @@ type Destination = PipelineWorkspace & { stack: string; nodeId: string };
 type Selection = { id: string; revision: string; deployment: Target };
 type Request = { selection: Selection; runId: string; definition?: Pipeline; digest?: string; error?: string; submitted?: boolean };
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-const matchesDestination = (target?: Target, destination?: Destination) => Boolean(destination && target &&
-  target.project === destination.project && target.stack === destination.stack && target.nodeId === destination.nodeId);
+const matchesDestination = (target?: Target, destination?: Destination) => Boolean(destination && matchesDeploymentScope(target, destination));
 
 /** Read the one registered destination when the stack opens or refreshes.
  * Older controllers may ignore the filter. Never infer a match from a name. */
@@ -23,7 +22,10 @@ export function useRegisteredDeployment(destination?: Destination) {
   const { snapshot, can } = useAccess();
   const enabled = Boolean(snapshot?.role === 'admin' && can('OmnitronPipelines.listPipelines') &&
     destination?.nodeId && validDeploymentScope(destination));
-  const catalog = usePolledResource(() => pipelines.listPipelines({ deployment: destination, limit: 2 }), {
+  const catalog = usePolledResource(async () => {
+    if (!destination) return null;
+    return checkedDeploymentCatalog(await pipelines.listPipelines({ deployment: destination, limit: 2 }), destination);
+  }, {
     enabled, intervalMs: 0, paused: true, resourceKey: JSON.stringify([snapshot?.userId, enabled, destination]),
   });
   const data = enabled && !catalog.error ? catalog.data : null;

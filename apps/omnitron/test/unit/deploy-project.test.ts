@@ -73,6 +73,26 @@ it.each(['stale', 'ambiguous', 'legacy', 'unbound', 'foreign'] as const)('blocks
   expect(await attempt()).toMatchObject({ ok: false, outcome: 'not-started' });
   expect(service.prepareRun).not.toHaveBeenCalled();
 });
+it('points to the controller when the deployment scope was ignored, even for many unrelated rows', async () => {
+  const unrelated = { ...item, deployment: undefined, name: 'unrelated private name' };
+  service.listPipelines.mockResolvedValue({ total: 40, items: [unrelated, unrelated] });
+  const result = await attempt({ stack: scope.stack, dryRun: true });
+  expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/update the controller/i), outcome: 'not-started' });
+  expect(result.error).not.toMatch(/--node-id|private name/);
+  expect(service.getPipeline).not.toHaveBeenCalled();
+  expect(service.prepareRun).not.toHaveBeenCalled();
+});
+it('only suggests choosing a node when distinct nodes were actually returned', async () => {
+  const second = { ...item, id: randomUUID(), deployment: { ...deployment, nodeId: randomUUID() } };
+  service.listPipelines.mockResolvedValue({ total: 2, items: [item, second] });
+  expect((await attempt({ stack: scope.stack, dryRun: true })).error).toMatch(/--node-id/);
+  service.listPipelines.mockResolvedValue({ total: 2, items: [item, { ...second, deployment }] });
+  const duplicate = await attempt({ stack: scope.stack, nodeId: scope.nodeId, dryRun: true });
+  expect(duplicate.error).toMatch(/multiple workflows/i);
+  expect(duplicate.error).not.toContain('--node-id');
+  expect(service.getPipeline).not.toHaveBeenCalled();
+  expect(service.prepareRun).not.toHaveBeenCalled();
+});
 it('rejects a definition hash in place of the exact recipient admission', async () => {
   expect(await attempt({ ...options, review: item.revision })).toMatchObject({ ok: false });
   expect(service.prepareRun).not.toHaveBeenCalled();

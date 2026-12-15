@@ -5,7 +5,7 @@ import { confirm } from '@xec-sh/kit';
 import type { PipelineRun, RegisteredDeploymentTarget } from '../shared/dto/pipelines.js';
 import type { IProjectRpcService, IOmnitronPipelinesService } from '../shared/dto/services.js';
 import { reviewedDeploymentRecovery } from '../shared/release-reading.js';
-import { deploymentConfirmed, matchesDeploymentRequest, registeredDeploymentTarget, sameDeploymentTarget, validDeploymentScope } from '../shared/deployment-target.js';
+import { checkedDeploymentCatalog, deploymentConfirmed, matchesDeploymentRequest, registeredDeploymentTarget, sameDeploymentTarget, validDeploymentScope } from '../shared/deployment-target.js';
 import { emitError, emitInfo, emitJson, emitSuccess, isJsonMode } from './output.js';
 import { unacknowledged, withPipelines } from './pipeline.js';
 
@@ -32,15 +32,16 @@ const sha256 = /^[0-9a-f]{64}$/;
 
 async function resolveWorkflow(scope: { project: string; stack: string; nodeId?: string }) {
   return withPipelines(async svc => {
-    const page = await svc.listPipelines({ deployment: scope, limit: 2 });
+    const page = checkedDeploymentCatalog(await svc.listPipelines({ deployment: scope, limit: 2 }), scope);
     if (page.total === 0) throw Error('No registered workflow for this exact target. Register one or select an immutable --release.');
-    if (page.total !== 1 || page.items.length !== 1)
-      throw Error('No unique deployment. Check the controller version and select one registered target with --node-id.');
+    if (page.total > 1) {
+      if (page.items[0]?.deployment?.nodeId !== page.items[1]?.deployment?.nodeId)
+        throw Error('Multiple recipients for this stack. Select the intended one with --node-id.');
+      throw Error('Multiple workflows for the same stack and node. Review the matching registrations in Pipelines → Automations.');
+    }
     const item = page.items[0]!;
     const target = item.deployment;
-    if (!target || !sha256.test(item.revision) || target.project !== scope.project || target.stack !== scope.stack ||
-        (scope.nodeId && target.nodeId !== scope.nodeId))
-      throw Error('Controller did not return the requested deployment scope. Check the workflow and controller version.');
+    if (!target || !sha256.test(item.revision)) throw Error('Invalid deployment revision. Refresh the registered workflow.');
     const definition = await svc.getPipeline({ id: item.id });
     if (!definition || definition.id !== item.id || definition.revision !== item.revision ||
         !sameDeploymentTarget(registeredDeploymentTarget(definition), target))

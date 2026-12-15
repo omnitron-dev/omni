@@ -1,4 +1,4 @@
-import type { PipelineDef, PipelineRun, PipelineRunReview, PreparePipelineRun, RegisteredDeploymentTarget } from './dto/pipelines.js';
+import type { PipelineCatalogPage, PipelineCatalogQuery, PipelineDef, PipelineRun, PipelineRunReview, PreparePipelineRun, RegisteredDeploymentTarget } from './dto/pipelines.js';
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const label = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -32,6 +32,23 @@ export function registeredDeploymentTarget(definition: Pick<PipelineDef, 'steps'
     const target = parseTarget(JSON.parse(raw));
     return target && step.nodeId === target.nodeId ? target : undefined;
   } catch { return undefined; }
+}
+
+type DeploymentScope = NonNullable<PipelineCatalogQuery['deployment']>;
+
+export function matchesDeploymentScope(input: unknown, scope: DeploymentScope): input is RegisteredDeploymentTarget {
+  const target = parseTarget(input);
+  return !!target && target.project === scope.project && target.stack === scope.stack &&
+    (scope.nodeId === undefined || scope.nodeId === target.nodeId);
+}
+
+/** Discovery requests the first two matches. Older controllers may ignore the
+ * predicate. Never advertise unrelated catalog entries as a choice of nodes. */
+export function checkedDeploymentCatalog(page: PipelineCatalogPage, scope: DeploymentScope): PipelineCatalogPage {
+  if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.total) || page.total < 0 ||
+      page.items.length !== Math.min(page.total, 2) || page.items.some(item => !matchesDeploymentScope(item?.deployment, scope)))
+    throw Error('The controller did not return a scoped deployment catalog. Update the controller and retry the preview.');
+  return page;
 }
 
 export function sameDeploymentTarget(input: unknown, expected: RegisteredDeploymentTarget): boolean {

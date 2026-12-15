@@ -63,6 +63,7 @@ describe('registered application deployments', () => {
     api.listPipelines.mockResolvedValueOnce({ items: [{ ...item, deployment: { ...target, nodeId: 'another' } }], total: 1 });
     const { result, rerender } = renderHook(destination => useRegisteredDeployment(destination), { initialProps: scope });
     await waitFor(() => expect(api.listPipelines).toHaveBeenCalledWith({ deployment: scope, limit: 2 }));
+    await waitFor(() => expect(result.current.error).toMatch(/update the controller/i));
     expect(result.current.selection).toBeNull();
     rerender({ ...scope });
     expect(api.listPipelines).toHaveBeenCalledTimes(1);

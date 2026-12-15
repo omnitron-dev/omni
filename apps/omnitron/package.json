@@ -39,6 +39,10 @@
       "types": "./dist/release/archive.d.ts",
       "default": "./dist/release/archive.js"
     },
+    "./deployment-target": {
+      "types": "./dist/shared/deployment-target.d.ts",
+      "default": "./dist/shared/deployment-target.js"
+    },
     "./release-reading": {
       "types": "./dist/shared/release-reading.d.ts",
       "default": "./dist/shared/release-reading.js"

@@ -20,7 +20,18 @@ export interface PipelineWorkspace {
   stack?: string;
 }
 
+/** Public routing metadata for a pinned application workflow. It grants no permissions. */
+export interface RegisteredDeploymentTarget {
+  project: string;
+  stack: string;
+  nodeId: string;
+  operator: string;
+  revision: string;
+  artifact: string;
+}
+
 export interface PipelineCatalogQuery {
+  deployment?: { project: string; stack: string; nodeId?: string };
   offset?: number;
   limit?: number;
   /** Exact match. Never treat a partial name as permission to run a graph. */
@@ -28,6 +39,7 @@ export interface PipelineCatalogQuery {
 }
 
 export type PipelineSummary = Omit<Pipeline, 'steps' | 'triggers' | 'conditionalUpdates'> & {
+  deployment?: RegisteredDeploymentTarget;
   stepCount: number;
   triggerCount: number;
 };
@@ -228,6 +240,7 @@ export interface PipelineRunStepResult {
 }
 
 export interface PipelineRun {
+  deployment?: RegisteredDeploymentTarget;
   id: string;
   pipelineId: string;
   status: 'awaiting-review' | 'pending' | 'running' | 'cancelling' | 'success' | 'failed' | 'cancelled' | 'interrupted';

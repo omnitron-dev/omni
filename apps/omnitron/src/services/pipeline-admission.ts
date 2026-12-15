@@ -17,6 +17,7 @@ export interface PipelineAdmission {
   definition?: string;
   activity?: DeploymentPipelineActivity;
   buildIssuer?: string;
+  deploymentRecipient?: string;
   resumedFrom?: string;
 }
 
@@ -71,6 +72,7 @@ export function readAdmission(stored: unknown): PipelineAdmission | undefined {
   return { protocol: 1, ...(typeof data['approvedBy'] === 'string' ? { approvedBy: data['approvedBy'] } : {}),
     ...(activity && { activity }),
     ...(hex(data['buildIssuer']) && { buildIssuer: data['buildIssuer'] }),
+    ...(hex(data['deploymentRecipient']) && { deploymentRecipient: data['deploymentRecipient'] }),
     ...(typeof data['definition'] === 'string' ? { definition: data['definition'] } : {}),
     ...(typeof data['resumedFrom'] === 'string' ? { resumedFrom: data['resumedFrom'] } : {}),
     parameterKey: data['parameterKey'], parameterCommitment: data['parameterCommitment'],

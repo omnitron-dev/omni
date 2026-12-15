@@ -29,7 +29,7 @@ import { pipelineShellReceipt } from '../../data/operations/pipeline-shell-recei
  * `client.service()` the same daemon answered `listPipelines()` and
  * `listRuns()` with `[]` — «No pipelines defined» was the true answer.
  */
-async function withPipelines<T>(call: (svc: IOmnitronPipelinesService) => Promise<T>, timeout?: number): Promise<T> {
+export async function withPipelines<T>(call: (svc: IOmnitronPipelinesService) => Promise<T>, timeout?: number): Promise<T> {
   const { createDaemonClient } = await import('../daemon/daemon-client.js');
   const client = createDaemonClient(undefined, timeout);
   try {
@@ -134,7 +134,7 @@ async function resolveRunTarget(svc: IOmnitronPipelinesService, reference: strin
   return match;
 }
 
-async function unacknowledged(error: unknown) {
+export async function unacknowledged(error: unknown) {
   const { isRequestTimeout } = await import('../daemon/daemon-client.js');
   const { isLostRpcAcknowledgement } = await import('../shared/dto/services.js');
   return isRequestTimeout(error) || isLostRpcAcknowledgement(error);

@@ -130,6 +130,61 @@ architecture, Node binary, ABI and libc. The executable's SHA-256 is part of
 the release target. `omnitron release build <project> --for <stack>` also builds
 the static frontend with that stack's environment.
 
+### Deploy to one stack
+
+Use the runtime project and stack shown in the registered workflow. The command
+never guesses a recipient from a project name. In a terminal, review the source,
+operator revision, artifact and recipient before confirming.
+
+```sh
+omnitron deploy acme --stack prod
+```
+
+Use `--dry-run` for a read-only preview. In CI, prepare one request and pass its
+returned `runId` and `review` to the same command. Save the ID before dispatch
+so the original operation remains observable if the connection drops.
+
+```sh
+omnitron --json deploy acme --stack prod --prepare
+omnitron --json deploy acme --stack prod --run-id "$run_id" --review "$review"
+omnitron pipeline status "$run_id"
+```
+
+If there are multiple recipients, use the same `--node-id` for both calls.
+The admission pins the workflow and registered node, including its host key.
+A changed registration requires a fresh review. A lost reply never authorizes
+a second start. Check the original run before initiating another deployment.
+
+For a native immutable replacement, use the release ID. Preview the stop
+scope, return release and migration evidence. Execution uses the exact
+deployment digest and waits for stable health and matching launch receipts.
+
+```sh
+omnitron deploy acme --stack prod --release "$release_id" --dry-run
+omnitron deploy acme --stack prod --release "$release_id" --review "$digest"
+```
+
+If the migration changes the write schema, include the qualified
+`--recovery-release`, `--recovery-run` and `--recovery-probe` in both calls.
+An initial installation or a deployment without a validated return plan still
+requires its own stack review.
+
+#### Register an application workflow
+
+Use one unconditional Xec step without retries. Set its `nodeId` to the registered
+recipient UUID. Set the step's `OMNITRON_DEPLOYMENT_TARGET` environment value to
+the JSON encoding of exactly six public fields. The project and stack are runtime
+names, `operator` and `revision` are full lowercase Git SHA-1 commits of the
+deployment code and application, and `artifact` is the lowercase SHA-256 of the
+immutable artifact. Keep private settings out of this object.
+
+The workflow must independently verify the recipient, source, artifact, rollback
+and live result. Only after acceptance, write the last stdout line with
+`console.log(JSON.stringify({ deployment: target, status: 'confirmed' }))`.
+An unmatched receipt fails even if the worker exits zero. A parameterized staging
+or restoration run cannot confirm deployment. This is a workflow receipt.
+Native launch evidence still comes from the execution owner.
+
 ### Choose checks before a build
 
 Start in **Projects → Deployments**, select the stack and choose **Build release**.

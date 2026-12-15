@@ -2,6 +2,7 @@ import type { Pipeline, PipelineDef, PipelineStep, PipelineTrigger } from '../sh
 import { assertArtifactIdentity } from '../runtime/identity.js';
 import { assertReleaseLoaderEnvironment } from '../release/target-runtime.js';
 import { assertBuildIssuer } from './deployment-build-pipeline.js';
+import { registeredDeploymentTarget } from '../shared/deployment-target.js';
 
 export const PIPELINE_LIMITS = {
   steps: 32,
@@ -141,6 +142,8 @@ export function validatePipeline(def: PipelineDef): void {
         ))
     )
       throw new Error('Invalid step environment');
+    if (Object.hasOwn(step.env ?? {}, 'OMNITRON_DEPLOYMENT_TARGET') && !registeredDeploymentTarget(def))
+      throw Error('A registered deployment requires one unconditional Xec step with no retries and a pinned target on its node');
     if (step.condition !== undefined) {
       if (typeof step.condition !== 'string' || step.condition.length > 512) throw new Error('Invalid step condition');
       pipelineCondition(step.condition, {});

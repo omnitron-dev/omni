@@ -53,10 +53,10 @@ export async function observeBuildIssuer(target: PipelineBuildIssuer, signal: Ab
   return { status, observedAt: new Date().toISOString() };
 }
 
-export function buildIssuerDigest(node: INode, ssh: SSHTarget): string {
+export function pipelineNodeDigest(node: INode, ssh: SSHTarget): string {
   if (node.isLocal || !node.createdAt || node.host !== ssh.host || node.sshPort !== ssh.port || node.sshUser !== ssh.username ||
       !isSshHostFingerprint(ssh.expectedHostFingerprint))
-    throw Error('Release builds require the registered issuer and its pinned SSH fingerprint');
+    throw Error('A release requires a registered node and its pinned SSH fingerprint');
   return createHash('sha256').update(JSON.stringify([node.id, node.createdAt, ssh.host, ssh.port, ssh.username, ssh.expectedHostFingerprint])).digest('hex');
 }
 

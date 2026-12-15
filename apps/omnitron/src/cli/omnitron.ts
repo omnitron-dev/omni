@@ -1566,7 +1566,23 @@ program
 // Deployment
 // ============================================================================
 
-const deploy = program.command('deploy').description('Deployment management');
+const deploy = program.command('deploy [project]')
+  .description('Review and deploy a registered workflow or an immutable release to an exact stack')
+  .option('--stack <name>', 'Exact runtime stack')
+  .option('--node-id <id>', 'Select the registered workflow for this exact recipient')
+  .option('--release <id>', 'Use the native verified release and its return plan')
+  .option('--recovery-release <id>', 'Qualified return release on the migrated schema')
+  .option('--recovery-run <uuid>', 'Qualification run for the return release')
+  .option('--recovery-probe <commit>', 'Full application recovery probe commit')
+  .option('--dry-run', 'Read the current review without preparing or starting a run')
+  .option('--prepare', 'Save a registered workflow review and recipient without starting it')
+  .option('--review <digest>', 'Require this exact run admission or native deployment digest')
+  .option('--run-id <uuid>', 'Durable request ID for a registered workflow. Reuse after a lost reply')
+  .option('--wait-healthy <seconds>', 'Time to confirm stable generations after a native release (default 120)')
+  .structuredAction(async (deploymentProject, options) => {
+    const { deployProjectCommand } = await import('../commands/deploy-project.js');
+    await deployProjectCommand(deploymentProject, options);
+  });
 
 // `--strategy rolling|blue-green|canary` and `--version` used to be declared
 // here, accepted by the parser, and read by nothing on the way to a command

@@ -7,7 +7,8 @@ import { physicalRestoreRequest } from './physical-restore-graph.js';
 import { inspectPhysicalRestore, preparePhysicalRehearsal, runPhysicalMigrationTrial } from './physical-restore.js';
 import type { MigrationRehearsalPlan, MigrationRehearsalResult, RehearsalCopyPlan, RehearsalCopyReceipt } from '../shared/dto/first-write.js';
 import { pipelineWorkspaceQueries, pinnedPipelineDefinition } from './pipeline-workspace.js';
-import { buildIssuerDigest, buildJournalReceipt, buildWorkflowActivity, deploymentBuildArgs, deploymentBuildInput,
+import { deploymentConfirmed, registeredDeploymentTarget, validDeploymentScope } from '../shared/deployment-target.js';
+import { pipelineNodeDigest, buildJournalReceipt, buildWorkflowActivity, deploymentBuildArgs, deploymentBuildInput,
   observeBuildIssuer, readActivity } from './deployment-build-pipeline.js';
 import { RecoveryMutation } from '../daemon/recovery-state.js';
 /** Durable control-plane state over Xec's execution, graph and cancellation contracts. */
@@ -85,6 +86,7 @@ export async function preparePipelineScript(source: string, options: ScriptOptio
 }
 
 interface ActiveRun {
+  deploymentKey?: string;
   projects: string[];
   pipelineId: string;
   abort: AbortController;
@@ -305,6 +307,24 @@ export class PipelineService {
     let query = this.db.selectFrom('pipelines');
     if (filter) query = query.where(filter);
     if (exactName !== undefined) query = query.where('name', '=', exactName);
+    const summary = (row: Selectable<PipelinesTable>) => {
+      const { id, revision, name, description, createdAt, updatedAt, steps, triggers } = this.mapPipeline(row);
+      const deployment = registeredDeploymentTarget({ steps });
+      return { id, revision, name, description, createdAt, updatedAt, stepCount: steps.length, triggerCount: triggers.length,
+        ...(deployment && { deployment }) };
+    };
+    const scope = input.deployment;
+    if (scope !== undefined) {
+      if (!validDeploymentScope(scope)) throw Error('Select an exact deployment project, stack and optional node ID');
+      // Do not cast arbitrary user-provided environment strings to jsonb. Parse only
+      // opted-in definitions, then filter before pagination on a single snapshot.
+      query = query.where(sql<boolean>`(steps -> 0 -> 'env' ->> 'OMNITRON_DEPLOYMENT_TARGET') IS NOT NULL`);
+      if (scope.nodeId) query = query.where(sql<boolean>`(steps -> 0 ->> 'nodeId') = ${scope.nodeId}`);
+      const rows = await query.selectAll().orderBy('createdAt', 'desc').orderBy('id', 'desc').execute();
+      const matches = rows.map(summary).filter(({ deployment }) => deployment?.project === scope.project &&
+        deployment.stack === scope.stack && (!scope.nodeId || deployment.nodeId === scope.nodeId));
+      return { items: matches.slice(offset, offset + limit), total: matches.length };
+    }
 
     // Keep commands, trigger configuration and environment values off inventory RPCs.
     // Count with the same predicates and snapshot, without a window over every script.
@@ -312,10 +332,7 @@ export class PipelineService {
     const rows = await query.selectAll().select(count.as('catalogTotal'))
       .orderBy('createdAt', 'desc').orderBy('id', 'desc').limit(limit).offset(offset).execute();
     const total = rows.length ? Number(rows[0]!.catalogTotal) : offset ? Number((await count.executeTakeFirstOrThrow()).total) : 0;
-    const items = rows.map(({ catalogTotal: _total, ...row }) => {
-      const { id, revision, name, description, createdAt, updatedAt, steps, triggers } = this.mapPipeline(row);
-      return { id, revision, name, description, createdAt, updatedAt, stepCount: steps.length, triggerCount: triggers.length };
-    });
+    const items = rows.map(summary);
     return { items, total };
   }
   private workspaceQueries(workspace: PipelineWorkspace) {
@@ -366,6 +383,13 @@ export class PipelineService {
       throw new Error('Pipeline changed after review. Reload and review the current definition');
     await checkPipelineDefinition(storedDefinition(definition));
     const admission = admitPipeline(request.runId, definition, params, actor);
+    const deployment = registeredDeploymentTarget(definition);
+    if (deployment) {
+      const recipient = this.nodes?.getNode(deployment.nodeId);
+      if (recipient?.id !== deployment.nodeId) throw Error('Deployment recipient is not registered on this controller');
+      admission.deploymentRecipient = pipelineNodeDigest(recipient, await this.nodes!.nodeToSshTarget(recipient));
+      admission.review.digest = createHash('sha256').update(JSON.stringify([admission.review.digest, admission.deploymentRecipient])).digest('hex');
+    }
     const first = definition.steps[0]!;
     if (first.kind === 'build-issuer') admission.activity = buildWorkflowActivity(first.target);
     const singleStep = definition.steps.length === 1 && definition.steps[0];
@@ -379,7 +403,7 @@ export class PipelineService {
         if (build) {
           const issuer = this.nodes?.getNode(build.nodeId);
           if (!issuer) throw Error('Build issuer is not registered on this controller');
-          admission.buildIssuer = buildIssuerDigest(issuer, await this.nodes!.nodeToSshTarget(issuer));
+          admission.buildIssuer = pipelineNodeDigest(issuer, await this.nodes!.nodeToSshTarget(issuer));
           admission.review.digest = createHash('sha256').update(JSON.stringify([admission.review.digest, admission.buildIssuer])).digest('hex');
           admission.activity = build;
         }
@@ -493,7 +517,15 @@ export class PipelineService {
     const admitted = new Promise<void>((resolve) => {
       finishAdmission = resolve;
     });
-    const handle: ActiveRun = { pipelineId: row.pipelineId, projects, abort, done: admitted };
+    // Stage, deploy and rollback for this recipient share one reservation,
+    // even when two different registered definitions address the same stack.
+    const recipient = pinned && registeredDeploymentTarget(pinned);
+    const deploymentKey = recipient && JSON.stringify([recipient.nodeId, recipient.project, recipient.stack]);
+    if (deploymentKey) {
+      for (const [id, active] of this.activeRuns)
+        if (active.deploymentKey === deploymentKey) throw Error(`Deployment already running for this target. Inspect run ${id}`);
+    }
+    const handle: ActiveRun = { pipelineId: row.pipelineId, projects, abort, done: admitted, ...(deploymentKey && { deploymentKey }) };
     this.activeRuns.set(runId, handle);
     const prepared: PreparedScript[] = [];
     const commands = new Map<NonNullable<Command['onSpawn']>, ReleaseCommand | null>();
@@ -573,7 +605,9 @@ export class PipelineService {
           const node = this.nodes?.getNode(step.nodeId);
           if (!node || node.isLocal) throw new Error(`Unknown remote node: ${step.nodeId}`);
           const ssh = await this.nodes!.nodeToSshTarget(node);
-          if (admission.activity?.kind === 'build' && admission.buildIssuer !== buildIssuerDigest(node, ssh))
+          if (deploymentKey && (node.id !== step.nodeId || admission.deploymentRecipient !== pipelineNodeDigest(node, ssh)))
+            throw Error('Deployment recipient changed since the Pipeline admission');
+          if (admission.activity?.kind === 'build' && admission.buildIssuer !== pipelineNodeDigest(node, ssh))
             throw Error('Build issuer changed since the Pipeline admission');
           if (qualification) await requireRecoveryQaEndpoint(step, node, ssh, qualification.spec.nodeId, this.nodes!);
           target = { type: 'ssh', ...sshConfig(ssh) };
@@ -804,6 +838,12 @@ export class PipelineService {
           execute }
       );
       run.status = result.status;
+      if (run.status === 'success' && run.deployment && !deploymentConfirmed(run, run.deployment)) {
+        run.status = 'failed';
+        const step = run.steps[0]!;
+        step.status = 'failed';
+        step.error = 'Missing or mismatched deployment receipt. Inspect the recipient before retrying.';
+      }
       if (issuer && run.status === 'failed' && run.steps[0]?.status === 'success' && !signal.aborted) {
         // A second observation explains loss during execution. It never authorizes replay of a dispatched step.
         const observation = await observeBuildIssuer(issuer, signal);
@@ -1005,8 +1045,11 @@ export class PipelineService {
     if (row.status === 'interrupted')
       for (const step of steps) if (live.includes(step.status)) step.status = 'interrupted';
     const activity = readActivity(admission?.activity, steps[0]?.releaseBuild) ?? this.historicRehearsals.get(row.id);
+    const deployment = admission?.definition && !admission.review.parameterNames.length
+      ? registeredDeploymentTarget(JSON.parse(admission.definition) as Pipeline) : undefined;
     return {
       id: row.id, pipelineId: row.pipelineId, triggeredBy: row.triggeredBy,
+      ...(deployment && { deployment }),
       ...(admission ? { review: admission.review } : {}),
       ...(activity && { activity }),
       ...(admission?.approvedBy ? { startedBy: admission.approvedBy } : {}),

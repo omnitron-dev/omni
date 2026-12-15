@@ -165,6 +165,7 @@ import type { AlertRule, AlertEvent, AlertSummary, ActiveAlert, CreateAlertRuleI
 import type { DeployResult, DeploymentRecord } from './deploy.js';
 import type { ContainerState, InfrastructureState } from '../../infrastructure/types.js';
 import type { FleetNode, FleetSummary, NodeRegistration, NodeRole } from './fleet.js';
+export type { RegisteredDeploymentTarget } from './pipelines.js';
 import type { Pipeline, PipelineCatalogPage, PipelineCatalogQuery, PipelineSummary, PipelineDef, PipelineRun, PipelineRunSummary, PipelineWorkspace, PreparePipelineRun, StartPipelineRun } from './pipelines.js';
 import type { Trace, TraceSpan, TraceFilter, ServiceMapEntry } from './traces.js';
 import type { SystemSnapshot } from './system-info.js';

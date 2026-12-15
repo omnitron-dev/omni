@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { preservationDigest } from '../../src/infrastructure/existing-containers.js';
-import { assertRenewalReceipt, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
+import { assertRenewalReceipt, renewalOwnerInventory, reviewRetainedPreservation, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
 import type { RuntimeRestartStack, RuntimeUpdateStack } from '../../src/shared/dto/runtime-update.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
@@ -112,6 +112,44 @@ describe('local preservation revalidation', () => {
     const renewal = reviewRuntimePreservation(stack, retained, monitor);
     return { f, retained, monitor, stack, renewal };
   }
+
+  it('distinguishes a missing observation, a different owner and a changed inventory from the same owner', () => {
+    const initial = { ownerId: 'owner', processInventory: { epoch: 4, digest } };
+    const retained = { ownerId: 'owner', inventoryDigest: digest };
+    expect(renewalOwnerInventory(initial, retained)).toEqual(initial.processInventory);
+    expect(() => renewalOwnerInventory({ ownerId: 'owner' }, retained)).toThrow('Missing private process inventory');
+    expect(() => renewalOwnerInventory(initial, { ...retained, ownerId: 'other' })).toThrow('Execution owner changed');
+    expect(() => renewalOwnerInventory(initial, { ...retained, inventoryDigest: 'invalid' })).toThrow('omitted');
+    expect(() => renewalOwnerInventory(initial, { ...retained, inventoryDigest: 'b'.repeat(64) })).toThrow(/aaaaaaaaaaaa.*bbbbbbbbbbbb.*same owner/);
+  });
+
+  it('identifies a rejected declaration from the retained resolver without disclosing its values or granting authority', async () => {
+    const { f, retained, monitor, stack } = await restartReview();
+    const review = () => reviewRetainedPreservation(stack, retained, monitor, [[scope.project, { config: f.config, loadedAt: 1 }]]);
+    const current = retained.review.targets[0]!.infrastructure!;
+    retained.definition.infrastructure = { redis: { password: 'never-print-this-secret' } };
+    const desired = await f.manager.planStack(scope.project, scope.stack, retained.definition, retained.definition.infrastructure);
+    current.digest = preservationDigest(desired, current);
+    await expect(review()).rejects.toThrow(/^sample\/dev .*same scope, container IDs and ingress.*\(environment.*\)\.$/);
+    await expect(review()).rejects.not.toThrow('never-print');
+    current.digest = digest;
+    await expect(review()).rejects.toThrow('could not reproduce');
+    current.scope = { ...scope, project: 'other' };
+    await expect(review()).rejects.toThrow('ownership scope changed');
+    expect(f.policy()).toEqual(f.saved.digest);
+    expect(f.provisions).not.toHaveBeenCalled();
+  });
+
+  it('reports a different declaration ordering only when both projections reproduce their own digest', async () => {
+    const { f, retained, monitor, stack } = await restartReview();
+    const approved = monitor.preservation!;
+    monitor.containers = monitor.containers.map(item => Object.fromEntries(Object.entries(item).reverse()) as ResolvedContainer);
+    const inspect = () => reviewRetainedPreservation(stack, retained, monitor, [[scope.project, { config: f.config, loadedAt: 1 }]]);
+    await expect(inspect()).rejects.toThrow('unchanged preserved declaration');
+    approved.digest = preservationDigest(monitor.containers, approved);
+    await expect(inspect()).rejects.toThrow('JSON property order');
+    expect(f.policy()).toEqual(f.saved.digest);
+  });
 
   it('reproduces the same renewal from a legacy monitor and a retained launch without changing running state', async () => {
     const { f, retained, monitor, stack, renewal } = await restartReview();
@@ -229,7 +267,7 @@ describe('local preservation revalidation', () => {
   it.each([{ id: '2' }, { ingress: true }, { unhealthy: true }])('rejects inventory or health drift %j', async drift => {
     const f = await restarted();
     Object.assign(f.state, drift);
-    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/identities|Cannot verify/);
+    await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(drift.id ? 'identities changed for' : drift.ingress ? 'ingress receipt' : 'Cannot verify');
     expect(f.policy()).toBe(f.saved.digest);
   });
 

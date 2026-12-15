@@ -253,6 +253,11 @@ export function preservationDigest(desired: readonly ResolvedContainer[], review
   ]);
 }
 
+/** A complete passing native observation, but its declaration differs from the approved one. */
+export class PreservedDeclarationChanged extends Error {
+  constructor() { super('Preserved container declaration digest changed with the same scope, container IDs and ingress'); }
+}
+
 /** Both a running monitor and a reviewed owner replacement require the same
  * native inventory. A healthy replacement with new IDs is never a renewal. */
 export function reviewPreservedInventory(scope: { project: string; stack: string }, desired: readonly ResolvedContainer[],
@@ -272,9 +277,14 @@ export function reviewPreservedInventory(scope: { project: string; stack: string
     return ids;
   };
   const expected = identities(previous);
-  if (current && (!isDeepStrictEqual(current.scope, scope) || !isDeepStrictEqual(previous.retainedIngress, current.retainedIngress) ||
-      !isDeepStrictEqual(expected, identities(current)) || current.digest !== preservationDigest(desired, current)))
-    throw Error('Container identities, ownership, ingress or declaration changed since preservation');
+  if (current) {
+    if (!isDeepStrictEqual(current.scope, scope)) throw Error('Preserved container ownership scope changed');
+    if (!isDeepStrictEqual(previous.retainedIngress, current.retainedIngress)) throw Error('Preserved host ingress receipt changed');
+    const observed = identities(current);
+    const replacements = [...expected].filter(([name, id]) => observed.get(name) !== id).map(([name]) => name);
+    if (replacements.length) throw Error('Preserved container identities changed for ' + replacements.join(', '));
+    if (current.digest !== preservationDigest(desired, current)) throw new PreservedDeclarationChanged();
+  }
   return { digest: previous.digest, containers: structuredClone(previous.containers) };
 }
 

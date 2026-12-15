@@ -11,7 +11,7 @@ import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
 import { assertReviewableBackendActivity, retainReviewedBackups } from '../shared/backup-admission.js';
 import { LAUNCHD_LABEL, OWNER_LAUNCHD_LABEL } from '../commands/service-units.js';
 import { localStackInventory } from '../project/local-stack-inventory.js';
-import { assertRenewalAuthority, reviewRuntimePreservation } from '../project/preservation-renewal.js';
+import { assertRenewalAuthority, renewalOwnerInventory, reviewRetainedPreservation } from '../project/preservation-renewal.js';
 import { assertBackendHandoffReview } from './backend-handoff-types.js';
 import { sourceControllerJournalCheck } from './controller-journal-compatibility.js';
 import type { LocalRuntimeInventory } from '../shared/dto/runtime-update.js';
@@ -444,11 +444,9 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     before: RuntimeUpdateIdentity, capability: 1 | undefined) => {
     const stale = stacks.filter(stack => stack.infrastructureMode === 'preserve' && stack.infrastructureReview &&
       stack.infrastructureReview !== configuration.stacks.find(item => projectKey(item) === projectKey(stack.runtimeScope))?.review.digest);
-    const renewals = new Map<string, ReturnType<typeof reviewRuntimePreservation>>();
+    const renewals = new Map<string, Awaited<ReturnType<typeof reviewRetainedPreservation>>>();
     if (!stale.length || !capability) return renewals;
-    const processes = before.processInventory;
-    if (!processes || processes.digest !== configuration.inventoryDigest || before.ownerId !== configuration.ownerId)
-      throw Error('The retained review and execution owner inventory differ');
+    const processes = renewalOwnerInventory(before, configuration);
     await runtimeControl(async (service, status) => {
       if (status.retired || status.ticketId || status.backendHandoffReviewProtocol !== 1 ||
           status.runtime?.owner?.id !== before.ownerId || status.runtime.epoch !== processes.epoch)
@@ -465,7 +463,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         const monitors = record.state.projects.infrastructure.filter(item => item.key === stack.runtimeScope.project + '/' + stack.runtimeScope.stack);
         if (retained.length !== 1 || monitors.length !== 1 || !monitors[0]?.allocation)
           throw Error('The retained launch or its infrastructure monitor is ambiguous');
-        renewals.set(key, reviewRuntimePreservation(stack, retained[0]!, monitors[0].infrastructure));
+        renewals.set(key, await reviewRetainedPreservation(stack, retained[0]!, monitors[0].infrastructure, configuration.projects));
       }
     }, before.backendPid);
     return renewals;

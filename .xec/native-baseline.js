@@ -15,10 +15,10 @@ export function baselineInput(env) {
       env.PREVIOUS === env.CANDIDATE || env.PREVIOUS === match[2] ||
       !policy.qualification.nodes.includes(env.TARGET_NODE))
     throw Error('Expected the previous qualification run, its predecessor commit and the installed runtime digest');
-  return {
-    runId: Number(match[1]), digest: match[3],
-    context: { name: 'Installed receiver', previous: match[2], commit: env.PREVIOUS, node: env.TARGET_NODE, observeOnly: true },
-  };
+  const runId = Number(match[1]), digest = match[3];
+  return { runId, digest,
+    context: { name: 'Installed receiver', previous: match[2], commit: env.PREVIOUS, node: env.TARGET_NODE,
+      observeOnly: true, receiver: { runId, digest, candidate: env.CANDIDATE } } };
 }
 
 export async function restoreBaseline(env, provider, retain = retainNativeRuntime, verify = verifyRuntimeArtifact) {
@@ -27,6 +27,9 @@ export async function restoreBaseline(env, provider, retain = retainNativeRuntim
   const localRuntime = join(env.RUNNER_TEMP, 'omnitron-handoff-' + env.CANDIDATE);
   await provider.ci(context);
   const evidence = await provider.native(context, { runId });
+  if (evidence.id !== runId || evidence.commit !== context.commit || !Number.isSafeInteger(evidence.attempt) ||
+      evidence.attempt < 1 || !/^[a-f0-9]{40}$/.test(evidence.workflowCommit))
+    throw Error('Unexpected installed receiver qualification');
   const result = await retain({
     directory: join(env.RUNNER_TEMP, 'baseline-' + runId), localRuntime, readerCommit: env.CANDIDATE, context, evidence,
     download: destination => provider.downloadNative(context, evidence, destination),

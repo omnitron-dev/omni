@@ -31,12 +31,15 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     let last;
     const id = record.id;
     const title = record.display_title;
+    const attempt = record.run_attempt;
     const deadline = Date.now() + (context.timeoutMs ?? policy.qualification.timeoutMs);
     for (;;) {
       context.signal?.throwIfAborted();
       record = check(await api('actions/runs/' + id), context.commit, workflow, event);
       if (record.id !== id || (event === 'workflow_dispatch' && record.display_title !== title))
         throw Error('CI run identity changed while waiting');
+      if (context.receiver && record.run_attempt !== attempt)
+        throw Error('Installed receiver qualification attempt changed');
       const state = record.status + ':' + record.conclusion + ':' + record.run_attempt;
       if (state !== last) progress(context.name + ' · ' + state + ' · ' + record.html_url);
       last = state;
@@ -62,18 +65,23 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     if (!runs[0]) throw Error('No CI run for ' + context.commit + '. Push the reviewed source, then repeat xec release --qualify.');
     return wait(check(runs[0], context.commit, workflow, 'push'), context, workflow, 'push');
   }
-  // Only an already published update can use a later runner. The workflow builds
-  // detached source trees at its exact candidate and receiver inputs. Check the
-  // bootstrap and harness that still execute from the dispatch checkout.
-  async function checkNativeRunner(context, sha) {
+  // The workflow builds detached source trees. A later dispatch checkout must
+  // preserve the bootstrap and harness used to produce the reviewed build.
+  async function checkNativeRunner(context, sha, runId) {
     if (sha === context.commit) return;
-    if (!context.previousQualification || context.publication?.commit !== context.commit ||
-        !/^[a-f0-9]{64}$/.test(context.publication?.sha256) ||
+    const published = context.previousQualification && context.publication?.commit === context.commit &&
+      /^[a-f0-9]{64}$/.test(context.publication?.sha256);
+    const retained = context.observeOnly === true && context.receiver?.runId === runId &&
+      Number.isSafeInteger(runId) && runId > 0 && /^[a-f0-9]{64}$/.test(context.receiver?.digest) &&
+      /^[a-f0-9]{40}$/.test(context.receiver.candidate);
+    if (!(context.receiver ? retained : published) ||
         ![context.commit, sha].every(value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)))
       throw Error('Native qualification requires the reviewed commit at ' + policy.branch);
     const git = args => run(root, 'git', ['--no-replace-objects', ...args], { signal: context.signal });
     if (await git(['merge-base', '--all', context.commit, sha]) !== context.commit)
       throw Error('Native qualification requires the published commit in the runner history');
+    if (retained && await git(['merge-base', '--all', sha, context.receiver.candidate]) !== sha)
+      throw Error('Installed receiver runner is outside the candidate history');
     const changes = await git(['diff-tree', '--no-commit-id', '-r', '--name-status', '--no-renames',
       '--no-ext-diff', '--no-textconv', context.commit, sha, '--', ':(glob)**/.gitattributes',
       '.github/workflows/' + policy.qualification.nativeWorkflow, '.github/registry.js', '.xec/release',
@@ -86,13 +94,26 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
   }
   async function native(context, saved, save) {
     const workflow = policy.qualification.nativeWorkflow;
+    // A retained NATIVE.json pins the source tree, not the revision of the
+    // dispatch workflow. Recover that revision only from this exact historical
+    // run. Never infer it for fresh dispatch, ordinary fetch or lost replies.
+    let prior;
+    if (context.receiver) {
+      const { runId } = context.receiver;
+      if (context.observeOnly !== true || !Number.isSafeInteger(runId) || runId < 1 ||
+          saved?.runId !== runId || context.previousQualification !== undefined)
+        throw Error('Expected a pinned, read-only receiver qualification');
+      prior = await api('actions/runs/' + runId);
+      if (prior?.id !== runId || saved.workflowCommit !== undefined && prior.head_sha !== saved.workflowCommit)
+        throw Error('Installed receiver workflow identity differs');
+    }
     const baseline = context.previousQualification;
     if (baseline !== undefined && (!/^[1-9]\d*:[a-f0-9]{40}:[a-f0-9]{64}$/.test(baseline) ||
         (saved && saved.baseline !== baseline))) throw Error('Native qualification baseline changed');
     const dispatch = !saved?.runId && !saved?.intent && !context.observeOnly;
     const workflowCommit = dispatch ? (await api('git/ref/heads/' + encodeURIComponent(policy.branch))).object.sha
-      : saved?.workflowCommit ?? context.commit;
-    await checkNativeRunner(context, workflowCommit);
+      : prior?.head_sha ?? saved?.workflowCommit ?? context.commit;
+    await checkNativeRunner(context, workflowCommit, saved?.runId);
     const title = intent => 'Handoff ' + context.previous + ' → ' + context.commit +
       ' · Node ' + context.node + ' · ' + intent;
     const find = async intent => {
@@ -106,7 +127,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
       }
     };
     let record;
-    if (saved?.runId) record = check(await api('actions/runs/' + saved.runId), workflowCommit, workflow, 'workflow_dispatch');
+    if (saved?.runId) record = check(prior ?? await api('actions/runs/' + saved.runId), workflowCommit, workflow, 'workflow_dispatch');
     else if (saved?.intent) record = await find(saved.intent);
     if (!record && !saved?.intent) {
       if (context.observeOnly) throw Error(context.name + ' has not been dispatched');
@@ -139,7 +160,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     if ((saved.runId && saved.runId !== record.id) || record.display_title !== title(saved.intent)) throw Error('Native qualification input identity differs');
     if (!context.observeOnly && saved.runId !== record.id) { saved = { ...saved, runId: record.id }; await save(saved); }
     const result = await wait(record, { ...context, commit: workflowCommit }, workflow, 'workflow_dispatch');
-    return { ...result, commit: context.commit, workflowCommit };
+    return { ...result, commit: context.commit, workflowCommit, ...(prior && { receiverTitle: record.display_title }) };
   }
   async function prepare(context, saved, save) {
     const workflow = 'prepare-npm.yml', route = 'actions/workflows/' + workflow;
@@ -187,7 +208,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     const artifact = matches[0];
     if (matches.length !== 1 || artifact.expired || !Number.isSafeInteger(artifact.size_in_bytes) ||
         artifact.size_in_bytes < 1 || artifact.size_in_bytes > limit || artifact.workflow_run?.head_sha !== context.commit ||
-        (artifact.workflow_run.id !== undefined && artifact.workflow_run.id !== evidence.id))
+        ((context.receiver || artifact.workflow_run.id !== undefined) && artifact.workflow_run.id !== evidence.id))
       throw Error('Qualified artifact is missing, expired or ambiguous');
     progress('Receiving ' + name + ' · ' + artifact.size_in_bytes + ' bytes');
     await run(root, 'gh', ['run', 'download', String(evidence.id), '--repo', repo, '--name', name, '--dir', directory],
@@ -195,9 +216,21 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
   }
   async function downloadNative(context, evidence, directory) {
     const workflowCommit = evidence.workflowCommit ?? context.commit;
+    if (context.receiver && (context.observeOnly !== true || evidence.id !== context.receiver.runId ||
+        !Number.isSafeInteger(evidence.attempt) || evidence.attempt < 1 ||
+        !evidence.workflowCommit || evidence.commit !== context.commit))
+      throw Error('Unexpected installed receiver artifact identity');
     if ((workflowCommit !== context.commit || evidence.commit !== undefined) && evidence.commit !== context.commit)
       throw Error('Native qualification candidate differs from the published release');
-    await checkNativeRunner(context, workflowCommit);
+    await checkNativeRunner(context, workflowCommit, evidence.id);
+    if (context.receiver) {
+      const current = check(await api('actions/runs/' + evidence.id), workflowCommit,
+        policy.qualification.nativeWorkflow, 'workflow_dispatch');
+      if (current.id !== evidence.id || current.run_attempt !== evidence.attempt ||
+          current.status !== 'completed' || current.conclusion !== 'success' ||
+          !evidence.receiverTitle || current.display_title !== evidence.receiverTitle)
+        throw Error('Installed receiver qualification changed before download');
+    }
     return downloadArtifact({ ...context, commit: workflowCommit }, evidence, directory,
       'native-' + context.commit + '-' + context.node + '-' + evidence.attempt, 2 * 1024 ** 3);
   }

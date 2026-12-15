@@ -9,6 +9,10 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tsImport } from 'tsx/esm/api';
 import { githubQualification } from '../../.xec/github-qualification.mjs';
+import { baselineInput } from '../../.xec/native-baseline.js';
+import { retainNativeRuntime } from '../../.xec/native-delivery.mjs';
+import deliveryPolicy from '../../.xec/release-policy.mjs';
+import { releaseCommand } from '@xec-sh/ops/release';
 import { checkPackages } from '../../.xec/commands/check-packages.js';
 import { qualifyRelease, verifyReleaseQualification } from '../../.xec/qualification.mjs';
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
@@ -128,6 +132,110 @@ test('published updates pin a descendant runner independently of the candidate a
   await assert.rejects(driver.native(context, { ...saved, workflowCommit: head }, save), /workflow or harness differs/);
   assert.equal(posts, 1);
   assert.equal(downloads, 1);
+});
+
+test('installed receiver replays only the selected earlier handoff, including a later compatible dispatch checkout', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'native-previous-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  const change = async file => {
+    await fs.mkdir(path.join(root, path.dirname(file)), { recursive: true });
+    await fs.appendFile(path.join(root, file), 'fixture\n');
+    git('add', file);
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'fixture');
+    return git('rev-parse', 'HEAD');
+  };
+  const workflow = '.github/workflows/native.yml';
+  const before = await change('README.md'), source = await change(workflow);
+  const runner = await change('apps/omnitron/test/runtime/separate-check.js');
+  const modified = await change(workflow), candidate = await change('README.md'), future = await change('README.md');
+  const { context } = baselineInput({ PREVIOUS: source, CANDIDATE: candidate, TARGET_NODE: '24.10.0',
+    PREVIOUS_QUALIFICATION: '7:' + before + ':' + '1'.repeat(64) });
+  const original = completed({ path: workflow, head_sha: runner, event: 'workflow_dispatch',
+    display_title: 'Handoff ' + before + ' → ' + source + ' · Node 24.10.0 · 03059191-e566-4544-8010-01ed6d32a034' });
+  const artifact = { name: 'native-' + source + '-24.10.0-1', size_in_bytes: 123,
+    workflow_run: { id: 7, head_sha: runner } };
+  let record = original, second, downloads = 0;
+  const driver = githubQualification({ root, policy, run: async (_root, cmd, args) => {
+    if (cmd === 'git') return git(...args);
+    assert.equal(cmd, 'gh');
+    if (args[0] === 'run') { downloads++; return; }
+    assert.equal(args[0], 'api');
+    assert.equal(args.length, 2);
+    if (args[1].includes('/artifacts?')) return JSON.stringify({ artifacts: [artifact] });
+    if (args[1].includes('/jobs?')) return JSON.stringify({ jobs: [{ name: 'systemd', conclusion: 'success' }] });
+    assert.ok(args[1].endsWith('/runs/7'));
+    const response = record;
+    record = second ?? record;
+    return JSON.stringify(response);
+  } });
+  const replay = () => driver.native(context, { runId: 7 });
+  const evidence = await replay();
+  assert.equal(evidence.commit, source);
+  assert.equal(evidence.workflowCommit, runner);
+  await driver.downloadNative(context, evidence, root);
+  await assert.rejects(driver.native({ ...context, receiver: undefined }, { runId: 7 }), /identity differs/);
+  await assert.rejects(driver.native({ ...context, observeOnly: false }, { runId: 7 }), /read-only/);
+  await assert.rejects(driver.native(context, { runId: 8 }), /read-only/);
+  await assert.rejects(driver.native(context, { runId: 7, workflowCommit: source }), /identity differs/);
+  for (const [patch, refusal] of [
+    [{ head_sha: before }, /runner history/],
+    [{ head_sha: modified }, /workflow or harness differs/],
+    [{ head_sha: future }, /outside the candidate history/],
+    [{ head_branch: 'branch' }, /identity differs/],
+    [{ event: 'push' }, /identity differs/],
+    [{ id: 8 }, /identity differs/],
+    [{ path: '.github/workflows/other.yml' }, /identity differs/],
+    [{ display_title: original.display_title.replace(source, runner) }, /identity differs/],
+    [{ display_title: original.display_title.replace(before, source) }, /identity differs/],
+    [{ display_title: original.display_title.replace('24.10.0', '22.23.4') }, /identity differs/],
+  ]) {
+    record = { ...original, ...patch };
+    await assert.rejects(replay(), refusal);
+  }
+  record = original;
+  second = { ...record, run_attempt: 2 };
+  await assert.rejects(replay(), /attempt changed/);
+  await assert.rejects(driver.downloadNative(context, evidence, root), /changed before download/);
+  second = undefined;
+  record = original;
+  artifact.workflow_run.head_sha = source;
+  await assert.rejects(driver.downloadNative(context, evidence, root), /artifact is missing/);
+  artifact.workflow_run = { head_sha: runner };
+  await assert.rejects(driver.downloadNative(context, evidence, root), /artifact is missing/);
+  assert.equal(downloads, 1);
+});
+
+// Optional read-only acceptance against a retained installation. Only workflow
+// metadata and git history are read. The archive under test is the local copy.
+if (process.env.OMNITRON_RECEIVER_PROOF) test('observe retained native receiver', async () => {
+  const file = process.env.OMNITRON_RECEIVER_PROOF;
+  const proof = JSON.parse(await fs.readFile(file, 'utf8'));
+  const { context, runId } = baselineInput({ PREVIOUS: proof.commit, CANDIDATE: process.env.OMNITRON_RECEIVER_TARGET,
+    TARGET_NODE: proof.node.slice(1), PREVIOUS_QUALIFICATION: [proof.runId, proof.previous, proof.runtime].join(':') });
+  const directory = path.dirname(file);
+  let transfers = 0;
+  const run = async (root, cmd, args, options) => {
+    if (cmd === 'gh' && args[0] === 'run') {
+      assert.deepEqual(args, ['run', 'download', String(runId), '--repo', deliveryPolicy.repository, '--name',
+        'native-' + proof.commit + '-' + context.node + '-' + proof.attempt, '--dir', directory]);
+      transfers++;
+      return;
+    }
+    assert.ok(cmd === 'gh' && args[0] === 'api' && args.length === 2 ||
+      cmd === 'git' && args[0] === '--no-replace-objects' && ['merge-base', 'diff-tree'].includes(args[1]));
+    return releaseCommand(root, cmd, args, options);
+  };
+  const provider = githubQualification({ root: process.cwd(), policy: deliveryPolicy, run });
+  await provider.ci(context);
+  const evidence = await provider.native(context, { runId });
+  assert.equal(evidence.id, runId);
+  assert.equal(evidence.attempt, proof.attempt);
+  assert.equal(evidence.commit, proof.commit);
+  await provider.downloadNative(context, evidence, directory);
+  assert.equal(transfers, 1);
+  await retainNativeRuntime({ directory, context, evidence, observeOnly: true });
 });
 
 test('a lost dispatch response is reconciled without sending another workflow', async () => {

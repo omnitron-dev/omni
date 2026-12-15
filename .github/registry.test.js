@@ -118,7 +118,11 @@ test('only the exact previously qualified receiver can reach the rehearsal', asy
   const calls = [];
   const provider = {
     async ci(c) { calls.push('ci'); assert.equal(c.commit, previous); assert.equal(c.observeOnly, true); },
-    async native(c, saved) { calls.push('native'); assert.equal(saved.runId, 132); return {id: saved.runId}; },
+    async native(c, saved) {
+      calls.push('native'); assert.equal(saved.runId, 132);
+      assert.deepEqual(c.receiver, { runId: 132, digest, candidate: input.CANDIDATE });
+      return { id: saved.runId, commit: c.commit, workflowCommit: c.commit, attempt: 1 };
+    },
   };
   const retain = async options => {
     assert.equal(options.readerCommit, input.CANDIDATE);

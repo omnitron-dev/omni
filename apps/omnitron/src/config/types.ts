@@ -1138,6 +1138,8 @@ export interface AggregatedHealthDto {
   apps: Record<
     string,
     {
+      /** Owner launch generation captured before probing. Older owners omit it. */
+      generation?: string;
       status: 'healthy' | 'degraded' | 'unhealthy';
       checks: Array<{ name: string; status: 'pass' | 'warn' | 'fail'; message?: string }>;
     }

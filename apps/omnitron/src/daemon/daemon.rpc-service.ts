@@ -349,6 +349,7 @@ export class DaemonRpcService implements IDaemonService {
     for (const [name, health] of Object.entries(answered)) {
       apps[name] = health
         ? {
+            ...(health.generation !== undefined && { generation: health.generation }),
             status: health.status,
             checks: health.checks.map((c) => ({ name: c.name, status: c.status, ...(c.message ? { message: c.message } : {}) })),
           }

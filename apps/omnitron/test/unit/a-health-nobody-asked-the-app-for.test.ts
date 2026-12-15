@@ -131,8 +131,46 @@ describe('the orchestrator asks every process of the app, by the name the operat
       resolveAppName: (name: string) => OrchestratorService.prototype.resolveAppName.call(self as never, name),
     };
     const getHealth = (name?: string) => OrchestratorService.prototype.getHealth.call(self as never, name);
-    return { getHealth, asked };
+    return { getHealth, asked, handle, handles: self.handles };
   };
+
+  it('binds the sample to the owner handle even for children unaware of generations', async () => {
+    const o = orchestratorWith({ http: answer('healthy') });
+    Object.assign(o.handle, { generation: 'original' });
+    expect((await o.getHealth())['sample/dev/main']).toMatchObject({ status: 'healthy', generation: 'original' });
+    const pending = o.getHealth();
+    o.handles.set('sample/dev/main', Object.assign({}, o.handle, { generation: 'replacement' }));
+    const sample = (await pending)['sample/dev/main'];
+    expect(sample).toMatchObject({ status: 'degraded', generation: 'original' });
+    expect(sample?.checks[0]?.message).toContain('measurement_superseded');
+  });
+
+  it('invalidates a reading if worker membership changes during a probe', async () => {
+    const o = orchestratorWith({ http: answer('healthy') });
+    const handle = Object.assign(o.handle, { generation: 'current', releaseRevision: 1 });
+    const pending = o.getHealth();
+    handle.releaseRevision++;
+    expect((await pending)['sample/dev/main']).toMatchObject({ status: 'degraded', generation: 'current' });
+  });
+
+  it('rechecks an earlier batch when a slower sibling observes a replacement', async () => {
+    const o = orchestratorWith({ http: answer('healthy') });
+    Object.assign(o.handle, { generation: 'original' });
+    for (let index = 1; index < 4; index++) o.handles.set(`worker-${index}`, { ...o.handle });
+    o.handles.set('last', { ...o.handle, supervisor: { ...o.handle.supervisor, getChildHealth: async () => {
+      o.handles.set('sample/dev/main', Object.assign({}, o.handle, { generation: 'replacement' }));
+      return answer('healthy');
+    } } });
+    const samples = await o.getHealth();
+    expect(samples['sample/dev/main']).toMatchObject({ status: 'degraded', generation: 'original' });
+    expect(samples['last']?.status).toBe('healthy');
+  });
+
+  it('does not label a cached healthy verdict as a fresh measurement when no children answered', async () => {
+    const o = orchestratorWith({});
+    Object.assign(o.handle, { generation: 'current', lastHealth: answer('healthy') });
+    expect((await o.getHealth())['sample/dev/main']).toBeNull();
+  });
 
   it('asks all three of main\'s processes, not the first', async () => {
     const o = orchestratorWith({
@@ -217,6 +255,13 @@ describe('the report keeps the daemon apart from the apps', () => {
     expect(out.daemon).toBeUndefined();
     expect(Object.keys(out.apps)).toEqual(['sample/dev/main']);
     expect(out.overall).toBe('unhealthy');
+  });
+
+  it('forwards only generations supplied by the measuring owner', async () => {
+    const current = { ...answer('healthy'), generation: 'original' };
+    const out = await rpcWith({ api: current, worker: answer('healthy') }).getHealth({});
+    expect(out.apps['api']).toMatchObject({ status: 'healthy', generation: 'original' });
+    expect(out.apps['worker']).not.toHaveProperty('generation');
   });
 
   it('refuses a name it does not have, instead of answering healthy about nothing', async () => {

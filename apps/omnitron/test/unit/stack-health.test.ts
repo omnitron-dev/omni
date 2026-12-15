@@ -23,6 +23,33 @@ it('does not promote missing, foreign or unreadable health to healthy', () => {
     expect(observeStackHealth(info, new Map([['local', answers]]), at).health?.status).toBe('unknown');
   }
 });
+it('accepts legacy readings but never joins a remote sample to an unverified generation', () => {
+  const remote = { ...info, type: 'cluster', placements: [{ nodeKey: 'a', appsObserved: true,
+    apps: [{ name: 'api', expected: true, process: { name: 'sample/dev/api', status: 'online', generation: 'new' } },
+      { name: 'worker', expected: true, process: { name: 'sample/dev/worker', status: 'online' } }] }] } as IStackInfo;
+  const observe = (api: typeof good & { generation?: string }, worker = good) =>
+    observeStackHealth(remote, new Map([['a', { 'sample/dev/api': api, 'sample/dev/worker': worker }]]), at);
+  expect(observe(good).health?.status).toBe('healthy');
+  const matched = { ...good, generation: 'new' };
+  expect(observe(matched).health?.status).toBe('healthy');
+  expect(observe(matched, matched).apps[1]?.health).toBe('unknown');
+  for (const generation of ['old', '']) {
+    const result = observe({ ...good, generation });
+    expect(result.health?.status).toBe('unknown');
+    expect(result.health?.apps[0]?.checks[0]?.message).toContain('generation');
+  }
+});
+it('rejects stale local owner samples when the process inventory itself looks stable', async () => {
+  const current = { ...info, apps: info.apps.map(app => ({ ...app, generation: 'new' })) };
+  const service: ProjectService = Object.assign(Object.create(ProjectService.prototype), {
+    orchestrator: { getHealth: async () => ({
+      'sample/dev/api': { ...good, generation: 'old' }, 'sample/dev/worker': { ...good, generation: 'new' },
+    }) },
+    getStack: () => current,
+  });
+  const result = await service.withRemoteAppStatuses('sample', current);
+  expect(result.apps.map(app => app.health)).toEqual(['unknown', 'healthy']);
+});
 it('preserves every physical replica and identifies a missing node observation', () => {
   const remote = { ...info, type: 'cluster', placements: ['a', 'b'].map(nodeKey => ({ nodeKey, appsObserved: true,
     apps: [{ name: 'api', expected: true, process: { name: 'sample/dev/api', status: 'online' } }] })) } as IStackInfo;

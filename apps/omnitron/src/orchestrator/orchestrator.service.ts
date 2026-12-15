@@ -182,6 +182,8 @@ function mapStrategy(strategy: string): SupervisionStrategy {
 
 export { effectiveAppName, ensureNamespacedEntry } from './app-name.js';
 
+type ApplicationHealth = IHealthStatus & Pick<ProcessInfoDto, 'generation'>;
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
@@ -2350,15 +2352,23 @@ export class OrchestratorService extends EventEmitter {
    * matched nothing and the answer was empty. An unknown name answers `{}`,
    * and the caller says so.
    */
-  async getHealth(name?: string): Promise<Record<string, IHealthStatus | null>> {
+  async getHealth(name?: string): Promise<Record<string, ApplicationHealth | null>> {
     const wanted = name === undefined ? undefined : this.resolveAppName(name);
     if (name !== undefined && wanted === undefined) return {};
 
-    const result: Record<string, IHealthStatus | null> = {};
-
-    const entries = [...this.handles].filter(([appName]) => !wanted || appName === wanted);
-    const measure = async ([appName, handle]: [string, AppHandle]) => {
-
+    const result: Record<string, ApplicationHealth | null> = {};
+    // Capture identities before the first probe. A later inventory read can
+    // already describe a replacement with the same name, or a pool with no PID.
+    const entries = [...this.handles].filter(([appName]) => !wanted || appName === wanted)
+      .map(([appName, handle]) => {
+        const { generation, supervisor, entry, releaseRevision, healthRunId, pid, restarts } = handle;
+        const current = () => this.handles.get(appName) === handle && handle.generation === generation &&
+          handle.supervisor === supervisor && handle.entry === entry && handle.releaseRevision === releaseRevision &&
+          handle.healthRunId === healthRunId && handle.pid === pid && handle.restarts === restarts;
+        return { appName, handle, generation, current };
+      });
+    const measure = async ({ appName, handle, current }: (typeof entries)[number]) => {
+      if (!current()) return;
       if (handle.status !== 'online') {
         result[appName] = notRunningHealth(handle.status);
         return;
@@ -2374,19 +2384,14 @@ export class OrchestratorService extends EventEmitter {
         }
         if (handle.entry && this.readinessMonitor.isConfigured(handle.entry)) answers.push(['readiness', await this.readinessMonitor.check(handle, handle.entry, handle.healthRunId)]);
         const health = handle.status !== 'online' ? notRunningHealth(handle.status)
-          : answers.length > 0 ? combineProcessHealth(answers) : handle.lastHealth;
-        handle.lastHealth = health;
+          : answers.length > 0 ? combineProcessHealth(answers) : null;
         result[appName] = health;
       } else {
         const runId = handle.healthRunId;
         const declaration = handle.entry;
         const measured = await this.readinessMonitor.check(handle, declaration, runId);
-        if (runId !== handle.healthRunId || declaration !== handle.entry) {
-          result[appName] = { timestamp: Date.now(), status: 'degraded', checks: [{ name: 'readiness', status: 'warn', message: 'measurement_superseded: application restarted or its declaration changed during this probe; request a fresh measurement.' }] };
-          return;
-        }
+        if (!current()) return;
         const health = handle.status === 'online' ? measured : notRunningHealth(handle.status);
-        handle.lastHealth = health;
         result[appName] = health;
         const signature = JSON.stringify([health.status, health.checks.map(c => [c.name, c.status, c.status === 'pass' ? '' : c.message])]);
         if (this.readinessSignatures.get(handle) !== signature) {
@@ -2400,6 +2405,19 @@ export class OrchestratorService extends EventEmitter {
     };
     // Keep a fleet of failed endpoints from serializing the entire health response.
     for (let offset = 0; offset < entries.length; offset += 4) await Promise.all(entries.slice(offset, offset + 4).map(measure));
+
+    // An earlier batch can change while a slower peer is being measured.
+    for (const { appName, handle, generation, current } of entries) {
+      if (!current()) {
+        result[appName] = { timestamp: Date.now(), status: 'degraded', checks: [{ name: 'readiness', status: 'warn',
+          message: 'measurement_superseded: application changed during this probe. Request a fresh measurement.' }] };
+      } else {
+        if (handle.status !== 'online') result[appName] = notRunningHealth(handle.status);
+        handle.lastHealth = result[appName] ?? null;
+      }
+      const sample = result[appName];
+      if (sample && generation !== undefined) result[appName] = { ...sample, generation };
+    }
 
     return result;
   }

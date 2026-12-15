@@ -751,8 +751,14 @@ export async function createContainer(config: ResolvedContainer, options: { full
 }
 
 export class ContainerAllocationRefused extends Error {}
+/** A complete name lookup found no staged container. This is not a refusal:
+ * the original create may still complete, and its nonce must stay reserved. */
+export class PreparedContainerNotObserved extends Error {}
+type RecordPreparedId = (id: string) => Promise<void>;
 export type PreparedContainerAction =
-  | { operation: 'allocate' | 'discover' | 'verify' | 'discard'; creation: string; id?: string }
+  | { operation: 'allocate' | 'discover' | 'verify'; creation: string; id?: string }
+  | { operation: 'discard'; creation: string; id?: string; recordId: RecordPreparedId }
+  | { operation: 'discard'; creation: string; id: string; recordId?: RecordPreparedId }
   | { operation: 'publish'; creation: string; id: string; stagedName: string;
       configure: (running: boolean) => Promise<void>;
       issued: 'allocated' | 'renaming' | 'starting'; record: (effect: 'allocated' | 'renaming' | 'starting') => Promise<void> };
@@ -761,6 +767,7 @@ export type PreparedContainerAction =
 export async function preparedContainer(config: ResolvedContainer, action: PreparedContainerAction): Promise<string> {
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(action.creation) ||
       action.id !== undefined && !/^[a-f0-9]{64}$/.test(action.id) ||
+      action.operation === 'discard' && (!action.id || action.recordId !== undefined) && typeof action.recordId !== 'function' ||
       action.operation === 'verify' && !action.id) throw Error('Invalid prepared Docker allocation identity');
   return provisionContainer(config, { fullId: true, pull: 'never' }, action);
 }
@@ -872,7 +879,11 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
 
   // A timed-out Docker request can become visible later. Only create is issued before
   // the immutable ID is known, so a late allocation cannot also start serving.
-  const deadline = performance.now() + LONG_REQUEST_TIMEOUT;
+  // Only preallocation happens while all serving processes remain untouched.
+  // A slow volume can publish the Created ID long after the client has timed
+  // out. Extend observation only, never the create call or a serving outage.
+  const preallocating = staged?.operation === 'allocate' || staged?.operation === 'discover';
+  const deadline = performance.now() + (preallocating ? 2 : 1) * LONG_REQUEST_TIMEOUT;
   const remaining = (phase: string, id?: string, cause?: unknown) => {
     const ms = Math.ceil(deadline - performance.now());
     if (ms <= 0) throw Error(`Docker ${phase} is unconfirmed for ${config.name} (creation ${creation}${id ? ', id ' + id : ''})`, { cause });
@@ -922,6 +933,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
     const failure = cause;
     let checkedNetwork = false;
     let removedPhantom = false;
+    let pollMs = 500;
     for (;;) {
       let actual;
       try { actual = await inspect(id); }
@@ -952,7 +964,8 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
         throw Error(`Docker ${phase} left ${actual.containerId} in state ${actual.status}`, { cause });
       }
       if (reply === 'refused') throw cause;
-      await new Promise(resolve => setTimeout(resolve, Math.min(500, remaining(phase, id, cause))));
+      await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, remaining(phase, id, cause))));
+      if (preallocating) pollMs = Math.min(5000, pollMs * 2);
       remaining(phase, id, cause);
     }
   };
@@ -962,7 +975,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
     try {
       // Keep time to inspect the committed effect even if the client never
       // receives its reply. Creation, startup and all observations share the deadline.
-      const id = (await executeDocker(args, { timeout: Math.ceil(remaining('create') / 2) })).stdout.trim();
+      const id = (await executeDocker(args, { timeout: Math.ceil(Math.min(LONG_REQUEST_TIMEOUT, remaining('create')) / 2) })).stdout.trim();
       if (/^[a-f0-9]{64}$/.test(id)) return { id, running: false };
       failure = Error('Docker create returned no immutable container ID');
     } catch (error) {
@@ -1033,12 +1046,20 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
     }
     if (staged.operation === 'discard') {
       const state = await inspect(staged.id);
-      if (!state && !staged.id) throw Error('Docker allocation is still unconfirmed for ' + config.name + ' (creation ' + creation + ')');
-      if (state) {
-        if (state.status !== 'created') throw Error('Cannot discard a prepared container in state ' + state.status);
-        await removeContainer(state.id);
-        if (await inspect(state.id)) throw Error('Prepared Docker removal is unconfirmed for ' + state.id);
+      if (!state && !staged.id) throw new PreparedContainerNotObserved(
+        'Docker allocation is still unconfirmed for ' + config.name + ' (creation ' + creation + ')');
+      if (!state) return '';
+      if (state.status !== 'created') throw Error('Cannot discard a prepared container in state ' + state.status);
+      if (staged.recordId) {
+        // Persist the verified ID before removal, even if its reply is lost. Recheck
+        // by that exact ID after the write, never by the potentially reused name.
+        await staged.recordId(state.id);
+        const confirmed = await inspect(state.id);
+        if (!confirmed) return '';
+        if (confirmed.status !== 'created') throw Error('Cannot discard a prepared container in state ' + confirmed.status);
       }
+      await removeContainer(state.id);
+      if (await inspect(state.id)) throw Error('Prepared Docker removal is unconfirmed for ' + state.id);
       return '';
     }
     const id = staged.operation === 'allocate' ? (await allocate()).id : staged.id;

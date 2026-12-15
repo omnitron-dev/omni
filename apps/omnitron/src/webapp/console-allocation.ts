@@ -6,7 +6,7 @@ import { isIP } from 'node:net';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { RuntimeObservationConflict, RuntimeObservationUnconfirmed } from '../daemon/runtime-observation.js';
 import { readPrivateRecord, writePrivateRecord } from '../daemon/execution-journal.js';
-import { ContainerAllocationRefused, containerSpecHash, ensureImage, preparedContainer, reviewedContainerState, requestReviewedContainerRemoval } from '../infrastructure/container-runtime.js';
+import { ContainerAllocationRefused, PreparedContainerNotObserved, containerSpecHash, ensureImage, preparedContainer, reviewedContainerState, requestReviewedContainerRemoval } from '../infrastructure/container-runtime.js';
 import { resolveOmnitronNginx } from '../infrastructure/service-resolver.js';
 import { CONSOLE_INSTANCE_LABEL, assertConsoleOwnership, consoleContainerName, inspectInstalledConsole } from './console-container.js';
 import type { ResolvedContainer } from '../infrastructure/types.js';
@@ -60,7 +60,7 @@ interface Allocation {
   sourceHash: string;
   desiredHash: string;
   id?: string;
-  phase: 'allocating' | 'refused' | 'allocated' | 'renaming' | 'starting' | 'published' | 'discarded';
+  phase: 'allocating' | 'refused' | 'allocated' | 'renaming' | 'starting' | 'published' | 'discard-pending' | 'discarded';
 }
 
 /** The native update owns one private journal per reviewed plan and direction, including a lost Docker reply. */
@@ -89,8 +89,8 @@ export class ReviewedConsoleAllocation {
         typeof record.originalConfig !== 'string' || hash(record.originalConfig) !== this.publication.configuration.sha256 ||
         !/^[a-f0-9]{64}$/.test(record.sourceHash) || !/^[a-f0-9]{64}$/.test(record.desiredHash) ||
         !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(record.creation) ||
-        !['allocating', 'refused', 'allocated', 'renaming', 'starting', 'published', 'discarded'].includes(record.phase) ||
-        (record.id !== undefined || !['allocating', 'refused', 'discarded'].includes(record.phase)) && !/^[a-f0-9]{64}$/.test(record.id ?? '')))
+        !['allocating', 'refused', 'allocated', 'renaming', 'starting', 'published', 'discard-pending', 'discarded'].includes(record.phase) ||
+        (record.id !== undefined || !['allocating', 'refused', 'discard-pending', 'discarded'].includes(record.phase)) && !/^[a-f0-9]{64}$/.test(record.id ?? '')))
       throw Error('Prepared Console receipt differs from its reviewed allocation');
     return record;
   }
@@ -236,15 +236,41 @@ export class ReviewedConsoleAllocation {
     });
   }
 
-  async discard(restored = false): Promise<void> {
-    await withKernelFileLock(this.file + '.lock', async () => {
+  /** A lost create can still produce a stopped container. Retire its exact
+   * name and nonce before releasing a pre-admission update. Never publish it. */
+  async discard(restored = false, defer?: { creation?: string }): Promise<string | undefined> {
+    return withKernelFileLock(this.file + '.lock', async () => {
       const record = await this.read();
-      if (!record || record.phase === 'discarded' || record.phase === 'refused') return;
+      if (defer?.creation !== undefined && (record?.creation !== defer.creation ||
+          !['discard-pending', 'discarded'].includes(record.phase)))
+        throw Error('Pending Console cleanup does not match the original creation');
+      if (!record || record.phase === 'discarded' || record.phase === 'refused') return undefined;
       // A verified restoration has retired the previously published canonical ID.
-      if (restored && record.phase === 'published') return;
-      if (!restored && record.phase !== 'allocated' && record.phase !== 'allocating') throw Error('Cannot discard a Console that entered publication');
-      await preparedContainer(this.staged, { operation: 'discard', creation: record.creation, ...(record.id && { id: record.id }) });
+      if (restored && record.phase === 'published') return undefined;
+      if (!restored && !['allocated', 'allocating', 'discard-pending'].includes(record.phase))
+        throw Error('Cannot discard a Console that entered publication');
+      try {
+        await preparedContainer(this.staged, { operation: 'discard', creation: record.creation, ...(record.id && { id: record.id }),
+          recordId: async id => {
+            if (record.id && record.id !== id) throw Error('Prepared Console identity changed during cleanup');
+            record.id = id;
+            record.phase = 'discard-pending';
+            await writePrivateRecord(this.file, record);
+          } });
+      } catch (error) {
+        if (!(error instanceof PreparedContainerNotObserved) || !defer || restored || this.direction !== 'target' ||
+            record.id || !['allocating', 'discard-pending'].includes(record.phase)) throw error;
+        if (!defer.creation) {
+          const original = await reviewedContainerState(this.spec.name);
+          if (!original || original.status !== 'running' || assertConsoleOwnership(original, this.home) !== this.publication.containerId)
+            throw Error('Cannot defer Console cleanup without its original serving container', { cause: error });
+          this.checkConfig(await consoleConfigIdentity(this.home), [record.sourceHash]);
+          await writePrivateRecord(this.file, { ...record, phase: 'discard-pending' });
+        }
+        return record.creation;
+      }
       await writePrivateRecord(this.file, { ...record, phase: 'discarded' });
+      return undefined;
     });
   }
 

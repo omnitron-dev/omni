@@ -707,8 +707,13 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         : 'Allocating the retained Console before retiring the candidate.');
       const release = reviewedRuntimeConsole(plan, direction)!;
       const proof = release.artifact === reference.artifact && installed(release.artifact) === reference.directory && runtimeInspections.get(reference);
-      await selected.prepare(generateNginxConfig('host.docker.internal', port + 1, port + 2),
-        proof ? { directory: reference.directory, assertUnchanged: proof.assertUnchanged } : undefined);
+      const started = performance.now();
+      const timer = setInterval(() => progress('Waiting for Docker to confirm the prepared Console (' +
+        Math.floor((performance.now() - started) / 1000) + 's). The serving processes have not been stopped.'), 60_000);
+      try {
+        await selected.prepare(generateNginxConfig('host.docker.internal', port + 1, port + 2),
+          proof ? { directory: reference.directory, assertUnchanged: proof.assertUnchanged } : undefined);
+      } finally { clearInterval(timer); }
     },
     async retireConsole(plan, direction) {
       const selected = allocation(plan, direction);
@@ -730,9 +735,9 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       if (!await sameRetainedIntent(plan, configuration))
         throw Error('Retained next-start intent changed during backup admission');
     },
-    async releaseAdmission(plan, planDigest, requested) {
+    async releaseAdmission(plan, planDigest, requested, defer) {
       if (requested) await runtimeControl(service => service.runtimeRestartRelease({ planDigest }), plan.before.backendPid);
-      await allocation(plan, 'target')?.discard();
+      return allocation(plan, 'target')?.discard(false, requested ? undefined : defer);
     },
     async validateStop(previous, plan, rollbackPlan, verifyAllocation = true) {
       if (rollbackPlan?.consolePublication) {

@@ -69,7 +69,7 @@ export interface RuntimeUpdateActions {
   /** Quiesce only the reviewed backup attempts, then obtain the strict certificate. */
   admit(plan: RuntimeUpdatePlan, digest: string): Promise<void>;
   /** Release only this plan's admission; never stop or restore application processes. */
-  releaseAdmission(plan: RuntimeUpdatePlan, digest: string, requested: boolean): Promise<void>;
+  releaseAdmission(plan: RuntimeUpdatePlan, digest: string, requested: boolean, defer?: { creation?: string }): Promise<void | string>;
   validateStop(previous: RuntimeUpdateRetiringIdentity, plan?: RuntimeUpdatePlan, rollbackPlan?: RuntimeUpdatePlan, verifyAllocation?: boolean): Promise<void>;
   stop(previous: RuntimeUpdateRetiringIdentity): Promise<unknown>;
   /** Hold the checked inventory and journal writers until native retirement is issued. */
@@ -96,13 +96,28 @@ function assertPrepared(record: PreparedRuntimeUpdate): void {
       record.digest !== runtimeUpdatePlanDigest(record.plan)) throw Error('The local update record does not match its reviewed plan');
 }
 
+/** No other path may release the update lock while the create outcome is unknown. */
+function preAdmissionOnly(receipt: RuntimeUpdateReceipt) {
+  return Boolean(receipt.plan.consolePublication && receipt.consoleAllocation?.target?.startedAt &&
+    !receipt.consoleAllocation.target.readyAt && !receipt.consoleAllocation.previous &&
+    receipt.admissionRequestedAt === undefined && !receipt.acceptance && !receipt.rollbackOwner && !receipt.restoreAttempted &&
+    receipt.phaseEnteredAt?.draining && Object.keys(receipt.phaseEnteredAt).every(phase => phase === 'draining' || phase === 'aborted'));
+}
+
 export async function readRuntimeUpdateReceipt(directory: string, digest?: string): Promise<RuntimeUpdateReceipt | null> {
   if (digest !== undefined && !hash.test(digest)) throw Error('Use the full SHA-256 of the local update plan');
   let receipt = await readPrivateRecord<RuntimeUpdateReceipt>(path.join(directory, 'current.json'));
   if (digest && receipt?.digest !== digest) receipt = await readPrivateRecord<RuntimeUpdateReceipt>(path.join(directory, digest + '.json'));
+  return validateRuntimeUpdateReceipt(receipt, digest);
+}
+
+function validateRuntimeUpdateReceipt(receipt: RuntimeUpdateReceipt | null, digest?: string) {
   if (receipt) {
     assertPrepared(receipt);
     if (receipt.restoreGuardian) assertGuardianReference(receipt.plan, receipt.restoreGuardian);
+    if (receipt.consoleCleanup && (receipt.phase !== 'aborted' || !preAdmissionOnly(receipt) ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(receipt.consoleCleanup.creation)))
+      throw Error('Invalid deferred Console cleanup receipt');
     if (!phases.has(receipt.phase) || typeof receipt.updatedAt !== 'string' || digest && receipt.digest !== digest)
       throw Error('Invalid local update receipt');
   }
@@ -166,20 +181,39 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     const releaseAdmission = async (error?: string) => {
       if (!record || record.phase !== 'draining') throw Error('No runtime update admission is pending');
       try {
-        await actions.releaseAdmission(record.plan, record.digest, !record.plan.consolePublication || record.admissionRequestedAt !== undefined);
+        const defer = preAdmissionOnly(record) && operation === 'recover';
+        const creation = await actions.releaseAdmission(record.plan, record.digest,
+          !record.plan.consolePublication || record.admissionRequestedAt !== undefined, defer ? {} : undefined);
+        if (creation && !defer) throw Error('Console cleanup cannot be deferred after admission');
         delete record.recoveryError;
-        return await save('aborted', { ...(error && { error }) });
+        return await save('aborted', { ...(error && { error }), ...(creation && { consoleCleanup: { creation } }) });
       } catch (cause) {
         const recoveryError = cause instanceof Error ? cause.message : String(cause);
         await save('draining', { ...(error && { error }), recoveryError });
         throw Error('Runtime admission release is unconfirmed; inspect and recover this plan: ' + recoveryError, { cause });
       }
     };
+    // Sweep only verified pre-admission tombstones. Never try create or start
+    // here. A delayed stopped container remains bound to the original nonce.
+    const finishCleanup = async (prior: RuntimeUpdateReceipt) => {
+      const cleanup = prior.consoleCleanup;
+      if (!cleanup || cleanup.completedAt) return;
+      if (path.join(prior.plan.instance, 'runtime/local-updates') !== directory)
+        throw Error('Deferred Console cleanup belongs to another instance');
+      const pending = await actions.releaseAdmission(prior.plan, prior.digest, false, { creation: cleanup.creation });
+      if (pending) {
+        if (pending !== cleanup.creation) throw Error('Deferred Console cleanup identity changed');
+        return;
+      }
+      const consoleCleanup = { ...cleanup, completedAt: new Date().toISOString() };
+      if (prior === record) await save('aborted', { consoleCleanup });
+      else await writePrivateRecord(path.join(directory, prior.digest + '.json'), { ...prior, consoleCleanup });
+    };
     const recover = async () => {
       if (!record) throw Error('No local update is available for recovery');
       // Admission precedes every process effect. Losing its acknowledgement
       // requires releasing this exact quiesce, never an application restart.
-      if (record.phase === 'aborted') return record;
+      if (record.phase === 'aborted') { await finishCleanup(record); return record; }
       if (record.phase === 'draining') return releaseAdmission(record.error);
       const plan = record.plan;
       const accepted = record.phase === 'accepted' ||
@@ -247,6 +281,16 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       return recover();
     }
     if (record && !finished.has(record.phase)) throw Error('A local update is unfinished (' + record.phase + '). Inspect its status and recover its exact plan ' + record.digest);
+    if (operation === 'prepare') {
+      if (record) await finishCleanup(record);
+      for (const file of await fs.readdir(directory)) {
+        if (!/^[a-f0-9]{64}\.json$/.test(file) || file === record?.digest + '.json') continue;
+        const prior = await readPrivateRecord<RuntimeUpdateReceipt>(path.join(directory, file));
+        if (!prior?.consoleCleanup || prior.consoleCleanup.completedAt) continue;
+        validateRuntimeUpdateReceipt(prior, file.slice(0, -5));
+        await finishCleanup(prior);
+      }
+    }
     if (record?.phase === 'accepted' && review === record.digest) {
       await actions.accept(record.plan, 'target', true);
       return record;
@@ -259,7 +303,19 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     }
     const observed = await actions.prepare(prepared?.plan);
     const preflightHealth: NonNullable<RuntimeUpdateReceipt['preflightHealth']> = [];
-    const plan = prepared ? retainReviewedHealth(observed, prepared.plan, preflightHealth) : observed;
+    let plan = prepared ? retainReviewedHealth(observed, prepared.plan, preflightHealth) : observed;
+    // A repeated review of unchanged inputs must never reuse a retired Docker name.
+    if (plan.consolePublication) {
+      const attempted = new Set<string>();
+      for (;;) {
+        const key = runtimeUpdatePlanDigest(plan);
+        const prior = await readRuntimeUpdateReceipt(directory, key);
+        if (!prior?.consoleCleanup) break;
+        if (attempted.has(key)) throw Error('Cyclic Console allocation history');
+        attempted.add(key);
+        plan = { ...plan, retryAfter: key };
+      }
+    }
     if (operation === 'prepare' && record?.phase === 'accepted' && record.plan.target.artifact === plan.target.artifact &&
         plan.before.backend === plan.target.artifact && plan.before.owner === plan.target.artifact && plan.before.guardian === plan.target.artifact) {
       const declarations = (snapshot: RuntimeUpdatePlan) => snapshot.stacks.map(({ project, stack, enabled, startReview, selection, savedSelection }) =>

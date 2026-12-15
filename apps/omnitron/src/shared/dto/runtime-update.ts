@@ -172,6 +172,8 @@ export interface RuntimeConsoleConfigIdentity {
 
 export interface RuntimeUpdatePlan {
   protocol: 1;
+  /** A former create can arrive late. A new attempt must have its own immutable Docker name. */
+  retryAfter?: string;
   stackAdmissionProtocol?: 1;
   /** Native incumbent and binding reviewed before allocating its successor. Absent on older plans. */
   consolePublication?: { containerId: string; address: string; port: number; configuration: RuntimeConsoleConfigIdentity };
@@ -233,6 +235,8 @@ export interface RuntimeUpdateReceipt extends PreparedRuntimeUpdate {
   /** Set before contacting the serving daemon after a reviewed Console has been allocated. */
   admissionRequestedAt?: string;
   consoleAllocation?: Partial<Record<'target' | 'previous', { startedAt: string; readyAt?: string }>>;
+  /** The update was aborted before admission. Only cleanup of this stopped allocation is allowed. */
+  consoleCleanup?: { creation: string; completedAt?: string };
   rollbackOwner?: RuntimeUpdateRetiringIdentity;
   restoreAttempted?: true;
   /** Existing guardian transaction, retained before its first effect. */

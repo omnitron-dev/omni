@@ -787,6 +787,19 @@ to retry pending work. The installation and update plan have their own receipts.
 On a slow external volume each cleanup attempt has the same 30-minute limit
 as dependency installation. An interrupted attempt retains its receipt.
 Retrying checks the recorded device, directory identity and lock again.
+
+If Docker loses the reply to a Console create, the local update observes
+the original request for up to 20 minutes in total, while the old applications
+continue to serve. The create call itself is limited to five minutes. The CLI
+reports elapsed time every minute. For a plan still in `draining`, use the exact
+`local-sync --review <plan-sha256> --rollback` command. Before admission, a
+verified serving predecessor and a confirmed missing staging name allow the
+update to abort with `consoleCleanup.creation` pending. This preserves the
+original request identity in case the stopped container appears later.
+An inspection error, a different owner or a running replacement blocks cleanup.
+Subsequent preparations check deferred allocations. The collector records
+the verified Docker ID before removal and records `completedAt` afterwards.
+A retry of the same inputs uses a new staging name tied to `retryAfter`.
 Applying a reviewed digest uses the installation identified by its plan.
 
 Preparation stages the candidate alongside the running installation. The plan

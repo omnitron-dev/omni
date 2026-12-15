@@ -27,7 +27,7 @@ vi.mock('@xec-sh/core', () => ({
     dispose = native.dispose;
   },
 }));
-import { createContainer } from '../../src/infrastructure/container-runtime.js';
+import { containerSpecHash, createContainer, preparedContainer, PreparedContainerNotObserved } from '../../src/infrastructure/container-runtime.js';
 
 const id = 'abcdef1234567890'.repeat(4);
 const config = (): ResolvedContainer => ({
@@ -52,6 +52,117 @@ beforeEach(() => {
   native.inspect.mockImplementation(async () => observation());
 });
 afterEach(() => { vi.useRealTimers(); });
+
+describe('discarding a staged allocation after a lost create reply', () => {
+  const creation = '092ce3c1-e042-4bb1-b543-5e9804a53d71';
+  const spec: ResolvedContainer = { ...published(), labels: { 'omnitron.managed': 'true' },
+    volumes: [{ source: '/fixture', target: '/site', readonly: true }], resources: { memory: '16MiB' } };
+  const staged = () => ({
+    Id: id, Name: '/' + spec.name, State: { Status: 'created' },
+    Config: { Image: spec.image, Labels: { ...spec.labels, 'omnitron.creation': creation,
+      'omnitron.spec-hash': containerSpecHash(spec), 'omnitron.spec-hash-schema': '2' } as Record<string, string> },
+    HostConfig: { PortBindings: { '80/tcp': [{ HostIp: '127.0.0.1', HostPort: '19800' }] },
+      Memory: 16 * 1024 * 1024, MemoryReservation: 0, NanoCpus: 0, ShmSize: 0, CpuPeriod: 0, CpuQuota: 0 },
+    Mounts: [{ Type: 'bind', Source: '/fixture', Destination: '/site', RW: false }],
+  });
+  const absent = (ref: string) => commandFailure('Error response from daemon: No such container: ' + ref);
+  const recordId = vi.fn(async (_id: string) => {});
+  const discard = () => preparedContainer(spec, { operation: 'discard', creation, recordId });
+
+  afterEach(() => {
+    expect(native.create).not.toHaveBeenCalled();
+    expect(native.start).not.toHaveBeenCalled();
+  });
+
+  it('defers only a confirmed missing name without a recorded ID', async () => {
+    native.inspect.mockRejectedValueOnce(absent(spec.name)).mockRejectedValueOnce(absent(id));
+    await expect(discard()).rejects.toBeInstanceOf(PreparedContainerNotObserved);
+    await expect(preparedContainer(spec, { operation: 'discard', creation, id })).resolves.toBe('');
+    expect(native.inspect.mock.calls).toEqual([[spec.name], [id]]);
+    expect(recordId).not.toHaveBeenCalled();
+    expect(native.remove).not.toHaveBeenCalled();
+  });
+
+  it('keeps inspection errors, ambiguous absence and malformed data distinct from a late allocation', async () => {
+    for (const failure of [absent('other'), commandFailure('Docker is unavailable'), lostReply(),
+      Object.assign(absent(spec.name), { signal: 'SIGTERM' }), Object.assign(absent(spec.name), { aborted: true })]) {
+      native.inspect.mockRejectedValueOnce(failure);
+      await expect(discard()).rejects.toBe(failure);
+    }
+    native.inspect.mockResolvedValueOnce(null);
+    await expect(discard()).rejects.toThrow('immutable container ID');
+    expect(recordId).not.toHaveBeenCalled();
+    expect(native.remove).not.toHaveBeenCalled();
+  });
+
+  it('refuses any unverified generation before recording an ID or attempting removal', async () => {
+    for (const mutate of [
+      (row: ReturnType<typeof staged>) => { row.Name = '/foreign'; },
+      row => { row.Config.Labels['omnitron.creation'] = 'other'; },
+      row => { row.Config.Labels['omnitron.managed'] = 'false'; },
+      row => { row.Config.Labels['omnitron.spec-hash'] = 'other'; },
+      row => { row.Config.Image = 'other'; },
+      row => { row.Mounts[0]!.RW = true; },
+      row => { row.HostConfig.Memory = 0; },
+      row => { row.HostConfig.PortBindings['80/tcp'][0]!.HostIp = '0.0.0.0'; },
+      row => { row.State.Status = 'running'; },
+    ] satisfies Array<(row: ReturnType<typeof staged>) => void>) {
+      const row = staged();
+      mutate(row);
+      native.inspect.mockResolvedValueOnce(row);
+      await expect(discard()).rejects.toThrow();
+    }
+    expect(recordId).not.toHaveBeenCalled();
+    expect(native.remove).not.toHaveBeenCalled();
+  });
+
+  it('waits for durable identity, rechecks the ID, then removes only that stopped allocation', async () => {
+    native.inspect.mockResolvedValueOnce(staged()).mockResolvedValueOnce(staged()).mockRejectedValueOnce(absent(id));
+    const started = Promise.withResolvers<void>(), persisted = Promise.withResolvers<void>();
+    recordId.mockImplementationOnce(async () => { started.resolve(); await persisted.promise; });
+    const result = discard();
+    await started.promise;
+    expect(recordId.mock.calls).toEqual([[id]]);
+    expect(native.remove).not.toHaveBeenCalled();
+    persisted.resolve();
+    await expect(result).resolves.toBe('');
+    expect(native.inspect.mock.calls).toEqual([[spec.name], [id], [id]]);
+    expect(native.remove.mock.calls).toEqual([[id, false, {}]]);
+  });
+
+  it('refuses a failed write or an ownership change while persisting the ID', async () => {
+    native.inspect.mockResolvedValue(staged());
+    recordId.mockRejectedValueOnce(Error('journal unavailable'));
+    await expect(discard()).rejects.toThrow('journal unavailable');
+    const changed = staged();
+    changed.Config.Labels['omnitron.creation'] = 'other';
+    native.inspect.mockResolvedValueOnce(staged()).mockResolvedValueOnce(changed);
+    await expect(discard()).rejects.toThrow('another creation');
+    native.inspect.mockResolvedValueOnce(staged()).mockResolvedValueOnce({ ...staged(), State: { Status: 'running' } });
+    await expect(discard()).rejects.toThrow('running');
+    expect(native.remove).not.toHaveBeenCalled();
+  });
+
+  it('requires a durable recorder before acting on a name and accepts disappearance only by the newly recorded ID', async () => {
+    await expect(preparedContainer(spec, { operation: 'discard', creation } as never)).rejects.toThrow('allocation identity');
+    expect(native.inspect).not.toHaveBeenCalled();
+    native.inspect.mockResolvedValueOnce(staged()).mockRejectedValueOnce(absent(id));
+    await expect(discard()).resolves.toBe('');
+    expect(recordId.mock.calls).toEqual([[id]]);
+    expect(native.inspect.mock.calls).toEqual([[spec.name], [id]]);
+    expect(native.remove).not.toHaveBeenCalled();
+  });
+
+  it('confirms absence by the saved ID after a lost removal reply without replaying removal', async () => {
+    native.inspect.mockResolvedValueOnce(staged()).mockResolvedValueOnce(staged()).mockRejectedValueOnce(absent(id));
+    native.remove.mockRejectedValueOnce(lostReply());
+    await expect(discard()).rejects.toThrow('acknowledgement lost');
+    const recorded = recordId.mock.calls[0]![0];
+    await expect(preparedContainer(spec, { operation: 'discard', creation, id: recorded })).resolves.toBe('');
+    expect(native.inspect.mock.calls).toEqual([[spec.name], [id], [id]]);
+    expect(native.remove.mock.calls).toEqual([[id, false, {}]]);
+  });
+});
 
 describe('immutable Docker allocation and startup', () => {
   it('executes bounded, redacted Xec argv and starts only the acknowledged full ID', async () => {

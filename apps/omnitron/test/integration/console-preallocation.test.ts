@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { once } from 'node:events';
@@ -236,7 +237,10 @@ function scenario() {
     prepare: async () => plan,
     prepareConsole: (plan, direction) => host.prepareConsole(plan, direction),
     async admit() { events.push('admit'); await afterAdmission(); },
-    async releaseAdmission(_, _digest, requested) { if (requested) events.push('release'); await allocation('target').discard(); },
+    async releaseAdmission(review, key, requested, defer) {
+      if (requested) { events.push('release'); await allocation('target').discard(); return; }
+      return host.releaseAdmission(review, key, requested, defer);
+    },
     async validateStop(owner, forward, rollback) {
       if (forward) await allocation('target').verify();
       else await expect(host.validateStop(owner, undefined, rollback)).rejects.toBe(ownerStatus);
@@ -428,6 +432,36 @@ it('retains accepted service and application generations when allocation of the 
   expect(await served()).toBe(target.commit);
 });
 
+it('ignores retired formats without pending work but validates an archived cleanup before touching Docker', async () => {
+  const { run, digest } = scenario();
+  await run('prepare');
+  const archived = path.join(directory, 'c'.repeat(64) + '.json');
+  await fs.writeFile(archived, JSON.stringify({ protocol: 0, phase: 'accepted' }), { mode: 0o600 });
+  await expect(run('prepare')).resolves.toMatchObject({ digest });
+  await fs.writeFile(archived, JSON.stringify({ protocol: 0, consoleCleanup: { creation: 'invalid' } }));
+  await expect(run('prepare')).rejects.toThrow('does not match its reviewed plan');
+  expect(events).toEqual([]);
+});
+
+it('accepts a 16-minute late create exactly once before requesting admission', async () => {
+  const { run, ids } = scenario();
+  const clock = performance.now.bind(performance);
+  let offset = 0;
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => clock() + offset);
+  try {
+    afterCreate = () => {
+      expect(pids()).toEqual(ids);
+      expect(events.map(value => value.split(' ')[0])).toEqual(['create']);
+      offset += 960_000;
+      throw lost();
+    };
+    await run('prepare');
+    await expect(run('apply')).resolves.toMatchObject({ phase: 'accepted' });
+    expect(events.map(value => value.split(' ')[0])).toEqual(['create', 'admit', 'stop', 'retire', 'rename', 'start']);
+    expect(await served()).toBe(target.commit);
+  } finally { now.mockRestore(); }
+});
+
 it('recovers a late native create after the deadline without repeating it or requesting admission', async () => {
   const { run, ids } = scenario();
   const clock = performance.now.bind(performance);
@@ -437,7 +471,7 @@ it('recovers a late native create after the deadline without repeating it or req
     afterCreate = () => {
       late = [...containers.values()].find(item => item.State.Status === 'created')!;
       containers.delete(late.Id);
-      offset += 610_000;
+      offset += 1_210_000;
       throw lost();
     };
     await run('prepare');
@@ -449,6 +483,42 @@ it('recovers a late native create after the deadline without repeating it or req
     expect(await run('recover')).toMatchObject({ phase: 'aborted' });
     expect(events.map(value => value.startsWith('create ') ? 'create' : value)).toEqual(['create', 'remove ' + late!.Id]);
     expect([...containers.keys()]).toEqual([originalId]);
+    expect(pids()).toEqual(ids);
+  } finally { now.mockRestore(); }
+});
+
+it('retires a missing pre-admission create, fences its name and collects only its late immutable ID', async () => {
+  const { run, ids, digest, allocation } = scenario();
+  const clock = performance.now.bind(performance);
+  let offset = 0, late: ReturnType<typeof native>;
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => clock() + offset);
+  try {
+    afterCreate = () => {
+      late = [...containers.values()].find(item => item.State.Status === 'created')!;
+      containers.delete(late.Id);
+      offset += 1_210_000;
+      throw lost();
+    };
+    await run('prepare');
+    await expect(run('apply')).rejects.toThrow('allocation is still unconfirmed');
+    await expect(run('recover')).resolves.toMatchObject({ phase: 'aborted', consoleCleanup: { creation: expect.any(String) } });
+    await expect(allocation('target').prepare(targetText())).rejects.toThrow();
+    const next = await run('prepare');
+    expect(next.digest).not.toBe(digest);
+    expect(next.plan.retryAfter).toBe(digest);
+    expect(events).toHaveLength(1);
+    containers.set(late!.Id, late!);
+    beforeRemove = id => {
+      expect(id).toBe(late.Id);
+      expect(JSON.parse(readFileSync(path.join(directory, digest + '-console-target.json'), 'utf8')))
+        .toMatchObject({ phase: 'discard-pending', id });
+    };
+    await run('prepare');
+    expect((await readRuntimeUpdateReceipt(directory))?.consoleCleanup?.completedAt).toBeTruthy();
+    await run('recover');
+    expect(events.map(value => value.split(' ')[0])).toEqual(['create', 'remove']);
+    expect([...containers.keys()]).toEqual([originalId]);
+    expect(await served()).toBe(previous.commit);
     expect(pids()).toEqual(ids);
   } finally { now.mockRestore(); }
 });

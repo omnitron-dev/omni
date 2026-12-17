@@ -101,6 +101,32 @@ describe('sync ingestion failures', () => {
     }
   });
 
+  it('rolls back the whole page on SQL cancellation without issuing one transaction per entry', async () => {
+    const { db, database, service } = receiver();
+    try {
+      const batch = makeBatch(1_000);
+      const ids = batch.entries.map(entry => entry.id);
+      database.function('cancel_statement', () => {
+        throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+      });
+      database.exec(`CREATE TRIGGER cancel_page BEFORE INSERT ON logs WHEN NEW.message = '51'
+        BEGIN SELECT cancel_statement(); END`);
+      const transactions = vi.spyOn(db, 'transaction');
+      const refused = await service.receiveBatch(batch);
+      expect(transactions).toHaveBeenCalledTimes(1);
+      expect(refused).toMatchObject({ failedIds: ids, acceptedIds: [], committedIds: [], discardedIds: [], duplicateIds: [] });
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(0);
+      expect(database.prepare('SELECT count(*) FROM sync_ingested').pluck().get()).toBe(0);
+
+      database.exec('DROP TRIGGER cancel_page');
+      const replay = await service.receiveBatch(batch);
+      expect(new Set(replay.committedIds)).toEqual(new Set(ids));
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(ids.length);
+    } finally {
+      await db.destroy();
+    }
+  });
+
   it('isolates refused rows inside a transaction, with one warning and detail for each failed row', async () => {
     const { db, database, logger, service } = receiver();
     try {

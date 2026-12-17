@@ -869,9 +869,15 @@ export class SyncService {
       });
     } catch (err) {
       const cause = describeError(err);
-      if (!began) {
-        outcome.failed = entries.map(entry => entry.id);
-        return { outcome, causes: new Map([[cause, entries.length]]) };
+      // PostgreSQL cancels a statement with 57014. Splitting a cancelled page
+      // into individual transactions amplifies load and overrides cancellation.
+      // The transaction may have claimed IDs before the rollback. None of
+      // those claims are receipts, including tentative duplicates.
+      if (!began || (err && typeof err === 'object' && 'code' in err && err.code === '57014')) {
+        return {
+          outcome: { accepted: [], duplicates: [], discarded: [], failed: entries.map(entry => entry.id) },
+          causes: new Map([[cause, entries.length]]),
+        };
       }
       this.logger.debug(
         { nodeId, entries: entries.length, error: cause },

@@ -160,10 +160,8 @@ export function managedApplicationCommand(
     process.exitCode=result.status??1;`);
 }
 
-/** Run the installed management SDK with the live system guardian's own Node.
- * The SSH login's Node discovers the OS process. It never loads SQLite native
- * extensions or treats an old /opt/omnitron/current alias as a serving identity. */
-export function managedHostCommand(request: ManagedHostRequest): string {
+/** The exact program and request passed to the installed guardian's Node. */
+export function managedKernelInvocation(request: ManagedHostRequest) {
   const program = readFileSync(new URL('../../data/operations/managed-kernel.mjs', import.meta.url), 'utf8');
   const source = [
     'const commandFailure=' + commandFailure.toString() + ';',
@@ -175,6 +173,14 @@ export function managedHostCommand(request: ManagedHostRequest): string {
     program,
   ].join('\n');
   const wire = JSON.stringify({ ...request, requiredCounters: BACKEND_ACTIVITY_COUNTERS });
+  return { source, wire };
+}
+
+/** Run the installed management SDK with the live system guardian's own Node.
+ * The SSH login's Node discovers the OS process. It never loads SQLite native
+ * extensions or treats an old /opt/omnitron/current alias as a serving identity. */
+export function managedHostCommand(request: ManagedHostRequest): string {
+  const { source, wire } = managedKernelInvocation(request);
   return remoteNode(`import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {execFileSync,spawnSync} from 'node:child_process';
     ${managedAccountProgram()}
     const commandFailure=${commandFailure.toString()};

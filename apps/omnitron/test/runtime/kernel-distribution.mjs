@@ -150,10 +150,10 @@ try {
     assert.equal(leaseHolder.status, 0);
     await assert.rejects(call('observe'), /unsettled lease/);
     const { commandFailure } = await sdk('execution/command-failure');
-    const observer = 'const commandFailure=' + commandFailure.toString() + ';\n' +
-      await fs.readFile(path.join(dist, '../data/operations/managed-kernel.mjs'), 'utf8');
-    const inspected = spawnSync(selected.execPath, ['--input-type=module', '-e', observer,
-      home, selected.runtimeRoot, '42', JSON.stringify({ operation: 'inspect' })],
+    const { managedKernelInvocation } = await sdk('services/managed-rollout');
+    const { source, wire } = managedKernelInvocation({ operation: 'inspect' });
+    const inspected = spawnSync(selected.execPath, ['--input-type=module', '-e', source,
+      home, selected.runtimeRoot, '42', wire],
     { encoding: 'utf8', env: { ...cleanEnv, FIXTURE_GUARDIAN_ARTIFACT: selected.runtimeHash } });
     assert.equal(inspected.status, 1);
     assert.equal(commandFailure(inspected.stderr, 'exit 1'),

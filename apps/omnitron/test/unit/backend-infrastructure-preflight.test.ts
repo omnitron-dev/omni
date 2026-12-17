@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { DEFAULT_ECOSYSTEM } from '../../src/config/defaults.js';
@@ -16,9 +19,77 @@ import { backendInfrastructureInput, backendInfrastructureIntentDigest, backendI
 import { createDefaultRegistry } from '../../src/infrastructure/presets/index.js';
 import { normalizeInfraConfig } from '../../src/infrastructure/config-normalizer.js';
 import { withInfrastructureScope } from '../../src/infrastructure/service-resolver.js';
-import { containerSpecHash, planContainerAction } from '../../src/infrastructure/container-runtime.js';
+import { containerResources, containerSpecHash, planContainerAction } from '../../src/infrastructure/container-runtime.js';
+import { nodeConfigRoot } from '../../src/infrastructure/config-payload.js';
+import { resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
+import { GATEWAY_STATIC_ROOT } from '../../src/services/static-carry-forward.js';
 
 beforeEach(() => vi.clearAllMocks());
+
+it('replays the receiver bindings for shipped services and the gateway before consulting Docker', async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'receiver-preview-')));
+  setEnvOverride({ HOME: home });
+  try {
+    const roots = new Map(['tiles', 'gateway'].map(name => [name, nodeConfigRoot(home, 'sample', 'dev', name)]));
+    const gateway = roots.get('gateway')!, tools = roots.get('tiles')!;
+    mkdirSync(join(gateway, 'lua'), { recursive: true });
+    mkdirSync(tools, { recursive: true });
+    for (const file of ['nginx.conf', 'lua/maintenance.lua', 'docker-entrypoint.sh', 'maintenance.html'])
+      writeFileSync(join(gateway, file), file);
+    const file = join(tools, 'worker.conf');
+    writeFileSync(file, 'initial');
+    const config = { redis: { databases: { gateway: 7 } }, services: {
+      tiles: { type: 'daemon' as const, ports: {}, env: {}, configDir: './tools', docker: { image: 'tiles:1',
+        volumes: { tools: { source: 'configroot:tiles', target: '/opt/tools', readonly: true } } } },
+      gateway: { preset: 'openresty', config: { configDir: 'gateway', port: 8888 } },
+    } };
+    const snapshot = withInfrastructureScope('sample', 'dev', () => {
+      const service = new InfrastructureService(createNullLogger(), resolveInfrastructureDefinition({
+        config, configRoots: roots, mounts: {
+          redis: { host: 'sample-dev-redis', port: 6379, db: 7 },
+          staticLinkRoots: new Map([['gateway', GATEWAY_STATIC_ROOT]]),
+        },
+      }));
+      try { return service.captureRecoveryState(); } finally { service.dispose(); }
+    });
+    const input = Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] }));
+    const inspect = (name: string) => {
+      const spec = snapshot.containers.find(c => c.name === name)!;
+      return { name, status: 'running', image: spec.image, labels: { ...spec.labels, 'omnitron.spec-hash-schema': '2' },
+        containerId: (snapshot.containers.indexOf(spec) + 1).toString().repeat(64), specHash: containerSpecHash(spec),
+        mounts: spec.volumes.map(v => ({ type: 'bind', source: v.source, target: v.target, readOnly: v.readonly })),
+        resources: { ...containerResources(spec), cpuQuota: 0, cpuPeriod: 0 } };
+    };
+    runtime.inspect.mockImplementation(async (name: string) => inspect(name));
+    const actions = async () => Object.fromEntries((await previewColdInfrastructure(input)).containers.map(c => [c.name, c.action]));
+    const retained = { 'sample-dev-redis': 'retain', 'sample-dev-tiles': 'retain', 'sample-dev-gateway': 'retain' };
+    expect(await actions()).toEqual(retained);
+    expect(runtime.inspect).toHaveBeenCalledTimes(3);
+    writeFileSync(file, 'changed');
+    expect(await actions()).toEqual({ ...retained, 'sample-dev-tiles': 'unknown' });
+    writeFileSync(file, 'initial');
+    const moved = join(home, 'moved.conf');
+    renameSync(file, moved);
+    symlinkSync(moved, file);
+    expect(await actions()).toEqual({ ...retained, 'sample-dev-tiles': 'unknown' });
+    unlinkSync(file);
+    renameSync(moved, file);
+    writeFileSync(join(gateway, 'nginx.conf'), 'changed');
+    expect(await actions()).toEqual({ ...retained, 'sample-dev-gateway': 'unknown' });
+    writeFileSync(join(gateway, 'nginx.conf'), 'nginx.conf');
+    runtime.inspect.mockImplementation(async (name: string) => {
+      const actual = inspect(name);
+      return { ...actual, labels: { ...actual.labels, 'omnitron.stack': 'different' } };
+    });
+    expect(await actions()).toEqual({ 'sample-dev-redis': 'unknown', 'sample-dev-tiles': 'unknown', 'sample-dev-gateway': 'unknown' });
+    expect(runtime.start).not.toHaveBeenCalled();
+    expect(runtime.create).not.toHaveBeenCalled();
+    expect(runtime.remove).not.toHaveBeenCalled();
+  } finally {
+    resetEnvCache();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 function fixture(name: string, image = 'postgres:17') {
   const desired: ResolvedContainer = { name, image, ports: [], volumes: [], environment: {},

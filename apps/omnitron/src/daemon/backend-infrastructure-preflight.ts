@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { readdir, realpath } from 'node:fs/promises';
 import { infrastructureIntent, type BackendHandoffState } from './backend-handoff-types.js';
 import type { InfrastructureHandoffState } from '../infrastructure/infrastructure.service.js';
 import type { ResolvedContainer } from '../infrastructure/types.js';
 import { isDeepStrictEqual } from 'node:util';
+import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
 
 const MAX_INPUT_BYTES = 16 * 1024 * 1024;
 
@@ -62,6 +64,39 @@ export interface ColdInfrastructurePreview {
     id?: string; changed?: string[]; reason?: string }>;
 }
 
+/** Only canonical receiver directories can restore a binding. The container
+ * paths identify which bindings were used, never which arbitrary files to read.
+ * The resolver then hashes the files again, including their permission bits. */
+async function receiverBindings(snapshot: InfrastructureHandoffState, project?: string, stack?: string) {
+  if (!project || !stack) return undefined;
+  const { nodeConfigRoot } = await import('../infrastructure/config-payload.js');
+  const { homeDir } = await import('../shared/env-config.js');
+  const { shippedDirsOf } = await import('../infrastructure/shipped-config.js');
+  const { receiverGatewayRedis, usesGatewayTemplate } = await import('../infrastructure/service-resolver.js');
+  const { GATEWAY_STATIC_ROOT } = await import('../services/static-carry-forward.js');
+  const roots = new Map<string, string>();
+  for (const { service } of shippedDirsOf(snapshot.config, snapshot.normalizedServices)) {
+    const root = nodeConfigRoot(homeDir(), project, stack, service);
+    const prior = snapshot.containers.find(c => c.labels['omnitron.service'] === service);
+    if (!prior?.configDigest || !prior.volumes.some(v => v.source === root || v.source.startsWith(root + '/'))) continue;
+    try {
+      if (await realpath(root) !== root) continue;
+      const entries = await readdir(root, { withFileTypes: true, recursive: true });
+      if (entries.every(entry => entry.isFile() || entry.isDirectory())) roots.set(service, root);
+    } catch {
+      // Missing or unreadable trees cannot reproduce the original specification.
+    }
+  }
+  if (!roots.has('gateway') || !usesGatewayTemplate(snapshot.normalizedServices['gateway'])) return { roots };
+  const redis = snapshot.config.redis;
+  if (redis?.password !== undefined && typeof redis.password !== 'string') throw Error('Unresolved Redis binding in gateway preview');
+  const staticLinkRoots = new Map<string, string>();
+  const gateway = snapshot.containers.find(c => c.labels['omnitron.service'] === 'gateway');
+  if (gateway?.volumes.some(v => v.target === '/var/www/portal' && v.readonly && v.source === GATEWAY_STATIC_ROOT))
+    staticLinkRoots.set('gateway', GATEWAY_STATIC_ROOT);
+  return { roots, mounts: { staticLinkRoots, redis: receiverGatewayRedis(gatewayRedisDb(redis?.databases), redis?.password) } };
+}
+
 /** Re-expand the candidate's presets. Preserve the captured gateway and application bindings separately. */
 export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfrastructurePreview> {
   const { infrastructure, managedDatabase } = parseInfrastructure(input);
@@ -79,9 +114,12 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
       throw Error('Cannot preview mixed infrastructure ownership');
     await withInfrastructureScope(project, stack, async () => {
       const fresh = normalizeInfraConfig(snapshot.config, createDefaultRegistry());
-      const previouslyResolved = resolveInfrastructure(snapshot.config, snapshot.normalizedServices, snapshot.serviceOverrides);
-      const next = resolveInfrastructure(snapshot.config, Object.fromEntries(Object.keys(snapshot.normalizedServices)
-        .filter(key => fresh[key]).map(key => [key, fresh[key]!])), snapshot.serviceOverrides);
+      const bindings = await receiverBindings(snapshot, project, stack);
+      const resolve = (services: InfrastructureHandoffState['normalizedServices']) =>
+        resolveInfrastructure(snapshot.config, services, snapshot.serviceOverrides, bindings?.roots, bindings?.mounts);
+      const previouslyResolved = resolve(snapshot.normalizedServices);
+      const next = resolve(Object.fromEntries(Object.keys(snapshot.normalizedServices)
+        .filter(key => fresh[key]).map(key => [key, fresh[key]!])));
       for (const prior of retained) {
         const original = previouslyResolved.find(c => c.name === prior.name);
         const desired = original ? next.find(c => c.name === prior.name) : prior;

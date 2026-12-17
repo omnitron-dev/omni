@@ -193,6 +193,11 @@ export function containerEndpoint(service: string, containerPort: number): { hos
 /** Redis, as a container on the stack network sees it. */
 export const REDIS_CONTAINER_PORT = 6379;
 
+/** Provisioning and cold preview must bind the same endpoint in the stack's namespace. */
+export function receiverGatewayRedis(db: number, password?: string) {
+  return { ...containerEndpoint('redis', REDIS_CONTAINER_PORT), db, ...(password && { password }) };
+}
+
 /**
  * Convention-derived managed network name.
  *

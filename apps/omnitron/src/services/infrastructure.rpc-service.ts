@@ -19,7 +19,7 @@ import { summariseProvisioning, provisioningVerdict, observeProvisioning } from 
 import { remainingStartupMs } from '../infrastructure/container-lifecycle.js';
 import { withGeneratedCredentials } from '../infrastructure/service-credentials.js';
 import { duringPhase } from '../project/deploy-phases.js';
-import { containerEndpoint, REDIS_CONTAINER_PORT, withInfrastructureScope } from '../infrastructure/service-resolver.js';
+import { receiverGatewayRedis, withInfrastructureScope } from '../infrastructure/service-resolver.js';
 import type { InfrastructureState, ContainerState } from '../infrastructure/types.js';
 import type { IOmnitronInfraService } from '../shared/dto/services.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
@@ -335,13 +335,9 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     const redisCfg = config.redis;
     if (redisCfg?.password !== undefined && typeof redisCfg.password !== 'string')
       throw Errors.badRequest('Redis credentials must be resolved before infrastructure planning');
-    const endpoint = containerEndpoint('redis', REDIS_CONTAINER_PORT);
     const definition = resolveInfrastructureDefinition({
       config, normalizedServices: declared, presetRegistry: registry, serviceOverrides: data.overrides,
-      configRoots, mounts: { staticRoots, staticLinkRoots, redis: {
-        host: endpoint.host, port: endpoint.port, db: gatewayRedisDb(redisCfg?.databases),
-        ...(redisCfg?.password ? { password: redisCfg.password } : {}),
-      } },
+      configRoots, mounts: { staticRoots, staticLinkRoots, redis: receiverGatewayRedis(gatewayRedisDb(redisCfg?.databases), redisCfg?.password) },
     });
 
     if (preserving) {

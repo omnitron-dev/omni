@@ -121,6 +121,60 @@ async function remaining(db: Kysely<any>) {
 }
 
 describe('a bound that failed at the size it was for', () => {
+  it('keeps pending rows when one large acknowledged entry pays for the overflow', async () => {
+    const db = await slaveStorage();
+    await insert(db, [
+      { payload: JSON.stringify('a'.repeat(8192)), createdAt: at(0), syncedAt: at(1) },
+      ...Array.from({ length: 80 }, (_, i) => ({ payload: '{"n":1}', createdAt: at(i + 2), syncedAt: null })),
+    ]);
+    const worker = slave(db, 640);
+    await bound(worker);
+    expect(await worker.getStatus()).toMatchObject({ pendingItems: 80, evidence: { evictedRows: 0 } });
+    expect(await remaining(db)).toEqual({ bytes: 560, rows: 80 });
+    expect(warnings).toEqual([]);
+  });
+
+  it('evicts only the required pending prefix and accounts for UTF-8 bytes at equal timestamps', async () => {
+    const db = await slaveStorage();
+    await insert(db, [
+      { payload: '"ёж"', createdAt: at(0), syncedAt: null },
+      ...Array.from({ length: 120 }, () => ({ payload: '{}', createdAt: at(0), syncedAt: null })),
+    ]);
+    const worker = slave(db, 240);
+    await bound(worker);
+    expect(await remaining(db)).toEqual({ bytes: 240, rows: 120 });
+    expect(await worker.getStatus()).toMatchObject({ pendingItems: 120, evidence: { evictedRows: 1 } });
+    expect(warnings.filter(w => w.includes('never received'))).toHaveLength(1);
+  });
+
+  it('yields the writer while draining a large overflow and rechecks incoming acknowledgements', async () => {
+    const db = await slaveStorage();
+    await insert(db, Array.from({ length: 4096 }, (_, i) => ({ payload: '{}', createdAt: at(i), syncedAt: null })));
+    const pages: number[] = [];
+    let ack: Promise<number> | undefined;
+    const worker = slave(db.withPlugin({
+      transformQuery: ({ node }) => node,
+      async transformResult({ result }) {
+        if (result.numAffectedRows) {
+          pages.push(Number(result.numAffectedRows));
+          ack ??= new Promise<number>((resolve, reject) => setImmediate(() => {
+            db.updateTable('sync_buffer').set({ syncedAt: at(5000) }).where('id', '>', 2048).executeTakeFirst()
+              .then(r => resolve(Number(r.numUpdatedRows)), reject);
+          }));
+        }
+        return result;
+      },
+    }), 4096);
+    await bound(worker);
+    expect(await ack).toBe(2048);
+    expect(pages.length).toBeGreaterThan(1);
+    expect(Math.max(...pages)).toBeLessThanOrEqual(256);
+    const status = await worker.getStatus();
+    expect(status.evidence!.evictedRows).toBeLessThanOrEqual(256);
+    expect(status.pendingItems).toBeGreaterThanOrEqual(2048 - 256);
+    expect((await remaining(db)).bytes).toBeLessThanOrEqual(4096);
+  });
+
   it('gets back under budget when the overflow is more rows than one statement can name', async () => {
     const db = await slaveStorage();
     // 40 000 delivered rows of ~16 bytes against a 4 KB budget: the plan

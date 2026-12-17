@@ -1,3 +1,4 @@
+import { setImmediate as yieldWriter } from 'node:timers/promises';
 import { assertLogDurability } from '../database/log-durability.js';
 /**
  * Buffered node→master replication over Netron.
@@ -553,48 +554,58 @@ export class SyncService {
     try {
       const cutoff = new Date(Date.now() - SYNCED_RETENTION_MS);
       // Let acknowledgements and incoming writes acquire the connection between expiry batches.
-      const batchSize = 2048;
+      const batchSize = 256;
       const expired = this.db.selectFrom('sync_buffer').select('id').where('syncedAt', '<', cutoff)
         .orderBy('syncedAt').orderBy('createdAt').limit(batchSize);
       while (!this.disposed) {
         const result = await this.db.deleteFrom('sync_buffer').where('id', 'in', expired).executeTakeFirst();
         if (Number(result.numDeletedRows) < batchSize) break;
+        await yieldWriter();
       }
       if (this.disposed) return;
 
       const stats = await this.bufferStats();
       if (!stats) return;
 
-      const plan = planEviction({
-        totalBytes: stats.totalBytes,
-        maxBytes: this.config.maxBufferSize,
-        totalRows: stats.totalRows,
-        syncedRows: stats.syncedRows,
-      });
-      if (plan.overflowRows === 0) return;
+      const maxBytes = this.config.maxBufferSize;
+      if (planEviction({ ...stats, maxBytes }).overflowRows === 0) return;
 
-      // Delivered before undelivered, oldest first within each — so an
-      // overflow small enough to be absorbed by rows the master already has
-      // costs nothing.
-      const delivered = await this.dropOldest('delivered', plan.overflowRows);
-      const undelivered =
-        delivered < plan.overflowRows ? await this.dropOldest('undelivered', plan.overflowRows - delivered) : 0;
-      const dropped = delivered + undelivered;
-      if (dropped === 0) return;
-
-      // Counted, not predicted: the level follows what was actually dropped.
-      const level = undelivered > 0 ? 'warn' : 'info';
-      this.logger[level](
-        {
-          dropped,
-          undelivered,
-          totalBytes: stats.totalBytes,
-          maxBytes: this.config.maxBufferSize,
-        },
-        undelivered > 0
-          ? 'Sync buffer over budget — dropped entries the master never received'
-          : 'Sync buffer over budget — dropped delivered entries'
-      );
+      // New appends must not keep this pass alive indefinitely. Recheck capacity
+      // and acknowledgements between pages. The estimate only applies to receipts.
+      let delivered = 0, undelivered = 0;
+      let current = stats;
+      try {
+        while (!this.disposed && delivered + undelivered < stats.totalRows) {
+          const limit = Math.min(batchSize, stats.totalRows - delivered - undelivered);
+          const { overflowRows } = planEviction({ ...current, maxBytes });
+          if (!overflowRows) break;
+          if (current.syncedRows > 0) {
+            const freed = await this.dropAcknowledged(Math.min(limit, overflowRows));
+            if (!freed) break;
+            delivered += freed;
+          } else {
+            const lost = await this.dropExcessPending(limit);
+            undelivered += lost;
+            if (lost < limit) break;
+          }
+          await yieldWriter();
+          if (this.disposed) break;
+          const next = await this.bufferStats();
+          if (!next) break;
+          current = next;
+        }
+      } finally {
+        const dropped = delivered + undelivered;
+        if (dropped) {
+          const level = undelivered > 0 ? 'warn' : 'info';
+          this.logger[level](
+            { dropped, undelivered, totalBytes: stats.totalBytes, maxBytes },
+            undelivered > 0
+              ? 'Sync buffer over budget — dropped entries the master never received'
+              : 'Sync buffer over budget — dropped delivered entries'
+          );
+        }
+      }
     } catch (err) {
       // Losing a retention pass is survivable; losing it in silence is how
       // the unbounded growth stayed invisible in the first place.
@@ -602,46 +613,37 @@ export class SyncService {
     }
   }
 
-  /**
-   * Delete up to `limit` of the oldest rows of one kind; say how many went.
-   *
-   * By a subquery, not by a list. The ids used to be read into memory and
-   * deleted with `WHERE id IN (…)` — one bound parameter per row, where
-   * SQLite takes 32 766. So the pass worked for a small overflow and refused
-   * exactly the large one, which is the only kind a buffer cut off from its
-   * master produces. Measured on the test node, 2026-09-22: «too many SQL
-   * variables» on 558 passes in a row, 13:03–17:42 UTC, against 4 019 288
-   * rows and 555 MB of payload over a 500 MB budget. The bound bounded
-   * nothing, and said so every thirty seconds in a log nobody on the master
-   * reads.
-   *
-   * Two queries rather than one ordered `syncedAt DESC`, which put NULLs —
-   * the undelivered rows — last on SQLite and FIRST on Postgres, and among
-   * the delivered took the most recently delivered first, against the
-   * comment above it. Both of these are served by `idx_sync_pending
-   * (syncedAt, createdAt)`: delivered rows in the order they were delivered,
-   * which is the order the routine pass retires them in, only sooner; and
-   * undelivered ones in the order they were buffered.
-   */
-  private async dropOldest(which: 'delivered' | 'undelivered', limit: number): Promise<number> {
-    const oldest =
-      which === 'delivered'
-        ? this.db
-            .selectFrom('sync_buffer')
-            .select('id')
-            .where('syncedAt', 'is not', null)
-            .orderBy('syncedAt', 'asc')
-            .orderBy('createdAt', 'asc')
-            .limit(limit)
-        : this.db
-            .selectFrom('sync_buffer')
-            .select('id')
-            .where('syncedAt', 'is', null)
-            .orderBy('createdAt', 'asc')
-            .limit(limit);
-
+  private async dropAcknowledged(limit: number): Promise<number> {
+    const oldest = this.db.selectFrom('sync_buffer').select('id').where('syncedAt', 'is not', null)
+      .orderBy('syncedAt').orderBy('createdAt').orderBy('id').limit(limit);
     const result = await this.db.deleteFrom('sync_buffer').where('id', 'in', oldest).executeTakeFirst();
     return Number(result.numDeletedRows);
+  }
+
+  /** Measure just one indexed page. Only the shortest pending prefix that exceeds
+   * the hard byte limit may be lost. A concurrent acknowledgement takes priority. */
+  private async dropExcessPending(limit: number): Promise<number> {
+    const { sql } = await import('kysely');
+    const bytes = this.bufferStatsKept
+      ? sql`(SELECT totalBytes FROM sync_buffer_stats WHERE id = 1)`
+      : sql`(SELECT sum(octet_length(cast(payload AS text))) FROM sync_buffer)`;
+    const result = await sql`
+      DELETE FROM sync_buffer
+      WHERE "syncedAt" IS NULL AND NOT EXISTS (SELECT 1 FROM sync_buffer WHERE "syncedAt" IS NOT NULL)
+        AND id IN (
+          SELECT id FROM (
+            SELECT id, coalesce(sum(size) OVER (
+              ORDER BY "createdAt", id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+            ), 0) AS preceding_bytes
+            FROM (
+              SELECT id, "createdAt", octet_length(cast(payload AS text)) AS size
+              FROM sync_buffer WHERE "syncedAt" IS NULL ORDER BY "createdAt", id LIMIT ${limit}
+            ) AS page
+          ) AS prefixes
+          WHERE preceding_bytes < ${bytes} - ${this.config.maxBufferSize}
+        )
+    `.execute(this.db);
+    return Number(result.numAffectedRows);
   }
 
   /**

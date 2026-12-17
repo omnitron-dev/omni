@@ -80,9 +80,9 @@ export function sweepMadeProgress(seen: Set<string>, batchIds: string[]): boolea
 export interface EvictionPlan {
   /** Delete synced rows older than this many milliseconds. Always applied. */
   syncedOlderThanMs: number;
-  /** Rows to delete beyond that, oldest first, to get back under budget. */
+  /** Estimate for sizing a page of acknowledged rows. */
   overflowRows: number;
-  /** True when the overflow deletion will discard entries never delivered. */
+  /** Whether the estimate exceeds the acknowledged count. Actual loss is counted at deletion. */
   discardsUndelivered: boolean;
 }
 
@@ -90,17 +90,8 @@ export interface EvictionPlan {
 export const SYNCED_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /**
- * How much to remove from the WAL.
- *
- * Routine eviction of old synced rows happens every cycle. The overflow pass
- * runs only when the table is over budget, and it is estimated rather than
- * exact: rows are deleted oldest-first until the projected size fits, using
- * the table's own average row size. An estimate is the right instrument here
- * — the alternative to deleting approximately enough is a full disk.
- *
- * `discardsUndelivered` is the caller's cue to log at warning level. Dropping
- * undelivered data is correct when the disk is the alternative, and it is
- * never something to do quietly.
+ * Estimate space to reclaim from delivered history. Pending entries have
+ * their own hard byte limit, measured at deletion using the current deficit.
  */
 export function planEviction(params: {
   totalBytes: number;

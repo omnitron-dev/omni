@@ -40,6 +40,7 @@ import {
 import { planRetention, batchesPerPass, type RetentionPlan } from './log-retention.js';
 import { historyCoverage } from './replication-history.js';
 import { projectStorageAlert, STORAGE_ALERT_FORMAT } from './host-storage-alert.js';
+import { CRITICAL_ALERT_FORMAT, projectCriticalAlert } from './critical-alert.js';
 
 // =============================================================================
 // Types
@@ -394,8 +395,12 @@ export class SyncService {
    * Re-draining before that returns the same entries, which is correct and
    * is what the deduplication ledger on the master side is for.
    */
-  async drainBuffer(limit?: number, storageAlerts = true): Promise<SyncBatch> {
-    return this.fetchPendingBatch(limit, storageAlerts);
+  async drainBuffer(limit?: number, storageAlerts = true, criticalAlerts = true): Promise<SyncBatch> {
+    return this.fetchPendingBatch(limit, storageAlerts, criticalAlerts);
+  }
+
+  replicatesAlerts(): boolean {
+    return this.role === 'slave' && this.config.categories.includes('alerts');
   }
 
   /**
@@ -419,7 +424,7 @@ export class SyncService {
     return this.outboxMaintenance;
   }
 
-  private async fetchPendingBatch(limit: number | undefined, storageAlerts: boolean): Promise<SyncBatch> {
+  private async fetchPendingBatch(limit: number | undefined, storageAlerts: boolean, criticalAlerts: boolean): Promise<SyncBatch> {
     const requested = limit ?? this.config.batchSize;
     if (!Number.isSafeInteger(requested) || requested < 1 || requested > 10_000) throw new Error('Replication batch limit must be between 1 and 10000');
     const tracked = await this.replicationEvidence();
@@ -429,8 +434,10 @@ export class SyncService {
       .select(['category', 'payload', 'createdAt'])
       .select(sql<string>`cast(id as text)`.as('id'))
       .where('syncedAt', 'is', null);
-    // Older controllers interpret every alerts entry as an insertion with their own rule UUID and discard this format.
-    if (!storageAlerts) query = query.where(sql<boolean>`category <> 'alerts' OR coalesce(payload ->> 'format', '') <> ${STORAGE_ALERT_FORMAT}`);
+    // Keep the version predicates inside the pending-row filter. A bare OR would
+    // leak acknowledged entries or a format the peer did not negotiate.
+    const withheld = [...(storageAlerts ? [] : [STORAGE_ALERT_FORMAT]), ...(criticalAlerts ? [] : [CRITICAL_ALERT_FORMAT])];
+    if (withheld.length) query = query.where(sql<boolean>`(category <> 'alerts' OR coalesce(payload ->> 'format', '') NOT IN (${sql.join(withheld)}))`);
     const rows = await query
       .orderBy('createdAt', 'asc')
       .orderBy('sync_buffer.id', 'asc')
@@ -504,6 +511,15 @@ export class SyncService {
             }
             return sequence;
           });
+          // This format is only exposed to a receiver that negotiated receipts.
+          // A legacy acknowledgement must not silently retire a pending incident.
+          if (outcome === 'unverified') {
+            const { sql } = await import('kysely');
+            const critical = await transaction.selectFrom('sync_buffer').select('id')
+              .where('id', 'in', values).where('syncedAt', 'is', null).where('category', '=', 'alerts')
+              .where(sql<boolean>`payload ->> 'format' = ${CRITICAL_ALERT_FORMAT}`).executeTakeFirst();
+            if (critical) throw Error('Missing replication receipt for a critical alert');
+          }
           const result = await transaction.updateTable('sync_buffer')
             .set({ syncedAt: new Date(now), syncOutcome: outcome as 'committed' | 'discarded' | 'unverified' })
             .where('id', 'in', values).where('syncedAt', 'is', null).executeTakeFirst();
@@ -989,6 +1005,7 @@ export class SyncService {
           break;
         case 'alerts':
           if (entry.payload['format'] === STORAGE_ALERT_FORMAT) await projectStorageAlert(db, nodeId, entry.payload);
+          else if (entry.payload['format'] === CRITICAL_ALERT_FORMAT) await projectCriticalAlert(db, nodeId, entry.payload);
           else alerts.push(alertRow(nodeId, entry));
           break;
         case 'traces':

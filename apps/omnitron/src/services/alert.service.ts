@@ -36,6 +36,7 @@ import type { AlertRule, AlertEvent, AlertSummary, ActiveAlert, AlertSeverity } 
 import { diskAtHome } from '../monitoring/host-disk.js';
 import { readHostStorage } from '../monitoring/host-storage.js';
 import { localAlert, reconcileStorageAlert } from './host-storage-alert.js';
+import { isCriticalDefault, reconcileCriticalAlert } from './critical-alert.js';
 import type { SyncService } from './sync.service.js';
 import { notifyDesktop } from '../monitoring/desktop-notifier.js';
 import { callExposedService, type ExposingSupervisor } from '../orchestrator/call-exposed-service.js';
@@ -229,7 +230,7 @@ export class AlertService {
     // evaluated against no containers at all and could never fire.
     @Optional() @Inject(PROJECT_SERVICE_TOKEN)
     private readonly projects?: Partial<Pick<ProjectService, 'getInfraManager' | 'listWorkspaceNames' | 'loadProjectConfig'>>,
-    @Optional() @Inject(SYNC_SERVICE_TOKEN) private readonly sync?: Pick<SyncService, 'bufferBatch'>,
+    @Optional() @Inject(SYNC_SERVICE_TOKEN) private readonly sync?: Pick<SyncService, 'bufferBatch' | 'replicatesAlerts'>,
   ) {
     this.logger = loggerModule.logger;
   }
@@ -336,6 +337,19 @@ export class AlertService {
         continue;
       }
 
+      if (!firing) this.pendingSince.delete(rule.id);
+      if (this.sync?.replicatesAlerts() && isCriticalDefault(rule)) {
+        const since = this.pendingSince.get(rule.id);
+        try {
+          const change = await reconcileCriticalAlert(this.db, this.sync, rule, firing, value, now, () => this.held(rule, true, now));
+          if (change) this.sayOnDesktop(rule, change, firing ? value : null);
+        } catch (error) {
+          if (since !== undefined) this.pendingSince.set(rule.id, since);
+          throw error;
+        }
+        continue;
+      }
+
       // Get current firing alert for this rule (if any)
       const currentAlert = await this.db
         .selectFrom('alert_events')
@@ -344,8 +358,6 @@ export class AlertService {
         .where('status', '=', 'firing')
         .where(localAlert)
         .executeTakeFirst();
-
-      if (!firing) this.pendingSince.delete(rule.id);
 
       if (firing && !currentAlert) {
         // Held long enough? A rule with a wait fires only once its condition

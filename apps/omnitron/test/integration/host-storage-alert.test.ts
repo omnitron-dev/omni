@@ -20,7 +20,7 @@ import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { databaseOfItsOwn, type OwnDatabase } from './a-database-of-its-own.js';
 import { requiresTestPostgres } from './requires-test-postgres.js';
 
-const fixture = vi.hoisted(() => ({ root: '' }));
+const fixture = vi.hoisted(() => ({ root: '', free: 100 * 1024 ** 3 }));
 vi.mock('../../src/monitoring/host-storage.js', async (importActual) => {
   const actual = await importActual<typeof import('../../src/monitoring/host-storage.js')>();
   return {
@@ -31,7 +31,7 @@ vi.mock('../../src/monitoring/host-storage.js', async (importActual) => {
 });
 vi.mock('../../src/monitoring/desktop-notifier.js', () => ({ notifyDesktop: vi.fn() }));
 vi.mock('../../src/monitoring/host-disk.js', () => ({
-  diskAtHome: async () => ({ free: 100 * 1024 ** 3, total: 200 * 1024 ** 3 }),
+  diskAtHome: async () => ({ free: fixture.free, total: 200 * 1024 ** 3 }),
 }));
 
 const logger = createNullLogger();
@@ -110,6 +110,7 @@ async function node() {
   alerts = new AlertService({ logger } as never, db, healthyApps as never, project as never, sync);
 }
 beforeEach(async () => {
+  fixture.free = 100 * 1024 ** 3;
   dir = await mkdtemp(join(tmpdir(), 'host-storage-'));
   fixture.root = join(dir, 'sys');
   await Promise.all(['block', 'class/nvme'].map((p) => mkdir(join(fixture.root, p), { recursive: true })));
@@ -299,6 +300,104 @@ it('records an existing incident on the first evaluation and coalesces updates a
 });
 
 const pg = await requiresTestPostgres(TEST_POSTGRES_URL);
+async function diskOnly() {
+  await db.updateTable('alert_rules').set({ enabled: false }).where('expression', 'not like', 'host.disk.free%').execute();
+  fixture.free = 12 * 1024 ** 3;
+  alerts = new AlertService({ logger } as never, db, healthyApps as never, undefined, sync);
+  await alerts.evaluate(now);
+}
+
+it('retains a sustained disk incident offline, without a project sink or a compatible receiver', async () => {
+  await diskOnly();
+  const rpc = new SyncRpcService(sync);
+  await alerts.evaluate(now + 59999);
+  expect((await sync.drainBuffer()).entries).toEqual([]);
+  await alerts.evaluate(now + 60000);
+  await alerts.evaluate(now + 61000);
+  expect((await rpc.drainBuffer({ storageAlertVersion: 1 })).entries).toEqual([]);
+  const capable = { limit: 10, criticalAlertVersion: 1 };
+  const pending = (await rpc.drainBuffer(capable)).entries;
+  expect(pending.map(e => e.payload['status'])).toEqual(['firing']);
+  expect((await rpc.drainBuffer(capable)).entries).toEqual(pending);
+  expect(await db.selectFrom('alert_events').select('deliveredAt').execute()).toEqual([{ deliveredAt: null }]);
+  await storage.dispose();
+  await node();
+  fixture.free = 90 * 1024 ** 3;
+  await alerts.evaluate(now + 62000);
+  const replay = (await new SyncRpcService(sync).drainBuffer(capable)).entries;
+  expect(replay.map(e => e.payload['status'])).toEqual(['firing', 'resolved']);
+  expect(replay[1]!.payload['eventId']).toBe(replay[0]!.payload['eventId']);
+  expect(replay[0]!.payload).not.toHaveProperty('annotations');
+  const ids = replay.map(e => e.id);
+  await expect(sync.ackDrained(ids)).rejects.toThrow('Missing replication receipt');
+  await expect(sync.ackDrained(ids, { version: 1, committedIds: ids, discardedIds: [ids[1]!] }))
+    .rejects.toThrow('Conflicting replication receipt');
+  expect((await sync.drainBuffer()).entries).toEqual(replay);
+  const receipt = { version: 1 as const, committedIds: ids, discardedIds: [] };
+  expect(await sync.ackDrained(ids, receipt)).toEqual({ released: 2 });
+  expect(await sync.ackDrained(ids, receipt)).toEqual({ released: 0 });
+  expect((await new SyncRpcService(sync).drainBuffer({ storageAlertVersion: 1 })).entries).toEqual([]);
+});
+
+it('exports an existing open incident once after enabling alerts, never its local annotations', async () => {
+  const nodeSync = sync;
+  sync = new SyncService(db, logger, 'node', 'slave', { categories: ['metrics'] });
+  await diskOnly();
+  await alerts.evaluate(now + 60000);
+  const first = await db.selectFrom('alert_events').selectAll().executeTakeFirstOrThrow();
+  expect((await nodeSync.drainBuffer()).entries).toEqual([]);
+  alerts = new AlertService({ logger } as never, db, healthyApps as never, undefined, nodeSync);
+  await alerts.evaluate(now + 61000);
+  await alerts.evaluate(now + 62000);
+  const { entries } = await nodeSync.drainBuffer();
+  expect(entries).toHaveLength(1);
+  expect(entries[0]!.payload).toMatchObject({ eventId: first.id, status: 'firing', format: 'critical-alert@1' });
+  expect(entries[0]!.payload).not.toHaveProperty('annotations');
+  expect(await alerts.getEvents()).toHaveLength(1);
+});
+
+it('mirrors the other three critical defaults without using an application sink', async () => {
+  await db.updateTable('alert_rules').set({ enabled: false }).where('id', '=', rule.id).execute();
+  let failed = true;
+  const apps = { list: () => ['crashed', 'errored'].map(status => ({
+    name: 'app-' + status, status: failed ? status : 'online', cpu: 0, memory: 0,
+  })) };
+  const infra = { getState: () => ({ services: {
+    cache: { status: 'running', health: failed ? 'unhealthy' : 'healthy' },
+  } }) };
+  const stacks = { getInfraManager: () => ({ listInstances: () => [{ infra }] }) };
+  alerts = new AlertService({ logger } as never, db, apps as never, stacks as never, sync);
+  await alerts.evaluate(now);
+  expect((await sync.drainBuffer()).entries.map(e => e.payload['rule'])).toEqual(['App crashed']);
+  await alerts.evaluate(now + 60000);
+  failed = false;
+  await alerts.evaluate(now + 61000);
+  const { entries } = await sync.drainBuffer();
+  expect(entries).toHaveLength(6);
+  for (const name of ['App crashed', 'App erroring', 'Container unhealthy']) {
+    expect(entries.filter(e => e.payload['rule'] === name).map(e => e.payload['status'])).toEqual(['firing', 'resolved']);
+  }
+});
+
+it('rolls the disk incident back when enqueue fails and retries on the next reading', async () => {
+  await diskOnly();
+  await sql`CREATE TRIGGER reject_disk BEFORE INSERT ON sync_buffer WHEN NEW.category = 'alerts'
+    BEGIN SELECT raise(ABORT, 'offline write failed'); END`.execute(db);
+  await expect(alerts.evaluate(now + 60000)).rejects.toThrow('offline write failed');
+  expect(await alerts.getEvents()).toEqual([]);
+  await sql`DROP TRIGGER reject_disk`.execute(db);
+  await alerts.evaluate(now + 61000);
+  expect((await sync.drainBuffer()).entries).toHaveLength(1);
+});
+
+it('keeps critical events local when the node excludes alerts from replication', async () => {
+  sync = new SyncService(db, logger, 'node', 'slave', { categories: ['metrics'] });
+  await diskOnly();
+  await alerts.evaluate(now + 60000);
+  expect(await alerts.getEvents()).toHaveLength(1);
+  expect((await sync.drainBuffer()).entries).toEqual([]);
+});
+
 it('commits the firing transition and outbox together, then retries without duplicate delivery', async () => {
   await nvme(1, 'dead', '0');
   await sql`CREATE TRIGGER refuse_alert BEFORE INSERT ON sync_buffer WHEN NEW.category = 'alerts'
@@ -407,5 +506,36 @@ describe.skipIf(!pg.ok)('receipt-backed mesh storage alerts', () => {
     expect(
       (await sql<{ count: number }>`SELECT count(*)::int AS count FROM alert_events`.execute(master.db)).rows[0]?.count
     ).toBe(2);
+  });
+  it('uses the enrolled origin for critical incidents and retires only a committed batch', async () => {
+    await diskOnly();
+    await alerts.evaluate(now + 60000);
+    fixture.free = 100 * 1024 ** 3;
+    await alerts.evaluate(now + 62000);
+    const batch = await sync.drainBuffer();
+    expect(batch.entries).toHaveLength(2);
+    const [start, end] = batch.entries;
+    const controller = new SyncService(master.db, logger, 'controller', 'master');
+    const a = randomUUID(), b = randomUUID();
+    const receive = (nodeId: string, ...entries: SyncBatch['entries']) => controller.receiveBatch({
+      ...batch, nodeId, entries, checksum: createHash('sha256').update(JSON.stringify(entries)).digest('hex'),
+    });
+    const view = () => master.db.selectFrom('alert_events').select(['originNode', 'status', 'deliveredAt'])
+      .where('originNode', 'in', [a, b]).execute();
+    await receive(a, end!);
+    await receive(a, start!);
+    await receive(b, { ...start!, payload: { ...start!.payload, node: a, originNode: a } });
+    expect(await view()).toEqual(expect.arrayContaining([
+      { originNode: a, status: 'resolved', deliveredAt: null },
+      { originNode: b, status: 'firing', deliveredAt: null },
+    ]));
+    const result = await receive(a, ...batch.entries);
+    const ids = batch.entries.map(e => e.id);
+    expect(result.committedIds).toEqual(expect.arrayContaining(ids));
+    expect((await sync.drainBuffer()).entries).toHaveLength(2);
+    await sync.ackDrained(ids, { version: 1, committedIds: result.committedIds!, discardedIds: [] });
+    expect((await sync.drainBuffer()).entries).toHaveLength(0);
+    expect((await new SyncRpcService(sync).drainBuffer({ storageAlertVersion: 1 })).entries).toHaveLength(0);
+    expect(await view()).toHaveLength(2);
   });
 });

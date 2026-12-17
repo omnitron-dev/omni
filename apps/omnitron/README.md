@@ -1115,6 +1115,23 @@ Open **Alerts** for the incident. In **System → Storage**, select the affected
 
 Repeated readings update the open incident. A lost reading keeps it open. After a repair, Omnitron looks for positive evidence that the affected devices or their redundant mirrors have recovered. The originating node delivers critical transitions through the configured `monitoring.alertSink`. Update the controller before its mesh nodes so their incidents can also appear in the controller's **Alerts**.
 
+### Critical alerts from mesh nodes
+
+Upgrade the controller first, then the originating node. The node's `sync.categories` includes `alerts` by default. If you list categories explicitly, keep `alerts` alongside the other categories you need. The Console can be closed during delivery.
+
+The controller shows the following built-in rules in **Alerts** under the authenticated node. Keep the rule definitions aligned on both ends. An operator-defined rule with a different threshold or expression stays local.
+
+| Rule | Opens when |
+| --- | --- |
+| App crashed | An app reports `crashed` |
+| App erroring | An app reports `errored` for one minute |
+| Container unhealthy | A container reports `unhealthy` for one minute |
+| Disk space below 50 GiB | Free space stays below 50 GiB for one minute |
+
+The node saves each transition and its outgoing record in the same SQLite transaction. A controller that supports `critical-alert@1` pulls the records through the authenticated mesh connection and acknowledges them after committing. A repeated delivery keeps the same incident ID. A late firing cannot reopen a resolved incident. If both transitions happened offline, check event history as well as active alerts. Offline retention is bounded by `sync.maxBufferSize`. Check replication lag, evictions and discards when investigating a missing record.
+
+The application's `monitoring.alertSink` has its own receipt. A blank `deliveredAt` describes that sink. To verify mesh delivery, check the event origin and replication receipts. For an isolated test, set `TEST_POSTGRES_URL` to a disposable PostgreSQL instance with permission to create test databases. From `apps/omnitron`, run `pnpm exec vitest run test/integration/host-storage-alert.test.ts` and check that the PostgreSQL cases ran. The test simulates low disk space without filling a filesystem.
+
 ### Operational records
 
 The controller allows one outstanding write for its own fleet heartbeat. When PostgreSQL is slow to commit, later ticks skip the pending write. The fleet row keeps its last recorded heartbeat until a write succeeds. Session cleanup follows the same scheduling rule.

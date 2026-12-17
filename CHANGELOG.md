@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Cold update previews now check the configuration directories delivered to a Linux node and the gateway's static mount. Unchanged services can be retained. Changes to their files, permissions or ownership still prevent automatic approval.
+- The workspace uses semver 7.8.6 and Vite 8.3.8. Lumen keeps platform-specific build dependencies in the consuming project's installation.
+- Registry setup follows the npm launcher installed with Node, including Homebrew installations. The new `xec workspace-install --managed-registry` command removes the controller reader configuration before dependency builds.
+
 ## [0.4.24] - 2026-12-15
 
 ### Fixed

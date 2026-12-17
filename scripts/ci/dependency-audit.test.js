@@ -11,6 +11,25 @@ const id = 'GHSA-fc5q-39xc-vjpf';
 const owner = 'node_modules/@omnitron-dev/lumen';
 const modulePath = name => owner + '/node_modules/' + name;
 
+test('Babel resolves browser floors and enforces plugin versions with the workspace semver overrides', () => {
+  const { transformSync } = require('@babel/core');
+  const options = { configFile: false, babelrc: false, browserslistConfigFile: false };
+  const result = transformSync('let input = 1;', {
+    ...options,
+    targets: ['chrome 97', 'chrome 96', 'firefox 91', 'ios_saf 14.0-14.4'],
+    plugins: [api => {
+      api.assertVersion('^7.25.0');
+      assert.deepEqual(api.targets(), { chrome: '96.0.0', firefox: '91.0.0', ios: '14.0.0' });
+      return { visitor: { Program(program) { program.scope.rename('input', 'output'); } } };
+    }],
+  });
+  assert.match(result.code, /let output = 1/);
+  assert.throws(() => transformSync('', { ...options, plugins: [api => {
+    api.assertVersion('^6.0.0');
+    return {};
+  }] }), { code: 'BABEL_VERSION_UNSUPPORTED' });
+});
+
 function fixture(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'sdk-audit-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

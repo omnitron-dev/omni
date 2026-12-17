@@ -28,6 +28,13 @@ pnpm build
 pnpm check:scans
 ```
 
+On a controller with Xec already installed in the workspace, use
+`./node_modules/.bin/xec workspace-install --managed-registry` to install
+the locked dependencies with the controller's registry reader. The command
+closes the reader session before building approved dependencies. After
+editing manifests, run it first with `--lockfile-only`, inspect the lockfile
+diff, then repeat without that option to install.
+
 `pnpm check:scans` runs the reviewed source gates and both worklists. The
 destructive-site report separates detected file/function keys that match a
 recorded review, new keys awaiting review and historical keys absent from

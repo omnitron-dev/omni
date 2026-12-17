@@ -1,7 +1,7 @@
 // This file is also used by the bootstrap before package installation. Use Node built-ins only.
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { writeFile, rm } from 'node:fs/promises';
+import { realpath, writeFile, rm } from 'node:fs/promises';
 
 export const registry = 'https://registry.omnitron.dev/';
 const user = 'omni_ci';
@@ -23,10 +23,22 @@ export async function login() {
   return token;
 }
 
+// Homebrew installs npm outside Node's prefix. Follow the adjacent launcher
+// and use only npm's bundled client, including during a clean CI bootstrap.
+export async function registryClient() {
+  const cli = await realpath(join(dirname(process.execPath), 'npm'));
+  const base = dirname(dirname(cli));
+  if (cli !== join(base, 'bin', 'npm-cli.js')) throw Error('Expected the bundled npm launcher beside Node');
+  const require = createRequire(cli);
+  const profile = require.resolve('npm-profile');
+  if (!profile.startsWith(join(base, 'node_modules', 'npm-profile') + '/'))
+    throw Error('Expected the registry client bundled with npm');
+  return require(profile);
+}
+
 export async function registryLogin(account, password) {
   if (![user, 'reader', 'publisher'].includes(account)) throw Error('Unsupported registry account');
-  const require = createRequire(join(dirname(process.execPath), '../lib/node_modules/npm/package.json'));
-  const { token } = await require('npm-profile').loginCouch(account, password, {
+  const { token } = await (await registryClient()).loginCouch(account, password, {
     registry, cache: false, retry: { retries: 1 }, timeout: 30000,
   }).catch(() => { throw Error('Registry authentication failed'); });
   if (typeof token !== 'string' || !/^[A-Za-z0-9._-]{24,8192}$/.test(token))

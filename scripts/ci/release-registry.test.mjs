@@ -8,6 +8,41 @@ import test from 'node:test';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
 import { assertReleaseVersionAvailable, authenticatedRegistryCommand, controllerSession, projectReleaseCommand, releaseRegistry } from '../../.xec/release-registry.js';
 import { reconcileUploads, releaseProgress, uploadProgress } from '../../.xec/release/progress.js';
+import { installWorkspace } from '../../.xec/commands/workspace-install.js';
+
+test('workspace setup uses a reader only for the install and closes it before the pending builds', async () => {
+  const calls = [];
+  let file;
+  const session = async (root, target, role) => {
+    assert.equal(root, '.');
+    assert.equal(target, releaseRegistry());
+    assert.equal(role, 'reader');
+    return 'fixture';
+  };
+  const run = async (cwd, exe, args, { env }) => {
+    assert.equal(cwd, '.');
+    assert.equal(exe, 'pnpm');
+    assert.equal(env.PNPM_CONFIG_REGISTRY, releaseRegistry());
+    calls.push(args);
+    if (args[0] === 'install') {
+      assert.ok(args.includes('--ignore-scripts'));
+      file = env.NPM_CONFIG_USERCONFIG;
+      assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+    } else {
+      assert.equal(env.NPM_CONFIG_USERCONFIG, undefined);
+      await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+    }
+  };
+  await assert.rejects(installWorkspace('.', {}, { session, run }), /managed-registry/);
+  await installWorkspace('.', { managedRegistry: true, lockfileOnly: true }, { session, run });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes('--lockfile-only'));
+  await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+  await installWorkspace('.', { managedRegistry: true }, { session, run });
+  assert.equal(calls.length, 3);
+  assert.ok(calls[1].includes('--frozen-lockfile'));
+  assert.ok(calls[2].includes('rebuild') && calls[2].includes('--pending'));
+});
 
 test('registry operations remain private and never accept a different host or scope', async () => {
   const target = 'https://registry.omnitron.dev/';

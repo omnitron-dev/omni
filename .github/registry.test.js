@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { checkArchive, installFrozen, managerPin } from './registry.js';
-import { registry, requireTrustedRun, withRegistrySession } from '../.xec/release/registry-reader.js';
+import { registry, registryClient, requireTrustedRun, withRegistrySession } from '../.xec/release/registry-reader.js';
+
+test('the registry reader resolves the client shipped with the active Node installation', async () => {
+  assert.equal(typeof (await registryClient()).loginCouch, 'function');
+});
 
 test('all external preparation jobs install the locked package manager through the private reader', async () => {
   for (const name of ['prepare-npm', 'prepare-vendored-sdk']) {

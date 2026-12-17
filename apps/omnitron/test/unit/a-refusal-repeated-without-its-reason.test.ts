@@ -38,92 +38,101 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import Database from 'better-sqlite3';
+import { Kysely, SqliteDialect } from 'kysely';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 
-import { SyncService } from '../../src/services/sync.service.js';
+import type { OmnitronDatabase } from '../../src/database/schema.js';
+import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
 
-const recordingLogger = () => {
-  const logger: any = {
-    info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn(), fatal: vi.fn(),
-  };
-  logger.child = () => logger;
-  return logger;
-};
+/** A connection attempt may report only the errors inside AggregateError. */
+const unreachableDatabase = () => new AggregateError([
+  new Error('connect ECONNREFUSED ::1:5433'), new Error('connect ECONNREFUSED 127.0.0.1:5433'),
+], '');
 
-/** What a dead Postgres actually throws: no message, reasons inside. */
-const unreachableDatabase = () =>
-  new AggregateError(
-    [new Error('connect ECONNREFUSED ::1:5433'), new Error('connect ECONNREFUSED 127.0.0.1:5433')],
-    '',
-  );
-
-const ENTRIES = Array.from({ length: 4 }, (_, i) => ({
-  id: String(5574285 + i),
-  category: 'metrics',
-  payload: {},
-  createdAt: '2026-09-21T15:00:00Z',
-}));
-
-async function ingestWithFailure() {
-  const logger = recordingLogger();
-  const svc: any = new SyncService({} as never, logger, 'master-1', 'master', undefined as never);
-  svc.checkRateLimit = () => true;
-  svc.computeChecksum = async () => 'sum';
-  svc.claimAndIngest = async () => {
-    throw unreachableDatabase();
-  };
-
-  await svc.receiveBatch({
-    nodeId: 'edge-1',
-    batchId: 'batch-1',
-    checksum: 'sum',
-    entries: ENTRIES,
-  });
-
-  return logger;
+function makeBatch(count: number): SyncBatch {
+  const entries: SyncBatch['entries'] = Array.from({ length: count }, (_, i) => ({
+    id: String(i + 1), category: 'logs', payload: { message: String(i) }, createdAt: '2026-09-21T15:00:00Z',
+  }));
+  return { nodeId: 'edge-1', batchId: 'page-1', entries,
+    checksum: createHash('sha256').update(JSON.stringify(entries)).digest('hex') };
 }
 
-const said = (fn: any) =>
-  fn.mock.calls.map(([fields, msg]: [Record<string, unknown>, string]) => ({ fields, msg: String(msg) }));
+function receiver() {
+  const database = new Database(':memory:');
+  database.exec(`
+    CREATE TABLE sync_ingested (nodeId TEXT, entryId TEXT, outcome TEXT, PRIMARY KEY(nodeId, entryId));
+    CREATE TABLE logs (timestamp TEXT, nodeId TEXT, app TEXT, level TEXT, message TEXT,
+      labels TEXT, traceId TEXT, spanId TEXT, metadata TEXT);
+  `);
+  const db = new Kysely<OmnitronDatabase>({ dialect: new SqliteDialect({ database }) });
+  const logger = { ...createNullLogger(), warn: vi.fn(), debug: vi.fn() };
+  const service = new SyncService(db, logger, 'master-1', 'master');
+  return { database, db, logger, service };
+}
 
-describe('a refusal repeated without its reason', () => {
-  it('names the cause, even when the error itself has no words', async () => {
-    const logger = await ingestWithFailure();
-
-    const batchLine = said(logger.warn).find((c: any) => /partially ingested/i.test(c.msg));
-    expect(batchLine, 'the batch must report what stopped it').toBeTruthy();
-    expect(JSON.stringify(batchLine.fields), 'the reason inside the AggregateError never surfaced').toMatch(
-      /ECONNREFUSED/,
-    );
+describe('sync ingestion failures', () => {
+  it('leaves a full page pending after one failed connection, then commits each ID once on retry', async () => {
+    const { database, db, logger, service } = receiver();
+    try {
+      const batch = makeBatch(1_000);
+      const ids = batch.entries.map(entry => entry.id);
+      const first = db.transaction();
+      vi.spyOn(first, 'execute').mockRejectedValueOnce(unreachableDatabase());
+      const transactions = vi.spyOn(db, 'transaction').mockReturnValueOnce(first);
+      const refused = await service.receiveBatch(batch);
+      expect(transactions).toHaveBeenCalledTimes(1);
+      expect(refused).toMatchObject({ failedIds: ids, acceptedIds: [], committedIds: [], discardedIds: [], duplicateIds: [] });
+      expect(database.prepare('SELECT count(*) FROM sync_ingested').pluck().get()).toBe(0);
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({
+        failed: 1_000, total: 1_000, causes: [expect.stringMatching(/ECONNREFUSED.*×1000/)],
+      }), expect.stringMatching(/partially ingested/i));
+      expect(logger.debug).not.toHaveBeenCalled();
+      expect((await service.receiveBatch(batch)).acceptedIds).toEqual(ids);
+      const repeated = await service.receiveBatch(batch);
+      expect(repeated.duplicateIds).toEqual(ids);
+      expect(new Set(repeated.committedIds)).toEqual(new Set(ids));
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(ids.length);
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+    } finally {
+      await db.destroy();
+    }
   });
 
-  it('a thousand identical refusals are one event, not a thousand warnings', async () => {
-    const logger = await ingestWithFailure();
-
-    // Four entries, one batch: an operator must get the batch line, not one
-    // warning per entry. The per-entry detail stays available at debug.
-    expect(said(logger.warn), 'one warning per batch').toHaveLength(1);
-    expect(
-      said(logger.debug).filter((c: any) => /ingest sync entry/i.test(c.msg)),
-      'and every entry still accounted for, quietly',
-    ).toHaveLength(ENTRIES.length);
+  it('isolates refused rows inside a transaction, with one warning and detail for each failed row', async () => {
+    const { db, database, logger, service } = receiver();
+    try {
+      database.function('defer_row', () => { throw unreachableDatabase(); });
+      database.exec(`CREATE TRIGGER refuse BEFORE INSERT ON logs WHEN NEW.message IN ('1', '3')
+        BEGIN SELECT defer_row(); END`);
+      const batch = makeBatch(4);
+      const answer = await service.receiveBatch(batch);
+      expect(answer.acceptedIds).toEqual(['1', '3']);
+      expect(answer.failedIds).toEqual(['2', '4']);
+      expect(answer.discardedIds).toEqual([]);
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.debug.mock.calls.filter(([, msg]) => /ingest sync entry/i.test(String(msg)))).toHaveLength(2);
+      database.exec('DROP TRIGGER refuse');
+      const next = await service.receiveBatch(batch);
+      expect(next.duplicateIds).toEqual(['1', '3']);
+      expect(next.acceptedIds).toEqual(['2', '4']);
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(4);
+    } finally {
+      await db.destroy();
+    }
   });
 
-  it('a batch that ingests cleanly says nothing at warn level', async () => {
-    // Control: silence on the happy path is the reason the warning means
-    // anything at all.
-    const logger = recordingLogger();
-    const receipts = {
-      select: () => receipts, where: () => receipts,
-      execute: async () => ENTRIES.map(entry => ({ entryId: entry.id, outcome: 'committed' })),
-    };
-    const svc: any = new SyncService({ selectFrom: () => receipts } as never, logger, 'master-1', 'master', undefined as never);
-    svc.checkRateLimit = () => true;
-    svc.computeChecksum = async () => 'sum';
-    svc.claimAndIngest = async () => 'accepted';
-
-    const answer = await svc.receiveBatch({ nodeId: 'edge-1', batchId: 'batch-2', checksum: 'sum', entries: ENTRIES });
-
-    expect(said(logger.warn)).toHaveLength(0);
-    expect(answer.committedIds).toEqual(ENTRIES.map(entry => entry.id));
+  it('records every ID of a clean batch without warnings', async () => {
+    const { db, logger, service } = receiver();
+    try {
+      const batch = makeBatch(4);
+      const answer = await service.receiveBatch(batch);
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(answer.committedIds).toEqual(batch.entries.map(entry => entry.id));
+    } finally {
+      await db.destroy();
+    }
   });
 });

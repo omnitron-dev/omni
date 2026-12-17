@@ -842,57 +842,46 @@ export class SyncService {
    * entries (see `pullSyncData`). Measured 2026-09-22: nine pulls of the
    * same 7 918 entries finishing within 122 ms of each other.
    *
-   * The isolation is kept, and paid for only where it buys something: a
-   * batch the database refuses — a malformed uuid, a foreign key the master
-   * does not have — is retried entry by entry, and that path classifies
-   * each refusal exactly as it always has. The fast path is never worse
-   * than the old one; it falls back to it.
+   * Isolate individual payloads only after the transaction actually began.
+   * A connection failure cannot identify a bad entry.
    */
   private async ingest(
     nodeId: string,
     entries: SyncBatch['entries'],
   ): Promise<{ outcome: IngestOutcome; causes: Map<string, number> }> {
+    const outcome: IngestOutcome = { accepted: [], duplicates: [], failed: [], discarded: [] };
+    const taken: SyncBatch['entries'] = [];
+    let began = false;
     try {
-      return { outcome: await this.ingestAsOne(nodeId, entries), causes: new Map() };
+      await this.db.transaction().execute(async (trx) => {
+        began = true;
+        const claimed = await this.claimAll(trx, nodeId, entries);
+        // A repeated ID in the same transaction can only be claimed once.
+        for (const entry of entries) {
+          if (claimed.delete(entry.id)) {
+            outcome.accepted.push(entry.id);
+            taken.push(entry);
+          } else {
+            outcome.duplicates.push(entry.id);
+          }
+        }
+        await this.writeRows(trx, nodeId, taken);
+      });
     } catch (err) {
-      // Debug: the path below says, per entry and at the right level, what
-      // was refused and why. That the batch had to take it is not news.
+      const cause = describeError(err);
+      if (!began) {
+        outcome.failed = entries.map(entry => entry.id);
+        return { outcome, causes: new Map([[cause, entries.length]]) };
+      }
       this.logger.debug(
-        { nodeId, entries: entries.length, error: describeError(err) },
+        { nodeId, entries: entries.length, error: cause },
         'Sync batch refused as a whole — ingesting it entry by entry',
       );
       return this.ingestEntryByEntry(nodeId, entries);
     }
-  }
-
-  /**
-   * The whole batch in one transaction: the claims in one statement, each
-   * destination table's rows in one more.
-   *
-   * An id that appears twice in a batch is taken once and its second
-   * occurrence reported a duplicate — what the per-entry path does, because
-   * there the first occurrence's claim is committed before the second's is
-   * tried.
-   */
-  private async ingestAsOne(nodeId: string, entries: SyncBatch['entries']): Promise<IngestOutcome> {
-    const outcome: IngestOutcome = { accepted: [], duplicates: [], failed: [], discarded: [] };
-    const taken: SyncBatch['entries'] = [];
-
-    await this.db.transaction().execute(async (trx) => {
-      const claimed = await this.claimAll(trx, nodeId, entries);
-      for (const entry of entries) {
-        if (claimed.delete(entry.id)) {
-          outcome.accepted.push(entry.id);
-          taken.push(entry);
-        } else {
-          outcome.duplicates.push(entry.id);
-        }
-      }
-      await this.writeRows(trx, nodeId, taken);
-    });
 
     this.recordMetrics(nodeId, taken);
-    return outcome;
+    return { outcome, causes: new Map() };
   }
 
   /**

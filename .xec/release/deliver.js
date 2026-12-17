@@ -101,6 +101,35 @@ async function prepare(projects, scope, issued, nodeId, fileTransferId, journal)
   return publication;
 }
 
+// Staging a repair must also work before a partial launch has a confirmation.
+// Only the same recorded recipient may receive bytes. The deployment admission
+// and launch confirmation remain separate controller operations.
+export async function deliveryRecipient(current, profile, release) {
+  const { project, stack, nodeId } = profile;
+  const { launchConfirmation, selectedRelease: selected, deploymentOperation: op,
+    stopOperation: stop, runtimeScope, placements, apps } = current;
+  if (launchConfirmation) {
+    if (launchConfirmation.nodeId !== nodeId) throw Error('Delivery requires the registered serving recipient');
+    return { nodeId, launch: launchConfirmation.id, manifest: launchConfirmation.manifestSha256 };
+  }
+  const target = stop?.nodes?.[0], placement = placements?.[0];
+  if (runtimeScope?.project !== project || runtimeScope.stack !== stack ||
+      !selected?.id || selected.id === release || !digest(selected.manifestSha256) ||
+      op?.phase !== 'starting' || op.nodeId !== nodeId || !digest(op.review) ||
+      op.release !== selected.id || op.manifestSha256 !== selected.manifestSha256 ||
+      stop?.phase !== 'stopped' || stop.intentCommitted !== true || !stop.id ||
+      stop.id !== op.stopId || stop.deploymentReview !== op.review || stop.nodes?.length !== 1 ||
+      target?.outcome !== 'stopped' || target.nodeId !== nodeId || !target.node ||
+      !placement?.appsObserved || placement.errors?.length || !apps?.length ||
+      placement.apps?.length !== apps.length || new Set(apps.map(app => app.name)).size !== apps.length ||
+      !apps.every(app => placement.apps.some(item => item.name === app.name)))
+    throw Error('Delivery requires the registered serving recipient or its reviewed partial start');
+  const { accountsForPartialStart } = await import('../../apps/omnitron/dist/project/remote-release-deployment.js');
+  if (!accountsForPartialStart(current, selected, target.node))
+    throw Error('The recipient owner did not verify the partial launch');
+  return { nodeId, review: op.review, stop: stop.id, node: target.node, release: selected.id, manifest: selected.manifestSha256 };
+}
+
 export async function deliver(profile, issued, destination, services, notify = () => {}) {
   const { project, stack, nodeId } = profile;
   const { release, declarationsSha256 } = issued;
@@ -112,8 +141,11 @@ export async function deliver(profile, issued, destination, services, notify = (
   const key = hash(JSON.stringify({ ...scope, nodeId, release }));
   const journal = issued.storeRoot + '.delivery-' + key;
   return withKernelFileLock(journal + '.lock', async () => {
-    const current = await projects.getStack(scope);
-    if (current.launchConfirmation?.nodeId !== nodeId) throw Error('Delivery requires the registered serving recipient');
+    const inspect = async () => deliveryRecipient(await projects.getStack(scope), profile, release);
+    const recipient = await inspect();
+    const recheck = async () => {
+      if (!isDeepStrictEqual(recipient, await inspect())) throw Error('Delivery recipient changed during staging');
+    };
     const copy = async (path, target, archive) => {
       const source = ref('local', issued.storeRoot.slice(1) + '/' + path);
       const { version } = await files.stat(source);
@@ -126,8 +158,10 @@ export async function deliver(profile, issued, destination, services, notify = (
     await copy(declaration, destination + '/.remote-sources', false);
     const remote = await files.readText(ref(nodeId, destination + '/' + declaration));
     if (hash(remote.content) !== declarationsSha256) throw Error('Delivered declaration differs from the producer');
+    await recheck();
     const id = await copy(release, destination, true);
     signal?.throwIfAborted();
+    await recheck();
     return prepare(projects, scope, issued, nodeId, id, journal + '.prepared');
   });
 }

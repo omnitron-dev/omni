@@ -126,3 +126,83 @@ test('intake blocks delivery before sending data to another placement', async t 
   await assert.rejects(run(), /recipient/);
   assert.equal(rows.length, 0);
 });
+
+function partialStart() {
+  const release = 'sample-previous', manifestSha256 = hash('prior'), review = hash('review');
+  const node = 'app:9000', nodeId = scope.nodeId, stopId = 'stop-1';
+  const process = { status: 'online', pid: 13, generation: 'launch', name: 'api',
+    release: { state: 'confirmed', basis: 'verified-launch', releaseId: release, launchId: 'launch',
+      manifestSha256, artifactSha256: hash('archive'), observedAt: new Date().toISOString() } };
+  return {
+    runtimeScope: { project: scope.project, stack: scope.stack },
+    selectedRelease: { id: release, manifestSha256 },
+    deploymentOperation: { nodeId, phase: 'starting', review, release, manifestSha256, stopId },
+    stopOperation: { id: stopId, phase: 'stopped', intentCommitted: true, deploymentReview: review,
+      nodes: [{ nodeId, node, outcome: 'stopped' }] },
+    placements: [{ nodeKey: node, appsObserved: true, errors: [], apps: [
+      { name: 'api', expected: true, process }, { name: 'worker', expected: true, process: null },
+    ] }],
+    apps: [process, { name: 'worker', status: 'stopped' }],
+  };
+}
+
+test('a partial start permits staging a distinct repair on the same reviewed recipient without confirming it', async t => {
+  const { projects, rows, attempts, run } = await delivery(t);
+  const stack = partialStart();
+  projects.getStack = async () => stack;
+  await run();
+  assert.equal(rows.length, 2);
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(stack.selectedRelease, partialStart().selectedRelease);
+  assert.equal(stack.launchConfirmation, undefined);
+  assert.equal(stack.deploymentOperation.phase, 'starting');
+});
+
+test('partial delivery rejects stale, foreign, uncertain and conflicting runtime evidence before Files', async t => {
+  for (const change of [
+    x => { x.runtimeScope.stack = 'other'; },
+    x => { x.launchConfirmation = { nodeId: 'other' }; },
+    x => { x.stopOperation.intentCommitted = false; },
+    x => { x.stopOperation.deploymentReview = hash('different'); },
+    x => { x.stopOperation.nodes[0].nodeId = 'other'; },
+    x => { x.stopOperation.nodes[0].outcome = 'unknown'; },
+    x => { x.deploymentOperation.stopId = 'different'; },
+    x => { x.deploymentOperation.nodeId = 'other'; },
+    x => { x.deploymentOperation.phase = 'selecting'; },
+    x => { x.deploymentOperation.manifestSha256 = hash('other'); },
+    x => { x.selectedRelease.id = x.deploymentOperation.release = proof.releaseId; },
+    x => { x.placements[0].nodeKey = 'elsewhere'; },
+    x => { x.placements.push(structuredClone(x.placements[0])); },
+    x => { x.placements[0].errors.push('observation unavailable'); },
+    x => { x.placements[0].apps[0].expected = false; },
+    x => { x.placements[0].apps[1].name = 'api'; },
+    x => { x.placements[0].apps[0].process.release.state = 'unreported'; },
+    x => { x.placements[0].apps[1].process = {
+      status: 'errored', pid: null, processes: [{ status: 'online', pid: 14 }],
+    }; },
+    x => { x.placements[0].appsObserved = false; },
+    x => { x.placements[0].apps.pop(); },
+    x => { x.placements[0].apps[0].process.generation = 'stale'; },
+    x => { x.placements[0].apps[0].process.release.manifestSha256 = hash('other'); },
+    x => { x.placements[0].apps[0].process.status = 'starting'; },
+  ]) {
+    const { projects, rows, run } = await delivery(t);
+    const stack = partialStart();
+    change(stack);
+    projects.getStack = async () => stack;
+    await assert.rejects(run(), /recipient/);
+    assert.equal(rows.length, 0);
+  }
+});
+
+test('a different review between declaration and archive stops the second transfer', async t => {
+  const { projects, rows, attempts, run } = await delivery(t);
+  projects.getStack = async () => {
+    const stack = partialStart();
+    if (rows.length) stack.deploymentOperation.review = stack.stopOperation.deploymentReview = hash('changed');
+    return stack;
+  };
+  await assert.rejects(run(), /recipient/);
+  assert.equal(rows.length, 1);
+  assert.equal(attempts.length, 0);
+});

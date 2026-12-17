@@ -63,4 +63,33 @@ describe('atomic metric history and replication outbox', () => {
     expect(await metrics.query({ from: 0 })).toEqual([]);
     expect((await sync.drainBuffer()).entries).toHaveLength(1);
   });
+
+  it('admits a burst on the worker connection while old history expires and retains all pending entries', async () => {
+    const { metrics, sync, db } = await open();
+    const service = new MetricsService({
+      appName: 'edge', collection: { enabled: false },
+      storage: { type: 'sqlite', batchSize: 200 }, retention: { maxAge: '1h' },
+    }, metrics);
+    const now = Date.now();
+    for (let i = 0; i < 5; i++) {
+      await metrics.write(Array.from({ length: 200 }, (_, j) => ({
+        ...sample, id: `past-${i}-${j}`, timestamp: now - 7_200_000,
+      })));
+    }
+    const first = service.cleanup();
+    service.recordBatch(Array.from({ length: 1_000 }, (_, j) => ({ ...sample, id: 'incoming-' + j, timestamp: now })));
+    await Promise.all([first, service.flush()]);
+    expect(service.getStorageStatus()).toMatchObject({
+      writtenSamples: 1_000, pendingSamples: 0, droppedSamples: 0, failedWrites: 0,
+      lastCleanup: { more: true, batches: 1 },
+    });
+    expect((await sync.getStatus()).pendingItems).toBe(2_000);
+    for (let i = 0; i <= 1_000 && service.getStorageStatus().lastCleanup?.more; i++) await service.cleanup();
+    expect(service.getStorageStatus().lastCleanup?.more).toBe(false);
+    const remaining = await db.selectFrom('metrics_samples').select('id').execute();
+    expect(remaining).toHaveLength(1_000);
+    expect(remaining.every(row => row.id.startsWith('incoming-'))).toBe(true);
+    expect((await sync.getStatus()).pendingItems).toBe(2_000);
+    await service.stop();
+  });
 });

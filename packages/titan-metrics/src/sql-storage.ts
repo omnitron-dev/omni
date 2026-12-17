@@ -91,7 +91,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   private readonly maxQueryPoints: number;
   private readonly maxQuerySeries: number;
   private readonly statementTimeoutMs: number;
-  private cleanupRows = 1_000;
+  private cleanupRows: number;
   private initializing: Promise<void> | null = null;
   private initialized = false;
   // Restrict queries to Titan's table even when the connection exposes an application schema.
@@ -99,6 +99,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
 
   constructor(db: Kysely<DB>, private readonly dialect: 'postgres' | 'sqlite', private readonly options: SqlMetricsStorageOptions = {}) {
     this.db = db as unknown as Kysely<MetricsDatabase>;
+    this.cleanupRows = dialect === 'sqlite' ? 64 : 1_000;
     this.capabilities = { type: dialect, durability: dialect === 'postgres' ? 'persistent' : 'unknown' };
     this.batchSize = options.batchSize ?? 500;
     this.maxQueryPoints = options.maxQueryPoints ?? 100_000;
@@ -287,15 +288,30 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     await this.initialize();
     const cutoff = Date.now() - maxAgeMs;
     if (this.dialect === 'postgres') return this.cleanupPostgres(cutoff);
-    // Small transactions bound lock/WAL pressure. The next sweep resumes
-    // after this pass's time budget instead of monopolizing the database.
-    const until = Date.now() + 15_000;
-    do {
-      const removed = await this.withStatementTimeout(db => db.deleteFrom('metrics_samples').where('id', 'in',
-        db.selectFrom('metrics_samples').select('id').where('timestamp', '<', cutoff).orderBy('timestamp').limit(10_000)).executeTakeFirst());
-      if (Number(removed.numDeletedRows) < 10_000) break;
-    } while (Date.now() < until);
-    return undefined;
+    return this.cleanupSQLite(cutoff);
+  }
+
+  private async cleanupSQLite(cutoff: number): Promise<MetricsCleanupResult> {
+    // SQLite shares a single writer with ingestion and the replication outbox.
+    // Give it back after one statement. The time index includes rowid, so we
+    // can locate victims without fetching or sorting random application IDs.
+    // A rowid is valid here only within the statement that selected it.
+    const { sql } = await import('kysely');
+    const limit = this.cleanupRows;
+    const start = performance.now();
+    const deletion = await sql`
+      DELETE FROM metrics_samples WHERE rowid IN (
+        SELECT rowid FROM metrics_samples WHERE "timestamp" < ${cutoff}
+        ORDER BY "timestamp", rowid LIMIT ${limit}
+      )
+    `.execute(this.db);
+    const elapsed = performance.now() - start;
+    const removed = Number(deletion.numAffectedRows);
+    // A time budget checked between statements cannot interrupt a cold seek.
+    // Reduce future work on slow media and grow only on fast, full pages.
+    if (elapsed > 250) this.cleanupRows = Math.max(1, Math.floor(limit / 2));
+    else if (elapsed < 50 && removed === limit) this.cleanupRows = Math.min(256, limit * 2);
+    return { removed, batches: 1, more: removed === limit };
   }
 
   private async cleanupPostgres(cutoff: number): Promise<MetricsCleanupResult> {

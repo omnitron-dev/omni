@@ -237,9 +237,9 @@ export class MetricsService implements IMetricsService {
       this.flushTimer.unref();
     }
 
-    // A restarting daemon must not postpone a PostgreSQL backlog by an hour.
-    if (this.storage.capabilities?.type === 'postgres') {
-      this.scheduleRetention(true);
+    // Resume persistent backlogs promptly after a restart.
+    if (this.storage.capabilities?.type === 'postgres' || this.storage.capabilities?.type === 'sqlite') {
+      this.scheduleRetention('initial');
       return;
     }
     // Start periodic cleanup
@@ -250,12 +250,19 @@ export class MetricsService implements IMetricsService {
     }
   }
 
-  private scheduleRetention(soon: boolean): void {
-    if (!this.started || this.storage.capabilities?.type !== 'postgres') return;
+  private scheduleRetention(reason: 'initial' | 'retry' | 'backlog' | 'complete'): void {
+    const type = this.storage.capabilities?.type;
+    if (!this.started || (type !== 'postgres' && type !== 'sqlite')) return;
     if (this.retentionWakeup) clearTimeout(this.retentionWakeup);
-    const delay = soon ? Math.min(this.cleanupIntervalMs, 30_000) : this.cleanupIntervalMs;
+    const retry = type === 'sqlite' && reason === 'backlog' ? 250 : 30_000;
+    const delay = reason === 'complete' ? this.cleanupIntervalMs : Math.min(this.cleanupIntervalMs, retry);
     this.retentionWakeup = setTimeout(() => {
       this.retentionWakeup = null;
+      // Never put maintenance ahead of an active or backlogged writer.
+      if (type === 'sqlite' && (this.flushing || this.durableWrites.size || this.storageBuffer.length >= this.batchSize)) {
+        this.scheduleRetention('backlog');
+        return;
+      }
       void this.cleanup().catch(() => { /* reported in cleanup */ });
     }, delay);
     this.retentionWakeup.unref?.();
@@ -321,9 +328,9 @@ export class MetricsService implements IMetricsService {
       const result = await this.storage.cleanup(this.maxAgeMs);
       if (result) this.lastCleanup = { ...result, completedAt: new Date().toISOString(), maxAgeMs: this.maxAgeMs };
       this.cleanupError = null;
-      this.scheduleRetention(Boolean(result?.more));
+      this.scheduleRetention(result?.more ? 'backlog' : 'complete');
     } catch (error) {
-      this.scheduleRetention(true);
+      this.scheduleRetention('retry');
       this.cleanupError = this.report(error, 'cleanup');
       throw error;
     }

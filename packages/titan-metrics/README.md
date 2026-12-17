@@ -31,6 +31,12 @@ For persistent history, provide `METRICS_STORAGE_TOKEN` with a SQL adapter and y
 
 `getStorageStatus()` reports queued and in-flight work, losses and errors. Await `stop()` before disposing an independently constructed service. SQL adapters enforce their durability settings; a database commit is not proof of backups or replica availability.
 
+## SQLite retention
+
+The first automatic check runs within 30 seconds of startup. Each pass deletes one page of samples older than `retention.maxAge` using the timestamp index. The page starts at 64 rows and adjusts between 1 and 256 based on elapsed time. A slow disk can still delay a single statement.
+
+When a page fills, the service checks again within 250 ms. An active write or a full batch waiting for storage takes priority. Once the backlog clears, checks return to `retention.cleanupInterval`. A failed pass retries within 30 seconds. Inspect `getStorageStatus().lastCleanup` alongside `pendingSamples`, `oldestPendingAt`, `droppedSamples` and `failedWrites`. Replication maintains its own retention policy.
+
 ## PostgreSQL retention
 
 Set `retention.maxAge` to the history window. The service starts maintenance within 30 seconds and uses `retention.cleanupInterval` between completed sweeps. A timeout, a locked row or a full final page schedules another pass within 30 seconds. Each pass takes at most 32 pages of up to 1,000 expired samples. It stops issuing pages after ten seconds. Each statement has its own timeout. A timeout reduces the size of the next page.

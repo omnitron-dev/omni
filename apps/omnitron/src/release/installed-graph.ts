@@ -6,6 +6,7 @@ import path from 'node:path';
 interface PackageInfo {
   name: string;
   version: string;
+  type?: string;
   files?: string[];
   dependencies?: Record<string, string>;
   bundledDependencies?: string[] | boolean;
@@ -20,6 +21,7 @@ export interface InstalledPackage {
   metadata: PackageInfo;
   dependencies: Map<string, number>;
 }
+export const isWorkspacePackage = (item: InstalledPackage) => !item.root.split(path.sep).includes('node_modules');
 const validName = (name: string) => /^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) &&
   name.split('/').every(part => part !== '.' && part !== '..' && !part.startsWith('.'));
 
@@ -86,7 +88,7 @@ export async function materializeGraph(
   // package. Keep those copies ordered and bound parallelism at the package level.
   const materialize = async (item: InstalledPackage, id: number): Promise<void> => {
     const target = destinations[id]!;
-    const registry = item.root.split(path.sep).includes('node_modules') || options.verifiedPackages?.has(item.root);
+    const registry = !isWorkspacePackage(item) || options.verifiedPackages?.has(item.root);
     // Select a publication surface even for a private workspace without a files list.
     const files = !registry ? new Set(['package.json', 'LICENSE', 'README.md', ...(item.metadata.files ??
       ['dist', 'config']), ...(id === 0 && options.application ? ['dist', 'config'] : [])]) : null;

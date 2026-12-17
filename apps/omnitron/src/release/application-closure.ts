@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import type { IEcosystemAppEntry } from '../config/types.js';
 import { installedGraph, materializeGraph } from './installed-graph.js';
+import { verifyPublishedImports } from './published-imports.js';
 import { frameworkDependencyDigest, releaseTreeDigest } from './runtime-provenance.js';
 import { targetRuntime, releaseOptionsForEnv, type TargetRuntime } from './target-runtime.js';
 
@@ -23,6 +24,7 @@ export async function stageApplicationClosure(source: string, directory: string,
   const packages = await installedGraph(source, new Map(), await Promise.all(checkouts.map(root => fs.realpath(root))));
   const destinations = packages.map((_, index) => index === 0 ? directory : path.join(directory, 'node_modules/.omnitron', String(index)));
   await materializeGraph(packages, destinations, { application: true });
+  await verifyPublishedImports(packages, destinations);
   if (entry.bootstrap) {
     // Every bootstrap resolves its private Titan from the application package.
     // An ancestor or NODE_PATH on the build machine is outside the portable graph.

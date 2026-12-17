@@ -162,6 +162,7 @@
     "commander": "^15.0.0",
     "cron-parser": "^5.10.3",
     "esbuild": "^0.28.2",
+    "import-meta-resolve": "4.2.0",
     "jose": "^6.2.14",
     "kysely": "^0.29.8",
     "pg": "^8.23.1",

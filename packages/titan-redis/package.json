@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/titan-redis",
-  "version": "0.4.24",
+  "version": "0.4.25",
   "description": "Redis module for Titan framework with connection management, clustering, and health checks",
   "author": "LuxQuant",
   "license": "MIT",

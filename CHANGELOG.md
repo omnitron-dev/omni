@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.25] - 2026-12-17
+
 ### Fixed
 
 - Cold update previews now check the configuration directories delivered to a Linux node and the gateway's static mount. Unchanged services can be retained. Changes to their files, permissions or ownership still prevent automatic approval.

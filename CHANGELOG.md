@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- SQLite metrics retention yields to incoming writes between small batches. It uses the timestamp index to remove expired samples, reduces batch size on slow disks and reports cleanup progress. Pending replication entries retain their own delivery state.
+
 ## [0.4.25] - 2026-12-17
 
 ### Fixed

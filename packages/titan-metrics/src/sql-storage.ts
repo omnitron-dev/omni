@@ -91,7 +91,9 @@ function labelsOf(row: Pick<StoredPoint, 'labels'>): Record<string, string> {
 class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   readonly capabilities: MetricsStorageCapabilities;
   private readonly batchSize: number;
-  private insertRows: number;
+  // A fast local flush must not raise the limit learned from a cancelled
+  // replication transaction. Their row order and index locality can differ.
+  private readonly insertRows: { local: number; joined: number };
   private readonly maxQueryPoints: number;
   private readonly maxQuerySeries: number;
   private readonly statementTimeoutMs: number;
@@ -106,7 +108,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     this.cleanupRows = dialect === 'sqlite' ? 64 : 1_000;
     this.capabilities = { type: dialect, durability: dialect === 'postgres' ? 'persistent' : 'unknown' };
     this.batchSize = options.batchSize ?? 500;
-    this.insertRows = this.batchSize;
+    this.insertRows = { local: this.batchSize, joined: this.batchSize };
     this.maxQueryPoints = options.maxQueryPoints ?? 100_000;
     this.maxQuerySeries = options.maxQuerySeries ?? 1024;
     this.statementTimeoutMs = options.statementTimeoutMs ?? 10_000;
@@ -160,11 +162,19 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     // Assign identities outside the transaction so internal chunking never changes them.
     const prepared = samples.map(prepareMetricSample);
     await this.initialize();
-    await this.db.transaction().execute(trx => this.writeInTransaction(trx, prepared));
+    await this.db.transaction().execute(trx => this.writePages(trx, prepared, 'local'));
   }
 
   /** Participates in the caller's transaction. ONLY its successful outer commit proves persistence. */
   async writeInTransaction(trx: Transaction<MetricsDatabase> | Transaction<DB>, samples: MetricSample[]): Promise<void> {
+    await this.writePages(trx, samples, 'joined');
+  }
+
+  private async writePages(
+    trx: Transaction<MetricsDatabase> | Transaction<DB>,
+    samples: MetricSample[],
+    mode: keyof typeof this.insertRows,
+  ): Promise<void> {
     if (!trx.isTransaction) throw new TypeError('Metric writeInTransaction requires an active database transaction');
     if (this.dialect === 'sqlite' && !this.initialized) throw new Error('Initialize SQLite metrics before joining a transaction');
     const executor = trx as unknown as Transaction<MetricsDatabase>;
@@ -187,7 +197,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
         labels, series: createHash('sha256').update(labels).digest('hex') };
     });
     const inserted = new Set<string>();
-    const limit = this.insertRows;
+    const limit = this.insertRows[mode];
     let slowest = 0;
     for (let offset = 0; offset < rows.length; offset += limit) {
       const part = rows.slice(offset, offset + limit);
@@ -198,7 +208,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
         // PostgreSQL has aborted this transaction. Only the next caller can
         // try again. A 200-point flush can be smaller than the configured cap.
         if (this.dialect === 'postgres' && (error as { code?: string } | null)?.code === '57014' && part.length > 1)
-          this.insertRows = Math.min(this.insertRows, Math.floor(part.length / 2));
+          this.insertRows[mode] = Math.min(this.insertRows[mode], Math.floor(part.length / 2));
         throw error;
       }
       slowest = Math.max(slowest, performance.now() - start);
@@ -209,8 +219,8 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     }
     // Grow at most once per successful write. Short flushes and older
     // concurrent writers must not undo a reduction made by a slower peer.
-    if (this.dialect === 'postgres' && limit === this.insertRows && rows.length >= limit && slowest < this.statementTimeoutMs / 4)
-      this.insertRows = Math.min(this.batchSize, limit * 2);
+    if (this.dialect === 'postgres' && limit === this.insertRows[mode] && rows.length >= limit && slowest < this.statementTimeoutMs / 4)
+      this.insertRows[mode] = Math.min(this.batchSize, limit * 2);
   }
 
   private async insertPage(executor: Transaction<MetricsDatabase>, part: MetricsDatabase['metrics_samples'][], inserted: Set<string>) {

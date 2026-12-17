@@ -16,9 +16,11 @@ const available = await requiresTestPostgres(url);
 let own: OwnDatabase;
 const node = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
 const at = Date.now() - 120_000;
-function batch(value: unknown = 12): SyncBatch {
-  const entries: SyncBatch['entries'] = [{ id: randomUUID(), category: 'metrics', createdAt: new Date().toISOString(),
-    payload: { name: 'cpu_percent', value, timestamp: at, app: 'api', labels: { node: 'spoofed', rack: 'one' } } }];
+function batch(value: unknown = 12, size = 1): SyncBatch {
+  const entries = Array.from({ length: size }, (): SyncBatch['entries'][number] => ({
+    id: randomUUID(), category: 'metrics', createdAt: new Date().toISOString(),
+    payload: { name: 'cpu_percent', value, timestamp: at, app: 'api', labels: { node: 'spoofed', rack: 'one' } },
+  }));
   return { nodeId: node, batchId: randomUUID(), entries, checksum: createHash('sha256').update(JSON.stringify(entries)).digest('hex') };
 }
 function master(persistent = true) {
@@ -73,6 +75,57 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     expect(inserts).toBe(1);
     expect(batches).toEqual([200, 200]);
     expect(await count('metrics_samples')).toBe(200);
+  });
+
+  it('keeps a cancelled replica page small across successful local flushes', async () => {
+    const storage = new PostgresMetricsStorage(own.db, { batchSize: 200, statementTimeoutMs: 800 });
+    const service = master(false);
+    service.setMetricsStorage(storage);
+    const request = batch(12, 200);
+    const { entries } = request;
+
+    await own.db.transaction().execute(async lock => {
+      await sql`LOCK TABLE metrics_samples IN SHARE MODE`.execute(lock);
+      const result = await service.receiveBatch(request);
+      expect(result.failedIds).toHaveLength(entries.length);
+      expect(result.committedIds).toEqual([]);
+    });
+    expect(await count('sync_ingested')).toBe(0);
+
+    // The same storage receives timer-driven local flushes between pulls.
+    const local = entries.map((_, i) => ({ name: 'cpu', value: i, labels: {}, timestamp: Date.now() }));
+    inserts = 0;
+    await storage.write(local);
+    const localInserts = inserts;
+    inserts = 0;
+    const retry = await service.receiveBatch(request);
+    expect(retry.committedIds).toHaveLength(entries.length);
+    expect({ localInserts, replicaInserts: inserts }).toEqual({ localInserts: 1, replicaInserts: 2 });
+    expect(await count('sync_ingested')).toBe(200);
+    expect(await count('metrics_samples')).toBe(400);
+    expect((await service.receiveBatch(request)).duplicates).toBe(200);
+    expect(await count('metrics_samples')).toBe(400);
+  });
+
+  it('keeps a cancelled local flush small while full replica pages commit and replay', async () => {
+    const storage = new PostgresMetricsStorage(own.db, { batchSize: 200, statementTimeoutMs: 800 });
+    const service = master(false);
+    service.setMetricsStorage(storage);
+    const local = Array.from({ length: 200 }, (_, i) => ({ id: 'host-' + i, name: 'cpu', value: i, labels: {}, timestamp: at }));
+    await own.db.transaction().execute(async lock => {
+      await sql`LOCK TABLE metrics_samples IN SHARE MODE`.execute(lock);
+      await expect(storage.write(local)).rejects.toMatchObject({ code: '57014' });
+    });
+    const requests = Array.from({ length: 4 }, (_, i) => batch(i, 1_000));
+    const committed = await Promise.all(requests.map(page => service.receiveBatch(page)));
+    for (const result of committed) expect(result.committedIds).toHaveLength(1_000);
+    inserts = 0;
+    await storage.write(local);
+    expect(inserts).toBe(2);
+    const replay = await Promise.all(requests.map(page => service.receiveBatch(page)));
+    for (const result of replay) expect(result.duplicates).toBe(1_000);
+    expect(await count('sync_ingested')).toBe(4_000);
+    expect(await count('metrics_samples')).toBe(4_200);
   });
 
   it('limits vacuum thresholds on retention tables and respects a custom table policy', async () => {

@@ -11,6 +11,8 @@ import { assertResidentApplicationRuntime, remoteNode } from './host-upgrade.js'
 import { targetRuntime } from '../release/target-runtime.js';
 import { EXECUTION_INVENTORY } from '../orchestrator/execution-contract.js';
 import { assertBackendHandoffAdmission, type BackendHandoffAdmission } from '../daemon/backend-handoff-types.js';
+import type { ExecutionHostService } from '../daemon/execution-host.js';
+import type { privateControlClient } from '../daemon/private-control-client.js';
 
 /** This function travels with the controller. The enrolled guardian supplies its sealed-tree reader. */
 export async function inspectServingArtifact(root: string, digest: string,
@@ -92,6 +94,21 @@ export interface ManagedHostEvidence {
 export type ManagedHostRequest = { operation: 'inspect' | 'observe' } | { operation: 'plan'; commit: string } |
   { operation: 'switch'; expected: ManagedRolloutObservation; from: string; to: string; revision: number; pid: number };
 
+/** Sent with the controller program. Apply the probe budget to Netron itself,
+ * not just the enclosing command. Open a fresh owner connection for each proof. */
+export function managedControlClients(
+  operation: ManagedHostRequest['operation'],
+  ownerSocket: string,
+  daemon: typeof import('../daemon/daemon-client.js').createDaemonClient,
+  control: typeof privateControlClient<ExecutionHostService>,
+) {
+  const handshake = operation === 'inspect' ? 30_000 : undefined;
+  return {
+    client: daemon(undefined, undefined, handshake),
+    openOwner() { return control(ownerSocket, 'OmnitronExecution', undefined, handshake); },
+  };
+}
+
 let accountProgram: string | undefined;
 function managedAccountProgram(): string {
   return accountProgram ??= readFileSync(new URL('../../data/operations/managed-account.mjs', import.meta.url), 'utf8');
@@ -153,6 +170,7 @@ export function managedHostCommand(request: ManagedHostRequest): string {
     'const targetRuntime=' + targetRuntime.toString() + ';',
     'const executionInventory=' + JSON.stringify(EXECUTION_INVENTORY) + ';',
     'const inspectServingArtifact=' + inspectServingArtifact.toString() + ';',
+    'const managedControlClients=' + managedControlClients.toString() + ';',
     'const assertReviewableBackendActivity=' + assertReviewableBackendActivity.toString() + ';',
     program,
   ].join('\n');

@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { commandFailure } from '../../src/execution/command-failure.js';
 import { kernelStageFailure, stageCatalogRuntime } from '../../src/services/kernel-distribution.js';
@@ -6,8 +7,27 @@ import * as kernelDistribution from '../../src/services/kernel-distribution.js';
 import { RemoteDeployer } from '../../src/services/remote-deployer.service.js';
 import { backendHandoffAdmissionForApply } from '../../src/daemon/backend-handoff-types.js';
 import { assertKernelHandoffFence } from '../../src/daemon/backend-upgrade.js';
-import { activateManagedTarget, planManagedRollout, reconcileManagedTarget, observeSupersedingRuntime,
+import { activateManagedTarget, planManagedRollout, reconcileManagedTarget, observeSupersedingRuntime, managedControlClients,
   type ManagedHostEvidence, type ManagedHostRequest, type ManagedRolloutObservation } from '../../src/services/managed-rollout.js';
+
+it.each(['inspect', 'observe', 'plan', 'switch'] as const)(
+  'bounds the backend and both owner handshakes during %s without retrying the operation',
+  async operation => {
+    const daemon = vi.fn<typeof import('../../src/daemon/daemon-client.js').createDaemonClient>();
+    const owner = vi.fn<Parameters<typeof managedControlClients>[3]>();
+    // The guardian loads this function without the controller's module scope.
+    const connect: typeof managedControlClients = runInNewContext('(' + managedControlClients.toString() + ')');
+    const { openOwner } = connect(operation, '/run/owner.sock', daemon, owner);
+    expect(owner).not.toHaveBeenCalled();
+    await openOwner();
+    const error = new Error('owner unavailable');
+    owner.mockRejectedValueOnce(error);
+    await expect(openOwner()).rejects.toBe(error);
+    const budget = operation === 'inspect' ? 30_000 : undefined;
+    expect(daemon.mock.calls).toEqual([[undefined, undefined, budget]]);
+    expect(owner.mock.calls).toEqual(Array(2).fill(['/run/owner.sock', 'OmnitronExecution', undefined, budget]));
+  }
+);
 
 const previous = 'a'.repeat(64), candidate = 'b'.repeat(64), commit = 'c'.repeat(40);
 const plan: ManagedRolloutObservation = { previous, candidate, commit, ownerId: 'owner', ownerPid: 81,

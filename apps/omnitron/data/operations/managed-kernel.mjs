@@ -1,5 +1,5 @@
 // Executed with the verified Node binary of the OS-managed guardian over the pinned SSH connection.
-/* global commandFailure, targetRuntime, inspectServingArtifact, assertReviewableBackendActivity, executionInventory -- supplied by managedHostCommand */
+/* global commandFailure, targetRuntime, inspectServingArtifact, managedControlClients, assertReviewableBackendActivity, executionInventory -- supplied by managedHostCommand */
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -69,7 +69,9 @@ const checkout = async (id) => {
 const { RuntimeInstallation } = await sdk('daemon/runtime-installation');
 const registry = typeof RuntimeInstallation.openReadOnly === 'function' ? await RuntimeInstallation.openReadOnly(home) : openLegacyReader();
 if (!registry) throw Error('Runtime installation is absent');
-const client = createDaemonClient();
+const { client, openOwner } = managedControlClients(
+  wanted.operation, path.join(config.directory, 'owner.sock'), createDaemonClient, privateControlClient
+);
 try {
   const selection = registry.settledSelection();
   const status = await client.status(),
@@ -113,7 +115,7 @@ try {
     if (now.current !== selection.current || now.revision !== selection.revision)
       throw Error('Runtime selection changed during inspection');
   };
-  const channel = await privateControlClient(path.join(config.directory, 'owner.sock'), 'OmnitronExecution');
+  const channel = await openOwner();
   let snap;
   try {
     snap = await channel.service.snapshot(executionInventory);
@@ -155,7 +157,7 @@ try {
   if (wanted.operation === 'inspect') {
     await current.assertUnchanged();
     if (owner !== current) await owner.assertUnchanged();
-    const finalChannel = await privateControlClient(path.join(config.directory, 'owner.sock'), 'OmnitronExecution');
+    const finalChannel = await openOwner();
     try {
       const final = await finalChannel.service.snapshot(executionInventory);
       if (final.protocol !== snap.protocol || final.status.phase !== 'active' ||

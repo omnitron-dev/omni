@@ -50,6 +50,7 @@ import {
 // 'absence' | 'composite') the server has never accepted (it takes
 // 'metric' | 'log' | 'health'), so every rule created here was rejected.
 type AlertRule = import('@omnitron-dev/omnitron/dto/services').AlertRule;
+type AlertEvent = import('@omnitron-dev/omnitron/dto/services').AlertEvent;
 type ActiveAlert = import('@omnitron-dev/omnitron/dto/services').ActiveAlert;
 
 // ---------------------------------------------------------------------------
@@ -57,6 +58,8 @@ type ActiveAlert = import('@omnitron-dev/omnitron/dto/services').ActiveAlert;
 // ---------------------------------------------------------------------------
 
 const ACTIVE_ALERT_LIMIT = 100;
+const HISTORY_PAGE_SIZE = 5;
+const DELIVERY_DRILL = 'TEST: Omnitron critical delivery drill';
 
 const SEVERITY_COLORS: Record<string, 'error' | 'warning' | 'info'> = {
   critical: 'error',
@@ -279,20 +282,51 @@ function AlertSource({ alert, canInspect }: { alert: ActiveAlert; canInspect: bo
   );
 }
 
+function HistoryEntry({ event, rule }: { event: AlertEvent; rule: AlertRule | undefined }) {
+  // Historical labels can be user supplied. Only the daemon knows the enrolled origin.
+  const origin = event.node === undefined ? 'Origin unavailable' : event.node === null ? 'Connected daemon' : `Node · ${event.node}`;
+  return (
+    <Stack component="li" direction={{ xs: 'column', md: 'row' }} spacing={1}
+      sx={{ py: 1.25, overflowWrap: 'anywhere', '& + &': { borderTop: 1, borderColor: 'divider' } }}>
+      <Stack spacing={0.5} sx={{ flex: '1 1 auto', minWidth: 0 }}>
+        <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          <Chip size="small" variant="outlined" label={event.status === 'resolved' ? 'Resolved' : 'Firing'}
+            color={event.status === 'resolved' ? 'success' : SEVERITY_COLORS[rule?.severity ?? ''] ?? 'default'} />
+          {event.value === DELIVERY_DRILL && <Chip size="small" label="TEST" color="info" />}
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>{event.sourceRule?.name ?? rule?.name ?? `Rule · ${event.ruleId}`}</Typography>
+        </Stack>
+        <Typography variant="caption" color="text.secondary">{origin}</Typography>
+        {event.sourceRule && <Typography variant="caption">{event.sourceRule.expression}</Typography>}
+        {event.value && <Typography variant="body2">{event.value}</Typography>}
+      </Stack>
+      <Stack spacing={0.5} sx={{ flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+        <Typography variant="caption">Fired · <time dateTime={event.firedAt}>{event.firedAt}</time></Typography>
+        {event.resolvedAt && (
+          <Typography variant="caption">Resolved · <time dateTime={event.resolvedAt}>{event.resolvedAt}</time></Typography>
+        )}
+      </Stack>
+    </Stack>
+  );
+}
+
 export default function AlertsPage() {
   const { snapshot, can } = useAccess();
   const readRules = can('OmnitronAlerts.getRules'), readFiring = can('OmnitronAlerts.getActiveAlerts');
-  return <AlertInventory key={JSON.stringify([snapshot?.userId, readRules, readFiring])} readRules={readRules} readFiring={readFiring} />;
+  const readHistory = can('OmnitronAlerts.getEvents');
+  return <AlertInventory key={JSON.stringify([snapshot?.userId, readRules, readFiring, readHistory])}
+    readRules={readRules} readFiring={readFiring} readHistory={readHistory} />;
 }
 
-function AlertInventory({ readRules, readFiring }: { readRules: boolean; readFiring: boolean }) {
+function AlertInventory({ readRules, readFiring, readHistory }: { readRules: boolean; readFiring: boolean; readHistory: boolean }) {
   const { can } = useAccess();
   const readSystem = can('OmnitronSystemInfo.getSnapshot');
   const readRemoteSystem = can('OmnitronNodes.getNodeSystemSnapshot');
   const { hash, key } = useLocation();
   const firingSection = useRef<HTMLElement>(null);
+  const historySection = useRef<HTMLElement>(null);
   useEffect(() => {
     if (hash === '#firing') firingSection.current?.focus();
+    if (hash === '#history') historySection.current?.focus();
   }, [hash, key]);
   // No stack context here on purpose. An `AlertRule` is an expression over
   // metrics with no app field, and an `ActiveAlert` names the rule that fired,
@@ -304,7 +338,11 @@ function AlertInventory({ readRules, readFiring }: { readRules: boolean; readFir
 
   const ruleList = usePolledResource(() => alerts.getRules(), { intervalMs: 15_000, enabled: readRules });
   const firing = usePolledResource(() => alerts.getActiveAlerts({ limit: ACTIVE_ALERT_LIMIT }), { intervalMs: 15_000, enabled: readFiring });
-  const fetchData = () => Promise.all([readRules && ruleList.refresh(), readFiring && firing.refresh()]);
+  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE_SIZE);
+  const history = usePolledResource(() => alerts.getEvents({ limit: historyLimit + 1 }), {
+    intervalMs: 15_000, enabled: readHistory, resourceKey: historyLimit,
+  });
+  const fetchData = () => Promise.all([readRules && ruleList.refresh(), readFiring && firing.refresh(), readHistory && history.refresh()]);
 
   // Failures from a button press are a different thing from a stale poll:
   // one says "what you just asked for did not happen", the other "this view
@@ -318,6 +356,7 @@ function AlertInventory({ readRules, readFiring }: { readRules: boolean; readFir
   const [rulePageSize, setRulePageSize] = useState(25);
 
   const rules = ruleList.data ?? [];
+  const ruleById = new Map(rules.map((rule) => [rule.id, rule]));
   const activeAlerts = firing.data ?? [];
   const ruleError = readRules ? ruleList.error : 'Your account cannot read alert rules.';
   const firingError = readFiring ? firing.error : 'Your account cannot read firing alerts.';
@@ -559,6 +598,7 @@ function AlertInventory({ readRules, readFiring }: { readRules: boolean; readFir
                       variant="filled"
                       sx={{ fontWeight: 600, textTransform: 'uppercase', fontSize: 10, minWidth: 64 }}
                     />
+                    {alert.message === DELIVERY_DRILL && <Chip size="small" label="TEST" color="info" />}
                     <Stack sx={{ flex: '1 1 160px', minWidth: 0 }}>
                       <Typography variant="body2" sx={{
                         fontWeight: 600
@@ -596,6 +636,29 @@ function AlertInventory({ readRules, readFiring }: { readRules: boolean; readFir
                   </Stack>
                 ))}
             </Stack>
+          </CardContent>
+        </Card>
+      )}
+      {readHistory && (
+        <Card component="section" id="history" ref={historySection} tabIndex={-1} aria-label="Alert history" variant="outlined">
+          <CardHeader slotProps={{ subheader: { variant: 'caption' }, title: { variant: 'subtitle1', fontWeight: 600 } }}
+            title="Alert history" subheader="Newest by firing time, including incidents resolved while a node was offline." />
+          <CardContent sx={{ pt: 0 }}>
+            {history.error && (
+              <Alert severity="warning">{history.data ? 'Showing the last available alert history. ' : ''}{history.error}</Alert>
+            )}
+            {history.loading && <Skeleton height={52} />}
+            {!history.error && history.data?.length === 0 && (
+              <Typography variant="body2" color="text.secondary">No recorded incidents.</Typography>
+            )}
+            <Box component="ul" sx={{ m: 0, p: 0, listStyle: 'none' }}>
+              {history.data?.slice(0, historyLimit).map((event) => (
+                <HistoryEntry key={event.id} event={event} rule={ruleById.get(event.ruleId)} />
+              ))}
+            </Box>
+            {(history.data?.length ?? 0) > historyLimit && (
+              <Button size="small" onClick={() => setHistoryLimit(historyLimit + HISTORY_PAGE_SIZE)}>Load older incidents</Button>
+            )}
           </CardContent>
         </Card>
       )}

@@ -11,6 +11,17 @@ import type { ReconciliationProof } from './replication-reconciliation.js';
 export class SyncRpcService {
   constructor(private readonly syncService: SyncService) {}
 
+  /** Diagnostic incidents have fixed content and are minted by the enrolled source. */
+  @Public({ auth: { roles: ['service_role'] } })
+  async issueAlertDrill() {
+    return this.syncService.issueAlertDrill();
+  }
+
+  @Public({ auth: { roles: ['service_role'] } })
+  async inspectAlertDrill(data: import('../shared/dto/alerts.js').AlertDrillTicket) {
+    return this.syncService.inspectAlertDrill(data);
+  }
+
   /**
    * Hand pending entries to the master — called by the master over TCP.
    *

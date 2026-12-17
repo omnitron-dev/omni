@@ -2004,6 +2004,13 @@ k8sDeploy
 
 const node = program.command('node').description('Manage infrastructure nodes (machines)');
 
+node.command('alert-drill <node>').description('Verify a marked critical incident through the enrolled mesh and local Alerts history')
+  .option('--reconnect', 'Require idle daemons and reconnect this node’s management link before delivery')
+  .structuredAction(async (name: string, options: { reconnect?: boolean }) => {
+    const { alertDrillCommand } = await import('../commands/alert-drill.js');
+    await alertDrillCommand(name, options);
+  });
+
 node.command('reconcile <node>').description('Inspect historical metric receipts; explicitly restore missing retained payloads')
   .option('--restore', 'Restore missing samples and settle source evidence after the database commits')
   .option('--pages <count>', 'Maximum pages of 256 entries', '1')

@@ -8,10 +8,34 @@ import { localAlert } from './host-storage-alert.js';
 import type { SyncService } from './sync.service.js';
 
 export const CRITICAL_ALERT_FORMAT = 'critical-alert@1';
+export const CRITICAL_DRILL_VALUE = 'TEST: Omnitron critical delivery drill';
 const namespace = '926bde39-e852-475a-97d1-ed7b834b78ed';
 const rules = [...DEFAULT_ALERT_RULES.filter(r => r.severity === 'critical'), DISK_ALERT_RULE];
 type Rule = Selectable<OmnitronDatabase['alert_rules']>;
 type Seed = (typeof rules)[number];
+
+export function criticalAlertId(node: string, rule: string, eventId: string) {
+  return uuidV5(namespace, JSON.stringify([node, rule, eventId]));
+}
+
+// The FK must not point to a local policy. Its operator can rename it, change
+// the threshold, or delete it (which would cascade to remote history).
+const projectionId = (seed: Seed) => uuidV5(namespace, JSON.stringify(['projection', seed.name]));
+const projected = new Set(rules.map(projectionId));
+export function isReplicatedRule(id: string) { return projected.has(id.toLowerCase()); }
+
+async function bindProjection(db: Transaction<OmnitronDatabase>, seed: Seed) {
+  const id = projectionId(seed);
+  const name = 'Mesh · ' + seed.name + ' · ' + id;
+  await db.insertInto('alert_rules').values({
+    id, name, expression: seed.expression, type: seed.type, severity: seed.severity,
+    forDuration: seed.forDuration, enabled: false, annotations: JSON.stringify({ summary: seed.summary }),
+  }).onConflict(oc => oc.column('id').doNothing()).execute();
+  const row = await db.selectFrom('alert_rules').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+  if (row.enabled || row.name !== name || row.expression !== seed.expression || row.type !== seed.type ||
+      row.severity !== seed.severity || row.forDuration !== seed.forDuration) throw Error('Unexpected replicated rule definition');
+  return id;
+}
 
 // UUIDs differ between the worker's SQLite and the controller's PostgreSQL.
 // Never accept a remote rule id, arbitrary expression, annotations or origin.
@@ -69,15 +93,18 @@ export async function projectCriticalAlert(db: Transaction<OmnitronDatabase>, no
     || (status === 'firing' ? resolvedAt !== null : !time(resolvedAt))) {
     throw Object.assign(Error('Invalid critical alert evidence'), { code: '22023' });
   }
-  const local = await db.selectFrom('alert_rules').selectAll().where('name', '=', seed.name).executeTakeFirst();
-  if (!local || !matches(local, seed)) throw Object.assign(Error('Missing matching critical alert rule'), { code: '22023' });
-  const id = uuidV5(namespace, JSON.stringify([node, seed.name, eventId]));
+  const ruleId = await bindProjection(db, seed);
+  const id = criticalAlertId(node, seed.name, eventId);
+  const annotations = JSON.stringify({
+    node, ruleName: seed.name, expression: seed.expression, summary: seed.summary,
+    ...(value === CRITICAL_DRILL_VALUE && { drill: true, summary: CRITICAL_DRILL_VALUE }),
+  });
   const end = typeof resolvedAt === 'string' ? resolvedAt : null;
   // Resolved is terminal even if the issuing node was offline for the whole incident.
   await db.insertInto('alert_events').values({
-    id, originNode: node, ruleId: local.id, status, value, firedAt, resolvedAt: end, annotations: JSON.stringify({ node }),
+    id, originNode: node, ruleId, status, value, firedAt, resolvedAt: end, annotations,
   }).onConflict(oc => status === 'firing' ? oc.column('id').doNothing() :
     oc.column('id').doUpdateSet({ status, resolvedAt: end })
-      .where('alert_events.originNode', '=', node).where('alert_events.ruleId', '=', local.id)
+      .where('alert_events.originNode', '=', node).where('alert_events.ruleId', '=', ruleId)
       .where('alert_events.status', '=', 'firing')).execute();
 }

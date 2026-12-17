@@ -36,7 +36,7 @@ import type { AlertRule, AlertEvent, AlertSummary, ActiveAlert, AlertSeverity } 
 import { diskAtHome } from '../monitoring/host-disk.js';
 import { readHostStorage } from '../monitoring/host-storage.js';
 import { localAlert, reconcileStorageAlert } from './host-storage-alert.js';
-import { isCriticalDefault, reconcileCriticalAlert } from './critical-alert.js';
+import { isCriticalDefault, isReplicatedRule, reconcileCriticalAlert } from './critical-alert.js';
 import type { SyncService } from './sync.service.js';
 import { notifyDesktop } from '../monitoring/desktop-notifier.js';
 import { callExposedService, type ExposingSupervisor } from '../orchestrator/call-exposed-service.js';
@@ -580,7 +580,7 @@ export class AlertService {
 
   async getRules(): Promise<AlertRule[]> {
     const rows = await this.db.selectFrom('alert_rules').selectAll().orderBy('createdAt', 'desc').execute();
-    return rows.map(mapRule);
+    return rows.filter(row => !isReplicatedRule(row.id)).map(mapRule);
   }
 
   /** A rule from fields `readAlertRuleFields` checked; what it watches is read off its expression. */
@@ -599,6 +599,7 @@ export class AlertService {
 
   /** Whatever the update carries, checked the same way; a new expression is a new type. */
   async updateRule(id: string, updates: Partial<AlertRuleFields>): Promise<AlertRule> {
+    if (isReplicatedRule(id)) throw new Error('Replicated alert definitions are read-only');
     const set: Record<string, unknown> = { updatedAt: new Date() };
     if (updates.name !== undefined) set['name'] = updates.name;
     if (updates.expression !== undefined) {
@@ -619,6 +620,7 @@ export class AlertService {
   }
 
   async deleteRule(id: string): Promise<void> {
+    if (isReplicatedRule(id)) throw new Error('Replicated alert definitions are read-only');
     await this.db.deleteFrom('alert_rules').where('id', '=', id).execute();
   }
 
@@ -689,7 +691,8 @@ export class AlertService {
         ...(storage && { subject: 'host.storage' as const }),
         ...(row.legacyOrigin && typeof annotations['node'] === 'string' && { reportedNode: annotations['node'] }),
         ruleId: String(row.ruleId),
-        ruleName: String(row.ruleName),
+        ruleName: isReplicatedRule(row.ruleId) && typeof annotations['ruleName'] === 'string'
+          ? annotations['ruleName'] : String(row.ruleName),
         severity: row.severity as AlertSeverity,
         message: summary && value && storage
           ? `${summary} · ${value}`
@@ -811,6 +814,11 @@ function mapEvent(row: any): AlertEvent {
   return {
     id: row.id,
     ruleId: row.ruleId,
+    ...(row.legacyOrigin ? {} : { node: row.originNode ?? null }),
+    ...(row.originNode && isReplicatedRule(row.ruleId) &&
+      typeof annotations?.['ruleName'] === 'string' && typeof annotations['expression'] === 'string' && {
+        sourceRule: { name: annotations['ruleName'], expression: annotations['expression'] },
+      }),
     status: row.status,
     value: row.value ?? null,
     annotations,

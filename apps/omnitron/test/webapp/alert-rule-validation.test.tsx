@@ -17,13 +17,13 @@ import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render as rtlRender, screen, waitFor } from '@testing-library/react';
+import { render as rtlRender, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
 import { SnackbarProvider } from '@omnitron-dev/prism';
 import '@testing-library/jest-dom/vitest';
 
-import type { ActiveAlert, AlertRule } from '../../src/shared/dto/alerts.js';
+import type { ActiveAlert, AlertEvent, AlertRule } from '../../src/shared/dto/alerts.js';
 
 // These cases exercise an authorized operator's form; access revocation has
 // separate coverage against the real provider in console-access.test.tsx.
@@ -34,6 +34,7 @@ vi.mock('src/auth/access', () => ({
 
 const denied = new Set<string>();
 let firing: ActiveAlert[] = [];
+const getEvents = vi.fn<(options?: { limit?: number }) => Promise<AlertEvent[]>>();
 const createRule = vi.fn();
 const updateRule = vi.fn();
 let listed: AlertRule[] = [];
@@ -46,6 +47,7 @@ vi.mock('src/netron/client', () => ({
   alerts: {
     getRules: vi.fn(async () => listed),
     getActiveAlerts: vi.fn(async () => firing),
+    getEvents: (options?: { limit?: number }) => getEvents(options),
     createRule: (...a: unknown[]) => createRule(...a),
     updateRule: (...a: unknown[]) => updateRule(...a),
     deleteRule: vi.fn(),
@@ -68,9 +70,69 @@ const render = (ui: ReactNode) =>
 beforeEach(() => {
   denied.clear();
   firing = [];
+  getEvents.mockReset().mockResolvedValue([]);
   createRule.mockReset();
   updateRule.mockReset();
   listed = [];
+});
+
+describe('alert history', () => {
+  const incident: AlertEvent = {
+    id: 'closed', ruleId: 'capacity', status: 'resolved', node: 'worker-2',
+    value: 'TEST: Omnitron critical delivery drill', annotations: { node: 'untrusted-label' },
+    firedAt: '2026-09-24T10:00:00.000Z', resolvedAt: '2026-09-24T10:01:30.000Z',
+    acknowledgedAt: null, acknowledgedBy: null,
+  };
+
+  it('shows an incident first seen after recovery, using the enrolled origin and both event times', async () => {
+    listed = [{
+      id: 'capacity', name: 'Disk capacity', severity: 'critical', type: 'metric', enabled: true,
+      expression: 'host.disk.free < 300', summary: 'Local threshold', forDuration: 60,
+      lastEvaluatedAt: null, createdAt: incident.firedAt, updatedAt: incident.firedAt,
+    }];
+    getEvents.mockResolvedValue([incident]);
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    render(<AlertsPage />);
+    const panel = within(screen.getByRole('region', { name: 'Alert history' }));
+    expect(await panel.findByText('Node · worker-2')).toBeVisible();
+    expect(await panel.findByText('Disk capacity')).toBeVisible();
+    expect(panel.getByText('Resolved')).toBeVisible();
+    expect(panel.getByText('TEST')).toBeVisible();
+    expect(panel.getByText(incident.value!)).toBeVisible();
+    expect(panel.getByText(incident.firedAt)).toHaveAttribute('datetime', incident.firedAt);
+    expect(panel.getByText(incident.resolvedAt!)).toHaveAttribute('datetime', incident.resolvedAt);
+    expect(panel.queryByText(/untrusted-label|Local threshold|host.disk.free/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Ack' })).not.toBeInTheDocument();
+  });
+
+  it('shows a remote condition independently of editable local rules', async () => {
+    const sourceRule = { name: 'Remote critical level', expression: 'host.disk.free < 5000' };
+    getEvents.mockResolvedValue([{ ...incident, sourceRule, ruleId: 'remote-only' }]);
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    render(<AlertsPage />);
+    expect(await screen.findByText(sourceRule.name)).toBeVisible();
+    expect(screen.getByText(sourceRule.expression)).toBeVisible();
+  });
+
+  it('never labels a legacy event as local or uses the node in its annotations', async () => {
+    const legacy = { ...incident, value: '17.5 GiB free' };
+    delete legacy.node;
+    getEvents.mockResolvedValue([legacy]);
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    render(<AlertsPage />);
+    expect(await screen.findByText('Origin unavailable')).toBeVisible();
+    expect(screen.getByText('17.5 GiB free')).toBeVisible();
+    expect(screen.queryByText(/untrusted-label|Connected daemon|TEST/)).not.toBeInTheDocument();
+  });
+
+  it('skips event polling and manual history refresh without read permission', async () => {
+    denied.add('OmnitronAlerts.getEvents');
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    render(<AlertsPage />);
+    await userEvent.setup().click(screen.getByTitle('Refresh'));
+    expect(getEvents).not.toHaveBeenCalled();
+    expect(screen.queryByRole('region', { name: 'Alert history' })).not.toBeInTheDocument();
+  });
 });
 
 describe('hardware incidents', () => {

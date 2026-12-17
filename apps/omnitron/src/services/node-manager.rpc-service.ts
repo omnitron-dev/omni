@@ -43,6 +43,8 @@ import type { SystemSnapshot } from '../shared/dto/system-info.js';
 import type { DaemonStatusDto, AggregatedHealthDto, AggregatedMetricsDto } from '../config/types.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
 import type { SyncService } from './sync.service.js';
+import { checkTicket, type DrillSource } from './alert-drill.js';
+import type { AlertDrillStart, AlertDrillTicket, AlertDrillEvidence } from '../shared/dto/alerts.js';
 import type { ReconciliationPage } from './replication-reconciliation.js';
 import type { INodeReconciliationRequest, INodeReconciliationResult } from '../shared/dto/nodes.js';
 import type { INodeHealthSummary } from '../workers/types.js';
@@ -89,7 +91,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
 
   private titanHealth: { check(): Promise<{ status: string; indicators: Record<string, unknown> }> } | null = null;
 
-  private syncService: (Pick<SyncService, 'getStatus'> & Partial<Pick<SyncService, 'reconcileMetrics' | 'getReconciliationSummaries' | 'getHistoryCoverage'>>) | null = null;
+  private syncService: (Pick<SyncService, 'getStatus'> & Partial<Pick<SyncService, 'verifyAlertDrill' | 'reconcileMetrics' | 'getReconciliationSummaries' | 'getHistoryCoverage'>>) | null = null;
 
   private telemetryRelay: { getRelayStats(): Promise<NonNullable<INodeRelayStats['relay']>> } | null = null;
 
@@ -989,6 +991,33 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return { nodeId: data.nodeId, epoch: page.epoch, through: page.through, next: page.next,
       examined: page.entries.length, present: result.present, missing: result.missing, alreadyReconciled: result.alreadyReconciled,
       reconciled, unresolvedSourceRows: Math.max(0, page.unverifiedRows - reconciled), restored: data.restore === true };
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async startAlertDrill(data: { nodeId: string; reconnect: boolean }): Promise<AlertDrillStart> {
+    if (!this.auth || !this.localDaemon || !this.slaveConnector || !this.syncService?.verifyAlertDrill)
+      throw Error('An authenticated mesh controller is required');
+    await daemonPrincipal(this.auth, 'admin');
+    const node = this.nodeManager.getNode(data?.nodeId);
+    if (!node || node.isLocal || node.id !== data.nodeId || typeof data.reconnect !== 'boolean')
+      throw Error('Select one registered remote node');
+    const local = this.localDaemon;
+    await this.audit?.record({ action: 'node.alert-drill.requested', resourceType: 'node', resourceId: node.id,
+      details: { reconnect: data.reconnect } });
+    const result = await this.slaveConnector.alertDrill(node.host, node.daemonPort, node.id, data.reconnect, () => local.status());
+    await this.audit?.record({ action: 'node.alert-drill.issued', resourceType: 'node', resourceId: node.id,
+      details: { eventId: result.ticket.eventId, reconnect: result.reconnect } });
+    return result;
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async inspectAlertDrill(data: { nodeId: string; ticket: AlertDrillTicket }): Promise<AlertDrillEvidence> {
+    if (!this.auth || !this.syncService?.verifyAlertDrill) throw Error('An authenticated mesh controller is required');
+    await daemonPrincipal(this.auth, 'admin');
+    checkTicket(data?.ticket);
+    const source = await this.askNode<DrillSource>(data.nodeId, 'OmnitronSync', 'inspectAlertDrill', [data.ticket], null);
+    if (!source.ok) throw Error(source.error);
+    return this.syncService.verifyAlertDrill(data.nodeId, data.ticket, source.value);
   }
 
   @Public({ auth: { roles: OPERATOR_ROLES } })

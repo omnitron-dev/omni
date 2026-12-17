@@ -26,6 +26,9 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 // Peer type from netron.connect() — RemotePeer for TCP connections
 import type { SyncService } from '../services/sync.service.js';
+import type { AlertDrillStart, AlertDrillTicket } from '../shared/dto/alerts.js';
+import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
+import { checkTicket } from '../services/alert-drill.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
 import { sweepMadeProgress } from '../services/sync-policy.js';
@@ -101,6 +104,8 @@ export interface SlaveConnection {
    * as «no pull running», which is what it means.
    */
   pull?: { peer: unknown; startedAt: number; sweepsSkipped: number } | null;
+  /** A reconnect drill may fence the next pull on this peer only. */
+  drillPeer?: object | null;
   generation?: number;
   removed?: boolean;
   cleanup?: Promise<void> | null;
@@ -512,6 +517,60 @@ export class SlaveConnector {
       });
   }
 
+  /**
+   * A fresh transport is only requested explicitly, on an idle, authenticated node.
+   * The source commits the diagnostic pair before the old peer is closed. No sweep
+   * on that peer can have drained it. Reconnection uses normal enrolment and auth.
+   */
+  async alertDrill(host: string, port: number, nodeId: string, reconnect: boolean,
+    controller: () => Promise<import('../config/types.js').DaemonStatusDto>): Promise<AlertDrillStart> {
+    const key = host + ':' + port;
+    const conn = this.connections.get(key);
+    if (!conn?.peer || !conn.authenticated || conn.config.nodeId !== nodeId || conn.status !== 'connected' || conn.drillPeer)
+      throw Error('An idle authenticated registry connection is required');
+    const peer = conn.peer;
+    const call = (service: string, method: string) => this.callOnSlave(host, port, service, method, [], true, nodeId, peer);
+    const idle = async () => {
+      const remote = await call('OmnitronDaemon', 'status') as import('../config/types.js').DaemonStatusDto;
+      for (const s of [remote, await controller()]) {
+        const x = s?.execution;
+        if (!x?.blockers || x.phase !== 'active' ||
+          [...BACKEND_ACTIVITY_COUNTERS, 'backupOperations' as const].some(k => x.blockers[k] !== 0)
+          || Object.values(x.blockers).some(n => n !== 0))
+          throw Error('Controller or node is busy or activity counters are unavailable');
+      }
+      if (this.connections.get(key) !== conn || conn.config.nodeId !== nodeId || conn.peer !== peer
+        || !conn.authenticated || conn.pull?.peer === peer || conn.removed || this.disposed)
+        throw Error('The mesh is busy or the enrolled peer changed');
+    };
+    if (reconnect) conn.drillPeer = peer;
+    try {
+      if (reconnect) {
+        // Let the existing page finish both its commit and acknowledgement. Never
+        // preempt an in-flight RPC or wait for an entire telemetry backlog.
+        const limit = Date.now() + 15_000;
+        while (conn.pull?.peer === peer) {
+          if (conn.peer !== peer || this.disposed || Date.now() >= limit)
+            throw Error('Could not reach an idle replication boundary for the drill');
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        await idle();
+      }
+      const ticket = await call('OmnitronSync', 'issueAlertDrill') as AlertDrillTicket;
+      checkTicket(ticket);
+      if (!reconnect) return { nodeId, ticket, reconnect: null };
+      await idle();
+      const disconnectedAt = new Date().toISOString();
+      await this.connectionLost(key, conn, Error('Operator requested a critical delivery drill'));
+      if (conn.cleanupError || !(await this.waitUntilConnected(host, port, 45_000)) || this.connections.get(key) !== conn ||
+        conn.config.nodeId !== nodeId || !conn.authenticated || !conn.peer || conn.peer === peer || conn.removed)
+        throw Error('Could not verify a new authenticated peer after the delivery drill');
+      return { nodeId, ticket, reconnect: { disconnectedAt, connectedAt: new Date().toISOString() } };
+    } finally {
+      if (conn.drillPeer === peer) conn.drillPeer = null;
+    }
+  }
+
   private async callOnSlave(
     host: string, port: number, service: string, method: string, args: unknown[],
     requireCredential = false, expectedNodeId?: string, pinnedPeer?: object, beforeSend?: () => Promise<void>,
@@ -906,6 +965,8 @@ export class SlaveConnector {
     }
     if (conn.status !== 'connected' || !conn.peer) return;
 
+    // Never let the old transport claim a test row between admission and disconnect.
+    if (conn.drillPeer === conn.peer) return;
     const running = conn.pull;
     if (running && running.peer === conn.peer) {
       // Debug per sweep; the pull reports how many it outlasted when it ends.
@@ -935,7 +996,7 @@ export class SlaveConnector {
       const nodeId = conn.config.nodeId ?? stableNodeUuid(conn.config.host, conn.config.port);
 
       // Pull in batches until slave buffer is empty
-      while (conn.peer === peer && conn.status === 'connected') {
+      while (conn.peer === peer && conn.status === 'connected' && conn.drillPeer !== peer) {
         await this.ensureCredential(conn, peer);
         const drained = await syncProxy.drainBuffer({ limit: 1000, storageAlertVersion: 1, criticalAlertVersion: 1 });
         await this.ensureCredential(conn, peer);

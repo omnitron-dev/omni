@@ -41,7 +41,7 @@ function time(value: string | null): number | null {
 }
 
 /** A singleton plus two indexed seeks, independent of the queue length. */
-export async function readReplicationEvidence(db: Kysely<unknown>) {
+export async function readReplicationEvidence<T>(db: Kysely<T>) {
   const result = await sql<EvidenceRow>`SELECT
     r.epoch, r.startedAt, cast(r.firstTrackedId AS TEXT) AS firstTrackedId, cast(r.namespaceFrom AS TEXT) AS namespaceFrom,
     cast(r.producedThrough AS TEXT) AS producedThrough,

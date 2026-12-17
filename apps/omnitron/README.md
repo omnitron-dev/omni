@@ -1119,7 +1119,7 @@ Repeated readings update the open incident. A lost reading keeps it open. After 
 
 Upgrade the controller first, then the originating node. The node's `sync.categories` includes `alerts` by default. If you list categories explicitly, keep `alerts` alongside the other categories you need. The Console can be closed during delivery.
 
-The controller shows the following built-in rules in **Alerts** under the authenticated node. Keep the rule definitions aligned on both ends. An operator-defined rule with a different threshold or expression stays local.
+The controller shows these built-in rules in **Alerts** under the authenticated node. The node evaluates its own rules. The controller stores the original condition separately from its editable local rules. Changing the local disk threshold to 20 GB, for example, leaves a node's 50 GiB condition and history intact. Custom rules on the node stay local.
 
 | Rule | Opens when |
 | --- | --- |
@@ -1128,9 +1128,24 @@ The controller shows the following built-in rules in **Alerts** under the authen
 | Container unhealthy | A container reports `unhealthy` for one minute |
 | Disk space below 50 GiB | Free space stays below 50 GiB for one minute |
 
-The node saves each transition and its outgoing record in the same SQLite transaction. A controller that supports `critical-alert@1` pulls the records through the authenticated mesh connection and acknowledges them after committing. A repeated delivery keeps the same incident ID. A late firing cannot reopen a resolved incident. If both transitions happened offline, check event history as well as active alerts. Offline retention is bounded by `sync.maxBufferSize`. Check replication lag, evictions and discards when investigating a missing record.
+The node saves each transition and its outgoing record in the same SQLite transaction. A controller that supports `critical-alert@1` pulls the records through the authenticated mesh connection and acknowledges them after committing. A repeated delivery keeps the same incident ID. A late firing cannot reopen a resolved incident.
+
+When telemetry is queued, the node offers up to 16 negotiated critical and storage alerts in a separate batch. After acknowledgement it serves the oldest pending batch before offering another priority batch. If both transitions happened offline, check event history as well as active alerts. Offline retention is bounded by `sync.maxBufferSize`. Check replication lag, evictions and discards when investigating a missing record.
 
 The application's `monitoring.alertSink` has its own receipt. A blank `deliveredAt` describes that sink. To verify mesh delivery, check the event origin and replication receipts. For an isolated test, set `TEST_POSTGRES_URL` to a disposable PostgreSQL instance with permission to create test databases. From `apps/omnitron`, run `pnpm exec vitest run test/integration/host-storage-alert.test.ts` and check that the PostgreSQL cases ran. The test simulates low disk space without filling a filesystem.
+
+#### Verify delivery from a registered node
+
+Use an administrator session on the controller. Both daemons must support the drill, and the node must replicate `alerts` and have the built-in 50 GiB rule enabled. Run one of these commands, replacing `NODE` with the registered name or ID.
+
+```sh
+omnitron node alert-drill NODE
+omnitron --json node alert-drill NODE --reconnect
+```
+
+Each run queues a marked TEST incident and its resolution on the node. It consumes no disk space beyond the records themselves and leaves the real disk rule, running applications and their connections unchanged. Find the resolved entry in **Alerts → Alert history**. A successful check verifies the enrolled node, both controller commits, both source acknowledgements and one matching entry in history.
+
+Use `--reconnect` in an idle window to check recovery after a transport interruption. It briefly reconnects only that node's management link after the records are queued and before they are pulled. If admission reports active operations, let them finish first. A timeout can leave the pair queued. Check the reported event ID and receipt state before issuing a new drill.
 
 ### Operational records
 

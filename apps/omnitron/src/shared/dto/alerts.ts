@@ -34,7 +34,43 @@ export interface AlertRule {
   updatedAt: string;
 }
 
+/** Source IDs are scoped by the node's replication epoch, not by wall time. */
+export interface AlertDrillTicket {
+  eventId: string;
+  firedAt: string;
+  resolvedAt: string;
+  firing: string;
+  resolved: string;
+}
+
+export interface AlertDrillStart {
+  nodeId: string;
+  ticket: AlertDrillTicket;
+  /** Only returned after a replacement authenticated peer owns the enrolled transport. */
+  reconnect: null | { disconnectedAt: string; connectedAt: string };
+}
+
+export interface AlertDrillEvidence {
+  nodeId: string;
+  eventId: string;
+  projectionId: string;
+  state: 'pending' | 'confirmed' | 'failed';
+  transitions: Array<{
+    status: 'firing' | 'resolved';
+    entryId: string;
+    origin: string | null;
+    acknowledgedAt: string | null;
+    controller: string | null;
+    ingestedAt: string | null;
+  }>;
+  projected: boolean;
+}
+
 export interface AlertEvent {
+  /** Authenticated registry identity, null for this daemon. Absent for legacy records. */
+  node?: string | null;
+  /** Enrolled incident definition, independent of local editable thresholds. */
+  sourceRule?: { name: string; expression: string };
   id: string;
   ruleId: string;
   status: AlertEventStatus;

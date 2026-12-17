@@ -41,6 +41,71 @@ afterEach(async () => {
 const settle = () => vi.advanceTimersByTimeAsync(0);
 
 describe('mesh recovery and resource ownership', () => {
+  it('waits for acknowledgement of the current page before releasing the old transport', async () => {
+    const first = peer(), next = peer();
+    const idle = async () => ({ execution:{phase:'active',blockers:{terminalSessions:0,fileTransfers:0,
+      pipelineRuns:0,releaseBuilds:0,backupOperations:0}} }) as never;
+    const order:string[] = [];
+    let commit!: () => void;
+    const pending = new Promise<void>(resolve => { commit = resolve; });
+    const source = {
+      getSyncStatus:first.getSyncStatus,
+      drainBuffer:async () => { order.push('read'); return { entries:[{id:'seq'}] }; },
+      ackDrained:async () => { order.push('receipt'); },
+      issueAlertDrill:async () => {
+        order.push('drill');
+        return { eventId:'13c11c0f-e4b1-4cfe-9593-199ee7ae374b', firedAt:new Date().toISOString(),
+          resolvedAt:new Date().toISOString(), firing:'a'.repeat(32)+':1', resolved:'a'.repeat(32)+':2' };
+      },
+    };
+    first.queryInterface = vi.fn(async (name:string) =>
+      name === 'OmnitronDaemon' ? { ping:first.ping, status:idle } : source) as unknown as typeof first.queryInterface;
+    network.peers.push(first,next);
+    const c = connector(undefined,{ receiveBatch:async () => {
+      await pending; order.push('commit'); return { acceptedIds:['seq'] };
+    } } as never);
+    await c.addSlave(config); await settle();
+    const checking = c.alertDrill(config.host,config.port,config.nodeId,true,idle);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(order).toEqual(['read']);
+    commit();
+    await vi.advanceTimersByTimeAsync(800);
+    expect((await checking).reconnect).not.toBeNull();
+    expect(order).toEqual(['read','commit','receipt','drill']);
+  });
+
+  it('requires an idle authenticated link and only a replacement peer can drain a reconnect drill', async () => {
+    const original = peer(), next = peer();
+    const activity = { terminalSessions: 0, fileTransfers: 0, pipelineRuns: 0, releaseBuilds: 0, backupOperations: 0 };
+    const idle = async () => ({ execution: { phase: 'active', blockers: activity } }) as never;
+    const marker = { eventId:'13c11c0f-e4b1-4cfe-9593-199ee7ae374b', firedAt:new Date().toISOString(),
+      resolvedAt:new Date().toISOString(), firing:'a'.repeat(32)+':1', resolved:'a'.repeat(32)+':2' };
+    let ticketIssued = false;
+    const seen: string[] = [];
+    for (const p of [original, next]) {
+      p.queryInterface = vi.fn(async (name: string) => name === 'OmnitronDaemon'
+        ? { ping:p.ping, status: idle }
+        : { getSyncStatus:p.getSyncStatus,
+          issueAlertDrill: async () => { ticketIssued = true; return marker; },
+          drainBuffer: async () => { if (ticketIssued) seen.push(p === original ? 'old' : 'new'); return { entries:[] }; }
+        }) as typeof p.queryInterface;
+    }
+    network.peers.push(original, next);
+    const c=connector(undefined, { receiveBatch:vi.fn() } as never);
+    await c.addSlave(config); await settle();
+    const start = () => c.alertDrill(config.host, config.port, config.nodeId, true, idle);
+    activity.pipelineRuns=1;
+    await expect(start()).rejects.toThrow('busy');
+    expect(ticketIssued).toBe(false);
+    activity.pipelineRuns=0;
+    await expect(c.alertDrill(config.host, config.port, 'wrong-id', true, idle)).rejects.toThrow('authenticated');
+    const result=start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await result).toMatchObject({nodeId:config.nodeId,ticket:marker,reconnect:{connectedAt:expect.any(String)}});
+    expect(seen).toEqual(['new']);
+    expect(network.instances[0]!.stop).toHaveBeenCalledTimes(1);
+    expect(next.runTask).toHaveBeenCalled();
+  });
   it('reports the new peer while its first authenticated pull is pending', async () => {
     const first = peer(), next = peer();
     let resume!: () => void;

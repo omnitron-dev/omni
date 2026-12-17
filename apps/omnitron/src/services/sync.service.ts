@@ -46,6 +46,9 @@ import { CRITICAL_ALERT_FORMAT, projectCriticalAlert } from './critical-alert.js
 // Types
 // =============================================================================
 
+import { issueAlertDrill, inspectAlertDrill, verifyAlertDrill, type DrillSource } from './alert-drill.js';
+import type { AlertDrillTicket } from '../shared/dto/alerts.js';
+
 export type SyncCategory = 'metrics' | 'logs' | 'events' | 'alerts' | 'traces' | 'state';
 
 export interface SyncEntry {
@@ -227,6 +230,9 @@ export class SyncService {
   /** Whether this database keeps the buffer's figures; null until asked. See `keptBufferStats`. */
   private bufferStatsKept: boolean | null = null;
   private evidenceKept: boolean | null = null;
+  // Scheduling only. The database owns every row until an authenticated receipt.
+  private readonly offeredAlerts = new Set<string>();
+  private fifoDue = false;
   private lastSyncAt: number | null = null;
   /** At most 60 one-second buckets, independent of batch size and polling rate. */
   private readonly deliveries = new Map<number, number>();
@@ -399,6 +405,21 @@ export class SyncService {
     return this.fetchPendingBatch(limit, storageAlerts, criticalAlerts);
   }
 
+  issueAlertDrill() {
+    if (!this.replicatesAlerts()) throw new Error('Alert replication is disabled on this node');
+    return issueAlertDrill(this.db, this);
+  }
+
+  inspectAlertDrill(ticket: AlertDrillTicket) {
+    if (this.role !== 'slave') throw new Error('Only the issuing node can confirm delivery');
+    return inspectAlertDrill(this.db, ticket);
+  }
+
+  verifyAlertDrill(nodeId: string, ticket: AlertDrillTicket, source: DrillSource) {
+    if (this.role !== 'master') throw new Error('Only the controller can verify a mesh incident');
+    return verifyAlertDrill(this.db, nodeId, ticket, source);
+  }
+
   replicatesAlerts(): boolean {
     return this.role === 'slave' && this.config.categories.includes('alerts');
   }
@@ -411,7 +432,12 @@ export class SyncService {
    * can fail without the slave forgetting the data.
    */
   async ackDrained(ids: string[], receipt?: ReplicationReceipt): Promise<{ released: number }> {
-    return { released: await this.markSynced(ids, receipt) };
+    const released = await this.markSynced(ids, receipt);
+    if (released && ids.some(id => this.offeredAlerts.has(id))) {
+      this.offeredAlerts.clear();
+      this.fifoDue = true;
+    }
+    return { released };
   }
 
   // ===========================================================================
@@ -438,11 +464,20 @@ export class SyncService {
     // leak acknowledged entries or a format the peer did not negotiate.
     const withheld = [...(storageAlerts ? [] : [STORAGE_ALERT_FORMAT]), ...(criticalAlerts ? [] : [CRITICAL_ALERT_FORMAT])];
     if (withheld.length) query = query.where(sql<boolean>`(category <> 'alerts' OR coalesce(payload ->> 'format', '') NOT IN (${sql.join(withheld)}))`);
-    const rows = await query
+    const ordered = query
       .orderBy('createdAt', 'asc')
-      .orderBy('sync_buffer.id', 'asc')
-      .limit(requested)
-      .execute();
+      .orderBy('sync_buffer.id', 'asc');
+
+    // Keep incidents out of the telemetry transaction: a timeout writing
+    // metrics must not roll back their receipt. Alternate with FIFO after
+    // an acknowledgement, even for a one-entry peer or a sustained alarm.
+    const allowed = [...(storageAlerts ? [STORAGE_ALERT_FORMAT] : []), ...(criticalAlerts ? [CRITICAL_ALERT_FORMAT] : [])];
+    const priority = tracked && allowed.length && !this.fifoDue
+      ? await ordered.where(sql<boolean>`category = 'alerts'`)
+        .where(sql<boolean>`payload ->> 'format' IN (${sql.join(allowed)})`)
+        .limit(Math.min(requested, 16)).execute()
+      : [];
+    const rows = priority.length ? priority : await ordered.limit(requested).execute();
 
     const batchId = `${this.nodeId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -458,6 +493,9 @@ export class SyncService {
     // Compute integrity checksum
     const checksum = await this.computeChecksum(entries);
 
+    this.fifoDue = false;
+    this.offeredAlerts.clear();
+    if (priority.length) for (const entry of entries) this.offeredAlerts.add(entry.id);
     return { nodeId: this.nodeId, batchId, checksum, entries };
   }
 

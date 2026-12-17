@@ -222,6 +222,13 @@ export class SlaveStorageService {
       CREATE INDEX IF NOT EXISTS idx_sync_pending
       ON sync_buffer (syncedAt, createdAt)
     `.execute(this.db);
+    // A very small ordered set even with millions of queued metrics.
+    // Keep this literal predicate identical to the negotiated alert read.
+    await sql`
+      CREATE INDEX IF NOT EXISTS idx_sync_pending_alerts
+      ON sync_buffer (category, createdAt, id)
+      WHERE category = 'alerts' AND syncedAt IS NULL
+    `.execute(this.db);
 
     await this.createBufferStats();
     await this.createAlertTables();

@@ -390,6 +390,44 @@ it('rolls the disk incident back when enqueue fails and retries on the next read
   expect((await sync.drainBuffer()).entries).toHaveLength(1);
 });
 
+it('offers negotiated incidents in a short separate page ahead of telemetry, then advances FIFO after the receipt', async () => {
+  await sync.bufferBatch(Array.from({ length: 2100 }, (_, n) => ({ category: 'metrics' as const, payload: { n } })));
+  await diskOnly();
+  await alerts.evaluate(now + 60_000);
+  await storage.dispose();
+  await node();
+  const rpc = new SyncRpcService(sync);
+  const request = { limit: 1000, storageAlertVersion: 1, criticalAlertVersion: 1 };
+  const plan = await sql<{ detail: string }>`
+    EXPLAIN QUERY PLAN SELECT category, payload, createdAt, cast(id AS text) AS id FROM sync_buffer
+    WHERE syncedAt IS NULL AND category = 'alerts' AND payload ->> 'format' IN (${'critical-alert@1'}, ${'host-storage@1'})
+    ORDER BY createdAt, sync_buffer.id LIMIT 16
+  `.execute(db);
+  expect(plan.rows.map(row => row.detail).join(';')).toContain('idx_sync_pending_alerts');
+  expect(plan.rows.map(row => row.detail).join(';')).not.toMatch(/TEMP B-TREE/);
+  const fifo = await rpc.drainBuffer({ limit: 1, storageAlertVersion: 1 });
+  expect(fifo.entries.map(e => e.payload['n'])).toEqual([0]);
+  const first = await rpc.drainBuffer(request);
+  expect(first.entries.map(e => e.category).slice(0, 4)).toEqual(['alerts']);
+  expect(first.entries[0]!.payload['status']).toBe('firing');
+  expect((await rpc.drainBuffer(request)).entries).toEqual(first.entries);
+  const ids = first.entries.map(e => e.id);
+  await expect(sync.ackDrained(ids)).rejects.toThrow(/receipt/);
+  expect((await rpc.drainBuffer(request)).entries).toEqual(first.entries);
+  await sync.ackDrained(ids, { version: 1, committedIds: ids, discardedIds: [] });
+  fixture.free = 100 * 1024 ** 3;
+  await alerts.evaluate(now + 70_000);
+  const next = await rpc.drainBuffer(request);
+  expect(next.entries).toHaveLength(1000);
+  expect(next.entries.map(e => e.payload['n'])).toEqual(Array.from({ length: 1000 }, (_, i) => i));
+  const committedIds = next.entries.map(e => e.id);
+  await sync.ackDrained(committedIds, { version: 1, committedIds, discardedIds: [] });
+  const end = await rpc.drainBuffer({ ...request, limit: 1 });
+  expect(end.entries.map(e => e.payload['status'])).toEqual(['resolved']);
+  const evidence = await sql<{ committedRows: number; evictedRows: number }>`SELECT committedRows, evictedRows FROM sync_replication_state`.execute(db);
+  expect(evidence.rows).toEqual([{ committedRows: 1001, evictedRows: 0 }]);
+});
+
 it('keeps critical events local when the node excludes alerts from replication', async () => {
   sync = new SyncService(db, logger, 'node', 'slave', { categories: ['metrics'] });
   await diskOnly();
@@ -507,6 +545,40 @@ describe.skipIf(!pg.ok)('receipt-backed mesh storage alerts', () => {
       (await sql<{ count: number }>`SELECT count(*)::int AS count FROM alert_events`.execute(master.db)).rows[0]?.count
     ).toBe(2);
   });
+  it('keeps a changed local disk policy independent of the remote incident and its drill', async () => {
+    const target = new SyncService(master.db, logger, 'controller', 'master');
+    const service = new AlertService({ logger } as never, master.db, healthyApps as never);
+    const policy = (await service.getRules()).find(r => r.name === 'Disk space below 50 GiB')!;
+    const local = await service.updateRule(policy.id, { name: 'Local disk', expression: 'host.disk.free < 20000000000' });
+    await diskOnly();
+    await alerts.evaluate(now + 60000);
+    const origin = randomUUID();
+    const batch = await sync.drainBuffer();
+    const incident = batch.entries[0]!;
+    const drill = 'TEST: Omnitron critical delivery drill';
+    const receive = async (entries: SyncBatch['entries']) => target.receiveBatch({
+      ...batch, entries, nodeId: origin, checksum: createHash('sha256').update(JSON.stringify(entries)).digest('hex'),
+    });
+    const result = await receive([
+      { ...incident, payload: { ...incident.payload, drill: true, annotations: { drill: true } } },
+      { ...incident, id: '2', payload: { ...incident.payload, eventId: randomUUID(), value: drill } },
+    ]);
+    expect(result.committedIds?.sort()).toEqual([incident.id, '2'].sort());
+    const active = (await service.getActiveAlerts()).filter(event => event.node === origin);
+    expect(active).toHaveLength(2);
+    expect(active.map(event => event.message)).toEqual(expect.arrayContaining([expect.stringContaining('50 GiB'), drill]));
+    const marker = active.find(event => event.message === drill)!;
+    const events = (await service.getEvents()).filter(event => active.some(a => a.id === event.id));
+    expect(events.find(event => event.id === marker.id)?.annotations).toMatchObject({ node: origin, drill: true, summary: drill });
+    expect(events.find(event => event.id !== marker.id)?.annotations).not.toHaveProperty('drill');
+    expect(await service.getRules()).toContainEqual(local);
+    expect((await service.getRules()).some(r => r.id === marker.ruleId)).toBe(false);
+    await expect(service.updateRule(marker.ruleId, { enabled: true })).rejects.toThrow(/replicated/i);
+    await expect(service.deleteRule(marker.ruleId)).rejects.toThrow(/replicated/i);
+    expect(await master.db.selectFrom('alert_rules').select(['expression', 'enabled']).where('id', '=', marker.ruleId)
+      .executeTakeFirst()).toEqual({ expression: 'host.disk.free < 53687091200', enabled: false });
+  });
+
   it('uses the enrolled origin for critical incidents and retires only a committed batch', async () => {
     await diskOnly();
     await alerts.evaluate(now + 60000);

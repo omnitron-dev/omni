@@ -32,6 +32,7 @@ vi.mock('../../src/services/master-address.js', async (importOriginal) => ({
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { ProjectService } from '../../src/services/project.service.js';
 import { RemoteDeployer } from '../../src/services/remote-deployer.service.js';
+import { InstallationIncomplete } from '../../src/project/remote-release-deployment.js';
 
 const NODE = { host: '10.0.0.9', port: 9700 };
 const ECOSYSTEM = { apps: [{ name: 'main', script: 'apps/main/dist/main.js' }] } as never;
@@ -49,7 +50,7 @@ const RELEASE = {
 } as never;
 
 /** A remote start, with every node-facing step answered — what reaches the deployer is the question. */
-function remoteStart(infrastructureFailure?: string) {
+function remoteStart(infrastructureFailure?: string, refusal?: 'install' | 'migration' | 'different-node') {
   const quiet: any = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {}, child: () => quiet };
   const stateStore: any = { selectProjectsSync: () => [], kvGetSync: () => null, save() {}, load: () => null, get: () => null, set() {} };
   const svc: any = new ProjectService(quiet, { list: () => [], listHandleNames: () => [] } as never, stateStore, {
@@ -58,7 +59,7 @@ function remoteStart(infrastructureFailure?: string) {
   const asked: Array<Record<string, unknown>> = [];
   svc.registry = { get: () => ({ name: 'sample', path: '/nowhere' }), list: () => [] };
   svc.collectDeclaredServices = async () => ({});
-  svc.targetForStackNode = async () => ({ host: NODE.host, username: 'deploy' });
+  svc.targetForStackNode = async () => ({ host: NODE.host, username: 'deploy', expectedHostFingerprint: 'fixture' });
   svc.getSlaveConnector = () => ({ addSlave: async () => {}, waitUntilConnected: async () => true, removeSlave: async () => {} });
   svc.provisionNodeInfrastructure = async () => ({ ready: true, detail: 'healthy' });
   svc.readNodeCredentials = async () => ({});
@@ -70,18 +71,35 @@ function remoteStart(infrastructureFailure?: string) {
     provisionSlaveNode: async () => true,
     deployToStack: async (_t: unknown, artifacts: Array<{ app: string }>, _p: string, options: Record<string, unknown>) => {
       asked.push(options);
+      if (refusal) return artifacts.map(({ app }) => ({
+        app, status: 'failed', node: refusal === 'different-node' ? 'another:9700' : `${NODE.host}:${NODE.port}`,
+        ...(refusal !== 'migration' && { installationIncomplete: true }),
+      }));
       return artifacts.map((a) => ({ app: a.app, status: 'success', node: `${NODE.host}:${NODE.port}` }));
     },
   };
-  const stack = { type: 'remote', apps: ['main'], nodes: [NODE],
+  const stack = { type: 'remote', apps: ['main'], nodes: [{ ...NODE, nodeId: 'sample-node' }],
     ...(infrastructureFailure && { infrastructure: { redis: { port: 6379 } } }),
   } as never;
   if (infrastructureFailure) svc.provisionNodeInfrastructure = async () => ({ ready: false, detail: infrastructureFailure });
+  const release = refusal ? Object.assign({}, RELEASE, { placement: {
+    nodeId: 'sample-node', target: { host: NODE.host, fingerprint: 'fixture' }, recheck: vi.fn(),
+  } }) : RELEASE;
   return {
-    start: (reinstall?: boolean) => svc.startRemoteStack('sample', 'test', stack, ECOSYSTEM, RELEASE, reinstall),
+    start: (reinstall?: boolean) => svc.startRemoteStack('sample', 'test', stack, ECOSYSTEM, release, reinstall),
     asked,
   };
 }
+
+describe('reviewed deployment failures', () => {
+  it.each(['install', 'migration', 'different-node'] as const)('checks the stage and the selected recipient (%s)', async refusal => {
+    const { start, asked } = remoteStart(undefined, refusal);
+    const error: unknown = await start().catch((cause: unknown) => cause);
+    expect(asked).toHaveLength(1);
+    expect(error).toBeInstanceOf(Error);
+    expect(error instanceof InstallationIncomplete).toBe(refusal === 'install');
+  });
+});
 
 describe('`--reinstall`, from the service to the node', () => {
   it('preserves installed applications when an immutable release finds its infrastructure unready', async () => {

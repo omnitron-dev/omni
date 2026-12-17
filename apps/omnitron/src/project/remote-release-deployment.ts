@@ -17,6 +17,9 @@ export interface RemoteDeploymentOperation {
   selectionDigest?: string;
 }
 
+/** Every transfer settled before the migration and launch phases were entered. */
+export class InstallationIncomplete extends Error {}
+
 type ReleaseSource = { manifest: ReleaseManifest; root: string };
 
 /** Use the same Git inputs as the builder. A present but incomplete inventory cannot authorize a return. */

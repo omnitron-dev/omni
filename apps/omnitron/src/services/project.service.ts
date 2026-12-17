@@ -57,7 +57,7 @@ import { nodeApplicationNames, resolveNodePlacements, stackNodeKey } from '../pr
 import { StackTargets, type StackTarget } from '../project/stack-targets.js';
 import { confirmStoppedPlacement, placementProvisionIntent, remotePlacementReview, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
 import { cleanRegisteredCommit, committedStackDeclaration, confirmRegisteredReleaseNode, confirmReleaseRecipient, previousStackDeclaration, registeredStackAtCommit, remoteReleaseSourceKey, remoteReleaseSourcePrefix, type ReleaseRecipient } from '../release/remote-source.js';
-import { accountsForPartialStart, confirmsRelease, launchConfirmation, DeploymentMigrationRefusal, verifyDeploymentMigrations, verifyRegisteredDeploymentMigrations, type RemoteDeploymentOperation } from '../project/remote-release-deployment.js';
+import { accountsForPartialStart, confirmsRelease, launchConfirmation, DeploymentMigrationRefusal, InstallationIncomplete, verifyDeploymentMigrations, verifyRegisteredDeploymentMigrations, type RemoteDeploymentOperation } from '../project/remote-release-deployment.js';
 import { checkRehearsalCopy, confirmFirstWriteCopy, inspectFirstWriteOwner, missingFirstWriteAuthorities, rehearsalCopyPlan } from '../project/first-write-inspection.js';
 import { checkMigrationRehearsal, planRehearsalMigrations } from '../project/rehearse-migrations.js';
 import type { MigrationRehearsalPlan, MigrationRehearsalResult, RehearseMigrationsRequest } from '../shared/dto/first-write.js';
@@ -4219,7 +4219,17 @@ export class ProjectService extends EventEmitter {
     const { selected } = currentDeployment(op.phase);
     if (op.phase === 'selected') {
       advance({ phase: 'starting' });
-      await this.startStack(project, stack, { source: 'operator', release, infrastructure: 'reconcile' }, digest);
+      try {
+        await this.startStack(project, stack, { source: 'operator', release, infrastructure: 'reconcile' }, digest);
+      } catch (error) {
+        // Only a completed refusal before any migration or launch permits another
+        // explicit submission. Lost replies must still go through confirmation.
+        if (error instanceof InstallationIncomplete) {
+          currentDeployment('starting');
+          advance({ phase: 'selected' });
+        }
+        throw error;
+      }
     }
     // Once submitted, a start is observed rather than reissued after a disconnect or controller restart.
     const info = await this.confirmRemoteRelease(scope, release, selected.manifestSha256);
@@ -6568,11 +6578,16 @@ export class ProjectService extends EventEmitter {
               // WARN — a level nothing acts on, under a `Stack started` that
               // follows regardless.
               this.logger.error({ node: nodeKey, failed: failed.map((f) => f.app) }, 'App deployments failed');
-              throw new Error(
-                `Deployment to ${nodeKey} failed for ${failed.length} of ${results.length} app(s): ` +
-                  failed.map((f) => f.app).join(', ') +
-                  '. Inspect the recorded steps with omnitron stack progress and the live applications with omnitron stack status before retrying.',
-              );
+              const message = `Deployment to ${nodeKey} failed for ${failed.length} of ${results.length} app(s): ` +
+                failed.map(f => f.app).join(', ') +
+                '. Inspect the recorded steps with omnitron stack progress and the live applications with omnitron stack status before retrying.';
+              const recipient = `${target.host}:${target.daemonPort ?? 9700}`;
+              if (release?.placement && placements.length === 1 && failed.length === results.length &&
+                  failed.length === nodeArtifacts.length && failed.every(result => result.installationIncomplete) &&
+                  nodeArtifacts.every(artifact => failed.some(result => result.app === artifact.app && result.node === recipient))) {
+                throw new InstallationIncomplete(message);
+              }
+              throw new Error(message);
             }
           }
 

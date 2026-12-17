@@ -13,6 +13,9 @@ function runPublication(request: ReturnType<typeof prepareNodeConfigPublication>
 }
 
 const cleanup: string[] = [];
+const artifact = (app: string) => ({
+  app, version: '1', path: `/${app}.tgz`, size: 1, builtAt: '2026-09-24T11:00:00Z', checksum: 'a'.repeat(64),
+});
 afterEach(async () => { for (const dir of cleanup.splice(0)) await rm(dir, { recursive: true, force: true }); });
 describe('failed preparation preserves the running release', () => {
   it('retains the source-stack binding and refuses an allocation belonging to another stack', async () => {
@@ -73,14 +76,20 @@ describe('failed preparation preserves the running release', () => {
     expect(entries[0]?.['cwd']).toBe('/artifacts/p/api/1.0.0-verified-content');
   });
   it('does not replace the boot configuration when any artifact fails', async () => {
-    const target = { host: 'example.invalid' }, svc: any = Object.create(RemoteDeployer.prototype);
+    const target = { host: 'example.invalid' }, svc: RemoteDeployer = Object.create(RemoteDeployer.prototype);
+    const registerNodeApps = vi.fn(), migrateNodeApps = vi.fn();
     Object.assign(svc, { logger: { info() {}, warn() {}, error() {} }, emitProgress() {},
       deployToNode: async (_: unknown, artifact: { app: string }) => ({ node: 'example.invalid:9700', app: artifact.app, version: '1', status: artifact.app === 'bad' ? 'failed' : 'success' }),
-      registerNodeApps: vi.fn(), migrateNodeApps: vi.fn(),
+      registerNodeApps, migrateNodeApps,
     });
-    const results = await svc.deployToStack([target], [{ app: 'good', version: '1' }, { app: 'bad', version: '1' }], 'project', { stack: 'test', apps: [{ name: 'good' }, { name: 'bad' }] });
-    expect(results.every((r: { status: string }) => r.status === 'failed')).toBe(true);
-    expect(svc.registerNodeApps).not.toHaveBeenCalled(); expect(svc.migrateNodeApps).not.toHaveBeenCalled();
+    const results = await svc.deployToStack([target], [artifact('good'), artifact('bad')], 'project', { stack: 'test', apps: [{ name: 'good' }, { name: 'bad' }] });
+    expect(results.every(r => r.status === 'failed')).toBe(true);
+    expect(results).toHaveLength(2);
+    expect(results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ app: 'good', installationIncomplete: true }),
+      expect.objectContaining({ app: 'bad', installationIncomplete: true }),
+    ]));
+    expect(registerNodeApps).not.toHaveBeenCalled(); expect(migrateNodeApps).not.toHaveBeenCalled();
   });
   it('preserves other applications and hook policy while publishing a release, with recoverable boot files', async () => {
     const root = await mkdtemp(join(tmpdir(), 'omnitron-registration-')); cleanup.push(root);
@@ -115,7 +124,24 @@ describe('failed preparation preserves the running release', () => {
     });
     const result = await svc.deployToStack([{ host: 'example.invalid' }], [{ app: 'api', version: '1' }], 'project', { stack: 'test', apps: [{ name: 'api' }] });
     expect(result[0]).toMatchObject({ status: 'failed', error: 'Node registration failed: read refused' });
+    expect(result[0]).not.toHaveProperty('installationIncomplete');
     expect(svc.signalRemoteDaemon).not.toHaveBeenCalled();
+  });
+
+  it('never labels a migration failure as an incomplete installation', async () => {
+    const deployer: RemoteDeployer = Object.create(RemoteDeployer.prototype);
+    const registerNodeApps = vi.fn();
+    Object.assign(deployer, {
+      emitProgress: vi.fn(),
+      deployToNode: async () => ({ node: 'example.invalid:9700', app: 'api', version: '1', status: 'success' }),
+      migrateNodeApps: async () => new Map([['api', 'lost database response']]),
+      registerNodeApps,
+    });
+    const result = await deployer.deployToStack([{ host: 'example.invalid' }], [artifact('api')],
+      'project', { stack: 'test', apps: [{ name: 'api' }] });
+    expect(result[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('migration phase incomplete') });
+    expect(result[0]).not.toHaveProperty('installationIncomplete');
+    expect(registerNodeApps).not.toHaveBeenCalled();
   });
 
   it.each(['fresh', 'lost-observation', 'owner-changed', 'wrong-artifact', 'wrong-consumer', 'missing-receipt', 'old-generation'])(

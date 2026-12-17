@@ -293,6 +293,8 @@ export interface DeployResult {
   status: DeployStatus;
   duration: number;
   error?: string;
+  /** Set only once the whole node's transfer batch has settled without entering migrations or registration. */
+  installationIncomplete?: true;
   /**
    * The node already had this exact artifact, so nothing was transferred.
    *
@@ -847,14 +849,19 @@ export class RemoteDeployer {
         // the start phase would both have run over an empty list and reported
         // nothing wrong.
         const nodeKey = `${target.host}:${target.daemonPort ?? 9700}`;
-        const landed = results
-          .filter((r) => r.node === nodeKey && r.status === 'success')
+        const batch = results.filter(r => r.node === nodeKey);
+        const landed = batch
+          .filter(r => r.status === 'success')
           .map((r) => ({ app: r.app, version: r.version, ...(artifacts.find(a => a.app === r.app)?.launch ? { launch: artifacts.find(a => a.app === r.app)!.launch } : {}), ...(r.migrationNode ? { migrationNode: r.migrationNode } : {}), ...(r.directory ? { directory: r.directory } : {}) }));
         const expected = tasks.filter(task => task.target === target).length;
         if (landed.length !== expected) {
-          for (const result of results.filter(r => r.node === nodeKey && r.status === 'success')) {
+          for (const result of batch) {
+            if (result.status !== 'success') continue;
             result.status = 'failed'; result.error = 'Another artifact failed installation; existing node configuration and processes were retained';
             this.emitProgress(nodeKey, result.app, 'failed', 75, result.error);
+          }
+          if (batch.length === expected && batch.every(result => result.status === 'failed')) {
+            for (const result of batch) result.installationIncomplete = true;
           }
           continue;
         }

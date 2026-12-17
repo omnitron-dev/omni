@@ -11,7 +11,7 @@ import { OrchestratorService } from '../../src/orchestrator/orchestrator.service
 import * as containers from '../../src/infrastructure/container-runtime.js';
 import { StackTargets } from '../../src/project/stack-targets.js';
 import { BootstrapMetadataStore, readBootstrapMetadata } from '../../src/project/bootstrap-metadata.js';
-import { verifyDeploymentMigrations, verifyRegisteredDeploymentMigrations } from '../../src/project/remote-release-deployment.js';
+import { InstallationIncomplete, verifyDeploymentMigrations, verifyRegisteredDeploymentMigrations } from '../../src/project/remote-release-deployment.js';
 import { ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
@@ -731,6 +731,7 @@ describe('prepared source of one registered remote release', () => {
     let launched: { id: string; manifestSha256: string; artifactSha256: string } | undefined;
     let observedPid = 102;
     let loseLaunchReply = false;
+    let failInstallation = false;
     let retained: StoppedReleaseEvidence | undefined;
     let receiverMode: 'reconcile' | 'preserve' = 'reconcile';
     const read = vi.fn(async (method: string, body?: { operationId: string; stoppedReleaseFor?: string }) => {
@@ -803,6 +804,7 @@ describe('prepared source of one registered remote release', () => {
           manifest: { id: string; project: { commit: string }; artifacts: { sha256: string }[] } },
       ) => {
         await release.placement.recheck();
+        if (failInstallation) throw new InstallationIncomplete('Artifact installation incomplete');
         if (['deployment', 'migration', 'legacy', 'qualified', 'unacknowledged'].includes(registrationMode)) {
           inv.execution.phase = 'running';
           inv.execution.revision++;
@@ -1048,6 +1050,17 @@ describe('prepared source of one registered remote release', () => {
         await expect(rpc.selectRemotePlacement({ ...change, review: confirm.review })).rejects.toThrow();
         expect(journal.inspect(scope).placement?.selected?.release).toBe(id);
         expireAfterStop = false;
+        // A conclusive install refusal is different from a lost launch reply.
+        // The next explicit submission must keep the original stop and recovery.
+        failInstallation = true;
+        await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/installation incomplete/i);
+        expect(launches).toHaveLength(1);
+        expect(stopCount()).toBe(1);
+        await expect(rpc.checkRelease(request)).resolves.toMatchObject({
+          deploymentPhase: 'selected', deployment: { digest: confirm.review, rollback: { release: fallback } },
+        });
+        await expect(rpc.deployReviewedRelease({ ...confirm, recovery: { ...recovery, runId: wrongRun } })).rejects.toThrow(/recovery/i);
+        failInstallation = false;
         loseLaunchReply = true;
         await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/reply/);
         expect(launches).toHaveLength(2);

@@ -68,6 +68,8 @@ const CONTROL_PLANE_CALLS: ReadonlyArray<{ service: string; method: string; why:
   { service: 'OmnitronSystemInfo', method: 'getSnapshot', why: 'read the selected host through the authenticated mesh' },
   { service: 'OmnitronSync', method: 'drainBuffer', why: 'pull replicated entries' },
   { service: 'OmnitronSync', method: 'ackDrained', why: 'release what the master stored' },
+  { service: 'OmnitronSync', method: 'issueAlertDrill', why: 'queue the diagnostic incident on the enrolled source' },
+  { service: 'OmnitronSync', method: 'inspectAlertDrill', why: 'verify both retained source acknowledgements' },
   { service: 'OmnitronSync', method: 'getSyncStatus', why: 'the «Sync» column, and the backlog' },
   { service: 'OmnitronSync', method: 'readUnverifiedMetrics', why: 'read the bounded source window for reconciliation' },
   { service: 'OmnitronSync', method: 'acknowledgeReconciliation', why: 'submit proofs after checking database records' },
@@ -154,9 +156,13 @@ describe('a master could tell a node and not ask it', () => {
         if (entry.isDirectory()) walk(full);
         else if (entry.name.endsWith('.ts')) {
           const source = readFileSync(full, 'utf8');
-          // `invokeOnSlave(host, port, 'Service', 'method'` and
-          // `askNode(id, 'Service', 'method'` — the two ways the master
-          // addresses a node by name.
+          // The connector also binds host, port and authenticated peer before
+          // dispatching a literal service/method pair through its local call().
+          if (entry.name === 'slave-connector.ts') {
+            for (const m of source.matchAll(/\bcall\(\s*'(Omnitron[A-Za-z]+)',\s*'([a-zA-Z]+)'/g)) {
+              seen.add(`${m[1]}.${m[2]}`);
+            }
+          }
           for (const m of source.matchAll(
             /(?:invokeOnSlave|askNode)(?:<[^>]*>)?\([^)]*?'(Omnitron[A-Za-z]+)',\s*\n?\s*'([a-zA-Z]+)'/g,
           )) {
@@ -168,6 +174,8 @@ describe('a master could tell a node and not ask it', () => {
     walk(SRC);
 
     expect(seen.size, 'the scan found no calls at all — it has stopped working').toBeGreaterThan(3);
+    expect(seen).toContain('OmnitronSync.issueAlertDrill');
+    expect(seen).toContain('OmnitronSync.inspectAlertDrill');
     expect([...seen].filter((c) => !listed.has(c)), 'calls nobody checks').toEqual([]);
   });
 

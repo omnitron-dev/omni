@@ -42,6 +42,24 @@ function armedIntervals(run: () => void): number[] {
 describe('MetricsService interval options', () => {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+  it('defers scheduled PostgreSQL retention while a full batch is waiting for storage', async () => {
+    vi.useFakeTimers();
+    const write = vi.fn<IMetricsStorage['write']>().mockRejectedValue(new Error('database busy'));
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>().mockResolvedValue({ removed: 0, batches: 1, more: false });
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false }, storage: { batchSize: 1 } },
+      { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup, write });
+    service.start();
+    service.record({ name: 'cpu', value: 1, timestamp: Date.now(), labels: {} });
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(service.getStorageStatus().pendingSamples).toBe(1);
+    expect(cleanup).not.toHaveBeenCalled();
+    write.mockResolvedValue(undefined);
+    await service.flush();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    await service.stop();
+  });
+
   it('starts PostgreSQL maintenance early and retries errors and backlog until drained', async () => {
     vi.useFakeTimers();
     const cleanup = vi.fn<IMetricsStorage['cleanup']>()

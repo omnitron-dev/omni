@@ -1,11 +1,22 @@
 import { describe, it, expect, vi } from 'vitest';
 import { MetricsService } from '../src/metrics.service.js';
+import { prepareMetricSample } from '../src/sql-storage.js';
 import { MemoryMetricsStorage } from '../src/storage.js';
 import type { MetricSample } from '../src/types.js';
 
 const sample = (value: number): MetricSample => ({ name: 'cpu', value, timestamp: Date.now(), labels: { app: 'api' } });
 
 describe('one bounded queue and an awaited write boundary', () => {
+  it('clusters new primary keys in arrival order and keeps supplied and replayed identities', () => {
+    // Arrival order is independent of the source clock, including late samples.
+    const points = Array.from({ length: 600 }, (_, i) => prepareMetricSample({ ...sample(i), timestamp: 900 - i }));
+    const ids = points.map(point => point.id);
+    expect(new Set(ids).size).toBe(points.length);
+    expect(ids.every((id, i) => i === 0 || id > ids[i - 1]!)).toBe(true);
+    expect(points.map(point => prepareMetricSample(point).id)).toEqual(ids);
+    expect(prepareMetricSample({ ...sample(1), id: 'external-key' }).id).toBe('external-key');
+  });
+
   it('waits for in-flight and queued writes, retries the same identities and keeps loss evidence', async () => {
     const storage = new MemoryMetricsStorage();
     let release!: () => void;

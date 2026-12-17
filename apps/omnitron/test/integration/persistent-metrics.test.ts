@@ -28,11 +28,53 @@ function master(persistent = true) {
 }
 const count = async (table: 'sync_ingested' | 'metrics_samples') => Number((await sql<{ n: string }>`SELECT count(*) AS n FROM ${sql.table(table)}`.execute(own.db)).rows[0]!.n);
 
-beforeAll(async () => { if (available.ok) own = await databaseOfItsOwn(url, `omnitron_metric_commit_${process.pid}`); });
+let inserts = 0;
+beforeAll(async () => {
+  if (available.ok) own = await databaseOfItsOwn(url, `omnitron_metric_commit_${process.pid}`, statement => {
+    if (/^insert into "metrics_samples"/i.test(statement)) inserts++;
+  });
+});
 afterAll(async () => { await own?.drop(); });
 beforeEach(async () => { if (available.ok) await sql`TRUNCATE metrics_samples, sync_ingested`.execute(own.db); });
 
 describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () => {
+  it('shrinks a timed-out insert on the next write, keeps one transaction and recovers its limit', async () => {
+    const batches: number[] = [];
+    let rejectOutbox = true;
+    const storage = new PostgresMetricsStorage(own.db, {
+      statementTimeoutMs: 800, batchSize: 500,
+      afterWrite: async (trx, points) => {
+        expect(trx.isTransaction).toBe(true);
+        batches.push(points.length);
+        if (rejectOutbox) throw Error('outbox unavailable');
+      },
+    });
+    // The service normally flushes 200 points, below the storage cap of 500.
+    const samples = Array.from({ length: 200 }, (_, i) => ({
+      id: 'page-' + i, name: 'latency', value: i, timestamp: at, labels: { app: 'test' },
+    }));
+    await own.db.transaction().execute(async lock => {
+      await sql`LOCK TABLE metrics_samples IN SHARE MODE`.execute(lock);
+      await expect(storage.write(samples)).rejects.toMatchObject({ code: '57014' });
+    });
+    expect(batches).toEqual([]);
+    inserts = 0;
+    await expect(storage.write(samples)).rejects.toThrow('outbox unavailable');
+    expect(inserts).toBe(2);
+    expect(await count('metrics_samples')).toBe(0);
+    rejectOutbox = false;
+    inserts = 0;
+    await storage.write(samples);
+    expect(inserts).toBe(2);
+    expect(batches).toEqual([200, 200]);
+    expect(await count('metrics_samples')).toBe(200);
+    inserts = 0;
+    await storage.write(samples);
+    expect(inserts).toBe(1);
+    expect(batches).toEqual([200, 200]);
+    expect(await count('metrics_samples')).toBe(200);
+  });
+
   it('limits vacuum thresholds on retention tables and respects a custom table policy', async () => {
     const settings = await sql<{ relname: string; reloptions: string[] }>`
       SELECT relname, reloptions FROM pg_class WHERE oid IN ('metrics_samples'::regclass, 'logs'::regclass, 'sync_ingested'::regclass)

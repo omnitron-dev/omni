@@ -258,8 +258,11 @@ export class MetricsService implements IMetricsService {
     const delay = reason === 'complete' ? this.cleanupIntervalMs : Math.min(this.cleanupIntervalMs, retry);
     this.retentionWakeup = setTimeout(() => {
       this.retentionWakeup = null;
-      // Never put maintenance ahead of an active or backlogged writer.
-      if (type === 'sqlite' && (this.flushing || this.durableWrites.size || this.storageBuffer.length >= this.batchSize)) {
+      // PostgreSQL deletes also contend with the writer for WAL. Defer a
+      // scheduled sweep while there's a backlog, but let ordinary short
+      // writes overlap. SQLite additionally has just one writer.
+      const backlogged = this.storageBuffer.length >= Math.min(this.batchSize, this.capacity);
+      if (backlogged || (type === 'sqlite' && (this.flushing || this.durableWrites.size))) {
         this.scheduleRetention('backlog');
         return;
       }

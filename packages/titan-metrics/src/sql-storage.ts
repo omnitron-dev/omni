@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { generateUuidV7 } from '@omnitron-dev/titan/utils';
 import type { Kysely, Transaction } from 'kysely';
 import type {
   IMetricsLatestOptions, IMetricsStorage, MetricSample, MetricsQueryFilter,
@@ -45,7 +46,7 @@ export interface MetricsDatabase {
 export interface SqlMetricsStorageOptions {
   /** Optional transactional outbox. Failure rolls back samples AND the outbox together. */
   afterWrite?: (transaction: Transaction<MetricsDatabase>, samples: MetricSample[]) => Promise<void>;
-  /** Rows per INSERT (default: 500); a write's chunks commit atomically. */
+  /** Maximum rows per INSERT (default: 500). PostgreSQL can reduce this after a timeout. All chunks commit atomically. */
   batchSize?: number;
   /** SQLite only: run Titan's idempotent DDL (default: true). */
   initializeSchema?: boolean;
@@ -69,7 +70,9 @@ export function prepareMetricSample(sample: MetricSample): MetricSample & { id: 
     throw new TypeError('Invalid metric sample: require a name, finite value, epoch milliseconds and bounded string labels');
   }
   const normalized = normaliseAppScope(sample);
-  return { ...normalized, id: sample.id ?? randomUUID(), labels: orderedLabels(normalized.labels) };
+  // Keep a flush on adjacent primary-key pages even when samples arrive
+  // out of timestamp order. Retries and replicas retain their original IDs.
+  return { ...normalized, id: sample.id ?? generateUuidV7(), labels: orderedLabels(normalized.labels) };
 }
 
 function epoch(value: string | number | undefined, fallback: number): number {
@@ -88,6 +91,7 @@ function labelsOf(row: Pick<StoredPoint, 'labels'>): Record<string, string> {
 class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   readonly capabilities: MetricsStorageCapabilities;
   private readonly batchSize: number;
+  private insertRows: number;
   private readonly maxQueryPoints: number;
   private readonly maxQuerySeries: number;
   private readonly statementTimeoutMs: number;
@@ -102,6 +106,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     this.cleanupRows = dialect === 'sqlite' ? 64 : 1_000;
     this.capabilities = { type: dialect, durability: dialect === 'postgres' ? 'persistent' : 'unknown' };
     this.batchSize = options.batchSize ?? 500;
+    this.insertRows = this.batchSize;
     this.maxQueryPoints = options.maxQueryPoints ?? 100_000;
     this.maxQuerySeries = options.maxQuerySeries ?? 1024;
     this.statementTimeoutMs = options.statementTimeoutMs ?? 10_000;
@@ -176,34 +181,52 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
       await this.assertSqliteDurability(executor);
     }
     const prepared = samples.map(prepareMetricSample);
-    const rows = prepared.map(sample => {
-      const s = prepareMetricSample(sample);
+    const rows = prepared.map(s => {
+      const labels = JSON.stringify(s.labels);
       return { id: s.id, timestamp: s.timestamp, app: s.labels['app']!, name: s.name, value: s.value,
-        labels: JSON.stringify(s.labels), series: createHash('sha256').update(JSON.stringify(s.labels)).digest('hex') };
+        labels, series: createHash('sha256').update(labels).digest('hex') };
     });
     const inserted = new Set<string>();
-    for (let offset = 0; offset < rows.length; offset += this.batchSize) {
-      const part = rows.slice(offset, offset + this.batchSize);
-      const added = await executor.insertInto('metrics_samples').values(part)
-        .onConflict(oc => oc.column('id').doNothing()).returning('id').execute();
-      for (const row of added) inserted.add(row.id);
-      // A stable ID may only replay the same immutable sample. Never certify
-      // different data merely because its identifier already exists.
-      if (added.length < part.length) {
-        const existing = await executor.selectFrom('metrics_samples').selectAll().where('id', 'in', part.map(row => row.id)).execute();
-        const byId = new Map(existing.map(row => [row.id, row]));
-        for (const row of part) {
-          const old = byId.get(row.id);
-          if (!old || old.name !== row.name || old.app !== row.app || old.series !== row.series
-            || Number(old.timestamp) !== row.timestamp || Number(old.value) !== row.value) {
-            throw Object.assign(new Error('Metric identity conflicts with an existing sample'), { code: '22023' });
-          }
-        }
+    const limit = this.insertRows;
+    let slowest = 0;
+    for (let offset = 0; offset < rows.length; offset += limit) {
+      const part = rows.slice(offset, offset + limit);
+      const start = performance.now();
+      try {
+        await this.insertPage(executor, part, inserted);
+      } catch (error) {
+        // PostgreSQL has aborted this transaction. Only the next caller can
+        // try again. A 200-point flush can be smaller than the configured cap.
+        if (this.dialect === 'postgres' && (error as { code?: string } | null)?.code === '57014' && part.length > 1)
+          this.insertRows = Math.min(this.insertRows, Math.floor(part.length / 2));
+        throw error;
       }
+      slowest = Math.max(slowest, performance.now() - start);
     }
     if (this.options.afterWrite && inserted.size) {
       const once = prepared.filter(sample => inserted.delete(sample.id!));
       await this.options.afterWrite(executor, once);
+    }
+    // Grow at most once per successful write. Short flushes and older
+    // concurrent writers must not undo a reduction made by a slower peer.
+    if (this.dialect === 'postgres' && limit === this.insertRows && rows.length >= limit && slowest < this.statementTimeoutMs / 4)
+      this.insertRows = Math.min(this.batchSize, limit * 2);
+  }
+
+  private async insertPage(executor: Transaction<MetricsDatabase>, part: MetricsDatabase['metrics_samples'][], inserted: Set<string>) {
+    const added = await executor.insertInto('metrics_samples').values(part)
+      .onConflict(oc => oc.column('id').doNothing()).returning('id').execute();
+    for (const row of added) inserted.add(row.id);
+    // A duplicate ID counts as a replay only when its contents match.
+    if (added.length === part.length) return;
+    const existing = await executor.selectFrom('metrics_samples').selectAll().where('id', 'in', part.map(row => row.id)).execute();
+    const byId = new Map(existing.map(row => [row.id, row]));
+    for (const row of part) {
+      const old = byId.get(row.id);
+      if (!old || old.name !== row.name || old.app !== row.app || old.series !== row.series
+        || Number(old.timestamp) !== row.timestamp || Number(old.value) !== row.value) {
+        throw Object.assign(new Error('Metric identity conflicts with an existing sample'), { code: '22023' });
+      }
     }
   }
 

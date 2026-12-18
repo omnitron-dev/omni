@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { inspectStore, producerReceipt, verifyMembers } from '../../.xec/release/intake.js';
+import { collect, inspectStore, producerReceipt, verifyMembers } from '../../.xec/release/intake.js';
 import { deliver } from '../../.xec/release/deliver.js';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -39,6 +39,43 @@ test('intake rejects traversal, links, duplicate and foreign files', () => {
   for (const name of ['sample-1/logs/../x', 'sample-1/manifest.json', '/tmp/logs', 'sample-1/tmp/x', 'other/logs/a'])
     assert.throws(() => check(name, '-'));
   for (const link of ['l', 'h']) assert.throws(() => check('sample-1/logs/a', link));
+});
+
+test('Lima intake stages in the private store with a read-only volume root and cleans failed exports', async t => {
+  const exchange = await temp(t), store = join(exchange, 'store'), sourceRoot = join(store, 'source');
+  await mkdir(sourceRoot, { recursive: true, mode: 0o700 });
+  await writeFile(join(exchange, 'STORE.json'), '{}');
+  const profile = { ...scope, schema: 1, repository: sourceRoot, console: 'http://localhost:9800',
+    publication: { provider: 'git', remote: 'origin', branch: 'main', prefix: 'releases' } };
+  const issuer = { kind: 'lima', cli: '/bin/limactl', home: '/vm/home', instance: 'issuer', uuid: 'disk',
+    mount: '/staging', releases: '/staging/out', exchange, volumeId: 'exchange', backing: exchange, markerSha256: hash('{}') };
+  const pipelines = { getRunStatus: async () => ({ id: input.runId, pipelineId: input.pipelineId, status: 'success',
+    review: { definitionRevision: input.revision }, steps: [{ name: input.step, status: 'success', output: JSON.stringify(proof) }] }) };
+  const run = async (_, cmd, args) => {
+    if (cmd === 'git') return args.includes('status') ? '' : input.commit;
+    if (cmd === '/usr/sbin/diskutil') return '<key>VolumeUUID</key><string>exchange</string>';
+    assert.equal(cmd, issuer.cli);
+    const [command, ...params] = args.slice(args.indexOf('--') + 3);
+    switch (command) {
+      case 'findmnt': return '/dev/loop1';
+      case 'blkid': return issuer.uuid;
+      case 'sha256sum': return issuer.markerSha256;
+      case 'realpath': return params.slice(1).join('\n');
+      case 'find': return '';
+      case 'du': return '4096 file';
+      case 'tar':
+        assert.equal(dirname(dirname(params[1])), store);
+        await writeFile(params[1], 'incomplete archive');
+        throw Error('export interrupted');
+      default: assert.fail(command);
+    }
+  };
+  await chmod(exchange, 0o555);
+  try {
+    await assert.rejects(collect(profile, { ...input, store, sourceRoot, issuer }, pipelines, run), /export interrupted/);
+    assert.deepEqual((await readdir(exchange)).sort(), ['STORE.json', 'store']);
+    assert.deepEqual((await readdir(store)).filter(name => !name.endsWith('.lock')), ['source']);
+  } finally { await chmod(exchange, 0o700); }
 });
 
 test('issuer store binds source, SDK, declarations, gate outcomes and original logs', async t => {

@@ -95,7 +95,9 @@ async function exportLima(input, proof, directory, execute) {
     if (space.bavail * space.bsize < 2n * BigInt(expected) + 4n * 1024n ** 3n)
       throw Error('Insufficient free space on the release volume or its backing disk');
   }
-  const transfer = await mkdtemp(join(exchange, '.issuer-'));
+  // The mount root can belong to root after reattachment. Keep the transport
+  // under the verified writable store, separate from the release being admitted.
+  const transfer = await mkdtemp(join(store, '.issuer-'));
   try {
     const file = join(transfer, 'release.tar');
     await guest(['tar', '-cf', file, '-C', releases, ...names]);

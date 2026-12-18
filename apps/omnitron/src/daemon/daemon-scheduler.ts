@@ -197,14 +197,18 @@ export function registerDaemonJobs(
   }
 
   // Log rotation check — every 60s
-  scheduler.addInterval('log-rotation', 60_000, () => {
+  scheduler.addInterval('log-rotation', 60_000, async () => {
     try {
-      logManager.checkRotation('omnitron');
+      const results = await Promise.allSettled([
+        logManager.checkRotation('omnitron', 'app'),
+        logManager.checkRotation('omnitron', 'error'),
+      ]);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
       recovered('log-rotation');
     } catch (error) {
       failed('log-rotation', 'Daemon log rotation failed', error);
     }
-  });
+  }, { preventOverlap: true });
   jobs.push('log-rotation');
 
   // Metric replication is a transactional SQLite outbox in DaemonModule.

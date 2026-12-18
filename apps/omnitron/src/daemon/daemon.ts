@@ -1891,11 +1891,11 @@ export class OmnitronDaemon {
       collectorStream.setCollector(logCollector);
     }
 
-    logManager.onRotate((appName) => {
-      if (appName === 'omnitron') {
-        getDaemonLogStream()?.reopen();
-        getDaemonErrorStream()?.reopen();
-      }
+    logManager.onRotate(async (appName, _file, type) => {
+      if (appName !== 'omnitron') return;
+      const writer = type === 'error' ? getDaemonErrorStream() : getDaemonLogStream();
+      if (!writer) throw new Error('Daemon log writer is unavailable during rotation');
+      await writer.reopen();
     });
   }
 

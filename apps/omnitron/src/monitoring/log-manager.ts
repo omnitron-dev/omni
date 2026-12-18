@@ -75,7 +75,6 @@ export class LogManager {
   private readonly baseDir: string;
   private readonly defaults: LogRotationConfig;
   private readonly perApp: Map<string, Partial<LogRotationConfig>>;
-  private rotationCheckTimer: NodeJS.Timeout | null = null;
 
   /** Serialize appends, rotation and compression for each file. */
   private readonly writeTasks = new Map<string, Promise<void>>();
@@ -138,13 +137,6 @@ export class LogManager {
 
     // Ensure base log dir exists
     ensurePrivateDir(path.join(this.baseDir, 'logs'));
-
-    // Periodic rotation check for daemon's own log files (every 60s)
-    this.rotationCheckTimer = setInterval(() => {
-      this.checkRotation('omnitron', 'app');
-      this.checkRotation('omnitron', 'error');
-    }, 60_000);
-    this.rotationCheckTimer.unref();
   }
 
   dispose(): Promise<void> {
@@ -155,10 +147,6 @@ export class LogManager {
     // Capture is already in SQLite FULL/WAL. A large derived-file backlog
     // must not prevent the process owner from writing its shutdown receipt.
     this.mirrorDeadline = performance.now() + this.shutdownProjectionTimeoutMs;
-    if (this.rotationCheckTimer) {
-      clearInterval(this.rotationCheckTimer);
-      this.rotationCheckTimer = null;
-    }
     // A record still waiting for its continuation lines is written before the
     // streams close, not dropped with them.
     this.assembler.dispose();
@@ -428,17 +416,17 @@ export class LogManager {
   // Rotation
   // -------------------------------------------------------------------------
 
-  checkRotation(appName: string, type: LogType = 'app'): void {
-    const filePath = this.getLogFilePath(appName, type);
-    const maxBytes = this.getMaxSizeBytes(appName);
-    try {
-      const stat = fs.statSync(filePath);
-      if (stat.size >= maxBytes) {
-        this.rotateLog(appName, type);
-      }
-    } catch {
-      // File doesn't exist yet
+  // Only the backend scheduler owns rotation of its pino files. The
+  // application log worker has a separate manager and cannot reopen them.
+  async checkRotation(appName: string, type: LogType = 'app'): Promise<void> {
+    const file = this.getLogFilePath(appName, type);
+    let size: number;
+    try { size = fs.statSync(file).size; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
     }
+    if (size >= this.getMaxSizeBytes(appName)) await this.rotateLog(appName, type);
   }
 
   private checkAndRotate(appName: string, type: LogType, filePath: string): void {
@@ -454,9 +442,9 @@ export class LogManager {
   }
 
   /** Callbacks invoked after a log file is rotated — used to reopen pino streams */
-  private readonly onRotateCallbacks: Array<(appName: string, filePath: string) => void> = [];
+  private readonly onRotateCallbacks: Array<(appName: string, filePath: string, type: LogType) => void | Promise<void>> = [];
 
-  onRotate(callback: (appName: string, filePath: string) => void): void {
+  onRotate(callback: (appName: string, filePath: string, type: LogType) => void | Promise<void>): void {
     this.onRotateCallbacks.push(callback);
   }
 
@@ -514,15 +502,14 @@ export class LogManager {
 
     // The live file becomes `.1`, WITHOUT the extension: it is not compressed
     // yet. `compressFile` below turns it into `.1.gz` and unlinks it.
-    try { fs.renameSync(basePath, `${basePath}.1`); } catch { /* no current file */ }
-
-    // Create fresh empty log file
-    try { fs.writeFileSync(basePath, '', { encoding: 'utf-8', mode: PRIVATE_FILE_MODE }); } catch { /* non-critical */ }
-
-    // Notify listeners (pino stream reopening)
-    for (const cb of this.onRotateCallbacks) {
-      try { cb(appName, basePath); } catch { /* non-critical */ }
+    try { fs.renameSync(basePath, `${basePath}.1`); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
+    // Never truncate a live writer. Its previous inode can still have a
+    // short write in flight, so compression must wait for the writer.
+    fs.writeFileSync(basePath, '', { flag: 'a', mode: PRIVATE_FILE_MODE });
+    for (const cb of this.onRotateCallbacks) await cb(appName, basePath, type);
 
     // Compress the .1 file asynchronously
     if (config.compress) {

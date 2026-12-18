@@ -98,7 +98,7 @@ import { isProduction } from '../shared/env-config.js';
  */
 export class ReopenableFileStream extends Writable {
   private fd: number;
-  private reopenRequested = false;
+  private readonly rotations = new WeakMap<Buffer, number>();
 
   constructor(private readonly filePath: string) {
     super();
@@ -107,33 +107,45 @@ export class ReopenableFileStream extends Writable {
 
   override _write(chunk: Buffer, _encoding: string, callback: (error?: Error | null) => void): void {
     // LoggerService.flush writes an empty barrier after all queued records.
-    if (!chunk.length) { fs.fsync(this.fd, callback); return; }
+    if (!chunk.length) {
+      const next = this.rotations.get(chunk);
+      if (next === undefined) { fs.fsync(this.fd, callback); return; }
+      const previous = this.fd;
+      fs.fsync(previous, error => {
+        // Destruction already closed the old descriptor. Reusing its
+        // number here could close a different file.
+        if (error || this.destroyed) { callback(error ?? new Error('Log writer closed during rotation')); return; }
+        this.rotations.delete(chunk);
+        this.fd = next;
+        fs.close(previous, callback);
+      });
+      return;
+    }
     let offset = 0;
     const write = () => fs.write(this.fd, chunk, offset, chunk.length - offset, null, (error, bytes) => {
       if (error) { callback(error); return; }
       if (bytes === 0) { callback(new Error('Log write made no progress')); return; }
       offset += bytes;
+      if (this.destroyed) { callback(new Error('Log writer closed during write')); return; }
       if (offset < chunk.length) write();
-      else {
-        try { if (this.reopenRequested) this.openNext(); callback(); }
-        catch (reopenError) { callback(reopenError as Error); }
-      }
+      else callback();
     });
     write();
   }
 
-  /** Close the current fd and open a fresh one at the same path. */
-  reopen(): void {
-    if (this.writableLength) { this.reopenRequested = true; return; }
-    this.openNext();
-  }
-
-  private openNext(): void {
+  /** Place the descriptor switch in the same FIFO as writes and flushes. */
+  async reopen(): Promise<void> {
+    const marker = Buffer.alloc(0);
     const next = fs.openSync(this.filePath, 'a', 0o600);
-    try { fs.fsyncSync(this.fd); fs.closeSync(this.fd); }
-    catch (error) { fs.closeSync(next); throw error; }
-    this.fd = next;
-    this.reopenRequested = false;
+    this.rotations.set(marker, next);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.write(marker, error => error ? reject(error) : resolve());
+      });
+    } finally {
+      // A destroyed stream can reject before the marker runs.
+      if (this.rotations.delete(marker)) fs.closeSync(next);
+    }
   }
 
   override _destroy(_error: Error | null, callback: (error?: Error | null) => void): void {

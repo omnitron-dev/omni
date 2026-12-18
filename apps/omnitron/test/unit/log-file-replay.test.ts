@@ -84,7 +84,7 @@ describe('crash-safe file projection', () => {
     const journal = manager.journal!;
     for (const record of records) journal.put(record.id!, { app: 'probe', record });
     const pendingAtRotation: boolean[] = [];
-    manager.onRotate((_app, rotatedPath) => pendingAtRotation.push(journal.hasFileIntent(rotatedPath)));
+    manager.onRotate((_app, rotatedPath) => { pendingAtRotation.push(journal.hasFileIntent(rotatedPath)); });
     await manager.flush();
     for (const type of ['app', 'error'] as const) {
       const file = manager.getLogFilePath('probe', type);

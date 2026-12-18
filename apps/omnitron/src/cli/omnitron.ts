@@ -704,6 +704,7 @@ stack
 stack
   .command('check-release <project> <stack> <release>')
   .description('Read the deployment admission decision for a local or remote stack')
+  .option('--infrastructure <mode>', 'preserve: review an application restart on the same owner and retained containers')
   .option('--prepared <digest>', 'Recheck an exact prepared replacement source')
   .option('--recovery-release <id>', 'Review a return release qualified for writes on the migrated schema')
   .option('--recovery-run <uuid>', 'Native qualification run for the recovery release')
@@ -1215,6 +1216,24 @@ fleet
   .action(async () => {
     const { fleetMetricsCommand } = await import('../commands/fleet.js');
     await fleetMetricsCommand();
+  });
+
+// Executed under the existing host deployment lease. The CLI never accepts an arbitrary root.
+fleet
+  .command('select-static <link> [build]', { hidden: true })
+  .option('--check', 'Inspect direct gateway publication without changing the selector')
+  .structuredAction(async (link: string, build: string | undefined, opts: { check?: boolean }) => {
+    const { selectDirectGatewayBuild } = await import('../infrastructure/gateway-static-selector.js');
+    const { GATEWAY_STATIC_ROOT } = await import('../services/static-carry-forward.js');
+    const { emitJson, emitSuccess, emitError } = await import('../commands/output.js');
+    try {
+      if (!!opts.check === (build !== undefined)) throw Error('Specify exactly one build or --check');
+      const result = await selectDirectGatewayBuild(GATEWAY_STATIC_ROOT, link, build);
+      if (!emitJson(result)) emitSuccess(build ? 'Selected gateway build ' + build : 'Direct gateway publication available');
+    } catch (error) {
+      emitError((error as Error).message);
+      process.exitCode = 1;
+    }
   });
 
 // Only a candidate installed in a verified host operation can retire older bundles.

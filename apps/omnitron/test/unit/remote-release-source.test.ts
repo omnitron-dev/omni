@@ -709,6 +709,7 @@ describe('prepared source of one registered remote release', () => {
   async function exercisePlacement(registrationMode: string) {
     const f = fixture();
     const service = f.service;
+    const retainedDeployment = registrationMode === 'retained';
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     const store = new DaemonStateStore(log as never, path.join(root, 'placement-' + registrationMode + '.db'));
     Object.assign(service, { daemonStateStore: store });
@@ -739,14 +740,13 @@ describe('prepared source of one registered remote release', () => {
     git(registeredSource, 'add', 'omnitron.stacks.json');
     git(registeredSource, 'commit', '-qm', 'legacy recipient');
     f.registration.path = registeredSource;
-    const before = fs.readFileSync(marker, 'utf8');
     const inv = {
       protocol: 1,
       project: 'sample',
       stack: 'test',
       applications: true,
       definition: 'b'.repeat(64),
-      containers: [],
+      containers: [] as Array<{ id: string; name: string }>,
       execution: {
         project: 'sample',
         stack: 'deployed',
@@ -761,7 +761,10 @@ describe('prepared source of one registered remote release', () => {
     let failInstallation = false;
     let retained: StoppedReleaseEvidence | undefined;
     let receiverMode: 'reconcile' | 'preserve' = 'reconcile';
-    const read = vi.fn(async (method: string, body?: { operationId: string; stoppedReleaseFor?: string }) => {
+    let nativeReview = 'd'.repeat(64);
+    const read = vi.fn(async (method: string, body?: { operationId: string; stoppedReleaseFor?: string; keepInfrastructure?: boolean }) => {
+      if (method === 'reviewStack') return { protocol: 1, mode: 'preserve', scope: { project: 'sample', stack: 'test' },
+        digest: nativeReview, checks: [], containers: inv.containers.map(c => ({ ...c, fingerprint: 'a'.repeat(64) })) };
       if (method === 'status') {
         const generation = inv.execution.apps[0]!.generation;
         return { apps: launched && inv.execution.phase === 'running' ? [{
@@ -773,11 +776,14 @@ describe('prepared source of one registered remote release', () => {
       if (method === 'getState') return { services: {} };
       if (method === 'inspectNodeStartPolicy') return { protocol: 1, mode: receiverMode,
         origin: { project: 'sample', stack: 'test' }, runtime: { project: 'sample', stack: 'deployed' },
-        ...(receiverMode === 'preserve' && { saved: null, current: null, refreshDeclarations: false }) };
-      if (method === 'inspectNodeStackStop') return { ...structuredClone(inv), ...(body?.stoppedReleaseFor && retained && { stoppedRelease: retained }) };
+        ...(receiverMode === 'preserve' && { saved: retainedDeployment && inv.execution.phase === 'running' ? '6'.repeat(64) : null,
+          current: retainedDeployment && inv.execution.phase === 'running' ? '6'.repeat(64) : null, refreshDeclarations: false }) };
+      const hold = body?.keepInfrastructure ? { keepInfrastructure: true } : {};
+      if (method === 'inspectNodeStackStop') return { ...structuredClone(inv), ...hold, ...(body?.stoppedReleaseFor && retained && { stoppedRelease: retained }) };
       if (method === 'prepareNodeStackStop') return { ...structuredClone(inv),
-        operationId: ['deployment', 'qualified'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
+        ...hold, operationId: ['deployment', 'qualified', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
       if (method === 'executeNodeStackStop') {
+        if (body?.keepInfrastructure) receiverMode = 'preserve';
         inv.execution.revision++;
         inv.execution.phase = 'stopped';
         return {
@@ -795,6 +801,7 @@ describe('prepared source of one registered remote release', () => {
             stopped: ['sample/deployed/main'],
           },
           removedContainers: [],
+          ...hold, ...(body?.keepInfrastructure && { keptContainers: inv.containers.map(c => c.id) }),
         };
       }
       return {};
@@ -831,8 +838,9 @@ describe('prepared source of one registered remote release', () => {
           manifest: { id: string; project: { commit: string }; artifacts: { sha256: string }[] } },
       ) => {
         await release.placement.recheck();
+        if (retainedDeployment && receiverMode === 'preserve') expect(inv.execution.phase).toBe('stopped');
         if (failInstallation) throw new InstallationIncomplete('Artifact installation incomplete');
-        if (['deployment', 'migration', 'legacy', 'qualified', 'unacknowledged'].includes(registrationMode)) {
+        if (['deployment', 'migration', 'legacy', 'qualified', 'unacknowledged', 'retained'].includes(registrationMode)) {
           inv.execution.phase = 'running';
           inv.execution.revision++;
           inv.execution.apps[0]!.generation = 'launch-' + inv.execution.revision;
@@ -899,6 +907,27 @@ describe('prepared source of one registered remote release', () => {
       return { ...f.input, storeRoot: published, sourceRoot: dir, manifestSha256: sha(raw), declarationsSha256: captured.declarationsSha256 };
     }
     const storeRoot = f.input.storeRoot;
+    if (retainedDeployment) {
+      const dir = path.join(root, 'container-release');
+      f.input.storeRoot = path.join(root, 'container-store');
+      const target = path.join(f.input.storeRoot, id);
+      fs.cpSync(path.join(storeRoot, id), target, { recursive: true });
+      fs.mkdirSync(path.join(dir, 'config'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'config/default.json'), JSON.stringify({ omnitron: { infrastructure: {
+        redis: { docker: { image: 'redis:7' }, ports: { default: 6379 } },
+      } } }));
+      const archive = path.join(target, 'artifacts/main-0.0.1.tar.gz');
+      await create({ file: archive, cwd: dir, gzip: true }, ['config/default.json']);
+      const file = path.join(target, 'manifest.json'), manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const bytes = fs.readFileSync(archive);
+      Object.assign(manifest.artifacts[0], { sha256: sha(bytes), bytes: bytes.length });
+      const raw = JSON.stringify(manifest);
+      fs.writeFileSync(file, raw);
+      f.input.manifestSha256 = sha(raw);
+      f.input.declarationsSha256 = (await captureRemoteSource('sample', 'test', id, source, f.input.storeRoot)).declarationsSha256;
+      Object.assign(service, { stackEnvFor: async () => ({}), resolveOverrideSecrets: async () => ({}) });
+    }
+    const before = fs.readFileSync(marker, 'utf8');
     if (registrationMode === 'qualified') {
       f.input.storeRoot = path.join(root, 'qualified-release-store');
       const dir = path.join(root, 'qualified-incumbent');
@@ -1248,7 +1277,7 @@ describe('prepared source of one registered remote release', () => {
       pinnedService.mockClear();
       const fresh = await service.getStackStatus('sample', 'test');
       expect(fresh).toMatchObject({ connectedNodes: 1, totalNodes: 1, totalApps: 1, onlineApps: 0 });
-      expect(service.getStack('sample', 'test').selectedRelease).toEqual({ id, manifestSha256: manifestSha });
+      expect(service.getStack('sample', 'test').selectedRelease).toEqual({ id, manifestSha256: f.input.manifestSha256 });
       await expect(service.stackFileRecipient({ project: 'sample', stack: 'test' })).resolves.toMatchObject({ nodeId, registeredAt: f.recipient().registeredAt });
       await service.startStack('sample', 'test', { source: 'boot' });
       expect(pinnedService.mock.calls.length).toBeGreaterThan(1);
@@ -1316,8 +1345,8 @@ describe('prepared source of one registered remote release', () => {
         expect(read.mock.calls.filter(([method]) => method === 'executeNodeStackStop')).toHaveLength(1);
         return;
       }
-      if (registrationMode === 'deployment') {
-        const second = 'sample-next', secondSource = path.join(root, 'second-release');
+      if (registrationMode === 'deployment' || retainedDeployment) {
+        const second = 'sample-next', secondSource = path.join(root, 'second-release-' + registrationMode);
         git(root, 'clone', '-q', '--no-local', source, secondSource);
         fs.writeFileSync(path.join(secondSource, 'revision.txt'), 'second revision');
         git(secondSource, 'add', 'revision.txt');
@@ -1331,14 +1360,61 @@ describe('prepared source of one registered remote release', () => {
         fs.writeFileSync(file, raw);
         const captured = await captureRemoteSource('sample', 'test', second, secondSource, f.input.storeRoot);
         const priorCommit = git(registeredSource, 'rev-parse', 'HEAD');
-        fs.writeFileSync(path.join(registeredSource, 'omnitron.stacks.json'), JSON.stringify(stacks(candidateNode)));
-        git(registeredSource, 'commit', '-qam', 'register selected recipient');
+        if (!retainedDeployment) {
+          fs.writeFileSync(path.join(registeredSource, 'omnitron.stacks.json'), JSON.stringify(stacks(candidateNode)));
+          git(registeredSource, 'commit', '-qam', 'register selected recipient');
+        }
         const rpc = new ProjectRpcService(service);
         const scope = { project: 'sample', stack: 'test' }, request = { ...scope, release: second };
         const stopCount = () => read.mock.calls.filter(([method]) => method === 'executeNodeStackStop').length;
         await expect(rpc.checkRelease(request)).resolves.toMatchObject({ ok: false, state: 'replacement-unavailable' });
         await service.prepareRemoteReleaseSource('sample', 'test', second, { ...f.input, sourceRoot: secondSource,
           manifestSha256: sha(raw), declarationsSha256: captured.declarationsSha256 });
+        if (retainedDeployment) {
+          inv.containers.push({ name: 'sample-test-redis', id: '7'.repeat(64) });
+          const keep = { ...request, infrastructure: 'preserve' as const };
+          const inspected = await rpc.checkRelease(keep);
+          expect(inspected, inspected.because).toMatchObject({ ok: true, deployment: { preservation: {
+            mode: 'applications-only', continuity: 'interrupted', sourcePlacement: journal.inspect(scope).placement!.receipt.digest,
+            forward: expect.stringMatching(/^[a-f0-9]{64}$/), rollback: expect.stringMatching(/^[a-f0-9]{64}$/),
+            infrastructure: nativeReview, inventory: expect.any(String), owner: expect.any(String),
+          }, rollback: { release: id, prepared: ready.digest } } });
+          const plan = inspected.deployment!, proof = plan.preservation!;
+          expect(plan.stop.containers).toEqual([]);
+          expect(plan.stop.retainedContainers).toEqual(['sample-test-redis']);
+          const confirm = { ...keep, review: plan.digest };
+          expect(proof.forward).not.toBe(proof.rollback);
+          await expect(rpc.deployReviewedRelease({ ...request, review: plan.digest })).rejects.toThrow(/review changed/i);
+          nativeReview = 'e'.repeat(64);
+          await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/review changed/i);
+          nativeReview = proof.infrastructure;
+          expect(stopCount()).toBe(0);
+          loseLaunchReply = true;
+          await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/transport lost/i);
+          expect(stopCount()).toBe(1);
+          expect(launches).toHaveLength(2);
+          expect(launches[1]!.provisioning).toBeUndefined();
+          expect(journal.inspect(scope).nodes).toEqual([{ host: candidateNode.host, port: 9700, nodeId, applications: true }]);
+          expect(journal.inspect(scope).placement?.sourceStop).toMatchObject({ keepInfrastructure: true, deploymentReview: plan.digest });
+          await expect(rpc.checkRelease(keep)).resolves.toMatchObject({ deploymentPhase: 'starting', deployment: plan });
+          nativeReview = 'e'.repeat(64);
+          await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/changed during launch confirmation/);
+          expect(launches).toHaveLength(2);
+          nativeReview = proof.infrastructure;
+          await expect(rpc.deployReviewedRelease(confirm)).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed' } });
+          expect(launches).toHaveLength(2);
+          const back = await rpc.checkRelease({ ...keep, release: id });
+          expect(back, back.because).toMatchObject({ ok: true, deployment: { prepared: ready.digest, rollback: { prepared: plan.prepared },
+            preservation: { forward: proof.rollback, rollback: proof.forward, owner: proof.owner, inventory: proof.inventory } } });
+          await expect(rpc.deployReviewedRelease({ ...keep, release: id, review: back.deployment!.digest })).resolves.toMatchObject({
+            launchConfirmation: { id, manifestSha256: f.input.manifestSha256 },
+          });
+          expect(launches).toHaveLength(3);
+          expect(stopCount()).toBe(2);
+          for (const [method, call] of read.mock.calls) if (method === 'executeNodeStackStop') expect(call?.keepInfrastructure).toBe(true);
+          await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/superseded/i);
+          return;
+        }
         receiverMode = 'preserve';
         await expect(rpc.checkRelease(request)).resolves.toMatchObject({ ok: false, state: 'replacement-unavailable',
           because: expect.stringMatching(/start review/i) });
@@ -1491,7 +1567,7 @@ describe('prepared source of one registered remote release', () => {
   }
 
   // Every placement verifies real Git checkouts and launches isolated declaration readers.
-  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified'])(
+  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'retained'])(
     'routes a selected placement with a %s registered declaration', exercisePlacement, 120_000);
 
   it('refuses a source digest on the mutating public start before resolving the incumbent stack', async () => {

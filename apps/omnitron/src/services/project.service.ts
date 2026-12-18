@@ -36,7 +36,7 @@ import { diagnoseContainers } from '../project/stack-diagnosis.js';
 import { diagnosisStatus, type StackDiagnosis, type StackDiagnosisCheck } from '../shared/dto/stack-diagnosis.js';
 import { buildInfraFromRequirements, requirementsFromDefinitions } from '../project/requirements-scanner.js';
 import { randomUUID, createHash } from 'node:crypto';
-import { NodeStackStop, stackDefinitionFingerprint, type NodeStackStopExecution, type NodeStackStopRequest, type NodeStackStopPlan, type NodeStackStopInventory, type NodeStackStopReceipt } from '../project/node-stack-stop.js';
+import { NodeStackStop, provisionedInventory, stackDefinitionFingerprint, type NodeStackStopExecution, type NodeStackStopRequest, type NodeStackStopPlan, type NodeStackStopInventory, type NodeStackStopReceipt } from '../project/node-stack-stop.js';
 import { stackStopReview, type StopReviewTarget } from '../project/stack-stop-review.js';
 import { retainedDatabaseBinding } from '../project/retained-database-backup.js';
 import type { StopPermit, StopRecipient } from '../cluster/stop-authority.js';
@@ -55,7 +55,7 @@ import { currentActor, describeFailure } from './audit.service.js';
 import { publicLaunchFailure } from '../project/launch-failure.js';
 import { nodeApplicationNames, resolveNodePlacements, stackNodeKey } from '../project/stack-placement.js';
 import { StackTargets, type StackTarget } from '../project/stack-targets.js';
-import { confirmStoppedPlacement, placementProvisionIntent, remotePlacementReview, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
+import { confirmStoppedPlacement, placementProvisionIntent, remotePlacementReview, reviewReleasePreservation, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
 import { cleanRegisteredCommit, committedStackDeclaration, confirmRegisteredReleaseNode, confirmReleaseRecipient, previousStackDeclaration, registeredStackAtCommit, remoteReleaseSourceKey, remoteReleaseSourcePrefix, type ReleaseRecipient } from '../release/remote-source.js';
 import { accountsForPartialStart, confirmsRelease, launchConfirmation, DeploymentMigrationRefusal, InstallationIncomplete, verifyDeploymentMigrations, verifyRegisteredDeploymentMigrations, type RemoteDeploymentOperation } from '../project/remote-release-deployment.js';
 import { checkRehearsalCopy, confirmFirstWriteCopy, inspectFirstWriteOwner, missingFirstWriteAuthorities, rehearsalCopyPlan } from '../project/first-write-inspection.js';
@@ -195,6 +195,7 @@ interface PreparedRemoteSourceRecord {
 }
 type RecordedStackRelease = { id: string; manifestSha256?: string };
 type AdmittedRelease = LoadedRelease & {
+  readonly ownerFingerprint?: string;
   readonly remoteDefinitions?: Map<string, IAppDefinition>;
   readonly placement?: { root: string; nodeId: string; target: ReleaseRecipient; recheck: () => Promise<void>;
     provisioning?: PlacementProvisionIntent | undefined };
@@ -465,7 +466,7 @@ export class ProjectService extends EventEmitter {
   private installedResume?: InstalledStackResume;
   private coordinatingResume = false;
   private placementConfigurations?: Map<string, IEcosystemConfig>;
-  private remoteDeployments?: Map<string, { release: string; digest: string; recovery?: DeploymentRecoveryInput; result: Promise<IStackInfo> }>;
+  private remoteDeployments?: Map<string, { release: string; digest: string; recovery?: DeploymentRecoveryInput; infrastructure?: 'preserve'; result: Promise<IStackInfo> }>;
 
   private assertDeploymentOwner(scope: StackExecutionScope, digest?: string): void {
     const active = this.remoteDeployments?.get(stackExecutionKey(scope));
@@ -2192,12 +2193,18 @@ export class ProjectService extends EventEmitter {
       const normalized = normalizeInfraConfig(effective ?? {}, createDefaultRegistry());
       const requirements = { ...normalized };
       if (!applicationOnly) for (const definition of definitions.values()) Object.assign(requirements, definition.omnitronConfig?.infrastructure);
-      if (Object.entries(requirements).some(([name, requirement]) => {
+      const hostRequired = Object.entries(requirements).some(([name, requirement]) => {
         const binding = bindService(requirement, stack.serviceOverrides?.[name]);
         return binding.provisioning === 'bareMetal' || binding.provisioning === 'none';
-      })) {
-        report.targets.push({ node: 'preflight', reason: 'A host resource has no verifiable native preservation identity' });
-        return report;
+      });
+      if (hostRequired) {
+        try {
+          const { preservedHostNames } = await import('../infrastructure/host-preservation.js');
+          if (!remote || !preservedHostNames(requirements, stack.serviceOverrides).length) throw Error();
+        } catch {
+          report.targets.push({ node: 'preflight', reason: 'A host resource has no verifiable native preservation identity' });
+          return report;
+        }
       }
       const environment = retained?.environment ?? await this.stackEnvFor(project, stackName, stack, entries.map(entry => entry.name));
       if (applicationOnly) {
@@ -2207,10 +2214,25 @@ export class ProjectService extends EventEmitter {
         report.targets.push({ node: 'local', infrastructure });
       } else {
         const services = await this.collectDeclaredServices(project, stack, config, { definitions });
+        const { preservedHostNames } = await import('../infrastructure/host-preservation.js');
+        const profiles = preservedHostNames({ ...requirements, ...services }, stack.serviceOverrides);
+        if (profiles.length || hostRequired) {
+          if (!remote || !profiles.length || remote.target.fingerprint !== remote.receipt.sshFingerprint)
+            throw Error('Host bindings require a prepared source and its registered recipient');
+          const { reviewHostBindings } = await import('../infrastructure/host-binding-review.js');
+          const { receipt } = remote;
+          reviewHostBindings({ project, stack: stackName, release: receipt.release, nodeId: receipt.nodeId,
+            commit: receipt.commit, manifestSha256: receipt.manifestSha256, sshFingerprint: receipt.sshFingerprint },
+          services, stack.serviceOverrides);
+        }
         for (const { node } of resolveNodePlacements(stack, entries)) {
           const infrastructure = await this.reviewNodeInfrastructure(node, mergeInfrastructure(config, stack) ?? {}, services,
             { project, stack: stackName, overrides: await this.resolveOverrideSecrets(project, stack.serviceOverrides) }, remote?.opened.sourceRoot ?? this.registry.get(project)!.path,
             release?.staticsDir ?? undefined, remote?.target.managementIdentity);
+          const proofs = infrastructure.hostServices ?? [];
+          if (!isDeepStrictEqual(profiles, proofs.map(proof => proof.name)) ||
+              proofs.some(proof => typeof proof.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(proof.fingerprint)))
+            throw Error('Recipient did not attest every private host binding');
           report.targets.push({ node: stackNodeKey(node.host, node.port ?? 9700), infrastructure });
         }
       }
@@ -2411,8 +2433,12 @@ export class ProjectService extends EventEmitter {
       return this.attachRemoteStack(projectName, stackName, stackConfig, source);
     }
     this.assertStartAuthority({ project: projectName, stack: stackName }, stackConfig);
+    const retained = route && !route.activated ? route.receipt.preservation : undefined;
+    if (retained && (infrastructure?.mode !== 'preserve' || infrastructure.review !== retained.forward ||
+        infrastructure.deploymentReview !== route?.sourceStop.deploymentReview || bound?.admitted.ownerFingerprint !== retained.owner))
+      throw Error('The preserved placement requires its exact deployment, owner and start review');
     if (route?.selected && route.from.nodeId === route.selected.nodeId)
-      await this.checkReceiverStart({ project: projectName, stack: stackName }, route);
+      await this.checkReceiverStart({ project: projectName, stack: stackName }, route, undefined, !!retained);
 
     let preservation: StackStartReview | undefined;
     if (infrastructure?.mode === 'reconcile' && !infrastructure.explicitReconcile && this.infrastructurePolicy(projectName, stackName, stackConfig))
@@ -2471,7 +2497,11 @@ export class ProjectService extends EventEmitter {
           await this.verifyPlacementDonor({ project: projectName, stack: stackName }, route);
           if (!isDeepStrictEqual(this.placement(projectName, stackName), route) || !isDeepStrictEqual(this.placementRecipient(endpoint.nodeId, endpoint), target))
             throw Error('Active release placement changed before deployment');
-          if (bound) await this.preparedRemoteRelease(projectName, stackName, requested, bound.receipt.digest);
+          if (bound) {
+            const verified = await this.preparedRemoteRelease(projectName, stackName, requested, bound.receipt.digest);
+            if (retained && verified.admitted.ownerFingerprint !== retained.owner)
+              throw Error('The execution owner changed during preserved deployment');
+          }
           else {
             const restored = await this.admitRelease(projectName, stackName, stackConfig, config, requested);
             await this.verifyRegisteredStartSource(projectName, route, restored);
@@ -3026,6 +3056,11 @@ export class ProjectService extends EventEmitter {
                   (receipt.authority?.epoch !== target.permit.epoch || receipt.authority.nodeId !== target.plan.audience!.nodeId ||
                    receipt.authority.clusterId !== target.plan.audience!.clusterId))) throw new Error('Invalid node stop acknowledgement');
             item.outcome = 'stopped'; item.operationId = receipt.operationId; item.observedAt = receipt.observedAt;
+            if (keepInfrastructure && deployment) {
+              const inventory = provisionedInventory(target.plan.containers);
+              if (!inventory) throw Error('Missing original container inventory for preserved deployment');
+              item.retainedInventory = inventory;
+            }
             if (target.plan.execution && receipt.applications?.operationId === receipt.operationId &&
                 receipt.applications.project === target.plan.execution.project && receipt.applications.stack === target.plan.execution.stack &&
                 Number.isSafeInteger(receipt.applications.revision)) {
@@ -3431,7 +3466,7 @@ export class ProjectService extends EventEmitter {
 
   /** Verify a returning receiver before publishing files, reconciling containers or running migrations. */
   private async checkReceiverStart(scope: StackExecutionScope, placement: RemotePlacement,
-    runtime: StackExecutionScope | undefined = placement.sourceStop.nodes[0]?.execution): Promise<void> {
+    runtime: StackExecutionScope | undefined = placement.sourceStop.nodes[0]?.execution, retainedStop = false): Promise<void> {
     let reason: keyof typeof stackStartRefusals;
     const request = runtime && { project: runtime.project, stack: runtime.stack };
     try {
@@ -3439,10 +3474,11 @@ export class ProjectService extends EventEmitter {
       const policy = await this.callStackTarget(scope, placement.selected, 'OmnitronProject', 'inspectNodeStartPolicy',
         { origin: scope, runtime: request }) as NodeStartPolicy;
       if (policy?.protocol !== 1 || !isDeepStrictEqual(policy.origin, scope) || !isDeepStrictEqual(policy.runtime, request)) throw Error();
-      if (policy.mode === 'reconcile') return;
+      if (policy.mode === 'reconcile' && !retainedStop) return;
       if (policy.mode !== 'preserve' || typeof policy.refreshDeclarations !== 'boolean' ||
           ![policy.saved, policy.current].every(value => value === null || (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))) throw Error();
       reason = 'infrastructure-review-required';
+      if (retainedStop && policy.saved === null && policy.current === null && !policy.refreshDeclarations) return;
       if (policy.saved !== null) {
         if (policy.current === policy.saved && !policy.refreshDeclarations) return;
         reason = policy.refreshDeclarations ? 'declarations-refresh-required' : 'infrastructure-review-changed';
@@ -3585,9 +3621,9 @@ export class ProjectService extends EventEmitter {
           !isDeepStrictEqual(this.placementRecipient(fromNodeId), old) || !isDeepStrictEqual(this.placementRecipient(to.nodeId), endpoint))
         throw Error('Source registration or selected recipient changed during placement review');
     };
-    const inspectSource = async () => {
+    const inspectSource = async (keepInfrastructure = false) => {
       const rpc = this.getSlaveConnector().pinnedService(from.host, from.port, fromNodeId, old.managementIdentity, 'OmnitronProject');
-      const input = { ...scope, applications: true };
+      const input = { ...scope, applications: true, ...(keepInfrastructure && { keepInfrastructure: true }) };
       const observation = await rpc('inspectNodeStackStop', input) as NodeStackStopInventory;
       this.validateStopInventory(input, observation);
       return observation;
@@ -3639,19 +3675,34 @@ export class ProjectService extends EventEmitter {
       if (!newer || stop?.id === previous.sourceStop.id || current.revision <= previous.receipt.generation)
         throw Error('This release source is already selected; a newer full stop of the same allocation is required to renew it');
     }
-    if (!stop || stop.phase !== 'stopped' || stop.supersededAt || stop.keepInfrastructure || current.nodes.length)
+    const op = deployment && deployment === stop?.deploymentReview ? this.recordedDeployment(project, stack, deployment) : null;
+    const preservation = op?.review.preservation;
+    if (!stop || stop.phase !== 'stopped' || stop.supersededAt || !!stop.keepInfrastructure !== !!preservation ||
+        current.nodes.length !== (preservation ? 1 : 0))
       throw Error('Complete a full stop on every source recipient before changing placement');
+    if (preservation) {
+      const node = current.nodes[0];
+      if (!op || !previous?.selected || !candidate || !node?.applications || node.host !== from.host ||
+          node.port !== from.port || node.nodeId !== from.nodeId || !isDeepStrictEqual(from, to) ||
+          op.priorSelection !== previous.receipt.digest || op.priorSelection !== preservation.sourcePlacement ||
+          op.review.prepared !== candidate.receipt.digest || op.review.rollback.prepared !== previous.selected.prepared ||
+          op.review.nodeId !== fromNodeId || op.review.postWriteRecovery || op.stopId !== stop.id ||
+          !['stopped', 'selecting'].includes(op.phase) || candidate.admitted.ownerFingerprint !== preservation.owner)
+        throw Error('The retained application stop no longer belongs to this reviewed release and return source');
+    }
     const qualification = deployment && stop.deploymentReview === deployment
       ? await this.qualificationAtStop(scope, deployment, stop, previous, candidate) : undefined;
     await this.verifyPlacementHistory(scope, intent, undefined, qualification);
-    const observation = await inspectSource();
+    const observation = await inspectSource(!!preservation);
     const migrationBaseline = previous?.selected ? { release: previous.selected.release, manifestSha256: previous.selected.manifestSha256 }
       : { registeredCommit: originCommit! }; // verifyPlacementHistory checked the exact registered Git source.
     const receipt = remotePlacementReview(scope, current.revision, registration, originCommit, from, to, candidate?.receipt ?? null, stop, observation,
-      migrationBaseline, registrationChange);
+      migrationBaseline, registrationChange, preservation);
     const acknowledgement = stop.nodes[0]!;
     const sourceStop: StackStopProgress = { id: stop.id, phase: 'stopped', startedAt: stop.startedAt, completedAt: stop.completedAt!,
+      ...(preservation && { keepInfrastructure: true, deploymentReview: deployment! }),
       intentCommitted: true, nodes: [{ node: acknowledgement.node, outcome: 'stopped', operationId: acknowledgement.operationId!,
+        ...(preservation && { nodeId: fromNodeId, retainedInventory: preservation.inventory }),
         observedAt: acknowledgement.observedAt!, definition: acknowledgement.definition!, execution: acknowledgement.execution! }] };
     const value: RemotePlacement = { registration, origin: previous?.origin ?? from, originCommit, activated: false, from, sourceStop, selected: candidate ? {
       ...to, release: candidate.receipt.release, manifestSha256: candidate.receipt.manifestSha256, prepared: candidate.receipt.digest,
@@ -3671,8 +3722,11 @@ export class ProjectService extends EventEmitter {
     await this.verifyPendingPlacementHistory(scope, placement);
     const from = placement.from, old = this.placementRecipient(from.nodeId, from);
     const rpc = this.getSlaveConnector().pinnedService(from.host, from.port, from.nodeId, old.managementIdentity, 'OmnitronProject');
-    const observation = await rpc('inspectNodeStackStop', { ...scope, applications: true }) as NodeStackStopInventory;
-    confirmStoppedPlacement(scope, from, placement.sourceStop, observation, placementProvisionIntent(placement));
+    const proof = placement.receipt.preservation;
+    const request = { ...scope, applications: true, ...(proof && { keepInfrastructure: true }) };
+    const observation = await rpc('inspectNodeStackStop', request) as NodeStackStopInventory;
+    this.validateStopInventory(request, observation);
+    confirmStoppedPlacement(scope, from, placement.sourceStop, observation, placementProvisionIntent(placement), proof);
     if (!isDeepStrictEqual(this.placement(scope.project, scope.stack), placement)) throw Error('Selected placement changed before launch');
   }
 
@@ -3806,7 +3860,7 @@ export class ProjectService extends EventEmitter {
     return this.recoveryPipelines.recoveryQualificationDefinition(expected, qaNodeId);
   }
 
-  private async reviewReleaseDeployment(project: string, stack: string, release: string, recovery?: DeploymentRecoveryInput) {
+  private async reviewReleaseDeployment(project: string, stack: string, release: string, recovery?: DeploymentRecoveryInput, infrastructure?: 'preserve') {
     const { scope, scopeKey, journal, before, placement, selected, baseline, previous, next, requestFor, previousDeclarationCommit } =
       await this.releaseDeploymentSources(project, stack, release);
     const fallback = recovery ? await this.replacementSource(scope, recovery.release, selected.nodeId, baseline.fingerprint) : previous;
@@ -3814,7 +3868,17 @@ export class ProjectService extends EventEmitter {
     const forward = await this.placementPreflight(requestFor(next.receipt), next, previous, qualified);
     await this.checkReceiverStart(scope, placement, forward.source);
     const reverse = next === fallback ? forward : await this.placementPreflight(requestFor(fallback.receipt), fallback, previous, qualified);
-    const stop = await this.reviewStackStop(project, stack);
+    const preserve = infrastructure === 'preserve';
+    // Check the actual publication authority before an application stop, including a
+    // return that needs static files when the incoming release carries none.
+    if (!preserve && (next.admitted.staticsDir || fallback.admitted.staticsDir)) {
+      const node = next.opened.stackConfig.nodes?.[0];
+      if (!node || node.nodeId !== selected.nodeId) throw Error('No selected gateway recipient');
+      const target = await this.targetForStackNode(node);
+      if (target.expectedHostFingerprint !== next.target.fingerprint) throw Error('Gateway recipient identity changed');
+      await this.deployer.reviewStaticSelector(target, gatewayStaticLinkName(project, stack));
+    }
+    const stop = await this.reviewStackStop(project, stack, preserve);
     const target = stop.targets[0], runtime = target?.runtime;
     if (forward.toNodeId !== selected.nodeId || reverse.toNodeId !== selected.nodeId || !isDeepStrictEqual(forward.source, reverse.source) ||
         !stop.digest || stop.targets.length !== 1 || !runtime || !['running','stopped'].includes(runtime.phase ?? '') ||
@@ -3822,6 +3886,20 @@ export class ProjectService extends EventEmitter {
         runtime.project !== forward.source.project || runtime.stack !== forward.source.stack || runtime.revision !== forward.source.revision ||
         journal.inspect(scope).revision !== before.revision)
       throw Error('The running allocation, registered recipient or stop review changed during deployment admission');
+    let preservation: RemoteReleaseDeployment['preservation'];
+    if (preserve) {
+      const [node] = before.nodes;
+      if (recovery || previousDeclarationCommit || previous.receipt.digest !== selected.prepared ||
+          next.admitted.ownerFingerprint !== previous.admitted.ownerFingerprint || runtime.phase !== 'running' ||
+          !stop.keepInfrastructure || before.nodes.length !== 1 || !node?.applications || node.host !== selected.host ||
+          node.nodeId !== selected.nodeId || node.port !== selected.port)
+        throw Error('Preservation requires the same running allocation, execution owner and unchanged registration');
+      const inspect = (remoteSource: typeof next) => this.reviewStackStartIntent(project, stack,
+        { release: remoteSource.receipt.release, infrastructure: 'preserve' }, { remoteSource });
+      const [candidate, incumbent] = await Promise.all([inspect(next), inspect(previous)]);
+      preservation = reviewReleasePreservation(scope, selected, placement.receipt.digest,
+        target.inventorySha256, next.admitted.ownerFingerprint, candidate, incumbent);
+    }
     let recoveryOf: string | undefined;
     if (runtime.phase === 'running') {
       const info = await this.withRemoteAppStatuses(project, this.getStack(project, stack));
@@ -3844,11 +3922,13 @@ export class ProjectService extends EventEmitter {
       throw Error('Release selection or registration changed during deployment admission');
     const values = { ...scope, nodeId: selected.nodeId, release, prepared: next.receipt.digest,
       rollback: { release: fallback.receipt.release, prepared: fallback.receipt.digest },
+      ...(preservation && { preservation }),
       ...(qualified && recovery && { postWriteRecovery: {
         incumbent: { release: selected.release, prepared: previous.receipt.digest },
         runId: recovery.runId, probeCommit: recovery.probeCommit, proofDigest: qualified.proofDigest,
       } }),
-      stop: { digest: stop.digest, applications: target.applications ?? [], containers: target.containers ?? [] },
+      stop: { digest: stop.digest, applications: target.applications ?? [], containers: preservation ? [] : target.containers ?? [],
+        ...(preservation && { retainedContainers: target.containers ?? [] }) },
       ...(previousDeclarationCommit && { previousDeclarationCommit }), ...(recoveryOf && { recoveryOf }) };
     const review: RemoteReleaseDeployment = { ...values, digest: stackDefinitionFingerprint([
       'omnitron/remote-release-deployment/v1', before.revision, placement.receipt.digest, forward, reverse, values,
@@ -4165,7 +4245,12 @@ export class ProjectService extends EventEmitter {
           other.name === app.process!.name && other.generation === app.process!.generation)) ||
         !isDeepStrictEqual(target, this.placementRecipient(selected.nodeId, selected)))
       throw Error('The recipient has not confirmed the reviewed application generations');
-    if (!placement.activated) this.setInfrastructurePolicy(scope.project, scope.stack, null, true);
+    if (placement.receipt.preservation && provisionedInventory(owner.containers) !== placement.receipt.preservation.inventory)
+      throw Error('The recipient lost a retained container before launch confirmation');
+    if (!placement.activated) {
+      const proof = placement.receipt.preservation;
+      this.setInfrastructurePolicy(scope.project, scope.stack, proof?.forward ?? null, !proof);
+    }
     return this.acknowledgeServingPlacement(scope, placement, info);
   }
 
@@ -4184,23 +4269,28 @@ export class ProjectService extends EventEmitter {
   }
 
   @RecoveryMutation()
-  async deployReviewedRelease(project: string, stack: string, release: string, digest: string, recovery?: DeploymentRecoveryInput): Promise<IStackInfo> {
+  async deployReviewedRelease(project: string, stack: string, release: string, digest: string, recovery?: DeploymentRecoveryInput,
+    infrastructure?: 'preserve'): Promise<IStackInfo> {
     const scope = { project, stack }, key = stackExecutionKey(scope);
+    if (infrastructure !== undefined && (infrastructure !== 'preserve' || recovery !== undefined))
+      throw Error('Invalid preserved deployment options');
     if (!/^[a-f0-9]{64}$/.test(digest)) throw Error('An exact deployment review from check-release is required');
     if (recovery !== undefined) await validateDeploymentRecovery(recovery);
     const inFlight = this.remoteDeployments ??= new Map();
     const active = inFlight.get(key);
     if (active) {
-      if (active.digest !== digest || active.release !== release) throw Error('Another release deployment owns this stack');
+      if (active.digest !== digest || active.release !== release || active.infrastructure !== infrastructure)
+        throw Error('Another release deployment owns this stack');
       if (recovery && !isDeepStrictEqual(active.recovery, recovery)) throw Error('Conflicting recovery qualification for an active deployment');
       return active.result;
     }
-    const result = this.runReviewedRelease(scope, release, digest, recovery).finally(() => inFlight.delete(key));
-    inFlight.set(key, { release, digest, ...(recovery && { recovery }), result });
+    const result = this.runReviewedRelease(scope, release, digest, recovery, infrastructure).finally(() => inFlight.delete(key));
+    inFlight.set(key, { release, digest, ...(recovery && { recovery }), ...(infrastructure && { infrastructure }), result });
     return result;
   }
 
-  private async runReviewedRelease(scope: StackExecutionScope, release: string, digest: string, recovery?: DeploymentRecoveryInput): Promise<IStackInfo> {
+  private async runReviewedRelease(scope: StackExecutionScope, release: string, digest: string, recovery?: DeploymentRecoveryInput,
+    infrastructure?: 'preserve'): Promise<IStackInfo> {
     await this.requireNoColdBatch();
     const { project, stack } = scope, scopeKey = stackExecutionKey(scope);
     const key = 'release:deployment:' + scopeKey + ':' + digest;
@@ -4209,7 +4299,7 @@ export class ProjectService extends EventEmitter {
     let op = this.daemonStateStore.kvGetSync<RemoteDeploymentOperation>(key, { strict: true });
     const needsNewStopReview = Boolean(op);
     if (!op) {
-      const proof = await this.reviewReleaseDeployment(project, stack, release, recovery);
+      const proof = await this.reviewReleaseDeployment(project, stack, release, recovery, infrastructure);
       if (proof.review.digest !== digest) throw Error('The deployment review changed. Check the release again before stopping');
       this.rememberRemoteSource(proof.previous.receipt, proof.previous.record);
       this.rememberRemoteSource(proof.next.receipt, proof.next.record);
@@ -4221,6 +4311,8 @@ export class ProjectService extends EventEmitter {
     if (op.review.release !== release || op.review.project !== project || op.review.stack !== stack || op.review.digest !== digest)
       throw Error('Release does not match the reviewed operation');
     const plan = op.review;
+    if (!!plan.preservation !== (infrastructure === 'preserve'))
+      throw Error('Infrastructure mode differs from the reviewed deployment');
     const originalRecovery = recoveryFromDeployment(plan);
     if (recovery && !isDeepStrictEqual(recovery, originalRecovery)) throw Error('Recovery does not match the original deployment review');
     const advance = (change: Partial<RemoteDeploymentOperation>) => {
@@ -4237,18 +4329,20 @@ export class ProjectService extends EventEmitter {
       if (stop?.deploymentReview !== digest) {
         if ((stop?.id ?? null) !== op.priorStop) throw Error('Another stop superseded this deployment review');
         // A retry of an interrupted request must still prove both sources before the first stop.
-        if (needsNewStopReview && (await this.reviewReleaseDeployment(project, stack, release, originalRecovery)).review.digest !== digest)
+        if (needsNewStopReview && (await this.reviewReleaseDeployment(project, stack, release, originalRecovery, infrastructure)).review.digest !== digest)
           throw Error('Release, return source or recipient changed before stopping');
-        await this.stopStack(project, stack, plan.stop.digest, false, undefined, digest);
+        await this.stopStack(project, stack, plan.stop.digest, !!plan.preservation, undefined, digest);
         stop = currentStop();
       }
-      if (stop?.deploymentReview !== digest || stop.phase !== 'stopped' || !stop.intentCommitted || stop.supersededAt)
-        throw Error('The original full stop is unconfirmed; inspect its receipt before continuing');
+      if (stop?.deploymentReview !== digest || stop.phase !== 'stopped' || !stop.intentCommitted || stop.supersededAt ||
+          !!stop.keepInfrastructure !== !!plan.preservation ||
+          (plan.preservation && stop.nodes[0]?.retainedInventory !== plan.preservation.inventory))
+        throw Error('The original reviewed stop is unconfirmed; inspect its receipt before continuing');
       advance({ phase: 'stopped', stopId: stop.id });
     }
     if (op.phase === 'stopped') {
       if (route()?.receipt.digest !== op.priorSelection) throw Error('Placement changed after stopping');
-      const placement = originalRecovery ? (await this.inspectRemotePlacement(request, digest)).value.receipt : await this.reviewRemotePlacement(request);
+      const placement = originalRecovery || plan.preservation ? (await this.inspectRemotePlacement(request, digest)).value.receipt : await this.reviewRemotePlacement(request);
       if (placement.stopId !== op.stopId) throw Error('The stop receipt changed before release selection');
       advance({ phase: 'selecting', selectionDigest: placement.digest });
     }
@@ -4264,7 +4358,9 @@ export class ProjectService extends EventEmitter {
       const progress = live && this.deploymentProgress(project, stack, live, stop);
       if (!live?.selected || live.receipt.digest !== selectionDigest || live.selected.prepared !== plan.prepared ||
           live.selected.release !== release || live.sourceStop.id !== stopId ||
-          stop?.deploymentReview !== digest || stop.phase !== 'stopped' || !stop.intentCommitted || stop.keepInfrastructure ||
+          stop?.deploymentReview !== digest || stop.phase !== 'stopped' || !stop.intentCommitted ||
+          !!stop.keepInfrastructure !== !!plan.preservation || !isDeepStrictEqual(live.receipt.preservation, plan.preservation) ||
+          (plan.preservation && stop.nodes[0]?.retainedInventory !== plan.preservation.inventory) ||
           progress?.review !== digest || progress.phase !== phase || progress.manifestSha256 !== live.selected.manifestSha256)
         throw Error('This deployment has been superseded or its stop and selection are no longer confirmed');
       return { live, selected: live.selected, progress };
@@ -4273,7 +4369,9 @@ export class ProjectService extends EventEmitter {
     if (op.phase === 'selected') {
       advance({ phase: 'starting' });
       try {
-        await this.startStack(project, stack, { source: 'operator', release, infrastructure: 'reconcile' }, digest);
+        await this.startStack(project, stack, { source: 'operator', release, ...(plan.preservation
+          ? { infrastructure: 'preserve' as const, review: plan.preservation.forward }
+          : { infrastructure: 'reconcile' as const }) }, digest);
       } catch (error) {
         // Only a completed refusal before any migration or launch permits another
         // explicit submission. Lost replies must still go through confirmation.
@@ -4283,6 +4381,19 @@ export class ProjectService extends EventEmitter {
         }
         throw error;
       }
+    }
+    // Re-read the same infrastructure and installed owner even if the first
+    // confirmation was lost. A launch receipt cannot attest a later observation.
+    if (plan.preservation) {
+      const remoteSource = await this.preparedRemoteRelease(project, stack, release, selected.prepared);
+      const checked = await this.reviewStackStartIntent(project, stack, { release, infrastructure: 'preserve' }, { remoteSource });
+      const current = checked.targets[0]?.infrastructure;
+      if (checked.digest !== plan.preservation.forward || checked.targets.length !== 1 ||
+          remoteSource.admitted.ownerFingerprint !== plan.preservation.owner || current?.digest !== plan.preservation.infrastructure ||
+          !Array.isArray(current.checks) || current.checks.some(check => check.state !== 'pass') ||
+          provisionedInventory(current.containers) !== plan.preservation.inventory)
+        throw Error('The retained infrastructure or owner changed during launch confirmation');
+      currentDeployment(op.phase);
     }
     // Once submitted, a start is observed rather than reissued after a disconnect or controller restart.
     const info = await this.confirmRemoteRelease(scope, release, selected.manifestSha256);
@@ -4415,6 +4526,7 @@ export class ProjectService extends EventEmitter {
     releaseId: string,
     prepare = false,
     recovery?: DeploymentRecoveryInput,
+    infrastructure?: 'preserve',
   ): Promise<import('../shared/dto/project.js').ReleaseAdmission> {
     let preparedArtifactVolumes: import('../shared/dto/project.js').PreparedArtifactVolume[] | undefined;
     let declarationReason: string | undefined;
@@ -4422,6 +4534,12 @@ export class ProjectService extends EventEmitter {
     try {
       const placement = this.placement(projectName, stackName), selected = placement?.selected;
       const pending = placement?.selected && this.pendingReleaseDeployment(projectName, stackName, placement);
+      if (infrastructure !== undefined) {
+        replacing = true;
+        if (infrastructure !== 'preserve' || prepare || recovery || !selected ||
+            (releaseId === selected.release && pending?.review.release !== releaseId))
+          throw Error('Preservation requires a different prepared release and no post-write recovery');
+      }
       if (recovery !== undefined) {
         await validateDeploymentRecovery(recovery);
         if (prepare || !selected || (pending?.review.release !== releaseId && selected.release === releaseId))
@@ -4433,13 +4551,17 @@ export class ProjectService extends EventEmitter {
       if (replacing && placement && !(pending?.phase === 'starting' && releaseId === pending.review.release))
         await this.verifyPendingPlacementHistory({ project: projectName, stack: stackName }, placement);
       if (pending?.review.release === releaseId) {
+        if (infrastructure === 'preserve' && !pending.review.preservation)
+          throw Error('An existing full-stop operation cannot resume as a preserved deployment');
         return { ok: true, deployment: pending.review, deploymentPhase: pending.phase,
           because: 'Continue the recorded release deployment using its original confirmation.' };
       }
       if (selected && (selected.release !== releaseId || placement.registration !== this.registeredRemoteScope(projectName, stackName).fingerprint)) {
         replacing = true;
-        const { review } = await this.reviewReleaseDeployment(projectName, stackName, releaseId, recovery);
-        return { ok: true, deployment: review, because: 'The full stop, release selection and return source have been verified on the selected node.' };
+        const { review } = await this.reviewReleaseDeployment(projectName, stackName, releaseId, recovery, infrastructure);
+        return { ok: true, deployment: review, because: review.preservation
+          ? 'Applications will stop. Both releases were checked against the same retained containers. No migration or provisioning is authorized.'
+          : 'The full stop, release selection and return source have been verified on the selected node.' };
       }
       const bound = selected ? await this.preparedRemoteRelease(projectName, stackName, releaseId, selected.prepared) : undefined;
       const config = bound?.opened.config ?? await this.loadProjectConfig(projectName);
@@ -5280,8 +5402,8 @@ export class ProjectService extends EventEmitter {
     // Admission and installation use the same native resident/runtime proof.
     // A frozen application supplies its own SDK; a controller build is not its runtime.
     const { refuseReleaseOwners } = await import('../release/owner-admission.js');
-    const incompatible = stackConfig.type === 'local' ? null : refuseReleaseOwners(release.manifest, stackConfig, configuredApps,
-      await this.askReleaseOwners(stackConfig, configuredApps, release, source?.fingerprint));
+    const owners = stackConfig.type === 'local' ? null : await this.askReleaseOwners(stackConfig, configuredApps, release, source?.fingerprint);
+    const incompatible = owners && refuseReleaseOwners(release.manifest, stackConfig, configuredApps, owners);
     if (incompatible) {
       throw new Error(`Refusing release ${release.id} for ${projectName}/${stackName}: ${incompatible}.`);
     }
@@ -5311,7 +5433,8 @@ export class ProjectService extends EventEmitter {
       },
       purpose === 'check' ? 'Release would be admitted — asked, not deployed' : 'Release admitted',
     );
-    return remoteDefinitions ? { ...release, remoteDefinitions } : release;
+    const owner = owners?.length === 1 && owners[0]?.runtime;
+    return remoteDefinitions ? { ...release, remoteDefinitions, ...(owner && { ownerFingerprint: stackDefinitionFingerprint(owner) }) } : release;
   }
 
   /** Inspect exactly the nodes that will execute applications. Delivery repeats
@@ -6614,7 +6737,8 @@ export class ProjectService extends EventEmitter {
               appEnv,
               migrations: preservation ? [] : migrationRequests.filter(request => selectedNames.has(request.app)),
               stack: stackName,
-              gatewayNeedsHostTcp: needsHostGatewayRule(nodeInfra, declaredServices['gateway']),
+              gatewayNeedsHostTcp: !preservation && needsHostGatewayRule(nodeInfra, declaredServices['gateway']),
+              ...(preservation && release?.placement && release.ownerFingerprint && { preservedOwner: release.ownerFingerprint }),
               // Past the node's record of what each app runs: ship and restart all.
               ...(reinstall ? { force: true } : {}),
               // The node counts its own alarms and hands them to this project's

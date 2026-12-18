@@ -1,5 +1,7 @@
 import path from 'node:path';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
+import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
+import { readPreservationReview } from '../shared/release-reading.js';
 import { deploymentProgressKey } from '../shared/release-reading.js';
 /**
  * Ship and verify application artifacts on remote nodes. ExecutionService supplies
@@ -811,6 +813,8 @@ export class RemoteDeployer {
       stack?: string | undefined;
       /** Derived from the admitted gateway declaration. */
       gatewayNeedsHostTcp?: boolean;
+      /** Controller-pinned owner of an application-only replacement. */
+      preservedOwner?: string;
       /** Ship and restart every app past the node's record — `stack start --reinstall`. */
       force?: boolean | undefined;
       /** The project's alert sink, for the node's own alert engine — see `NodeConfigInput.alertSink`. */
@@ -822,6 +826,9 @@ export class RemoteDeployer {
       stackExecutionKey({ project, stack: options.stack });
     }
     const migrations = options?.migrations ?? [];
+    if (options?.preservedOwner !== undefined && (!/^[a-f0-9]{64}$/.test(options.preservedOwner) || targets.length !== 1 ||
+        !options.apps?.length || migrations.length || options.gatewayNeedsHostTcp || !artifacts.length || artifacts.some(a => !a.release)))
+      throw Error('A preserved deployment requires immutable applications, one owner and no infrastructure changes');
     validateMigrationOwners(migrations, options?.apps ?? []);
     targets = orderMigrationPlacements(migrations, targets.map(target => ({ target,
       apps: (options?.apps ?? []).filter(app => !target.apps || target.apps.includes(app.name)),
@@ -850,6 +857,8 @@ export class RemoteDeployer {
       if (assigned.some(artifact => artifact.release)) {
         const bundle = await this.inspectInstalledBundle(admin);
         assertResidentApplicationRuntime(bundle.applicationRuntime);
+        if (options?.preservedOwner && stackDefinitionFingerprint(bundle.applicationRuntime) !== options.preservedOwner)
+          throw Error('The execution owner changed before preserved application delivery');
         target = applicationTarget(admin, bundle);
         if (target[serviceAccount] && assigned.some(artifact => !artifact.release))
           throw Error('A dedicated service account requires a verified release for every assigned application');
@@ -914,7 +923,9 @@ export class RemoteDeployer {
           continue;
         }
         // Do not publish a new boot configuration until every candidate is installed and migrated.
-        const migrationFailed = await this.migrateNodeApps(target, project, landed, migrations.filter(request => landed.some(entry => entry.app === request.app)), artifacts, Object.fromEntries(options.apps.map(app => [app.name, { ...app.env, ...options.appEnv?.[app.name] }])));
+        const migrationFailed = options.preservedOwner ? new Map<string, string>() :
+          await this.migrateNodeApps(target, project, landed, migrations.filter(request => landed.some(entry => entry.app === request.app)), artifacts,
+            Object.fromEntries(options.apps.map(app => [app.name, { ...app.env, ...options.appEnv?.[app.name] }])));
         if (migrationFailed.size) {
           const causes = [...migrationFailed].map(([app, message]) => `${app}: ${message}`).join('; ');
           for (const result of results.filter(r => r.node === nodeKey && r.status === 'success')) {
@@ -924,7 +935,8 @@ export class RemoteDeployer {
           continue;
         }
         let registration: NodeRegistration;
-        try { registration = await this.registerNodeApps(target, project, options.apps, landed, options.appEnv, options.alertSink, options.stack, owners.get(target)); }
+        try { registration = await this.registerNodeApps(target, project, options.apps, landed, options.appEnv, options.alertSink, options.stack,
+          owners.get(target), !!options.preservedOwner); }
         catch (error) {
           for (const result of results.filter(r => r.node === nodeKey && r.status === 'success')) {
             result.status = error instanceof NodeRegistrationUnconfirmed ? 'unconfirmed' : 'failed';
@@ -943,6 +955,8 @@ export class RemoteDeployer {
         // app, and `omnitron status --json` answers about all of them.
         const expectedOwner = owners.get(target);
         const registeredStart = registration.startedFrom !== undefined && !!expectedOwner;
+        if (options.preservedOwner && !registeredStart)
+          throw new NodeRegistrationUnconfirmed('Preserved application launch has no registration receipt');
         const observed = registeredStart ? await this.deploymentInventory(target, project, expectedOwner) : null;
         const runningNow = registeredStart ? onlineNodeApps(observed) : await this.appsOnline(target, project);
 
@@ -953,6 +967,8 @@ export class RemoteDeployer {
           const result = results.find((r) => r.app === entry.app && r.node === nodeKey);
           if (!result) continue;
           const origin = artifacts.find(artifact => artifact.app === entry.app)?.release;
+          if (options.preservedOwner && !origin)
+            throw new NodeRegistrationUnconfirmed('Preserved application launch has no immutable origin');
           const existing = observed?.get(entry.app);
           if (registeredStart && origin) {
             const prior = registration.startedFrom ? registration.startedFrom.get(entry.app) : null;
@@ -962,7 +978,7 @@ export class RemoteDeployer {
               this.emitProgress(result.node, entry.app, 'success', 100, 'Stack start confirmed this running release generation');
               continue;
             }
-            if (action === 'unconfirmed') {
+            if (action === 'unconfirmed' || options.preservedOwner) {
               result.status = 'unconfirmed';
               result.error = 'The node acknowledged stack start. The running release generation could not be confirmed. Inspect stack status before retrying.';
               this.emitProgress(result.node, entry.app, result.status, 90, result.error);
@@ -1255,6 +1271,7 @@ export class RemoteDeployer {
     alertSink?: import('../config/types.js').IAlertSink | undefined,
     sourceStack?: string,
     expectedOwner?: ApplicationRuntime,
+    preserve = false,
   ): Promise<NodeRegistration> {
     if (landed.length === 0) {
       this.logger.warn({ host: target.host, project }, 'No artifact reached this node — nothing to register');
@@ -1310,14 +1327,31 @@ export class RemoteDeployer {
       if (/\bno .*found\b|\bfailed\b|\berror\b|not found|cannot/i.test(added)) {
         throw new Error('Node CLI refused project registration');
       }
+      if (preserve && (start.action !== 'start' || !expectedOwner || !prior || onlineNodeApps(prior).size))
+        throw Error('The retained application allocation is no longer stopped');
       if (start.action === 'start') {
+        // The controller's review covers the immutable source. Only the recipient can
+        // bind its generated application-only registration to the installed paths.
+        let review: string | undefined;
+        if (preserve) {
+          const command = ['omnitron', '--json', 'stack', 'start', shellEscape(project), shellEscape(NODE_STACK),
+            '--dry-run', '--infrastructure', 'preserve'].join(' ');
+          const response = JSON.parse(await this.sshExec(target, command, LONG_REQUEST_TIMEOUT));
+          const report = response?.data as import('../shared/dto/project.js').StackStartReview | undefined;
+          if (response?.ok !== true || !report?.digest || report.targets?.length !== 1 || report.targets[0]?.node !== 'local' ||
+              report.targets[0].applicationOnly !== true || !report.selection?.workingTree || report.selection.release ||
+              readPreservationReview(report, { project, stack: NODE_STACK, workingTree: true }).status !== 'verified')
+            throw Error('The receiver did not verify its generated application-only registration');
+          review = report.digest;
+          assertSameApplicationRuntime(expectedOwner!, (await this.inspectInstalledBundle(target)).applicationRuntime);
+        }
         activationSubmitted = true;
         let receipt: string;
         try {
-          receipt = await this.sshExec(target, nodeStackActivationCommand(dir, operation, project, NODE_STACK), LONG_REQUEST_TIMEOUT + 30_000);
+          receipt = await this.sshExec(target, nodeStackActivationCommand(dir, operation, project, NODE_STACK, false, review), LONG_REQUEST_TIMEOUT + 30_000);
         } catch {
           // This command only reads the first request's result on the same node.
-          receipt = await this.sshExec(target, nodeStackActivationCommand(dir, operation, project, NODE_STACK, true));
+          receipt = await this.sshExec(target, nodeStackActivationCommand(dir, operation, project, NODE_STACK, true, review));
         }
         const issue = nodeStackActivationIssue(receipt, operation, project, NODE_STACK, landed.map(entry => entry.app));
         if (issue) throw new NodeRegistrationUnconfirmed(issue);
@@ -2213,6 +2247,10 @@ export class RemoteDeployer {
     const os = await import('node:os');
     const stat = await fsp.stat(localDir).catch(() => null);
     if (!stat?.isDirectory()) throw new Error(`No such directory to serve: ${localDir}`);
+    if (link) {
+      if (remoteRoot !== GATEWAY_STATIC_ROOT) throw Error('A gateway selector requires the managed static root');
+      await this.reviewStaticSelector(target, link);
+    }
 
     const staging = await fsp.mkdtemp(path.join(os.tmpdir(), 'omnitron-static-'));
     const archive = path.join(staging, 'static.tar.gz');
@@ -2373,7 +2411,7 @@ export class RemoteDeployer {
       if (publicGateway) await this.sshExec(target, checkPublicGatewayTree(remoteRoot, remoteDir));
       // AFTER the carry-forward, because that reads the link to find the build
       // open tabs loaded — the one being replaced.
-      if (link) await this.pointStaticLinkAt(target, remoteRoot, link, digest);
+      if (link) await this.pointStaticLinkAt(target, link, digest);
       // Last, and only now: the unpack is what this records.
       if (!alreadyThere) await this.sshExec(target, `printf %s ${shellEscape(digest)} > ${shellEscape(marker)}`);
 
@@ -2387,36 +2425,21 @@ export class RemoteDeployer {
     }
   }
 
-  /**
-   * Point a stack's `current-<project>-<stack>` at the build just unpacked.
-   *
-   * This is the whole reason the gateway stops being recreated on a
-   * deployment: it mounts the static ROOT, whose path never changes, and
-   * serves `/var/www/portal/<link>`. nginx resolves `root` per request and
-   * this config sets no `open_file_cache`, so the swap is picked up with no
-   * reload and no restart. What it replaces cost **1 s of 000** on the
-   * gateway, measured on the release-4 deployment (81 s total).
-   *
-   * RELATIVE, so it resolves inside the container as well as on the host — the
-   * host path is not the container path.
-   *
-   * And swapped with `mv -T`, never `ln -sfn`: `-f` unlinks before it
-   * symlinks, and a request arriving in that window gets a 404 from a web root
-   * that does not exist. `rename(2)` has no window at all. The temporary name
-   * carries the digest so two deliveries racing on one node cannot collide on
-   * it.
-   */
-  private async pointStaticLinkAt(
-    target: DeployTarget,
-    root: string,
-    link: string,
-    digest: string,
-  ): Promise<void> {
-    const tmp = `${root}/${link}.${digest}.tmp`;
-    await this.sshExec(
-      target,
-      `ln -s ${shellEscape(digest)} ${shellEscape(tmp)} && mv -T ${shellEscape(tmp)} ${shellEscape(`${root}/${link}`)}`,
-    );
+  /** Recheck under the receiver's gateway lock before publishing. A generation
+   * selector is never replaced by a direct link, including during a rollback. */
+  async reviewStaticSelector(target: DeployTarget, link: string): Promise<void> {
+    await this.directSelector(target, link);
+  }
+
+  private async directSelector(target: DeployTarget, link: string, digest?: string) {
+    const command = ['omnitron', '--json', 'fleet', 'select-static', shellEscape(link), digest ? shellEscape(digest) : '--check'];
+    const result = JSON.parse(await this.sshExec(target, command.join(' ')));
+    if (result?.ok !== true || result.data?.link !== link || result.data.mode !== 'direct' || result.data.digest !== digest)
+      throw Error('The gateway did not confirm the direct selector. Inspect its active generation before continuing');
+  }
+
+  private async pointStaticLinkAt(target: DeployTarget, link: string, digest: string): Promise<void> {
+    await this.directSelector(target, link, digest);
     this.logger.info({ host: target.host, link, digest }, 'The gateway now serves this build through its link');
   }
 

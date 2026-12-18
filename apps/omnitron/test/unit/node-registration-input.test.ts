@@ -54,13 +54,15 @@ it('does not echo a candidate module exception containing credential data', asyn
   await expect(stat(join(request.directory, 'omnitron.config.mjs'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-async function activation(outcome: 'confirmed' | 'partial', reported = ['api', 'web'], failure?: Record<string, unknown>) {
+async function activation(outcome: 'confirmed' | 'partial', reported = ['api', 'web'], failure?: Record<string, unknown>, review?: string) {
   const request = await publication('export default { apps: [{ name: "api" }, { name: "web" }] };');
   execFileSync('/bin/sh', ['-c', request.command], { input: request.stdin });
   const calls = join(request.directory, 'calls');
   const expectedArgs = ['--json', 'stack', 'start', 'fixture', 'deployed'];
+  if (review) expectedArgs.push('--infrastructure', 'preserve', '--review', review);
   const apps = reported.map(name => ({ name: 'fixture/deployed/' + name, status: 'online' }));
-  const reply = failure ?? { ok: true, data: { project: 'fixture', stack: 'deployed', action: 'started', outcome, total: 2, online: outcome === 'partial' ? 1 : 2, apps } };
+  const reply = failure ?? { ok: true, data: { project: 'fixture', stack: 'deployed', action: 'started', outcome,
+    ...(review && { infrastructureMode: 'preserve' }), total: 2, online: outcome === 'partial' ? 1 : 2, apps } };
   const command = [
     '#!/usr/bin/env node',
     "const fs = require('node:fs');",
@@ -70,12 +72,26 @@ async function activation(outcome: 'confirmed' | 'partial', reported = ['api', '
     `process.exitCode = ${failure || outcome === 'partial' ? 1 : 0};`,
   ].join('\n');
   await writeFile(join(request.directory, 'omnitron'), command, { mode: 0o700 });
-  const run = (readOnly = false) => execFileSync('/bin/sh', [
-    '-c', nodeStackActivationCommand(request.directory, 'test', 'fixture', 'deployed', readOnly),
+  const run = (readOnly = false, selection = review) => execFileSync('/bin/sh', [
+    '-c', nodeStackActivationCommand(request.directory, 'test', 'fixture', 'deployed', readOnly, selection),
   ], { env: { ...process.env, PATH: request.directory + ':' + process.env['PATH'] }, encoding: 'utf8' });
   const issue = (raw: string) => nodeStackActivationIssue(raw, 'test', 'fixture', 'deployed', ['api', 'web']);
   return { directory: request.directory, calls, run, issue };
 }
+
+it('submits exactly the application-only review once and refuses a reply without preservation authority', async () => {
+  const hash = 'd'.repeat(64);
+  const a = await activation('confirmed', undefined, undefined, hash);
+  expect(a.issue(a.run())).toBeUndefined();
+  expect(a.issue(a.run(true))).toBeUndefined();
+  expect(a.issue(a.run(true, 'e'.repeat(64)))).toBeDefined();
+  expect(a.issue(a.run(false, 'e'.repeat(64)))).toBeDefined();
+  expect(await readFile(a.calls, 'utf8')).toBe('1');
+  const bad = await activation('confirmed', undefined, { ok: true, data: { project: 'fixture', stack: 'deployed', action: 'started',
+    outcome: 'confirmed', total: 2, online: 2, apps: ['api', 'web'].map(name => ({ name, status: 'online' })) } }, hash);
+  expect(bad.issue(bad.run())).toBeDefined();
+  expect(() => nodeStackActivationCommand('dir', 'run', 'fixture', 'deployed', false, 'bad')).toThrow(/review/);
+});
 
 it('recovers a lost stack reply without dispatching twice or accepting a superseded configuration', async () => {
   const a = await activation('confirmed');

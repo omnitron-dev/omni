@@ -15,7 +15,7 @@ it('confirms a named serving release through Netron without issuing another star
   expect(rpc.startStack).not.toHaveBeenCalled();
   expect(output.emitJson).toHaveBeenCalledWith({ status: 'running' });
 });
-const output = vi.hoisted(() => ({ emitJson: vi.fn(() => true), emitError: vi.fn(), emitInfo: vi.fn(), emitStep: vi.fn(), isJsonMode: () => true }));
+const output = vi.hoisted(() => ({ emitJson: vi.fn(() => true), emitError: vi.fn(), emitInfo: vi.fn(), emitSuccess: vi.fn(), emitStep: vi.fn(), isJsonMode: () => true }));
 vi.mock('../../src/daemon/daemon-client.js', async original => ({
   ...await original<typeof import('../../src/daemon/daemon-client.js')>(), createDaemonClient: () => client,
 }));
@@ -112,6 +112,38 @@ it('uses one reviewed deployment from the ordinary start command and dry run', a
   expect(rpc.startStack).not.toHaveBeenCalled();
   expect(rpc.reviewStackStart).not.toHaveBeenCalled();
   expect(output.emitError).not.toHaveBeenCalled();
+});
+
+it('prints the interruption and retains the reviewed owner through CLI confirmation', async () => {
+  const input = { project: 'sample', stack: 'prod', release: 'release-2', infrastructure: 'preserve' as const };
+  const digest = 'a'.repeat(64);
+  const plan = { ...input, digest, nodeId: 'receiver', rollback: { release: 'release-1' },
+    stop: { applications: ['api'], containers: [], retainedContainers: ['cache'], digest },
+    preservation: { mode: 'applications-only', continuity: 'interrupted', sourcePlacement: digest,
+      owner: digest, inventory: digest, infrastructure: digest, forward: 'b'.repeat(64), rollback: 'c'.repeat(64) } };
+  rpc.checkRelease.mockResolvedValue({ ok: true, deployment: plan });
+  await stackReleaseAdmissionCommand(input.project, input.stack, input.release, false, { infrastructure: input.infrastructure });
+  expect(rpc.checkRelease).toHaveBeenCalledWith({ ...input, prepare: false });
+  expect(output.emitJson).toHaveBeenCalledWith(expect.objectContaining({
+    deployment: plan, action: expect.stringContaining('--infrastructure preserve --wait-healthy 120'),
+  }));
+  output.emitJson.mockReturnValueOnce(false);
+  await stackReleaseAdmissionCommand(input.project, input.stack, input.release, false, { infrastructure: input.infrastructure });
+  expect(output.emitInfo).toHaveBeenCalledWith(expect.stringContaining('Applications will be interrupted. Retained containers · cache'));
+  const opts = { release: input.release, infrastructure: input.infrastructure, deploymentReview: digest };
+  rpc.deployReviewedRelease.mockResolvedValue({ status: 'running', infrastructureMode: 'preserve', apps: [{ name: 'api', status: 'online' }] });
+  await stackStartCommand(input.project, input.stack, opts);
+  expect(rpc.deployReviewedRelease).toHaveBeenCalledExactlyOnceWith({ ...input, review: digest });
+  expect(rpc.reviewStackStart).not.toHaveBeenCalled();
+  expect(rpc.startStack).not.toHaveBeenCalled();
+  expect(output.emitError).not.toHaveBeenCalled();
+  for (const mismatch of [{ preservation: undefined }, { digest: 'e'.repeat(64) }, { stop: { ...plan.stop, containers: ['cache'] } }]) {
+    rpc.checkRelease.mockResolvedValueOnce({ ok: true, deployment: { ...plan, ...mismatch } });
+    await stackStartCommand(input.project, input.stack, opts);
+    expect(process.exitCode).toBe(1);
+  }
+  expect(rpc.deployReviewedRelease).toHaveBeenCalledOnce();
+  expect(rpc.startStack).not.toHaveBeenCalled();
 });
 
 it('shows the refusal without a launch command or an implicit start request', async () => {

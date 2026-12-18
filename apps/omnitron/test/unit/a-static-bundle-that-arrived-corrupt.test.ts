@@ -61,6 +61,9 @@ function deployer(answers: (cmd: string) => string, uploadFile = vi.fn(async () 
     },
     sshExec: async (_t: unknown, cmd: string) => {
       asked.push(cmd);
+      if (cmd.startsWith('omnitron --json fleet select-static ')) return JSON.stringify({ ok: true, data: {
+        link: 'current-sample-test', mode: 'direct', digest: cmd.match(/[0-9a-f]{16}/)?.[0],
+      } });
       return answers(cmd);
     },
   });
@@ -101,6 +104,7 @@ describe('a bundle is unpacked only when it arrived whole', () => {
         },
         sshExec: async (_target: unknown, command: string) => {
           commands.push(command);
+          if (command.endsWith(' --check')) return JSON.stringify({ ok: true, data: { link: 'current-sample-test', mode: 'direct' } });
           if (command.startsWith('for c in ')) return '';
           return execSync('umask 077\n' + command.replaceAll(ROOT, destination), { encoding: 'utf8', stdio: 'pipe' });
         },
@@ -115,7 +119,7 @@ describe('a bundle is unpacked only when it arrived whole', () => {
       expect(transfers).toBe(1);
       chmodSync(join(web, 'assets', 'chunk.js'), 0o600);
       await expect(svc.uploadStaticBundle(TARGET, source, ROOT, 'current-sample-test')).rejects.toThrow(/Public gateway content/);
-      expect(commands.some(command => command.startsWith('ln -s '))).toBe(false);
+      expect(commands.some(command => command.includes('fleet select-static') && !command.endsWith(' --check'))).toBe(false);
     } finally {
       rmSync(staging, { recursive: true, force: true });
     }
@@ -215,11 +219,11 @@ describe('a bundle is unpacked only when it arrived whole', () => {
       // The digest is the directory's name, which the function itself chose.
       const digest = out.remoteDir.slice(ROOT.length + 1);
       expect(digest).toMatch(/^[0-9a-f]{16}$/);
-      const swap = asked.find((c) => c.startsWith('ln -s '));
+      const swap = asked.find(c => c.includes('fleet select-static') && !c.endsWith(' --check'));
       expect(swap, 'the link was never pointed — a rollback would serve the build before it').toBeDefined();
       expect(swap).toContain(digest);
-      expect(swap).toContain(`mv -T`);
-      expect(swap).toContain(`${ROOT}/${LINK}`);
+      expect(swap).toContain(LINK);
+      expect(asked[0]).toContain('--check');
     });
 
     it('carries the serving build forward, so tabs on the other one keep working', async () => {
@@ -237,7 +241,7 @@ describe('a bundle is unpacked only when it arrived whole', () => {
     it('and without a link asks for no link — a node that gets no root is unchanged', async () => {
       const { svc, asked } = deployer(alreadyThere);
       await svc.uploadStaticBundle(TARGET, dirToServe(), ROOT);
-      expect(asked.some((c) => c.startsWith('ln -s '))).toBe(false);
+      expect(asked.some((c) => c.includes('fleet select-static'))).toBe(false);
     });
   });
 

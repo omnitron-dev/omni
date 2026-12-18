@@ -102,6 +102,22 @@ describe('verified application execution authority', () => {
     expect(service.sshExec).not.toHaveBeenCalled();
     expect(service.sshExecData).not.toHaveBeenCalled();
   });
+  it('admits no new owner, firewall work or fallback restart during a preserved replacement', async () => {
+    const service = splitAccountFixture(true);
+    const preservedOwner = createHash('sha256').update(JSON.stringify(bundle.applicationRuntime)).digest('hex');
+    const opts = { stack: 'test', apps: [{ name: artifact.app, script: launch.file }], preservedOwner };
+    await expect(service.deployToStack([recipient], [artifact], 'fixture', { ...opts, gatewayNeedsHostTcp: true })).rejects.toThrow(/infrastructure changes/);
+    await expect(service.deployToStack([recipient], [artifact], 'fixture', { ...opts, preservedOwner: '0'.repeat(64) })).rejects.toThrow(/owner changed/);
+    expect(service.sshExec).not.toHaveBeenCalled();
+    const old = { name: 'fixture/deployed/worker', status: 'online', generation: 'original' };
+    const inventory = new Map([['worker', old]]);
+    service.deploymentInventory = vi.fn(async () => inventory);
+    service.registerNodeApps.mockResolvedValue({ changed: true, startedFrom: inventory });
+    const [result] = await service.deployToStack([recipient], [artifact], 'fixture', opts);
+    expect(result.status).toBe('unconfirmed');
+    expect(service.openGatewayPath).not.toHaveBeenCalled();
+    expect(service.signalRemoteDaemon).not.toHaveBeenCalled();
+  });
   it('leaves the host firewall alone for a socket gateway', async () => {
     const service = splitAccountFixture(true);
     const [result] = await service.deployToStack([login], [artifact], 'fixture', {

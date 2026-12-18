@@ -39,6 +39,18 @@ import type {
   IStackMaintenance,
 } from '../shared/dto/project.js';
 
+function deploymentOptions(data: CheckReleaseRequest | ReviewedReleaseRequest):
+  [recovery?: CheckReleaseRequest['recovery'], infrastructure?: 'preserve'] {
+  if (data.infrastructure === 'preserve') return [undefined, data.infrastructure];
+  return data.recovery === undefined ? [] : [data.recovery];
+}
+
+function checkPreservation(data: CheckReleaseRequest | ReviewedReleaseRequest) {
+  if (data.infrastructure === undefined) return;
+  if (data.infrastructure !== 'preserve' || data.recovery !== undefined || ('prepare' in data && data.prepare !== undefined && data.prepare !== false))
+    throw Errors.badRequest('Preservation requires an immutable replacement without preparation or post-write recovery');
+}
+
 function checkRecoveryOptions(data: RuntimeStackScope & { recovery?: unknown; prepare?: boolean }, allowed?: string[]) {
   if (data.recovery === undefined) return;
   if (!allowed) throw Errors.badRequest('Use recovery only for a reviewed remote release deployment');
@@ -526,10 +538,11 @@ export class ProjectRpcService {
   /** Operators can verify a release against the same artifact checks used by deployment. */
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async checkRelease(data: CheckReleaseRequest): Promise<import('../shared/dto/project.js').ReleaseAdmission> {
+    checkPreservation(data);
     checkRecoveryOptions(data, ['prepare']);
     data = await this.projectService.resolveProjectStack(data, { readOnly: data.prepare !== true });
     return this.projectService.checkRelease(data.project, data.stack, data.release, data.prepare === true,
-      ...(data.recovery === undefined ? [] as const : [data.recovery] as const));
+      ...deploymentOptions(data));
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
@@ -557,10 +570,11 @@ export class ProjectRpcService {
 
   @Public({ auth: { roles: ADMIN_ROLES } })
   async deployReviewedRelease(data: ReviewedReleaseRequest): Promise<IStackInfo> {
+    checkPreservation(data);
     checkRecoveryOptions(data, ['review']);
     const scope = await this.projectService.resolveProjectStack(data);
     const info = await this.projectService.deployReviewedRelease(scope.project, scope.stack, data.release, data.review,
-      ...(data.recovery === undefined ? [] as const : [data.recovery] as const));
+      ...deploymentOptions(data));
     return { ...publicStack(info), name: data.stack, runtimeScope: { project: scope.project, stack: scope.stack } };
   }
 

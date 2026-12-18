@@ -56,12 +56,19 @@ export class StackTargets {
       return { ...state, revision: state.revision + 1, nodes: merge(state.nodes, targets) };
     });
   }
-  /** Store placement and its generation together with the old recipient's cleared obligations. */
+  /** A retained allocation keeps its one live obligation across the selection CAS. */
   select(scope: StackExecutionScope, expectedRevision: number, placement: RemotePlacement, recheck: () => void): void {
     validateRemotePlacement(placement, scope);
     this.store.kvUpdateSync<TargetState>(this.key(scope), current => {
       const state = read(current, scope);
-      if (state.nodes.length || state.revision !== expectedRevision || state.revision === Number.MAX_SAFE_INTEGER ||
+      const prior = state.placement, kept = placement.receipt.preservation, node = state.nodes[0];
+      const baseline = placement.receipt.migrationBaseline;
+      const validTargets = kept ? state.nodes.length === 1 && node?.applications && node.nodeId === placement.from.nodeId &&
+        node.host === placement.from.host && node.port === placement.from.port && prior?.receipt.digest === kept.sourcePlacement &&
+        prior.registration === placement.registration && prior.selected?.nodeId === node.nodeId && prior.selected.pin === placement.from.pin &&
+        prior.selected.host === node.host && prior.selected.port === node.port && baseline && 'release' in baseline &&
+        baseline.release === prior.selected.release && baseline.manifestSha256 === prior.selected.manifestSha256 : !state.nodes.length;
+      if (!validTargets || state.revision !== expectedRevision || state.revision === Number.MAX_SAFE_INTEGER ||
           placement.receipt.generation !== expectedRevision + 1) throw Error('Stack target generation or outstanding deployment obligations changed');
       recheck();
       // Earlier writers reject v2 before deployment or stop; they cannot discard this binding in a v1 update.

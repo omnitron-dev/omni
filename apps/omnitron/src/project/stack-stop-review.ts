@@ -1,6 +1,6 @@
 import type { StackStopReview } from '../shared/dto/project.js';
 import type { StackExecutionScope } from '../shared/dto/stack-execution.js';
-import { stackDefinitionFingerprint, type NodeStackStopInventory } from './node-stack-stop.js';
+import { provisionedInventory, stackDefinitionFingerprint, type NodeStackStopInventory } from './node-stack-stop.js';
 
 export type StopReviewTarget = { node: string; inventory: NodeStackStopInventory } | { node: string; reason: string };
 
@@ -16,7 +16,8 @@ export function stackStopReview(scope: StackExecutionScope, targets: StopReviewT
       audience ? [audience.clusterId, audience.nodeId] : null,
       execution ? [execution.project, execution.stack, execution.phase, execution.revision, execution.apps.map(a => [a.name, a.generation])] : null,
       containers.map(c => [c.id, c.name])]);
-    return { node, ...(/^[a-f0-9]{64}$/.test(inventory.definition) && { definitionSha256: inventory.definition }),
+    const retained = keepInfrastructure && provisionedInventory(containers);
+    return { node, ...(retained && { inventorySha256: retained }), ...(/^[a-f0-9]{64}$/.test(inventory.definition) && { definitionSha256: inventory.definition }),
       ...(execution && { runtime: { project: execution.project, stack: execution.stack,
         ...(Number.isSafeInteger(execution.revision) && execution.revision >= 0 && { revision: execution.revision }),
         ...(['running', 'stopping', 'stopped', 'starting'].includes(execution.phase) && { phase: execution.phase }) } }),

@@ -1,28 +1,13 @@
-/**
- * Pointing the gateway at a new build without giving it a new container.
- *
- * The deployment used to change the static volume's SOURCE, which is the only
- * field of the gateway's spec that moves between releases, so the container
- * was recreated — **1 s of 000** inside release 4's 81 s deployment, measured
- * by the outage watcher at 2026-09-30 20:43:04. The maintenance lock cannot
- * cover that second: the container that would serve the lock's page is the one
- * being replaced.
- *
- * The mount is the static ROOT now, and what moves is
- * `current-<project>-<stack>` inside it. These cases run the real shell the
- * deployment sends, on a real directory, because a symlink swap is one of
- * those things whose failure modes are all in the syscall and none in the
- * prose.
- */
-
+/** Exercise the actual receiver lock and filesystem on both macOS and Linux. */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import { RemoteDeployer } from '../../src/services/remote-deployer.service.js';
+import { selectDirectGatewayBuild } from '../../src/infrastructure/gateway-static-selector.js';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { carryForwardScript, gatewayStaticLinkName, GATEWAY_MOUNTS_COMMAND, readGatewayMounts } from '../../src/services/static-carry-forward.js';
 
 const roots: string[] = [];
@@ -48,90 +33,55 @@ function build(r: string, n: number, assets: string[] = ['app.js']): string {
 
 const run = (script: string) => execFileSync('bash', ['-c', script], { encoding: 'utf8' }).trim();
 
-/**
- * The same, with GNU coreutils in front — the node is Ubuntu and its `mv` IS
- * GNU, so this runs what the node runs.
- *
- * `mv -T` is a coreutils option and BSD `mv` has no equivalent: over a symlink
- * that points AT A DIRECTORY, BSD follows it and moves the source INSIDE,
- * which is the exact accident `-T` exists to prevent. That difference is
- * silent, and it is the second of its kind in this change — `sed -i` takes an
- * argument on a mac and none in the gateway's alpine. Production is Linux;
- * the court says so rather than testing a shape it cannot run.
- */
 const GNU = ['/opt/homebrew/opt/coreutils/libexec/gnubin', '/usr/local/opt/coreutils/libexec/gnubin'].find((d) =>
   existsSync(join(d, 'mv')),
 );
-const runGnu = (script: string) =>
-  execFileSync('bash', ['-c', script], {
-    encoding: 'utf8',
-    env: GNU ? { ...process.env, PATH: `${GNU}:${process.env['PATH'] ?? ''}` } : process.env,
-  }).trim();
-const onGnu = GNU || /GNU coreutils/.test(String(execFileSync('bash', ['-c', 'mv --version 2>&1 | head -1'], { encoding: 'utf8' })));
 
-/** The command the deployment actually sends, captured from the real method. */
-function swapCommand(r: string, link: string, digest: string): string {
-  let sent = '';
-  const deployer = Object.create(RemoteDeployer.prototype) as Record<string, unknown>;
-  Object.assign(deployer, {
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-    sshExec: async (_t: unknown, cmd: string) => {
-      sent = cmd;
-      return '';
-    },
+describe('direct publication through the installed gateway command', () => {
+  const link = gatewayStaticLinkName('sample', 'test');
+
+  it('publishes relatively and swaps atomically without leaving temporaries', async () => {
+    const r = root();
+    for (const n of [1, 2]) {
+      build(r, n);
+      await selectDirectGatewayBuild(r, link, hex(n));
+      expect(lstatSync(join(r, link)).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(join(r, link))).toBe(hex(n));
+      expect(existsSync(join(r, link, 'index.html'))).toBe(true);
+    }
+    expect(readdirSync(r).filter(n => n.startsWith('.'))).toEqual(['.gateway-locks']);
   });
 
-  (deployer as any).pointStaticLinkAt({ host: 'node' }, r, link, digest);
-  return sent;
-}
-
-describe.skipIf(!onGnu)('the swap the deployment sends', () => {
-  const LINK = gatewayStaticLinkName('sample', 'test');
-
-  it('points the link at the build, relatively', () => {
-    const r = root();
-    build(r, 1);
-
-    runGnu(swapCommand(r, LINK, hex(1)));
-
-    const link = join(r, LINK);
-    expect(lstatSync(link).isSymbolicLink()).toBe(true);
-    // RELATIVE: the link is resolved inside the container as well as on the
-    // host, and the host path is not the container path.
-    expect(readlinkSync(link)).toBe(hex(1));
-    expect(existsSync(join(link, 'index.html'))).toBe(true);
-  });
-
-  it('replaces a link that is already there, and leaves no temporary behind', () => {
-    const r = root();
+  it('refuses both a partial adoption and a direct write queued before adoption', async () => {
+    const r = root(), live = 'live-sample-test';
     build(r, 1);
     build(r, 2);
-
-    runGnu(swapCommand(r, LINK, hex(1)));
-    runGnu(swapCommand(r, LINK, hex(2)));
-
-    expect(readlinkSync(join(r, LINK))).toBe(hex(2));
-    expect(readdirSync(r).filter((n) => n.includes('.tmp')), 'a temporary name was left in the web root').toEqual([]);
+    await selectDirectGatewayBuild(r, link, hex(1));
+    await expect(selectDirectGatewayBuild(r, link)).resolves.toMatchObject({ mode: 'direct' });
+    let pending!: Promise<unknown>;
+    await withKernelFileLock(join(r, '.gateway-locks', live + '.lock'), async () => {
+      pending = selectDirectGatewayBuild(r, link, hex(2));
+      symlinkSync('routes-sample-test/accepted', join(r, live));
+    });
+    await expect(pending).rejects.toThrow(/handoff/);
+    expect(readlinkSync(join(r, link))).toBe(hex(1));
+    unlinkSync(join(r, link));
+    symlinkSync(live + '/portal', join(r, link));
+    await expect(selectDirectGatewayBuild(r, link)).rejects.toThrow(/handoff/);
+    await expect(selectDirectGatewayBuild(r, link, hex(2))).rejects.toThrow(/handoff/);
+    expect(readlinkSync(join(r, link))).toBe(live + '/portal');
   });
 
-  it('uses rename, never an unlink-then-symlink', () => {
-    const cmd = swapCommand(root(), LINK, hex(1));
-
-    // `ln -sfn` removes the old name before it makes the new one, and a
-    // request arriving in that window is served from a web root that does not
-    // exist. `mv -T` on a symlink is `rename(2)`: there is no window.
-    expect(cmd).toContain('mv -T');
-    expect(cmd, 'the unlink-then-symlink form is back').not.toMatch(/ln\s+-s[a-z]*f/);
-  });
-
-  it('gives the temporary a name two deployments cannot collide on', () => {
+  it('refuses a foreign target, a symlinked build or a missing directory', async () => {
     const r = root();
-    const a = swapCommand(r, LINK, hex(1));
-    const b = swapCommand(r, LINK, hex(2));
-
-    const tmpOf = (cmd: string) => /(\S*\.tmp)/.exec(cmd)?.[1];
-    expect(tmpOf(a)).toBeDefined();
-    expect(tmpOf(a)).not.toBe(tmpOf(b));
+    build(r, 1);
+    symlinkSync(hex(1), join(r, hex(2)));
+    await expect(selectDirectGatewayBuild(r, link, hex(2))).rejects.toThrow(/Unsafe/);
+    await expect(selectDirectGatewayBuild(r, link, hex(3))).rejects.toThrow();
+    await expect(selectDirectGatewayBuild(r, '../current-sample-test', hex(1))).rejects.toThrow();
+    symlinkSync('../unexpected', join(r, link));
+    await expect(selectDirectGatewayBuild(r, link, hex(1))).rejects.toThrow();
+    expect(readlinkSync(join(r, link))).toBe('../unexpected');
   });
 });
 
@@ -182,12 +132,12 @@ fi
       env: { ...process.env, PATH: [dir, GNU, process.env['PATH']].filter(Boolean).join(':') },
     });
 
-  it('answers with each gateway’s own link target, not the mount they share', () => {
+  it('answers with each gateway’s own link target, not the mount they share', async () => {
     const r = root();
     build(r, 1);
     build(r, 2);
-    runGnu(swapCommand(r, gatewayStaticLinkName('sample', 'test'), hex(1)));
-    runGnu(swapCommand(r, gatewayStaticLinkName('sample', 'prod'), hex(2)));
+    await selectDirectGatewayBuild(r, gatewayStaticLinkName('sample', 'test'), hex(1));
+    await selectDirectGatewayBuild(r, gatewayStaticLinkName('sample', 'prod'), hex(2));
 
     const docker = fakeDocker([
       { id: 'c1', running: true, src: r, project: 'sample', stack: 'test' },
@@ -291,27 +241,41 @@ describe('the carry-forward and the prune, once the answer is a link target', ()
     expect(existsSync(prodBuild), 'the other stack’s build was removed by this stack’s deployment').toBe(true);
   });
 
-  it('leaves the other stack’s link alone', () => {
+  it('protects both serving and return routes from the existing cleanup job', () => {
+    const r = root();
+    for (const n of [1, 2, 3, 4]) build(r, n);
+    const routes = join(r, 'routes-sample-test');
+    for (const n of [1, 2]) {
+      const slot = join(routes, 'generation-' + n);
+      mkdirSync(slot, { recursive: true });
+      symlinkSync('../../' + hex(n), join(slot, 'portal'));
+    }
+    for (let n = 1; n <= 4; n++) utimesSync(join(r, hex(n)), n, n);
+    run(carryForwardScript({ root: r, fresh: join(r, hex(4)), serving: [], mounted: [], keep: 1 }));
+    expect([1, 2, 3, 4].map(n => existsSync(join(r, hex(n))))).toEqual([true, true, false, true]);
+  });
+
+  it('leaves the other stack’s link alone', async () => {
     const r = root();
     build(r, 1);
     build(r, 2);
     const testLink = gatewayStaticLinkName('sample', 'test');
     const prodLink = gatewayStaticLinkName('sample', 'prod');
 
-    runGnu(swapCommand(r, testLink, hex(1)));
-    runGnu(swapCommand(r, prodLink, hex(2)));
+    await selectDirectGatewayBuild(r, testLink, hex(1));
+    await selectDirectGatewayBuild(r, prodLink, hex(2));
     // The deployment of `test` moves only its own name.
-    runGnu(swapCommand(r, testLink, hex(2)));
+    await selectDirectGatewayBuild(r, testLink, hex(2));
 
     expect(readlinkSync(join(r, prodLink))).toBe(hex(2));
     expect(readlinkSync(join(r, testLink))).toBe(hex(2));
   });
 
-  it('never prunes a link — only build directories', () => {
+  it('never prunes a link — only build directories', async () => {
     const r = root();
     for (let n = 1; n <= 8; n++) build(r, n);
     const fresh = build(r, 9);
-    runGnu(swapCommand(r, gatewayStaticLinkName('sample', 'test'), hex(9)));
+    await selectDirectGatewayBuild(r, gatewayStaticLinkName('sample', 'test'), hex(9));
 
     run(carryForwardScript({ root: r, fresh, serving: [], mounted: [], keep: 1 }));
 

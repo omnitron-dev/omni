@@ -79,7 +79,11 @@ export function restoreNodeConfigCommand(directory: string, operation: string): 
 }
 
 /** A lost SSH reply can be recovered from the command that actually ran on the node. */
-export function nodeStackActivationCommand(directory: string, operation: string, project: string, stack: string, readOnly = false): string {
+export function nodeStackActivationCommand(directory: string, operation: string, project: string, stack: string, readOnly = false,
+  preservationReview?: string): string {
+  if (preservationReview !== undefined && !/^[a-f0-9]{64}$/.test(preservationReview)) throw Error('Invalid application-only start review');
+  const args = ['--json', 'stack', 'start', project, stack];
+  if (preservationReview) args.push('--infrastructure', 'preserve', '--review', preservationReview);
   return remoteNode(`import fs from 'node:fs'; import path from 'node:path';
     import { createHash } from 'node:crypto'; import { spawnSync } from 'node:child_process';
     const directory=${JSON.stringify(directory)}, operation=${JSON.stringify(operation)};
@@ -87,6 +91,7 @@ export function nodeStackActivationCommand(directory: string, operation: string,
     const snapshot=path.join(directory,'.registration-'+operation);
     const resultFile=path.join(snapshot,'start-result.json');
     const requested=path.join(snapshot,'start-requested');
+    const claim=${JSON.stringify(preservationReview ? operation + ':preserve:' + preservationReview : operation)};
     const expected=JSON.parse(fs.readFileSync(path.join(snapshot,'activation.json'),'utf8'));
     const sameConfig=()=>fs.existsSync(path.join(directory,'omnitron.config.mjs')) &&
       expected.hash===createHash('sha256').update(fs.readFileSync(path.join(directory,'omnitron.config.mjs'))).digest('hex');
@@ -107,7 +112,8 @@ export function nodeStackActivationCommand(directory: string, operation: string,
         return unconfirmed(scoped && reasons.includes(report.reason) ? report.reason : 'cli-error');
       }
       const data = reply?.data;
-      if (reply?.ok !== true || data?.action !== 'started' || data.project !== project || data.stack !== stack) {
+      if (reply?.ok !== true || data?.action !== 'started' || data.project !== project || data.stack !== stack ||
+          (${!!preservationReview} && data.infrastructureMode !== 'preserve')) {
         return unconfirmed('invalid-reply');
       }
       if (['partial','failed'].includes(data.outcome)) {
@@ -131,14 +137,15 @@ export function nodeStackActivationCommand(directory: string, operation: string,
     if (sameConfig()) {
       if (!${readOnly} && !fs.existsSync(resultFile)) {
         let claimed=false;
-        try {writeNew(requested,operation);syncDirectory();claimed=true}
+        try {writeNew(requested,claim);syncDirectory();claimed=true}
         catch(error){if(error.code!=='EEXIST')throw error}
         if(claimed){
-          const child=spawnSync('omnitron',['--json','stack','start',project,stack],{encoding:'utf8',maxBuffer:16*1024*1024,stdio:['ignore','pipe','pipe']});
+          const child=spawnSync('omnitron',${JSON.stringify(args)},{encoding:'utf8',maxBuffer:16*1024*1024,stdio:['ignore','pipe','pipe']});
           writeNew(resultFile+'.part',JSON.stringify(startResult(child)));fs.renameSync(resultFile+'.part',resultFile);syncDirectory();
         }
       }
-      if(!sameConfig()) result=unconfirmed('configuration-changed');
+      if(!sameConfig() || (fs.existsSync(requested) && fs.readFileSync(requested,'utf8')!==claim) ||
+        (fs.existsSync(resultFile) && !fs.existsSync(requested))) result=unconfirmed('configuration-changed');
       else if(fs.existsSync(resultFile)) result=JSON.parse(fs.readFileSync(resultFile,'utf8'));
       else result=unconfirmed(fs.existsSync(requested)?'result-pending':'not-requested');
     }

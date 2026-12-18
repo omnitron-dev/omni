@@ -110,6 +110,8 @@ export function carryForwardScript(options: {
     '  [ "$n" -le "$KEEP" ] && continue',
     '  held=0',
     `  for K in ${keepList}; do [ "$D" = "$K" ] && held=1; done`,
+    // Every staged and return generation stays pinned, including one outside the current mount.
+    '  for K in "$ROOT"/routes-*/*/portal; do [ -L "$K" ] && [ "$K" -ef "$D" ] && held=1; done',
     '  [ "$held" = 1 ] && continue',
     dryRun
       ? '  echo "would remove $D"; pruned=$((pruned + 1))'

@@ -327,7 +327,8 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     // be recreated to pick the files up — and before the applications'
     // containers are resolved, because they may mount those copies too.
     const configRoots = preserving ? await this.checkStackConfigs(data) : await this.writeStackConfigs(data.configFiles, data.project, data.stack);
-    const staticRoots = preserving ? await this.checkStackStatics(data) : await this.acceptStaticRoots(data.staticRoots);
+    const staticBinding = preserving ? await this.checkStackStatics(data) : undefined;
+    const staticRoots = staticBinding?.roots ?? await this.acceptStaticRoots(data.staticRoots);
     const staticLinkRoots = preserving ? new Map([...staticRoots].map(([name]) => [name, `/opt/omnitron/stack-static/${name}`])) : await this.acceptStaticRoots(data.staticLinkRoots);
 
     // Resolve the entire declaration once, after binding this node's files.
@@ -341,12 +342,13 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     });
 
     if (preserving) {
-      const { selectBareMetal } = await import('../infrastructure/bare-metal-plan.js');
-      if (Object.entries(declared).some(([name, requirement]) => selectBareMetal(name, requirement, data.overrides?.[name])))
-        throw Error('This host service has no verifiable preservation identity');
+      const { inspectPreservedHosts } = await import('../infrastructure/host-preservation.js');
+      const hostServices = await inspectPreservedHosts(declared, data.overrides);
       const scope = { project: data.project!, stack: data.stack! };
       const native = await reviewExistingContainers([...definition.containers], undefined, scope);
-      const preservation = { ...native, digest: native.digest && stackDefinitionFingerprint([native.digest, data.configFiles ?? {}, data.staticDigests ?? {}]) };
+      const preservation = { ...native, ...(hostServices.length && { hostServices }),
+        digest: native.digest && stackDefinitionFingerprint([native.digest, data.configFiles ?? {},
+          data.staticDigests ?? {}, ...(staticBinding?.route ? [staticBinding.route] : []), ...(hostServices.length ? [hostServices] : [])]) };
       if (!reviewOnly) {
         if (!preservation.digest || preservation.digest !== data.review) throw Error('Native infrastructure changed since review');
         if (!this.hostedStacks) throw Error('This recipient cannot retain stack infrastructure authority');
@@ -488,11 +490,12 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     return roots;
   }
 
-  private async checkStackStatics(data: StackInfrastructureInput): Promise<Map<string, string>> {
+  private async checkStackStatics(data: StackInfrastructureInput) {
     const { releaseTreeDigest } = await import('../release/runtime-provenance.js');
     const { GATEWAY_STATIC_ROOT, gatewayStaticLinkName } = await import('./static-carry-forward.js');
     const io = await import('node:fs/promises');
     const roots = new Map<string, string>();
+    let route: string | undefined;
     for (const [service, digest] of Object.entries(data.staticDigests ?? {})) {
       if (service !== 'gateway' || !/^[a-f0-9]{64}$/.test(digest)) throw Error('Unsupported static preservation binding');
       const parent = GATEWAY_STATIC_ROOT;
@@ -502,9 +505,11 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
       // Every entry must share the expected owner and satisfy the normal integrity checks.
       const publisher = (await io.lstat(root)).uid === 0 ? 'administrator' : 'service';
       if (await releaseTreeDigest(root, true, false, [], undefined, publisher) !== digest) throw Error('Existing static content differs; reconcile separately');
+      const { GatewayHandoff } = await import('../infrastructure/gateway-handoff.js');
+      route = await new GatewayHandoff(parent, { project: data.project!, stack: data.stack! }).preservationId(root, digest);
       roots.set(service, root);
     }
-    return roots;
+    return { roots, route };
   }
 
   private async writeStackConfigs(

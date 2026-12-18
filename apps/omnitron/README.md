@@ -813,6 +813,16 @@ New placement receipts retain the migration baseline. For an older selection awa
 
 To reuse the same prepared release after an interrupted launch, complete a new full stop and review the release again. The controller checks the stop on the selected recipient, its empty container inventory and its execution revision. After a move, the donor and receiver each have their own revision counter. The controller's placement journal orders the first full stop on the receiver.
 
+For a prepared replacement on the same node, review the application restart and retained resources together.
+
+```sh
+omnitron stack check-release acme prod <release-id> --infrastructure preserve
+```
+
+The review names the applications that will stop and the containers that will stay up. **Application traffic is interrupted.** The returned command binds the deployment digest and `--infrastructure preserve` to the same release. It requires an identical owner, container inventory, host service invocations and gateway selection in both directions. Changed static files, missing service receipts and migrations block this path. The receiver verifies the installed application configuration before starting it. If a reply is lost, repeat the exact reviewed command to observe the existing operation. A changed generation requires a new review.
+
+A gateway managed by a live route selector cannot be repointed by an ordinary static deployment. Direct publication checks the installed selector helper before stopping the stack and again under the gateway lock. Retained route generations keep their portal builds through cleanup.
+
 Runtime-only recovery uses `--infrastructure preserve`. Review the intended release and current resources before stopping applications:
 
 ```sh

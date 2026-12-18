@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import 'reflect-metadata';
 import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { validateAccessRequirements } from '@omnitron-dev/titan/netron/auth';
-import { reviewHostBindings } from '../../src/infrastructure/host-binding-review.js';
+import { HOST_BINDING_PROFILES, reviewHostBindings } from '../../src/infrastructure/host-binding-review.js';
+import { inspectPreservedHosts } from '../../src/infrastructure/host-preservation.js';
+import { withMarker } from '../../src/infrastructure/bare-metal-plan.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import type { IServiceOverride, IServiceRequirement } from '../../src/infrastructure/types.js';
 import { ProjectService } from '../../src/services/project.service.js';
@@ -23,6 +25,69 @@ for (const [name, unit, user, config, fields] of [
   overrides[name] = { networkMode: 'mainnet', provisioning: 'bareMetal',
     secrets: Object.fromEntries([...fields.matchAll(/\$\{secret:(\w+)\}/g)].map(m => [m[1]!, { secret: 'fixture.private.' + name + '.' + m[1] }])) };
 }
+
+describe('passive verification of installed host profiles', () => {
+  const resolved: Record<string, IServiceOverride> = Object.fromEntries(Object.entries(overrides).map(([name, setting]) =>
+    [name, { ...setting, secrets: Object.fromEntries(Object.keys(setting.secrets!).map(key => [key, 'private-value'])) }]));
+  function fixture() {
+    const state = vi.fn(async (unit: string) => {
+      const binding = Object.values(HOST_BINDING_PROFILES).find(b => b.unit + '.service' === unit)!;
+      return ['LoadState=loaded', 'UnitFileState=enabled', 'ActiveState=active', 'SubState=running', 'Job=', 'NeedDaemonReload=no',
+        'DropInPaths=', 'FragmentPath=/etc/systemd/system/' + unit, 'User=' + binding.user, 'MainPID=123',
+        'InvocationID=' + '1'.repeat(32)].join('\n');
+    });
+    return { state, proof: vi.fn(async () => ({ state: 'verified-private' as const, receipt: 'f'.repeat(64) })),
+      readUnit: vi.fn(async (file: string) => {
+        const profile = Object.values(HOST_BINDING_PROFILES).find(b => file.endsWith('/' + b.unit + '.service'))!;
+        return withMarker('[Service]\nUser=' + profile.user + '\nExecStart=/usr/bin/fixture-service\n');
+      }), directory: vi.fn(async () => ['3', '400']) };
+  }
+  it('binds only fixed native units and the actual invocation to the public digest', async () => {
+    const host = fixture();
+    const proof = await inspectPreservedHosts(services, resolved, host);
+    expect(proof.map(p => p.name)).toEqual(Object.keys(services));
+    expect(proof.every(p => /^[a-f0-9]{64}$/.test(p.fingerprint))).toBe(true);
+    expect(JSON.stringify(proof)).not.toMatch(/private-value|fff{12}|\/etc|InvocationID/);
+    expect(host.state).toHaveBeenCalledTimes(6);
+    const changed = fixture();
+    changed.directory.mockResolvedValue(['3', '401']);
+    const next = await inspectPreservedHosts(services, resolved, changed);
+    expect(next[0]).not.toEqual(proof[0]);
+    expect(next[2]).toEqual(proof[2]);
+    await expect(inspectPreservedHosts(services, resolved, fixture())).resolves.toEqual(proof);
+  });
+
+  it.each(['Job=52', 'ActiveState=activating', 'NeedDaemonReload=yes', 'DropInPaths=/etc/other', 'User=root',
+    'FragmentPath=/tmp/other', 'InvocationID=', 'MainPID=0', 'UnitFileState=disabled'])('blocks %s', async row => {
+    const host = fixture(), prior = host.state.getMockImplementation()!;
+    host.state.mockImplementation(async unit => (await prior(unit)).replace(new RegExp('^' + row.split('=')[0] + '=.*$', 'm'), row));
+    await expect(inspectPreservedHosts(services, resolved, host)).rejects.toThrow(/changing/);
+  });
+
+  it('refuses a mixed observation even when a fresh invocation reuses the PID', async () => {
+    const host = fixture(), prior = host.state.getMockImplementation()!;
+    let seen = false;
+    host.state.mockImplementation(async unit => {
+      const state = await prior(unit);
+      if (unit !== 'bitcoind.service') return state;
+      if (seen) return state.replace('1'.repeat(32), '2'.repeat(32));
+      seen = true;
+      return state;
+    });
+    await expect(inspectPreservedHosts(services, resolved, host)).rejects.toThrow(/Cannot confirm/);
+  });
+
+  it('does not run declared commands or accept missing profiles, an unreadable proof, or a substituted file', async () => {
+    const host = fixture();
+    await expect(inspectPreservedHosts({ ...services, extra: services['bitcoin']! },
+      { ...resolved, extra: resolved['bitcoin']! }, host)).rejects.toThrow(/identity/);
+    await expect(inspectPreservedHosts({ unbound: { env: {}, ports: {} } }, {}, host)).rejects.toThrow(/identity/);
+    expect(host.state).not.toHaveBeenCalled();
+    await expect(inspectPreservedHosts(services, resolved, { ...host, proof: async () => null })).rejects.toThrow(/Cannot confirm/);
+    await expect(inspectPreservedHosts(services, resolved, { ...host, proof: async () => ({ state: 'unreadable' }) })).rejects.toThrow(/Cannot confirm/);
+    await expect(inspectPreservedHosts(services, resolved, { ...host, readUnit: async () => 'something else' })).rejects.toThrow(/Cannot confirm/);
+  });
+});
 
 describe('public review of passive host bindings', () => {
   it('restricts the native master method to a controller administrator at transport dispatch', () => {

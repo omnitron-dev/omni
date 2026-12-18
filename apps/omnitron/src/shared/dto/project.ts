@@ -176,6 +176,7 @@ export interface ExistingInfrastructureReview {
   digest: string | null;
   checks: import('./stack-diagnosis.js').StackDiagnosisCheck[];
   containers: Array<{ name: string; id: string; fingerprint: string }>;
+  hostServices?: Array<{ name: string; fingerprint: string }>;
   retainedIngress?: { name: string; id: string; generation: string; fingerprint: string };
 }
 
@@ -272,6 +273,7 @@ export interface StackStopReview {
     node: string;
     runtime?: RuntimeStackScope & { revision?: number; phase?: import('./stack-execution.js').StackExecutionPlan['phase'] };
     definitionSha256?: string;
+    inventorySha256?: string;
     applications?: string[];
     containers?: string[];
     reason?: string;
@@ -308,6 +310,7 @@ export interface StackStopProgress {
   error?: string;
   nodes: Array<{ node: string; nodeId?: string; outcome: 'checking' | 'prepared' | 'stopping' | 'stopped' | 'unknown'; operationId?: string; observedAt?: string; reason?: string;
     definition?: string; execution?: { project: string; stack: string; revision: number };
+    retainedInventory?: string;
     authority?: { clusterId: string; nodeId: string; epoch: string } }>;
 }
 
@@ -332,6 +335,7 @@ export interface PlacementRequest extends RuntimeStackScope {
   previousDeclarationCommit?: string;
 }
 export interface PlacementReceipt extends RuntimeStackScope {
+  preservation?: ReleasePreservation;
   digest: string; generation: number; fromNodeId: string; toNodeId: string; stopId: string; release: string | null;
   registrationChange?: { previous: string; current: string; previousDeclarationCommit: string; currentDeclarationCommit?: string };
   /** Previous source used for the two-way migration comparison. Older selections omit it. */
@@ -474,17 +478,33 @@ export interface RecoveryReleaseStores {
 
 export interface CheckReleaseRequest extends RuntimeStackScope {
   release: string;
+  infrastructure?: 'preserve';
   prepare?: boolean;
   recovery?: DeploymentRecoveryInput;
 }
 
 export interface ReviewedReleaseRequest extends RuntimeStackScope {
   release: string;
+  infrastructure?: 'preserve';
   review: string;
   recovery?: DeploymentRecoveryInput;
 }
 
+/** Same allocation, exact live inventory, two independently verified immutable starts.
+ * The application stop is explicit. This proof cannot authorize a traffic handoff. */
+export interface ReleasePreservation {
+  mode: 'applications-only';
+  continuity: 'interrupted';
+  sourcePlacement: string;
+  owner: string;
+  inventory: string;
+  infrastructure: string;
+  forward: string;
+  rollback: string;
+}
+
 export interface RemoteReleaseDeployment extends RuntimeStackScope {
+  preservation?: ReleasePreservation;
   digest: string;
   nodeId: string;
   release: string;
@@ -496,7 +516,7 @@ export interface RemoteReleaseDeployment extends RuntimeStackScope {
     proofDigest: string;
     probeCommit: string;
   };
-  stop: { digest: string; applications: string[]; containers: string[] };
+  stop: { digest: string; applications: string[]; containers: string[]; retainedContainers?: string[] };
   previousDeclarationCommit?: string;
   recoveryOf?: string;
 }

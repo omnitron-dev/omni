@@ -6,6 +6,7 @@ import { FileNode } from '../../src/files/file-node.js';
 import { FilesRpcService } from '../../src/files/files.rpc-service.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
 import { MemoryFileStore } from '../helpers/memory-file-store.js';
+import { TransferAudit } from '../helpers/transfer-audit.js';
 import type { FileEntry, FileNodeRequest } from '../../src/shared/dto/files.js';
 let root: string;
 beforeEach(async () => {
@@ -16,7 +17,6 @@ afterEach(async () => {
 });
 const owner = { userId: 'alice', roles: ['admin'], permissions: [], metadata: { sessionId: 'session' } };
 const auth = { validateSession: async () => ({ id: 'alice', role: 'admin' }) } as never;
-const audit = { record: async () => {} };
 
 describe('durable transfer coordinator recovery', () => {
   it('reconciles a lost begin-write acknowledgement after daemon reconstruction', async () => {
@@ -32,6 +32,7 @@ describe('durable transfer coordinator recovery', () => {
       new MemoryFileStore()
     );
     const journal = new MemoryFileStore();
+    const audit = new TransferAudit();
     let lose = true;
     const remote = async (_node: string, actor: string, request: FileNodeRequest) => {
       const result = await target.invoke(actor, request);
@@ -49,10 +50,7 @@ describe('durable transfer coordinator recovery', () => {
         destination: { nodeId: 'remote', rootId: 'work', path: '' },
       })
     );
-    for (let i = 0; i < 100; i++) {
-      if ((await runWithAuth(owner, () => service.transfers()))[0]?.state === 'failed') break;
-      await new Promise((r) => setTimeout(r, 5));
-    }
+    expect(await audit.settled(started.id)).toBe('files.copy.failed');
     expect((await runWithAuth(owner, () => service.transfers()))[0]?.state).toBe('failed');
     await service.dispose();
     service = new FilesRpcService(source, remote, auth, audit, journal, async () => ({ nodeId: 'remote', registeredAt: '2000-01-01T00:00:00Z' }));
@@ -61,10 +59,7 @@ describe('durable transfer coordinator recovery', () => {
     expect(persisted.transfers[0]).toMatchObject({ id: started.id, state: 'failed' });
     expect(persisted.transfers[0]).not.toHaveProperty('error');
     await runWithAuth(owner, () => service.controlTransfer({ id: started.id, action: 'resume' }));
-    for (let i = 0; i < 100; i++) {
-      if ((await runWithAuth(owner, () => service.transfers()))[0]?.state === 'completed') break;
-      await new Promise((r) => setTimeout(r, 5));
-    }
+    expect(await audit.settled(started.id)).toBe('files.copy.completed');
     expect((await runWithAuth(owner, () => service.transfers()))[0]).toMatchObject({
       state: 'completed',
       completedFiles: 1,

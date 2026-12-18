@@ -34,6 +34,10 @@ import type {
 } from '../shared/dto/files.js';
 import { filePath, FILE_LIMITS, type FileNode } from './file-node.js';
 import { transferChunks } from './transfer-chunks.js';
+import { isConnectionGone } from '../cluster/slave-connector.js';
+
+/** A lost mesh reply can be reconciled on this job's original cursor. */
+class FileTransferInterrupted extends Error {}
 
 export type FileNodeCall = (nodeId: string, actor: string, request: FileNodeRequest) => Promise<unknown>;
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvDeleteSync'>;
@@ -149,10 +153,17 @@ export class FilesRpcService implements IOmnitronFilesService {
       );
     return principal.context;
   }
-  private call<T>(nodeId: string, owner: AuthContext, request: FileNodeRequest): Promise<T> {
-    return (
-      nodeId === 'local' ? this.local.invoke(owner.userId!, request) : this.remote(nodeId, owner.userId!, request)
-    ) as Promise<T>;
+  private async call<T>(nodeId: string, owner: AuthContext, request: FileNodeRequest): Promise<T> {
+    if (nodeId === 'local') return this.local.invoke(owner.userId!, request) as Promise<T>;
+    try {
+      return (await this.remote(nodeId, owner.userId!, request)) as T;
+    } catch (error) {
+      if (isConnectionGone(error) || (error as NodeJS.ErrnoException | null)?.code === 'ETIMEDOUT')
+        throw new FileTransferInterrupted('Mesh did not confirm ' + request.op + '. Check the connection to the node.', {
+          cause: error,
+        });
+      throw error;
+    }
   }
   private async request<T>(data: FileLocation, op: FileNodeRequest, action?: string): Promise<T> {
     const ref = location(data),
@@ -246,6 +257,12 @@ export class FilesRpcService implements IOmnitronFilesService {
   }
   @Public({ auth: { roles: ADMIN_ROLES } })
   async archiveFormats(data: { nodeId: string; destinationNodeId?: string }): Promise<FileArchiveCapabilities> {
+    return this.inspectFormats(data, false);
+  }
+  private async inspectFormats(
+    data: { nodeId: string; destinationNodeId?: string },
+    requireRestore: boolean
+  ): Promise<FileArchiveCapabilities> {
     location({ nodeId: data.nodeId, rootId: 'probe', path: '' });
     if (data.destinationNodeId) location({ nodeId: data.destinationNodeId, rootId: 'probe', path: '' });
     const owner = await this.owner();
@@ -258,7 +275,15 @@ export class FilesRpcService implements IOmnitronFilesService {
           data.destinationNodeId === data.nodeId
             ? source
             : await this.call(data.destinationNodeId, owner, { op: 'archiveFormats' });
-      } catch {
+      } catch (error) {
+        // Browsing still offers a downloadable archive. A directory job needs
+        // a confirmed decoder and must retain any transport interruption.
+        if (requireRestore) {
+          if (error instanceof FileTransferInterrupted) throw error;
+          throw new Error('Destination archive inspection unavailable. Check Files access on the receiving node.', {
+            cause: error,
+          });
+        }
         limitations.push('Destination decoding could not be verified; archive-file output remains available.');
       }
     }
@@ -300,7 +325,7 @@ export class FilesRpcService implements IOmnitronFilesService {
       throw new Error('Cannot archive an exported root or write an archive inside its source directory');
     await checkpoint();
     const capabilities = await runWithAuth(owner, () =>
-      this.archiveFormats({ nodeId: source.nodeId, destinationNodeId: destination.nodeId })
+      this.inspectFormats({ nodeId: source.nodeId, destinationNodeId: destination.nodeId }, archive.output === 'directory')
     );
     const format = capabilities.formats.find(
       (item) => item.format === archive.format && item.outputs.includes(archive.output)
@@ -650,7 +675,7 @@ export class FilesRpcService implements IOmnitronFilesService {
           job.view.state = 'completed';
           delete job.view.currentPath;
         } catch (e) {
-          job.view.state = control.stop ?? (this.stopped ? 'interrupted' : 'failed');
+          job.view.state = control.stop ?? (this.stopped || e instanceof FileTransferInterrupted ? 'interrupted' : 'failed');
           job.view.error = e instanceof Error ? e.message.slice(0, 500) : 'File transfer failed';
           if (control.stop === 'cancelled') {
             try {

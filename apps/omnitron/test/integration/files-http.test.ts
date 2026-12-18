@@ -13,6 +13,7 @@ import { FileNode } from '../../src/files/file-node.js';
 import { FileNodeRpcService } from '../../src/files/file-node.rpc-service.js';
 import { FilesRpcService } from '../../src/files/files.rpc-service.js';
 import { MemoryFileStore } from '../helpers/memory-file-store.js';
+import { TransferAudit } from '../helpers/transfer-audit.js';
 import type { FileEntry, FileTransfer } from '../../src/shared/dto/files.js';
 import { OmnitronDaemon } from '../../src/daemon/daemon.js';
 
@@ -52,6 +53,8 @@ const servers: HttpNativeServer[] = [],
   audit: string[] = [];
 const masterStore = new MemoryFileStore(),
   remoteStore = new MemoryFileStore();
+const transferAudit = new TransferAudit();
+let pauseRequested: (() => void) | undefined;
 const identity = (token: string) => {
   if (!['alice', 'bob', 'viewer', 'operator', 'mesh'].includes(token)) throw new Error('Invalid token');
   return {
@@ -101,15 +104,11 @@ async function rpc(url: string, token: string, target: string, method: string, i
 }
 const invoke = (method: string, data?: unknown, token = 'alice') =>
   rpc(master, token, 'OmnitronFiles', method, data === undefined ? [] : [data]);
-async function waitJob(id: string, predicate: (j: FileTransfer) => boolean) {
-  let last: FileTransfer | undefined;
-  for (let i = 0; i < 200; i++) {
-    const result = await invoke('transfers');
-    last = result.data?.find((j: FileTransfer) => j.id === id);
-    if (last && predicate(last)) return last;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  throw new Error(`Transfer did not settle: ${JSON.stringify(last)}`);
+async function completedJob(id: string): Promise<FileTransfer> {
+  expect(await transferAudit.settled(id)).toBe('files.copy.completed');
+  const transfer = (await invoke('transfers')).data.find((j: FileTransfer) => j.id === id);
+  expect(transfer.state, transfer.error).toBe('completed');
+  return transfer;
 }
 beforeAll(async () => {
   directory = await fs.mkdtemp(path.join(tmpdir(), 'files-netron-'));
@@ -140,6 +139,8 @@ beforeAll(async () => {
       record: async (entry) => {
         if (!auditAvailable) throw new Error('audit unavailable');
         audit.push(entry.action);
+        if (entry.action === 'files.transfer.control') pauseRequested?.();
+        await transferAudit.record(entry);
       },
     },
     masterStore,
@@ -182,8 +183,7 @@ describe('files through real Netron HTTP admission and TCP mesh', () => {
       destination: { nodeId: 'remote', rootId: 'work', path: '' },
     });
     expect(copy.success).toBe(true);
-    const done = await waitJob(copy.data.id, (j) => !['running', 'planning'].includes(j.state));
-    expect(done.state, done.error).toBe('completed');
+    const done = await completedJob(copy.data.id);
     expect(done.completedFiles).toBe(1);
     expect(await fs.readFile(path.join(directory, 'remote/project/config.json'), 'utf8')).toBe('{"version":1}\n');
     expect((await invoke('transfers', undefined, 'bob')).data).toEqual([]);
@@ -223,15 +223,19 @@ describe('files through real Netron HTTP admission and TCP mesh', () => {
     expect(observation.data.transfers.find((job: FileTransfer) => job.id === copy.data.id)).toMatchObject({
       state: 'running', totalBytes: data.length, bytes: 0,
     });
+    const received = Promise.withResolvers<void>();
+    pauseRequested = received.resolve;
     const paused = invoke('controlTransfer', { id: copy.data.id, action: 'pause' });
-    // Let the HTTP control call reach the coordinator before acknowledging the in-flight frame.
-    await new Promise((r) => setTimeout(r, 30));
+    await received.promise;
+    pauseRequested = undefined;
+    // Let the admitted request set its stop flag before the in-flight write returns.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     gate = undefined;
     release();
     expect((await paused).data.state).toBe('paused');
     await expect(fs.stat(path.join(directory, 'remote/large.bin'))).rejects.toThrow();
     expect((await invoke('controlTransfer', { id: copy.data.id, action: 'resume' })).success).toBe(true);
-    expect((await waitJob(copy.data.id, (j) => j.state === 'completed')).bytes).toBe(data.length);
+    expect((await completedJob(copy.data.id)).bytes).toBe(data.length);
     expect(await fs.readFile(path.join(directory, 'remote/large.bin'))).toEqual(data);
   });
   it('fails closed if audit persistence fails or the cached admin session loses its role', async () => {

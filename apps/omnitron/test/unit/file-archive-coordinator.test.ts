@@ -155,8 +155,10 @@ describe('archive transfer coordinator', () => {
   });
   it.each([{ publication: 'partial' }, { id: 'different' }, { offset: 1 }, { size: 1 }])(
     'retains the source and declines a contradictory publication receipt %o',
-    async patch => {
-      const f = fixture(), service = f.make(), invoke = f.target.getMockImplementation()!;
+    async (patch) => {
+      const f = fixture(),
+        service = f.make(),
+        invoke = f.target.getMockImplementation()!;
       f.target.mockImplementation(async (node, actor, op) => {
         const answer = await invoke(node, actor, op);
         return op.op === 'commitWrite' ? { ...(answer as FileUpload), ...patch } : answer;
@@ -263,6 +265,37 @@ describe('archive transfer coordinator', () => {
     );
     await f.start(service);
     expect((await f.state(service, 'failed')).error).toContain('unavailable');
+    expect(f.source.mock.calls.some(([, op]) => op.op === 'prepareArchive')).toBe(false);
+  });
+  it.each([{ name: 'TransportLostError' }, { code: 'ETIMEDOUT' }])(
+    'resumes the same directory transfer after a capability check loses its reply (%o)',
+    async (failure) => {
+      const f = fixture();
+      let service = f.make();
+      f.target.mockRejectedValueOnce(Object.assign(new Error('peer unavailable'), failure));
+      const job = await f.start(service);
+      expect(await f.state(service, 'interrupted')).toMatchObject({
+        id: job.id,
+        bytes: 0,
+        error: expect.stringContaining('archiveFormats'),
+      });
+      expect(f.source.mock.calls.some(([, op]) => op.op === 'prepareArchive')).toBe(false);
+      await service.dispose();
+      service = f.make();
+      await runWithAuth(owner, () => service.controlTransfer({ id: job.id, action: 'resume' }));
+      expect(await f.state(service, 'completed')).toMatchObject({ id: job.id, publication: 'complete' });
+      expect(f.target.mock.calls.filter(([, , op]) => op.op === 'beginArchiveWrite')).toHaveLength(1);
+    }
+  );
+  it('fails closed on denied archive inspection and does not expose the remote error', async () => {
+    const f = fixture(),
+      service = f.make();
+    f.target.mockRejectedValueOnce(new Error('Access denied for private-test-context'));
+    await f.start(service);
+    const { error } = await f.state(service, 'failed');
+    expect(error).toContain('Destination archive inspection unavailable');
+    expect(error).not.toContain('private-test-context');
+    expect(f.target).toHaveBeenCalledTimes(1);
     expect(f.source.mock.calls.some(([, op]) => op.op === 'prepareArchive')).toBe(false);
   });
   it('does not report a published destination cancelled after a lost commit response', async () => {

@@ -333,6 +333,24 @@ describe('mesh recovery and resource ownership', () => {
     expect(c.getConnections()[0]?.status).toBe('connected');
   });
 
+  it('keeps one slow status RPC per peer even after the heartbeat times out', async () => {
+    const first = peer();
+    let finish!: (value: ReturnType<typeof status>) => void;
+    first.getSyncStatus.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    network.peers.push(first);
+    const c = connector(); await c.addSlave(config); await settle();
+    const conn = (c as any).connections.get('test.invalid:9700');
+    const started = Date.now();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(conn.lastSyncStatusError).toContain('timed out');
+    await (c as any).refreshSyncStatus(conn);
+    expect(first.getSyncStatus).toHaveBeenCalledTimes(1);
+    finish(status(720)); await settle();
+    expect(conn).toMatchObject({ syncStatusAt: started, syncStatus: { pendingItems: 720 }, lastSyncStatusError: null });
+    await (c as any).refreshSyncStatus(conn);
+    expect(first.getSyncStatus).toHaveBeenCalledTimes(2);
+  });
+
   it('discards a replication reading completed by a replaced peer', async () => {
     const first = peer(), next = peer();
     let finish!: (value: any) => void;
@@ -345,6 +363,38 @@ describe('mesh recovery and resource ownership', () => {
     await (c as any).refreshSyncStatus(conn);
     finish(status(999)); await settle();
     expect(c.getConnections()[0]?.syncStatus?.pendingItems).toBe(23);
+  });
+
+  it('amortizes slow acknowledgements without exceeding the sweep limit or growing past a lost receipt', async () => {
+    const c = connector();
+    const offered: number[] = [];
+    let released = 0, loseAck = false;
+    const drainBuffer = async ({ limit }: { limit: number }) => {
+      offered.push(limit);
+      return { entries: Array.from({ length: limit }, (_, n) => ({ id: String(released + n), category: 'metrics' })) };
+    };
+    const ackDrained = async ({ ids, receipt }: { ids: string[]; receipt: { committedIds: string[] } }) => {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(receipt.committedIds).toEqual(ids);
+      if (loseAck) throw new Error('lost ack');
+      released += ids.length;
+      return { released: ids.length };
+    };
+    const remote = { queryInterface: async () => ({ drainBuffer, ackDrained }) };
+    (c as any).syncService = { receiveBatch: async ({ entries }: { entries: { id: string }[] }) => {
+      const ids = entries.map(row => row.id);
+      return { acceptedIds: ids, committedIds: ids, receiptVersion: 1 };
+    } };
+    const conn = { config, authenticated: true, peer: remote, status: 'connected',
+      link: { via: 'ssh-tunnel', url: 'tcp://127.0.0.1:1', token: 'worker-service', expiresAt: Date.now() + 300_000 } };
+    const pull = () => (c as any).pullSyncData('test.invalid:9700', conn);
+    await pull();
+    expect(offered).toEqual([1_000, 2_000, 4_000, 3_000]);
+    expect(released).toBe(10_000);
+    loseAck = true;
+    await pull();
+    expect(conn).toMatchObject({ nextPullRows: 1_000, lastPullError: 'lost ack' });
+    expect(released).toBe(10_000);
   });
 
   it('backs off a cancelled transaction on the next sweep and recovers only on confirmed delivery', async () => {

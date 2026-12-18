@@ -35,6 +35,29 @@
 /** A transaction can amortize a journal flush across several bounded SQL statements. */
 export const CONTROLLER_PAGE_ROWS = 1_000;
 
+// A slow worker can spend more time reading and committing its receipt than
+// the controller spends ingesting a whole page. Amortize those two round trips
+// without increasing the SQL statement budget or the per-sweep quota.
+const MAX_PULL_ROWS = 4_000;
+const TARGET_PULL_BYTES = 4 * 1024 * 1024;
+
+/** Called only for a full page of committed entries after the source ack. */
+export function nextConfirmedPull(
+  limit: number,
+  entries: readonly { category: string }[],
+  sourceMs: number,
+  ingestMs: number,
+  fullyReleased: boolean,
+): number {
+  // SQL cancellation recovery also counts durable retries after a lost reply.
+  if (limit < CONTROLLER_PAGE_ROWS) return Math.min(CONTROLLER_PAGE_ROWS, limit + Math.ceil(limit / 4));
+  if (!fullyReleased || entries.some(entry => entry.category === 'alerts')) return limit;
+  if (sourceMs < 4_000 || sourceMs < ingestMs) return CONTROLLER_PAGE_ROWS;
+  const bytes = Buffer.byteLength(JSON.stringify(entries));
+  const projected = Math.floor(limit * TARGET_PULL_BYTES / bytes);
+  return Math.max(CONTROLLER_PAGE_ROWS, Math.min(MAX_PULL_ROWS, limit * 2, projected));
+}
+
 /** What the master did with each entry of a batch. */
 export interface IngestOutcome {
   /** Claimed and dropped: the master can never store them. */

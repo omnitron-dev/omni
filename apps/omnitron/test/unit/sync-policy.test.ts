@@ -11,10 +11,28 @@ import { describe, it, expect } from 'vitest';
 
 import {
   deliveredIds,
+  nextConfirmedPull,
   sweepMadeProgress,
   planEviction,
   type IngestOutcome,
 } from '../../src/services/sync-policy.js';
+
+describe('source-limited replication', () => {
+  const metrics = Array.from({ length: 1_000 }, () => ({ category: 'metrics' }));
+  it('grows only when the source bounds throughput and proves release', () => {
+    expect(nextConfirmedPull(1_000, metrics, 3_999, 200, true)).toBe(1_000);
+    expect(nextConfirmedPull(1_000, metrics, 4_000, 200, true)).toBe(2_000);
+    expect(nextConfirmedPull(1_000, metrics, 9_000, 10_000, true)).toBe(1_000);
+    expect(nextConfirmedPull(1_000, metrics, 9_000, 200, false)).toBe(1_000);
+    expect(nextConfirmedPull(2_000, metrics.concat(metrics), 200, 50, true)).toBe(1_000);
+  });
+  it('respects priority traffic, the row cap and the predicted byte budget', () => {
+    expect(nextConfirmedPull(1_000, [{ category: 'alerts' }, ...metrics.slice(1)], 5_000, 0, true)).toBe(1_000);
+    expect(nextConfirmedPull(4_000, metrics.concat(metrics, metrics, metrics), 5_000, 0, true)).toBe(4_000);
+    const bulky = metrics.map(row => ({ ...row, payload: 'x'.repeat(4_194) }));
+    expect(nextConfirmedPull(1_000, bulky, 5_000, 0, true)).toBe(1_000);
+  });
+});
 
 const outcome = (o: Partial<IngestOutcome>): IngestOutcome => ({
   accepted: [],

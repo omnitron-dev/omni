@@ -31,7 +31,7 @@ import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
 import { checkTicket } from '../services/alert-drill.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
-import { CONTROLLER_PAGE_ROWS, sweepMadeProgress } from '../services/sync-policy.js';
+import { CONTROLLER_PAGE_ROWS, nextConfirmedPull, sweepMadeProgress } from '../services/sync-policy.js';
 import { assertMeshCredentialEndpoint, directLink, stableNodeUuid, type MeshDialer, type MeshLink } from './mesh-link.js';
 
 // =============================================================================
@@ -94,6 +94,8 @@ export interface SlaveConnection {
    * zero about a buffer nobody has asked about reads as «up to date».
    */
   syncStatus: ISyncStatus | null;
+  /** A heartbeat timeout does not cancel an RPC already queued on the worker. */
+  statusRead?: { peer: unknown } | null;
   /** The last refusal seen for that read, so it is reported once, not every 15 s. */
   lastSyncStatusError: string | null;
   /** The same, for the pull — a failing pull is a backlog nobody is draining. */
@@ -738,6 +740,8 @@ export class SlaveConnector {
     conn.status = 'disconnected';
     conn.syncStatus = null;
     conn.syncStatusAt = null;
+    conn.statusRead = null;
+    delete conn.nextPullRows;
     conn.lastSyncStatusError = null;
     conn.lastPullError = null;
     const cleanup = this.closeResources(netron, link).then(error => {
@@ -872,20 +876,27 @@ export class SlaveConnector {
     if (conn.status !== 'connected' || !conn.peer) return;
 
     const peer = conn.peer;
+    if (conn.statusRead?.peer === peer) return;
+    const read = { peer, startedAt: Date.now() };
+    conn.statusRead = read;
     try {
-      const status = await bounded((async () => {
-        await this.ensureCredential(conn, peer);
-        const syncProxy = await peer.queryInterface('OmnitronSync');
-        return await syncProxy.getSyncStatus() as ISyncStatus | undefined;
+      await bounded((async () => {
+        try {
+          await this.ensureCredential(conn, peer);
+          const syncProxy = await peer.queryInterface('OmnitronSync');
+          const status = await syncProxy.getSyncStatus() as ISyncStatus | undefined;
+          if (conn.peer !== peer || conn.status !== 'connected' || conn.statusRead !== read) return;
+          await this.ensureCredential(conn, peer);
+          if (conn.peer !== peer || conn.status !== 'connected' || conn.statusRead !== read) return;
+          // Late answers stay useful, but transport latency must count towards
+          // their age. Never make a delayed observation look new.
+          conn.syncStatus = status ?? null;
+          conn.syncStatusAt = read.startedAt;
+          conn.lastSyncStatusError = null;
+        } finally {
+          if (conn.statusRead === read) conn.statusRead = null;
+        }
       })(), 10_000, 'Replication status read timed out');
-      if (conn.peer !== peer || conn.status !== 'connected') return;
-      await this.ensureCredential(conn, peer);
-      if (conn.peer !== peer || conn.status !== 'connected') return;
-      conn.syncStatus = status ?? null;
-      conn.syncStatusAt = Date.now();
-      // Cleared on success, so a refusal that comes BACK is reported again
-      // rather than being swallowed as «already said that once».
-      conn.lastSyncStatusError = null;
     } catch (err) {
       if (conn.peer !== peer || conn.status !== 'connected') return;
       conn.syncStatusAt = null;
@@ -987,6 +998,7 @@ export class SlaveConnector {
       await this.ensureCredential(conn, peer);
       const syncProxy = await peer.queryInterface('OmnitronSync');
       let totalPulled = 0;
+      const timing = { readMs: 0, ingestMs: 0, ackMs: 0, pages: 0, largestPage: 0 };
       const seen = new Set<string>();
 
       // The master labels the data with the id IT knows this node by.
@@ -1002,7 +1014,10 @@ export class SlaveConnector {
         await this.ensureCredential(conn, peer);
         const targetRows = conn.nextPullRows ?? CONTROLLER_PAGE_ROWS;
         const limit = Math.min(targetRows, 10_000 - totalPulled);
+        const readStarted = performance.now();
         const drained = await syncProxy.drainBuffer({ limit, storageAlertVersion: 1, criticalAlertVersion: 1 });
+        const readMs = Math.round(performance.now() - readStarted);
+        timing.readMs += readMs;
         await this.ensureCredential(conn, peer);
         if (conn.peer !== peer || conn.status !== 'connected') return;
         if (!drained || !drained.entries || drained.entries.length === 0) break;
@@ -1018,12 +1033,15 @@ export class SlaveConnector {
         // `drainBuffer` used to mark entries synced before returning them,
         // so anything that went wrong from here on lost the data on both
         // sides while this loop logged the failure at debug level.
+        const ingestStarted = performance.now();
         const result = await this.syncService.receiveBatch(batch);
+        const ingestMs = Math.round(performance.now() - ingestStarted);
+        timing.ingestMs += ingestMs;
         if (conn.peer !== peer || conn.status !== 'connected') return;
         if (result.cancelled) {
           // A successful SQL prefix rolled back too. Do not re-drain that same
           // page, acknowledge anything, or override cancellation in this sweep.
-          conn.nextPullRows = Math.max(1, Math.floor(targetRows / 2));
+          conn.nextPullRows = Math.max(1, Math.floor(ids.length / 2));
           throw new Error(`Replication stalled: PostgreSQL cancelled a page of ${ids.length} (57014). Next pull limit: ${conn.nextPullRows}`);
         }
         // Discards are released too: the master has said it can never store
@@ -1037,14 +1055,21 @@ export class SlaveConnector {
         if (conn.peer !== peer || conn.status !== 'connected') return;
         if (delivered.length > 0) {
           await this.ensureCredential(conn, peer);
-          await syncProxy.ackDrained({ ids: delivered, ...(result.receiptVersion === 1 && { receipt: {
+          const ackStarted = performance.now();
+          const ack = await syncProxy.ackDrained({ ids: delivered, ...(result.receiptVersion === 1 && { receipt: {
             version: 1, committedIds: result.committedIds ?? [], discardedIds: result.discardedIds ?? [],
           } }) });
+          const ackMs = Math.round(performance.now() - ackStarted);
+          timing.ackMs += ackMs;
+          timing.pages++;
+          timing.largestPage = Math.max(timing.largestPage, ids.length);
           if (conn.peer === peer) {
             // Grow only on a full, confirmed page after a successful source
             // acknowledgement. A short priority page says nothing about capacity.
-            if (limit === targetRows && limit < CONTROLLER_PAGE_ROWS && ids.length === limit && result.committedIds?.length === limit)
-              conn.nextPullRows = Math.min(CONTROLLER_PAGE_ROWS, limit + Math.ceil(limit / 4));
+            if (limit === targetRows && ids.length === limit && result.committedIds?.length === limit) {
+              conn.nextPullRows = nextConfirmedPull(limit, batch.entries, readMs + ackMs, ingestMs,
+                result.receiptVersion === 1 && result.acceptedIds?.length === limit && ack?.released === limit);
+            }
             conn.lastPullAt = Date.now();
             conn.lastPullError = null;
           }
@@ -1066,6 +1091,7 @@ export class SlaveConnector {
             host: conn.config.host,
             port: conn.config.port,
             entries: totalPulled,
+            ...timing,
             ms: Date.now() - pull.startedAt,
             sweepsSkipped: pull.sweepsSkipped,
           },
@@ -1074,6 +1100,9 @@ export class SlaveConnector {
       }
     } catch (err) {
       if (conn.peer !== peer || conn.status !== 'connected') return;
+      // A lost ack or oversized transport response must not pin the peer at
+      // an expanded request size. Preserve any stricter SQL backoff.
+      if ((conn.nextPullRows ?? 0) > CONTROLLER_PAGE_ROWS) conn.nextPullRows = CONTROLLER_PAGE_ROWS;
       if (isConnectionGone(err)) void this.connectionLost(`${conn.config.host}:${conn.config.port}`, conn, err);
       // Same rule as the status read beside it: once at warn, quietly after,
       // cleared on success. A pull that keeps failing is a backlog that keeps

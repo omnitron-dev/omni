@@ -42,6 +42,9 @@ import type { GateOutcome, ReleaseManifest, ReleaseSource } from './manifest.js'
 
 const MINUTE = 60_000;
 const acceptedFrameworkReproductions = new Set<string>();
+// Supplied only by the operator's isolated issuer. Never source this from a
+// build request, a project file or a previous writable build directory.
+const issuerReceipt = process.env['OMNITRON_ISSUER_SDK_RECEIPT'];
 
 export interface ReleaseBuildOptions {
   /** The project commit to build; default: the project checkout's HEAD. */
@@ -100,6 +103,7 @@ const ENV_FORBIDDEN = new Set([
   'ENV',
   // Host storage belongs to the controller, never to a per-build request.
   'OMNITRON_RELEASES_DIR',
+  'OMNITRON_ISSUER_SDK_RECEIPT',
   'TMP',
   'TEMP',
 ]);
@@ -404,6 +408,7 @@ async function buildRelease(
     fs.mkdirSync(releasesDirectory, { recursive: true });
   const extra = checkedEnv(options.env);
   const env = buildEnv({ ...process.env, ...extra });
+  delete env['OMNITRON_ISSUER_SDK_RECEIPT'];
   // Native install scripts and compilation must use the same Node that fingerprints the closure.
   const bin = path.dirname(process.execPath);
   env['PATH'] = [bin, ...(env['PATH'] ?? '').split(path.delimiter).filter(dir => dir && dir !== bin)].join(path.delimiter);
@@ -592,12 +597,15 @@ async function buildRelease(
     // A project may set environment variables for its own gates. The upstream
     // build uses only the operator's environment and the build's private temp directory.
     const upstreamEnv = buildEnv({ ...process.env, TMPDIR: where.tmp });
+    delete upstreamEnv['OMNITRON_ISSUER_SDK_RECEIPT'];
     upstreamEnv['PATH'] = [bin, ...(upstreamEnv['PATH'] ?? '').split(path.delimiter).filter(dir => dir && dir !== bin)].join(path.delimiter);
     registry = await reproduceVendoredFramework(layout.packages, {
       projectDir: workspacePath, projectCommit: projectSha, frameworkCommit: omniSource.commit,
       frameworkSource: selectedSource!, sourceBase: workspacePath,
       scratch: path.join(srcRoot, 'framework-proof'), env: upstreamEnv, accepted: acceptedFrameworkReproductions,
-      onReuse: () => say('rechecked committed SDK archives against a reproduction by this builder', 19),
+      ...(issuerReceipt !== undefined && { issuerReceipt }),
+      onReuse: manifest => say(manifest ? 'rechecked committed SDK archives against serving manifest ' + manifest
+        : 'rechecked committed SDK archives against a reproduction by this builder', 19),
       ...(signal ? { signal } : {}),
       run: async (command, args, cwd, toolEnv) => {
         stillWanted();

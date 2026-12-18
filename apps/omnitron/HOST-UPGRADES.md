@@ -129,6 +129,16 @@ Template parameters are `{{commit}}`, `{{short}}` (12 hexadecimal digits),
 `mount/candidate-{{short}}-{{attempt}}/releases`. The approved workflow owns
 test selection, its offline dependencies and capture of release declarations.
 
+For a vendored SDK the reviewed issuer may set `OMNITRON_ISSUER_SDK_RECEIPT`
+to `{{sdkReceipt}}` on its isolated builder process. Xec derives this value
+from the verified serving manifest before submitting a run. Keep it in the
+operator-owned template. The build request cannot supply it. The issuer
+rechecks the upstream Git tree, ref and commit, each committed archive and
+lockfile SHA-512, package metadata and target runtime including the Node
+executable. A match records `omni.reproduced.verifiedManifestSha256` and
+reuses the previous reproduction. A changed input or unavailable receipt
+requires a full reproduction. A conflicting manifest stops the run.
+
 Dry run reads the branch, validates the workflow graph and checks live evidence.
 For an unchanged version the owner must confirm the selected manifest and every
 running generation. The local manifest fast path also matches each archive hash.

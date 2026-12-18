@@ -7,7 +7,7 @@ import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { updateBranch } from '../../.xec/release/stack-auto.js';
 import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
-import { bindIssuer, buildRun, snapshot } from '../../.xec/release/stack-issuer.js';
+import { bindIssuer, buildRun, servingSdkReceipt, snapshot } from '../../.xec/release/stack-issuer.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const sdk = 'c'.repeat(40);
@@ -268,6 +268,36 @@ test('issuer snapshot really transports only the branch update and never pushes 
   await assert.rejects(snapshot(policy.profile, { ...builder, base: second.commit }, second.commit), /mounted/);
 });
 
+test('only an accepted serving manifest supplies a cold SDK reproduction', async t => {
+  const { first, policy } = await fixture(t);
+  const builder = { store: policy.directory, sdk };
+  const dir = join(builder.store, 'qualified-one', 'one');
+  const file = join(dir, 'manifest.json');
+  const target = { platform: 'linux', arch: 'x64', abi: '127', node: 'v22.23.4', libc: '2.43', executableSha256: hash('node') };
+  const pkg = name => ({ name, version: '1.0.0', file: name + '.tgz',
+    integrity: 'sha512-' + createHash('sha512').update(name).digest('base64') });
+  const omni = { repo: 'file:///source', commit: sdk, ref: 'refs/heads/main',
+    reproduced: { tree: 'd'.repeat(40), packages: [pkg('core'), pkg('api')] } };
+  const doc = { id: 'one', project: { commit: first.commit }, gates: [{ status: 'passed' }], omni, builtWith: { target } };
+  const save = async () => {
+    const bytes = JSON.stringify(doc);
+    await writeFile(file, bytes);
+    return { ...first, manifestSha256: hash(bytes) };
+  };
+  assert.equal(await servingSdkReceipt(builder, first), 'reproduce');
+  await mkdir(dir, { recursive: true });
+  const admitted = await save();
+  const receipt = await servingSdkReceipt(builder, admitted);
+  assert.equal(receipt.slice(0, 64), admitted.manifestSha256);
+  assert.equal(receipt.length, 129);
+  assert.equal(await servingSdkReceipt({ ...builder, sdk: 'f'.repeat(40) }, admitted), 'reproduce');
+  omni.reproduced.packages.push(pkg('core'));
+  await assert.rejects(servingSdkReceipt(builder, await save()), /inventory/);
+  await assert.rejects(servingSdkReceipt(builder, admitted), /digest changed/);
+  doc.gates[0].status = 'failed';
+  await assert.rejects(servingSdkReceipt(builder, await save()), /admitted release/);
+});
+
 test('pipeline admission is bound before starting and a lost reply is observed by the same run ID', async () => {
   const builder = { sdk, issuer: { instance: 'builder' }, step: 'produce' };
   const state = { commit: 'a'.repeat(40), tree: 'b'.repeat(40), runId: randomUUID(), bundleSha256: hash('file') };
@@ -278,6 +308,10 @@ test('pipeline admission is bound before starting and a lost reply is observed b
       run: '{{tree}} {{bundle}} {{attempt}} {{bundleSha256}}' }], triggers: [{ type: 'manual', config: {} }] });
   const pin = { ...state, attempt: state.runId.replaceAll('-', '') };
   const definition = bindIssuer(template, scope, builder, pin);
+  const receipt = hash('manifest') + '.' + hash('sdk');
+  const warm = template.replace('{{bundle}}', '{{bundle}} {{sdkReceipt}}');
+  assert.ok(bindIssuer(warm, scope, builder, { ...pin, sdkReceipt: receipt }).steps[1].run.includes(receipt));
+  assert.throws(() => bindIssuer(warm, scope, builder, { ...pin, sdkReceipt: receipt + ' extra' }), /SDK receipt/);
   assert.throws(() => bindIssuer(template, { ...scope, stack: 'other' }, builder, pin), /ordered build policy/);
   const requests = [];
   let observed;

@@ -193,6 +193,8 @@ export interface ReleaseSource {
   /** The project committed these archives; each was reproduced byte for byte from this upstream Git tree. */
   readonly reproduced?: {
     readonly tree: string;
+    /** Serving manifest whose verified reproduction matched this exact Git inventory and execution target. */
+    readonly verifiedManifestSha256?: string;
     readonly packages: ReadonlyArray<{ readonly name: string; readonly version: string; readonly file: string; readonly integrity: string }>;
   };
   /**

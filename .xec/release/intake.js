@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { getExecutionSignal } from '@xec-sh/core';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { sdkReproduction } from '../../apps/omnitron/data/operations/sdk-reproduction.js';
 import { saveEvidence } from '../evidence.js';
 import { stackProfile } from './stack.js';
 import { deliver } from './deliver.js';
@@ -117,6 +118,10 @@ export async function inspectStore(root, input, proof) {
       await hash(descriptor) !== proof.manifest || await hash(declaration) !== proof.declarations)
     throw Error('Issuer manifest or declarations differ from the Pipeline');
   const manifest = await read(descriptor), capture = await read(declaration);
+  const prior = manifest.omni?.reproduced?.verifiedManifestSha256;
+  if (prior !== undefined && (!digest(prior) || !input.sdkReceipt ||
+      sdkReproduction(prior, manifest.omni, manifest.builtWith.target) !== input.sdkReceipt))
+    throw Error('Issuer SDK reproduction was not admitted for these archives');
   if (manifest.id !== proof.releaseId || manifest.project.commit !== input.commit || manifest.omni.commit !== input.sdk ||
       manifest.artifacts.length !== proof.apps || manifest.statics.files !== proof.statics ||
       capture.release !== manifest.id || capture.commit !== input.commit || capture.manifestSha256 !== proof.manifest ||

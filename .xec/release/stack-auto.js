@@ -154,7 +154,7 @@ export async function updateBranch(policy, services, options = {}) {
       const pipeline = Pipeline.create('stack-update');
       const started = new Map();
       pipeline.step('issue', { run: async () => {
-        const issued = state.issued ?? await issue(profile, builder, pipelines, state, save, progress);
+        const issued = state.issued ?? await issue(profile, builder, pipelines, state, save, progress, incumbent);
         if (issued.commit !== commit || issued.sdk !== builder.sdk || issued.role !== 'candidate')
           throw Error('Issuer returned an unexpected source');
         if (!state.issued) await save({ issued });

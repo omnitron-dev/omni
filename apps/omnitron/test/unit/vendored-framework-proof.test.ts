@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { sdkReproduction } from '../../data/operations/sdk-reproduction.js';
+import { targetRuntime } from '../../src/release/target-runtime.js';
 import { normalizePackedWorkspace } from '../../src/release/portable-archive.js';
 import { reproduceVendoredFramework, requireFrameworkCommit, vendoredFrameworkSource, verifyCommittedArchive } from '../../src/release/vendored-framework.js';
 
@@ -80,7 +82,7 @@ it('refuses a forged archive and matching consumer lock even when its clean buil
     }
     if (tool !== 'pnpm' || args[0] !== 'install') await command(cwd, tool, ...args);
   };
-  const check = async (stage: string, variables: NodeJS.ProcessEnv = {}) => {
+  const check = async (stage: string, variables: NodeJS.ProcessEnv = {}, issuerReceipt?: string) => {
     await command(pkg, 'pnpm', 'pack', '--out', archive);
     await normalizePackedWorkspace(archive);
     const integrity = 'sha512-' + createHash('sha512').update(await fs.readFile(archive)).digest('base64');
@@ -91,7 +93,8 @@ it('refuses a forged archive and matching consumer lock even when its clean buil
     expect(frameworkSource).toEqual({ repository: upstream });
     return reproduceVendoredFramework([pin], { projectDir: project, projectCommit, frameworkCommit: sha,
       frameworkSource: { ...frameworkSource, ref: 'refs/heads/main' }, sourceBase: project,
-      scratch: path.join(root, stage), run, env: { ...process.env, ...variables }, accepted, onReuse: () => { reused++; } });
+      scratch: path.join(root, stage), run, env: { ...process.env, ...variables },
+      ...(issuerReceipt ? { issuerReceipt } : { accepted }), onReuse: () => { reused++; } });
   };
   const result = await check('clean');
   expect(result.source).toMatchObject({ repo: upstream, ref: 'refs/heads/main', commit: sha, onRemote: false,
@@ -102,8 +105,18 @@ it('refuses a forged archive and matching consumer lock even when its clean buil
   expect({ builds, reused }).toEqual({ builds: 1, reused: 1 });
   await check('different-build-environment', { NODE_ENV: 'different-build-environment' });
   expect({ builds, reused }).toEqual({ builds: 2, reused: 1 });
+  const target = await targetRuntime();
+  const manifest = 'a'.repeat(64);
+  const attested = { ...result.source, reproduced: result.source.reproduced! };
+  const receipt = sdkReproduction(manifest, attested, target);
+  const fresh = await check('new-issuer-process', {}, receipt);
+  expect(fresh.source.reproduced).toEqual({ ...attested.reproduced, verifiedManifestSha256: manifest });
+  expect({ builds, reused }).toEqual({ builds: 2, reused: 2 });
+  await check('new-node-executable', {}, sdkReproduction(manifest, attested, { ...target, executableSha256: 'e'.repeat(64) }));
+  expect({ builds, reused }).toEqual({ builds: 3, reused: 2 });
   // The package remains otherwise identical and the clean BUILD.json is preserved.
   await fs.writeFile(path.join(pkg, 'dist/index.js'), 'export default 2;\n');
-  await expect(check('forged')).rejects.toThrow(/archive differs from the committed SHA-512/);
-  expect({ builds, reused }).toEqual({ builds: 3, reused: 1 });
+  await expect(check('forged', {}, receipt)).rejects.toThrow(/archive differs from the committed SHA-512/);
+  await expect(check('forged-in-process')).rejects.toThrow(/archive differs from the committed SHA-512/);
+  expect({ builds, reused }).toEqual({ builds: 5, reused: 2 });
 }, 60_000);

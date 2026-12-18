@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { collect, inspectStore, producerReceipt, verifyMembers } from '../../.xec/release/intake.js';
 import { deliver } from '../../.xec/release/deliver.js';
+import { sdkReproduction } from '../../apps/omnitron/data/operations/sdk-reproduction.js';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 const input = { role: 'return', commit: 'a'.repeat(40), sdk: 'b'.repeat(40), runId: 'build', pipelineId: 'pipeline',
@@ -95,6 +96,21 @@ test('issuer store binds source, SDK, declarations, gate outcomes and original l
   await writeFile(join(root, release, 'gate-logs/integration_app.log'), 'ok');
   await check(input);
   await assert.rejects(check({ ...input, sdk: input.commit }), /identity/);
+  const prior = hash('serving');
+  doc.omni.repo = 'file:///upstream';
+  doc.omni.reproduced = { tree: input.commit, verifiedManifestSha256: prior,
+    packages: [{ name: 'sample', version: '1', file: 'sample.tgz',
+      integrity: 'sha512-' + createHash('sha512').update('verified').digest('base64') }] };
+  doc.builtWith = { target: { platform: 'linux', arch: 'arm64', node: 'v22.0.0', abi: '127', executableSha256: hash('node'), libc: '2.43' } };
+  const sdkReceipt = sdkReproduction(prior, doc.omni, doc.builtWith.target);
+  const warm = { ...proof, manifest: hash(JSON.stringify(doc)) };
+  const capture = JSON.stringify({ release, commit: input.commit, manifestSha256: warm.manifest });
+  warm.declarations = hash(capture);
+  await writeFile(join(root, release, 'manifest.json'), JSON.stringify(doc));
+  await writeFile(join(root, '.remote-sources', warm.declarations + '.json'), capture);
+  await assert.rejects(inspectStore(root, input, warm), /not admitted/);
+  await assert.rejects(inspectStore(root, { ...input, sdkReceipt: 'reproduce' }, warm), /not admitted/);
+  await inspectStore(root, { ...input, sdkReceipt }, warm);
   await writeFile(join(root, release, 'manifest.json'), '{}');
   await assert.rejects(check(input), /differ/);
 });

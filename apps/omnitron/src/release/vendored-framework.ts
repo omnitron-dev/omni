@@ -13,6 +13,7 @@ import { checkoutFrameworkSource, defaultFrameworkSource, type FrameworkStep } f
 import { parseFrameworkSource, type FrameworkSource } from '../shared/framework-source.js';
 import type { ReleaseSource } from './manifest.js';
 import { targetRuntime } from './target-runtime.js';
+import { sdkReproduction } from '../../data/operations/sdk-reproduction.js';
 
 const exec = promisify(execFile);
 const SHA = /^[0-9a-f]{40}$/;
@@ -63,7 +64,8 @@ interface Reproduction {
   readonly run: FrameworkStep;
   /** Private to the build process. A project can supply archive bytes, never an accepted proof. */
   readonly accepted?: Set<string>;
-  readonly onReuse?: () => void;
+  readonly issuerReceipt?: string;
+  readonly onReuse?: (manifest?: string) => void;
   readonly signal?: AbortSignal;
 }
 
@@ -118,15 +120,27 @@ export async function reproduceVendoredFramework(packages: readonly VendoredPack
   const [head, tree, epoch] = (await git(source, ['show', '-s', '--format=%H %T %ct', 'HEAD'], signal)).stdout.trim().split(' ');
   if (head !== commit || !tree || !SHA.test(tree) || !epoch) throw Error('The upstream checkout differs from the requested commit');
   const buildEnv = { ...env, SOURCE_DATE_EPOCH: epoch, TURBO_FORCE: 'true', TURBO_CONCURRENCY: '3' };
-  const proof = options.accepted && await reproductionKey(source, identity, tree, packages, buildEnv, signal);
-  if (proof && options.accepted?.has(proof)) {
+  // A cold issuer can reuse an independently accepted *result*, never an
+  // unverified build directory. New inputs always require reproduction.
+  const receipt = options.issuerReceipt;
+  let verifiedManifestSha256: string | undefined;
+  if (receipt !== undefined && receipt !== 'reproduce') {
+    if (!/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(receipt)) throw Error('Invalid issuer SDK receipt');
+    const manifest = receipt.slice(0, 64);
+    const current = sdkReproduction(manifest, { ...identity, reproduced: { tree, packages } }, await targetRuntime());
+    if (current === receipt) verifiedManifestSha256 = manifest;
+  }
+  const proof = !verifiedManifestSha256 && options.accepted
+    ? await reproductionKey(source, identity, tree, packages, buildEnv, signal) : undefined;
+  if (verifiedManifestSha256 || (proof && options.accepted?.has(proof))) {
     const verified = new Map<string, Awaited<ReturnType<typeof inspectFrameworkArchive>>>();
     for (const pkg of packages) {
       const bytes = await verifyCommittedArchive(projectDir, projectCommit, pkg, signal);
       verified.set(pkg.name, await inspectFrameworkArchive(pkg, Readable.from(bytes), signal, commit));
     }
-    options.onReuse?.();
-    return verifiedFramework({ ...identity, reproduced: { tree, packages } }, verified);
+    options.onReuse?.(verifiedManifestSha256);
+    return verifiedFramework({ ...identity, reproduced: { tree, packages,
+      ...(verifiedManifestSha256 && { verifiedManifestSha256 }) } }, verified);
   }
   await run('pnpm', ['install', '--frozen-lockfile'], source, buildEnv);
   // The selected source owns its complete build contract, including auxiliary

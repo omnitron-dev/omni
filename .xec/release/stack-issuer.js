@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
+import { sdkReproduction } from '../../apps/omnitron/data/operations/sdk-reproduction.js';
 import { gitFor } from './stack.js';
 import { collect } from './intake.js';
 
@@ -23,7 +24,10 @@ export function bindIssuer(template, profile, builder, pin) {
   const { commit, tree, attempt, bundleSha256 } = pin;
   if (!sha(commit) || !sha(tree) || !sha(builder.sdk) || !digest(bundleSha256) ||
       !/^[a-f0-9]{32}$/.test(attempt)) throw Error('Invalid issuer pin');
-  const fields = { commit, tree, attempt, short: commit.slice(0, 12), bundleSha256, bundle: commit + '.bundle' };
+  const { sdkReceipt = 'reproduce' } = pin;
+  if (sdkReceipt !== 'reproduce' && (typeof sdkReceipt !== 'string' || !/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(sdkReceipt)))
+    throw Error('Invalid issuer SDK receipt');
+  const fields = { commit, tree, attempt, short: commit.slice(0, 12), bundleSha256, bundle: commit + '.bundle', sdkReceipt };
   const used = new Set();
   const definition = JSON.parse(template.replace(/\{\{(\w+)\}\}/g, (_, key) => {
     if (!Object.hasOwn(fields, key)) throw Error('Unknown issuer parameter');
@@ -152,12 +156,33 @@ export async function buildRun(pipelines, definition, state, save, progress, sig
   }
 }
 
-export async function issueCandidate(profile, builder, pipelines, state, save, progress) {
+// The caller has just rechecked preparation and the live launch of this
+// incumbent. Only use its exact, accepted manifest as the source of proof.
+export async function servingSdkReceipt(builder, incumbent) {
+  const { release, commit, manifestSha256 } = incumbent;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/.test(release) || release.includes('..') ||
+      !sha(commit) || !digest(manifestSha256)) throw Error('Invalid serving SDK source');
+  const file = join(builder.store, 'qualified-' + release, release, 'manifest.json');
+  if (!await exists(file)) return 'reproduce';
+  if (!(await lstat(file)).isFile() || await realpath(file) !== file) throw Error('Unexpected SDK manifest path');
+  const bytes = await readFile(file);
+  if (createHash('sha256').update(bytes).digest('hex') !== manifestSha256) throw Error('Serving SDK manifest digest changed');
+  const manifest = JSON.parse(bytes);
+  if (manifest.id !== release || manifest.project?.commit !== commit ||
+      !manifest.gates?.length || !manifest.gates.every(gate => gate.status === 'passed'))
+    throw Error('Serving SDK manifest differs from the admitted release');
+  if (!manifest.omni?.reproduced || manifest.omni.commit !== builder.sdk || !manifest.builtWith?.target)
+    return 'reproduce';
+  return sdkReproduction(manifestSha256, manifest.omni, manifest.builtWith.target);
+}
+
+export async function issueCandidate(profile, builder, pipelines, state, save, progress, incumbent) {
   const { commit } = state;
   const template = await issuerTemplate(builder);
   if (!state.runId) {
+    const sdkReceipt = template.includes('{{sdkReceipt}}') ? await servingSdkReceipt(builder, incumbent) : 'reproduce';
     const capture = await snapshot(profile, builder, commit);
-    await save({ ...capture, runId: randomUUID() });
+    await save({ ...capture, sdkReceipt, runId: randomUUID() });
   }
   const attempt = state.runId.replaceAll('-', '');
   const definition = bindIssuer(template, profile, builder, { ...state, attempt });
@@ -165,5 +190,5 @@ export async function issueCandidate(profile, builder, pipelines, state, save, p
   const { pipelineId, revision, runId, sourceRoot } = state;
   const releases = join(builder.issuer.mount, 'candidate-' + commit.slice(0, 12) + '-' + attempt, 'releases');
   return collect(profile, { role: 'candidate', commit, pipelineId, revision, runId, sourceRoot, step: builder.step,
-    store: builder.store, sdk: builder.sdk, issuer: { ...builder.issuer, releases } }, pipelines);
+    store: builder.store, sdk: builder.sdk, sdkReceipt: state.sdkReceipt, issuer: { ...builder.issuer, releases } }, pipelines);
 }

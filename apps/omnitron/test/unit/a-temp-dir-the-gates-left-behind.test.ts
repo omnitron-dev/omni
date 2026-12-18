@@ -95,7 +95,7 @@ describe('the temporary directory goes however the build ends', () => {
 describe('a build request cannot choose it', () => {
   it('refuses TMPDIR, and still takes what the gates need', () => {
     expect(() => checkedEnv({ TMPDIR: '/Users/someone/.tmp' })).toThrow(/may not set TMPDIR/);
-    for (const key of ['OMNITRON_RELEASES_DIR', 'TMP', 'TEMP'])
+    for (const key of ['OMNITRON_RELEASES_DIR', 'OMNITRON_ISSUER_SDK_RECEIPT', 'TMP', 'TEMP'])
       expect(() => checkedEnv({ [key]: '/somewhere' })).toThrow(/may not set/);
     expect(checkedEnv({ TEST_DATABASE__PORT: '5433' })).toEqual({ TEST_DATABASE__PORT: '5433' });
   });

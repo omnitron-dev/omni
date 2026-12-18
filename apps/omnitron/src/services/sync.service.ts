@@ -37,7 +37,8 @@ import {
   LEDGER_BACKLOG_INTERVAL_MS,
   type IngestOutcome,
 } from './sync-policy.js';
-import { planRetention, batchesPerPass, type RetentionPlan } from './log-retention.js';
+import { planRetention, type RetentionPlan } from './log-retention.js';
+import { RetentionPages } from './retention-pages.js';
 import { historyCoverage } from './replication-history.js';
 import { projectStorageAlert, STORAGE_ALERT_FORMAT } from './host-storage-alert.js';
 import { CRITICAL_ALERT_FORMAT, projectCriticalAlert } from './critical-alert.js';
@@ -79,6 +80,8 @@ export type SyncExecutor = Kysely<OmnitronDatabase> | Transaction<OmnitronDataba
  * delivered, which is how the "zero data loss" guarantee was losing data.
  */
 export interface IngestBatchResult {
+  /** This entire attempt was cancelled. Retry from the source on a later sweep. */
+  cancelled?: true;
   /** Durable payload receipts; omitted by older peers. */
   receiptVersion?: 1;
   committedIds?: string[];
@@ -233,6 +236,7 @@ export class SyncService {
   // Scheduling only. The database owns every row until an authenticated receipt.
   private readonly offeredAlerts = new Set<string>();
   private fifoDue = false;
+  private readonly expiry = new RetentionPages('sync_ingested');
   private lastSyncAt: number | null = null;
   /** At most 60 one-second buckets, independent of batch size and polling rate. */
   private readonly deliveries = new Map<number, number>();
@@ -830,7 +834,7 @@ export class SyncService {
       throw new Error(`Checksum mismatch for batch ${batch.batchId}. Expected ${expectedChecksum}, got ${batch.checksum}. Batch rejected.`);
     }
 
-    const { outcome, causes } = await this.ingest(batch.nodeId, batch.entries);
+    const { outcome, causes, cancelled } = await this.ingest(batch.nodeId, batch.entries);
 
     if (outcome.failed.length > 0) {
       this.logger.warn(
@@ -865,6 +869,7 @@ export class SyncService {
     const acceptedIds = outcome.accepted.filter(id => !discarded.has(id));
     const duplicateIds = outcome.duplicates.filter(id => !discarded.has(id));
     return {
+      ...(cancelled && { cancelled }),
       receiptVersion: 1,
       committedIds: [...receipts.filter(row => row.outcome === 'committed').map(row => row.entryId), ...reconciled],
       // Kept as a number for the existing RPC contract; the id lists are
@@ -902,7 +907,7 @@ export class SyncService {
   private async ingest(
     nodeId: string,
     entries: SyncBatch['entries'],
-  ): Promise<{ outcome: IngestOutcome; causes: Map<string, number> }> {
+  ): Promise<{ outcome: IngestOutcome; causes: Map<string, number>; cancelled?: true }> {
     const outcome: IngestOutcome = { accepted: [], duplicates: [], failed: [], discarded: [] };
     const taken: SyncBatch['entries'] = [];
     let began = false;
@@ -927,8 +932,10 @@ export class SyncService {
       // into individual transactions amplifies load and overrides cancellation.
       // The transaction may have claimed IDs before the rollback. None of
       // those claims are receipts, including tentative duplicates.
-      if (!began || (err && typeof err === 'object' && 'code' in err && err.code === '57014')) {
+      const cancelled = !!err && typeof err === 'object' && 'code' in err && err.code === '57014';
+      if (!began || cancelled) {
         return {
+          ...(cancelled && { cancelled: true }),
           outcome: { accepted: [], duplicates: [], discarded: [], failed: entries.map(entry => entry.id) },
           causes: new Map([[cause, entries.length]]),
         };
@@ -1193,7 +1200,7 @@ export class SyncService {
       void this.pruneLedger().then((removed) => {
         if (this.disposed) return;
         const plan = planRetention(LEDGER_WINDOW_DAYS);
-        this.scheduleLedgerPrune(plan && removed >= plan.maxThisPass ? LEDGER_BACKLOG_INTERVAL_MS : LEDGER_INTERVAL_MS);
+        this.scheduleLedgerPrune(plan && (this.expiry.more || removed >= plan.maxThisPass) ? LEDGER_BACKLOG_INTERVAL_MS : LEDGER_INTERVAL_MS);
       });
     }, delayMs);
     this.ledgerTimer.unref();
@@ -1209,9 +1216,8 @@ export class SyncService {
    * claim is needed only while its node may offer the entry again — see the
    * window's own comment for why a day covers that.
    *
-   * By a subquery on the key, like the buffer's eviction, so no statement
-   * binds a parameter per row; `batchSize` rows at a time, so no statement
-   * holds the ingest path's inserts behind it for long.
+   * PostgreSQL locks the oldest eligible tuples and consumes their physical
+   * addresses in one statement. A busy page yields to the live writer.
    *
    * Said at info whenever it removed something, with the oldest claim left:
    * a month from now, «the ledger is stable» must be tellable from «the
@@ -1222,21 +1228,7 @@ export class SyncService {
 
     let removed = 0;
     try {
-      for (let i = 0; i < batchesPerPass(plan); i++) {
-        if (this.disposed) break;
-        const oldest = this.db
-          .selectFrom('sync_ingested')
-          .select(['nodeId', 'entryId'])
-          .where('ingestedAt', '<', plan.cutoff)
-          .limit(plan.batchSize);
-        const result = await this.db
-          .deleteFrom('sync_ingested')
-          .where(({ eb, refTuple }) => eb(refTuple('nodeId', 'entryId'), 'in', oldest.$asTuple('nodeId', 'entryId')))
-          .executeTakeFirst();
-        const n = Number(result.numDeletedRows);
-        removed += n;
-        if (n < plan.batchSize) break;
-      }
+      await this.expiry.run(this.db, plan, () => this.disposed, total => { removed = total; });
 
       if (removed > 0) {
         const left = await this.db
@@ -1252,7 +1244,7 @@ export class SyncService {
           },
           'Pruned sync ledger claims past the dedup window'
         );
-      } else {
+      } else if (!this.expiry.more) {
         this.logger.debug({ cutoff: plan.cutoff.toISOString() }, 'Sync ledger holds nothing past the dedup window');
       }
     } catch (err) {

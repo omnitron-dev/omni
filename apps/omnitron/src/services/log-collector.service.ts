@@ -21,7 +21,8 @@ import type { LogIngestionStats } from '../shared/dto/logs.js';
 import type { ProcessOutputContext } from '@omnitron-dev/titan-pm';
 import { sql, type Kysely, type ExpressionBuilder, type Expression, type SqlBool, type Transaction } from 'kysely';
 
-import { planRetention, batchesPerPass } from './log-retention.js';
+import { planRetention } from './log-retention.js';
+import { RetentionPages } from './retention-pages.js';
 import { jsonContains, dialectOf, type SqlDialect } from '../database/dialect.js';
 import type { OmnitronDatabase } from '../database/schema.js';
 import { EventEmitter } from 'node:events';
@@ -143,6 +144,7 @@ export class LogCollectorService extends EventEmitter {
   private retentionTimer: NodeJS.Timeout | null = null;
   /** Days of history to keep in the table. Zero or less disables pruning. */
   private retentionDays = 0;
+  private readonly expiry = new RetentionPages('logs');
   /**
    * Set alongside retention rather than injected.
    *
@@ -222,7 +224,7 @@ export class LogCollectorService extends EventEmitter {
         const plan = planRetention(this.retentionDays);
         if (!plan || this.disposed) return;
         this.scheduleRetention(
-          removed >= plan.maxThisPass ? RETENTION_BACKLOG_INTERVAL_MS : RETENTION_INTERVAL_MS
+          (this.expiry.more || removed >= plan.maxThisPass) ? RETENTION_BACKLOG_INTERVAL_MS : RETENTION_INTERVAL_MS
         );
       });
     }, delayMs);
@@ -242,22 +244,7 @@ export class LogCollectorService extends EventEmitter {
 
     let removed = 0;
     try {
-      for (let i = 0; i < batchesPerPass(plan); i++) {
-        if (this.disposed) break;
-        const doomed = await this.db
-          .selectFrom('logs')
-          .select('id')
-          .where('timestamp', '<', plan.cutoff)
-          .limit(plan.batchSize)
-          .execute();
-
-        if (doomed.length === 0) break;
-        await this.db
-          .deleteFrom('logs')
-          .where('id', 'in', doomed.map((r) => String(r.id)))
-          .execute();
-        removed += doomed.length;
-      }
+      await this.expiry.run(this.db, plan, () => this.disposed, total => { removed = total; });
 
       if (removed > 0) {
         this.logger?.info?.(

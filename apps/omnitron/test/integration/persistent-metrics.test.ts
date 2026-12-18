@@ -5,6 +5,7 @@ import { sql } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { PostgresMetricsStorage, MetricsService } from '@omnitron-dev/titan-metrics';
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
+import { CONTROLLER_PAGE_ROWS } from '../../src/services/sync-policy.js';
 import { readMetricsWaits } from '../../src/database/metrics-waits.js';
 import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { migration as vacuumPolicy } from '../../src/database/migrations/019_retention_vacuum.js';
@@ -40,6 +41,24 @@ afterAll(async () => { await own?.drop(); });
 beforeEach(async () => { if (available.ok) await sql`TRUNCATE metrics_samples, sync_ingested`.execute(own.db); });
 
 describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () => {
+  it('drains a queued controller page in one durable transaction with bounded statements', async () => {
+    const commits: number[] = [];
+    const storage = new PostgresMetricsStorage(own.db, { afterWrite: async (trx, samples) => {
+      expect(trx.isTransaction).toBe(true);
+      commits.push(samples.length);
+    } });
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false },
+      storage: { type: 'postgres', batchSize: CONTROLLER_PAGE_ROWS } }, storage);
+    const size = CONTROLLER_PAGE_ROWS + 7;
+    const points = Array.from({ length: size }, (_, i) => ({ id: 'local-' + i, name: 'latency', value: i, timestamp: at, labels: {} }));
+    service.recordBatch(points);
+    await service.flush();
+    expect(commits).toEqual([CONTROLLER_PAGE_ROWS, 7]);
+    expect(await count('metrics_samples')).toBe(size);
+    expect(service.getStorageStatus()).toMatchObject({ pendingSamples: 0, droppedSamples: 0, writtenSamples: size });
+    await service.stop();
+  });
+
   it('shrinks a timed-out insert on the next write, keeps one transaction and recovers its limit', async () => {
     const batches: number[] = [];
     let rejectOutbox = true;
@@ -87,6 +106,7 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     await own.db.transaction().execute(async lock => {
       await sql`LOCK TABLE metrics_samples IN SHARE MODE`.execute(lock);
       const result = await service.receiveBatch(request);
+      expect(result.cancelled).toBe(true);
       expect(result.failedIds).toHaveLength(entries.length);
       expect(result.committedIds).toEqual([]);
     });

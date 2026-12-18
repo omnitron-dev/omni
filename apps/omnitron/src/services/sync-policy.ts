@@ -32,6 +32,9 @@
  * rather than theoretical. They are fixed together or not at all.
  */
 
+/** A transaction can amortize a journal flush across several bounded SQL statements. */
+export const CONTROLLER_PAGE_ROWS = 1_000;
+
 /** What the master did with each entry of a batch. */
 export interface IngestOutcome {
   /** Claimed and dropped: the master can never store them. */

@@ -22,6 +22,7 @@ import { TitanAuthModule } from '@omnitron-dev/titan-auth';
 import { SchedulerModule } from '@omnitron-dev/titan-scheduler';
 import { CONTROL_PLANE_READ_ROLES } from '../shared/roles.js';
 import { TitanHealthModule } from '@omnitron-dev/titan-health';
+import { CONTROLLER_PAGE_ROWS } from '../services/sync-policy.js';
 import { TitanMetricsModule, METRICS_STORAGE_TOKEN, PostgresMetricsStorage, SQLiteMetricsStorage, type MetricsDatabase } from '@omnitron-dev/titan-metrics';
 
 import { OrchestratorService } from '../orchestrator/orchestrator.service.js';
@@ -293,6 +294,9 @@ export function createDaemonModule(ecosystemConfig: IEcosystemConfig, dc: IDaemo
         },
         storage: {
           type: isSlave ? 'sqlite' : 'postgres',
+          // Drain a controller backlog with one durable commit per page. Titan
+          // still adapts statement size independently inside that transaction.
+          ...(!isSlave && { batchSize: CONTROLLER_PAGE_ROWS }),
           flushInterval: 5_000,
         },
         retention: {

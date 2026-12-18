@@ -31,7 +31,7 @@ import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
 import { checkTicket } from '../services/alert-drill.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
-import { sweepMadeProgress } from '../services/sync-policy.js';
+import { CONTROLLER_PAGE_ROWS, sweepMadeProgress } from '../services/sync-policy.js';
 import { assertMeshCredentialEndpoint, directLink, stableNodeUuid, type MeshDialer, type MeshLink } from './mesh-link.js';
 
 // =============================================================================
@@ -106,6 +106,8 @@ export interface SlaveConnection {
   pull?: { peer: unknown; startedAt: number; sweepsSkipped: number } | null;
   /** A reconnect drill may fence the next pull on this peer only. */
   drillPeer?: object | null;
+  /** Per enrolled connection, independent of the size of each SQL statement. */
+  nextPullRows?: number;
   generation?: number;
   removed?: boolean;
   cleanup?: Promise<void> | null;
@@ -998,7 +1000,9 @@ export class SlaveConnector {
       // Pull in batches until slave buffer is empty
       while (conn.peer === peer && conn.status === 'connected' && conn.drillPeer !== peer) {
         await this.ensureCredential(conn, peer);
-        const drained = await syncProxy.drainBuffer({ limit: 1000, storageAlertVersion: 1, criticalAlertVersion: 1 });
+        const targetRows = conn.nextPullRows ?? CONTROLLER_PAGE_ROWS;
+        const limit = Math.min(targetRows, 10_000 - totalPulled);
+        const drained = await syncProxy.drainBuffer({ limit, storageAlertVersion: 1, criticalAlertVersion: 1 });
         await this.ensureCredential(conn, peer);
         if (conn.peer !== peer || conn.status !== 'connected') return;
         if (!drained || !drained.entries || drained.entries.length === 0) break;
@@ -1015,6 +1019,13 @@ export class SlaveConnector {
         // so anything that went wrong from here on lost the data on both
         // sides while this loop logged the failure at debug level.
         const result = await this.syncService.receiveBatch(batch);
+        if (conn.peer !== peer || conn.status !== 'connected') return;
+        if (result.cancelled) {
+          // A successful SQL prefix rolled back too. Do not re-drain that same
+          // page, acknowledge anything, or override cancellation in this sweep.
+          conn.nextPullRows = Math.max(1, Math.floor(targetRows / 2));
+          throw new Error(`Replication stalled: PostgreSQL cancelled a page of ${ids.length} (57014). Next pull limit: ${conn.nextPullRows}`);
+        }
         // Discards are released too: the master has said it can never store
         // them, so holding them parks the buffer behind an entry that will
         // be refused identically forever. Each one was logged at ERROR.
@@ -1030,6 +1041,10 @@ export class SlaveConnector {
             version: 1, committedIds: result.committedIds ?? [], discardedIds: result.discardedIds ?? [],
           } }) });
           if (conn.peer === peer) {
+            // Grow only on a full, confirmed page after a successful source
+            // acknowledgement. A short priority page says nothing about capacity.
+            if (limit === targetRows && limit < CONTROLLER_PAGE_ROWS && ids.length === limit && result.committedIds?.length === limit)
+              conn.nextPullRows = Math.min(CONTROLLER_PAGE_ROWS, limit + Math.ceil(limit / 4));
             conn.lastPullAt = Date.now();
             conn.lastPullError = null;
           }

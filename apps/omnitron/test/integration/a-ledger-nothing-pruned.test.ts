@@ -25,6 +25,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
 import { LEDGER_FIRST_PASS_DELAY_MS, LEDGER_INTERVAL_MS, LEDGER_WINDOW_DAYS } from '../../src/services/sync-policy.js';
+import { RetentionPages } from '../../src/services/retention-pages.js';
 import { planRetention } from '../../src/services/log-retention.js';
 import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { requiresTestPostgres } from './requires-test-postgres.js';
@@ -90,6 +91,41 @@ function batch(id: string): SyncBatch {
 }
 
 describe.skipIf(!testPg.ok)('a ledger nothing pruned', () => {
+  it('skips locked claims and rechecks exact timestamps without changing the cutoff', async () => {
+    const now = Date.now();
+    const plan = { cutoff: new Date(now), batchSize: 3, maxThisPass: 4 };
+    await claimed('older', 5000, now);
+    await claimed('busy', 6000, now);
+    await claimed('boundary', 0, now);
+    const pages = new RetentionPages('sync_ingested');
+    await db.transaction().execute(async trx => {
+      await trx.selectFrom('sync_ingested').select('entryId').where('entryId', '=', 'busy').forUpdate().execute();
+      expect(await pages.run(db, plan, () => false)).toBe(1);
+      expect(pages.more).toBe(true);
+      expect(await claims()).toEqual(['boundary', 'busy']);
+    });
+    expect(await pages.run(db, plan, () => false)).toBe(1);
+    expect(pages.more).toBe(false);
+    expect(await claims()).toEqual(['boundary']);
+  });
+
+  it('removes only the oldest eligible log tuples within the remaining pass budget', async () => {
+    const page = new RetentionPages('logs');
+    const now = new Date('2020-04-01T00:00:00.000Z');
+    const plan = { cutoff: now, batchSize: 3, maxThisPass: 1 };
+    await db.insertInto('logs').values([0, 1000, -2000, -1000].map(offset => ({
+      timestamp: new Date(now.getTime() + offset), nodeId: NODE, app: 'verify-retention', level: 'info',
+      message: String(offset), labels: null, traceId: null, spanId: null, metadata: null,
+    }))).execute();
+    const remaining = async () => (await db.selectFrom('logs').select('message').where('app', '=', 'verify-retention')
+      .orderBy('timestamp').execute()).map(v => v.message);
+    expect(await page.run(db, plan, () => false)).toBe(1);
+    expect(await remaining()).toEqual(['-1000', '0', '1000']);
+    expect(await page.run(db, plan, () => true)).toBe(0);
+    expect(await page.run(db, plan, () => false)).toBe(1);
+    expect(await remaining()).toEqual(['0', '1000']);
+  });
+
   it('forgets claims older than the window and keeps every younger one', async () => {
     const now = Date.now();
     const window = LEDGER_WINDOW_DAYS * 24 * HOUR;

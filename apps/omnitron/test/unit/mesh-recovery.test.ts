@@ -347,6 +347,47 @@ describe('mesh recovery and resource ownership', () => {
     expect(c.getConnections()[0]?.syncStatus?.pendingItems).toBe(23);
   });
 
+  it('backs off a cancelled transaction on the next sweep and recovers only on confirmed delivery', async () => {
+    const c = connector();
+    const pending = Array.from({ length: 1_500 }, (_, n) => ({ id: String(n) }));
+    const offered: number[] = [], durable = new Set<string>();
+    let cancel = true, loseAck = true;
+    const ackDrained = vi.fn(async ({ ids, receipt }: { ids: string[]; receipt: { committedIds: string[] } }) => {
+      if (loseAck) { loseAck = false; throw new Error('Lost confirmation'); }
+      expect(receipt.committedIds).toEqual(ids);
+      expect(pending.splice(0, ids.length).map(row => row.id)).toEqual(ids);
+    });
+    const drainBuffer = async ({ limit }: { limit: number }) => {
+      offered.push(limit);
+      return { entries: pending.slice(0, limit) };
+    };
+    const remote = { queryInterface: async () => ({ drainBuffer, ackDrained }) };
+    (c as any).syncService = { receiveBatch: async ({ entries }: { entries: { id: string }[] }) => {
+      const ids = entries.map(e => e.id);
+      if (cancel) { cancel = false; return { cancelled: true, failedIds: ids }; }
+      const acceptedIds = ids.filter(id => !durable.has(id)), duplicateIds = ids.filter(id => durable.has(id));
+      for (const id of ids) durable.add(id);
+      return { acceptedIds, duplicateIds, discardedIds: [], receiptVersion: 1, committedIds: ids };
+    } };
+    const conn = { config, authenticated: true,
+      link: { via: 'ssh-tunnel', url: 'tcp://127.0.0.1:1', token: 'worker-service', expiresAt: Date.now() + 300_000 },
+      peer: remote, status: 'connected', lastPullError: null };
+    const pull = () => (c as any).pullSyncData('test.invalid:9700', conn);
+    await pull();
+    expect(conn.lastPullError).toContain('57014');
+    expect(offered).toEqual([1_000]);
+    expect(ackDrained).not.toHaveBeenCalled();
+    await pull();
+    expect(durable.size).toBe(500);
+    expect(pending).toHaveLength(1_500);
+    expect(offered).toEqual([1_000, 500]);
+    await pull();
+    expect(offered.slice(2, 4)).toEqual([500, 625]);
+    expect(pending).toHaveLength(0);
+    expect(durable.size).toBe(1_500);
+    expect(conn.lastPullError).toBeNull();
+  });
+
   it('retains a stalled ingestion cause until a successful pull, without acknowledging rejected entries', async () => {
     const c = connector();
     const ackDrained = vi.fn();

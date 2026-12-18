@@ -73,15 +73,24 @@ describe('public review of passive host bindings', () => {
     const stack = { type: 'remote', nodes: [{ nodeId: target.nodeId, host: 'fixture.invalid' }], serviceOverrides: overrides };
     const release = { id: target.release, remoteDefinitions: new Map(), manifestSha256: target.manifestSha256,
       manifest: { project: { commit: target.commit } } };
-    const mock = { loadProjectConfig: vi.fn(async () => ({})), resolveStacks: () => ({ ledger: stack }),
+    const config = { stacks: { ledger: stack, unrelated: {} } };
+    const mock = { loadProjectConfig: vi.fn(async () => config), registry: { get: () => ({ path: import.meta.dirname }) },
+      placement: vi.fn((_project: string, name: string) => {
+        if (name !== 'ledger') throw Error('Unrelated placement unavailable');
+        return undefined;
+      }),
       resolveNodeCredentials: vi.fn(async () => ({ expectedHostFingerprint: target.sshFingerprint })),
       admitRelease: vi.fn(async () => release), collectDeclaredServices: vi.fn(async () => services),
       resolveOverrideSecrets: vi.fn(() => { throw Error('A public review cannot read the vault'); }) };
-    const review = ProjectService.prototype.reviewStackHostBindings.bind(mock as unknown as ProjectService);
+    const service: ProjectService = Object.assign(Object.create(ProjectService.prototype), mock);
+    const review = service.reviewStackHostBindings.bind(service);
     await expect(review(target)).resolves.toHaveProperty('digest');
+    expect(mock.placement).toHaveBeenCalledExactlyOnceWith('demo', 'ledger');
     expect(mock.resolveNodeCredentials).toHaveBeenCalledWith('fixture.invalid', 9700, 'receiver');
-    expect(mock.collectDeclaredServices).toHaveBeenCalledWith('demo', stack, {}, { definitions: release.remoteDefinitions });
+    expect(mock.collectDeclaredServices).toHaveBeenCalledWith('demo', stack, config, { definitions: release.remoteDefinitions });
     expect(mock.resolveOverrideSecrets).not.toHaveBeenCalled();
+    await expect(review({ ...target, stack: 'missing' })).rejects.toThrow(/pinned recipient/);
+    expect(mock.resolveNodeCredentials).toHaveBeenCalledTimes(1);
     await expect(review({ ...target, nodeId: 'unregistered' })).rejects.toThrow(/pinned recipient/);
     mock.admitRelease.mockRejectedValueOnce(Error('release changed'));
     await expect(review(target)).rejects.toThrow(/release changed/);

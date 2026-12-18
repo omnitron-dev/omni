@@ -368,31 +368,39 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     const until = performance.now() + 10_000;
     let removed = 0;
     let batches = 0;
+    // Seek within this pass only. Include ties at the page boundary. A new
+    // pass starts at the oldest key to pick up backfills and released locks.
+    let lower: string | null = null;
     do {
       const limit = this.cleanupRows;
-      // The timestamp index locates the oldest page. Lock those tuples and
-      // consume their physical addresses in this statement only. Looking them
-      // up again via random text primary keys makes a cold index very costly.
       const started = performance.now();
+      const seek = lower === null ? sql`` : sql`AND "timestamp" >= ${lower}::bigint`;
       try {
-        const page = await this.withStatementTimeout(async db => {
-          const deletion = await sql`
+        const page: { count: number; more: boolean; latest: string | null } = await this.withStatementTimeout(async db => {
+          // Keep physical tuple IDs inside the statement. Advance on the
+          // timestamps actually deleted, only after their transaction commits.
+          const deletion = await sql<{ n: number; latest: string | null }>`
             WITH expired AS MATERIALIZED (
-              SELECT ctid FROM metrics_samples WHERE "timestamp" < ${cutoff}
+              SELECT ctid FROM metrics_samples WHERE "timestamp" < ${cutoff} ${seek}
               ORDER BY "timestamp" LIMIT ${limit} FOR UPDATE SKIP LOCKED
+            ), removed AS (
+              DELETE FROM metrics_samples AS sample USING expired
+              WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${cutoff}
+              RETURNING sample."timestamp"
             )
-            DELETE FROM metrics_samples AS sample USING expired
-            WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${cutoff}
+            SELECT count(*)::int AS n, max("timestamp")::text AS latest FROM removed
           `.execute(db);
-          const count = Number(deletion.numAffectedRows);
-          // A short page can still leave rows locked by another transaction.
+          const { n: count, latest } = deletion.rows[0]!;
+          // Probe the entire expired range on short pages, including the
+          // prefix skipped by the seek and any rows locked by other writers.
           const more = count === limit || Boolean(await db.selectFrom('metrics_samples')
             .select('timestamp').where('timestamp', '<', cutoff).orderBy('timestamp').limit(1).executeTakeFirst());
-          return { count, more };
+          return { count, more, latest };
         });
         batches++;
         removed += page.count;
         if (page.count < limit) return { removed, batches, more: page.more };
+        lower = page.latest;
         if (performance.now() - started < this.statementTimeoutMs / 4) {
           this.cleanupRows = Math.min(1_000, limit * 2);
         }

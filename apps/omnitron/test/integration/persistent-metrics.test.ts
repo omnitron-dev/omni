@@ -32,9 +32,11 @@ function master(persistent = true) {
 const count = async (table: 'sync_ingested' | 'metrics_samples') => Number((await sql<{ n: string }>`SELECT count(*) AS n FROM ${sql.table(table)}`.execute(own.db)).rows[0]!.n);
 
 let inserts = 0;
+let onExpiry: ((statement: string) => void) | undefined;
 let onInsert: (() => void) | undefined;
 beforeAll(async () => {
   if (available.ok) own = await databaseOfItsOwn(url, `omnitron_metric_commit_${process.pid}`, statement => {
+    if (/DELETE FROM metrics_samples AS sample/i.test(statement)) onExpiry?.(statement);
     if (/^insert into "metrics_samples"/i.test(statement)) { inserts++; onInsert?.(); }
   });
 });
@@ -300,6 +302,29 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     await storage.write([{ ...samples[0]!, id: 'expired', timestamp: Date.now() - 2 * 86_400_000 }]);
     await storage.cleanup(86_400_000);
     expect(await count('metrics_samples')).toBe(30);
+  });
+
+  it('seeks between expiration pages, includes timestamp ties and revisits skipped history', async () => {
+    const storage = new PostgresMetricsStorage(own.db);
+    const pages: string[] = [];
+    const point = (id: string, timestamp: number) => ({ id, timestamp, name: 'n', value: 1, labels: {} });
+    const current = Date.now();
+    await storage.write([point('locked', 1), point('recent', current)]);
+    await sql`INSERT INTO metrics_samples (id, timestamp, app, name, value, labels, series)
+      SELECT n::text, 2 + n / 1500, 'api', 'n', 1, '{}', 's' FROM generate_series(1, 3001) n`.execute(own.db);
+    onExpiry = text => { pages.push(text); };
+    try {
+      await own.db.transaction().execute(async lock => {
+        await sql`SELECT id FROM metrics_samples WHERE id = 'locked' FOR UPDATE`.execute(lock);
+        expect(await storage.cleanup(86_400_000)).toEqual({ removed: 3001, batches: 4, more: true });
+        expect(await count('metrics_samples')).toBe(2);
+      });
+      // Late and previously locked data are both older than the last seek.
+      await storage.write([point('backfilled', 1)]);
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 2, batches: 1, more: false });
+      expect(await own.db.selectFrom('metrics_samples').select('id').execute()).toEqual([{ id: 'recent' }]);
+      expect(pages.map(text => /"timestamp"\s*>=/.test(text))).toEqual([false, true, true, true, false]);
+    } finally { onExpiry = undefined; }
   });
 
   it('resumes bounded passes without deleting fresh samples or losing track of locked rows', async () => {

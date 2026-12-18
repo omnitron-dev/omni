@@ -85,7 +85,7 @@ function fixture() {
         upload = { ...upload!, offset: data.length };
         return upload;
       case 'commitWrite':
-        upload = { ...upload!, state: 'complete', sha256: sha };
+        upload = { ...upload!, state: 'complete', publication: 'complete', sha256: sha };
         return upload;
       case 'writeStatus':
         return upload;
@@ -126,10 +126,11 @@ describe('archive transfer coordinator', () => {
     f.target.mockImplementation(async (node, actor, op) => {
       if (op.op === 'commitWrite' || op.op === 'writeStatus')
         return {
-          id: 'receipt',
+          id: op.id,
           offset: data.length,
           size: data.length,
           state: restore ? 'complete' : 'committing',
+          publication: restore ? 'complete' : 'partial',
           sha256: sha,
         };
       return normal(node, actor, op);
@@ -152,6 +153,20 @@ describe('archive transfer coordinator', () => {
     expect(f.source.mock.calls.filter(([, op]) => op.op === 'prepareArchive')).toHaveLength(1);
     expect(f.source.mock.calls.some(([, op]) => op.op === 'stat' || op.op === 'readChunk')).toBe(false);
   });
+  it.each([{ publication: 'partial' }, { id: 'different' }, { offset: 1 }, { size: 1 }])(
+    'retains the source and declines a contradictory publication receipt %o',
+    async patch => {
+      const f = fixture(), service = f.make(), invoke = f.target.getMockImplementation()!;
+      f.target.mockImplementation(async (node, actor, op) => {
+        const answer = await invoke(node, actor, op);
+        return op.op === 'commitWrite' ? { ...(answer as FileUpload), ...patch } : answer;
+      });
+      await f.start(service);
+      expect((await f.state(service, 'failed')).error).toMatch(/receipt/);
+      expect(f.source.mock.calls.some(([, op]) => op.op === 'releaseArchive')).toBe(false);
+      expect(f.target.mock.calls.some(([, , op]) => op.op === 'acknowledgeWrite')).toBe(false);
+    }
+  );
   it('binds archive-file publication to the complete encoded digest', async () => {
     const f = fixture(),
       service = f.make();

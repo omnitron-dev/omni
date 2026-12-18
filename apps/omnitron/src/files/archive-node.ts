@@ -13,6 +13,7 @@ import type {
 } from '../shared/dto/files.js';
 import { ensurePrivateDir } from '../shared/private-files.js';
 import { fileNameError } from '../shared/file-policy.js';
+import { FILE_LIMITS } from './file-node.js';
 import { createArchive, probeArchiveFormats } from './archive-codec.js';
 
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvDeleteSync'>;
@@ -258,7 +259,7 @@ export class ArchiveNode {
           if (
             chunk.offset !== offset ||
             !bytes.length ||
-            bytes.length > 256 * 1024 ||
+            bytes.length > FILE_LIMITS.chunk ||
             offset + bytes.length > entry.item.size ||
             bytes.toString('base64') !== chunk.data ||
             sha(bytes) !== chunk.sha256
@@ -306,7 +307,7 @@ export class ArchiveNode {
       size = Number(before.size);
       if (!before.isFile() || size > MAX_BYTES) throw new Error('Prepared archive exceeds the 100 GiB transfer limit');
       const hash = createHash('sha256'),
-        bytes = Buffer.alloc(256 * 1024);
+        bytes = Buffer.alloc(FILE_LIMITS.chunk);
       let offset = 0;
       while (offset < size) {
         checkpoint();
@@ -348,6 +349,9 @@ export class ArchiveNode {
     this.persist(record);
   }
   private async read(actor: string, request: Extract<FileNodeRequest, { op: 'readArchive' }>): Promise<FileChunk> {
+    const limit = request.maxBytes === undefined ? FILE_LIMITS.chunk : request.maxBytes;
+    if (!Number.isSafeInteger(limit) || limit <= 0 || limit > FILE_LIMITS.archiveChunk)
+      throw new Error('Invalid archive frame size');
     const record = this.record(actor, request.id),
       file = record.view.file;
     if (
@@ -366,7 +370,7 @@ export class ArchiveNode {
     try {
       const before = await fd.stat({ bigint: true });
       if (!before.isFile() || stamp(before) !== record.stamp) throw new Error('Prepared archive changed');
-      const data = Buffer.alloc(Math.min(256 * 1024, file.size - request.offset));
+      const data = Buffer.alloc(Math.min(limit, file.size - request.offset));
       let read = 0;
       while (read < data.length) {
         const frame = await fd.read(data, read, data.length - read, request.offset + read);

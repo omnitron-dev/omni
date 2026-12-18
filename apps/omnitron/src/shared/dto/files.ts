@@ -49,6 +49,8 @@ export interface FileUpload {
   id: string;
   offset: number;
   size: number;
+  /** Returned at archive admission only. Without this capability send ordinary file frames. */
+  archiveChunkBytes?: number;
   state: 'receiving' | 'committing' | 'complete' | 'aborted' | 'failed';
   phase?: 'restoring' | 'publishing';
   restoredBytes?: number;
@@ -122,7 +124,7 @@ export type FileNodeRequest =
   | { op: 'archiveFormats' }
   | { op: 'prepareArchive'; id: string; rootId: string; path: string; version: string; format: FileArchiveFormat }
   | { op: 'archiveStatus'; id: string }
-  | { op: 'readArchive'; id: string; version: string; offset: number }
+  | { op: 'readArchive'; id: string; version: string; offset: number; maxBytes?: number }
   | { op: 'abortArchive'; id: string }
   | { op: 'releaseArchive'; id: string }
   | { op: 'list'; rootId: string; path: string; after?: string; revision?: string }

@@ -33,6 +33,7 @@ import type {
   FileArchiveStatus,
 } from '../shared/dto/files.js';
 import { filePath, FILE_LIMITS, type FileNode } from './file-node.js';
+import { transferChunks } from './transfer-chunks.js';
 
 export type FileNodeCall = (nodeId: string, actor: string, request: FileNodeRequest) => Promise<unknown>;
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvDeleteSync'>;
@@ -562,30 +563,32 @@ export class FilesRpcService implements IOmnitronFilesService {
                 size: step.entry.size,
               });
               if (upload.state === 'aborted') throw new Error('Destination write was aborted; create a new copy');
-              while (upload.offset < upload.size) {
-                await checkpoint();
-                const chunk = await this.call<FileChunk>(step.source.nodeId, owner, {
+              const id = job.upload;
+              upload = await transferChunks(upload, {
+                id,
+                size: step.entry.size,
+                localArchive: step.archiveSource?.output === 'directory' &&
+                  step.source.nodeId === 'local' && step.destination.nodeId !== 'local',
+                checkpoint,
+                read: (offset, maxBytes) => this.call<FileChunk>(step.source.nodeId, owner, {
                   ...(step.archiveSource
-                    ? { op: 'readArchive' as const, id: step.archiveSource.id }
+                    ? { op: 'readArchive' as const, id: step.archiveSource.id, maxBytes }
                     : { ...step.source, op: 'readChunk' as const }),
                   version: step.entry.version,
-                  offset: upload.offset,
-                });
-                if (chunk.offset !== upload.offset || !chunk.data)
-                  throw new Error('Source returned an invalid transfer frame');
-                upload = await this.call(step.destination.nodeId, owner, {
-                  op: 'writeChunk',
-                  id: upload.id,
-                  offset: chunk.offset,
-                  data: chunk.data,
-                  sha256: chunk.sha256,
-                });
-                job.view.bytes = job.committedBytes + upload.offset;
-                if (Date.now() - persisted > 500) {
-                  this.persist(job);
-                  persisted = Date.now();
-                }
-              }
+                  offset,
+                }),
+                write: ({ offset, data, sha256 }) => this.call<FileUpload>(step.destination.nodeId, owner, {
+                  op: 'writeChunk', id, offset, data, sha256,
+                }),
+                status: () => this.call<FileUpload>(step.destination.nodeId, owner, { op: 'writeStatus', id }),
+                progress: offset => {
+                  job.view.bytes = job.committedBytes + offset;
+                  if (Date.now() - persisted > 500) {
+                    this.persist(job);
+                    persisted = Date.now();
+                  }
+                },
+              });
               await checkpoint();
               if (upload.state !== 'complete') {
                 if (upload.state === 'receiving') {
@@ -601,8 +604,10 @@ export class FilesRpcService implements IOmnitronFilesService {
                 }
                 job.view.phase = step.archiveSource?.output === 'directory' ? 'restoring' : 'publishing';
                 this.persist(job);
-                upload = await this.call(step.destination.nodeId, owner, { op: 'commitWrite', id: upload.id });
+                upload = await this.call(step.destination.nodeId, owner, { op: 'commitWrite', id });
                 while (upload.state === 'committing') {
+                  if (upload.id !== id || upload.size !== step.entry.size || upload.offset !== step.entry.size)
+                    throw new Error('Destination returned a conflicting commit receipt');
                   job.view.phase = upload.phase ?? job.view.phase;
                   if (upload.restoredBytes !== undefined) job.view.restoredBytes = upload.restoredBytes;
                   if (upload.publication !== undefined) job.view.publication = upload.publication;
@@ -610,13 +615,16 @@ export class FilesRpcService implements IOmnitronFilesService {
                   await checkpoint();
                   await delay(250);
                   await checkpoint();
-                  upload = await this.call(step.destination.nodeId, owner, { op: 'writeStatus', id: upload.id });
+                  upload = await this.call(step.destination.nodeId, owner, { op: 'writeStatus', id });
                 }
               }
               if (upload.publication !== undefined) job.view.publication = upload.publication;
               if (upload.restoredBytes !== undefined) job.view.restoredBytes = upload.restoredBytes;
               if (upload.state !== 'complete')
                 throw new Error(upload.error ?? 'Destination did not confirm publication');
+              if (upload.id !== id || upload.size !== step.entry.size || upload.offset !== step.entry.size ||
+                  (step.archiveSource?.output === 'directory' && upload.publication !== 'complete'))
+                throw new Error('Destination returned an incomplete publication receipt');
               if (step.archiveSource && upload.sha256 !== step.entry.version)
                 throw new Error('Destination archive digest does not match the admitted source snapshot');
               job.committedBytes += step.entry.size;

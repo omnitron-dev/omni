@@ -574,6 +574,8 @@ Deployments records each remote source preparation for the selected project and 
 
 When a Files transfer delivered the release, add `--file-transfer "$transfer_id"` to `stack prepare-release`. The controller checks the completed directory publication, its registered destination node, the release directory in the transfer plan and the SHA-256 of its manifest. The recipient's runtime then performs its own admission checks.
 
+Files automatically overlaps writes when it sends a sealed local directory archive to a remote node. The recipient can advertise support for two 2 MiB frames in flight. Otherwise Files sends up to six 256 KiB frames. Progress counts only the contiguous bytes the recipient has synced and recorded. If a reply is lost, Files checks the same upload's journal before continuing serially. A pause drains outstanding writes. Resume uses the verified offset, and publication still requires the full archive digest and a completed directory restore.
+
 The host-binding review identifies expected units, public template hashes and the recipient. A preservation review also needs a positive observation of each resource from that recipient. For a native host service this includes the running process and service identity, executable, unit, protected configuration and storage bindings. A successful source check alone authorizes no cutover. The prepared start command supports inspection. Switching an existing deployment requires a separately verified handoff from its current owner.
 
 ### Verify an existing Monero wallet before moving a stack

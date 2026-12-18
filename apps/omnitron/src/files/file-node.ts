@@ -21,6 +21,8 @@ import type {
 
 export const FILE_LIMITS = {
   chunk: 256 * 1024,
+  // Only admitted, immutable archives on the mesh. Base64 stays below 3 MiB per RPC.
+  archiveChunk: 2 * 1024 * 1024,
   text: 1024 * 1024,
   entries: 10_000,
   page: 200,
@@ -706,8 +708,7 @@ export class FileNode {
       manifest: structuredClone(r.manifest),
       expectedSha256: r.sha256,
     });
-    const value = this.upload(actor, r.id);
-    return this.viewUpload(value);
+    return { ...this.viewUpload(this.upload(actor, r.id)), archiveChunkBytes: FILE_LIMITS.archiveChunk };
   }
   private async startArchiveCommit(actor: string, id: string): Promise<FileUpload> {
     const u = this.upload(actor, id);
@@ -768,18 +769,19 @@ export class FileNode {
   }
   private async writeChunk(actor: string, r: Extract<FileNodeRequest, { op: 'writeChunk' }>) {
     const u = this.upload(actor, r.id),
-      offset = integer(r.offset, FILE_LIMITS.fileBytes);
+      offset = integer(r.offset, FILE_LIMITS.fileBytes),
+      limit = u.archive ? FILE_LIMITS.archiveChunk : FILE_LIMITS.chunk;
     if (u.state !== 'receiving') throw new Error('Write session is not receiving');
     if (
       typeof r.data !== 'string' ||
-      r.data.length > Math.ceil(FILE_LIMITS.chunk / 3) * 4 ||
+      r.data.length > Math.ceil(limit / 3) * 4 ||
       !/^[a-f0-9]{64}$/.test(r.sha256)
     )
       throw new Error('Invalid file chunk');
     const data = Buffer.from(r.data, 'base64');
     if (
       !data.length ||
-      data.length > FILE_LIMITS.chunk ||
+      data.length > limit ||
       data.toString('base64') !== r.data ||
       digest(data) !== r.sha256 ||
       offset + data.length > u.size
@@ -794,7 +796,8 @@ export class FileNode {
       constants.O_RDWR | constants.O_NOFOLLOW
     );
     try {
-      if (!(await fd.stat()).isFile()) throw new Error('Invalid staged file');
+      const staged = await fd.stat();
+      if (!staged.isFile() || staged.size < u.offset) throw new Error('Invalid staged file');
       if (offset < u.offset) {
         if (offset + data.length > u.offset) throw new Error('File chunk overlaps the acknowledged boundary');
         const previous = Buffer.alloc(data.length);
@@ -803,7 +806,8 @@ export class FileNode {
           throw new Error('Conflicting duplicate file chunk');
         return this.viewUpload(u);
       }
-      await fd.truncate(u.offset); // A crash can leave durable bytes ahead of the last journal acknowledgement.
+      // Only a crash can leave durable bytes ahead of the last journal acknowledgement.
+      if (staged.size > u.offset) await fd.truncate(u.offset);
       let written = 0;
       while (written < data.length) {
         const part = await fd.write(data, written, data.length - written, offset + written);

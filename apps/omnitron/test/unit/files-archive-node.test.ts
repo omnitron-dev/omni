@@ -4,7 +4,7 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { FileNode } from '../../src/files/file-node.js';
+import { FILE_LIMITS, FileNode } from '../../src/files/file-node.js';
 import { FilesRpcService, verifiedReleasePublication } from '../../src/files/files.rpc-service.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
 import { MemoryFileStore } from '../helpers/memory-file-store.js';
@@ -273,6 +273,67 @@ describe('archive source snapshots and durable directory publication', () => {
         (value) => value.state !== 'preparing'
       )
     ).toMatchObject({ state: 'failed', error: expect.stringContaining('changed') });
+  });
+  it('bounds archive reads and keeps ordinary uploads on the original frame limit', async () => {
+    const snapshot = await prepare();
+    for (const maxBytes of [0, -1, 0.5, NaN, FILE_LIMITS.archiveChunk + 1]) {
+      await expect(source.invoke(actor, {
+        op: 'readArchive', id: snapshot.id, version: snapshot.file!.version, offset: 0, maxBytes,
+      })).rejects.toThrow('frame size');
+    }
+    const bytes = Buffer.alloc(FILE_LIMITS.chunk + 1);
+    const upload = await target.invoke(actor, {
+      op: 'beginWrite', rootId: 'work', path: 'small', size: bytes.length,
+    }) as FileUpload;
+    expect(upload.archiveChunkBytes).toBeUndefined();
+    await expect(target.invoke(actor, {
+      op: 'writeChunk', id: upload.id, offset: 0, data: bytes.toString('base64'),
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    })).rejects.toThrow(/chunk/);
+  });
+  it.each([false, true])('publishes exact bytes after an ambiguous first write (large frames = %s)', async large => {
+    const owner = { userId: actor, roles: ['admin'], permissions: [], metadata: { sessionId: 'session' } };
+    const payload = Buffer.alloc(2 * FILE_LIMITS.archiveChunk + 7, 'sealed data');
+    const manifest = '{"id":"project"}';
+    await fs.writeFile(path.join(sourceRoot, 'project/manifest.json'), manifest);
+    await fs.writeFile(path.join(sourceRoot, 'project/archive.bin'), payload);
+    const journal = new MemoryFileStore();
+    const offsets: number[] = [];
+    const commits: string[] = [];
+    let statusReads = 0;
+    const service = new FilesRpcService(source, async (_node, identity, request) => {
+      if (request.op === 'writeChunk') offsets.push(request.offset);
+      if (request.op === 'commitWrite') commits.push(request.id);
+      if (request.op === 'writeStatus' && !commits.length) statusReads++;
+      const receipt = await target.invoke(identity, request) as FileUpload;
+      if (request.op === 'beginArchiveWrite' && !large) delete receipt.archiveChunkBytes;
+      if (request.op === 'writeChunk' && request.offset === 0) throw new Error('reply lost after durable write');
+      return receipt;
+    }, { validateSession: async () => ({ id: actor, role: 'admin' }) } as never, { record: async () => {} }, journal);
+    try {
+      const selected = await source.invoke(actor, { op: 'stat', rootId: 'work', path: 'project' }) as FileEntry;
+      const started = await runWithAuth(owner, () => service.copy({
+        sources: [{ nodeId: 'local', rootId: 'work', path: 'project', version: selected.version }],
+        destination: { nodeId: 'remote', rootId: 'work', path: '' },
+        archive: { format: 'tar', output: 'directory', name: 'project' },
+      }));
+      const result = await wait(
+        async () => (await runWithAuth(owner, () => service.transfers()))[0]!,
+        row => !['planning', 'running'].includes(row.state) && !row.cleanupPending
+      );
+      expect(result.state, result.error).toBe('completed');
+      expect(statusReads).toBe(1);
+      expect(commits).toHaveLength(1);
+      const length = large ? FILE_LIMITS.archiveChunk : FILE_LIMITS.chunk;
+      expect(offsets).toEqual(Array.from({ length: Math.ceil(result.totalBytes / length) }, (_, i) => i * length));
+      expect((await fs.readFile(path.join(targetRoot, 'project/archive.bin'))).equals(payload)).toBe(true);
+      const digest = createHash('sha256').update(manifest).digest('hex');
+      expect(verifiedReleasePublication(journal, started.id, 'remote', '2020-01-01T00:00:00Z', 'project', digest))
+        .toEqual({ nodeId: 'remote', rootId: 'work', path: 'project' });
+      expect(await fs.readdir(path.join(base, 'cache'))).toEqual([]);
+    } finally {
+      await service.dispose();
+    }
   });
   it.each(['archive', 'directory'] as const)('completes a real coordinator transfer with %s output', async (output) => {
     const journal = new MemoryFileStore(),

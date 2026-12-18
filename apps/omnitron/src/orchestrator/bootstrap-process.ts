@@ -21,6 +21,7 @@ import { Errors } from '@omnitron-dev/titan/errors';
 import { HttpTransport, type HttpTrafficSnapshot } from '@omnitron-dev/titan/netron/transport/http';
 import { WebSocketTransport } from '@omnitron-dev/titan/netron/transport/websocket';
 import { loadBootstrapConfig } from './bootstrap-loader.js';
+import { listenerPorts, standbyTopology, type StandbyPermit } from './standby-topology.js';
 import { compileCustomRoutes } from './http-routes.js';
 import type { AppHealthAnswer, IAppDefinition, IProcessEntry } from '../config/types.js';
 import type { IProcessTraffic } from '@omnitron-dev/titan-pm';
@@ -339,6 +340,7 @@ class BootstrapProcess {
     bootstrapPath: string;
     processName?: string;
     portOffset?: number;
+    __standby?: { processes: StandbyPermit['processes']; ports: number[] };
     bundledModulePath?: string;
     __daemonSocketUrl?: string;
     __topologyConnects?: string[];
@@ -359,6 +361,15 @@ class BootstrapProcess {
     reportStage('config:loading', bootstrapPath);
     this.definition = await loadBootstrapConfig(bootstrapPath, { devMode: hasTsx || !!bundledModulePath });
     reportStage('config:loaded', this.definition.name);
+
+    if (deps.__standby) {
+      const shifted = standbyTopology(this.definition.processes, {
+        portOffset: resolvedPortOffset ?? 0, processes: deps.__standby.processes,
+      });
+      if (!resolvedProcessName || installedContext.state !== 'verified' ||
+          listenerPorts(shifted).join(',') !== deps.__standby.ports.join(','))
+        throw Error('Standby runtime or listener declaration changed');
+    }
 
     // Find this process's entry in the topology.
     if (resolvedProcessName) {
@@ -464,7 +475,7 @@ class BootstrapProcess {
 
       const transportOptions: Record<string, unknown> = {
         port: this.port,
-        host: httpConfig.host ?? '0.0.0.0',
+        host: deps.__standby ? '127.0.0.1' : httpConfig.host ?? '0.0.0.0',
         cors: httpConfig.cors ?? true,
         requestTimeout: httpConfig.requestTimeout ?? 120_000,
         keepAliveTimeout: httpConfig.keepAliveTimeout ?? 65_000,
@@ -500,7 +511,7 @@ class BootstrapProcess {
 
       const wsOptions: Record<string, unknown> = {
         port: wsPort,
-        host: wsConfig.host ?? '0.0.0.0',
+        host: deps.__standby ? '127.0.0.1' : wsConfig.host ?? '0.0.0.0',
         ...(wsConfig.path && { pathPrefix: wsConfig.path }),
         ...(wsConfig.keepAlive && { keepAlive: { enabled: true, ...wsConfig.keepAlive } }),
       };

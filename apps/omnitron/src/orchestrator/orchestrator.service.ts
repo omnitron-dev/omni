@@ -78,6 +78,7 @@ import type {
   IAppDefinition,
 } from '../config/types.js';
 import { AppHandle } from './app-handle.js';
+import { listenerPorts, standbyName, standbyScope, standbyTopology, verifyStandbyServices, type StandbyPermit } from './standby-topology.js';
 import { verifyLaunchRelease } from '../release/runtime-provenance.js';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
 import { parsePsLine, parsePsBatch } from './ps-metrics.js';
@@ -973,6 +974,44 @@ export class OrchestratorService extends EventEmitter {
     return pids;
   }
 
+  private readonly standby = new WeakMap<AppHandle, { permit: StandbyPermit; check: () => void }>();
+
+  /** Owner-internal admission only. No declaration, RPC or environment variable
+   * grants a second execution. The caller must independently attest passivity. */
+  async startInstalledStandby(candidate: IEcosystemAppEntry, config: IEcosystemConfig, review: StandbyPermit): Promise<AppHandle> {
+    const permit = structuredClone(review), entry = structuredClone(candidate), cfg = structuredClone(config);
+    const name = standbyName(permit);
+    if (entry.name !== name || !entry.bootstrap || !entry.releaseRoot || entry.script || entry.watch ||
+        Object.hasOwn(cfg.stacks ?? {}, 'deployed-b') || Object.hasOwn(this.config?.stacks ?? {}, 'deployed-b') ||
+        !entry.env?.['OMNITRON_STACK'] ||
+        installedEntryRevision(entry, cfg, this.cwd) !== permit.installed.entrySha256)
+      throw Error('Standby requires the reviewed installed bootstrap');
+    const source = this.handles.get(permit.source);
+    if (!source || !this.installedLaunches.has(source)) throw Error('Missing installed standby predecessor');
+    const fence = this.releaseObservationFence(source);
+    const revision = source.releaseRevision, members = this.releaseMembership(source, true).workers;
+    const check = () => {
+      fence();
+      this.assertAppStartAllowed(permit.source);
+      this.assertAppStartAllowed(name);
+      if (standbyName(permit) !== name || this.appStopIntents.get(name)?.stopped ||
+          source.status !== 'online' || source.generation !== permit.generation ||
+          revision !== source.releaseRevision || source.release.state !== 'confirmed' ||
+          (source.release.consumer?.manifestSha256 ?? source.release.manifestSha256) !== permit.sourceManifest)
+        throw Error('Standby predecessor changed');
+      const current = this.releaseMembership(source, true).workers;
+      if (current.length !== members.length || current.some(({ id, worker }, i) =>
+          members[i]?.id !== id || members[i]?.worker !== worker)) throw Error('Standby predecessor membership changed');
+    };
+    check();
+    return this.lifecycleQueue.enqueue(name, 'start', async () => {
+      check();
+      if (this.handles.has(name) || this.appStopIntents.get(name)?.stopped)
+        throw Error('Standby identity is occupied or stopped');
+      return this.startAppInternal(entry, cfg, permit.installed, { permit, check });
+    });
+  }
+
   async startApp(entry: IEcosystemAppEntry, config?: IEcosystemConfig): Promise<AppHandle> {
     assertApplicationInstances(entry);
     const stopGeneration = this.stopGeneration;
@@ -985,6 +1024,7 @@ export class OrchestratorService extends EventEmitter {
     //   - legacy ecosystem configs without per-app namespace
     //   - daemon startAll() flows over a not-yet-namespaced config
     entry = ensureNamespacedEntry(entry);
+    if (standbyScope(entry.name)) throw Error('Reserved standby identity requires owner admission');
     this.assertAppStartAllowed(this.resolveAppName(entry.name) ?? entry.name);
     if (!this.appStopIntents.has(entry.name)) {
       this.appStopIntents.set(entry.name, { revision: 0, stopped: false });
@@ -1024,7 +1064,10 @@ export class OrchestratorService extends EventEmitter {
     return promise;
   }
 
-  private async startAppInternal(entry: IEcosystemAppEntry, config?: IEcosystemConfig, installed?: InstalledAppBinding): Promise<AppHandle> {
+  private async startAppInternal(entry: IEcosystemAppEntry, config?: IEcosystemConfig, installed?: InstalledAppBinding,
+    standby?: { permit: StandbyPermit; check: () => void }): Promise<AppHandle> {
+    if (standbyScope(entry.name) !== Boolean(standby)) throw Error('Invalid standby admission');
+    standby?.check();
     assertApplicationInstances(entry);
     if (!installed) this.assertAppStartAllowed(entry.name);
     else this.assertApplicationFence(entry.name);
@@ -1137,6 +1180,7 @@ export class OrchestratorService extends EventEmitter {
 
     const mode = entry.bootstrap ? 'bootstrap' : 'classic';
     const handle = new AppHandle(entry, mode);
+    if (standby) this.standby.set(handle, standby);
     // The restart budget belongs to the APP, not to this handle instance.
     // Every start replaces the handle, so a counter that starts at zero here
     // can never reach `maxRestarts` — which made the budget, the escalation
@@ -1171,6 +1215,11 @@ export class OrchestratorService extends EventEmitter {
       }
       const launch = mode === 'classic' ? await this.launchClassicMode(entry, handle, cfg, installed)
         : await this.launchBootstrapMode(entry, handle, cfg, installed);
+      if (standby) {
+        standby.check();
+        if (handle.status !== 'online') throw Error('Standby did not become ready');
+        requireInstalledBinding(handle.release, installedEntryRevision(entry, cfg, this.cwd), installed);
+      }
       // «App started» only for an app that is. It was logged in the same
       // millisecond as a child's «Process failed to start», for an app whose
       // processes never all came up.
@@ -2751,6 +2800,18 @@ export class OrchestratorService extends EventEmitter {
     // One fresh, aligned adapter for every pool and single process in this
     // application generation. Resolve before allocating topology resources.
     const runtime = await this.bootstrapRuntime(bootstrapAbsPath);
+    const standby = this.standby.get(handle);
+    if (standby) {
+      standby.check();
+      // Older application adapters would silently ignore the loopback guard.
+      if (!fs.readFileSync(runtime).equals(fs.readFileSync(BOOTSTRAP_PROCESS_PATH)))
+        throw Error('Standby requires a matching bootstrap adapter');
+      const occupied = [...this.handles.values()].flatMap(other => other === handle ? [] : listenerPorts(other.topologyProcesses ?? []));
+      topology = standbyTopology(topology, standby.permit, occupied);
+      handle.topologyProcesses = topology;
+    }
+    const shifted = standby ? { portOffset: standby.permit.portOffset,
+      __standby: { processes: standby.permit.processes, ports: listenerPorts(topology) } } : {};
     const policy = buildRestartPolicy(entry, config);
     const spawnEnv = withClosureLibraryPath(entry.env, entry.releaseRoot
       ? { verifiedRoot: entry.releaseRoot } : [entry.cwd, bootstrapAbsPath]);
@@ -2802,6 +2863,7 @@ export class OrchestratorService extends EventEmitter {
           ...(spawnEnv && { env: spawnEnv }),
           cwd: entry.cwd ?? this.cwd,
           dependencies: {
+            ...shifted,
             bootstrapPath: bootstrapAbsPath,
             processName: procEntry.name,
             ...(bundledModulePath && { bundledModulePath }),
@@ -2880,6 +2942,7 @@ export class OrchestratorService extends EventEmitter {
       if (procEntry.topology?.expose === true) {
         const services = await this.discoverTopologyServices(entry.name, procEntry.name,
           () => pool.execute('getExposedServices'));
+        verifyStandbyServices(standby?.permit, procEntry.name, services);
         for (const svc of services) {
           await serviceRouter!.exposePoolService(procEntry.name, svc.name, svc.version ?? '1.0.0', pool, svc.methods);
         }
@@ -2905,6 +2968,7 @@ export class OrchestratorService extends EventEmitter {
         ...(spawnEnv && { env: spawnEnv }),
         cwd: entry.cwd ?? this.cwd,
         dependencies: {
+          ...shifted,
           bootstrapPath: bootstrapAbsPath,
           processName: procEntry.name,
           ...(bundledModulePath && { bundledModulePath }),
@@ -2981,7 +3045,7 @@ export class OrchestratorService extends EventEmitter {
     // A consumer among these children may therefore start before the service
     // is registered; consumers re-resolve their proxy on use for exactly that
     // reason (see quotes's `OhlcvSchedulerService`).
-    if (serviceRouter) await this.exposeChildTopologyServices(entry, supervisor, serviceRouter, singleEntries);
+    if (serviceRouter) await this.exposeChildTopologyServices(entry, supervisor, serviceRouter, singleEntries, standby?.permit);
     if (handle.finishStartup()) this.announceOnline(entry.name, handle);
   }
 
@@ -3018,12 +3082,14 @@ export class OrchestratorService extends EventEmitter {
     supervisor: { getChildProxy(name: string): any },
     serviceRouter: ServiceRouter,
     singleEntries: Array<{ name: string; topology?: { expose?: boolean } }>,
+    standby?: StandbyPermit,
   ): Promise<void> {
     for (const procEntry of singleEntries) {
       if (procEntry.topology?.expose !== true) continue;
       const getProxy = () => supervisor.getChildProxy(`${entry.name}/${procEntry.name}`);
       const services = await this.discoverTopologyServices(entry.name, procEntry.name,
         async () => getProxy()?.getExposedServices?.());
+      verifyStandbyServices(standby, procEntry.name, services);
       for (const svc of services) {
         await serviceRouter.exposeChildService(procEntry.name, svc.name, svc.version ?? '1.0.0', getProxy, svc.methods);
       }
@@ -3243,11 +3309,13 @@ export class OrchestratorService extends EventEmitter {
     return async () => {
       const assertCurrent = this.releaseObservationFence(handle);
       assertCurrent();
+      this.standby.get(handle)?.check();
       handle.invalidateRelease();
       const revision = handle.releaseRevision;
       try {
         const evidence = await verifyLaunchRelease(launch.membership!.entry, handle.generation, launch.membership!.paths);
         assertCurrent();
+        this.standby.get(handle)?.check();
         requireInstalledBinding(evidence, binding.entrySha256, binding);
       } catch (error) {
         if (this.handles.get(handle.name) === handle && revision === handle.releaseRevision) {

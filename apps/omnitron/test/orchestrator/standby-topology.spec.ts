@@ -1,0 +1,51 @@
+import { describe, expect, it, vi } from 'vitest';
+import { AppHandle } from '../../src/orchestrator/app-handle.js';
+import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
+import { listenerPorts, standbyName, standbyTopology, verifyStandbyServices, type StandbyPermit } from '../../src/orchestrator/standby-topology.js';
+
+const topology = [
+  { name: 'api', module: 'api.js', transports: { http: { port: 8000 }, websocket: { port: 8001 } }, topology: { access: ['Render'] } },
+  { name: 'render', module: 'render.js', instances: 2, topology: { expose: true } },
+];
+const permit: StandbyPermit = {
+  source: 'sample/deployed/example', generation: 'source', sourceManifest: 'a'.repeat(64), expiresAt: Date.now() + 60000,
+  installed: { artifactSha256: 'b'.repeat(64), entrySha256: 'c'.repeat(64), manifestSha256: 'd'.repeat(64),
+    releaseId: 'release', treeSha256: 'e'.repeat(64) },
+  portOffset: 100, processes: [
+    { name: 'api', module: 'api.js', instances: 1, sideEffects: 'none', provides: [] },
+    { name: 'render', module: 'render.js', instances: 2, sideEffects: 'none', provides: ['Render'] },
+  ],
+};
+
+describe('owner standby admission', () => {
+  it('binds both effective listeners to loopback without mutating the serving declaration', () => {
+    const handle = new AppHandle({ name: standbyName(permit), bootstrap: '/app.js' }, 'bootstrap');
+    handle.topologyProcesses = standbyTopology(topology, permit);
+    expect(handle.port).toBe(8100);
+    expect(handle.topologyProcesses[0]?.transports).toEqual({
+      http: { host: '127.0.0.1', port: 8100 }, websocket: { host: '127.0.0.1', port: 8101 },
+    });
+    expect(listenerPorts(topology)).toEqual([8000, 8001]);
+  });
+  it.each([0, 1, -1, 60000, 1.5, NaN])('refuses invalid, conflicting or overflowing offset %s', portOffset => {
+    expect(() => standbyTopology(topology, { ...permit, portOffset })).toThrow();
+  });
+  it('rejects stale grants, overlapping listeners, extra workers and missing dependencies', () => {
+    expect(() => standbyName({ ...permit, expiresAt: Date.now() })).toThrow();
+    expect(() => standbyTopology(topology, permit, [8101])).toThrow();
+    expect(() => standbyTopology([...topology, { name: 'jobs', module: 'jobs.js' }], permit)).toThrow();
+    expect(() => standbyTopology(topology.slice(0, 1), { ...permit, processes: permit.processes.slice(0, 1) })).toThrow();
+    expect(() => verifyStandbyServices(permit, 'render', [{ name: 'Wrong' }])).toThrow();
+  });
+  it('does not infer passivity from a matching HTTP declaration', () => {
+    expect(() => standbyTopology(topology, {
+      ...permit, processes: permit.processes.map(process => ({ ...process, module: 'background.js' })),
+    })).toThrow();
+    expect(() => standbyTopology([...topology, topology[0]!], permit)).toThrow();
+  });
+  it('refuses ordinary starts even when the caller supplies an environment flag', async () => {
+    const owner = new OrchestratorService({ child: vi.fn() } as never, {} as never, {} as never);
+    await expect(owner.startApp({ name: standbyName(permit), bootstrap: '/app.js', env: { STANDBY: 'true' } }))
+      .rejects.toThrow(/standby/);
+  });
+});

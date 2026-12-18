@@ -104,10 +104,14 @@ describe('enabled stack recovery isolates infrastructure failures', () => {
     // Any global probe is an error: per-stack admission owns this dependency.
     docker.mockRejectedValue(new Error('Unrelated global Docker probe'));
     const service = reconciler();
+    const config = { stacks: { managed: {}, disabled: {}, external: {}, remote: {} } };
+    service.registry.get = () => ({ path: import.meta.dirname });
     Object.assign(service, {
       listProjectRegistrations: service.registry.listRegistrations,
-      loadProjectConfig: vi.fn(async () => ({})),
-      listStacks: () => ['managed', 'external', 'remote'].map(name => ({ name })),
+      loadProjectConfig: vi.fn(async () => config),
+      getLoadedConfig: (name: string) => name === 'sample' ? config : undefined,
+      // Boot needs declarations only. Loading an unrelated placement may fail.
+      listStacks: vi.fn(() => { throw new Error('Unrelated placement unavailable'); }),
       startEnabledStacksReconciler: vi.fn(),
     });
     const daemon: any = Object.assign(new OmnitronDaemon(), {
@@ -115,6 +119,7 @@ describe('enabled stack recovery isolates infrastructure failures', () => {
       dc: {}, reconcileOrphanContainers: vi.fn(async () => {}),
     });
     await daemon.startApps({}, logger());
+    expect(service.listStacks).not.toHaveBeenCalled();
     expect(service.startStack.mock.calls.map((call: unknown[]) => call[1])).toEqual(['managed', 'external', 'remote']);
     expect(service.startStack).toHaveBeenCalledWith('sample', 'remote', { source: 'boot' });
     expect(service.startEnabledStacksReconciler).toHaveBeenCalledOnce();

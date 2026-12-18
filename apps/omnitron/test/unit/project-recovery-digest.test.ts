@@ -32,6 +32,19 @@ async function identity(file: string) {
     sha256: createHash('sha256').update(await fs.readFile(file)).digest('hex') };
 }
 
+it('checks every cold claim in the same transaction as lifecycle evidence', async () => {
+  const { store } = await fixture();
+  const unclaimedBatch = '4'.repeat(64), key = 'lifecycle:cold-start:example/dev';
+  const observe = () => ProjectRegistry.withRecoveryCatalogue(store.dbPath, { unclaimedBatch }, view => view.lifecycleDigest);
+  const empty = observe();
+  store.kvSetSync(key, { digest: '3'.repeat(64), target: { ownerId: 'older' } });
+  expect(observe()).not.toBe(empty);
+  store.kvSetSync(key, { digest: unclaimedBatch, target: { ownerId: 'candidate' } });
+  expect(observe).toThrow('unclaimed');
+  store.kvSetSync(key, { target: {} });
+  expect(observe).toThrow('unclaimed');
+});
+
 it('reads the same canonical registry identity without rewriting rows, files or initialization state', async () => {
   const { root, store, registry } = await fixture();
   const before = await identity(store.dbPath), wal = await identity(store.dbPath + '-wal');

@@ -304,6 +304,31 @@ it('does not gate normal readiness on fleet monitoring but joins it before shutd
   await expectPreservedOwnerAndCleanController();
 });
 
+it('boots enabled registrations when an unrelated release store is unavailable', async () => {
+  vi.mocked((daemon as any).startApps).mockRestore();
+  vi.spyOn(daemon as any, 'reconcileOrphanContainers').mockResolvedValue(undefined);
+  const listStacks = vi.fn(() => { throw Error('missing external release store'); });
+  const startStack = vi.fn(async (_name: string, stack: string) => {
+    if (stack === 'offline') throw Error('missing external release store');
+    return { type: 'local', status: 'running' };
+  });
+  Object.assign(project, {
+    listProjectRegistrations: () => [
+      { name: 'fixture', enabledStacks: ['offline', 'removed', 'dev'] },
+      { name: 'second', enabledStacks: ['local'] },
+    ],
+    loadProjectConfig: async () => undefined,
+    listStacks, listStackNames: (name: string) => name === 'fixture' ? ['offline', 'disabled', 'dev'] : ['local'],
+    startStack,
+  });
+  expect(await start()).toBe(true);
+  expect(listStacks).not.toHaveBeenCalled();
+  expect(startStack.mock.calls.map(([name, stack]) => [name, stack])).toEqual([
+    ['fixture', 'offline'], ['fixture', 'dev'], ['second', 'local'],
+  ]);
+  expect(project.startEnabledStacksReconciler).toHaveBeenCalledOnce();
+});
+
 it('does not start another enabled stack or its reconciler after shutdown begins', async () => {
   vi.mocked((daemon as any).startApps).mockRestore();
   vi.spyOn(daemon as any, 'reconcileOrphanContainers').mockResolvedValue(undefined);
@@ -312,7 +337,7 @@ it('does not start another enabled stack or its reconciler after shutdown begins
   Object.assign(project, {
     listProjectRegistrations: () => [{ name: 'fixture', enabledStacks: ['one', 'two'] }],
     loadProjectConfig: async () => undefined,
-    listStacks: () => [{ name: 'one' }, { name: 'two' }], startStack,
+    listStackNames: () => ['one', 'two'], startStack,
   });
   const starting = start();
   await vi.waitFor(() => expect(startStack).toHaveBeenCalledOnce());

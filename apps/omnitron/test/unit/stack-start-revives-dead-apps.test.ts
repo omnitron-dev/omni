@@ -79,6 +79,24 @@ function service(appStatus: 'online' | 'crashed') {
 }
 
 describe('stack start against a stack whose record outlived its apps', () => {
+  it('opens only the requested placement and still refuses its own missing release store', async () => {
+    const { svc } = service('crashed');
+    delete svc.resolveStacks;
+    const config = { apps: [{ name: 'main', script: './main.js' }], stacks: {
+      dev: STACK, archived: { type: 'remote', nodes: [{ host: 'fixture.invalid' }] },
+    } };
+    svc.getLoadedConfig = () => config;
+    svc.loadProjectConfig = async () => config;
+    svc.placement = (_project: string, stack: string) => stack === 'archived' ? { selected: {} } : undefined;
+    svc.placementConfiguration = vi.fn(() => { throw Error('missing external release store'); });
+    expect(svc.listStackNames('demo').sort()).toEqual(['archived', 'dev']);
+    expect(svc.getStack('demo', 'dev').name).toBe('dev');
+    expect((await svc.startStack('demo', 'dev')).name).toBe('dev');
+    expect(svc.placementConfiguration).not.toHaveBeenCalled();
+    expect(() => svc.getStack('demo', 'archived')).toThrow('missing external release store');
+    expect(() => svc.listStacks('demo')).toThrow('missing external release store');
+  });
+
   it('starts the apps instead of reporting the stale record back', async () => {
     const { svc, started } = service('crashed');
 

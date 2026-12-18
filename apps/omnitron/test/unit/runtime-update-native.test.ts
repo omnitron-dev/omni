@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { ColdControllerEvidence } from '../../src/daemon/runtime-update-cold-controller.js';
+import { verifyUnstartedBatch, type ColdControllerEvidence } from '../../src/daemon/runtime-update-cold-controller.js';
+import type { RuntimeRestartConfiguration } from '../../src/shared/dto/runtime-update.js';
 import type { RuntimeUpdateActions } from '../../src/daemon/runtime-update.js';
 import { readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
 import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
@@ -130,6 +131,45 @@ function claimed() {
 }
 
 describe('retirement of the first cold controller', () => {
+  function withStacks() {
+    const { plan, value, evidence } = claimed(), previous = evidence.journal.previous!;
+    const scope = { project: 'example', stack: 'dev' }, key = 'example/dev', handleKey = key + '/api';
+    const selection = { kind: 'working-tree' } as const;
+    plan.stackAdmissionProtocol = 1;
+    plan.before.retiredPids.push(204, 205);
+    plan.before.processInventory = { epoch: previous.controller.epoch, digest: evidence.retained.inventoryDigest };
+    plan.stacks.push({ ...scope, runtimeScope: scope, path: home, enabled: true, status: 'running',
+      infrastructureMode: 'preserve', infrastructureReview: '4'.repeat(64), startReview: '7'.repeat(64),
+      selection, savedSelection: selection, apps: [{ handleKey, name: 'api', pid: 204, status: 'online', generation: 'one', health: 'healthy', release: null }] });
+    plan.watches.push({ name: handleKey, directory: home });
+    previous.state.projects.stacks.push([key, scope as never]);
+    value.native.processes.push({ pid: 204, lifetime: null }, { pid: 205, lifetime: null });
+    const config = { inventoryDigest: evidence.retained.inventoryDigest, watchConfig: previous.state.watchConfig,
+      stacks: [{ ...scope, path: home, selection: null, review: { digest: '7'.repeat(64) },
+        entries: [{ name: 'api' }], launches: [{ name: handleKey }] }] } as RuntimeRestartConfiguration;
+    const batch = { digest: runtimeUpdatePlanDigest(plan), configuration: plan.configuration!.sha256,
+      direction: 'target', phase: 'recovery-required' } as const;
+    const verify = () => verifyUnstartedBatch(plan, config, evidence.journal, batch as never);
+    evidence.retained.stacks = 1;
+    return { plan, value, verify, config, evidence };
+  }
+  it('retires only the empty replacement before a reviewed preserved batch started', async () => {
+    const { plan, value, verify, evidence } = withStacks();
+    evidence.retained.unclaimedBatch = verify();
+    await expect(captureNativeEmptyRuntime(home, target, async () => structuredClone(value), plan)).resolves.toHaveProperty('startupEvidence');
+    value.native.processes.pop();
+    expect(() => nativeEmptyRuntimeIdentity(home, target, value, plan)).toThrow('remaining processes');
+  });
+  it('refuses missing, changed or unbound launch, source and watch evidence', () => {
+    const { plan, value, verify, config, evidence } = withStacks();
+    expect(() => nativeEmptyRuntimeIdentity(home, target, value, plan)).toThrow('unstarted');
+    evidence.retained.unclaimedBatch = verify();
+    config.stacks[0]!.launches[0]!.name = 'other';
+    expect(verify).toThrow('retained stack');
+    plan.watches[0]!.directory += '/changed';
+    expect(() => nativeEmptyRuntimeIdentity(home, target, value, plan)).toThrow('unstarted');
+    expect(verify).toThrow('inventory');
+  });
   it('retains exact evidence after two observations of the committed first grant and dead backend', async () => {
     const { value, plan } = claimed();
     const result = await captureNativeEmptyRuntime(home, target, async () => structuredClone(value), plan);
@@ -194,6 +234,22 @@ describe('retirement of the first cold controller', () => {
         await expect(runRuntimeUpdate({ actions, directory, operation: 'recover', digest })).rejects.toThrow('Evidence changed');
       expect({ captured, validated, stopped }).toEqual({ captured: 1, validated: 2, stopped: 0 });
     } finally { await fs.rm(directory, { recursive: true, force: true }); }
+  });
+  it('tracks a verified compiler through shutdown and refuses unrelated children and PID reuse', () => {
+    const { plan, value, verify, evidence } = withStacks();
+    evidence.retained.unclaimedBatch = verify();
+    const parent = value.native.cohort[0]!;
+    const child = { ...parent, pid: 111, ppid: parent.pid, executable: home + '/runtime/releases/' + target.artifact + '/packages/3/bin/esbuild' };
+    value.native.cohort.push(child);
+    const identity = () => nativeEmptyRuntimeIdentity(home, target, value, plan);
+    expect(identity).toThrow('foreign');
+    value.compiler = { pid: child.pid, lifetime: child.lifetime, executable: child.executable, version: '0.1.2' };
+    expect(identity().retiredPids).toEqual([102,103,111]);
+    child.ppid = 102;
+    expect(identity).toThrow('direct child');
+    child.ppid = parent.pid;
+    child.lifetime = guardianLife;
+    expect(identity).toThrow('direct child');
   });
 });
 

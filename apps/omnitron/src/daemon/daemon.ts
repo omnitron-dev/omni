@@ -2276,9 +2276,13 @@ export class OmnitronDaemon {
 
     for (const project of allProjects) {
       this.startupAbort.signal.throwIfAborted();
-      // Load project config (populates internal cache used by listStacks)
+      let enabledStacks: string[];
       try {
         await projectService.loadProjectConfig(project.name);
+        // Enumerate declared names only. Opening every remote release here
+        // would make a detached archive fatal to otherwise independent stacks.
+        const available = new Set(projectService.listStackNames(project.name));
+        enabledStacks = (project.enabledStacks ?? []).filter(name => available.has(name));
       } catch (err) {
         logger.warn(
           { project: project.name, error: (err as Error).message },
@@ -2286,13 +2290,6 @@ export class OmnitronDaemon {
         );
         continue;
       }
-
-      // Only start stacks that were explicitly enabled (persisted in registry).
-      // Stacks are never auto-started — user must explicitly start via CLI or webapp.
-      // Use listStacks() to include user stacks from omnitron.stacks.json (not just config stacks).
-      const availableStacks = projectService.listStacks(project.name).map((s) => s.name);
-      const enabledStacks = (project.enabledStacks ?? [])
-        .filter((s) => availableStacks.includes(s));
 
       if (enabledStacks.length === 0) {
         logger.debug({ project: project.name }, 'No enabled stacks — skipping');

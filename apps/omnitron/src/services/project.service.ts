@@ -520,7 +520,7 @@ export class ProjectService extends EventEmitter {
     this.topologyControl = new TopologyControl(new TopologyStateStore(daemonStateStore), {
       configuration: async (scope) => {
         const config = await this.loadProjectConfig(scope.project);
-        const stack = this.resolveStacks(config, scope.project)[scope.stack];
+        const stack = this.resolveStack(config, scope.project, scope.stack);
         if (!stack) throw new Error(`Stack '${scope.stack}' not found`);
         return { config, stack, apps: this.resolveStackApps(stack, config), userStacks: this.loadUserStacks(scope.project) };
       },
@@ -593,7 +593,7 @@ export class ProjectService extends EventEmitter {
         const { runtime, fingerprint } = await this.stopDefinition({ ...scope, applications: true }, true);
         if (!runtime) throw new Error('No installed application allocation is bound to this stack');
         const config = this.getLoadedConfig(runtime.project)!;
-        const stack = this.resolveStacks(config, runtime.project)[runtime.stack]!;
+        const stack = this.resolveStack(config, runtime.project, runtime.stack)!;
         if (ownsStackInfrastructure(stack)) throw new Error('Installed recovery requires application-only infrastructure ownership');
         const order = resolveStartupOrder(this.resolveStackApps(stack, config)).flat().map(app => app.name);
         return { runtime, fingerprint, order };
@@ -639,7 +639,7 @@ export class ProjectService extends EventEmitter {
         throw new Error('Review and complete a signed stop on every recipient before installed recovery');
       }
       const config = await this.loadProjectConfig(project);
-      const declaration = this.resolveStacks(config, project)[stack];
+      const declaration = this.resolveStack(config, project, stack);
       if (!declaration) throw new Error('Registered stack configuration is unavailable');
       const apps = this.resolveStackApps(declaration, config);
       const source = declaration.managedOrigin ?? scope;
@@ -734,7 +734,7 @@ export class ProjectService extends EventEmitter {
       const definition = await this.stopDefinition({ project: origin.project, stack: origin.stack, applications: true }, true);
       if (!isDeepStrictEqual(definition.runtime, runtime)) throw Errors.forbidden('The requested origin does not own this local application allocation');
       const config = this.getLoadedConfig(project);
-      const allocation = config && this.resolveStacks(config, project)[stack];
+      const allocation = config && this.resolveStack(config, project, stack);
       const registration = this.registry.get(project);
       if (!registration?.registeredAt || !config || !allocation || allocation.type !== 'local' ||
           !isDeepStrictEqual(allocation.managedOrigin, origin) || allocation.infrastructureOwnership !== 'controller' ||
@@ -988,7 +988,7 @@ export class ProjectService extends EventEmitter {
   /** A registered stack's placement from loaded configuration, without polling every application. */
   configuredStackType({ project, stack }: RuntimeStackScope): IStackConfig['type'] | null {
     const config = this.getLoadedConfig(project);
-    return config ? this.resolveStacks(config, project)[stack]?.type ?? null : null;
+    return config ? this.resolveStack(config, project, stack)?.type ?? null : null;
   }
 
   async resolveProjectStack<T extends RuntimeStackScope>(scope: T, options: { readOnly?: boolean } = {}): Promise<T> {
@@ -1193,7 +1193,7 @@ export class ProjectService extends EventEmitter {
     const project = this.registry.get(projectName);
     if (!project) throw new Error(`Project '${projectName}' not found`);
     const config = await this.loadRegisteredProjectConfig(projectName, 'ownership-refresh');
-    const stack = this.resolveStacks(config, projectName)[stackName];
+    const stack = this.resolveStack(config, projectName, stackName);
     if (!stack || stack.type !== 'local') throw new Error('Ownership refresh requires a declared local stack');
     if (!ownsStackInfrastructure(stack)) {
       const released = await this.infraManager.refreshOwnership(projectName, stackName, stack, {}, undefined, project.path);
@@ -1567,7 +1567,7 @@ export class ProjectService extends EventEmitter {
       return done();
     }
     const config = loaded.config;
-    const stack = this.resolveStacks(config, projectName)[stackName];
+    const stack = this.resolveStack(config, projectName, stackName);
     if (!stack) throw new Error('Stack is not declared');
     const placement = this.placement(projectName, stackName);
     if (placement?.selected && placement.from.nodeId === placement.selected.nodeId) {
@@ -1805,6 +1805,12 @@ export class ProjectService extends EventEmitter {
     return result;
   }
 
+  /** Registration membership does not depend on any placement's release media. */
+  listStackNames(projectName: string): string[] {
+    const config = this.getLoadedConfig(projectName);
+    return config ? Object.keys(this.stackDeclarations(config, projectName).stacks) : [];
+  }
+
   listStacks(projectName: string): IStackInfo[] {
     const config = this.getLoadedConfig(projectName);
     if (!config) return [];
@@ -1819,8 +1825,7 @@ export class ProjectService extends EventEmitter {
     const config = this.getLoadedConfig(projectName);
     if (!config) throw new Error(`Project '${projectName}' config not loaded`);
 
-    const stacks = this.resolveStacks(config, projectName);
-    const stackConfig = stacks[stackName];
+    const stackConfig = this.resolveStack(config, projectName, stackName);
     if (!stackConfig) throw new Error(`Stack '${stackName}' not found in project '${projectName}'`);
 
     return this.toStackInfo(projectName, stackName, stackConfig);
@@ -1877,7 +1882,7 @@ export class ProjectService extends EventEmitter {
     const stacks: RuntimeRestartStack[] = [];
     for (const scope of scopes) {
       const registration = this.registry.get(scope.project), config = this.getLoadedConfig(scope.project);
-      const definition = config && this.resolveStacks(config, scope.project)[scope.stack];
+      const definition = config && this.resolveStack(config, scope.project, scope.stack);
       if (!registration || !config || definition?.type !== 'local' || definition.managedOrigin ||
           !registration.enabledStacks?.includes(scope.stack)) throw Error('Runtime restart requires an enabled, independently owned local stack');
       const selection = this.localSelection(scope.project, scope.stack).read().release;
@@ -2039,7 +2044,7 @@ export class ProjectService extends EventEmitter {
       throw Error('Invalid retained infrastructure authority');
     if (value && !declaration) {
       const cached = this.getLoadedConfig(project);
-      if (cached) declaration = this.resolveStacks(cached, project)[stack];
+      if (cached) declaration = this.resolveStack(cached, project, stack);
     }
     // Older nodes committed the full-stop receipt without retiring the hold. Only
     // that allocation's later receipt can supersede it. A status read writes nothing.
@@ -2090,7 +2095,7 @@ export class ProjectService extends EventEmitter {
       this.nodeStackStop.assertMutable(runtime);
       const registeredAt = this.registry.get(project)?.registeredAt;
       const config = this.getLoadedConfig(project);
-      const declaration = config && this.resolveStacks(config, project)[stack];
+      const declaration = config && this.resolveStack(config, project, stack);
       if (!registeredAt || !declaration || declaration.type !== 'local' || declaration.managedOrigin ||
           !ownsStackInfrastructure(declaration) || this.placement(project, stack))
         throw Error('Revalidation requires a registered local stack with its own infrastructure');
@@ -2159,7 +2164,7 @@ export class ProjectService extends EventEmitter {
       const remote = context.remoteSource ?? (active ? await this.preparedRemoteRelease(project, stackName, active.release, active.prepared) : undefined);
       const config = remote?.opened.config ?? this.getLoadedConfig(project);
       if (!config) throw Error('Project configuration is not loaded');
-      const stack = remote?.opened.stackConfig ?? this.resolveStacks(config, project)[stackName];
+      const stack = remote?.opened.stackConfig ?? this.resolveStack(config, project, stackName);
       if (!stack) throw Error('Stack is not declared');
       if (!remote) this.assertStartAuthority({ project, stack: stackName }, stack);
       const local = stack.type === 'local' && !stack.managedOrigin;
@@ -2255,7 +2260,7 @@ export class ProjectService extends EventEmitter {
       const record = this.registry.get(projectName);
       const config = this.getLoadedConfig(projectName);
       const logical = record?.configuration ? { project: record.configuration.project, stack: record.configuration.stacks?.[stackName] ?? stackName } : scope;
-      cold = await reviewedColdStart(path.dirname(path.dirname(this.daemonStateStore.dbPath)), batch, scope, record, config ? this.resolveStacks(config, projectName)[stackName]?.type : undefined,
+      cold = await reviewedColdStart(path.dirname(path.dirname(this.daemonStateStore.dbPath)), batch, scope, record, config ? this.resolveStack(config, projectName, stackName)?.type : undefined,
         (opts?.source === 'boot' || opts?.source === 'auto-resume') && !opts?.release && !opts?.reinstall && !opts?.workingTree && !opts?.allowDirty && !opts?.infrastructure && !opts?.review, logical);
     }
     const policy = this.infrastructurePolicy(projectName, stackName);
@@ -2392,7 +2397,7 @@ export class ProjectService extends EventEmitter {
       infrastructure?.mode === 'preserve' ? this.getLoadedConfig(projectName) : await this.loadProjectConfig(projectName));
     if (!config) throw Error('Project configuration must be loaded before preservation');
     for (const entry of config.apps) assertApplicationInstances(entry);
-    const stackConfig = route?.selected ? config.stacks?.[stackName] : this.resolveStacks(config, projectName)[stackName];
+    const stackConfig = route?.selected ? config.stacks?.[stackName] : this.resolveStack(config, projectName, stackName);
     if (!stackConfig) throw new Error(`Stack '${stackName}' not found in project '${projectName}'`);
     if (route) this.placementRecipient((route.selected ?? route.origin).nodeId, route.selected ?? route.origin);
     if (route && !automaticAttachment) await this.verifyPlacementDonor({ project: projectName, stack: stackName }, route);
@@ -2826,7 +2831,7 @@ export class ProjectService extends EventEmitter {
       }
       const config = this.getLoadedConfig(project);
       if (!config) throw new Error('Project declarations are unavailable; refresh them before reviewing this stop');
-      const declaration = this.stackStates.get(key)?.config ?? this.resolveStacks(config, project)[stack];
+      const declaration = this.stackStates.get(key)?.config ?? this.resolveStack(config, project, stack);
       if (!declaration) throw new Error(`Stack '${key}' not found`);
       const journal = new StackTargets(this.daemonStateStore);
       const { nodes } = journal.inspect(scope, this.declaredStopTargets(declaration, config));
@@ -2880,7 +2885,7 @@ export class ProjectService extends EventEmitter {
   private async stopStackOnce(projectName: string, stackName: string, review: string | undefined, keepInfrastructure: boolean, admitMaintenance?: AdmitBackupWindow, deployment?: string): Promise<IStackInfo> {
     const key = `${projectName}/${stackName}`;
     const config = await this.loadProjectConfig(projectName);
-    const stackConfig = this.stackStates.get(key)?.config ?? this.resolveStacks(config, projectName)[stackName];
+    const stackConfig = this.stackStates.get(key)?.config ?? this.resolveStack(config, projectName, stackName);
     if (!stackConfig) throw new Error(`Stack '${stackName}' not found`);
     const state = this.stackStates.get(key) ?? {
       project: projectName, stack: stackName, status: 'stopped' as StackStatus,
@@ -4732,7 +4737,7 @@ export class ProjectService extends EventEmitter {
     request: { action: 'status' | 'on' | 'off'; minutes?: number | undefined },
   ): Promise<import('../shared/dto/project.js').IStackMaintenance> {
     const config = await this.loadProjectConfig(projectName);
-    const stackConfig = this.resolveStacks(config, projectName)[stackName];
+    const stackConfig = this.resolveStack(config, projectName, stackName);
     if (!stackConfig) throw new Error(`Stack '${stackName}' not found in project '${projectName}'`);
     if (stackConfig.type === 'local') {
       throw new Error(`${projectName}/${stackName} is local: its gateway is on this machine, and so is anyone using it`);
@@ -4947,7 +4952,7 @@ export class ProjectService extends EventEmitter {
     toolPath?: string,
   ): Promise<T> {
     const config = await this.loadProjectConfig(projectName);
-    const stackConfig = this.resolveStacks(config, projectName)[stackName];
+    const stackConfig = this.resolveStack(config, projectName, stackName);
     if (!stackConfig) throw new Error(`Stack '${stackName}' not found in project '${projectName}'`);
     const tool = await import('../project/operator-account.js');
     if (stackConfig.type === 'local') {
@@ -5363,7 +5368,7 @@ export class ProjectService extends EventEmitter {
     const registration = this.registry.get(scope.project), config = this.getLoadedConfig(scope.project);
     if (!registration || isControlPlaneWorkspace(registration.path) || !config)
       throw Error(`Retained database backup requires the registered, loaded project '${scope.project}'`);
-    const stack = this.resolveStacks(config, scope.project)[scope.stack];
+    const stack = this.resolveStack(config, scope.project, scope.stack);
     if (!stack || stack.type !== 'local' || stack.managedOrigin || !ownsStackInfrastructure(stack))
       throw Error(`Retained database backup requires an independently owned local stack '${key}'`);
     const readStop = () => this.daemonStateStore.kvGetSync<StackStopProgress>(`stack:${key}:last-stop`, { strict: true });
@@ -5380,7 +5385,7 @@ export class ProjectService extends EventEmitter {
       if (this.clusterStop || this.ownershipFrozen || this.resumingInstalled || this.startsInFlight.has(key) || this.stopsInFlight.has(key) ||
           this.rereading?.has(scope.project) || this.infraManager.getInstance(scope.project, scope.stack) ||
           this.recoveryRegistryDigest() !== registry || this.getLoadedConfig(scope.project) !== config ||
-          stackDefinitionFingerprint(this.resolveStacks(config, scope.project)[scope.stack] ?? null) !== declaration ||
+          stackDefinitionFingerprint(this.resolveStack(config, scope.project, scope.stack) ?? null) !== declaration ||
           !isDeepStrictEqual(selection, this.localSelection(scope.project, scope.stack).read()) || !isDeepStrictEqual(stop, readStop()))
         throw Error(`Ownership, stop or declarations changed for '${key}' during retained backup admission`);
       this.nodeStackStop.assertMutable(scope);
@@ -5853,7 +5858,7 @@ export class ProjectService extends EventEmitter {
   async reviewStackHostBindings(selection: import('../shared/dto/host-bindings.js').HostBindingSelection) {
     const { project, stack: stackName, release: requested, nodeId } = selection;
     const config = await this.loadProjectConfig(project);
-    const stack = this.resolveStacks(config, project)[stackName];
+    const stack = this.resolveStack(config, project, stackName);
     const nodes = stack?.nodes?.filter(node => node.nodeId === nodeId) ?? [];
     if (!stack || stack.type === 'local' || nodes.length !== 1 || !this.resolveNodeCredentials)
       throw Error('A registered remote stack with an explicitly pinned recipient is required');
@@ -5890,7 +5895,7 @@ export class ProjectService extends EventEmitter {
     const selected = placement?.selected;
     const bound = selected && await this.preparedRemoteRelease(scope.project, scope.stack, selected.release, selected.prepared);
     const config = bound?.opened.config ?? await this.loadProjectConfig(data.project);
-    const stackConfig = bound?.opened.stackConfig ?? this.resolveStacks(config, data.project)[data.stack];
+    const stackConfig = bound?.opened.stackConfig ?? this.resolveStack(config, data.project, data.stack);
     if (!stackConfig) throw new Error(`No stack '${data.stack}' in ${data.project}`);
     const nodes = stackConfig.nodes ?? [];
     if (stackConfig.type === 'local' || nodes.length === 0) {
@@ -7325,7 +7330,7 @@ export class ProjectService extends EventEmitter {
     this.nodeStackStop.assertMutable(scope);
     const registration = this.registry.get(scope.project), config = this.getLoadedConfig(scope.project);
     if (!registration || !config) throw Error('Migrations require a registered, loaded project');
-    const stack = this.resolveStacks(config, scope.project)[scope.stack];
+    const stack = this.resolveStack(config, scope.project, scope.stack);
     if (!stack || stack.type !== 'local' || stack.managedOrigin || !ownsStackInfrastructure(stack))
       throw Error('Migrations require an independently owned local infrastructure stack');
     const configuration = migrationReviewDigest({ registration, config, stack });
@@ -7376,7 +7381,7 @@ export class ProjectService extends EventEmitter {
     assertSameApplicationRuntime(owner, currentOwner);
     if (!isDeepStrictEqual(execution, await this.orchestrator.inspectStackExecution(scope)) ||
         configuration !== migrationReviewDigest({ registration: this.registry.get(scope.project), config: this.getLoadedConfig(scope.project),
-          stack: this.resolveStacks(this.getLoadedConfig(scope.project)!, scope.project)[scope.stack] }) ||
+          stack: this.resolveStack(this.getLoadedConfig(scope.project)!, scope.project, scope.stack) }) ||
         !isDeepStrictEqual(selection, this.localSelection(scope.project, scope.stack).read()))
       throw Error('Stack ownership or declarations changed during migration review');
     const targets = plan.map(({ target, program }) => ({ app: target.app, service: target.service, database: target.database,
@@ -7416,13 +7421,25 @@ export class ProjectService extends EventEmitter {
    * Config stacks take precedence over user stacks with the same name.
    * No implicit fallbacks — stacks must be created explicitly.
    */
-  private resolveStacks(config: IEcosystemConfig, project?: string | ISeedProject): Record<string, IStackConfig> {
-    if (typeof project === 'string' && this.retainedConfiguration?.value.projects.some(([name, loaded]) => name === project &&
-      isDeepStrictEqual(loaded.config, config))) return config.stacks ?? {};
-    if (!project) return config.stacks ?? {};
+  private stackDeclarations(config: IEcosystemConfig, project?: string | ISeedProject) {
+    if (!project || (typeof project === 'string' && this.retainedConfiguration?.value.projects.some(([name, loaded]) =>
+      name === project && isDeepStrictEqual(loaded.config, config)))) return { stacks: config.stacks ?? {} };
     const name = typeof project === 'string' ? project : project.name;
     const directory = typeof project === 'string' ? path.dirname(this.getUserStacksPath(project)) : project.path;
-    const stacks = resolveProjectStacks(config, directory, name);
+    return { name, stacks: resolveProjectStacks(config, directory, name) };
+  }
+
+  private resolveStack(config: IEcosystemConfig, project: string, stack: string): IStackConfig | undefined {
+    return this.resolveStacks(config, project, stack)[stack];
+  }
+
+  private resolveStacks(config: IEcosystemConfig, project?: string | ISeedProject, only?: string): Record<string, IStackConfig> {
+    const { name, stacks: declarations } = this.stackDeclarations(config, project);
+    // Narrow before opening any captures. A missing sibling must not prevent
+    // a local start. The requested placement still needs its verified source.
+    const stacks = only === undefined ? declarations
+      : Object.hasOwn(declarations, only) ? { [only]: declarations[only]! } : {};
+    if (!name) return stacks;
     for (const [stack, declaration] of Object.entries(stacks)) {
       const placement = this.placement(name, stack);
       if (!placement) continue;
@@ -7731,11 +7748,11 @@ export class ProjectService extends EventEmitter {
       const config = this.getLoadedConfig(scope.project);
       if (!registered || !config) throw Error('Release pipeline target requires a registered, loaded project');
       const registration = structuredClone(registered);
-      const definition = this.resolveStacks(config, scope.project)[scope.stack];
+      const definition = this.resolveStack(config, scope.project, scope.stack);
       if (!definition || definition.type !== 'local' || definition.managedOrigin)
         throw Error('Release pipeline target requires an independently owned local stack; remote execution is unsupported');
       const fingerprint = () => createHash('sha256').update(JSON.stringify({
-        definition: this.resolveStacks(this.getLoadedConfig(scope.project)!, scope.project)[scope.stack],
+        definition: this.resolveStack(this.getLoadedConfig(scope.project)!, scope.project, scope.stack),
         config: this.getLoadedConfig(scope.project),
       })).digest('hex');
       const definitionFingerprint = fingerprint();

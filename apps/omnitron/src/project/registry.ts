@@ -108,7 +108,7 @@ export class ProjectRegistry {
   }
 
   /** Synchronous callback keeps the catalogue stable while recording a cold recovery decision. */
-  static withRecoveryCatalogue<Result>(file: string, options: { lifecycle?: boolean; lockWriters?: boolean; operationsCertifiedAt?: string },
+  static withRecoveryCatalogue<Result>(file: string, options: { lifecycle?: boolean; lockWriters?: boolean; operationsCertifiedAt?: string; unclaimedBatch?: string },
     observe: (value: { registryDigest: string; lifecycleDigest?: string; operationDigest?: string }) => Result): Result {
     for (const suffix of ['', '-wal', '-shm', '-journal']) {
       try {
@@ -132,8 +132,17 @@ export class ProjectRegistry {
           db.prepare("SELECT key, value FROM state_kv WHERE key GLOB 'execution.operation.*' ORDER BY key").iterate() as Iterable<{ key: string; value: string }>,
           options.operationsCertifiedAt,
         ) };
-        if (!options.lifecycle) return observe({ registryDigest, ...operations });
-        const intent = db.prepare("SELECT key, value FROM state_kv WHERE key GLOB 'lifecycle:*' ORDER BY key").all();
+        if (!options.lifecycle && options.unclaimedBatch === undefined) return observe({ registryDigest, ...operations });
+        const intent = db.prepare("SELECT key, value FROM state_kv WHERE key GLOB 'lifecycle:*' ORDER BY key").all() as { key: string; value: string }[];
+        if (options.unclaimedBatch !== undefined) {
+          if (!/^[0-9a-f]{64}$/.test(options.unclaimedBatch)) throw Error('Invalid cold start batch identity');
+          for (const row of intent) {
+            if (!row.key.startsWith('lifecycle:cold-start:')) continue;
+            const claim = JSON.parse(row.value) as { digest?: string };
+            if (!claim?.digest || !/^[0-9a-f]{64}$/.test(claim.digest) || claim.digest === options.unclaimedBatch)
+              throw Error('Cannot establish that the cold start batch is unclaimed');
+          }
+        }
         return observe({ registryDigest, ...operations, lifecycleDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex') });
       });
       return options.lockWriters ? observation.immediate() : observation.deferred();

@@ -367,15 +367,19 @@ describe('prepared source of one registered remote release', () => {
         await new Promise<void>(resolve => { terminate = resolve; });
         throw Error('installation lease ' + sentinel);
       });
+      expect(f.service.activeReleasePreparationCount).toBe(0);
       const first = f.service.prepareRemoteReleaseSource(scope.project, scope.stack, id, f.input);
       const rejected = expect(first).rejects.toThrow(/lease/);
       await inspecting;
       const pending = await f.service.listRemoteReleasePreparations(scope);
       expect(pending).toHaveLength(1);
+      expect(f.service.activeReleasePreparationCount).toBe(1);
       expect(pending[0]).toMatchObject({ ...scope, state: 'checking', release: id, nodeId, manifestSha256: manifestSha,
         producer: { builtAt: '2026-01-01T00:00:00.000Z', gates: [{ name: 'build', status: 'passed', durationMs: 42 }], logs: ['gates.log'] } });
       terminate(); await rejected;
+      expect(f.service.activeReleasePreparationCount).toBe(0);
       const receipt = await f.service.prepareRemoteReleaseSource(scope.project, scope.stack, id, f.input);
+      expect(f.service.activeReleasePreparationCount).toBe(0);
       const attempts = await f.service.listRemoteReleasePreparations(scope);
       expect(attempts).toHaveLength(2);
       expect(attempts[0]).toMatchObject({ state: 'prepared', preparedDigest: receipt.digest });

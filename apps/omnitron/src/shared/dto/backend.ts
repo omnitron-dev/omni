@@ -40,7 +40,9 @@ export interface BackendRuntimeStatus {
     guardianVersion?: string;
     guardianBuild?: BuildStamp | null;
   };
-  blockers: Record<typeof BACKEND_ACTIVITY_COUNTERS[number], number> & { kernelRollouts?: number; backupOperations?: number };
+  blockers: Record<typeof BACKEND_ACTIVITY_COUNTERS[number], number> & {
+    kernelRollouts?: number; backupOperations?: number; releasePreparations?: number;
+  };
 }
 
 /** An absent report differs from a process explicitly reporting an unstamped build. */

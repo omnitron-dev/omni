@@ -3192,8 +3192,24 @@ export class ProjectService extends EventEmitter {
     return { receipt: { ...evidence, digest } satisfies PreparedRemoteReleaseSource, opened, admitted, record, target };
   }
 
+  private preparingReleases = 0;
+
+  /** Covers the interval after Files finishes, including the wait for the remote owner. */
+  get activeReleasePreparationCount(): number { return this.preparingReleases ?? 0; }
+
   @RecoveryMutation()
   async prepareRemoteReleaseSource(project: string, stack: string, release: string, input: RemoteReleaseSourceInput, fileTransferId?: string): Promise<import('../shared/dto/project.js').RemoteReleasePreparationResult> {
+    this.preparingReleases = this.activeReleasePreparationCount + 1;
+    try {
+      return await this.prepareRegisteredRelease(project, stack, release, input, fileTransferId);
+    } finally {
+      this.preparingReleases--;
+    }
+  }
+
+  private async prepareRegisteredRelease(
+    project: string, stack: string, release: string, input: RemoteReleaseSourceInput, fileTransferId?: string,
+  ): Promise<import('../shared/dto/project.js').RemoteReleasePreparationResult> {
     // Reject malformed scope before looking up a filesystem input.
     remoteReleaseSourceKey(project, stack, input?.manifestSha256);
     const { assertReleaseId } = await import('../release/load.js');

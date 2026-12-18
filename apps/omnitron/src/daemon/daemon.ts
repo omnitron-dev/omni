@@ -310,6 +310,7 @@ export class OmnitronDaemon {
    */
   private releaseService: import('../services/release.service.js').ReleaseService | null = null;
   private backupService: BackupService | null = null;
+  private projectService: ProjectService | null = null;
   private systemWorkerManager: import('../workers/system-worker-manager.js').SystemWorkerManager | null = null;
   /** Everything the health-monitor worker needs to be spawned again. */
   private healthWorkerSpawn: (() => Promise<void>) | null = null;
@@ -384,6 +385,8 @@ export class OmnitronDaemon {
         fileTransfers: (this.filesRpcService?.activeTransferCount() ?? 0) + (this.fileNode?.activeOperationCount() ?? 0),
         pipelineRuns: this.pipelineService?.activeRunCount() ?? 0,
         releaseBuilds: this.releaseService?.activeBuildCount ?? 0,
+        ...(this.projectService?.activeReleasePreparationCount
+          ? { releasePreparations: this.projectService.activeReleasePreparationCount } : {}),
         backupOperations: this.backupService?.activeOperationCount() ?? 0,
       },
     };
@@ -1300,6 +1303,7 @@ export class OmnitronDaemon {
     );
 
     const projectService = await container.resolveAsync<ProjectService>(PROJECT_SERVICE_TOKEN);
+    this.projectService = projectService;
     const rpcService = new DaemonRpcService(orchestrator, titanHealth, logManager, config, this,
       () => projectService.assertInfrastructureMutable(), project => projectService.localApplicationScopes(project));
     await this.app.netron.peer.exposeService(rpcService);

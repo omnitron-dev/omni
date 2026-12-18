@@ -24,6 +24,8 @@ test('local and standalone fleet review distinguish missing, invalid and active 
     assert.throws(() => review(counters, BACKEND_ACTIVITY_COUNTERS), /omitted required activity counters: backupOperations$/);
     assert.throws(() => review({ ...counters, backupOperations: -1 }, BACKEND_ACTIVITY_COUNTERS), /invalid activity counter: backupOperations$/);
     assert.throws(() => review({ ...counters, backupOperations: 1, kernelRollouts: 2 }, BACKEND_ACTIVITY_COUNTERS), /active: kernelRollouts=2$/);
+    assert.throws(() => review({ ...counters, backupOperations: 0, releasePreparations: 1 }, BACKEND_ACTIVITY_COUNTERS),
+      /active: releasePreparations=1$/);
     assert.doesNotThrow(() => review({ ...counters, backupOperations: 1 }, BACKEND_ACTIVITY_COUNTERS));
   }
 });

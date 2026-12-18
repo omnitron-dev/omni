@@ -655,7 +655,10 @@ export class SlaveConnector {
       link = await this.dial({ host: conn.config.host, port: conn.config.port, ...(conn.config.nodeId && { nodeId: conn.config.nodeId }) });
       if (!current()) { await this.closeResources(null, link); return; }
       conn.link = link;
-      netron = new Netron(createNullLogger(), { id: `master-to-${key}` });
+      // The previous SSH tunnel can outlive our route to it. Let Netron
+      // assign each connection its own peer ID. Enrollment and replication
+      // stay bound to the registered node, independently of the transport.
+      netron = new Netron(createNullLogger());
       conn.netron = netron;
       netron.registerTransport('tcp', () => new TcpTransport());
       netron.setTransportOptions('tcp', { requestTimeout: LONG_REQUEST_TIMEOUT });

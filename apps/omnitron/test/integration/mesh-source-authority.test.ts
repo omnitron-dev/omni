@@ -174,6 +174,30 @@ describe('controller authority on the TCP mesh', () => {
     }
   });
 
+  it('rejoins while the node still has the previous tunnel, retaining the registered replication identity', async () => {
+    // A network change can strand the previous TCP connection on the node.
+    // Keep it open until the replacement has authenticated and received an ack.
+    const nodeId = randomUUID();
+    const previous = new SlaveConnector(logger, null, {
+      dial: async target => ({ ...await directLink(target), token: await mintServiceToken(secret, 'controller') }),
+    });
+    try {
+      await previous.addSlave({ host: '127.0.0.1', port, nodeId });
+      expect(await previous.waitUntilConnected('127.0.0.1', port, 2_000)).toBe(true);
+      const prior = new Map(host.peers);
+      await join(await mintServiceToken(secret, 'controller'), nodeId);
+      await vi.waitFor(() => expect(sync.released).toEqual(['sample']));
+      expect(receiveBatch).toHaveBeenCalledExactlyOnceWith({ nodeId, entries: [{ id: 'sample' }] });
+      expect(host.peers.size).toBe(prior.size + 1);
+      for (const [id, peer] of prior) expect(host.peers.get(id)).toBe(peer);
+    } finally {
+      await previous.dispose();
+    }
+    await vi.waitFor(() => expect(host.peers.size).toBe(1));
+    await expect(controller.invokeOnSlave('127.0.0.1', port, 'OmnitronSync', 'getSyncStatus', []))
+      .resolves.toMatchObject({ pendingItems: 777 });
+  });
+
   it('allows public liveness but refuses unsolicited status, data, and mutations from an open daemon', async () => {
     await join();
     await expect(controller.invokeOnSlave('127.0.0.1', port, 'OmnitronDaemon', 'ping', [])).resolves.toBeTruthy();

@@ -87,13 +87,17 @@ function labelsOf(row: Pick<StoredPoint, 'labels'>): Record<string, string> {
   return typeof row.labels === 'string' ? JSON.parse(row.labels) as Record<string, string> : row.labels;
 }
 
+// A write holds an immutable snapshot. An older write cannot raise a limit
+// after another writer changed it, even if the row count has cycled back.
+type InsertWindow = { readonly rows: number; readonly precaution?: true };
+
 /** No timers and no buffer: write completion is the database transaction boundary. */
 class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   readonly capabilities: MetricsStorageCapabilities;
   private readonly batchSize: number;
   // A fast local flush must not raise the limit learned from a cancelled
   // replication transaction. Their row order and index locality can differ.
-  private readonly insertRows: { local: number; joined: number };
+  private readonly insertWindow: { local: InsertWindow; joined: InsertWindow };
   private readonly maxQueryPoints: number;
   private readonly maxQuerySeries: number;
   private readonly statementTimeoutMs: number;
@@ -108,7 +112,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     this.cleanupRows = dialect === 'sqlite' ? 64 : 1_000;
     this.capabilities = { type: dialect, durability: dialect === 'postgres' ? 'persistent' : 'unknown' };
     this.batchSize = options.batchSize ?? 500;
-    this.insertRows = { local: this.batchSize, joined: this.batchSize };
+    this.insertWindow = { local: { rows: this.batchSize }, joined: { rows: this.batchSize } };
     this.maxQueryPoints = options.maxQueryPoints ?? 100_000;
     this.maxQuerySeries = options.maxQuerySeries ?? 1024;
     this.statementTimeoutMs = options.statementTimeoutMs ?? 10_000;
@@ -173,7 +177,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   private async writePages(
     trx: Transaction<MetricsDatabase> | Transaction<DB>,
     samples: MetricSample[],
-    mode: keyof typeof this.insertRows,
+    mode: keyof typeof this.insertWindow,
   ): Promise<void> {
     if (!trx.isTransaction) throw new TypeError('Metric writeInTransaction requires an active database transaction');
     if (this.dialect === 'sqlite' && !this.initialized) throw new Error('Initialize SQLite metrics before joining a transaction');
@@ -197,8 +201,10 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
         labels, series: createHash('sha256').update(labels).digest('hex') };
     });
     const inserted = new Set<string>();
-    const limit = this.insertRows[mode];
+    const window = this.insertWindow[mode];
+    const limit = window.rows;
     let slowest = 0;
+    let slowestFull = 0;
     for (let offset = 0; offset < rows.length; offset += limit) {
       const part = rows.slice(offset, offset + limit);
       const start = performance.now();
@@ -208,19 +214,29 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
         // PostgreSQL has aborted this transaction. Only the next caller can
         // try again. A 200-point flush can be smaller than the configured cap.
         if (this.dialect === 'postgres' && (error as { code?: string } | null)?.code === '57014' && part.length > 1)
-          this.insertRows[mode] = Math.min(this.insertRows[mode], Math.floor(part.length / 2));
+          this.insertWindow[mode] = { rows: Math.min(this.insertWindow[mode].rows, Math.floor(part.length / 2)) };
         throw error;
       }
-      slowest = Math.max(slowest, performance.now() - start);
+      const elapsed = performance.now() - start;
+      slowest = Math.max(slowest, elapsed);
+      if (part.length === limit) slowestFull = Math.max(slowestFull, elapsed);
     }
+    const fresh = inserted.size === rows.length;
     if (this.options.afterWrite && inserted.size) {
       const once = prepared.filter(sample => inserted.delete(sample.id!));
       await this.options.afterWrite(executor, once);
     }
-    // Grow at most once per successful write. Short flushes and older
-    // concurrent writers must not undo a reduction made by a slower peer.
-    if (this.dialect === 'postgres' && limit === this.insertRows[mode] && rows.length >= limit && slowest < this.statementTimeoutMs / 4)
-      this.insertRows[mode] = Math.min(this.batchSize, limit * 2);
+    if (this.dialect !== 'postgres' || window !== this.insertWindow[mode] || rows.length < limit || !fresh) return;
+    // Keep a factor of two in reserve before cancellation. Take at most
+    // one precautionary step: fixed disk latency cannot be cured by
+    // repeatedly halving successful writes. A cancellation still cuts again.
+    if (!window.precaution && limit > 1 && slowestFull > this.statementTimeoutMs / 2) {
+      this.insertWindow[mode] = { rows: Math.floor(limit / 2), precaution: true };
+    } else if (limit < this.batchSize && slowest * 2 < this.statementTimeoutMs / 4) {
+      // The projected doubled statement, not the old one, must fit the
+      // growth budget. Neither replay nor short flushes prove capacity.
+      this.insertWindow[mode] = { rows: Math.min(this.batchSize, limit * 2) };
+    }
   }
 
   private async insertPage(executor: Transaction<MetricsDatabase>, part: MetricsDatabase['metrics_samples'][], inserted: Set<string>) {

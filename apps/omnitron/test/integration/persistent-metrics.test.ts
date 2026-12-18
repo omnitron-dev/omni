@@ -1,6 +1,6 @@
 import { TEST_POSTGRES_URL } from '@omnitron-dev/testing/env';
 import { createHash, randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sql } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { PostgresMetricsStorage, MetricsService } from '@omnitron-dev/titan-metrics';
@@ -32,9 +32,10 @@ function master(persistent = true) {
 const count = async (table: 'sync_ingested' | 'metrics_samples') => Number((await sql<{ n: string }>`SELECT count(*) AS n FROM ${sql.table(table)}`.execute(own.db)).rows[0]!.n);
 
 let inserts = 0;
+let onInsert: (() => void) | undefined;
 beforeAll(async () => {
   if (available.ok) own = await databaseOfItsOwn(url, `omnitron_metric_commit_${process.pid}`, statement => {
-    if (/^insert into "metrics_samples"/i.test(statement)) inserts++;
+    if (/^insert into "metrics_samples"/i.test(statement)) { inserts++; onInsert?.(); }
   });
 });
 afterAll(async () => { await own?.drop(); });
@@ -57,6 +58,43 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     expect(await count('metrics_samples')).toBe(size);
     expect(service.getStorageStatus()).toMatchObject({ pendingSamples: 0, droppedSamples: 0, writtenSamples: size });
     await service.stop();
+  });
+
+  it('paces slow successful statements without shrinking forever or growing on a replay', async () => {
+    const commits: number[] = [];
+    const storage = new PostgresMetricsStorage(own.db, {
+      batchSize: 16, statementTimeoutMs: 10_000, afterWrite: async (trx, samples) => {
+        expect(trx.isTransaction).toBe(true);
+        commits.push(samples.length);
+      },
+    });
+    // Run real SQL. Add deterministic elapsed time only when the database
+    // has executed the insert. Neither the server clock nor its deadline changes.
+    const now = performance.now.bind(performance);
+    let offset = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + offset);
+    async function write(page: number, ms: number, expectedStatements: number, size = 16) {
+      inserts = 0;
+      onInsert = () => { offset += ms; };
+      await storage.write(Array.from({ length: size }, (_, i) => ({
+        id: `paced-${page}-${i}`, name: 'latency', value: i, timestamp: at, labels: { app: 'test' },
+      })));
+      expect(inserts).toBe(expectedStatements);
+    }
+    try {
+      await write(1, 6_000, 1);
+      await write(2, 6_000, 2); // fixed overhead cannot ratchet down to individual inserts
+      await write(3, 2_000, 2); // doubling would exceed the growth budget
+      await write(3, 0, 2); // replay
+      await write(4, 0, 1, 7); // underfilled
+      await write(5, 0, 2);
+      await write(6, 0, 1);
+      expect(commits).toEqual([16, 16, 16, 7, 16, 16]);
+      expect(await count('metrics_samples')).toBe(87);
+    } finally {
+      onInsert = undefined;
+      clock.mockRestore();
+    }
   });
 
   it('shrinks a timed-out insert on the next write, keeps one transaction and recovers its limit', async () => {

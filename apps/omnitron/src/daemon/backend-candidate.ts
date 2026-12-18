@@ -58,10 +58,18 @@ export class BackendPreflightError extends DomainError {
   ) {
     const reason = domainCode === 'BACKEND_PREFLIGHT_TIMEOUT' ? 'timed out' :
       domainCode === 'BACKEND_PREFLIGHT_PROCESS_FAILED' ? 'failed' : 'returned an invalid protocol response';
+    // The interpreter and entry paths alone may consume the entire display
+    // budget. Show a bounded module name even when the JSON error comes later.
+    const missing = domainCode === 'BACKEND_PREFLIGHT_PROCESS_FAILED' && details.phase === 'loading-runtime'
+      ? /Cannot find (module|package) '([^'\r\n]+)'/.exec(details.stderr) : null;
+    const dependency = missing && (missing[1] === 'module' ? path.basename(missing[2]!) : missing[2]!);
+    const diagnostic = dependency && /^(?:@[\w.-]+\/)?[\w.-]{1,160}$/.test(dependency)
+      ? ' Missing ' + missing![1] + ' ' + dependency.slice(0, 180) + '.'
+      : cause instanceof Error ? ' ' + cause.message.slice(0, 512) : '';
     const message = `Backend preflight ${reason} after ${details.elapsedMs}ms (limit ${details.timeoutMs}ms; ` +
       `phase ${details.phase}; runtime ${details.runtimeHash}; pid ${details.pid ?? 'not-started'}; ` +
       `exit ${details.exitCode ?? 'none'}; signal ${details.signal ?? 'none'}).` +
-      (cause instanceof Error ? ` ${cause.message.slice(0, 512)}` : '');
+      diagnostic;
     super({ domainCode, httpStatus: domainCode === 'BACKEND_PREFLIGHT_TIMEOUT' ? 504 : 500, message, details, cause });
     this.name = 'BackendPreflightError';
   }

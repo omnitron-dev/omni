@@ -219,6 +219,8 @@
     "data/operations/rehearsal-sandbox.py",
     "data/operations/runtime-identity.d.ts",
     "data/operations/runtime-identity.js",
+    "data/operations/sdk-reproduction.d.ts",
+    "data/operations/sdk-reproduction.js",
     "data/operations/stage-binaries.py",
     "data/operations/stage-kernel.mjs",
     "data/operations/tar-members.d.ts",

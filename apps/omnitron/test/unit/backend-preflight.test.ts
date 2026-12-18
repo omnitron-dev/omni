@@ -174,6 +174,7 @@ it('retains import failure, verified identity and the phase in a machine-readabl
   expect(error.details.pid).toBeGreaterThan(1);
   expect(error.details.elapsedMs).toBeGreaterThan(0);
   expect(error.details.stderr).toContain('missing-native-dependency');
+  expect(error.message).toContain('missing-native-dependency.js');
   expect(error.cause).toMatchObject({ code: 1, killed: false });
   expect(JSON.parse(JSON.stringify(error))).toMatchObject({ code: error.code, details: error.details });
   const { serializer } = await import('@omnitron-dev/titan/netron');

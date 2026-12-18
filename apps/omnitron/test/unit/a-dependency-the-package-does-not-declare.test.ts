@@ -90,6 +90,22 @@ describe('every package src imports is declared', () => {
     expect(imports.filter(({ specifier }) => specifier === 'tsx/esm').length).toBeGreaterThan(3);
   });
 
+  it('ships the operations modules imported from outside the compiled directory', () => {
+    const required = new Set<string>();
+    for (const file of files) {
+      for (const { spec } of specifiersOf(file)) {
+        if (!spec.startsWith('.')) continue;
+        const relative = path.relative(root, path.resolve(path.dirname(file), spec)).split(path.sep).join('/');
+        if (!relative.startsWith('data/operations/')) continue;
+        required.add(relative);
+        const declaration = relative.replace(/\.js$/, '.d.ts');
+        if (fs.existsSync(path.join(root, declaration))) required.add(declaration);
+      }
+    }
+    expect(required.has('data/operations/runtime-identity.js')).toBe(true);
+    expect([...required].filter(file => !pkg.files.includes(file) || !fs.statSync(path.join(root, file)).isFile())).toEqual([]);
+  });
+
   it('distinguishes imports in generated starter text from modules resolved by the platform', () => {
     const directory = fs.mkdtempSync(path.join(tmpdir(), 'omni-imports-'));
     try {

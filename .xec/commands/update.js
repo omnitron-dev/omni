@@ -9,7 +9,7 @@ import { publishedPlatform } from '../release/published.js';
 import { planStackRecovery, runStackProfile } from '../release/stack.js';
 import { stackAuto } from '../release/stack-auto.js';
 import { retainNativeRuntime } from '../native-delivery.mjs';
-import { withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
+import { resolveLocalRuntime, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transition.js';
 import { getExecutionSignal } from '@xec-sh/core';
@@ -39,8 +39,9 @@ export function receiverQualification(status, baseline, release) {
 
 async function retain(base, reader, provider, context, evidence) {
   const directory = path.join(base, 'native-' + context.commit + '-' + evidence.id + '-' + evidence.attempt);
-  const localRuntime = path.join(base, [reader, process.platform, process.arch, process.version].join('-'));
-  const runtime = await withKernelFileLock(directory + '.lock', () => retainNativeRuntime({ directory, localRuntime, readerCommit: reader, evidence, context,
+  const local = await resolveLocalRuntime(base, reader);
+  const runtime = await withKernelFileLock(directory + '.lock', () => retainNativeRuntime({ directory, localRuntime: local?.directory,
+    readerCommit: reader, readerArtifact: local?.artifact, evidence, context,
     download: destination => provider.downloadNative(context, evidence, destination) }));
   return { commit: context.commit, previous: context.previous, node: context.node, workflowCommit: evidence.workflowCommit,
     run: evidence.url, runtime };
@@ -221,7 +222,8 @@ async function runUpdate(operation, target, values, options) {
     result = await execute(path.join(runtime.directory, 'packages/0/dist'));
   } else if (local && !inspection && !target) {
     result = await withLocalRuntime(root, cache && path.resolve(root, cache), run, progress, execute,
-      { deferCleanup: operation === 'local-sync' || operation === 'local-stage', schedule: options.scheduleCleanup });
+      { deferCleanup: operation === 'local-sync' || operation === 'local-stage', prepareInWorkspace: operation === 'local-sync',
+        schedule: options.scheduleCleanup });
   } else {
     result = await execute(local && !inspection ? path.resolve(root, target) : null);
   }

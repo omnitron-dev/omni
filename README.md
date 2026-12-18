@@ -115,8 +115,13 @@ Source development and npm publication do not activate managed applications. Bac
 After a committed local batch, `pnpm exec xec update local-sync` prepares the
 local runtime, Console and stack transition for review. Set `OMNITRON_DEV_CACHE`
 to a private development volume. Xec reuses a sealed local release build for the
-same commit, platform, architecture and Node producer before building again;
-reuse verifies its bytes locally and does not require a CI connection.
+same commit, platform, architecture and Node producer. Xec verifies the bytes
+locally without a CI connection. For a new development build, once the native
+plan has installed and verified its own copy, Xec keeps its digest in the cache
+and releases the duplicate with the private build workspace. A refused preflight
+keeps the sealed candidate for retry. Use `pnpm exec xec update local-cleanup --status`
+to inspect pending work or omit `--status` to retry cleanup. Existing releases,
+rollback installations and unrelated directories are outside that cleanup.
 Apply the returned plan with `--review <digest>` only after reviewing its scope
 and recovery instructions. Use `--status` to inspect an interrupted operation.
 

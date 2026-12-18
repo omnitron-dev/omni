@@ -14,7 +14,7 @@ async function sha256(file) {
 }
 
 /** Decode with the already qualified local SDK; never execute code from the download. */
-export async function retainNativeRuntime({ directory, localRuntime, readerCommit, evidence, context, download, observeOnly }) {
+export async function retainNativeRuntime({ directory, localRuntime, readerCommit, readerArtifact, evidence, context, download, observeOnly }) {
   async function verify(root) {
     const proof = await json(path.join(root, 'NATIVE.json'));
     if (proof.schema !== 1 || proof.commit !== context.commit || proof.previous !== context.previous ||
@@ -47,7 +47,8 @@ export async function retainNativeRuntime({ directory, localRuntime, readerCommi
     if (await fs.lstat(directory).catch(error => { if (error.code !== 'ENOENT') throw error; return null; })) throw error;
   }
   if (observeOnly) throw Error('The qualified native runtime has not been retained: ' + context.node);
-  const reader = await verifyRuntimeArtifact(localRuntime);
+  if (!localRuntime) throw Error('No verified native archive reader is available. Prepare the requested local revision first.');
+  const reader = await verifyRuntimeArtifact(localRuntime, readerArtifact);
   if (readerCommit) {
     const stamp = await json(path.join(localRuntime, 'packages/0/dist/BUILD.json'));
     if (reader.platform !== process.platform || reader.arch !== process.arch || reader.nodeVersion !== process.version ||

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { localCleanup, scheduleLocalCleanup } from '../../.xec/local-runtime-cleanup.js';
-import { withLocalRuntime } from '../../.xec/local-runtime.js';
+import { resolveLocalRuntime, withLocalRuntime } from '../../.xec/local-runtime.js';
 import { within } from '@xec-sh/core';
 import test from 'node:test';
 import fs from 'node:fs/promises';
@@ -397,6 +397,51 @@ async function finalizationFixture(t, hooks = {}) {
 }
 
 const finalizationOptions = { skip: !['linux', 'darwin'].includes(process.platform), timeout: 10_000 };
+test('a prepared installation replaces the private build copy and remains a verified native reader', finalizationOptions, async t => {
+  const commit = 'c'.repeat(40);
+  let builds = 0, prepares = 0;
+  const { directory, cache, run } = await finalizationFixture(t, { commit, build: () => { builds++; } });
+  const instance = path.join(cache, 'independent');
+  let installed, original;
+  const sync = () => withLocalRuntime(process.cwd(), cache, run, () => {}, async candidate => {
+    const source = path.resolve(candidate, '../../..');
+    const { sha256: artifact } = await verifyRuntimeArtifact(source);
+    const target = { commit, artifact };
+    if (++prepares === 1) {
+      original = source;
+      installed = path.join(instance, 'runtime/releases', artifact);
+      await fs.cp(source, installed, { recursive: true });
+    } else assert.equal(source, installed);
+    return { plan: { instance, target } };
+  }, { prepareInWorkspace: true, instance });
+  const { plan } = await sync();
+  await assert.rejects(fs.stat(original), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(directory), { code: 'ENOENT' });
+  assert.deepEqual(await resolveLocalRuntime(cache, commit, instance), { directory: installed, artifact: plan.target.artifact });
+  await sync();
+  assert.equal(builds, 1);
+  await fs.appendFile(path.join(installed, 'packages/0/webapp/dist/BUILD.json'), ' ');
+  await assert.rejects(sync(), /changed after sealing/);
+  assert.equal(prepares, 2);
+  await fs.rename(installed, installed + '.retired');
+  assert.equal(await resolveLocalRuntime(cache, commit, instance), null);
+  await fs.writeFile(directory + '.installed.json', JSON.stringify({ protocol: 1, commit, artifact: '../other' }));
+  await assert.rejects(resolveLocalRuntime(cache, commit, instance), /Invalid local installation reference/);
+});
+
+test('a refused plan keeps the sealed build and never releases an unrelated installation', finalizationOptions, async t => {
+  const { directory, cache, run } = await finalizationFixture(t);
+  const instance = path.join(cache, 'independent');
+  const prepare = () => withLocalRuntime(process.cwd(), cache, run, () => {}, async () => {
+    throw Error('preflight refused');
+  }, { prepareInWorkspace: true, instance });
+  await assert.rejects(prepare(), /preflight refused/);
+  await verifyRuntimeArtifact(directory);
+  await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
+  await assert.rejects(prepare(), /preflight refused/);
+  assert.equal((await localCleanup(cache, { status: true })).jobs.length, 1);
+});
+
 test('refuses an unsuitable Node producer before creating a checkout or installing dependencies', finalizationOptions, async t => {
   const fixture = await finalizationFixture(t, {
     producer: () => { throw Error('Standalone Node required'); },

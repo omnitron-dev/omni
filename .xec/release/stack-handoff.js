@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
 import { admittedDeployment, runningRelease, verifiedPreparation } from './stack.js';
 
@@ -21,11 +22,11 @@ export function requireServing(info, receipt, profile) {
 
 // Only the controller can authorize the reverse route. A new schema needs a
 // qualified post-write return. Matching release names alone grant no authority.
-export async function reviewSwitch(projects, profile, current, next, recovery, pipelines) {
+export async function reviewSwitch(projects, profile, current, next, recovery, pipelines, transition) {
   let admission;
-  try { admission = await admittedDeployment(projects, profile, next, recovery); }
+  try { admission = await admittedDeployment(projects, profile, next, recovery, !!transition); }
   catch (error) {
-    if (recovery || error.migrationHistory?.kind !== 'added-migrations' || !pipelines) throw error;
+    if (transition || recovery || error.migrationHistory?.kind !== 'added-migrations' || !pipelines) throw error;
     // A previous qualification for exactly these bytes may already exist.
     // The workspace index is a hint only. The controller reopens the native
     // proof and every immutable source before it authorizes a switch.
@@ -52,12 +53,75 @@ export async function reviewSwitch(projects, profile, current, next, recovery, p
     throw Error('The return path must be the verified serving release');
   }
   return { review: plan.digest, stop: plan.stop.digest, target: identity(next), fallback: identity(fallback),
+    ...preservationFor(plan, transition),
     ...(recovery && { recovery }) };
+}
+
+function preservationFor(plan, transition) {
+  const p = plan.preservation;
+  if (!transition && !p) return {};
+  if (!transition || !p || plan.postWriteRecovery || p.forward === p.rollback ||
+      ![p.sourcePlacement, p.owner, p.inventory, p.infrastructure, p.forward, p.rollback].every(hash))
+    throw Error('Missing or incompatible infrastructure preservation proof');
+  // A keep-containers review still stops applications. Never reinterpret
+  // its receipt as permission for a traffic switch.
+  if (transition === 'seamless') {
+    if (p.mode !== 'overlap' || p.continuity !== 'uninterrupted' || !hash(p.previousRoute) ||
+        !hash(p.nextRoute) || p.previousRoute === p.nextRoute || !hash(p.workerFence) ||
+        plan.stop.applications?.length !== 0 || plan.stop.containers?.length !== 0)
+      throw Error('Controller has not admitted overlapping generations. The serving release is unchanged');
+  } else if (transition !== 'preserve' || p.mode !== 'applications-only' || p.continuity !== 'interrupted') {
+    throw Error('Unexpected preservation mode');
+  }
+  return { transition, preservation: p };
 }
 
 function owns(op, intent, profile) {
   return op?.review === intent.review && op.nodeId === profile.nodeId && op.release === intent.target.release &&
     op.rollbackRelease === intent.fallback.release;
+}
+
+// A failed read, repeated cached data and a warning are not proof of a failed
+// application. Require consecutive fresh answers for the same frozen launch.
+async function settle(projects, profile, intent, target, initial, wait) {
+  const { project, stack, nodeId } = profile;
+  let info = initial, healthy = 0, failures = new Map();
+  const launch = initial.launchConfirmation;
+  let last = Date.parse(launch?.observedAt ?? launch?.confirmedAt);
+  for (let i = 0; i <= 12; i++) {
+    const op = info.deploymentOperation;
+    if (!owns(op, intent, profile) || op.phase !== 'confirmed' || op.manifestSha256 !== target.manifestSha256 ||
+        info.selectedRelease?.id !== target.release || info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
+        !launch || !isDeepStrictEqual(info.launchConfirmation, launch) || launch.id !== target.release ||
+        launch.manifestSha256 !== target.manifestSha256 || launch.nodeId !== nodeId)
+      throw Error('Deployment changed during verification');
+    const running = runningRelease(info, target, nodeId);
+    if (!intent.transition && running.confirmed) return running;
+    const stamp = Date.parse(info.health?.observedAt);
+    if (intent.transition && Number.isFinite(stamp) && stamp - last >= 5000) {
+      last = stamp;
+      if (!info.apps.length || info.apps.length !== launch.apps.length ||
+          new Set(info.apps.map(app => app.name)).size !== info.apps.length ||
+          !info.apps.every(app => app.generation && app.release?.launchId === app.generation &&
+            Number.isSafeInteger(app.pid) && app.pid > 0 && launch.apps.some(a => a.name === app.name && a.generation === app.generation &&
+            a.pid === app.pid) && app.release?.state === 'confirmed' && app.release.releaseId === target.release &&
+            app.release.manifestSha256 === target.manifestSha256 && app.status === 'online'))
+        throw Error('The observed processes no longer match the accepted launch');
+      const samples = info.health.apps ?? [];
+      const complete = samples.length === info.apps.length && new Set(samples.map(s => s.name)).size === info.apps.length &&
+        info.apps.every(a => samples.some(s => s.name === a.name && s.status === a.health && (!launch.node || s.node === launch.node)));
+      healthy = complete && running.confirmed && info.health.status === 'healthy' ? healthy + 1 : 0;
+      if (healthy >= 3) return running;
+      failures = new Map(info.apps.filter(a => complete && info.infrastructure?.ready === true &&
+        info.health.status === 'unhealthy' && a.health === 'unhealthy')
+        .map(a => [a.name, 1 + (failures.get(a.name) ?? 0)]));
+      if (!intent.returnOf && [...failures.values()].some(n => n >= 3)) return;
+    }
+    if (i === 12) break;
+    await wait();
+    info = await projects.getStack({ project, stack });
+  }
+  throw Error('Insufficient stable health evidence. Retaining the controller confirmation');
 }
 
 // A controller acknowledgement can be lost after any phase. Reuse only the
@@ -74,19 +138,27 @@ export async function handoff(profile, projects, intent, save, progress, options
     signal?.throwIfAborted();
     progress({ phase: intent.returnOf ? 'rollback' : 'deploy', release: target.release, review: intent.review });
     await projects.deployReviewedRelease({ ...scope, release: target.release, review: intent.review,
+      ...(intent.transition && { infrastructure: 'preserve' }),
       ...(intent.recovery && { recovery: intent.recovery }) });
   };
-  let lastError;
+  let lastError, failedLaunch;
   for (let attempt = 0; attempt < 4; attempt++) {
     const info = await projects.getStack(scope);
-    const running = runningRelease(info, target, nodeId);
-    if (running.confirmed && owns(info.deploymentOperation, intent, profile) && info.deploymentOperation.phase === 'confirmed')
-      return { running, receipt: target, rolledBack: !!intent.returnOf };
+    if (owns(info.deploymentOperation, intent, profile) && info.deploymentOperation.phase === 'confirmed') {
+      const running = await settle(projects, profile, intent, target, info, wait);
+      if (running) return { running, receipt: target, rolledBack: !!intent.returnOf };
+      failedLaunch = info.launchConfirmation;
+      break;
+    }
     // The initial caller has just obtained the complete controller admission.
     // After interruption, re-read the exact stored operation before continuing.
     if (!options.admitted || attempt > 0) {
-      const { plan } = await admittedDeployment(projects, profile, target, intent.recovery);
+      const { plan, phase } = await admittedDeployment(projects, profile, target, intent.recovery, !!intent.transition);
+      if (intent.transition && owns(info.deploymentOperation, intent, profile) &&
+          info.deploymentOperation.phase === 'starting' && !['starting', 'confirmed'].includes(phase))
+        throw Error('The controller did not retain its submitted start');
       if (plan.digest !== intent.review || plan.stop?.digest !== intent.stop ||
+          !isDeepStrictEqual(preservationFor(plan, intent.transition).preservation, intent.preservation) ||
           plan.rollback.release !== intent.fallback.release || plan.rollback.prepared !== intent.fallback.prepared)
         throw Error('The saved deployment review was superseded');
     }
@@ -99,32 +171,32 @@ export async function handoff(profile, projects, intent, save, progress, options
     const after = await projects.getStack(scope);
     const op = after.deploymentOperation;
     if (!owns(op, intent, profile)) throw lastError ?? Error('Another operation owns this placement');
-    const observed = runningRelease(after, target, nodeId);
-    if (observed.confirmed && op.phase === 'confirmed') return { running: observed, receipt: target, rolledBack: !!intent.returnOf };
     if (op.phase === 'confirmed') {
-      // A transient health sample after acceptance must not trigger a rollback.
-      for (let i = 0; i < 12; i++) {
-        await wait();
-        const fresh = await projects.getStack(scope);
-        if (!owns(fresh.deploymentOperation, intent, profile)) throw Error('Deployment changed during verification');
-        const healthy = runningRelease(fresh, target, nodeId);
-        if (healthy.confirmed) return { running: healthy, receipt: target, rolledBack: !!intent.returnOf };
-      }
-      throw Error('Accepted release has not stabilised. Retaining the controller confirmation');
+      const running = await settle(projects, profile, intent, target, after, wait);
+      if (running) return { running, receipt: target, rolledBack: !!intent.returnOf };
+      failedLaunch = after.launchConfirmation;
+      break;
     }
     await wait();
   }
   const latest = await projects.getStack(scope);
   const op = latest.deploymentOperation;
-  if (intent.returnOf || !owns(op, intent, profile) || op.phase !== 'starting' || op.manifestSha256 !== target.manifestSha256 ||
+  if (intent.returnOf || !owns(op, intent, profile) || op.phase !== (failedLaunch ? 'confirmed' : 'starting') ||
+      (failedLaunch && !isDeepStrictEqual(failedLaunch, latest.launchConfirmation)) || op.manifestSha256 !== target.manifestSha256 ||
       latest.selectedRelease?.id !== target.release || latest.selectedRelease.manifestSha256 !== target.manifestSha256)
     throw lastError ?? Error('Cannot prove a failed launch owned by this operation');
   const fallback = await pinnedSource(projects, profile, intent.fallback);
-  const { plan, phase } = await admittedDeployment(projects, profile, fallback);
-  if (phase !== 'planned' || plan.recoveryOf !== intent.review || !matches(target, plan.rollback) ||
+  const { plan, phase } = await admittedDeployment(projects, profile, fallback, undefined, !!intent.transition);
+  if (phase !== 'planned' || (plan.recoveryOf !== intent.review && (!failedLaunch || plan.recoveryOf !== undefined)) || !matches(target, plan.rollback) ||
       plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this partial launch');
+  const reverseProof = preservationFor(plan, intent.transition);
+  const previous = intent.preservation, back = reverseProof.preservation;
+  if (previous && (previous.owner !== back.owner || previous.inventory !== back.inventory ||
+      previous.infrastructure !== back.infrastructure || previous.forward !== back.rollback || previous.rollback !== back.forward ||
+      previous.nextRoute !== back.previousRoute || previous.previousRoute !== back.nextRoute))
+    throw Error('The return no longer matches the reviewed owner, infrastructure or release pair');
   const reverse = { review: plan.digest, stop: plan.stop.digest, target: intent.fallback,
-    fallback: intent.target, returnOf: intent.review };
+    fallback: intent.target, returnOf: intent.review, ...reverseProof };
   await save(reverse);
   return handoff(profile, projects, reverse, save, progress, { ...options, admitted: fallback });
 }

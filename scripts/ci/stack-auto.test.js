@@ -7,7 +7,7 @@ import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { updateBranch } from '../../.xec/release/stack-auto.js';
 import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
-import { bindIssuer, buildRun, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
+import { bindIssuer, buildRun, capacitySuccessor, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const sdk = 'c'.repeat(40);
@@ -224,6 +224,91 @@ test('automatic return requires the controller to bind the failed launch, with n
   assert.equal(invocations.at(-1), reverse.digest);
 });
 
+async function retained(t, sample) {
+  const f = await fixture(t);
+  const { first, second, projects, plan, forward, starts, serving, select, operation } = f;
+  const proof = { mode: 'applications-only', continuity: 'interrupted', owner: hash('owner'), inventory: hash('inventory'),
+    sourcePlacement: hash('source'), infrastructure: hash('infra'), forward: hash('target'), rollback: hash('previous') };
+  forward.preservation = proof;
+  const reverse = { ...plan(first, second), preservation: { ...proof,
+    sourcePlacement: hash('changed'), forward: proof.rollback, rollback: proof.forward } };
+  projects.checkRelease = async r => {
+    assert.equal(r.infrastructure, 'preserve');
+    return { ok: true, deployment: r.release === first.release ? reverse : forward };
+  };
+  const get = projects.getStack;
+  let i = 0;
+  projects.getStack = async () => {
+    const info = structuredClone(await get());
+    if (info.deploymentOperation?.phase === 'confirmed') {
+      info.launchConfirmation.observedAt = new Date(0).toISOString();
+      const reading = { status: 'healthy', time: ++i, ...sample?.(info, i) };
+      info.apps[0].health = reading.status;
+      info.health = { status: reading.status, observedAt: new Date(reading.time * 5000).toISOString(),
+        apps: [{ name: app, status: reading.status, checks: [] }] };
+    }
+    return info;
+  };
+  projects.deployReviewedRelease = async r => {
+    assert.equal(r.infrastructure, 'preserve');
+    starts.push(r.release);
+    const next = r.release === first.release ? first : second;
+    select(serving(next, operation(next === first ? reverse : forward, 'confirmed')));
+    throw Error('lost response');
+  };
+  return { ...f, reverse, probes: () => i };
+}
+
+test('a preserved start must never authorize a request for uninterrupted service', async t => {
+  const { run, starts, forward } = await retained(t);
+  await assert.rejects(run({ transition: 'seamless' }), /overlapping generations/);
+  delete forward.preservation;
+  await assert.rejects(run({ transition: 'preserve' }), /preservation proof/);
+  assert.deepEqual(starts, []);
+});
+
+test('the original launch must yield three different healthy observations after a lost reply', async t => {
+  const { run, starts, probes } = await retained(t, (_, i) => i < 4 ? { status: 'unhealthy', time: 1 } :
+    i === 4 ? { status: 'degraded' } : {});
+  await run({ transition: 'preserve' });
+  assert.ok(probes() >= 7);
+  assert.deepEqual(starts, ['two']);
+});
+
+test('a confirmed but repeatedly unhealthy generation returns once on the exact preserved pair', async t => {
+  const { run, starts } = await retained(t, info => info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {});
+  await assert.rejects(run({ transition: 'preserve' }), /rollback confirmed/);
+  await assert.rejects(run({ transition: 'preserve' }), /already rolled back/);
+  assert.deepEqual(starts, ['two', 'one']);
+});
+
+test('a submitted start only rejoins the retained controller operation after a disconnect', async t => {
+  const { projects, forward, second, select, serving, operation, starts, run } = await retained(t);
+  const confirm = projects.deployReviewedRelease;
+  projects.deployReviewedRelease = async request => {
+    select({ ...serving(second, operation(forward, 'starting')), launchConfirmation: null });
+    projects.deployReviewedRelease = confirm;
+    assert.equal(request.review, forward.digest);
+    throw Error('connection lost');
+  };
+  await assert.rejects(run({ transition: 'preserve' }), /did not retain/);
+  assert.deepEqual(starts, []);
+  projects.checkRelease = async () => ({ ok: true, deployment: forward, deploymentPhase: 'starting' });
+  await run({ transition: 'preserve' });
+  assert.deepEqual(starts, ['two']);
+});
+
+test('cached observations, a different mode and a changed owner cannot trigger a second deployment', async t => {
+  let stale = true;
+  const { run, starts, reverse } = await retained(t, () => ({ status: 'unhealthy', ...stale && { time: 1 } }));
+  await assert.rejects(run({ transition: 'preserve' }), /stable health/);
+  await assert.rejects(run(), /original transition/);
+  stale = false;
+  reverse.preservation.owner = hash('other');
+  await assert.rejects(run({ transition: 'preserve' }), /reviewed owner/);
+  assert.deepEqual(starts, ['two']);
+});
+
 test('no automatic restart for stopped or unrelated work', async t => {
   const { run, select, first, serving, issued } = await fixture(t);
   select({ ...serving(first), launchConfirmation: null });
@@ -271,11 +356,16 @@ test('issuer snapshot really transports only the branch update and never pushes 
 test('a pinned Linux publisher is staged once, independent of the application SDK', async t => {
   const { policy } = await fixture(t);
   const directory = policy.directory, input = join(directory, 'input');
-  const publisher = { directory, archive: hash('native'), commit: 'b'.repeat(40), runtime: hash('runtime') };
+  const publisher = { directory, archive: hash('native'), commit: 'b'.repeat(40), runtime: hash('runtime'), cli: hash('cli') };
   const builder = { input, publisher, sdk };
   const receipt = { ...publisher, bytes: 6, schema: 1, platform: 'linux' };
   const target = join(input, 'issuer-' + publisher.archive + '.tgz');
   await mkdir(input);
+  const dist = join(directory, 'runtime/packages/0/dist');
+  await mkdir(join(dist, 'cli'), { recursive: true });
+  await writeFile(join(directory, 'runtime/RUNTIME.json'), JSON.stringify({ protocol: 1, platform: 'linux', sha256: publisher.runtime }));
+  await writeFile(join(dist, 'BUILD.json'), JSON.stringify({ commit: publisher.commit, dirty: false }));
+  await writeFile(join(dist, 'cli/omnitron.js'), 'cli');
   await writeFile(join(directory, 'NATIVE.json'), JSON.stringify(receipt));
   await writeFile(join(directory, 'runtime.tgz'), 'broken');
   await assert.rejects(stagePublisher(builder), /reviewed archive/);
@@ -284,6 +374,7 @@ test('a pinned Linux publisher is staged once, independent of the application SD
   await assert.rejects(stagePublisher({ ...builder, publisher: { ...publisher, commit: sdk } }), /Native receipt/);
   await Promise.all([stagePublisher(builder), stagePublisher(builder)]);
   assert.equal(await readFile(target, 'utf8'), 'native');
+  await assert.rejects(stagePublisher({ ...builder, publisher: { ...publisher, cli: hash('previous') } }), /Publisher CLI/);
   await rm(target);
   await writeFile(target, 'changed');
   await assert.rejects(stagePublisher(builder), /reviewed archive/);
@@ -320,6 +411,32 @@ test('only an accepted serving manifest supplies a cold SDK reproduction', async
   await assert.rejects(servingSdkReceipt(builder, await save()), /admitted release/);
 });
 
+test('one isolated successor after a capacity refusal retains the failed run and rejects ambiguous effects', () => {
+  const steps = [{ kind: 'build-issuer', name: 'check', target: { project: 'sample' } },
+    { kind: 'xec', name: 'capacity' }, { kind: 'xec', name: 'issue' }];
+  const state = { runId: randomUUID(), revision: hash('rev'), pipelineId: randomUUID() };
+  const run = { id: state.runId, status: 'failed', pipelineId: state.pipelineId, completedAt: 'finished',
+    recovery: { blocked: ['capacity'], pending: ['check', 'issue'], digest: hash('blocked') },
+    review: { definitionRevision: state.revision, protocol: 1, parameterNames: [], digest: hash('review'), projects: ['sample'] },
+    steps: steps.map((s, i) => ({ name: s.name, kind: s.kind, sourceHash: hash(JSON.stringify(s)), ...[
+      { status: 'success', exitCode: 0 }, { status: 'failed', attempts: 1, exitCode: 1, completedAt: 'end',
+        output: '{"phase":"staging-capacity","available":23,"required":24}\n' },
+      { status: 'skipped', attempts: 0 },
+    ][i] })) };
+  const next = capacitySuccessor({ steps }, state, run, 'capacity');
+  assert.notEqual(next.runId, state.runId);
+  assert.equal(next.capacityPredecessor.runId, state.runId);
+  assert.equal(next.pipelineId, undefined);
+  assert.throws(() => capacitySuccessor({ steps }, { ...state, capacityPredecessor: {} }, run, 'capacity'));
+  for (const mutate of [v => v.steps[2].attempts++, v => v.steps[1].outputTruncated = true, v => v.status = 'interrupted',
+    v => v.steps[0].sourceHash = hash('changed'), v => v.steps[2].deployment = {}, v => v.steps[1].output += '{}',
+    v => v.steps[1].output = '{"phase":"staging-capacity","available":24,"required":24}']) {
+    const changed = structuredClone(run);
+    mutate(changed);
+    assert.throws(() => capacitySuccessor({ steps }, state, changed, 'capacity'));
+  }
+});
+
 test('pipeline admission is bound before starting and a lost reply is observed by the same run ID', async () => {
   const builder = { sdk, issuer: { instance: 'builder' }, step: 'produce' };
   const state = { commit: 'a'.repeat(40), tree: 'b'.repeat(40), runId: randomUUID(), bundleSha256: hash('file') };
@@ -330,12 +447,15 @@ test('pipeline admission is bound before starting and a lost reply is observed b
       run: '{{tree}} {{bundle}} {{attempt}} {{bundleSha256}}' }], triggers: [{ type: 'manual', config: {} }] });
   const pin = { ...state, attempt: state.runId.replaceAll('-', '') };
   const definition = bindIssuer(template, scope, builder, pin);
-  const withPublisher = { ...builder, publisher: { directory: '/native', commit: 'b'.repeat(40), archive: hash('tar'), runtime: hash('tree') } };
+  const withPublisher = { ...builder, publisher: { directory: '/native', commit: 'b'.repeat(40), archive: hash('tar'), runtime: hash('tree'), cli: hash('cli') } };
   assert.throws(() => bindIssuer(template, scope, withPublisher, pin), /ordered build policy/);
-  const using = template.replace('{{bundle}}', '{{bundle}} {{publisherArchive}} {{publisherCommit}} {{publisherRuntime}}');
+  const legacy = template.replace('{{bundle}}', '{{bundle}} {{publisherArchive}} {{publisherCommit}} {{publisherRuntime}}');
+  assert.throws(() => bindIssuer(legacy, scope, withPublisher, pin), /ordered build policy/);
+  const using = legacy.replace('{{publisherRuntime}}', '{{publisherRuntime}} {{publisherCli}}');
   const bound = bindIssuer(using, scope, withPublisher, pin);
   assert.equal(bound.steps[0].target.omniCommit, sdk);
   assert.ok(bound.steps[1].run.includes(withPublisher.publisher.archive));
+  assert.ok(bound.steps[1].run.includes(withPublisher.publisher.cli));
   const receipt = hash('manifest') + '.' + hash('sdk');
   const warm = template.replace('{{bundle}}', '{{bundle}} {{sdkReceipt}}');
   assert.ok(bindIssuer(warm, scope, builder, { ...pin, sdkReceipt: receipt }).steps[1].run.includes(receipt));
@@ -358,6 +478,29 @@ test('pipeline admission is bound before starting and a lost reply is observed b
   await run();
   await run();
   assert.deepEqual(requests, [{ runId: state.runId, expectedDigest: review.digest }]);
+  const recovery = { digest: hash('checkpoint'), blocked: [], pending: definition.steps.map(s => s.name), completed: [] };
+  observed = { ...observed, status: 'interrupted', recovery,
+    steps: definition.steps.map(({ name, kind }) => ({ name, kind, status: 'skipped', attempts: 0 })) };
+  const resumed = [];
+  pipelines.resumeRun = async request => {
+    assert.equal(state.resumeDigest, request.expectedDigest);
+    resumed.push(request);
+    observed = { ...observed, status: 'success', recovery: undefined };
+    throw Error('lost resume reply');
+  };
+  observed.recovery.blocked = [observed.steps[1].name];
+  await assert.rejects(run(), /requires reconciliation/);
+  observed.recovery.blocked = [];
+  observed.steps[1].attempts = 1;
+  await assert.rejects(run(), /interrupted/);
+  assert.equal(resumed.length, 0);
+  observed.steps[1].attempts = 0;
+  await run();
+  await run();
+  assert.deepEqual(resumed, [{ runId: state.runId, expectedDigest: recovery.digest }]);
+  observed = { ...observed, status: 'failed', recovery: { ...recovery, digest: hash('different') } };
+  await assert.rejects(run(), /failed/);
+  assert.equal(resumed.length, 1);
   observed.review = { ...review, projects: ['unrelated'] };
   await assert.rejects(run(), /admission/);
 });

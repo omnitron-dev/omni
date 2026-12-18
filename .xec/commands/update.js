@@ -264,6 +264,10 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .option('--dry-run', 'Read Git, preparation and serving evidence without submitting any work')
     .addOption(program.createOption('--until <stage>', 'Stop after verified build or recipient preparation, without activation')
       .choices(['build', 'prepare']).conflicts('dryRun'))
+    .addOption(program.createOption('--transition <mode>', 'Require same-node infrastructure retention or a verified overlapping replacement')
+      .choices(['preserve', 'seamless']).conflicts('until'))
+    .addOption(program.createOption('--retry-capacity <run/step>', 'Queue one new isolated attempt for the preparation watcher after resolving a proven disk shortage')
+      .conflicts(['watch', 'transition', 'dryRun']))
     .option('--watch', 'Follow new commits and continue interrupted work until cancelled')
     .action((file, values) => stackAuto(path.resolve(file), values));
   update.command('stack <profile> <release>').description('Review a published stack replacement or continue its exact reviewed operation')

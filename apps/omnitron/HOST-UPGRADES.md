@@ -108,6 +108,37 @@ the same checkpoints, rechecks the serving and staged releases and asks for
 fresh admission before activation. A different policy or commit gets its own
 build. Step completion events report elapsed milliseconds on standard error.
 
+Use `--transition preserve` for an application-only replacement when the
+controller can independently verify both releases against the same owner,
+containers, configuration, static files and schema. It stops applications.
+Changes that require provisioning or migration need a separate review.
+The unattended command never widens a preservation request to reconciliation.
+
+`--transition seamless` requires an owner with two verified listener groups,
+an exclusive worker assignment and a plan that stops no applications or
+containers. A controller offering only an application stop cannot activate
+this mode. Preparation remains available with `--until prepare`.
+
+Both transition modes persist the reviewed pair before submission. Resume
+with the same mode. After confirmation Xec requires three matching healthy
+observations at least five seconds apart. A repeated unhealthy application
+on that exact launch, with infrastructure still ready, requires a fresh
+reverse review of the same owner, inventory and release pair before returning.
+Unknown or degraded observations do not initiate a return. An ambiguous
+operation keeps its journal for reconciliation. A confirmed return blocks
+automatic activation of the same unsuccessful source commit.
+
+An interrupted issuer can resume the original job once when the controller
+reports no blocked effects. Xec records the recovery digest before dispatch.
+After a terminal workspace capacity refusal, first restore capacity. With
+the preparation watcher running, use `--until prepare --retry-capacity RUN_ID/STEP`
+on the same policy. Only a complete, untruncated final JSON observation with
+`phase=staging-capacity` and integer `available < required` can qualify. Xec
+compares the entire saved graph and checks that no subsequent step began.
+The previous run stays failed. The watcher admits a separate, isolated
+attempt and retains the old run, review, capacity and recovery evidence.
+It cannot repeat this for the same candidate or activate a release.
+
 Keep the policy and issuer definition in owner-only files outside the project.
 Set `schema` to 1. Embed the registered profile above as `profile`, specify the
 Files `destination` and use one physical, private `directory` for the recipient's
@@ -118,7 +149,7 @@ lock and checkpoints. The `builder` object holds the following fields.
 | `template`, `sha256` | Absolute path and SHA-256 of the reviewed Pipeline JSON |
 | `base`, `sdk` | Full Git revisions for the issuer's existing baseline and frozen SDK |
 | `input` | Host directory exposed read-only inside the build VM |
-| `publisher` | Optional native Linux issuer pin. Set `directory` to the physical output directory of `update fetch` containing `NATIVE.json` and `runtime.tgz`. Pin `commit`, `archive` and `runtime` from the verified receipt. |
+| `publisher` | Optional native Linux issuer pin. Set `directory` to the physical output directory of `update fetch` containing `NATIVE.json`, `runtime/` and `runtime.tgz`. Pin `commit`, `archive` and `runtime` from the verified receipt. Set `cli` to the SHA-256 of the verified `runtime/packages/0/dist/cli/omnitron.js`. |
 | `store`, `issuer` | Private release store and Lima configuration above, with the job-specific releases path supplied by Xec |
 | `step` | Last local Xec step, emitting the qualified candidate record |
 
@@ -131,7 +162,9 @@ Template parameters are `{{commit}}`, `{{short}}` (12 hexadecimal digits),
 test selection, its offline dependencies and capture of release declarations.
 
 For a pinned publisher the template must bind `{{publisherCommit}}`,
-`{{publisherArchive}}` and `{{publisherRuntime}}`. Xec stages the verified
+`{{publisherArchive}}`, `{{publisherRuntime}}` and `{{publisherCli}}`. The
+review checks the CLI against the pinned build and runtime before submitting
+the pipeline, including when a staged archive already exists. Xec stages the verified
 `issuer-{{publisherArchive}}.tgz` in the read-only input before the run.
 Verify both the archive and extracted runtime in the VM. Rotating this pin
 does not change the SDK used by the application.

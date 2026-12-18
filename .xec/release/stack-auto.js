@@ -8,7 +8,7 @@ import { Pipeline } from '@xec-sh/ops/pipeline';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
 import { gitFor, stackProfile, verifiedPreparation } from './stack.js';
-import { issueCandidate, validateIssuer } from './stack-issuer.js';
+import { issueCandidate, renewIssuer, validateIssuer } from './stack-issuer.js';
 import { handoff, pinnedSource, requireServing, reviewSwitch } from './stack-handoff.js';
 import { deliver } from './deliver.js';
 
@@ -90,8 +90,11 @@ export async function updateBranch(policy, services, options = {}) {
   const { profile, builder, directory, destination } = policy;
   const { project, stack, nodeId } = profile;
   const { projects, pipelines, files } = services;
-  const { dryRun, until, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
+  const { dryRun, until, transition, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
   if (until !== undefined && !['build', 'prepare'].includes(until)) throw Error('Expected build or prepare');
+  if (options.retryCapacity && (until !== 'prepare' || dryRun)) throw Error('Capacity recovery requires --until prepare');
+  if (transition !== undefined && (until || !['preserve', 'seamless'].includes(transition)))
+    throw Error('Expected a preserve or seamless transition on activation only');
   const scope = { project, stack };
   const id = hash([project, stack, nodeId]), pin = hash(policy);
   const active = join(directory, id + '.json');
@@ -99,6 +102,7 @@ export async function updateBranch(policy, services, options = {}) {
   const resume = async (entry, admitted) => {
     if (entry.pin !== pin) throw Error('Policy changed during a deployment');
     if (dryRun) return { state: 'pending', commit: entry.commit, review: entry.intent.review };
+    if (entry.intent.transition !== transition) throw Error('Resume requires the original transition mode');
     const record = async intent => {
       entry.intent = intent;
       await saveEvidence(active, entry);
@@ -147,6 +151,14 @@ export async function updateBranch(policy, services, options = {}) {
       const state = await read(file) ?? { pin, commit };
       if (state.pin !== pin || state.commit !== commit) throw Error('Wrong issuer checkpoint');
       const save = async fields => { Object.assign(state, fields); await saveEvidence(file, state); };
+      if (options.retryCapacity) {
+        const [runId, step, ...other] = options.retryCapacity.split('/');
+        if (!runId || !step || other.length) throw Error('Expected the exact failed run ID and capacity step');
+        const successor = await renewIssuer(profile, builder, pipelines, state, { runId, step });
+        if (await head() !== commit) throw Error('The branch changed during issuer recovery');
+        await save(successor);
+        return { ...scope, nodeId, commit, state: 'queued', runId: state.runId, predecessor: runId };
+      }
       if (dryRun) return { ...scope, nodeId, commit, serving: incumbent.commit, rollback: incumbent.release,
         state: state.target ? 'prepared' : state.issued ? 'issued' : state.runId ? 'building' : 'build-required' };
       let next, intent, moved = false;
@@ -179,7 +191,7 @@ export async function updateBranch(policy, services, options = {}) {
           if (await stale()) return;
           requireServing(await projects.getStack(scope), incumbent, profile);
           const recovery = policy.recoveries?.[commit];
-          intent = await reviewSwitch(projects, profile, incumbent, next, recovery, pipelines);
+          intent = await reviewSwitch(projects, profile, incumbent, next, recovery, pipelines, transition);
         } });
       }
       const built = await pipeline.run({ commit }, { signal, onEvent(event) {
@@ -229,7 +241,9 @@ export async function stackAuto(file, values) {
         const projects = await client.service('OmnitronProject');
         const pipelines = await client.service('OmnitronPipelines');
         const files = values.until === 'build' || values.dryRun ? undefined : await client.service('OmnitronFiles');
-        const response = await updateBranch(policy, { projects, pipelines, files }, { dryRun: values.dryRun, until: values.until, progress });
+        const response = await updateBranch(policy, { projects, pipelines, files }, {
+          dryRun: values.dryRun, until: values.until, transition: values.transition, retryCapacity: values.retryCapacity, progress,
+        });
         console.log(JSON.stringify(response));
         last = response.commit;
         failures = 0;

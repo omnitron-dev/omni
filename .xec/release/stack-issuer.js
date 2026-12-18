@@ -29,10 +29,10 @@ export function bindIssuer(template, profile, builder, pin) {
     throw Error('Invalid issuer SDK receipt');
   const fields = { commit, tree, attempt, short: commit.slice(0, 12), bundleSha256, bundle: commit + '.bundle', sdkReceipt };
   if (builder.publisher !== undefined) {
-    const { commit: publisherCommit, archive: publisherArchive, runtime: publisherRuntime, directory } = builder.publisher;
-    if (!sha(publisherCommit) || !digest(publisherArchive) || !digest(publisherRuntime) || !isAbsolute(directory))
+    const { commit: publisherCommit, archive: publisherArchive, runtime: publisherRuntime, cli: publisherCli, directory } = builder.publisher;
+    if (!sha(publisherCommit) || !digest(publisherArchive) || !digest(publisherRuntime) || !digest(publisherCli) || !isAbsolute(directory))
       throw Error('Invalid publisher pin');
-    Object.assign(fields, { publisherCommit, publisherArchive, publisherRuntime });
+    Object.assign(fields, { publisherCommit, publisherArchive, publisherRuntime, publisherCli });
   }
   const used = new Set();
   const definition = JSON.parse(template.replace(/\{\{(\w+)\}\}/g, (_, key) => {
@@ -47,7 +47,7 @@ export function bindIssuer(template, profile, builder, pin) {
       target.projectCommit !== commit || target.omniCommit !== builder.sdk ||
       !['127.0.0.1', '::1'].includes(target.host) || !target.fingerprint ||
       !['commit', 'tree', 'bundleSha256', 'bundle', 'attempt'].every(key => used.has(key)) ||
-      (builder.publisher && !['publisherCommit', 'publisherArchive', 'publisherRuntime'].every(key => used.has(key))) ||
+      (builder.publisher && !['publisherCommit', 'publisherArchive', 'publisherRuntime', 'publisherCli'].every(key => used.has(key))) ||
       !steps.length || steps.at(-1).name !== builder.step ||
       steps.some((step, i) => step.kind !== 'xec' || step.nodeId !== 'local' || step.retries !== 0 ||
         !isDeepStrictEqual(step.dependsOn, [definition.steps[i].name])) ||
@@ -58,10 +58,31 @@ export function bindIssuer(template, profile, builder, pin) {
 
 // Only the operator's independently pinned native archive crosses the input
 // mount. Existing files are verified in place and never repaired or replaced.
-export async function stagePublisher({ input, publisher }) {
-  const { directory, commit, archive, runtime } = publisher;
-  if (!sha(commit) || !digest(archive) || !digest(runtime) || await realpath(input) !== input ||
+async function verifyPublisher({ directory, commit, archive, runtime, cli }) {
+  if (!sha(commit) || !digest(archive) || !digest(runtime) || !digest(cli) ||
       await realpath(directory) !== directory) throw Error('Unexpected publisher input');
+  const inspect = async relative => {
+    const path = join(directory, relative);
+    if (await realpath(path) !== path || !(await lstat(path)).isFile()) throw Error('Unexpected native package path');
+    return path;
+  };
+  const metadata = async path => JSON.parse(await readFile(await inspect(path), 'utf8'));
+  const native = await metadata('NATIVE.json');
+  if (native.schema !== 1 || native.platform !== 'linux' || native.commit !== commit || native.archive !== archive ||
+      native.runtime !== runtime || !Number.isSafeInteger(native.bytes) || native.bytes < 1 || native.bytes > 2 * 1024 ** 3)
+    throw Error('Native receipt differs from the pinned publisher');
+  const tree = await metadata('runtime/RUNTIME.json');
+  const stamp = await metadata('runtime/packages/0/dist/BUILD.json');
+  if (tree.protocol !== 1 || tree.platform !== native.platform || tree.sha256 !== runtime ||
+      stamp.commit !== commit || stamp.dirty !== false || await hash(await inspect('runtime/packages/0/dist/cli/omnitron.js')) !== cli)
+    throw Error('Publisher CLI differs from the pinned native installation');
+  return native;
+}
+
+export async function stagePublisher({ input, publisher }) {
+  const { directory, archive } = publisher;
+  if (await realpath(input) !== input) throw Error('Unexpected publisher input');
+  const native = await verifyPublisher(publisher);
   const target = join(input, 'issuer-' + archive + '.tgz');
   const verify = async file => {
     const stat = await lstat(file);
@@ -69,12 +90,9 @@ export async function stagePublisher({ input, publisher }) {
       throw Error('Publisher input differs from the reviewed archive');
   };
   if (!await exists(target)) {
-    const receipt = join(directory, 'NATIVE.json'), source = join(directory, 'runtime.tgz');
-    if (!(await lstat(receipt)).isFile() || !(await lstat(source)).isFile()) throw Error('Unexpected native package path');
-    const native = JSON.parse(await readFile(receipt, 'utf8'));
-    if (native.schema !== 1 || native.platform !== 'linux' || native.commit !== commit ||
-        native.archive !== archive || native.runtime !== runtime || !(native.bytes > 0 && native.bytes <= 2 * 1024 ** 3) ||
-        native.bytes !== (await lstat(source)).size) throw Error('Native receipt differs from the pinned publisher');
+    const source = join(directory, 'runtime.tgz');
+    const src = await lstat(source);
+    if (!src.isFile() || native.bytes !== src.size) throw Error('Native receipt differs from the pinned publisher');
     const temp = target + '.' + randomUUID();
     await copyFile(source, temp, constants.COPYFILE_EXCL);
     try {
@@ -95,6 +113,7 @@ export async function issuerTemplate(builder) {
 
 export async function validateIssuer(profile, builder) {
   const template = await issuerTemplate(builder);
+  if (builder.publisher) await verifyPublisher(builder.publisher);
   // Exercise the same definition schema and graph in read-only mode. This
   // must never create a registration, issue a run or contact the build VM.
   const definition = bindIssuer(template, profile, builder, {
@@ -176,6 +195,35 @@ export async function buildRun(pipelines, definition, state, save, progress, sig
     if (prior !== run.status) progress({ phase: 'issuer', runId, status: run.status });
     prior = run.status;
     if (run.status === 'success') return;
+    if (['interrupted', 'failed'].includes(run.status) && !started) {
+      // Resume only the pinned graph. The issuer check is read-only. No
+      // completed or potentially submitted Xec step may be re-executed.
+      const checkpoint = run.recovery;
+      if (checkpoint?.blocked?.length) throw Error('Issuer ' + runId + ' requires reconciliation of ' +
+        checkpoint.blocked.join(', ') + ' before continuation');
+      if (digest(checkpoint?.digest) && Array.isArray(checkpoint.blocked) && Array.isArray(checkpoint.pending) &&
+          checkpoint.pending.length && checkpoint.pending.includes(definition.steps[0].name) &&
+          (state.resumeDigest === undefined || state.resumeDigest === checkpoint.digest) &&
+          run.steps?.length === definition.steps.length && run.steps.every((step, i) => {
+            if (step.name !== definition.steps[i].name || step.kind !== definition.steps[i].kind) return false;
+            if (i === 0) return step.kind === 'build-issuer';
+            if (checkpoint.pending.includes(step.name)) return !step.startedAt && !step.attempts && !step.executions?.length &&
+              !step.deployment && !step.releaseBuild;
+            return checkpoint.completed?.includes(step.name) && (step.status === 'success' ||
+              (step.status === 'skipped' && step.exitCode === 0));
+          })) {
+        const expectedDigest = checkpoint.digest;
+        if (!state.resumeDigest) await save({ resumeDigest: expectedDigest });
+        started = true;
+        progress({ phase: 'resume-issuer', runId, expectedDigest });
+        try { run = await pipelines.resumeRun({ runId, expectedDigest }); }
+        catch (error) {
+          run = await pipelines.getRunStatus({ runId });
+          if (!run || run.recovery?.digest === expectedDigest) throw error;
+        }
+        continue;
+      }
+    }
     if (run.status === 'awaiting-review' && !started) {
       started = true;
       const expectedDigest = run.review.digest;
@@ -211,6 +259,52 @@ export async function servingSdkReceipt(builder, incumbent) {
   if (!manifest.omni?.reproduced || manifest.omni.commit !== builder.sdk || !manifest.builtWith?.target)
     return 'reproduce';
   return sdkReproduction(manifestSha256, manifest.omni, manifest.builtWith.target);
+}
+
+/** A terminal capacity refusal is retained intact. An isolated successor
+ * gets a fresh attempt directory and a new pipeline admission. Never use
+ * stderr alone, or retry after verification, publication or unknown work. */
+export function capacitySuccessor(definition, state, run, stepName) {
+  const at = definition.steps.findIndex(step => step.name === stepName);
+  const failed = run?.steps?.[at];
+  const check = run?.recovery;
+  if (at < 1 || at >= definition.steps.length - 1 || state.issued || state.target || state.capacityPredecessor ||
+      !state.runId || run?.id !== state.runId || run.pipelineId !== state.pipelineId || run.status !== 'failed' ||
+      !run.completedAt || run.review?.definitionRevision !== state.revision || run.review.protocol !== 1 ||
+      !digest(run.review.digest) || !digest(check?.digest) || run.review.parameterNames?.length !== 0 ||
+      !isDeepStrictEqual(run.review.projects, [definition.steps[0].target.project]) ||
+      !isDeepStrictEqual(check.blocked, [stepName]) || run.steps.length !== definition.steps.length ||
+      !run.steps.every((s, i) => s.kind === definition.steps[i].kind && s.name === definition.steps[i].name &&
+        s.sourceHash === createHash('sha256').update(JSON.stringify(definition.steps[i])).digest('hex') &&
+        !s.releaseBuild && !s.executions?.length && !s.deployment && (i < at ? s.status === 'success' && s.exitCode === 0 :
+          i === at ? s.kind === 'xec' && s.status === 'failed' && s.exitCode === 1 && s.attempts === 1 && !!s.completedAt :
+          s.status === 'skipped' && !s.attempts && !s.startedAt && check.pending?.includes(s.name))) ||
+      failed.outputTruncated || typeof failed.output !== 'string')
+    throw Error('No terminal pre-build capacity refusal for this exact issuer attempt');
+  const line = failed.output.trim().split('\n').at(-1);
+  const sample = JSON.parse(line);
+  if (sample?.phase !== 'staging-capacity' || !Number.isSafeInteger(sample.available) || sample.available < 0 ||
+      !Number.isSafeInteger(sample.required) || sample.available >= sample.required)
+    throw Error('The last observed capacity does not prove a shortage');
+  const { pipelineId, runId, revision } = state;
+  return { pipelineId: undefined, revision: undefined, resumeDigest: undefined, runId: randomUUID(),
+    capacityPredecessor: { runId, pipelineId, revision, review: run.review.digest, recovery: check.digest, stepName,
+      required: sample.required, available: sample.available } };
+}
+
+export async function renewIssuer(profile, builder, pipelines, state, request) {
+  if (state.runId !== request.runId || !digest(state.revision) || !state.pipelineId) throw Error('Issuer attempt changed');
+  const template = await issuerTemplate(builder);
+  const definition = bindIssuer(template, profile, builder, { ...state, attempt: state.runId.replaceAll('-', '') });
+  // The controller hashes the stored property order. Verify the complete
+  // graph first, then use that same order to attest each recorded step.
+  const stored = await pipelines.getPipeline({ id: state.pipelineId });
+  if (stored?.id !== state.pipelineId || stored.revision !== state.revision ||
+      !isDeepStrictEqual({ name: stored.name, description: stored.description,
+        steps: stored.steps, triggers: stored.triggers }, definition))
+    throw Error('Stored issuer definition changed');
+  const run = await pipelines.getRunStatus({ runId: state.runId });
+  return capacitySuccessor(stored, state, run, request.step);
 }
 
 export async function issueCandidate(profile, builder, pipelines, state, save, progress, incumbent) {

@@ -185,9 +185,10 @@ export async function planStackRecovery(file, options) {
   } finally { await client.disconnect(); }
 }
 
-export async function admittedDeployment(service, profile, receipt, recovery) {
+export async function admittedDeployment(service, profile, receipt, recovery, preserve = false) {
   const { project, stack, nodeId } = profile, { release } = receipt;
-  const input = { project, stack, release, ...(recovery && { recovery }) };
+  if (preserve && recovery) throw Error('Preservation cannot run post-write recovery migrations');
+  const input = { project, stack, release, ...(recovery && { recovery }), ...(preserve && { infrastructure: 'preserve' }) };
   const admission = await service.checkRelease(input);
   const plan = admission.deployment;
   if (!admission.ok || !plan)

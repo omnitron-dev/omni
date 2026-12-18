@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { localCleanup, scheduleLocalCleanup } from '../../.xec/local-runtime-cleanup.js';
-import { resolveLocalRuntime, withLocalRuntime } from '../../.xec/local-runtime.js';
+import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime } from '../../.xec/local-runtime.js';
 import { within } from '@xec-sh/core';
 import test from 'node:test';
 import fs from 'node:fs/promises';
@@ -383,6 +383,7 @@ async function finalizationFixture(t, hooks = {}) {
     if (args[0] === '--conditions=omnitron-source') return JSON.stringify(await verifyRuntimeArtifact(args.at(-1)));
     if (args[0]?.endsWith('/freeze-backend.mjs')) {
       const directory = args[2];
+      await fs.mkdir(directory, { mode: 0o700, recursive: true });
       for (const subpath of ['dist', 'webapp/dist']) {
         const out = path.join(directory, 'packages/0', subpath);
         await fs.mkdir(out, { recursive: true });
@@ -440,6 +441,63 @@ test('a refused plan keeps the sealed build and never releases an unrelated inst
   await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
   await assert.rejects(prepare(), /preflight refused/);
   assert.equal((await localCleanup(cache, { status: true })).jobs.length, 1);
+});
+
+test('successful retry releases the refused build only after the matching installation is independently sealed', finalizationOptions, async t => {
+  const commit = 'e'.repeat(40);
+  let builds = 0, installed;
+  const { directory, cache, run } = await finalizationFixture(t, { commit, build: () => { builds++; } });
+  const instance = path.join(cache, 'independent');
+  const prepare = action => withLocalRuntime(process.cwd(), cache, run, () => {}, async dist => {
+    const source = path.resolve(dist, '../../..');
+    const { sha256: artifact } = await verifyRuntimeArtifact(source);
+    if (action === 'refuse') throw Error('busy');
+    if (action === 'retry') {
+      assert.equal(source, directory);
+      installed = path.join(instance, 'runtime/releases', artifact);
+      await fs.cp(source, installed, { recursive: true });
+    } else assert.equal(source, installed);
+    return { plan: { instance, target: { commit, artifact } } };
+  }, { prepareInWorkspace: true, instance });
+  await assert.rejects(prepare('refuse'), /busy/);
+  const { plan } = await prepare('retry');
+  await assert.rejects(fs.stat(directory), { code: 'ENOENT' });
+  assert.deepEqual(await resolveLocalRuntime(cache, commit, instance), { directory: installed, artifact: plan.target.artifact });
+  await prepare('again');
+  assert.equal(builds, 1);
+  assert.deepEqual((await localCleanup(cache, { status: true })).jobs.map(job => job.state), ['cleaned', 'cleaned']);
+});
+
+test('cleanup previews only independently verified copies and never races a native reader', finalizationOptions, async t => {
+  const commit = 'f'.repeat(40);
+  const { directory, cache, run } = await finalizationFixture(t, { commit });
+  const instance = path.join(cache, 'independent');
+  await withLocalRuntime(process.cwd(), cache, run, () => {}, async () => 'staged');
+  const { jobs } = await localCleanup(cache, { status: true });
+  const collect = status => installedCopies(cache, jobs, { status, instance, progress() {} });
+  assert.deepEqual(await collect(false), []);
+  const { sha256: artifact } = await verifyRuntimeArtifact(directory);
+  const target = path.join(instance, 'runtime/releases', artifact);
+  await fs.cp(directory, target, { recursive: true });
+  assert.deepEqual(await installedCopies(cache, [], { instance }), []);
+  assert.deepEqual(await collect(true), [{ revision: commit, artifact, state: 'verified' }]);
+  await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
+  await withLocalReader(cache, commit, async reader => {
+    assert.equal(reader.directory, directory);
+    assert.equal((await collect(false))[0].state, 'retained');
+    await verifyRuntimeArtifact(directory);
+  }, instance);
+  await fs.appendFile(path.join(target, 'RUNTIME.json'), ' ');
+  assert.match((await collect(false))[0].reason, /seals differ/);
+  await fs.copyFile(path.join(directory, 'RUNTIME.json'), path.join(target, 'RUNTIME.json'));
+  await fs.appendFile(path.join(target, 'packages/0/dist/BUILD.json'), ' ');
+  assert.match((await collect(false))[0].reason, /changed after sealing/);
+  await fs.copyFile(path.join(directory, 'packages/0/dist/BUILD.json'), path.join(target, 'packages/0/dist/BUILD.json'));
+  assert.deepEqual(await collect(false), [{ revision: commit, artifact, state: 'queued' }]);
+  assert.deepEqual(await collect(false), []);
+  assert.deepEqual(await resolveLocalRuntime(cache, commit, instance), { directory: target, artifact });
+  assert.deepEqual((await localCleanup(cache, { run })).jobs.map(j => j.state), ['cleaned', 'cleaned']);
+  await verifyRuntimeArtifact(target, artifact);
 });
 
 test('refuses an unsuitable Node producer before creating a checkout or installing dependencies', finalizationOptions, async t => {

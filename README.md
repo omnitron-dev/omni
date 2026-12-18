@@ -119,9 +119,12 @@ same commit, platform, architecture and Node producer. Xec verifies the bytes
 locally without a CI connection. For a new development build, once the native
 plan has installed and verified its own copy, Xec keeps its digest in the cache
 and releases the duplicate with the private build workspace. A refused preflight
-keeps the sealed candidate for retry. Use `pnpm exec xec update local-cleanup --status`
-to inspect pending work or omit `--status` to retry cleanup. Existing releases,
-rollback installations and unrelated directories are outside that cleanup.
+keeps the sealed candidate for retry. A successful retry releases the duplicate
+after checking the independent installation. Use `pnpm exec xec update local-cleanup --status`
+to inspect pending work and verified duplicates from older builds. Omit `--status`
+to collect them. Xec locks each registered build, verifies both copies against the
+same digest and source stamps, then queues only the cache copy. Installed releases,
+rollback installations and unrelated directories stay in place.
 Apply the returned plan with `--review <digest>` only after reviewing its scope
 and recovery instructions. Use `--status` to inspect an interrupted operation.
 

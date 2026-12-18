@@ -1,15 +1,25 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getExecutionSignal } from '@xec-sh/core';
-import { buildInWorkspace, cleanWorkspace, physicalCache, scheduleLocalCleanup, syncDirectory, workspaceLockSeconds, workspaceOperationMs } from './local-runtime-cleanup.js';
+import { buildInWorkspace, cleanWorkspace, physicalCache, queueRuntimeCopy, scheduleLocalCleanup, syncDirectory, workspaceLockSeconds, workspaceOperationMs } from './local-runtime-cleanup.js';
 import { localBuildSpace, requireBuildSpace, runBuildPhase } from './local-runtime-space.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
 import { OMNITRON_HOME } from '../apps/omnitron/src/config/defaults.ts';
 import { readPrivateRecord, writePrivateRecord } from '../apps/omnitron/src/daemon/execution-journal.ts';
 import { locateQualifiedLocalRuntime } from './qualification.mjs';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { inspectRuntimeArtifact, readRuntimeManifest } from '../apps/omnitron/src/shared/runtime-artifact.ts';
 
 const cacheEntry = (base, revision) => path.join(base, [revision, process.platform, process.arch, process.version].join('-'));
 const installed = (instance, digest) => path.join(instance, 'runtime/releases', digest);
+const absent = error => { if (error.code !== 'ENOENT') throw error; return null; };
+
+// Native archive extraction must finish reading the cached runtime before a
+// concurrent sync can replace the cache entry with its installed reference.
+export function withLocalReader(base, revision, read, instance = OMNITRON_HOME) {
+  return withKernelFileLock(cacheEntry(base, revision) + '.reader.lock',
+    async () => read(await resolveLocalRuntime(base, revision, instance)));
+}
 
 /** A reference may select a digest in this instance, never an arbitrary executable path.
  * Callers still verify the entire artifact and its source before using it. */
@@ -40,11 +50,77 @@ export async function verifyLocalRuntime(root, directory, run) {
   ], { timeoutMs: 120_000 }));
 }
 
+async function checkProducer(directory, manifest, revision, expectedDigest) {
+  if (manifest.nodeVersion !== process.version || manifest.platform !== process.platform || manifest.arch !== process.arch)
+    throw Error('Cached runtime uses a different native producer');
+  if (expectedDigest && manifest.sha256 !== expectedDigest) throw Error('Qualified runtime digest changed');
+  for (const subpath of ['dist', 'webapp/dist']) {
+    const stamp = JSON.parse(await fs.readFile(path.join(directory, 'packages/0', subpath, 'BUILD.json'), 'utf8'));
+    if (stamp.commit !== revision || stamp.dirty !== false) throw Error('Runtime or Console has a different source revision');
+  }
+  return manifest.sha256;
+}
+
+// A name or an installation record alone never authorizes collection. Reopen
+// both seals and both pairs of stamps under the reader lock. RUNTIME.json is
+// excluded from its own digest, so compare its bytes separately.
+async function duplicate(base, revision, instance, { status, onJob, progress, expected }) {
+  const directory = cacheEntry(base, revision);
+  const checked = await fs.lstat(directory, { bigint: true }).catch(absent);
+  if (!checked) return;
+  if (!checked.isDirectory() || (checked.mode & 0o077n) !== 0n ||
+      (process.getuid && checked.uid !== BigInt(process.getuid())) || await fs.realpath(directory) !== directory)
+    throw Error('Invalid local runtime cache entry');
+  const { sha256: artifact } = await readRuntimeManifest(directory);
+  if (expected && expected !== artifact) throw Error('Unexpected cached runtime digest');
+  const location = installed(instance, artifact);
+  const target = await fs.realpath(location).catch(absent);
+  if (!target) return;
+  if (target !== location || target.startsWith(directory + path.sep) || directory.startsWith(target + path.sep) ||
+      target === directory) throw Error('Expected an independent installed runtime');
+  const marker = directory + '.installed.json';
+  const record = await readPrivateRecord(marker);
+  if (record && (record.protocol !== 1 || record.commit !== revision || record.artifact !== artifact))
+    throw Error('Different installation already owns this reference');
+  const saved = await inspectRuntimeArtifact(location, artifact);
+  await checkProducer(location, saved.manifest, revision, artifact);
+  const copy = await inspectRuntimeArtifact(directory, artifact);
+  await checkProducer(directory, copy.manifest, revision, artifact);
+  const manifest = file => fs.readFile(path.join(file, 'RUNTIME.json'));
+  if (!(await manifest(directory)).equals(await manifest(location))) throw Error('Runtime seals differ');
+  if (!status) {
+    await Promise.all([saved.assertUnchanged(), copy.assertUnchanged()]);
+    await writePrivateRecord(marker, { protocol: 1, commit: revision, artifact });
+    await queueRuntimeCopy(base, revision, directory, checked, onJob, progress);
+  }
+  return { revision, artifact, state: status ? 'verified' : 'queued' };
+}
+
+/** Also recover duplicates from successful retries made by earlier controllers. */
+export async function installedCopies(base, jobs, { status, progress, instance = OMNITRON_HOME, signal }) {
+  const copies = [];
+  for (const revision of new Set(jobs.filter(job => job.state === 'cleaned').map(job => job.revision))) {
+    signal?.throwIfAborted();
+    if (!/^[a-f0-9]{40}$/.test(revision)) continue;
+    const directory = cacheEntry(base, revision);
+    if (!await fs.lstat(directory).catch(absent)) continue;
+    const inspect = () => duplicate(base, revision, instance, { status, progress, onJob() {} });
+    try {
+      const copy = status ? await inspect() : await withKernelFileLock(directory + '.lock',
+        () => withKernelFileLock(directory + '.reader.lock', inspect, 0), 0);
+      if (copy) copies.push(copy);
+    } catch (error) {
+      signal?.throwIfAborted();
+      copies.push({ revision, state: 'retained', reason: error.message });
+    }
+  }
+  return copies;
+}
+
 /** Prepare one native development runtime per committed revision and producer. */
 export async function withLocalRuntime(root, cache, run, progress, use, {
   deferCleanup = false, schedule = scheduleLocalCleanup, prepareInWorkspace = false, instance = OMNITRON_HOME,
 } = {}) {
-  const { withKernelFileLock } = await import('@xec-sh/ops/utils/file-lock');
   const revision = (await run(root, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
   if (!/^[a-f0-9]{40}$/.test(revision)) throw Error('Cannot identify the local source commit');
   if ((await run(root, 'git', ['status', '--porcelain'])).trim())
@@ -52,23 +128,27 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
   const base = await physicalCache(developmentCacheDirectory(cache), true);
   const destination = cacheEntry(base, revision);
   const dist = path.join(destination, 'packages/0/dist');
-  const verify = async (directory, expectedDigest) => {
-    const manifest = await verifyLocalRuntime(root, directory, run);
-    if (manifest.nodeVersion !== process.version || manifest.platform !== process.platform || manifest.arch !== process.arch)
-      throw Error('Cached runtime uses a different native producer');
-    if (expectedDigest && manifest.sha256 !== expectedDigest) throw Error('Qualified runtime digest changed');
-    for (const subpath of ['dist', 'webapp/dist']) {
-      const stamp = JSON.parse(await fs.readFile(path.join(directory, 'packages/0', subpath, 'BUILD.json'), 'utf8'));
-      if (stamp.commit !== revision || stamp.dirty !== false) throw Error('Runtime or Console has a different source revision');
-    }
-    return manifest.sha256;
-  };
+  const verify = async (directory, digest) =>
+    checkProducer(directory, await verifyLocalRuntime(root, directory, run), revision, digest);
   let job, candidate, failure, prepared;
   const prepare = () => withKernelFileLock(destination + '.lock', async () => {
     const saved = await resolveLocalRuntime(base, revision, instance);
     if (saved) {
-      await verify(saved.directory, saved.artifact);
+      const artifact = await verify(saved.directory, saved.artifact);
       progress((saved.artifact ? 'Using installed runtime ' : 'Using local runtime ') + revision);
+      if (prepareInWorkspace && !saved.artifact) {
+        prepared = await use(dist, signal);
+        const plan = prepared?.plan;
+        if (plan?.instance === instance && plan.target?.commit === revision && plan.target.artifact === artifact) {
+          // A concurrent stage can keep reading. Never delay or replay a
+          // successful preflight for cleanup; local-cleanup can retry it.
+          try {
+            await withKernelFileLock(destination + '.reader.lock', () =>
+              duplicate(base, revision, instance, { expected: artifact, progress, onJob: id => { job = id; } }), 0);
+          } catch (error) { progress('Runtime copy retained for later cleanup: ' + error.message); }
+        }
+        return null;
+      }
       return path.join(saved.directory, 'packages/0/dist');
     }
     const qualified = await locateQualifiedLocalRuntime(root, revision, {
@@ -156,7 +236,14 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
   }
   if (failure) throw failure;
   signal?.throwIfAborted();
-  const result = candidate === null ? prepared : await use(candidate, signal);
+  let result = prepared;
+  if (candidate === dist) {
+    result = await withLocalReader(base, revision, async saved => {
+      if (!saved) throw Error('Verified local runtime is no longer available');
+      if (saved.artifact) await verify(saved.directory, saved.artifact);
+      return use(path.join(saved.directory, 'packages/0/dist'), signal);
+    }, instance);
+  } else if (candidate !== null) result = await use(candidate, signal);
   signal?.throwIfAborted();
   return result;
 }

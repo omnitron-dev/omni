@@ -9,7 +9,7 @@ import { publishedPlatform } from '../release/published.js';
 import { planStackRecovery, runStackProfile } from '../release/stack.js';
 import { stackAuto } from '../release/stack-auto.js';
 import { retainNativeRuntime } from '../native-delivery.mjs';
-import { resolveLocalRuntime, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
+import { installedCopies, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transition.js';
 import { getExecutionSignal } from '@xec-sh/core';
@@ -39,10 +39,11 @@ export function receiverQualification(status, baseline, release) {
 
 async function retain(base, reader, provider, context, evidence) {
   const directory = path.join(base, 'native-' + context.commit + '-' + evidence.id + '-' + evidence.attempt);
-  const local = await resolveLocalRuntime(base, reader);
-  const runtime = await withKernelFileLock(directory + '.lock', () => retainNativeRuntime({ directory, localRuntime: local?.directory,
-    readerCommit: reader, readerArtifact: local?.artifact, evidence, context,
-    download: destination => provider.downloadNative(context, evidence, destination) }));
+  const runtime = await withLocalReader(base, reader, local =>
+    withKernelFileLock(directory + '.lock', () => retainNativeRuntime({
+      directory, localRuntime: local?.directory, readerCommit: reader, readerArtifact: local?.artifact, evidence, context,
+      download: destination => provider.downloadNative(context, evidence, destination),
+    })));
   return { commit: context.commit, previous: context.previous, node: context.node, workflowCommit: evidence.workflowCommit,
     run: evidence.url, runtime };
 }
@@ -86,7 +87,11 @@ async function runUpdate(operation, target, values, options) {
   if (operation === 'local-cleanup') {
     const requested = developmentCacheDirectory(cache && path.resolve(root, cache));
     const directory = await physicalCache(requested);
-    const report = await localCleanup(directory, { status: values.status, run, signal: getExecutionSignal() });
+    const signal = getExecutionSignal();
+    const existing = await localCleanup(directory, { status: true });
+    const copies = await installedCopies(directory, existing.jobs, { status: values.status, progress, signal });
+    const report = values.status ? existing : await localCleanup(directory, { run, signal });
+    if (copies.length) report.copies = copies;
     output(JSON.stringify(report, null, 2));
     if (!values.status && !report.busy && report.jobs.some(job => ['failed', 'invalid'].includes(job.state)))
       throw new UserError('Some build workspaces still require cleanup. Inspect xec update local-cleanup --status.');
@@ -302,7 +307,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
   ]) operation(`${name} [dist]`, description)
     .option('--cache-dir <directory>', 'Private retained build directory for the current local revision')
     .action((dist, values) => runUpdate(name, dist, values, options));
-  update.command('local-cleanup').description('Retry registered private build workspace cleanup').allowExcessArguments(false)
+  update.command('local-cleanup').description('Clean registered build workspaces and verified duplicate runtime copies').allowExcessArguments(false)
     .option('--cache-dir <directory>', 'Private retained build directory')
     .option('--status', 'Show workspace receipts without running cleanup')
     .action(values => runUpdate('local-cleanup', undefined, values, options));

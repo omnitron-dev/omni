@@ -48,7 +48,8 @@ async function transfer(files, request, journal, notify, signal, resume) {
     id = row.id;
     if (!previous && !saved?.id) await saveEvidence(journal, { identity, id });
     const progress = { transfer: id, phase: row.phase, state: row.state, bytes: row.bytes,
-      totalBytes: row.totalBytes, files: row.completedFiles, totalFiles: row.totalFiles };
+      totalBytes: row.totalBytes, files: row.completedFiles, totalFiles: row.totalFiles,
+      ...(row.reusedBytes && { reusedBytes: row.reusedBytes }) };
     if (!isDeepStrictEqual(progress, previous)) notify(progress);
     previous = progress;
     if (row.state === 'completed') {
@@ -103,7 +104,24 @@ async function prepare(projects, scope, issued, nodeId, fileTransferId, journal,
     }
     attempt ??= await find();
   }
+  // The original RPC may have disconnected while the recipient was still
+  // expanding the release. Observe that exact attempt, never reissue it.
+  if (attempt?.state === 'checking') {
+    const signal = getExecutionSignal();
+    const deadline = performance.now() + 60 * 60_000;
+    const attemptId = attempt.attemptId;
+    if (!attemptId || attempt.manifestSha256 !== manifestSha256 || (saved?.attemptId && saved.attemptId !== attemptId))
+      throw Error('The pending release preparation does not match this delivery');
+    if (!saved?.attemptId) await saveEvidence(journal, { identity, attemptId });
+    do {
+      await delay(2000, undefined, { signal });
+      attempt = await find();
+      if (attempt?.attemptId !== attemptId || attempt.manifestSha256 !== manifestSha256)
+        throw Error('The original release preparation changed while awaiting its receipt');
+    } while (attempt.state === 'checking' && performance.now() < deadline);
+  }
   if (attempt?.state !== 'prepared' || !digest(attempt.preparedDigest) || !attempt.attemptId ||
+      (saved?.attemptId && saved.attemptId !== attempt.attemptId) ||
       attempt.manifestSha256 !== manifestSha256 || attempt.producer?.gates?.length !== issued.gates ||
       !attempt.producer.gates.every(gate => gate.status === 'passed'))
     throw Error('Inspect release preparation in Deployments: ' + (attempt?.state ?? 'no confirmed outcome'));

@@ -164,6 +164,20 @@ test('repeating intake after lost Files and preparation replies submits each ope
   assert.equal(rows.length, 1);
 });
 
+test('a lost install reply observes the bound pending operation without a second install', async t => {
+  const { projects, attempts, run } = await delivery(t);
+  let pending = true;
+  projects.listRemoteReleasePreparations = async () => {
+    if (!attempts.length || !pending) return attempts;
+    pending = false;
+    return [{ ...attempts[0], state: 'checking', preparedDigest: undefined }];
+  };
+  assert.equal((await run()).attemptId, 'attempt');
+  assert.equal(attempts.length, 1);
+  assert.equal((await run()).attemptId, 'attempt');
+  assert.equal(attempts.length, 1);
+});
+
 test('a different route, wrong content, changed version or partial archive blocks preparation', async t => {
   const { files, rows, attempts, run } = await delivery(t);
   await assert.rejects(run('../.omnitron/releases'), /directory/);

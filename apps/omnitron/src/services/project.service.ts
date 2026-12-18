@@ -3181,6 +3181,12 @@ export class ProjectService extends EventEmitter {
         }
         reason = 'The registered recipient did not admit this release';
       });
+      // Only an administrator's completed Files publication can write an
+      // installation. Reopening a source or reviewing a deployment stays read-only.
+      if (fileTransferId !== undefined) {
+        reason = 'The published applications could not be prepared on their registered recipient';
+        await this.installPublishedApplications(inspected, attempt.attemptId);
+      }
       reason = 'The verified source could not be retained under its registration';
       if (!this.preparationCurrent(scope)(registration, input.nodeId, target.pin)) throw Error('Registered release preparation target changed');
       this.rememberRemoteSource(inspected.receipt, inspected.record, () => attempt.preparedInTransaction(inspected.receipt.digest));
@@ -3191,6 +3197,48 @@ export class ProjectService extends EventEmitter {
       attempt.refused(reason);
       throw error;
     }
+  }
+
+  private async installPublishedApplications(
+    source: Awaited<ReturnType<ProjectService['inspectRemoteReleaseSource']>>, operationId: string,
+  ): Promise<void> {
+    const { receipt, opened, admitted, target, record } = source;
+    const { project, stack, nodeId, release, manifestSha256 } = receipt;
+    const checkRegistration = () => {
+      if (!this.preparationCurrent({ project, stack })(record.registration, nodeId, target.pin) ||
+          !isDeepStrictEqual(this.releaseRecipient?.(nodeId), target))
+        throw Error('Registered release preparation target changed');
+    };
+    const node = confirmReleaseRecipient(opened.stackConfig, nodeId, target);
+    const admin = await this.targetForStackNode(node);
+    if (admin.host !== target.host || admin.expectedHostFingerprint !== target.fingerprint ||
+        (admin.daemonPort ?? 9700) !== target.port || (admin.sshPort ?? 22) !== (target.sshPort ?? 22))
+      throw Error('Installation route differs from the registered recipient');
+    checkRegistration();
+    const bundle = await this.deployer.inspectInstalledBundle(admin);
+    // Other recipients use the original transport during deployment. Never
+    // copy or expand an archive as the SSH login in the preparation phase.
+    if (!bundle.managed?.applicationAccount) return;
+    const { meshManagementIdentity } = await import('../cluster/mesh-link.js');
+    if (meshManagementIdentity(nodeId, { host: admin.host, port: admin.sshPort ?? 22,
+      username: admin.username ?? 'root', expectedHostFingerprint: target.fingerprint }) !== target.managementIdentity)
+      throw Error('Application installation requires the enrolled management account');
+    const apps = this.resolveStackApps(opened.stackConfig, opened.config);
+    const [placement] = resolveNodePlacements(opened.stackConfig, apps);
+    if (!placement || placement.node !== node || placement.apps.length !== apps.length)
+      throw Error('Incomplete release application placement');
+    const artifacts = deploymentArtifacts(admitted, placement.apps);
+    if (artifacts.length !== apps.length) throw Error('Incomplete published application set');
+    assertResidentApplicationRuntime(bundle.applicationRuntime);
+    assertReleaseTarget(admitted.manifest.builtWith.target, bundle.applicationRuntime.target);
+    const env = await this.stackEnvFor(project, stack, opened.stackConfig, apps.map(app => app.name));
+    const applications = artifacts.map((artifact, i) => ({
+      artifact, nodeOptions: releaseOptionsForEnv({ ...placement.apps[i]!.env, ...env[artifact.app] }),
+    }));
+    await this.deployer.preparePublishedApplications(admin, bundle, { project, stack, operationId,
+      releaseId: release, manifestSha256 }, applications, checkRegistration);
+    await opened.verifyTree();
+    checkRegistration();
   }
 
   private preparationCurrent(scope: RuntimeStackScope) {

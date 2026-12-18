@@ -439,8 +439,35 @@ describe('prepared source of one registered remote release', () => {
       expect(refusal).toMatchObject({ state: 'refused', fileTransferId: transfer.id, manifestSha256: manifestSha });
       expect(refusal).not.toHaveProperty('preparedDigest');
       db.initSync().exec('DROP TRIGGER reject_grant');
+      const observed = await f.owner();
+      const managed = { ...observed, managed: { applicationAccount: { uid: 1111, gid: 1111, instanceHome: '/home/service' } } };
+      const prepare = vi.fn();
+      const checkRecipient = vi.fn();
+      Object.assign(f.service, {
+        secrets: { get: vi.fn().mockResolvedValue(sentinel) },
+        deployer: { inspectInstalledBundle: async () => managed, checkRecipientApplicationArchives: checkRecipient,
+          preparePublishedApplications: prepare },
+      });
+      const { meshManagementIdentity } = await import('../../src/cluster/mesh-link.js');
+      const managementIdentity = meshManagementIdentity(nodeId, await f.credentials(candidateNode.host, candidateNode.port, nodeId));
+      f.service.setReleaseRecipientResolver(() => ({ ...f.recipient(), managementIdentity }));
+      prepare.mockRejectedValueOnce(Error('installation refused'));
+      await expect(f.service.prepareRemoteReleaseSource(scope.project, scope.stack, id, f.input, transfer.id)).rejects.toThrow(/installation refused/);
+      expect(await db.kvKeys('release:remote-source:')).toEqual([]);
+      const [failed] = await f.service.listRemoteReleasePreparations(scope);
+      expect(failed).toMatchObject({ state: 'refused', fileTransferId: transfer.id });
+      expect(failed).not.toHaveProperty('preparedDigest');
       const receipt = await f.service.prepareRemoteReleaseSource(scope.project, scope.stack, id, f.input, transfer.id);
-      const [prepared, retained] = await f.service.listRemoteReleasePreparations(scope);
+      const [prepared, retainedFailure, retained] = await f.service.listRemoteReleasePreparations(scope);
+      expect(retainedFailure).toEqual(failed);
+      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ host: candidateNode.host, expectedHostFingerprint: stableFingerprint }),
+        managed, { ...scope, operationId: prepared!.attemptId, releaseId: id, manifestSha256: manifestSha },
+        [{ artifact: expect.objectContaining({ app: 'main', release: expect.objectContaining({ releaseId: id }) }), nodeOptions: '' }],
+        expect.any(Function));
+      expect(JSON.stringify(prepare.mock.calls)).not.toContain(sentinel);
+      expect(checkRecipient).toHaveBeenCalledBefore(prepare);
+      await f.service.checkRemoteReleaseSource(scope.project, scope.stack, id, receipt.digest);
+      expect(prepare).toHaveBeenCalledTimes(2);
       expect(prepared).toMatchObject({ state: 'prepared', fileTransferId: transfer.id, preparedDigest: receipt.digest });
       expect(receipt.publication).toEqual({ attemptId: prepared!.attemptId, fileTransferId: transfer.id });
       expect(retained).toEqual(refusal);

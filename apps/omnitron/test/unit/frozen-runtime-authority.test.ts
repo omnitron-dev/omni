@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { RemoteDeployer, artifactDirOnNode } from '../../src/services/remote-deployer.service.js';
 import { assertResidentApplicationRuntime, assertSameApplicationRuntime, type ApplicationRuntime } from '../../src/services/host-upgrade.js';
@@ -19,12 +20,18 @@ describe('verified application execution authority', () => {
     ...runtime, target: { platform: 'linux', arch: 'x64', node: 'v22.23.4', abi: '127', libc: '2.39', executableSha256: '1'.repeat(64) },
   } };
   const login = { host: 'example.invalid', username: 'root' };
+  const recipient = { ...login, expectedHostFingerprint: 'SHA256:' + 'A'.repeat(43) };
+  const scope = { project: 'fixture', stack: 'test', releaseId: release.releaseId, manifestSha256: release.manifestSha256, operationId: 'prepare' };
+  const installation = artifact.version + '-' + createHash('sha256').update(JSON.stringify({
+    origin: release, ownerPackage: runtime.root, nodeOptions: '',
+  })).digest('hex');
   function splitAccountFixture(confirmed: boolean) {
     const service = new RemoteDeployer({ info() {}, warn() {}, error() {} } as never, {} as never) as any;
-    const directory = artifactDirOnNode('fixture', artifact.app, artifact.version + '-' + artifact.tarballSha256);
+    const directory = artifactDirOnNode('fixture', artifact.app, installation);
     const file = { app: artifact.app, file: directory + '/worker-1.0.0.tar.gz', bytes: artifact.size, sha256: artifact.tarballSha256 };
     const receipt = JSON.stringify({ state: 'staged', files: confirmed ? [file] : [] });
     Object.assign(service, {
+      underLease: vi.fn(async (_target: object, _purpose: string, run: () => Promise<void>) => run()),
       verifySSH: vi.fn(), emitProgress: vi.fn(), inspectInstalledBundle: vi.fn(async () => bundle),
       sshExecData: vi.fn(async () => receipt), scpTransfer: vi.fn(),
       sshExec: vi.fn(async (_target: object, command: string) => {
@@ -38,6 +45,63 @@ describe('verified application execution authority', () => {
     });
     return service;
   }
+  it('seals a Files publication under lease without activating it and reopens the seal on deployment', async () => {
+    const service = splitAccountFixture(true);
+    const current = vi.fn();
+    await service.preparePublishedApplications(recipient, bundle, scope, [{ artifact, nodeOptions: '' }], current);
+    expect(service.underLease).toHaveBeenCalledWith(recipient, 'prepare fixture/test', expect.any(Function));
+    expect(current).toHaveBeenCalledTimes(3);
+    expect(service.sshExecData).toHaveBeenCalledOnce();
+    for (const effect of [service.scpTransfer, service.migrateNodeApps, service.registerNodeApps, service.signalRemoteDaemon,
+      service.verifyHealth, service.recordRunningArtifact, service.openGatewayPath]) expect(effect).not.toHaveBeenCalled();
+    const verify = vi.fn();
+    service.sshExec.mockImplementation(async (_target: object, command: string) => {
+      if (!command.includes('.omnitron-release.json')) return '__none__';
+      verify(command);
+      return 'verified';
+    });
+    const [result] = await service.deployToStack([recipient], [artifact], scope.project, {
+      stack: scope.stack, apps: [{ name: artifact.app, script: launch.file }],
+    });
+    expect(verify).toHaveBeenCalledWith(expect.stringContaining(installation));
+    expect(result).toMatchObject({ status: 'success', directory: installation, unchanged: false });
+    expect(service.sshExecData).toHaveBeenCalledOnce();
+    expect(service.registerNodeApps).toHaveBeenCalledOnce();
+    expect(service.verifyHealth).toHaveBeenCalledOnce();
+    expect(service.recordRunningArtifact).toHaveBeenCalledOnce();
+  });
+  it('isolates identical archives with distinct manifests and launch settings', async () => {
+    const service = splitAccountFixture(true);
+    service.sshExec.mockImplementation(async (_target: object, command: string) =>
+      command.includes('.omnitron-release.json') ? 'verified' : '__none__');
+    const paths: string[] = [];
+    const install = vi.spyOn<RemoteDeployer, 'deployToNode'>(service, 'deployToNode');
+    for (const [digest, nodeOptions] of [[release.manifestSha256, ''], ['9'.repeat(64), ''], [release.manifestSha256, '--max-old-space-size=512']] as const) {
+      const origin = { ...release, manifestSha256: digest, runtimeOrigin: {
+        ...release.runtimeOrigin, consumer: { ...release.runtimeOrigin.consumer, manifestSha256: digest },
+      } };
+      await service.preparePublishedApplications(recipient, bundle, { ...scope, manifestSha256: digest },
+        [{ artifact: { ...artifact, release: origin }, nodeOptions }], () => {});
+      const result = await install.mock.results.at(-1)?.value;
+      if (!result?.directory) throw Error('Missing staged installation');
+      paths.push(result.directory);
+    }
+    expect(new Set(paths).size).toBe(3);
+    expect(service.recordRunningArtifact).not.toHaveBeenCalled();
+  });
+  it('rejects wrong release, account, owner or registration before an installation can write', async () => {
+    const service = splitAccountFixture(true);
+    const input = [{ artifact, nodeOptions: '' }];
+    await expect(service.preparePublishedApplications(recipient, bundle, { ...scope, releaseId: 'other' }, input, vi.fn())).rejects.toThrow(/placement/);
+    await expect(service.preparePublishedApplications(recipient, { ...bundle, managed: undefined }, scope, input, vi.fn())).rejects.toThrow(/account/);
+    await expect(service.preparePublishedApplications(recipient, bundle, scope, input, () => { throw Error('superseded'); })).rejects.toThrow(/superseded/);
+    service.inspectInstalledBundle.mockResolvedValue({ ...bundle, applicationRuntime: {
+      ...bundle.applicationRuntime, execution: { ...runtime.execution, epoch: 4 },
+    } });
+    await expect(service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn())).rejects.toThrow(/changed/);
+    expect(service.sshExec).not.toHaveBeenCalled();
+    expect(service.sshExecData).not.toHaveBeenCalled();
+  });
   it('leaves the host firewall alone for a socket gateway', async () => {
     const service = splitAccountFixture(true);
     const [result] = await service.deployToStack([login], [artifact], 'fixture', {
@@ -88,7 +152,7 @@ describe('verified application execution authority', () => {
       stack: 'test', apps: [{ name: artifact.app, script: launch.file }],
     });
     expect(result).toMatchObject({ status: 'success', unchanged: false, checksum: artifact.checksum,
-      directory: artifact.version + '-' + artifact.tarballSha256 });
+      directory: installation });
     expect(service.sshExecData).not.toHaveBeenCalled();
     expect(service.scpTransfer).not.toHaveBeenCalled();
     expect(service.signalRemoteDaemon).toHaveBeenCalledOnce();

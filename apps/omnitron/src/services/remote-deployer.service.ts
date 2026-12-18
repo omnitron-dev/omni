@@ -440,7 +440,15 @@ export class RemoteDeployer {
       }
 
       // 2. Ensure remote directory structure
-      let directory = `${artifact.version}-${artifact.tarballSha256 ?? crypto.randomUUID()}`;
+      // Identical tarballs may belong to different releases. The seal binds the
+      // full origin, owner package and launch options, so a second manifest must
+      // not collide with the serving directory or lose its staged path on retry.
+      const installation = target[serviceAccount] && artifact.release && inspected?.applicationRuntime
+        ? crypto.createHash('sha256').update(JSON.stringify({
+          origin: artifact.release, ownerPackage: inspected.applicationRuntime.root, nodeOptions,
+        })).digest('hex')
+        : artifact.tarballSha256 ?? crypto.randomUUID();
+      let directory = `${artifact.version}-${installation}`;
       let remotePath = artifactDirOnNode(project, artifact.app, directory);
 
       // 2a. What the node already has.
@@ -728,6 +736,46 @@ export class RemoteDeployer {
 
       return { node: nodeKey, app: artifact.app, version: artifact.version, status: 'failed', duration, error };
     }
+  }
+
+  /** Expand only a published, admitted release in the registered service account.
+   * The ordinary activation path rechecks the complete installation including its
+   * tree digest. An installation receipt never records a successful launch. */
+  async preparePublishedApplications(
+    admin: DeployTarget, bundle: InstalledBundle, scope: TransferScope & { releaseId: string; manifestSha256: string },
+    applications: readonly { artifact: ArtifactInfo; nodeOptions: string }[], checkRegistration: () => void,
+  ): Promise<void> {
+    const owner = bundle.applicationRuntime;
+    assertResidentApplicationRuntime(owner);
+    if (!bundle.managed?.applicationAccount || !admin.expectedHostFingerprint || !applications.length ||
+        (admin.apps && admin.apps.length !== applications.length) ||
+        new Set(applications.map(({ artifact }) => artifact.app)).size !== applications.length)
+      throw Error('Passive installation requires a pinned service account and unique release applications');
+    const target = applicationTarget(admin, bundle);
+    for (const { artifact, nodeOptions } of applications) {
+      const consumer = artifact.release?.runtimeOrigin?.consumer;
+      if (!consumer || consumer.releaseId !== scope.releaseId || consumer.manifestSha256 !== scope.manifestSha256 ||
+          consumer.app !== artifact.app || (admin.apps && !admin.apps.includes(artifact.app)))
+        throw Error('Application does not belong to the published release placement');
+      assertFrozenLaunch(artifact.launch, artifact.release);
+      releaseOptionsForEnv({ NODE_OPTIONS: nodeOptions });
+    }
+    checkRegistration();
+    await withDeploymentProgress(scope, () => this.underLease(admin, `prepare ${scope.project}/${scope.stack}`, async () => {
+      assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
+      // A machine has one exclusive remote execution fence. Do not queue a
+      // second writer behind an extraction that can outlive the guard wait.
+      for (const { artifact, nodeOptions } of applications) {
+        checkRegistration();
+        const result = await this.deployToNode(target, artifact, scope.project, {
+          startAfterInstall: false, launchEnv: { NODE_OPTIONS: nodeOptions },
+        });
+        if (result.status !== 'success' || !result.directory || result.migrationNode !== owner.executable)
+          throw Error('Passive installation failed for ' + artifact.app + ': ' + (result.error ?? 'missing installation proof'));
+      }
+      assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
+      checkRegistration();
+    }));
   }
 
   /**

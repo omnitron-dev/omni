@@ -1,0 +1,257 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { releaseCommand } from '@xec-sh/ops/release';
+import { updateBranch } from '../../.xec/release/stack-auto.js';
+import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
+import { bindIssuer, buildRun, snapshot } from '../../.xec/release/stack-issuer.js';
+
+const hash = value => createHash('sha256').update(value).digest('hex');
+const sdk = 'c'.repeat(40);
+const scope = { project: 'sample', stack: 'prod', nodeId: 'recipient' };
+const noop = () => {};
+const app = 'api';
+async function fixture(t) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'automatic-')));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const repository = join(directory, 'work');
+  await mkdir(repository);
+  const git = (...args) => releaseCommand(repository, 'git', args);
+  await git('init', '-qb', 'main');
+  await git('config', 'user.email', 'test@localhost');
+  await git('config', 'user.name', 'Test');
+  const profile = { schema: 1, ...scope, repository, console: 'http://localhost:9800',
+    publication: { provider: 'git', remote: 'origin', branch: 'main', prefix: 'releases' } };
+  const policy = { directory, profile, builder: { sdk }, destination: 'srv/.omnitron/releases' };
+  const prepared = new Map(), starts = [], issued = [], copied = [];
+  const add = async release => {
+    await git('commit', '--allow-empty', '-qm', release);
+    const commit = await git('rev-parse', 'HEAD');
+    const doc = JSON.stringify({ id: release, project: { commit }, omni: { commit: sdk },
+      artifacts: [{ app, sha256: hash(release) }] });
+    const receipt = { ...scope, release, protocol: 1, commit, digest: hash(release + 'proof'),
+      manifestSha256: hash(doc), declarationsSha256: hash('config') };
+    prepared.set(release, { receipt, doc });
+    return receipt;
+  };
+  const first = await add('one'), second = await add('two');
+  const serving = (r, deploymentOperation) => {
+    const selectedRelease = { id: r.release, manifestSha256: r.manifestSha256 };
+    const generation = 'gen-' + r.release;
+    const appInfo = { name: app, pid: 11, generation };
+    const consumer = { app, releaseId: r.release, manifestSha256: r.manifestSha256 };
+    return { selectedRelease, infrastructure: { ready: true }, deploymentOperation,
+      apps: [{ ...appInfo, status: 'online', health: 'healthy', release: { ...consumer, consumer, state: 'confirmed',
+        launchId: generation, artifactSha256: hash(r.release) } }],
+      launchConfirmation: { ...selectedRelease, nodeId: scope.nodeId, apps: [appInfo] } };
+  };
+  let current = serving(first);
+  const ref = receipt => ({ release: receipt.release, prepared: receipt.digest });
+  const plan = (next, back) => ({ ...scope, ...ref(next), rollback: ref(back),
+    stop: { digest: hash('stop') }, digest: hash(next.release + back.release) });
+  const forward = plan(second, first);
+  const operation = (plan, phase) => ({ nodeId: scope.nodeId, phase, release: plan.release,
+    manifestSha256: prepared.get(plan.release).receipt.manifestSha256, review: plan.digest, rollbackRelease: plan.rollback.release });
+  const projects = {
+    getStack: async () => current,
+    getProject: async () => ({ name: scope.project, path: repository }),
+    listRemoteReleasePreparations: async () => [...prepared.values()].map(({ receipt }) => ({
+      ...scope, release: receipt.release, manifestSha256: receipt.manifestSha256, state: 'prepared',
+      preparedDigest: receipt.digest, fileTransferId: 'files', producer: { gates: [{ status: 'passed' }] } })),
+    checkRemoteReleaseSource: async ({ release }) => prepared.get(release).receipt,
+    checkRelease: async ({ release }) => ({ ok: true, deployment: plan(prepared.get(release).receipt, first) }),
+    deployReviewedRelease: async request => {
+      starts.push(request);
+      const r = prepared.get(request.release).receipt;
+      current = serving(r, operation((await projects.checkRelease(request)).deployment, 'confirmed'));
+    },
+  };
+  const options = {
+    wait: async () => {},
+    issue: async (_, __, ___, state) => {
+      issued.push(state.commit);
+      return { role: 'candidate', sdk, ...[...prepared.values()].find(s => s.receipt.commit === state.commit).receipt };
+    },
+    stage: async (_, next) => { copied.push(next.release); return next; },
+  };
+  return { policy, projects, first, second, starts, issued, copied, prepared, add, forward, plan, serving, operation,
+    select: info => { current = info; },
+    run: extra => updateBranch(policy, { projects }, { ...options, ...extra }) };
+}
+
+test('one immutable build, one copy and serving rollback, even after a lost activation reply', async t => {
+  const { run, projects, starts, issued, copied, second } = await fixture(t);
+  assert.equal((await run({ dryRun: true })).state, 'build-required');
+  assert.equal(issued.length, 0);
+  const activate = projects.deployReviewedRelease;
+  projects.deployReviewedRelease = async request => { await activate(request); throw Error('reply lost'); };
+  assert.equal((await run()).state, 'confirmed');
+  assert.equal((await run()).state, 'current');
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(copied, ['two']);
+  assert.equal(starts.length, 1);
+});
+
+test('unchanged release binds every launched artifact without inspecting a producer store over RPC', async t => {
+  const { policy, prepared, projects, second, serving, select, run } = await fixture(t);
+  policy.builder.store = join(policy.directory, 'store');
+  const dir = join(policy.builder.store, 'qualified-two', 'two');
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, 'manifest.json');
+  await writeFile(path, prepared.get('two').doc);
+  const info = serving(second);
+  select(info);
+  projects.checkRemoteReleaseSource = () => assert.fail('expensive admission');
+  assert.equal((await run()).state, 'current');
+  info.apps[0].release.launchId = 'stale';
+  await assert.rejects(run(), /archives/);
+  await writeFile(path, '{}');
+  await assert.rejects(run(), /manifest digest/);
+});
+
+test('stale branch after admission is superseded before stopping, including a new local commit', async t => {
+  const { add, run, projects, starts, first, plan, second } = await fixture(t);
+  let newest;
+  const review = projects.checkRelease;
+  projects.checkRelease = async request => {
+    if (request.release === second.release && !newest) newest = await add('three');
+    return review(request);
+  };
+  const response = await run();
+  assert.equal(response.commit, newest.commit);
+  assert.deepEqual(starts.map(s => s.review), [plan(newest, first).digest]);
+});
+
+test('changed return, failed admission and issuer drift cannot stop the serving stack', async t => {
+  const { projects, forward, run, starts, copied, issued } = await fixture(t);
+  projects.checkRelease = async () => ({ ok: false, because: 'migration history' });
+  await assert.rejects(run(), /migration history/);
+  forward.rollback.prepared = hash('foreign');
+  projects.checkRelease = async () => ({ ok: true, deployment: forward });
+  await assert.rejects(run(), /return path/);
+  projects.checkRemoteReleaseSource = async () => null;
+  await assert.rejects(run(), /Preparation changed/);
+  assert.equal(starts.length, 0);
+  assert.equal(copied.length, 1);
+  assert.equal(issued.length, 1);
+});
+
+test('an interrupted stop continues its original review even as main moves', async t => {
+  const { projects, run, select, serving, first, second, forward, operation, add, starts, issued } = await fixture(t);
+  const activate = projects.deployReviewedRelease;
+  let disconnected = true;
+  const observe = projects.getStack;
+  projects.getStack = async () => { if (!disconnected) throw Error('offline'); return observe(); };
+  projects.deployReviewedRelease = async () => {
+    disconnected = false;
+    select({ ...serving(first), deploymentOperation: operation(forward, 'stopping'), launchConfirmation: undefined });
+    throw Error('disconnected');
+  };
+  await assert.rejects(run(), /offline/);
+  assert.equal((await run({ dryRun: true })).state, 'pending');
+  projects.getStack = observe;
+  projects.deployReviewedRelease = activate;
+  const newest = await add('three');
+  projects.checkRelease = async r => ({ ok: true, deployment: r.release === second.release ? forward :
+    { ...forward, digest: hash('new'), release: newest.release, prepared: newest.digest,
+      rollback: { release: second.release, prepared: second.digest } } });
+  assert.equal((await run()).commit, newest.commit);
+  assert.deepEqual(starts.map(s => s.release), ['two', 'three']);
+  assert.deepEqual(issued, [second.commit, newest.commit]);
+});
+
+test('automatic return requires the controller to bind the failed launch, with no retry loop', async t => {
+  const { projects, forward, first, second, plan, serving, select, run, operation } = await fixture(t);
+  const reverse = { ...plan(first, second), recoveryOf: forward.digest };
+  projects.checkRelease = async r => ({ ok: true, deployment: r.release === 'one' ? reverse : forward });
+  const invocations = [];
+  projects.deployReviewedRelease = async r => {
+    invocations.push(r.review);
+    if (r.review === reverse.digest) return select(serving(first, operation(reverse, 'confirmed')));
+    select({ ...serving(second), launchConfirmation: null, deploymentOperation: operation(forward, 'starting') });
+    throw Error('launch refused');
+  };
+  await assert.rejects(run(), /rollback confirmed/);
+  await assert.rejects(run(), /already rolled back/);
+  assert.equal(invocations.filter(r => r === reverse.digest).length, 1);
+  assert.equal(invocations.at(-1), reverse.digest);
+});
+
+test('no automatic restart for stopped or unrelated work', async t => {
+  const { run, select, first, serving, issued } = await fixture(t);
+  select({ ...serving(first), launchConfirmation: null });
+  await assert.rejects(run(), /serving placement/);
+  select({ ...serving(first), deploymentOperation: { phase: 'starting' } });
+  await assert.rejects(run(), /healthy serving/);
+  assert.equal(issued.length, 0);
+});
+
+test('only an unambiguous exact rehearsal can authorize an added migration and a different return', async t => {
+  const { first, second, plan, add, projects, policy, starts } = await fixture(t);
+  const fallback = await add('back');
+  const run = { status: 'success', id: randomUUID(), activity: { ...scope, kind: 'rehearsal',
+    releaseId: second.release, manifestSha256: second.manifestSha256, recoveryReleaseId: fallback.release,
+    recoveryManifestSha256: fallback.manifestSha256 } };
+  let runs = [{ ...run, activity: { ...run.activity, manifestSha256: hash('different') } }];
+  const pipelines = { listWorkspace: async () => ({ runs }) };
+  projects.checkRelease = async ({ recovery }) => {
+    if (!recovery) return { ok: false, because: 'new migration', migrationHistory: { kind: 'added-migrations' } };
+    assert.deepEqual(recovery, { runId: run.id, probeCommit: second.commit, release: fallback.release });
+    return { ok: true, deployment: { ...plan(second, fallback), postWriteRecovery: { ...recovery,
+      incumbent: { release: first.release, prepared: first.digest }, proofDigest: hash('proof') } } };
+  };
+  const check = () => reviewSwitch(projects, policy.profile, first, second, undefined, pipelines);
+  await assert.rejects(check(), /new migration/);
+  runs = [run, { ...run, activity: { ...run.activity, recoveryReleaseId: 'other' } }];
+  await assert.rejects(check(), /new migration/);
+  runs = [run];
+  assert.equal((await check()).fallback.release, fallback.release);
+  assert.equal(starts.length, 0);
+});
+
+test('issuer snapshot really transports only the branch update and never pushes Git', async t => {
+  const { first, second, policy } = await fixture(t);
+  const input = join(policy.directory, 'input'), store = join(policy.directory, 'store');
+  await Promise.all([mkdir(input), mkdir(store), writeFile(join(policy.directory, 'STORE.json'), 'marker')]);
+  const builder = { store, input, base: first.commit,
+    issuer: { kind: 'lima', exchange: policy.directory, backing: policy.directory, markerSha256: hash('marker') } };
+  const pin = await snapshot(policy.profile, builder, second.commit);
+  assert.equal((await readFile(join(input, second.commit + '.bundle'), 'utf8')).includes('-' + first.commit), true);
+  assert.deepEqual(await snapshot(policy.profile, builder, second.commit), pin);
+  await assert.rejects(snapshot(policy.profile, { ...builder, base: second.commit }, second.commit), /mounted/);
+});
+
+test('pipeline admission is bound before starting and a lost reply is observed by the same run ID', async () => {
+  const builder = { sdk, issuer: { instance: 'builder' }, step: 'produce' };
+  const state = { commit: 'a'.repeat(40), tree: 'b'.repeat(40), runId: randomUUID(), bundleSha256: hash('file') };
+  const template = JSON.stringify({ name: 'build', description: 'pinned',
+    steps: [{ kind: 'build-issuer', name: 'check-build-issuer', target: { project: scope.project, stack: scope.stack,
+      host: '127.0.0.1', issuer: 'builder', projectCommit: '{{commit}}', omniCommit: sdk, fingerprint: 'fixed' } },
+    { name: 'produce', kind: 'xec', retries: 0, nodeId: 'local', dependsOn: ['check-build-issuer'],
+      run: '{{tree}} {{bundle}} {{attempt}} {{bundleSha256}}' }], triggers: [{ type: 'manual', config: {} }] });
+  const pin = { ...state, attempt: state.runId.replaceAll('-', '') };
+  const definition = bindIssuer(template, scope, builder, pin);
+  assert.throws(() => bindIssuer(template, { ...scope, stack: 'other' }, builder, pin), /ordered build policy/);
+  const requests = [];
+  let observed;
+  const review = { protocol: 1, projects: [scope.project], definitionRevision: hash('pipeline'), digest: hash('request'), parameterNames: [] };
+  const pipelines = {
+    createPipeline: async def => ({ ...def, revision: review.definitionRevision, id: 'pipeline' }),
+    getRunStatus: async () => observed,
+    prepareRun: async ({ runId, id }) => ({ id: runId, pipelineId: id, status: 'awaiting-review', review }),
+    startRun: async req => {
+      requests.push(req);
+      observed = { id: req.runId, pipelineId: 'pipeline', status: 'success', review };
+      throw Error('lost');
+    },
+  };
+  const run = () => buildRun(pipelines, definition, state, async fields => Object.assign(state, fields), noop);
+  await run();
+  await run();
+  assert.deepEqual(requests, [{ runId: state.runId, expectedDigest: review.digest }]);
+  observed.review = { ...review, projects: ['unrelated'] };
+  await assert.rejects(run(), /admission/);
+});

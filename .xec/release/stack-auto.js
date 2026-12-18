@@ -1,0 +1,231 @@
+import { createHash } from 'node:crypto';
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { getExecutionSignal } from '@xec-sh/core';
+import { Pipeline } from '@xec-sh/ops/pipeline';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { saveEvidence } from '../evidence.js';
+import { gitFor, stackProfile, verifiedPreparation } from './stack.js';
+import { issueCandidate, validateIssuer } from './stack-issuer.js';
+import { handoff, pinnedSource, requireServing, reviewSwitch } from './stack-handoff.js';
+import { deliver } from './deliver.js';
+
+const sha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+const hash = input => createHash('sha256').update(JSON.stringify(input)).digest('hex');
+const read = file => readFile(file, 'utf8').then(JSON.parse, error => {
+  if (error.code !== 'ENOENT') throw error;
+});
+const privateFile = async file => {
+  const stat = await lstat(file);
+  if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid() || await realpath(file) !== file)
+    throw Error('Expected an owner-only automation policy at its physical path');
+};
+
+export async function loadAutomation(file) {
+  await privateFile(file);
+  const policy = await read(file);
+  const profile = stackProfile(policy.profile);
+  const { builder, directory, destination } = policy;
+  if (policy.schema !== 1 || !isAbsolute(directory) || await realpath(directory) !== directory ||
+      directory.startsWith(profile.repository + '/') || directory === profile.repository ||
+      !/^(?:[\w.-]+\/)*\.omnitron\/releases$/.test(destination) || destination.split('/').some(p => p === '.' || p === '..') ||
+      !sha(builder.base) || !sha(builder.sdk) || !builder.step || builder.issuer?.kind !== 'lima' ||
+      ![builder.store, builder.input, builder.template, builder.issuer.exchange, builder.issuer.mount].every(isAbsolute))
+    throw Error('Expected a pinned automatic stack update policy');
+  const stat = await lstat(directory);
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)
+    throw Error('Private evidence directory required');
+  await privateFile(builder.template);
+  await validateIssuer(profile, builder);
+  return policy;
+}
+
+async function tip(profile) {
+  const git = gitFor(profile);
+  const ref = 'refs/heads/' + profile.publication.branch;
+  const commit = await git('rev-parse', '--verify', ref + '^{commit}');
+  if (!sha(commit) || await git('symbolic-ref', 'HEAD') !== ref ||
+      await git('status', '--porcelain') || await git('rev-parse', '--verify', 'HEAD') !== commit)
+    throw Error('Expected a clean registered checkout on the configured branch');
+  return commit;
+}
+
+function result(receipt, running, state) {
+  const { project, stack, nodeId, release, commit, manifestSha256 } = receipt;
+  return { project, stack, nodeId, release, commit, manifestSha256, state, running };
+}
+
+// A no-op needs no new installation authority. Bind the small local manifest
+// to the actual launch and every executing archive. All changes still require
+// full admission of both producer stores by the controller.
+export async function currentManifest(policy, projects, info, commit) {
+  const { builder, profile } = policy;
+  const { id: release, manifestSha256 } = info.selectedRelease;
+  if (!builder.store || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/.test(release) || release.includes('..')) return;
+  const path = join(builder.store, 'qualified-' + release, release, 'manifest.json');
+  const bytes = await readFile(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (!bytes) return;
+  if (createHash('sha256').update(bytes).digest('hex') !== manifestSha256) throw Error('Serving manifest digest changed');
+  const doc = JSON.parse(bytes);
+  if (doc.id !== release || doc.project?.commit !== commit || doc.omni?.commit !== builder.sdk) return;
+  const { project, stack, nodeId } = profile;
+  const registered = await projects.getProject({ name: project });
+  if (registered?.name !== project || await realpath(registered.path) !== await realpath(profile.repository))
+    throw Error('Checkout differs from the registered project');
+  if (doc.artifacts?.length !== info.apps.length || !info.apps.every(app =>
+    app.release && app.release.launchId === app.generation && app.release.consumer?.app === app.name &&
+    app.release.consumer.releaseId === release && app.release.consumer.manifestSha256 === manifestSha256 &&
+    /^[a-f0-9]{64}$/.test(app.release.artifactSha256) && doc.artifacts.some(artifact =>
+      artifact.app === app.name && artifact.sha256 === app.release.artifactSha256)))
+    throw Error('Serving archives differ from the confirmed manifest');
+  const receipt = { project, stack, nodeId, commit, release, manifestSha256 };
+  return result(receipt, requireServing(info, receipt, profile), 'current');
+}
+
+// Keep build evidence per source pin. Only one handoff can own a placement,
+// even if the local branch advances while the controller is restarting.
+export async function updateBranch(policy, services, options = {}) {
+  const { profile, builder, directory, destination } = policy;
+  const { project, stack, nodeId } = profile;
+  const { projects, pipelines, files } = services;
+  const { dryRun, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
+  const scope = { project, stack };
+  const id = hash([project, stack, nodeId]), pin = hash(policy);
+  const active = join(directory, id + '.json');
+  const signal = getExecutionSignal();
+  const resume = async (entry, admitted) => {
+    if (entry.pin !== pin) throw Error('Policy changed during a deployment');
+    if (dryRun) return { state: 'pending', commit: entry.commit, review: entry.intent.review };
+    const record = async intent => {
+      entry.intent = intent;
+      await saveEvidence(active, entry);
+    };
+    const outcome = await handoff(profile, projects, entry.intent, record, progress,
+      { stale: async () => await head() !== entry.commit, wait: options.wait, admitted });
+    if (outcome.superseded) {
+      await saveEvidence(active, { ...entry, state: 'superseded' });
+      return;
+    }
+    if (!outcome.rolledBack && outcome.receipt.commit !== entry.commit) throw Error('Controller launched another commit');
+    const response = result(outcome.receipt, outcome.running, outcome.rolledBack ? 'rolled-back' : 'confirmed');
+    await saveEvidence(active, { ...entry, state: response.state, response });
+    if (outcome.rolledBack) throw Error('Automatic rollback confirmed: ' + response.release);
+    return response;
+  };
+  const execute = async () => {
+    const previous = await read(active);
+    if (previous?.state === 'deploying') {
+      const response = await resume(previous);
+      if (dryRun || response?.commit === await head()) return response;
+    }
+    for (;;) {
+      signal?.throwIfAborted();
+      const commit = await head();
+      if (!sha(commit)) throw Error('A full Git commit is required');
+      const current = await projects.getStack(scope);
+      if (!current.selectedRelease?.id || current.launchConfirmation?.nodeId !== nodeId)
+        throw Error('No serving placement for this registered recipient');
+      const unchanged = await currentManifest(policy, projects, current, commit);
+      if (unchanged) {
+        if (await head() !== commit) continue;
+        return unchanged;
+      }
+      const { receipt: incumbent } = await verifiedPreparation(projects, profile, current.selectedRelease.id);
+      const running = requireServing(current, incumbent, profile);
+      if (incumbent.commit === commit) {
+        if (await head() !== commit) continue;
+        return result(incumbent, running, 'current');
+      }
+      if (previous?.state === 'rolled-back' && previous.commit === commit)
+        throw Error('This revision was already rolled back. Waiting for a newer branch tip');
+      await gitFor(profile)('merge-base', '--is-ancestor', incumbent.commit, commit);
+      const file = join(directory, hash([pin, commit]) + '.issuer.json');
+      const state = await read(file) ?? { pin, commit };
+      if (state.pin !== pin || state.commit !== commit) throw Error('Wrong issuer checkpoint');
+      const save = async fields => { Object.assign(state, fields); await saveEvidence(file, state); };
+      if (dryRun) return { ...scope, nodeId, commit, serving: incumbent.commit, rollback: incumbent.release,
+        state: state.target ? 'prepared' : state.issued ? 'issued' : state.runId ? 'building' : 'build-required' };
+      let next, intent, moved = false;
+      const stale = async () => (moved ||= await head() !== commit);
+      const pipeline = Pipeline.create('stack-update')
+        .step('issue', { run: async () => {
+          if (state.issued || state.target) return;
+          const issued = await issue(profile, builder, pipelines, state, save, progress);
+          if (issued.commit !== commit || issued.sdk !== builder.sdk || issued.role !== 'candidate')
+            throw Error('Issuer returned an unexpected source');
+          await save({ issued });
+        } })
+        .step('deliver', { dependsOn: ['issue'], run: async () => {
+          if (await stale()) return;
+          if (!state.target) {
+            const publication = await stage(profile, state.issued, destination, {
+              projects, files, resume: true, onVerified: receipt => { next = receipt; },
+            }, progress);
+            await save({ target: { release: state.issued.release, prepared: publication.digest } });
+          }
+          next ??= await pinnedSource(projects, profile, state.target);
+          if (next.digest !== state.target.prepared || next.release !== state.issued.release ||
+              next.commit !== commit || next.manifestSha256 !== state.issued.manifestSha256 ||
+              next.declarationsSha256 !== state.issued.declarationsSha256) throw Error('Recipient differs from issuer');
+        } })
+        .step('admit', { dependsOn: ['deliver'], run: async () => {
+          if (await stale()) return;
+          requireServing(await projects.getStack(scope), incumbent, profile);
+          const recovery = policy.recoveries?.[commit];
+          intent = await reviewSwitch(projects, profile, incumbent, next, recovery, pipelines);
+        } });
+      const built = await pipeline.run({ commit }, { signal, onEvent(event) {
+        if (event.type === 'step-start') progress({ phase: event.step, commit });
+      } });
+      signal?.throwIfAborted();
+      if (!built.success) {
+        if (await stale()) continue;
+        throw Error('Stack update stopped before activation: ' + built.steps.filter(step => step.error).map(s => s.error).join('\n'));
+      }
+      if (await stale()) continue;
+      if (!intent) throw Error('Missing release deployment admission');
+      const entry = { state: 'deploying', pin, commit, intent };
+      await saveEvidence(active, entry);
+      const response = await resume(entry, next);
+      if (response && response.commit === await head()) return response;
+    }
+  };
+  return dryRun ? execute() : withKernelFileLock(active + '.lock', execute);
+}
+
+export async function stackAuto(file, values) {
+  if (values.watch && values.dryRun) throw Error('Choose either observation or automatic updates');
+  const signal = getExecutionSignal();
+  const { createDaemonClient } = await import('../../apps/omnitron/dist/daemon/daemon-client.js');
+  const progress = event => console.error(JSON.stringify(event));
+  let last, failures = 0;
+  do {
+    const policy = await loadAutomation(file);
+    const commit = await gitFor(policy.profile)('rev-parse', '--verify', 'refs/heads/' + policy.profile.publication.branch);
+    if (commit !== last) {
+      const client = createDaemonClient(undefined, 60 * 60_000);
+      try {
+        const projects = await client.service('OmnitronProject');
+        const pipelines = await client.service('OmnitronPipelines');
+        const files = await client.service('OmnitronFiles');
+        const response = await updateBranch(policy, { projects, pipelines, files }, { dryRun: values.dryRun, progress });
+        console.log(JSON.stringify(response));
+        last = response.commit;
+        failures = 0;
+      } catch (error) {
+        signal?.throwIfAborted();
+        const transient = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|connection (closed|lost)|mesh disconnected/i.test(error.message);
+        if (transient && failures < 3) {
+          progress({ phase: 'reconnect', commit, attempt: ++failures });
+        } else {
+          if (!values.watch) throw error;
+          progress({ phase: 'blocked', commit, message: error.message });
+          failures = 0;
+        }
+      } finally { await client.disconnect(); }
+    }
+    if (failures || values.watch) await sleep(failures ? 2000 * 2 ** (failures - 1) : 30_000, undefined, { signal });
+  } while (failures || values.watch);
+}

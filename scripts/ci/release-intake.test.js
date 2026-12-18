@@ -87,8 +87,32 @@ async function delivery(t) {
     },
     checkRemoteReleaseSource: async () => ({ protocol: 1, ...scope, ...issued, digest: input.revision }),
   };
-  return { rows, attempts, files, projects, run: (path = target) => deliver(scope, issued, path, { projects, files }) };
+  return { rows, attempts, files, projects, run: (path = target, resume = false) => deliver(scope, issued, path, { projects, files, resume }) };
 }
+
+test('automatic delivery resumes only its interrupted copy, never a pause or cancellation', async t => {
+  const { rows, attempts, files, run } = await delivery(t);
+  const copy = files.copy;
+  files.copy = async request => {
+    try { return await copy(request); } finally {
+      if (request.archive) Object.assign(rows.at(-1), { state: 'interrupted', bytes: 21 });
+    }
+  };
+  const actions = [];
+  files.controlTransfer = async request => {
+    actions.push(request);
+    Object.assign(rows.at(-1), { state: 'completed', bytes: 42 });
+  };
+  await run(target, true);
+  assert.deepEqual(actions, [{ id: '2', action: 'resume' }]);
+  assert.equal(rows.length, 2);
+  assert.equal(attempts.length, 1);
+  for (const state of ['paused', 'cancelled', 'failed']) {
+    rows[1].state = state;
+    await assert.rejects(run(target, true), /Inspect transfer/);
+  }
+  assert.equal(actions.length, 1);
+});
 
 test('repeating intake after lost Files and preparation replies submits each operation exactly once', async t => {
   const { rows, attempts, run } = await delivery(t);

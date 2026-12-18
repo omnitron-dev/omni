@@ -17,6 +17,7 @@ import { assertPipelineSucceeded } from '../lib/pipeline-result.mjs';
 import './release-registry.test.mjs';
 import './published-release.test.js';
 import './stack-publication.test.js';
+import './stack-auto.test.js';
 import './release-intake.test.js';
 import './release-dispatch.test.js';
 import './build-dependencies.test.js';

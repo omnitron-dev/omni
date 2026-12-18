@@ -85,6 +85,62 @@ requires the current local and remote branch tips to match. A lost reply can
 be resolved by repeating the same finish command. Conflicting tags stop it.
 No application code, private settings or package contents go to a second host.
 
+### Automatic updates from the local release branch
+
+Run from the built controller checkout. A single command follows the registered
+branch to a confirmed launch. Add `--watch` for a long-running foreground process
+that checks the branch every 30 seconds. The operator owns this trigger. No Git
+tag, push, scheduler or application test run is created by the command itself.
+
+```sh
+pnpm exec xec update stack-auto /private/operator/policy.json --dry-run
+pnpm exec xec update stack-auto /private/operator/policy.json
+```
+
+Keep the policy and issuer definition in owner-only files outside the project.
+Set `schema` to 1. Embed the registered profile above as `profile`, specify the
+Files `destination` and use one physical, private `directory` for the recipient's
+lock and checkpoints. The `builder` object holds the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `template`, `sha256` | Absolute path and SHA-256 of the reviewed Pipeline JSON |
+| `base`, `sdk` | Full Git revisions for the issuer's existing baseline and frozen SDK |
+| `input` | Host directory exposed read-only inside the build VM |
+| `store`, `issuer` | Private release store and Lima configuration above, with the job-specific releases path supplied by Xec |
+| `step` | Last local Xec step, emitting the qualified candidate record |
+
+The definition starts with the pinned `check-build-issuer` step followed by a
+linear chain of local Xec steps with zero retries and only the manual trigger.
+Template parameters are `{{commit}}`, `{{short}}` (12 hexadecimal digits),
+`{{tree}}`, `{{bundle}}` (the commit plus `.bundle`), `{{bundleSha256}}` and
+`{{attempt}}` (the run UUID without hyphens). Place issuer output under
+`mount/candidate-{{short}}-{{attempt}}/releases`. The approved workflow owns
+test selection, its offline dependencies and capture of release declarations.
+
+Dry run reads the branch, validates the workflow graph and checks live evidence.
+For an unchanged version the owner must confirm the selected manifest and every
+running generation. The local manifest fast path also matches each archive hash.
+For a new version Xec requires a clean fast-forward, captures an immutable checkout,
+and records the Pipeline run ID before starting work. It stages one candidate while
+the incumbent serves. Interrupted Files transfers retain their offset. A pause or
+cancellation stays in effect. Restart with the same policy to recover a lost reply.
+
+The controller must admit both directions before stopping the stack. For added
+migrations Xec looks for a successful, unambiguous rehearsal of that exact release
+using its own probe commit among the last 100 deployment activities. For a distinct
+probe revision, `recoveries[fullCandidateCommit]` may specify `release`, `runId`
+and `probeCommit`. Missing recovery evidence leaves the incumbent running.
+The controller verifies the proof against the source, recipient and registration.
+Never change policy while an operation is outstanding.
+
+A newer tip supersedes a candidate before the stop. Once the controller owns the
+stop, Xec completes that exact operation first. For an unsuccessful partial launch,
+the native reverse review must identify the failed forward review and its pinned
+return. A confirmed rollback blocks repeated rollout of the same commit. Uncertain
+ownership, conflicting receipts, a manually stopped stack or an unverified return
+stop automation. Inspect the original Deployments and Files records in that case.
+
 ### Qualify migration recovery
 
 For schema changes, retain the previous issuer receipt as SERVING.json.

@@ -16,7 +16,7 @@ const read = file => readFile(file, 'utf8').then(JSON.parse, e => {
 
 // A copy can outlive the requesting connection. Record intent before the RPC,
 // then bind to one exact source generation and publication. Never submit twice.
-async function transfer(files, request, journal, notify, signal) {
+async function transfer(files, request, journal, notify, signal, resume) {
   const identity = hash(JSON.stringify(request));
   const saved = await read(journal);
   if (saved && saved.identity !== identity) throw Error('Files transfer inputs changed');
@@ -40,7 +40,7 @@ async function transfer(files, request, journal, notify, signal) {
     }
   }
   const deadline = performance.now() + 60 * 60_000;
-  let previous;
+  let previous, resumes = saved?.resumes ?? 0;
   for (;;) {
     signal?.throwIfAborted();
     row ??= await observe();
@@ -56,6 +56,23 @@ async function transfer(files, request, journal, notify, signal) {
           (request.archive && row.publication !== 'complete')) throw Error('Incomplete Files publication ' + id);
       return id;
     }
+    // Respect deliberate pauses and cancellations. Only continue this exact
+    // copy, on the original controller cursor, with a durable retry budget.
+    if (resume && resumes < 3 && !row.cleanupPending && performance.now() < deadline &&
+        (row.state === 'interrupted' || (row.state === 'failed' &&
+          /ECONNRESET|ETIMEDOUT|broken pipe|connection (lost|closed|reset)|mesh disconnected/i.test(row.error ?? '')))) {
+      await delay(2000 * 2 ** resumes, undefined, { signal });
+      const current = await observe();
+      if (current?.id !== id || current.state !== row.state || current.updatedAt !== row.updatedAt) {
+        row = current;
+        continue;
+      }
+      await saveEvidence(journal, { identity, id, resumes: ++resumes });
+      signal?.throwIfAborted();
+      await files.controlTransfer({ id, action: 'resume' });
+      row = undefined;
+      continue;
+    }
     if (!['running', 'planning'].includes(row.state) || performance.now() >= deadline)
       throw Error('Inspect transfer ' + id + ' in Files before resuming intake');
     await delay(5000, undefined, { signal });
@@ -63,7 +80,7 @@ async function transfer(files, request, journal, notify, signal) {
   }
 }
 
-async function prepare(projects, scope, issued, nodeId, fileTransferId, journal) {
+async function prepare(projects, scope, issued, nodeId, fileTransferId, journal, onVerified) {
   const { release, commit, storeRoot, sourceRoot, manifestSha256, declarationsSha256 } = issued;
   const input = { ...scope, release, fileTransferId, input: { storeRoot, sourceRoot, nodeId, manifestSha256, declarationsSha256 } };
   const identity = hash(JSON.stringify(input));
@@ -98,6 +115,7 @@ async function prepare(projects, scope, issued, nodeId, fileTransferId, journal)
   const publication = { identity, digest: receipt.digest, attemptId: attempt.attemptId, fileTransferId };
   if (saved?.digest && !isDeepStrictEqual(publication, saved)) throw Error('Controller changed the prepared release');
   await saveEvidence(journal, publication);
+  onVerified?.(receipt);
   return publication;
 }
 
@@ -152,7 +170,7 @@ export async function deliver(profile, issued, destination, services, notify = (
       if (!digest(version)) throw Error('Files did not confirm the source version');
       const request = { sources: [{ ...source, version }], destination: ref(nodeId, target),
         ...(archive && { archive: { format: 'tar', output: 'directory', name: release } }) };
-      return transfer(files, request, journal + (archive ? '.archive' : '.declaration'), notify, signal);
+      return transfer(files, request, journal + (archive ? '.archive' : '.declaration'), notify, signal, services.resume);
     };
     const declaration = '.remote-sources/' + declarationsSha256 + '.json';
     await copy(declaration, destination + '/.remote-sources', false);
@@ -162,6 +180,6 @@ export async function deliver(profile, issued, destination, services, notify = (
     const id = await copy(release, destination, true);
     signal?.throwIfAborted();
     await recheck();
-    return prepare(projects, scope, issued, nodeId, id, journal + '.prepared');
+    return prepare(projects, scope, issued, nodeId, id, journal + '.prepared', services.onVerified);
   });
 }

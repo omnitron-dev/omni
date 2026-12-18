@@ -1,0 +1,169 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { chmod, lstat, link, mkdtemp, readFile, realpath, rename, rm, statfs } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { getExecutionSignal } from '@xec-sh/core';
+import { gitFor } from './stack.js';
+import { collect } from './intake.js';
+
+const sha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const exists = file => lstat(file).then(() => true, e => { if (e.code !== 'ENOENT') throw e; return false; });
+async function hash(path) {
+  const h = createHash('sha256');
+  for await (const block of createReadStream(path)) h.update(block);
+  return h.digest('hex');
+}
+
+// Only identifiers derived from immutable Git objects, the run UUID and a file
+// digest are interpolated. No executable input comes from the application tree.
+export function bindIssuer(template, profile, builder, pin) {
+  const { commit, tree, attempt, bundleSha256 } = pin;
+  if (!sha(commit) || !sha(tree) || !sha(builder.sdk) || !digest(bundleSha256) ||
+      !/^[a-f0-9]{32}$/.test(attempt)) throw Error('Invalid issuer pin');
+  const fields = { commit, tree, attempt, short: commit.slice(0, 12), bundleSha256, bundle: commit + '.bundle' };
+  const used = new Set();
+  const definition = JSON.parse(template.replace(/\{\{(\w+)\}\}/g, (_, key) => {
+    if (!Object.hasOwn(fields, key)) throw Error('Unknown issuer parameter');
+    used.add(key);
+    return fields[key];
+  }));
+  const [check, ...steps] = definition.steps;
+  const target = check.target;
+  if (check.kind !== 'build-issuer' || check.name !== 'check-build-issuer' ||
+      target.project !== profile.project || target.stack !== profile.stack || target.issuer !== builder.issuer.instance ||
+      target.projectCommit !== commit || target.omniCommit !== builder.sdk ||
+      !['127.0.0.1', '::1'].includes(target.host) || !target.fingerprint ||
+      !['commit', 'tree', 'bundleSha256', 'bundle', 'attempt'].every(key => used.has(key)) ||
+      !steps.length || steps.at(-1).name !== builder.step ||
+      steps.some((step, i) => step.kind !== 'xec' || step.nodeId !== 'local' || step.retries !== 0 ||
+        !isDeepStrictEqual(step.dependsOn, [definition.steps[i].name])) ||
+      !isDeepStrictEqual(definition.triggers, [{ type: 'manual', config: {} }]))
+    throw Error('Issuer workflow differs from the registered project or ordered build policy');
+  return definition;
+}
+
+export async function issuerTemplate(builder) {
+  const body = await readFile(builder.template, 'utf8');
+  if (!digest(builder.sha256) || createHash('sha256').update(body).digest('hex') !== builder.sha256)
+    throw Error('The approved issuer template changed');
+  return body;
+}
+
+export async function validateIssuer(profile, builder) {
+  const template = await issuerTemplate(builder);
+  // Exercise the same definition schema and graph in read-only mode. This
+  // must never create a registration, issue a run or contact the build VM.
+  const definition = bindIssuer(template, profile, builder, {
+    commit: builder.base, tree: builder.base, bundleSha256: builder.sha256, attempt: '0'.repeat(32),
+  });
+  const { checkPipelineDefinition } = await import('../../apps/omnitron/dist/services/pipeline-definition.js');
+  await checkPipelineDefinition(definition);
+}
+
+// The Linux issuer sees a read-only delta from its pinned base. The controller
+// keeps an independent Git snapshot, so later commits cannot change admission.
+export async function snapshot(profile, builder, commit, signal = getExecutionSignal()) {
+  const { input, store, base, issuer } = builder;
+  const git = gitFor(profile);
+  if (!sha(commit) || !sha(base) || commit === base || issuer.kind !== 'lima' ||
+      !store.startsWith(issuer.exchange + '/') || await realpath(store) !== store || await realpath(input) !== input ||
+      await hash(join(issuer.exchange, 'STORE.json')) !== issuer.markerSha256)
+    throw Error('Expected mounted issuer input and release volumes');
+  for (const location of [store, issuer.backing]) {
+    const free = await statfs(location, { bigint: true });
+    if (free.bavail * free.bsize < 4n * 1024n ** 3n) throw Error('Insufficient release capacity before build');
+  }
+  const ref = 'refs/heads/' + profile.publication.branch;
+  await git('merge-base', '--is-ancestor', base, commit);
+  const tree = await git('rev-parse', '--verify', commit + '^{tree}');
+  const sourceRoot = join(store, 'source-' + commit);
+  if (!await exists(sourceRoot)) {
+    const temporary = await mkdtemp(join(store, '.checkout-'));
+    try {
+      await git('clone', '--no-local', '--no-tags', '--single-branch', '--branch', profile.publication.branch,
+        '--quiet', '--', profile.repository, temporary);
+      if (await git('-C', temporary, 'rev-parse', 'HEAD') !== commit) throw Error('Branch moved during capture');
+      await rename(temporary, sourceRoot);
+    } finally { await rm(temporary, { recursive: true, force: true }); }
+  }
+  if (await realpath(sourceRoot) !== sourceRoot || await git('-C', sourceRoot, 'rev-parse', 'HEAD') !== commit ||
+      await git('-C', sourceRoot, 'rev-parse', ref) !== commit || await git('-C', sourceRoot, 'status', '--porcelain'))
+    throw Error('Immutable controller source changed');
+  signal?.throwIfAborted();
+  const bundle = join(input, commit + '.bundle');
+  if (!await exists(bundle)) {
+    const tmp = bundle + '.' + randomUUID();
+    try {
+      await git('-C', sourceRoot, 'bundle', 'create', tmp, ref, '^' + base);
+      await chmod(tmp, 0o444);
+      await link(tmp, bundle);
+    } finally { await rm(tmp, { force: true }); }
+  }
+  if (await realpath(bundle) !== bundle || !(await lstat(bundle)).isFile() ||
+      ((await lstat(bundle)).mode & 0o222) || await git('bundle', 'list-heads', bundle) !== commit + ' ' + ref)
+    throw Error('Issuer bundle is not the selected branch snapshot');
+  await git('bundle', 'verify', bundle);
+  return { tree, bundleSha256: await hash(bundle), sourceRoot };
+}
+
+// Persist the caller-owned run ID before preparation. A lost response is
+// resolved against that same ID. Never submit a second build for a live job.
+export async function buildRun(pipelines, definition, state, save, progress, signal = getExecutionSignal()) {
+  const { runId } = state;
+  if (!state.pipelineId) {
+    const created = await pipelines.createPipeline(definition);
+    const { name, description, steps, triggers } = created;
+    if (!created.id || !digest(created.revision) || !isDeepStrictEqual({ name, description, steps, triggers }, definition))
+      throw Error('Controller recorded a different issuer definition');
+    await save({ pipelineId: created.id, revision: created.revision });
+  }
+  const { pipelineId, revision } = state;
+  const request = { id: pipelineId, runId, expectedRevision: revision };
+  let run = await pipelines.getRunStatus({ runId });
+  if (!run) run = await pipelines.prepareRun(request);
+  const deadline = performance.now() + definition.steps.reduce((budget, step) => budget + (step.timeout ?? 60000), 120000);
+  let started = false, prior;
+  for (;;) {
+    signal?.throwIfAborted();
+    if (run?.id !== runId || run.pipelineId !== pipelineId || run.review?.definitionRevision !== revision ||
+        run.review.protocol !== 1 || !digest(run.review.digest) || run.review.parameterNames?.length !== 0 ||
+        !isDeepStrictEqual(run.review.projects, [definition.steps[0].target.project]))
+      throw Error('Issuer admission does not match the pinned pipeline');
+    if (prior !== run.status) progress({ phase: 'issuer', runId, status: run.status });
+    prior = run.status;
+    if (run.status === 'success') return;
+    if (run.status === 'awaiting-review' && !started) {
+      started = true;
+      const expectedDigest = run.review.digest;
+      try { run = await pipelines.startRun({ runId, expectedDigest }); }
+      catch (error) {
+        run = await pipelines.getRunStatus({ runId });
+        if (!run || run.status === 'awaiting-review') throw error;
+      }
+      continue;
+    }
+    if (!['pending', 'running'].includes(run.status) || performance.now() >= deadline)
+      throw Error('Issuer ' + runId + ' ended or is still pending: ' + run.status);
+    await delay(5000, undefined, { signal });
+    run = await pipelines.getRunStatus({ runId });
+  }
+}
+
+export async function issueCandidate(profile, builder, pipelines, state, save, progress) {
+  const { commit } = state;
+  const template = await issuerTemplate(builder);
+  if (!state.runId) {
+    const capture = await snapshot(profile, builder, commit);
+    await save({ ...capture, runId: randomUUID() });
+  }
+  const attempt = state.runId.replaceAll('-', '');
+  const definition = bindIssuer(template, profile, builder, { ...state, attempt });
+  await buildRun(pipelines, definition, state, save, progress);
+  const { pipelineId, revision, runId, sourceRoot } = state;
+  const releases = join(builder.issuer.mount, 'candidate-' + commit.slice(0, 12) + '-' + attempt, 'releases');
+  return collect(profile, { role: 'candidate', commit, pipelineId, revision, runId, sourceRoot, step: builder.step,
+    store: builder.store, sdk: builder.sdk, issuer: { ...builder.issuer, releases } }, pipelines);
+}

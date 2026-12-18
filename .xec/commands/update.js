@@ -7,6 +7,7 @@ import { githubQualification } from '../github-qualification.mjs';
 import policy from '../release-policy.mjs';
 import { publishedPlatform } from '../release/published.js';
 import { planStackRecovery, runStackProfile } from '../release/stack.js';
+import { stackAuto } from '../release/stack-auto.js';
 import { retainNativeRuntime } from '../native-delivery.mjs';
 import { withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
@@ -251,6 +252,11 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .requiredOption('--qa-node <id>', 'Enrolled isolated QA node')
     .requiredOption('--out <file>', 'Save the definition in a private directory')
     .action((profile, options) => planStackRecovery(profile, options));
+  update.command('stack-auto <policy>').description('Converge a registered stack to its pinned local Git branch through the reviewed issuer and controller')
+    .allowExcessArguments(false)
+    .option('--dry-run', 'Read Git, preparation and serving evidence without submitting any work')
+    .option('--watch', 'Follow new commits and continue interrupted work until cancelled')
+    .action((file, values) => stackAuto(path.resolve(file), values));
   update.command('stack <profile> <release>').description('Review a published stack replacement or continue its exact reviewed operation')
     .allowExcessArguments(false)
     .option('--recovery-release <id>', 'Qualified return release preserving new writes')

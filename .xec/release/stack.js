@@ -26,7 +26,7 @@ export function stackProfile(value) {
   return value;
 }
 
-function gitFor(profile, run) {
+export function gitFor(profile, run = releaseCommand) {
   return (...args) => run(profile.repository, 'git', ['--no-replace-objects', ...args], {
     signal: getExecutionSignal(), timeoutMs: 180000, env: { GIT_TERMINAL_PROMPT: '0' },
   });
@@ -90,7 +90,7 @@ export async function publishTag(profile, receipt, operation, run = releaseComma
   return { ...record, tag, object, published: Boolean(object) };
 }
 
-async function verifiedPreparation(service, profile, release) {
+export async function verifiedPreparation(service, profile, release) {
   const { project, stack, nodeId } = profile;
   const scope = { project, stack };
   if (!name(release)) throw Error('Supply an exact application release ID');
@@ -108,7 +108,8 @@ async function verifiedPreparation(service, profile, release) {
   const receipt = await service.checkRemoteReleaseSource({ ...scope, release, digest: attempt.preparedDigest });
   if (receipt?.protocol !== 1 || receipt.release !== release || receipt.project !== project ||
       receipt.stack !== stack || receipt.nodeId !== nodeId || receipt.digest !== attempt.preparedDigest ||
-      receipt.manifestSha256 !== attempt.manifestSha256) throw Error('Preparation changed on the controller');
+      receipt.manifestSha256 !== attempt.manifestSha256 || !sha(receipt.commit) ||
+      !digest(receipt.manifestSha256) || !digest(receipt.declarationsSha256)) throw Error('Preparation changed on the controller');
   return { receipt, evidence: { gates: attempt.producer.gates.length, attempt: attempt.attemptId, transfer: attempt.fileTransferId } };
 }
 
@@ -125,7 +126,8 @@ export function runningRelease(stack, publication, nodeId) {
   const correct = value => value?.id === release && value.manifestSha256 === manifestSha256;
   const apps = stack.apps.map(app => {
     const observed = receipt?.apps?.find(a => a.name === app.name && a.generation === app.generation);
-    const verified = !!observed && !!app.generation && observed.pid === app.pid && app.status === 'online' &&
+    const verified = !!observed && !!app.generation && Number.isSafeInteger(app.pid) && app.pid > 0 &&
+      observed.pid === app.pid && app.status === 'online' &&
       app.health === 'healthy' && app.release?.state === 'confirmed' && app.release.releaseId === release &&
       app.release.manifestSha256 === manifestSha256;
     return { name: app.name, generation: app.generation, pid: app.pid, health: app.health, verified };
@@ -183,6 +185,21 @@ export async function planStackRecovery(file, options) {
   } finally { await client.disconnect(); }
 }
 
+export async function admittedDeployment(service, profile, receipt, recovery) {
+  const { project, stack, nodeId } = profile, { release } = receipt;
+  const input = { project, stack, release, ...(recovery && { recovery }) };
+  const admission = await service.checkRelease(input);
+  const plan = admission.deployment;
+  if (!admission.ok || !plan)
+    throw Object.assign(Error('Deployment not admitted: ' + admission.because), { migrationHistory: admission.migrationHistory });
+  if (plan.project !== project || plan.stack !== stack || plan.release !== release || plan.nodeId !== nodeId ||
+      !digest(plan.digest) || plan.prepared !== receipt.digest || !digest(plan.rollback?.prepared) || !name(plan.rollback.release))
+    throw Error('Deployment or rollback does not match the reviewed placement');
+  if (recovery && (plan.rollback.release !== recovery.release || plan.postWriteRecovery?.runId !== recovery.runId ||
+      plan.postWriteRecovery.probeCommit !== recovery.probeCommit)) throw Error('Recovery differs from the deployment review');
+  return { input, plan, phase: admission.deploymentPhase ?? 'planned' };
+}
+
 export async function stackOperation(service, config, release, operation, options = {}, run = releaseCommand) {
   const profile = stackProfile(config);
   const { project, stack, nodeId } = profile;
@@ -207,18 +224,10 @@ export async function stackOperation(service, config, release, operation, option
   if (running.confirmed) return { ...result, running, state: 'confirmed' };
   if (current.selectedRelease?.id === release && current.deploymentOperation?.phase === 'confirmed')
     throw Error('The deployment ended but the current owner no longer confirms all healthy generations. Inspect ' + url.href);
-  const input = { ...scope, release, ...(recovery && { recovery }) };
-  const admission = await service.checkRelease(input);
-  const plan = admission.deployment;
-  if (!admission.ok || !plan) throw Error('Deployment not admitted: ' + admission.because + '. Inspect ' + url.href);
-  if (plan.project !== project || plan.stack !== stack || plan.release !== release || plan.nodeId !== nodeId ||
-      !digest(plan.digest) || plan.prepared !== receipt.digest || !digest(plan.rollback?.prepared) || !name(plan.rollback.release))
-    throw Error('Deployment or rollback does not match the reviewed placement');
-  if (review === undefined) return { ...result, state: admission.deploymentPhase ?? 'planned', plan };
+  const { input, plan, phase } = await admittedDeployment(service, profile, receipt, recovery);
+  if (review === undefined) return { ...result, state: phase, plan };
   if (review !== plan.digest) throw Error('Deployment review changed. Inspect the new plan before activation');
-  if (recovery && (plan.rollback.release !== recovery.release || plan.postWriteRecovery?.runId !== recovery.runId ||
-      plan.postWriteRecovery.probeCommit !== recovery.probeCommit)) throw Error('Recovery differs from the deployment review');
-  options.progress?.({ release, review, phase: admission.deploymentPhase ?? 'planned', deployments: url.href });
+  options.progress?.({ release, review, phase, deployments: url.href });
   // The controller owns stop, selection, start, rollback admission and its journal.
   // Never synthesize a stop or replay individual shell commands after a timeout.
   await service.deployReviewedRelease({ ...input, review });

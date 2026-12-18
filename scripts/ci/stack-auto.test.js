@@ -7,7 +7,7 @@ import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { updateBranch } from '../../.xec/release/stack-auto.js';
 import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
-import { bindIssuer, buildRun, servingSdkReceipt, snapshot } from '../../.xec/release/stack-issuer.js';
+import { bindIssuer, buildRun, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const sdk = 'c'.repeat(40);
@@ -268,6 +268,28 @@ test('issuer snapshot really transports only the branch update and never pushes 
   await assert.rejects(snapshot(policy.profile, { ...builder, base: second.commit }, second.commit), /mounted/);
 });
 
+test('a pinned Linux publisher is staged once, independent of the application SDK', async t => {
+  const { policy } = await fixture(t);
+  const directory = policy.directory, input = join(directory, 'input');
+  const publisher = { directory, archive: hash('native'), commit: 'b'.repeat(40), runtime: hash('runtime') };
+  const builder = { input, publisher, sdk };
+  const receipt = { ...publisher, bytes: 6, schema: 1, platform: 'linux' };
+  const target = join(input, 'issuer-' + publisher.archive + '.tgz');
+  await mkdir(input);
+  await writeFile(join(directory, 'NATIVE.json'), JSON.stringify(receipt));
+  await writeFile(join(directory, 'runtime.tgz'), 'broken');
+  await assert.rejects(stagePublisher(builder), /reviewed archive/);
+  await assert.rejects(readFile(target), { code: 'ENOENT' });
+  await writeFile(join(directory, 'runtime.tgz'), 'native');
+  await assert.rejects(stagePublisher({ ...builder, publisher: { ...publisher, commit: sdk } }), /Native receipt/);
+  await Promise.all([stagePublisher(builder), stagePublisher(builder)]);
+  assert.equal(await readFile(target, 'utf8'), 'native');
+  await rm(target);
+  await writeFile(target, 'changed');
+  await assert.rejects(stagePublisher(builder), /reviewed archive/);
+  assert.equal(await readFile(target, 'utf8'), 'changed');
+});
+
 test('only an accepted serving manifest supplies a cold SDK reproduction', async t => {
   const { first, policy } = await fixture(t);
   const builder = { store: policy.directory, sdk };
@@ -308,6 +330,12 @@ test('pipeline admission is bound before starting and a lost reply is observed b
       run: '{{tree}} {{bundle}} {{attempt}} {{bundleSha256}}' }], triggers: [{ type: 'manual', config: {} }] });
   const pin = { ...state, attempt: state.runId.replaceAll('-', '') };
   const definition = bindIssuer(template, scope, builder, pin);
+  const withPublisher = { ...builder, publisher: { directory: '/native', commit: 'b'.repeat(40), archive: hash('tar'), runtime: hash('tree') } };
+  assert.throws(() => bindIssuer(template, scope, withPublisher, pin), /ordered build policy/);
+  const using = template.replace('{{bundle}}', '{{bundle}} {{publisherArchive}} {{publisherCommit}} {{publisherRuntime}}');
+  const bound = bindIssuer(using, scope, withPublisher, pin);
+  assert.equal(bound.steps[0].target.omniCommit, sdk);
+  assert.ok(bound.steps[1].run.includes(withPublisher.publisher.archive));
   const receipt = hash('manifest') + '.' + hash('sdk');
   const warm = template.replace('{{bundle}}', '{{bundle}} {{sdkReceipt}}');
   assert.ok(bindIssuer(warm, scope, builder, { ...pin, sdkReceipt: receipt }).steps[1].run.includes(receipt));

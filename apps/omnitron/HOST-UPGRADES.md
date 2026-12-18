@@ -118,6 +118,7 @@ lock and checkpoints. The `builder` object holds the following fields.
 | `template`, `sha256` | Absolute path and SHA-256 of the reviewed Pipeline JSON |
 | `base`, `sdk` | Full Git revisions for the issuer's existing baseline and frozen SDK |
 | `input` | Host directory exposed read-only inside the build VM |
+| `publisher` | Optional native Linux issuer pin. Set `directory` to the physical output directory of `update fetch` containing `NATIVE.json` and `runtime.tgz`. Pin `commit`, `archive` and `runtime` from the verified receipt. |
 | `store`, `issuer` | Private release store and Lima configuration above, with the job-specific releases path supplied by Xec |
 | `step` | Last local Xec step, emitting the qualified candidate record |
 
@@ -128,6 +129,12 @@ Template parameters are `{{commit}}`, `{{short}}` (12 hexadecimal digits),
 `{{attempt}}` (the run UUID without hyphens). Place issuer output under
 `mount/candidate-{{short}}-{{attempt}}/releases`. The approved workflow owns
 test selection, its offline dependencies and capture of release declarations.
+
+For a pinned publisher the template must bind `{{publisherCommit}}`,
+`{{publisherArchive}}` and `{{publisherRuntime}}`. Xec stages the verified
+`issuer-{{publisherArchive}}.tgz` in the read-only input before the run.
+Verify both the archive and extracted runtime in the VM. Rotating this pin
+does not change the SDK used by the application.
 
 For a vendored SDK the reviewed issuer may set `OMNITRON_ISSUER_SDK_RECEIPT`
 to `{{sdkReceipt}}` on its isolated builder process. Xec derives this value

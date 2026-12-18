@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, lstat, link, mkdtemp, readFile, realpath, rename, rm, statfs } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, copyFile, constants, lstat, link, mkdtemp, readFile, realpath, rename, rm, statfs } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
@@ -28,6 +28,12 @@ export function bindIssuer(template, profile, builder, pin) {
   if (sdkReceipt !== 'reproduce' && (typeof sdkReceipt !== 'string' || !/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(sdkReceipt)))
     throw Error('Invalid issuer SDK receipt');
   const fields = { commit, tree, attempt, short: commit.slice(0, 12), bundleSha256, bundle: commit + '.bundle', sdkReceipt };
+  if (builder.publisher !== undefined) {
+    const { commit: publisherCommit, archive: publisherArchive, runtime: publisherRuntime, directory } = builder.publisher;
+    if (!sha(publisherCommit) || !digest(publisherArchive) || !digest(publisherRuntime) || !isAbsolute(directory))
+      throw Error('Invalid publisher pin');
+    Object.assign(fields, { publisherCommit, publisherArchive, publisherRuntime });
+  }
   const used = new Set();
   const definition = JSON.parse(template.replace(/\{\{(\w+)\}\}/g, (_, key) => {
     if (!Object.hasOwn(fields, key)) throw Error('Unknown issuer parameter');
@@ -41,12 +47,43 @@ export function bindIssuer(template, profile, builder, pin) {
       target.projectCommit !== commit || target.omniCommit !== builder.sdk ||
       !['127.0.0.1', '::1'].includes(target.host) || !target.fingerprint ||
       !['commit', 'tree', 'bundleSha256', 'bundle', 'attempt'].every(key => used.has(key)) ||
+      (builder.publisher && !['publisherCommit', 'publisherArchive', 'publisherRuntime'].every(key => used.has(key))) ||
       !steps.length || steps.at(-1).name !== builder.step ||
       steps.some((step, i) => step.kind !== 'xec' || step.nodeId !== 'local' || step.retries !== 0 ||
         !isDeepStrictEqual(step.dependsOn, [definition.steps[i].name])) ||
       !isDeepStrictEqual(definition.triggers, [{ type: 'manual', config: {} }]))
     throw Error('Issuer workflow differs from the registered project or ordered build policy');
   return definition;
+}
+
+// Only the operator's independently pinned native archive crosses the input
+// mount. Existing files are verified in place and never repaired or replaced.
+export async function stagePublisher({ input, publisher }) {
+  const { directory, commit, archive, runtime } = publisher;
+  if (!sha(commit) || !digest(archive) || !digest(runtime) || await realpath(input) !== input ||
+      await realpath(directory) !== directory) throw Error('Unexpected publisher input');
+  const target = join(input, 'issuer-' + archive + '.tgz');
+  const verify = async file => {
+    const stat = await lstat(file);
+    if (!stat.isFile() || (stat.mode & 0o222) || await hash(file) !== archive)
+      throw Error('Publisher input differs from the reviewed archive');
+  };
+  if (!await exists(target)) {
+    const receipt = join(directory, 'NATIVE.json'), source = join(directory, 'runtime.tgz');
+    if (!(await lstat(receipt)).isFile() || !(await lstat(source)).isFile()) throw Error('Unexpected native package path');
+    const native = JSON.parse(await readFile(receipt, 'utf8'));
+    if (native.schema !== 1 || native.platform !== 'linux' || native.commit !== commit ||
+        native.archive !== archive || native.runtime !== runtime || !(native.bytes > 0 && native.bytes <= 2 * 1024 ** 3) ||
+        native.bytes !== (await lstat(source)).size) throw Error('Native receipt differs from the pinned publisher');
+    const temp = target + '.' + randomUUID();
+    await copyFile(source, temp, constants.COPYFILE_EXCL);
+    try {
+      await chmod(temp, 0o444);
+      await verify(temp);
+      try { await link(temp, target); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    } finally { await rm(temp, { force: true }); }
+  }
+  await verify(target);
 }
 
 export async function issuerTemplate(builder) {
@@ -182,6 +219,7 @@ export async function issueCandidate(profile, builder, pipelines, state, save, p
   if (!state.runId) {
     const sdkReceipt = template.includes('{{sdkReceipt}}') ? await servingSdkReceipt(builder, incumbent) : 'reproduce';
     const capture = await snapshot(profile, builder, commit);
+    if (builder.publisher) await stagePublisher(builder);
     await save({ ...capture, sdkReceipt, runId: randomUUID() });
   }
   const attempt = state.runId.replaceAll('-', '');

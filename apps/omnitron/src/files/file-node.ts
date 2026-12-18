@@ -46,6 +46,7 @@ interface Trash extends FileTrash {
 }
 const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const missing = (e: unknown) => (e as NodeJS.ErrnoException)?.code === 'ENOENT';
+class UnavailablePathComponent extends Error {}
 export function filePath(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -199,8 +200,8 @@ export class FileNode {
         if (absentLeaf && i === segments.length - 1 && missing(e)) return resolved;
         throw e;
       }
-      if (stat.isSymbolicLink()) throw new Error('Symbolic links are visible but cannot be followed');
-      if (i < segments.length - 1 && !stat.isDirectory()) throw new Error('A path component is not a directory');
+      if (stat.isSymbolicLink()) throw new UnavailablePathComponent('Symbolic links are visible but cannot be followed');
+      if (i < segments.length - 1 && !stat.isDirectory()) throw new UnavailablePathComponent('A path component is not a directory');
     }
     return resolved;
   }
@@ -789,6 +790,7 @@ export class FileNode {
     // under the same export. Never link the old installation into the new one.
     const relative = member.path.slice(u.archive.manifest.rootName.length + 1);
     const candidate = path.posix.join(path.posix.dirname(u.path), r.sibling, relative);
+    if (candidate.length > 4096) return null;
     const data = Buffer.alloc(length);
     try {
       const file = await this.resolve(u.rootId, candidate);
@@ -807,7 +809,11 @@ export class FileNode {
         await fd.close();
       }
     } catch (error) {
-      if (missing(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return null;
+      // The previous tree can have a different shape or have been retired.
+      // Keep root pin failures, I/O errors and all destination errors fatal.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (error instanceof UnavailablePathComponent ||
+          (code && ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG'].includes(code))) return null;
       throw error;
     }
     if (digest(data) !== r.sha256) return null;

@@ -419,6 +419,30 @@ describe('archive source snapshots and durable directory publication', () => {
       await service.dispose();
     }
   });
+  it('treats an obsolete file or symlink in the old member path as a cache miss without following it', async () => {
+    const id = randomUUID(), data = Buffer.from('archived'), sha256 = createHash('sha256').update(data).digest('hex');
+    await target.invoke(actor, {
+      op: 'beginArchiveWrite', rootId: 'work', path: 'next', format: 'tar', id, size: 4096, sha256,
+      manifest: { protocol: 1, rootName: 'next', entries: [
+        { path: 'next', kind: 'directory', size: 0, mode: 0o700 },
+        { path: 'next/lib', kind: 'directory', size: 0, mode: 0o700 },
+        { path: 'next/lib/file', kind: 'file', size: data.length, mode: 0o600, sha256 },
+      ] },
+    });
+    const prior = path.join(targetRoot, 'previous');
+    await fs.mkdir(prior);
+    await fs.writeFile(path.join(prior, 'lib'), 'previously a file');
+    const copy = { op: 'reuseArchiveChunk', id, sibling: 'previous', entry: 2, sha256,
+      length: data.length, sourceOffset: 0, offset: 0 } as const;
+    expect(await target.invoke(actor, copy)).toBeNull();
+    await fs.unlink(path.join(prior, 'lib'));
+    await fs.writeFile(path.join(sourceRoot, 'file'), data);
+    await fs.symlink(sourceRoot, path.join(prior, 'lib'));
+    expect(await target.invoke(actor, copy)).toBeNull();
+    expect(await target.invoke(actor, { op: 'writeStatus', id })).toMatchObject({ offset: 0 });
+    expect(await target.invoke(actor, { op: 'writeChunk', id, offset: 0, data: data.toString('base64'), sha256 }))
+      .toMatchObject({ offset: data.length });
+  });
   it('reuses only matching bytes of a prior sibling, including a lost receipt and a changed dependency', async () => {
     const pkg = path.join(base, 'pkg');
     const stable = path.join(pkg, 'node_modules/.omnitron/2');

@@ -1,4 +1,4 @@
-import type { FileChunk, FileUpload } from '../shared/dto/files.js';
+import type { FileArchiveMember, FileChunk, FileUpload } from '../shared/dto/files.js';
 import { FILE_LIMITS } from './file-node.js';
 
 interface Transfer {
@@ -10,7 +10,11 @@ interface Transfer {
   read(offset: number, maxBytes: number): Promise<FileChunk>;
   write(chunk: FileChunk): Promise<FileUpload>;
   status(): Promise<FileUpload>;
-  progress(offset: number): void;
+  reuse?: {
+    members: FileArchiveMember[];
+    copy(chunk: FileChunk, member: FileArchiveMember, length: number): Promise<FileUpload | null>;
+  };
+  progress(offset: number, reusedBytes?: number): void;
 }
 
 type Outcome = { receipt: FileUpload } | { error: unknown };
@@ -51,17 +55,27 @@ export async function transferChunks(admission: FileUpload, transfer: Transfer):
   let next = confirmed.offset;
   const pending: Frame[] = [];
   const drain = () => Promise.all(pending.map((frame) => frame.outcome));
-  transfer.progress(next);
+  const reuse = transfer.localArchive && admission.archiveReuse === true ? transfer.reuse : undefined;
+  const literal = new Set<number>();
+  transfer.progress(next, confirmed.reusedBytes);
   try {
     while (confirmed.offset < size) {
       while (pending.length < capacity && next < size) {
         await transfer.checkpoint();
-        const chunk = await transfer.read(next, limit);
+        const member = reuse?.members.find(item => !literal.has(item.entry) && next < item.offset + item.size);
+        const inside = member && next >= member.offset;
+        // A cache miss needs a literal retry at the same offset. Keep that
+        // decision ordered with respect to the receiver's durable cursor.
+        if (inside && pending.length) break;
+        const maximum = member
+          ? Math.min(limit, member.offset + (inside ? member.size : 0) - next)
+          : limit;
+        const chunk = await transfer.read(next, maximum);
         const length = typeof chunk.data === 'string' ? Buffer.byteLength(chunk.data, 'base64') : 0;
         if (
           chunk.offset !== next ||
           !length ||
-          length > limit ||
+          length > maximum ||
           next + length > size ||
           chunk.eof !== (next + length === size)
         )
@@ -70,11 +84,23 @@ export async function transferChunks(admission: FileUpload, transfer: Transfer):
         await transfer.checkpoint();
         next += length;
         // Attach both handlers immediately. A later response can fail before the head settles.
-        const outcome = transfer.write(chunk).then(
+        const send = async () => {
+          if (reuse && member && inside) {
+            const receipt = await reuse.copy(chunk, member, length);
+            if (receipt !== null) return receipt;
+            // The rest of a compressed stream usually changes after the
+            // first mismatch. Resume normal pipelining until the next member.
+            literal.add(member.entry);
+            await transfer.checkpoint();
+          }
+          return transfer.write(chunk);
+        };
+        const outcome = send().then(
           (receipt) => ({ receipt }),
           (error) => ({ error })
         );
         pending.push({ end: next, outcome });
+        if (inside) break;
       }
       const head = pending.shift()!;
       const result = await head.outcome;
@@ -110,7 +136,7 @@ export async function transferChunks(admission: FileUpload, transfer: Transfer):
         acknowledge(result.receipt, head.end);
         confirmed = result.receipt;
       }
-      transfer.progress(confirmed.offset);
+      transfer.progress(confirmed.offset, confirmed.reusedBytes);
     }
     return confirmed;
   } finally {

@@ -51,6 +51,9 @@ export interface FileUpload {
   size: number;
   /** Returned at archive admission only. Without this capability send ordinary file frames. */
   archiveChunkBytes?: number;
+  /** Capability of this specific TAR upload. A missing hint always uses literal frames. */
+  archiveReuse?: true;
+  reusedBytes?: number;
   state: 'receiving' | 'committing' | 'complete' | 'aborted' | 'failed';
   phase?: 'restoring' | 'publishing';
   restoredBytes?: number;
@@ -91,7 +94,10 @@ export interface FileArchiveStatus {
   phase: 'planning' | 'snapshotting' | 'archiving';
   preparedBytes: number; sourceBytes: number;
   file?: FileEntry; manifest?: FileArchiveManifest; error?: string;
+  /** Optional plain TAR offsets for large members, in the sealed source only. */
+  members?: FileArchiveMember[];
 }
+export interface FileArchiveMember { entry: number; offset: number; size: number }
 export interface FileTransfer {
   id: string;
   ownerId: string;
@@ -99,6 +105,8 @@ export interface FileTransfer {
   source: FileLocation[];
   destination: FileLocation;
   bytes: number;
+  /** Bytes verified and copied on the receiver, included in bytes. */
+  reusedBytes?: number;
   totalBytes: number;
   completedFiles: number;
   totalFiles: number;
@@ -116,7 +124,7 @@ export interface FileTransfer {
   updatedAt: string;
 }
 /** Receiver activity visible to administrators regardless of which account submitted the copy. */
-export type NodeFileTransfer = Pick<FileTransfer, 'id' | 'state' | 'phase' | 'bytes' | 'totalBytes' | 'completedFiles' | 'totalFiles'
+export type NodeFileTransfer = Pick<FileTransfer, 'id' | 'state' | 'phase' | 'bytes' | 'reusedBytes' | 'totalBytes' | 'completedFiles' | 'totalFiles'
   | 'preparedBytes' | 'sourceBytes' | 'restoredBytes' | 'publication' | 'createdAt' | 'updatedAt'>;
 export interface StackNodeTransfers { nodeId: string; transfers: NodeFileTransfer[] }
 export type FileNodeRequest =
@@ -140,6 +148,8 @@ export type FileNodeRequest =
   | { op: 'beginWrite'; rootId: string; path: string; size: number; id?: string; sha256?: string }
   | { op: 'beginArchiveWrite'; rootId: string; path: string; size: number; id: string; format: FileArchiveFormat; manifest: FileArchiveManifest; sha256: string }
   | { op: 'writeChunk'; id: string; offset: number; data: string; sha256: string }
+  | { op: 'reuseArchiveChunk'; id: string; offset: number; sha256: string;
+      sibling: string; entry: number; sourceOffset: number; length: number }
   | { op: 'writeStatus'; id: string }
   | { op: 'commitWrite'; id: string }
   | { op: 'abortWrite'; id: string }

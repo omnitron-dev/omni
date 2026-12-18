@@ -6,6 +6,7 @@ import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
   FileArchiveStatus,
   FileArchiveManifest,
+  FileArchiveMember,
   FileNodeRequest,
   FileEntry,
   FileListing,
@@ -14,7 +15,7 @@ import type {
 import { ensurePrivateDir } from '../shared/private-files.js';
 import { fileNameError } from '../shared/file-policy.js';
 import { FILE_LIMITS } from './file-node.js';
-import { createArchive, probeArchiveFormats } from './archive-codec.js';
+import { ArchiveFileSyncBatch, createArchive, probeArchiveFormats } from './archive-codec.js';
 
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvDeleteSync'>;
 type Prepare = Extract<FileNodeRequest, { op: 'prepareArchive' }>;
@@ -233,59 +234,72 @@ export class ArchiveNode {
     record.view.phase = 'snapshotting';
     this.persist(record);
     const manifest: FileArchiveManifest = { protocol: 1, rootName, entries: [] };
+    // TAR is emitted in manifest order, but different tar implementations
+    // insert different extension headers. Locate large member bodies during
+    // the existing checksum pass. These private hints never select paths or
+    // authorize bytes; even a false match must pass the sealed frame hash.
+    const heads: Array<{ entry: number; size: number; head: Buffer }> = [];
     let lastPersist = Date.now();
-    for (const entry of sourceEntries) {
-      checkpoint();
-      const target = path.join(tree, entry.destination);
-      if (entry.item.kind === 'directory') {
-        await fs.mkdir(target, { mode: entry.item.mode | 0o700 });
-        manifest.entries.push({ path: entry.destination, kind: 'directory', size: 0, mode: entry.item.mode });
-        continue;
-      }
-      const fd = await fs.open(target, 'wx', 0o600),
-        hash = createHash('sha256');
-      try {
-        let offset = 0;
-        while (offset < entry.item.size) {
-          checkpoint();
-          const chunk = await this.call<FileChunk>(actor, {
-            op: 'readChunk',
-            rootId: request.rootId,
-            path: entry.source,
-            version: entry.item.version,
-            offset,
-          });
-          const bytes = Buffer.from(chunk.data, 'base64');
-          if (
-            chunk.offset !== offset ||
-            !bytes.length ||
-            bytes.length > FILE_LIMITS.chunk ||
-            offset + bytes.length > entry.item.size ||
-            bytes.toString('base64') !== chunk.data ||
-            sha(bytes) !== chunk.sha256
-          )
-            throw new Error('Invalid source snapshot frame');
-          await fd.writeFile(bytes);
-          hash.update(bytes);
-          offset += bytes.length;
-          record.view.preparedBytes += bytes.length;
-          if (Date.now() - lastPersist > 250) {
-            this.persist(record);
-            lastPersist = Date.now();
-          }
+    const files = new ArchiveFileSyncBatch();
+    try {
+      for (const entry of sourceEntries) {
+        checkpoint();
+        const target = path.join(tree, entry.destination);
+        if (entry.item.kind === 'directory') {
+          await fs.mkdir(target, { mode: entry.item.mode | 0o700 });
+          manifest.entries.push({ path: entry.destination, kind: 'directory', size: 0, mode: entry.item.mode });
+          continue;
         }
-        await fd.chmod(entry.item.mode | 0o400);
-        await fd.sync();
-      } finally {
-        await fd.close();
+        const fd = await fs.open(target, 'wx', 0o600),
+          hash = createHash('sha256');
+        try {
+          let offset = 0;
+          while (offset < entry.item.size) {
+            checkpoint();
+            const chunk = await this.call<FileChunk>(actor, {
+              op: 'readChunk',
+              rootId: request.rootId,
+              path: entry.source,
+              version: entry.item.version,
+              offset,
+            });
+            const bytes = Buffer.from(chunk.data, 'base64');
+            if (
+              chunk.offset !== offset ||
+              !bytes.length ||
+              bytes.length > FILE_LIMITS.chunk ||
+              offset + bytes.length > entry.item.size ||
+              bytes.toString('base64') !== chunk.data ||
+              sha(bytes) !== chunk.sha256
+            )
+              throw new Error('Invalid source snapshot frame');
+            if (request.format === 'tar' && !offset && entry.item.size >= FILE_LIMITS.archiveChunk &&
+                heads.length < 64 && bytes.length >= 64)
+              heads.push({ entry: manifest.entries.length, size: entry.item.size, head: Buffer.from(bytes.subarray(0, 64)) });
+            await fd.writeFile(bytes);
+            hash.update(bytes);
+            offset += bytes.length;
+            record.view.preparedBytes += bytes.length;
+            if (Date.now() - lastPersist > 250) {
+              this.persist(record);
+              lastPersist = Date.now();
+            }
+          }
+        } catch (error) {
+          await fd.close();
+          throw error;
+        }
+        await files.add(fd, entry.item.mode | 0o400);
+        manifest.entries.push({
+          path: entry.destination,
+          kind: 'file',
+          size: entry.item.size,
+          mode: entry.item.mode,
+          sha256: hash.digest('hex'),
+        });
       }
-      manifest.entries.push({
-        path: entry.destination,
-        kind: 'file',
-        size: entry.item.size,
-        mode: entry.item.mode,
-        sha256: hash.digest('hex'),
-      });
+    } finally {
+      await files.flush();
     }
     for (const entry of sourceEntries) {
       checkpoint();
@@ -302,6 +316,7 @@ export class ArchiveNode {
     checkpoint();
     const fd = await fs.open(payload, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let size: number, version: string, fingerprint: string;
+    const members: FileArchiveMember[] = [];
     try {
       const before = await fd.stat({ bigint: true });
       size = Number(before.size);
@@ -313,7 +328,17 @@ export class ArchiveNode {
         checkpoint();
         const read = await fd.read(bytes, 0, Math.min(bytes.length, size - offset), offset);
         if (!read.bytesRead) throw new Error('Archive ended unexpectedly');
-        hash.update(bytes.subarray(0, read.bytesRead));
+        const block = bytes.subarray(0, read.bytesRead);
+        hash.update(block);
+        const candidate = heads[0];
+        if (candidate) {
+          const end = members.length ? members.at(-1)!.offset + members.at(-1)!.size : 0;
+          const index = block.indexOf(candidate.head, Math.max(0, end - offset));
+          if (index >= 0 && (offset + index) % 512 === 0 && offset + index + candidate.size <= size) {
+            members.push({ entry: candidate.entry, offset: offset + index, size: candidate.size });
+            heads.shift();
+          }
+        }
         offset += read.bytesRead;
       }
       if (stamp(before) !== stamp(await fd.stat({ bigint: true })))
@@ -336,6 +361,7 @@ export class ArchiveNode {
       ...record.view,
       state: 'ready',
       manifest,
+      ...(members.length && { members }),
       file: {
         name: rootName,
         path: rootName,

@@ -35,6 +35,16 @@ export async function releaseFileHashes(directory: string): Promise<Record<strin
   return hashes;
 }
 
+// The installed graph assigns indices in discovery order. Write later
+// discoveries before the packages that pulled them into the graph, then
+// the application. A change to the app or its closure seal
+// would otherwise invalidate every subsequent compressed frame.
+function layer(relative: string): number {
+  if (relative === 'node_modules' || relative === 'node_modules/.omnitron') return Number.MAX_SAFE_INTEGER;
+  const index = /^node_modules\/\.omnitron\/(\d+)(?:\/|$)/.exec(relative);
+  return index ? Number(index[1]) : 0;
+}
+
 /** Canonical archive of a staged tree, with executable bits and relative links preserved. */
 export async function writePortableArchive(directory: string, destination: string, options: { exclusive?: boolean; preserveExecutableBits?: boolean; regularFilesOnly?: boolean } = {}): Promise<void> {
   const cwd = await fs.realpath(directory);
@@ -45,6 +55,7 @@ export async function writePortableArchive(directory: string, destination: strin
     entries.push(relative);
   }
   if (!entries.length) throw new Error('Cannot pack an empty release');
+  if (entries.includes('.omnitron-closure.json')) entries.sort((a, b) => layer(b) - layer(a));
   const temporary = path.join(path.dirname(destination), '.archive-' + randomUUID());
   try {
     await create({ cwd, file: temporary, gzip: true, portable: true, noMtime: true, strict: true,

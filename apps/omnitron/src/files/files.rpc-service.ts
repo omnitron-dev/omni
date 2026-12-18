@@ -31,6 +31,7 @@ import type {
   FileArchiveManifest,
   FileArchiveOptions,
   FileArchiveStatus,
+  FileArchiveMember,
 } from '../shared/dto/files.js';
 import { filePath, FILE_LIMITS, type FileNode } from './file-node.js';
 import { transferChunks } from './transfer-chunks.js';
@@ -50,6 +51,7 @@ type Plan = Array<{
     manifest: FileArchiveManifest;
     format: FileArchiveOptions['format'];
     output: FileArchiveOptions['output'];
+    reuse?: { sibling: string; members: FileArchiveMember[] };
   };
 }>;
 interface Job {
@@ -361,12 +363,25 @@ export class FilesRpcService implements IOmnitronFilesService {
       !/^[a-f0-9]{64}$/.test(snapshot.file.version)
     )
       throw new Error('Source did not return a verified archive snapshot');
+    // Only an earlier, completed publication by this principal at this
+    // exact destination can supply hints. Freeze the choice for resume.
+    const previous = source.nodeId === 'local' && destination.nodeId !== 'local' &&
+      archive.format === 'tar' && archive.output === 'directory' && snapshot.members?.length
+      ? Array.from(this.jobs.values()).reverse().find(({ view }) =>
+          view.state === 'completed' && view.publication === 'complete' && view.ownerId === job.view.ownerId &&
+          view.archive?.output === 'directory' && view.archive.name !== archive.name &&
+          same(view.destination, request.destination) && view.destination.path === request.destination.path)
+      : undefined;
+    const sibling = previous?.view.archive?.name;
     return [
       {
         source,
         destination,
         entry: snapshot.file,
-        archiveSource: { id: job.view.id, manifest: snapshot.manifest, format: archive.format, output: archive.output },
+        archiveSource: {
+          id: job.view.id, manifest: snapshot.manifest, format: archive.format, output: archive.output,
+          ...(sibling && snapshot.members && { reuse: { sibling, members: snapshot.members } }),
+        },
       },
     ];
   }
@@ -589,12 +604,20 @@ export class FilesRpcService implements IOmnitronFilesService {
               });
               if (upload.state === 'aborted') throw new Error('Destination write was aborted; create a new copy');
               const id = job.upload;
+              const basis = step.archiveSource?.reuse;
               upload = await transferChunks(upload, {
                 id,
                 size: step.entry.size,
                 localArchive: step.archiveSource?.output === 'directory' &&
                   step.source.nodeId === 'local' && step.destination.nodeId !== 'local',
                 checkpoint,
+                ...(basis && { reuse: {
+                  members: basis.members,
+                  copy: ({ offset, sha256 }, member, length) => this.call<FileUpload | null>(step.destination.nodeId, owner, {
+                    op: 'reuseArchiveChunk', id, offset, sha256, sibling: basis.sibling,
+                    entry: member.entry, sourceOffset: offset - member.offset, length,
+                  }),
+                } }),
                 read: (offset, maxBytes) => this.call<FileChunk>(step.source.nodeId, owner, {
                   ...(step.archiveSource
                     ? { op: 'readArchive' as const, id: step.archiveSource.id, maxBytes }
@@ -606,8 +629,9 @@ export class FilesRpcService implements IOmnitronFilesService {
                   op: 'writeChunk', id, offset, data, sha256,
                 }),
                 status: () => this.call<FileUpload>(step.destination.nodeId, owner, { op: 'writeStatus', id }),
-                progress: offset => {
+                progress: (offset, reusedBytes) => {
                   job.view.bytes = job.committedBytes + offset;
+                  if (reusedBytes) job.view.reusedBytes = reusedBytes;
                   if (Date.now() - persisted > 500) {
                     this.persist(job);
                     persisted = Date.now();
@@ -739,8 +763,9 @@ export class FilesRpcService implements IOmnitronFilesService {
     const transfers = [...this.jobs.values()].map(job => job.view)
       .filter(view => view.destination.nodeId === nodeId && Date.parse(view.createdAt) >= since)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(({ id, state, phase, bytes, totalBytes, completedFiles, totalFiles, preparedBytes, sourceBytes, restoredBytes, publication, createdAt, updatedAt }) => ({
+      .map(({ id, state, phase, bytes, reusedBytes, totalBytes, completedFiles, totalFiles, preparedBytes, sourceBytes, restoredBytes, publication, createdAt, updatedAt }) => ({
         id, state, bytes, totalBytes, completedFiles, totalFiles, createdAt, updatedAt,
+        ...(reusedBytes && { reusedBytes }),
         ...(phase && { phase }), ...(publication && { publication }), ...(preparedBytes !== undefined && { preparedBytes }),
         ...(sourceBytes !== undefined && { sourceBytes }), ...(restoredBytes !== undefined && { restoredBytes }),
       }));

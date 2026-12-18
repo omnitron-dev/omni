@@ -37,6 +37,36 @@ function setup() {
 }
 
 describe('durable mesh archive transfer', () => {
+  it('does not infer receiver support from a local hint or offer remote source data for reuse', async () => {
+    for (const localArchive of [true, false]) {
+      const { transfer, writes } = setup();
+      transfer.localArchive = localArchive;
+      const copy = vi.fn(async () => { throw new Error('unexpected reuse'); });
+      transfer.reuse = { members: [{ entry: 1, offset: 2, size: 14 }], copy };
+      await transferChunks(localArchive ? admission : { ...admission, archiveReuse: true }, transfer);
+      expect(copy).not.toHaveBeenCalled();
+      expect(writes).toEqual([...payload.keys()]);
+    }
+  });
+
+  it('restarts at the exact member offset and respects cancellation before a literal retry', async () => {
+    const { transfer, writes } = setup();
+    let paused = false;
+    transfer.reuse = {
+      members: [{ entry: 1, offset: 2, size: 14 }],
+      copy: async (chunk, member) => {
+        expect(chunk.offset - member.offset).toBe(6);
+        paused = true;
+        return null;
+      },
+    };
+    transfer.checkpoint = async () => {
+      if (paused) throw new Error('paused during reuse');
+    };
+    await expect(transferChunks({ ...receipt(8), archiveReuse: true }, transfer)).rejects.toThrow('paused during reuse');
+    expect(writes).toEqual([]);
+  });
+
   it.each([
     { localArchive: false, frame: undefined, window: 1 },
     { localArchive: true, frame: undefined, window: 6 },

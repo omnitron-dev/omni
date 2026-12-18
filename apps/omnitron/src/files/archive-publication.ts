@@ -3,7 +3,7 @@ import { constants, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type { FileArchiveFormat, FileArchiveManifest, FileUpload } from '../shared/dto/files.js';
-import { restoreArchive } from './archive-codec.js';
+import { ArchiveFileSyncBatch, restoreArchive } from './archive-codec.js';
 
 type Identity = { device: string; inode: string };
 export interface ArchiveWriteState {
@@ -94,7 +94,16 @@ export async function publishArchiveDirectory(options: {
         }
       },
     });
+    // A partial publication may need to relink a file after a power loss.
+    // Persist its private name, not just the inode and the top-level directory.
+    for (const entry of [...archive.manifest.entries].reverse()) {
+      if (entry.kind !== 'directory') continue;
+      signal.throwIfAborted();
+      await sync(path.join(tree, entry.path));
+    }
     await sync(tree);
+    await sync(path.dirname(tree));
+    signal.throwIfAborted();
     archive.restored = true;
     persist();
   }
@@ -195,33 +204,35 @@ export async function publishArchiveDirectory(options: {
         if (!stat.isFile() || !same(stat, identity(sourceStat)))
           throw new Error('Publication destination exists; nothing was overwritten', { cause: error });
       }
-      await sync(parentPath);
+      // Links have no individual receipt. A partial resume replays each link and
+      // checks its inode. Sync the parent once after all its children below.
     }
   }
   // A failed/resumed publication cannot silently accept additional or modified user content.
-  for (const item of [...archive.manifest.entries].reverse()) {
-    signal.throwIfAborted();
-    const relative =
-      item.path === archive.manifest.rootName ? '' : item.path.slice(archive.manifest.rootName.length + 1);
-    if (item.kind === 'file') {
-      const parent = path.posix.dirname(relative),
-        target = path.join(await checked(parent === '.' ? '' : parent), path.posix.basename(relative));
-      const actual = await fs.lstat(target, { bigint: true }),
-        source = await fs.lstat(path.join(tree, item.path), { bigint: true });
-      if (
-        !actual.isFile() ||
-        !same(actual, identity(source)) ||
-        (await checksum(target, item.size, signal)) !== item.sha256
-      )
-        throw new Error('Published archive file changed before completion');
-      const fd = await fs.open(path.join(tree, item.path), constants.O_RDONLY | constants.O_NOFOLLOW);
-      try {
-        await fd.chmod(item.mode);
-        await fd.sync();
-      } finally {
-        await fd.close();
+  const files = new ArchiveFileSyncBatch();
+  try {
+    for (const item of [...archive.manifest.entries].reverse()) {
+      signal.throwIfAborted();
+      const relative =
+        item.path === archive.manifest.rootName ? '' : item.path.slice(archive.manifest.rootName.length + 1);
+      if (item.kind === 'file') {
+        const parent = path.posix.dirname(relative),
+          target = path.join(await checked(parent === '.' ? '' : parent), path.posix.basename(relative));
+        const actual = await fs.lstat(target, { bigint: true }),
+          source = await fs.lstat(path.join(tree, item.path), { bigint: true });
+        if (
+          !actual.isFile() ||
+          !same(actual, identity(source)) ||
+          (await checksum(target, item.size, signal)) !== item.sha256
+        )
+          throw new Error('Published archive file changed before completion');
+        await files.add(await fs.open(path.join(tree, item.path), constants.O_RDONLY | constants.O_NOFOLLOW), item.mode);
+        continue;
       }
-    } else {
+      // Parents precede children in the manifest, so this reversed walk makes
+      // each directory durable only after its files and subdirectories.
+      await files.flush();
+      signal.throwIfAborted();
       const target = await checked(relative),
         names = await fs.readdir(target),
         expected = expectedChildren.get(item.path)!;
@@ -235,8 +246,11 @@ export async function publishArchiveDirectory(options: {
         await fd.close();
       }
     }
+  } finally {
+    await files.flush();
   }
   await sync(path.dirname(root));
+  signal.throwIfAborted();
   upload.publication = 'complete';
   upload.state = 'complete';
   persist();

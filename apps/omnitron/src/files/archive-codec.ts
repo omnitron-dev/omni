@@ -85,6 +85,30 @@ async function writeAll(file: FileHandle, data: Buffer): Promise<void> {
   }
 }
 
+/** Own at most eight completed files. Drain every descriptor before reporting a failed sync. */
+export class ArchiveFileSyncBatch {
+  private readonly files: FileHandle[] = [];
+
+  async add(file: FileHandle, mode?: number): Promise<void> {
+    this.files.push(file);
+    if (mode !== undefined) await file.chmod(mode);
+    if (this.files.length === 8) await this.flush();
+  }
+
+  async flush(): Promise<void> {
+    if (!this.files.length) return;
+    const results = await Promise.allSettled(this.files.splice(0).map(async file => {
+      try {
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+    }));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  }
+}
+
 /** Only bounded stdout bytes enter this sink; the external decoder never controls paths. */
 export class ArchivePayloadWriter extends Writable {
   private readonly files: Entry[];
@@ -94,6 +118,7 @@ export class ArchivePayloadWriter extends Writable {
   private offset = 0;
   private bytes = 0;
   private pending: Promise<void> = Promise.resolve();
+  private readonly batch = new ArchiveFileSyncBatch();
   private readonly preserveModes: boolean;
   constructor(private readonly directory: string, manifest: FileArchiveManifest,
     private readonly signal: AbortSignal, private readonly progress?: (bytes: number) => void, options?: WritableOptions & { preserveModes?: boolean }) {
@@ -110,8 +135,9 @@ export class ArchivePayloadWriter extends Writable {
       if (this.destroyed) throw new Error('Archive decoder was cancelled while opening a file');
       if (this.offset !== entry.size) return;
       if (this.hash.digest('hex') !== entry.sha256) throw new Error(`Archive payload checksum mismatch: ${entry.path}`);
-      if (this.preserveModes) await this.file.chmod(entry.mode);
-      await this.file.sync(); await this.file.close(); this.file = undefined;
+      const completed = this.file;
+      this.file = undefined;
+      await this.batch.add(completed, this.preserveModes ? entry.mode : undefined);
       this.index++; this.offset = 0; this.hash = createHash('sha256');
     }
   }
@@ -133,8 +159,9 @@ export class ArchivePayloadWriter extends Writable {
     this.pending = this.consume(chunk); void this.pending.then(() => callback(), callback);
   }
   override _final(callback: (error?: Error | null) => void): void {
-    this.pending = this.advance().then(() => {
+    this.pending = this.advance().then(async () => {
       if (this.index !== this.files.length) throw new Error('Archive decoder ended before the declared manifest was complete');
+      await this.batch.flush();
       this.signal.throwIfAborted();
     }); void this.pending.then(() => callback(), callback);
   }
@@ -142,7 +169,8 @@ export class ArchivePayloadWriter extends Writable {
     // destroy can race an awaited open/write. Wait for that operation before
     // taking the descriptor; otherwise an open resolving later leaks its fd.
     void this.pending.catch(() => {}).then(async () => {
-      const file = this.file; this.file = undefined; await file?.close();
+      const file = this.file; this.file = undefined;
+      try { await this.batch.flush(); } finally { await file?.close(); }
     }).then(() => callback(error), closeError => callback(error ?? closeError));
   }
 }

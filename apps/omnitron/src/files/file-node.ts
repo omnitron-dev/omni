@@ -273,6 +273,7 @@ export class FileNode {
     return {
       id: value.id,
       offset: value.offset,
+      ...(value.reusedBytes && { reusedBytes: value.reusedBytes }),
       size: value.size,
       state: value.state,
       ...(value.sha256 ? { sha256: value.sha256 } : {}),
@@ -356,6 +357,10 @@ export class FileNode {
             error: 'Archive restoration was interrupted before its receipt completed; resume to reconcile publication',
           };
         return this.viewUpload(upload);
+      }
+      case 'reuseArchiveChunk': {
+        const u = this.upload(actor, request.id);
+        return this.locked(u.rootId, () => this.reuseArchiveChunk(actor, request));
       }
       case 'writeChunk': {
         const u = this.upload(actor, request.id);
@@ -708,7 +713,11 @@ export class FileNode {
       manifest: structuredClone(r.manifest),
       expectedSha256: r.sha256,
     });
-    return { ...this.viewUpload(this.upload(actor, r.id)), archiveChunkBytes: FILE_LIMITS.archiveChunk };
+    return {
+      ...this.viewUpload(this.upload(actor, r.id)),
+      archiveChunkBytes: FILE_LIMITS.archiveChunk,
+      ...(r.format === 'tar' && { archiveReuse: true }),
+    };
   }
   private async startArchiveCommit(actor: string, id: string): Promise<FileUpload> {
     const u = this.upload(actor, id);
@@ -767,6 +776,44 @@ export class FileNode {
     void done.catch(() => {});
     return this.viewUpload(u);
   }
+  private async reuseArchiveChunk(actor: string, r: Extract<FileNodeRequest, { op: 'reuseArchiveChunk' }>) {
+    const u = this.upload(actor, r.id);
+    const length = integer(r.length, FILE_LIMITS.archiveChunk);
+    const start = integer(r.sourceOffset, FILE_LIMITS.fileBytes);
+    const member = u.archive?.manifest.entries[integer(r.entry, FILE_LIMITS.entries)];
+    if (u.state !== 'receiving' || u.archive?.format !== 'tar' || !length || !member || member.kind !== 'file' ||
+        start + length > member.size || fileNameError(r.sibling) || r.sibling === path.posix.basename(u.path) ||
+        integer(r.offset, u.size) + length > u.size || !/^[a-f0-9]{64}$/.test(r.sha256))
+      throw new Error('Invalid archive reuse frame');
+    // No client-supplied path: only the same member in a sibling publication
+    // under the same export. Never link the old installation into the new one.
+    const relative = member.path.slice(u.archive.manifest.rootName.length + 1);
+    const candidate = path.posix.join(path.posix.dirname(u.path), r.sibling, relative);
+    const data = Buffer.alloc(length);
+    try {
+      const file = await this.resolve(u.rootId, candidate);
+      if (!(await fs.lstat(file)).isFile()) return null;
+      const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await fd.stat();
+        if (!stat.isFile() || stat.size < start + length) return null;
+        let read = 0;
+        while (read < length) {
+          const { bytesRead } = await fd.read(data, read, length - read, start + read);
+          if (!bytesRead) return null;
+          read += bytesRead;
+        }
+      } finally {
+        await fd.close();
+      }
+    } catch (error) {
+      if (missing(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return null;
+      throw error;
+    }
+    if (digest(data) !== r.sha256) return null;
+    if (r.offset === u.offset) u.reusedBytes = (u.reusedBytes ?? 0) + length;
+    return this.commitChunk(u, r.offset, data, r.sha256);
+  }
   private async writeChunk(actor: string, r: Extract<FileNodeRequest, { op: 'writeChunk' }>) {
     const u = this.upload(actor, r.id),
       offset = integer(r.offset, FILE_LIMITS.fileBytes),
@@ -787,6 +834,9 @@ export class FileNode {
       offset + data.length > u.size
     )
       throw new Error('File chunk size, encoding or checksum mismatch');
+    return this.commitChunk(u, offset, data, r.sha256);
+  }
+  private async commitChunk(u: Upload, offset: number, data: Buffer, sha256: string) {
     if (offset > u.offset) throw new Error('File chunk arrived out of order');
     const fd = await fs.open(
       path.join(
@@ -802,7 +852,7 @@ export class FileNode {
         if (offset + data.length > u.offset) throw new Error('File chunk overlaps the acknowledged boundary');
         const previous = Buffer.alloc(data.length);
         const read = await fd.read(previous, 0, previous.length, offset);
-        if (read.bytesRead !== previous.length || digest(previous) !== r.sha256)
+        if (read.bytesRead !== previous.length || digest(previous) !== sha256)
           throw new Error('Conflicting duplicate file chunk');
         return this.viewUpload(u);
       }

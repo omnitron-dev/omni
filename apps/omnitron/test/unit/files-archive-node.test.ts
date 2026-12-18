@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import fs from 'node:fs/promises';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs, { type FileHandle } from 'node:fs/promises';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { writePortableArchive } from '../../src/release/portable-archive.js';
 import { FILE_LIMITS, FileNode } from '../../src/files/file-node.js';
 import { FilesRpcService, verifiedReleasePublication } from '../../src/files/files.rpc-service.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
@@ -111,6 +112,89 @@ function conflictOnPublication(id: string): void {
   };
 }
 describe('archive source snapshots and durable directory publication', () => {
+  it('bounds file sync batches and syncs each published directory after its children', async () => {
+    const count = 17;
+    for (let i = 1; i < count; i++) await fs.writeFile(path.join(sourceRoot, 'project', 'part-' + i), String(i));
+    const id = await receive(await prepare());
+    const open = fs.open.bind(fs);
+    let active = 0;
+    let peak = 0;
+    let files = 0;
+    const rootSyncs: number[] = [];
+    const privateSyncs: number[] = [];
+    const published = path.join(await fs.realpath(targetRoot), 'copy');
+    const opening = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      const name = String(args[0]);
+      if (name === published || name.includes(id + '.tree/project')) {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          if (name === published) rootSyncs.push(files);
+          else if (name.endsWith('/project') || name.endsWith('/empty')) privateSyncs.push(files);
+          else files++;
+          peak = Math.max(peak, ++active);
+          try {
+            await sync();
+          } finally {
+            active--;
+          }
+        };
+      }
+      return handle;
+    });
+    try {
+      expect(await commit(id)).toMatchObject({ state: 'complete', publication: 'complete' });
+    } finally {
+      opening.mockRestore();
+    }
+    expect(active).toBe(0);
+    expect(files).toBe(count * 2);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(8);
+    expect(privateSyncs).toEqual([count, count]);
+    // One child directory reservation, then the final directory sync.
+    expect(rootSyncs).toEqual([count, count * 2]);
+  });
+  it.each(['restoring', 'publishing'])('drains failed syncs while %s and replays owned links', async (phase) => {
+    await fs.writeFile(path.join(sourceRoot, 'project/a.txt'), 'sibling');
+    const id = await receive(await prepare());
+    const open = fs.open.bind(fs);
+    const handles: FileHandle[] = [];
+    let attempts = 0;
+    const opening = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      const name = String(args[0]);
+      if (name.includes(id + '.tree/project/')) {
+        handles.push(handle);
+        if (name.endsWith('/data.txt')) {
+          const sync = handle.sync.bind(handle);
+          handle.sync = async () => {
+            if (++attempts === (phase === 'restoring' ? 1 : 2)) throw new Error('injected sync failure');
+            await sync();
+          };
+        }
+      }
+      return handle;
+    });
+    try {
+      const result = await commit(id);
+      expect(result).toMatchObject({ state: 'failed', error: expect.stringContaining('injected sync failure') });
+      expect(result.publication).toBe(phase === 'publishing' ? 'partial' : undefined);
+      expect(handles.every(handle => handle.fd === -1)).toBe(true);
+    } finally {
+      opening.mockRestore();
+    }
+    if (phase === 'restoring') {
+      await expect(fs.stat(path.join(targetRoot, 'copy'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } else {
+      // Model a crash that retained only one link before the directory was synced.
+      await fs.unlink(path.join(targetRoot, 'copy/a.txt'));
+    }
+    target = new FileNode([{ id: 'work', label: 'Target', path: targetRoot }], store, path.join(base, 'target-cache'));
+    expect(await commit(id)).toMatchObject({ state: 'complete', publication: 'complete' });
+    expect(await fs.readFile(path.join(targetRoot, 'copy/a.txt'), 'utf8')).toBe('sibling');
+    expect(await fs.readFile(path.join(targetRoot, 'copy/data.txt'), 'utf8')).toBe('archive contents');
+  });
   it('snapshots one version, transfers checked chunks and restores empty directories', async () => {
     const prepared = await prepare();
     expect(prepared.preparedBytes).toBe(16);
@@ -331,6 +415,69 @@ describe('archive source snapshots and durable directory publication', () => {
       expect(verifiedReleasePublication(journal, started.id, 'remote', '2020-01-01T00:00:00Z', 'project', digest))
         .toEqual({ nodeId: 'remote', rootId: 'work', path: 'project' });
       expect(await fs.readdir(path.join(base, 'cache'))).toEqual([]);
+    } finally {
+      await service.dispose();
+    }
+  });
+  it('reuses only matching bytes of a prior sibling, including a lost receipt and a changed dependency', async () => {
+    const pkg = path.join(base, 'pkg');
+    const stable = path.join(pkg, 'node_modules/.omnitron/2');
+    const direct = path.join(pkg, 'node_modules/.omnitron/1');
+    await fs.mkdir(stable, { recursive: true });
+    await fs.mkdir(direct);
+    await fs.writeFile(path.join(stable, 'large.bin'), randomBytes(2 * FILE_LIMITS.archiveChunk + 25_000));
+    const owner = { userId: actor, roles: ['admin'], permissions: [], metadata: { sessionId: 'session' } };
+    let sent = 0, lost = false, attempts = 0;
+    const service = new FilesRpcService(source, async (_node, identity, request) => {
+      if (request.op === 'writeChunk') sent += Buffer.byteLength(request.data, 'base64');
+      if (request.op === 'reuseArchiveChunk') {
+        attempts++;
+        await expect(target.invoke(identity, { ...request, sibling: '../elsewhere' })).rejects.toThrow('Invalid archive');
+        await expect(target.invoke('other', request)).rejects.toThrow('does not belong');
+      }
+      const receipt = await target.invoke(identity, request);
+      if (request.op === 'reuseArchiveChunk' && receipt && !lost) {
+        lost = true;
+        throw new Error('reply lost after local copy');
+      }
+      return receipt;
+    }, { validateSession: async () => ({ id: actor, role: 'admin' }) } as never,
+    { record: async () => {} }, new MemoryFileStore());
+    const publish = async (name: string) => {
+      sent = attempts = 0;
+      const root = path.join(sourceRoot, name);
+      await fs.mkdir(root);
+      await fs.writeFile(path.join(pkg, '.omnitron-closure.json'), JSON.stringify({ name }));
+      await fs.writeFile(path.join(direct, 'index.js'), name.repeat(900));
+      await writePortableArchive(pkg, path.join(root, 'app.tar.gz'));
+      const { version } = await source.invoke(actor, { op: 'stat', rootId: 'work', path: name }) as FileEntry;
+      await runWithAuth(owner, () => service.copy({
+        sources: [{ nodeId: 'local', rootId: 'work', path: name, version }],
+        destination: { nodeId: 'remote', rootId: 'work', path: '' },
+        archive: { format: 'tar', output: 'directory', name },
+      }));
+      const result = await wait(
+        async () => (await runWithAuth(owner, () => service.transfers()))[0]!,
+        row => !['planning', 'running'].includes(row.state) && !row.cleanupPending
+      );
+      expect(result.state, result.error).toBe('completed');
+      expect(result.publication).toBe('complete');
+      expect(sent + (result.reusedBytes ?? 0)).toBe(result.totalBytes);
+      const expected = await fs.readFile(path.join(root, 'app.tar.gz'));
+      expect((await fs.readFile(path.join(targetRoot, name, 'app.tar.gz'))).equals(expected)).toBe(true);
+      return result;
+    };
+    try {
+      await publish('first');
+      expect(attempts).toBe(0);
+      const second = await publish('a-longer-second-name');
+      expect(lost).toBe(true);
+      expect(second.reusedBytes).toBe(2 * FILE_LIMITS.archiveChunk);
+      expect(sent).toBeLessThan(100_000);
+      await fs.writeFile(path.join(targetRoot, 'a-longer-second-name/app.tar.gz'), 'stale');
+      const third = await publish('third');
+      expect(attempts).toBe(1);
+      expect(sent).toBe(third.totalBytes);
     } finally {
       await service.dispose();
     }

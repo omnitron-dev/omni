@@ -136,6 +136,32 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     expect(await count('metrics_samples')).toBe(200);
   });
 
+  it('keeps the cancelled page bound to its sender when a different replica catches up', async () => {
+    const storage = new PostgresMetricsStorage(own.db, { batchSize: 200, statementTimeoutMs: 800 });
+    const service = master(false);
+    service.setMetricsStorage(storage);
+    const stalled = batch(12, 200);
+    // Both payloads report the same node label. Only the authenticated batch identifies the sender.
+    const other = { ...batch(12, 200), nodeId: randomUUID() };
+    await own.db.transaction().execute(async lock => {
+      await sql`LOCK TABLE metrics_samples IN SHARE MODE`.execute(lock);
+      const result = await service.receiveBatch(stalled);
+      expect(result.cancelled).toBe(true);
+      expect(result.failedIds).toHaveLength(200);
+      expect(result.committedIds).toHaveLength(0);
+    });
+    expect(await count('sync_ingested')).toBe(0);
+    inserts = 0;
+    expect((await service.receiveBatch(other)).committedIds).toHaveLength(200);
+    const otherStatements = inserts;
+    inserts = 0;
+    expect((await service.receiveBatch(stalled)).committedIds).toHaveLength(200);
+    expect({ otherStatements, retryStatements: inserts }).toEqual({ otherStatements: 1, retryStatements: 2 });
+    expect((await service.receiveBatch(stalled)).duplicates).toBe(200);
+    expect(await count('metrics_samples')).toBe(400);
+    expect(await count('sync_ingested')).toBe(400);
+  });
+
   it('keeps a cancelled replica page small across successful local flushes', async () => {
     const storage = new PostgresMetricsStorage(own.db, { batchSize: 200, statementTimeoutMs: 800 });
     const service = master(false);

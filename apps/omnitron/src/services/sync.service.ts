@@ -1075,7 +1075,7 @@ export class SyncService {
     for (const part of statementsOf(traces)) await db.insertInto('traces').values(part).execute();
     if (metrics.length) {
       if (!this.metricsStorage) throw new Error('Persistent metric storage is unavailable; payloads remain pending on the node');
-      await this.metricsStorage.writeInTransaction(db, metrics);
+      await this.metricsStorage.writeInTransaction(db, metrics, nodeId);
     }
 
     if (unknown.length > 0) {

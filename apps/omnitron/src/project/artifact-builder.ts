@@ -76,6 +76,8 @@ export interface BuildOptions {
   skipBuild?: boolean;
   /** For a checked release, ship the installed production closure of these isolated checkouts. */
   readonly releaseCheckouts?: readonly string[];
+  /** A newly cloned release tree with no prior development build records. */
+  readonly freshRelease?: boolean;
   readonly verifyFrameworkPackage?: import('../release/registry-framework.js').RegistryFramework['verifyPackage'];
   /** Environment shared with the release dependency installation and gates. */
   readonly env?: NodeJS.ProcessEnv;
@@ -227,7 +229,9 @@ export class ArtifactBuilder {
     return this.buildWithSession(entry, options);
   }
 
-  private async buildWithSession(entry: IEcosystemAppEntry, options?: BuildOptions, session?: PackSession): Promise<ArtifactInfo> {
+  private async buildWithSession(
+    entry: IEcosystemAppEntry, options?: BuildOptions, session?: PackSession, sealed?: () => Promise<void>,
+  ): Promise<ArtifactInfo> {
     if (entry.releaseFrom) throw Error('Imported applications must be materialized through a checked release build: ' + entry.name);
     const appDir = this.resolveAppDir(entry, Boolean(options?.releaseCheckouts));
     if (!appDir) throw new Error(`Cannot resolve app directory for ${entry.name}`);
@@ -239,7 +243,10 @@ export class ArtifactBuilder {
     // 1. Build TypeScript — unless this dist is already what these inputs
     //    produce. See `decideBuild`; every unknown compiles.
     if (!options?.skipBuild) {
-      const decision = await this.decideRebuild(appDir, session);
+      // No other invocation can use a build record keyed by this private checkout.
+      const decision = sealed
+        ? { action: 'build', because: 'fresh release checkout' }
+        : await this.decideRebuild(appDir, session);
       if (decision.action === 'reuse') {
         this.logger?.info(`${entry.name}: ${decision.because}`);
       } else {
@@ -263,8 +270,11 @@ export class ArtifactBuilder {
 
     // The checked release is identified by delivered bytes. Development builds
     // keep their input checksum for the existing redeployment decision.
+    const sourceDirectory = options?.releaseCheckouts
+      ? path.relative(fs.realpathSync(this.projectRoot), fs.realpathSync(appDir)) || '.' : undefined;
     const frozen = options?.releaseCheckouts
-      ? await this.createFrozenTarball(appDir, artifactPath, entry, options.releaseCheckouts, options.verifyFrameworkPackage, options.migrationPrograms?.get(entry.name))
+      ? await this.createFrozenTarball(appDir, artifactPath, entry, options.releaseCheckouts,
+        options.verifyFrameworkPackage, options.migrationPrograms?.get(entry.name), sealed)
       : undefined;
     const checksum = frozen?.sha256 ?? await this.createTarball(appDir, artifactPath, entry.name, session);
 
@@ -291,7 +301,7 @@ export class ArtifactBuilder {
     // Recorded on the reuse path too: a run that compiles nothing can still
     // rebuild a vendored package while packing, and that leaves the record
     // of an app that was never touched describing inputs it no longer has.
-    if (!options?.skipBuild) await this.recordBuild(appDir, session);
+    if (!options?.skipBuild && !sealed) await this.recordBuild(appDir, session);
 
     const stat = fs.statSync(artifactPath);
     const tarballSha256 = options?.releaseCheckouts ? checksum : await sha256File(artifactPath);
@@ -304,7 +314,7 @@ export class ArtifactBuilder {
       builtAt: new Date().toISOString(),
       checksum,
       tarballSha256,
-      ...(frozen && { sourceDirectory: path.relative(fs.realpathSync(this.projectRoot), fs.realpathSync(appDir)) || '.' }),
+      ...(sourceDirectory && { sourceDirectory }),
       ...(frozen?.launch && { launch: frozen.launch }),
       ...(frozen && { closureSha256: frozen.closureSha256 }),
       ...(frozen?.migrationPrograms.length && { migrationPrograms: frozen.migrationPrograms }),
@@ -333,6 +343,40 @@ export class ArtifactBuilder {
   ): Promise<{ built: ArtifactInfo[]; failed: Array<{ app: string; error: string }> }> {
     const built: ArtifactInfo[] = [];
     const failed: Array<{ app: string; error: string }> = [];
+
+    if (options?.freshRelease && options.releaseCheckouts) {
+      // The next compiler may change shared workspace outputs. Let it start only
+      // after all inputs to the preceding tarball are private copies. At most one
+      // archive and one compiler run together, even if the next compile fails.
+      const results: Array<Promise<ArtifactInfo | { app: string; error: string }>> = [];
+      let uncertain: unknown;
+      for (const entry of entries) {
+        if (entry.enabled === false) continue;
+        const previous = results.at(-1);
+        let ready!: () => void;
+        const staged = new Promise<void>(resolve => { ready = resolve; });
+        const started = performance.now();
+        const result = this.buildWithSession(entry, options, undefined, async () => {
+          const elapsed = Math.round(performance.now() - started);
+          await previous;
+          this.logger?.info(`${entry.name}: compiled and staged in ${elapsed} ms, packing archive`);
+          ready();
+        }).catch((error: unknown) => {
+          if (uncertainBuildStep(error)) uncertain = error;
+          return { app: entry.name, error: error instanceof Error ? error.message : String(error) };
+        });
+        results.push(result);
+        // A compiler error before staging must release the barrier as well.
+        await Promise.all([previous, Promise.race([staged, result])]);
+        if (uncertain) break;
+      }
+      for (const item of await Promise.all(results)) {
+        if ('error' in item) failed.push(item);
+        else built.push(item);
+      }
+      if (uncertain) throw uncertain;
+      return { built, failed };
+    }
 
     const session: PackSession = {
       packDirectory: fs.mkdtempSync(path.join(os.tmpdir(), 'omnitron-pack-')),
@@ -519,7 +563,7 @@ export class ArtifactBuilder {
   /** A checked release ships all production packages from its clean, target-specific install. */
   private async createFrozenTarball(appDir: string, artifactPath: string, entry: IEcosystemAppEntry, roots: readonly string[],
     verifyPackage?: import('../release/registry-framework.js').RegistryFramework['verifyPackage'],
-    programs: readonly import('../release/migration-programs.js').MigrationProgramInput[] = []) {
+    programs: readonly import('../release/migration-programs.js').MigrationProgramInput[] = [], sealed?: () => Promise<void>) {
     const io = await import('node:fs/promises');
     const { stageApplicationClosure } = await import('../release/application-closure.js');
     const { archiveBundle } = await import('../services/bundle-builder.js');
@@ -531,7 +575,10 @@ export class ArtifactBuilder {
       const launch = await describeReleaseLaunch(staging, entry, relativeScript);
       const { packedMigrationPrograms } = await import('../release/migration-programs.js');
       const migrationPrograms = await packedMigrationPrograms(staging, programs);
+      await sealed?.();
+      const start = performance.now();
       await archiveBundle(staging, artifactPath);
+      this.logger?.info(`${entry.name}: archive packed in ${Math.round(performance.now() - start)} ms`);
       return { sha256: await sha256File(artifactPath), closureSha256: await sha256File(path.join(staging, '.omnitron-closure.json')), launch, migrationPrograms };
     } finally { await io.rm(staging, { recursive: true, force: true }); }
   }

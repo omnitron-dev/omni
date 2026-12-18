@@ -49,7 +49,13 @@ async function transfer(files, request, journal, notify, signal, resume) {
     if (!previous && !saved?.id) await saveEvidence(journal, { identity, id });
     const progress = { transfer: id, phase: row.phase, state: row.state, bytes: row.bytes,
       totalBytes: row.totalBytes, files: row.completedFiles, totalFiles: row.totalFiles,
-      ...(row.reusedBytes && { reusedBytes: row.reusedBytes }) };
+      ...(row.reusedBytes && { reusedBytes: row.reusedBytes }),
+      // The wire counter stops moving before extraction starts. Compare bytes
+      // restored against the uncompressed source, not the padded tar length.
+      ...(row.sourceBytes !== undefined && { sourceBytes: row.sourceBytes }),
+      ...(row.preparedBytes !== undefined && { preparedBytes: row.preparedBytes }),
+      ...(row.restoredBytes !== undefined && { restoredBytes: row.restoredBytes }),
+      ...(row.publication !== undefined && { publication: row.publication }) };
     if (!isDeepStrictEqual(progress, previous)) notify(progress);
     previous = progress;
     if (row.state === 'completed') {

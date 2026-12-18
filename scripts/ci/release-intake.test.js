@@ -140,8 +140,30 @@ async function delivery(t) {
     },
     checkRemoteReleaseSource: async () => ({ protocol: 1, ...scope, ...issued, digest: input.revision }),
   };
-  return { rows, attempts, files, projects, run: (path = target, resume = false) => deliver(scope, issued, path, { projects, files, resume }) };
+  return { rows, attempts, files, projects, run: (path = target, resume = false, notify) => deliver(scope, issued, path, { projects, files, resume }, notify) };
 }
+
+test('the intake reports unpacked bytes while the wire counter is already full', async t => {
+  const { rows, files, run, attempts } = await delivery(t);
+  const copy = files.copy;
+  files.copy = async request => {
+    try { return await copy(request); } finally {
+      if (request.archive) Object.assign(rows.at(-1), { state: 'paused', phase: 'restoring',
+        preparedBytes: 38, sourceBytes: 38, restoredBytes: 0, completedFiles: 0, publication: 'partial' });
+    }
+  };
+  const updates = [];
+  for (const restoredBytes of [0, 29]) {
+    if (restoredBytes) rows.at(-1).restoredBytes = restoredBytes;
+    await assert.rejects(run(target, false, row => {
+      if (row.phase === 'restoring') updates.push(row);
+    }), /Inspect transfer/);
+  }
+  assert.deepEqual(updates.map(r => [r.bytes, r.totalBytes, r.restoredBytes, r.sourceBytes, r.publication]),
+    [[42, 42, 0, 38, 'partial'], [42, 42, 29, 38, 'partial']]);
+  assert.equal(rows.length, 2);
+  assert.equal(attempts.length, 0);
+});
 
 test('automatic delivery resumes only its interrupted copy, never a pause or cancellation', async t => {
   const { rows, attempts, files, run } = await delivery(t);

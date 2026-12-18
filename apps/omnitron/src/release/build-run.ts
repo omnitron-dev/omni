@@ -806,7 +806,7 @@ async function buildRelease(
   const imported = await importReleaseArtifacts(apps.filter(app => app.releaseFrom), path.join(releaseRoot, 'artifacts'),
     undefined, producerGateRequirements(config, options.forStack));
   const releaseCheckouts = [plan.repositoryDir, ...(plan.omniDir ? [plan.omniDir] : [])];
-  const packed = await builder.buildAll(apps.filter(app => !app.releaseFrom), { releaseCheckouts, env, migrationPrograms,
+  const packed = await builder.buildAll(apps.filter(app => !app.releaseFrom), { releaseCheckouts, freshRelease: true, env, migrationPrograms,
     ...(registry && { verifyFrameworkPackage: async (name, directory) => {
       try { await registry.verifyPackage(name, directory); }
       catch (error) { integrityFailure = error; throw error; }

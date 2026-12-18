@@ -95,6 +95,49 @@ test('one immutable build, one copy and serving rollback, even after a lost acti
   assert.equal(starts.length, 1);
 });
 
+test('build and prepare checkpoints never activate and the ordinary update reuses both', async t => {
+  const { run, projects, issued, copied, starts, first, second } = await fixture(t);
+  const events = [];
+  const check = projects.checkRelease;
+  projects.checkRelease = () => assert.fail('unexpected switch review');
+  await assert.rejects(run({ until: 'typo' }), /build or prepare/);
+  assert.deepEqual(issued, []);
+  const built = await run({ until: 'build', progress: event => events.push(event) });
+  assert.equal(built.state, 'issued');
+  assert.equal(built.manifestSha256, second.manifestSha256);
+  assert.equal(built.serving, first.commit);
+  assert.equal(built.release, second.release);
+  assert.deepEqual(copied, []);
+  assert.deepEqual(events.filter(e => e.durationMs >= 0).map(e => e.step), ['issue']);
+  const prepared = await run({ until: 'prepare' });
+  assert.equal(prepared.state, 'prepared');
+  assert.equal(prepared.prepared, second.digest);
+  assert.deepEqual(await run({ until: 'prepare' }), prepared);
+  assert.deepEqual(starts, []);
+  projects.checkRelease = check;
+  assert.equal((await run()).state, 'confirmed');
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(copied, [second.release]);
+  assert.equal(starts.length, 1);
+});
+
+test('preparation follows the newest tip and a changed recipient blocks the later switch', async t => {
+  const { run, projects, issued, starts, add, second, copied } = await fixture(t);
+  let newer;
+  const response = await run({ until: 'prepare', stage: async (_, receipt) => {
+    if (!newer) newer = await add('three');
+    copied.push(receipt.release);
+    return receipt;
+  } });
+  assert.equal(response.commit, newer.commit);
+  assert.deepEqual(issued, [second.commit, newer.commit]);
+  assert.deepEqual(copied, ['two', 'three']);
+  const check = projects.checkRemoteReleaseSource;
+  projects.checkRemoteReleaseSource = async req => req.release === 'three' ? { ...newer, digest: hash('changed') } : check(req);
+  await assert.rejects(run(), /changed/i);
+  assert.deepEqual(starts, []);
+});
+
 test('unchanged release binds every launched artifact without inspecting a producer store over RPC', async t => {
   const { policy, prepared, projects, second, serving, select, run } = await fixture(t);
   policy.builder.store = join(policy.directory, 'store');
@@ -152,6 +195,7 @@ test('an interrupted stop continues its original review even as main moves', asy
   };
   await assert.rejects(run(), /offline/);
   assert.equal((await run({ dryRun: true })).state, 'pending');
+  for (const until of ['build', 'prepare']) await assert.rejects(run({ until }), /pending deployment/);
   projects.getStack = observe;
   projects.deployReviewedRelease = activate;
   const newest = await add('three');

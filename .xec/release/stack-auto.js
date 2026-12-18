@@ -90,7 +90,8 @@ export async function updateBranch(policy, services, options = {}) {
   const { profile, builder, directory, destination } = policy;
   const { project, stack, nodeId } = profile;
   const { projects, pipelines, files } = services;
-  const { dryRun, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
+  const { dryRun, until, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
+  if (until !== undefined && !['build', 'prepare'].includes(until)) throw Error('Expected build or prepare');
   const scope = { project, stack };
   const id = hash([project, stack, nodeId]), pin = hash(policy);
   const active = join(directory, id + '.json');
@@ -117,6 +118,7 @@ export async function updateBranch(policy, services, options = {}) {
   const execute = async () => {
     const previous = await read(active);
     if (previous?.state === 'deploying') {
+      if (until) throw Error('A pending deployment requires the ordinary update to reconcile it');
       const response = await resume(previous);
       if (dryRun || response?.commit === await head()) return response;
     }
@@ -149,15 +151,16 @@ export async function updateBranch(policy, services, options = {}) {
         state: state.target ? 'prepared' : state.issued ? 'issued' : state.runId ? 'building' : 'build-required' };
       let next, intent, moved = false;
       const stale = async () => (moved ||= await head() !== commit);
-      const pipeline = Pipeline.create('stack-update')
-        .step('issue', { run: async () => {
-          if (state.issued || state.target) return;
-          const issued = await issue(profile, builder, pipelines, state, save, progress);
-          if (issued.commit !== commit || issued.sdk !== builder.sdk || issued.role !== 'candidate')
-            throw Error('Issuer returned an unexpected source');
-          await save({ issued });
-        } })
-        .step('deliver', { dependsOn: ['issue'], run: async () => {
+      const pipeline = Pipeline.create('stack-update');
+      const started = new Map();
+      pipeline.step('issue', { run: async () => {
+        const issued = state.issued ?? await issue(profile, builder, pipelines, state, save, progress);
+        if (issued.commit !== commit || issued.sdk !== builder.sdk || issued.role !== 'candidate')
+          throw Error('Issuer returned an unexpected source');
+        if (!state.issued) await save({ issued });
+      } });
+      if (until !== 'build') {
+        pipeline.step('deliver', { dependsOn: ['issue'], run: async () => {
           if (await stale()) return;
           if (!state.target) {
             const publication = await stage(profile, state.issued, destination, {
@@ -169,15 +172,23 @@ export async function updateBranch(policy, services, options = {}) {
           if (next.digest !== state.target.prepared || next.release !== state.issued.release ||
               next.commit !== commit || next.manifestSha256 !== state.issued.manifestSha256 ||
               next.declarationsSha256 !== state.issued.declarationsSha256) throw Error('Recipient differs from issuer');
-        } })
-        .step('admit', { dependsOn: ['deliver'], run: async () => {
+        } });
+      }
+      if (!until) {
+        pipeline.step('admit', { dependsOn: ['deliver'], run: async () => {
           if (await stale()) return;
           requireServing(await projects.getStack(scope), incumbent, profile);
           const recovery = policy.recoveries?.[commit];
           intent = await reviewSwitch(projects, profile, incumbent, next, recovery, pipelines);
         } });
+      }
       const built = await pipeline.run({ commit }, { signal, onEvent(event) {
-        if (event.type === 'step-start') progress({ phase: event.step, commit });
+        if (event.type === 'step-start') {
+          started.set(event.step, performance.now());
+          progress({ phase: event.step, commit });
+        }
+        if (event.type === 'step-complete') progress({ phase: 'step-complete', commit, step: event.step,
+          success: event.result.success, durationMs: Math.round(performance.now() - started.get(event.step)) });
       } });
       signal?.throwIfAborted();
       if (!built.success) {
@@ -185,6 +196,14 @@ export async function updateBranch(policy, services, options = {}) {
         throw Error('Stack update stopped before activation: ' + built.steps.filter(step => step.error).map(s => s.error).join('\n'));
       }
       if (await stale()) continue;
+      // A checkpoint holds evidence, never switch authority. The normal command
+      // reopens both preparations and obtains a fresh, two-way review.
+      if (until) {
+        const { release, manifestSha256 } = state.issued;
+        return { ...scope, nodeId, commit, release, manifestSha256, serving: incumbent.commit,
+          ...(state.runId && { runId: state.runId }),
+          ...(until === 'build' ? { state: 'issued' } : { state: 'prepared', prepared: next.digest }) };
+      }
       if (!intent) throw Error('Missing release deployment admission');
       const entry = { state: 'deploying', pin, commit, intent };
       await saveEvidence(active, entry);
@@ -209,8 +228,8 @@ export async function stackAuto(file, values) {
       try {
         const projects = await client.service('OmnitronProject');
         const pipelines = await client.service('OmnitronPipelines');
-        const files = await client.service('OmnitronFiles');
-        const response = await updateBranch(policy, { projects, pipelines, files }, { dryRun: values.dryRun, progress });
+        const files = values.until === 'build' || values.dryRun ? undefined : await client.service('OmnitronFiles');
+        const response = await updateBranch(policy, { projects, pipelines, files }, { dryRun: values.dryRun, until: values.until, progress });
         console.log(JSON.stringify(response));
         last = response.commit;
         failures = 0;

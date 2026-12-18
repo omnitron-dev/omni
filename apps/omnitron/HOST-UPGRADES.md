@@ -94,8 +94,19 @@ tag, push, scheduler or application test run is created by the command itself.
 
 ```sh
 pnpm exec xec update stack-auto /private/operator/policy.json --dry-run
+pnpm exec xec update stack-auto /private/operator/policy.json --until build
+pnpm exec xec update stack-auto /private/operator/policy.json --until prepare
 pnpm exec xec update stack-auto /private/operator/policy.json
 ```
+
+The two `--until` commands are optional. Use `--until build` to stop at the
+Linux issuer checkpoint before copying anything to the recipient. For a short
+release window, run `--watch --until prepare` in advance. This stages each new
+tip through Files and checks the recipient without requesting a switch. Both
+modes refuse to resume an outstanding deployment. The ordinary command uses
+the same checkpoints, rechecks the serving and staged releases and asks for
+fresh admission before activation. A different policy or commit gets its own
+build. Step completion events report elapsed milliseconds on standard error.
 
 Keep the policy and issuer definition in owner-only files outside the project.
 Set `schema` to 1. Embed the registered profile above as `profile`, specify the

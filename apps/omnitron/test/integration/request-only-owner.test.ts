@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createServer } from 'node:net';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { afterAll, expect, it, vi } from 'vitest';
@@ -14,6 +15,8 @@ import type { InstalledReleaseReceipt } from '../../src/release/installed-origin
 import { targetRuntime } from '../../src/release/target-runtime.js';
 import { CLOSURE_FILE } from '../../src/release/application-closure.js';
 import { linkFixtureDependencies } from '../helpers/installed-dependencies.js';
+import { installedEntryRevision } from '../../src/orchestrator/installed-execution.js';
+import { startInitialListeners, verifyInitialListeners, type InitialListeners } from '../../src/orchestrator/initial-handoff.js';
 
 const root = await vi.hoisted(async () => {
   const io = await import('node:fs/promises');
@@ -69,6 +72,7 @@ async function fixture(passive: boolean, base: number, offset: number) {
   const id = passive ? 'requests' : 'live';
   const directory = path.join(root, id);
   await fs.mkdir(directory);
+  if (passive) await fs.cp(sdk, path.join(directory, 'node_modules/@omnitron-dev/omnitron'), { recursive: true });
   await fs.writeFile(path.join(directory, 'package.json'), '{"type":"module"}');
   const record = `import { appendFileSync } from 'node:fs';
     const record = action => appendFileSync(${JSON.stringify(events)}, '${id} ' + action + ' ' + process.pid + '\\n');`;
@@ -145,8 +149,66 @@ it('serves a second installed HTTP listener through startApp without starting a 
     expect(first.status, first.lastExit?.message).toBe('online');
     const serving = await probe(base);
     expect(serving).toMatchObject({ challenge: 'challenge', manifestSha256: a.consumer.manifestSha256, ready: ['catalog.read'] });
-    const next = await owner.startApp(b.entry, config);
-    expect(next.status, next.lastExit?.message).toBe('online');
+    const runtime = { root: installation, executable: process.execPath, commit: 'a'.repeat(40),
+      target: await targetRuntime(), execution: { mode: 'resident' as const, protocol: 1 as const,
+        ownerId: randomUUID(), pid: process.pid, epoch: 1, lifetime: 'isolated' } };
+    const execution = Object.assign(owner, {
+      getExecutionOwnerPid: () => process.pid, getExecutionOwnerRuntime: async () => runtime,
+    });
+    const host = { execution, store: db, cwd: root, config };
+    const adapter = path.join(b.entry.cwd, 'node_modules/@omnitron-dev/omnitron/dist/orchestrator/bootstrap-process.js');
+    const input: InitialListeners = {
+      source: await owner.inspectStackExecution({ project: 'sample', stack: 'deployed' }),
+      stack: 'production', owner: runtime, sourceManifest: a.consumer.manifestSha256, operationId: randomUUID(),
+      expiresAt: Date.now() + 60000, apps: [{
+        entry: b.entry, requestOnly: { portOffset: second - base, processes: [{ name: 'http', module: './http.js',
+          instances: 1, provides: [], tasks: [{ label: 'refresh', order: 'scheduler' }] }] },
+        adapterSha256: createHash('sha256').update(await fs.readFile(adapter)).digest('hex'),
+        operations: { http: ['catalog.read'] },
+        installed: { entrySha256: installedEntryRevision(b.entry, config, root), treeSha256: b.receipt.treeSha256,
+          releaseId: b.consumer.releaseId, manifestSha256: b.consumer.manifestSha256,
+          artifactSha256: b.receipt.origin.artifactSha256, consumer: b.consumer },
+      }],
+    };
+    const launch = owner.startApp.bind(owner);
+    const start = vi.spyOn(owner, 'startApp');
+    const unknown = structuredClone(input);
+    delete unknown.owner.execution!.lifetime;
+    await expect(startInitialListeners(unknown, host)).rejects.toThrow('native initial listener owner proof');
+    const other = structuredClone(input);
+    other.owner.execution!.lifetime = 'reused-pid';
+    await expect(startInitialListeners(other, host)).rejects.toThrow(/owner/i);
+    expect(start).not.toHaveBeenCalled();
+
+    // Absence after an uncertain submission is not proof that a fork never ran.
+    const uncertain = new DaemonStateStore(logger, path.join(root, 'uncertain.db'));
+    try {
+      start.mockRejectedValueOnce(Error('submission timed out'));
+      const isolated = { ...host, store: uncertain };
+      await expect(startInitialListeners(input, isolated)).rejects.toThrow('submission timed out');
+      await expect(startInitialListeners(input, isolated)).rejects.toThrow('refusing replay');
+      expect(start).toHaveBeenCalledTimes(1);
+    } finally { await uncertain.dispose(); }
+    start.mockClear().mockImplementationOnce(async (...args) => {
+      const next = await launch(...args);
+      expect(next.status, next.lastExit?.message).toBe('online');
+      throw Error('lost after fork');
+    });
+    const wrong = structuredClone(input);
+    wrong.apps[0]!.adapterSha256 = '0'.repeat(64);
+    await expect(startInitialListeners(wrong, host)).rejects.toThrow('SDK adapter');
+    expect(start).not.toHaveBeenCalled();
+    await expect(startInitialListeners(input, host)).rejects.toThrow('lost after fork');
+    await expect(startInitialListeners({ ...input, operationId: randomUUID() }, host)).rejects.toThrow('Conflicting');
+    const receipt = await startInitialListeners(input, host);
+    expect(receipt.listeners).toHaveLength(1);
+    expect(await startInitialListeners(input, host)).toEqual(receipt);
+    await verifyInitialListeners(input, host, receipt);
+    expect(start).toHaveBeenCalledTimes(1);
+    const changed = structuredClone(receipt);
+    changed.listeners[0]!.pid += 1;
+    await expect(verifyInitialListeners(input, host, changed)).rejects.toThrow('receipt');
+    expect(start).toHaveBeenCalledTimes(1);
     expect(await probe(second)).toMatchObject({ challenge: 'challenge', manifestSha256: b.consumer.manifestSha256,
       ready: ['catalog.read'] });
     expect(await probe(base)).toEqual(serving);

@@ -237,7 +237,7 @@ export interface IStackConfig {
   /** Generated node allocation binding. Never inferred from a project basename. */
   managedOrigin?: { project: string; stack: string };
   /** Recipient-local, verified installations. Never supplied by a handoff RPC. */
-  installedHandoff?: import('../project/managed-handoff.js').ManagedHandoff;
+  installedHandoff?: import('./managed-handoff.js').ManagedHandoff;
   /** Who provisions infrastructure and owns its migrations. Non-owning stacks use explicit app connection settings. */
   infrastructureOwnership?: 'stack' | 'controller' | 'external';
   /** Stack deployment type */

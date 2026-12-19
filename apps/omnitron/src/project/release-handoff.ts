@@ -5,14 +5,14 @@ import type { ExistingInfrastructureReview, ReleaseOverlap, ReleasePreservation,
 import { oppositeInstalledStack, stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { topologyRevision } from './topology-plan.js';
 
-interface Source { release: string; manifestSha256: string; prepared: string }
+import type { HandoffSource } from '../config/managed-handoff.js';
 
 /** Only public immutable identities cross the mesh. The receiver supplies
  * all local file, process, probe and drain capabilities. */
 export interface HandoffRequest extends StackExecutionScope {
   nodeId: string;
-  source: Source;
-  target: Source;
+  source: HandoffSource;
+  target: HandoffSource;
   route: string;
   membership: string;
   definition: string;

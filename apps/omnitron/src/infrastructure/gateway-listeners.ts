@@ -7,13 +7,8 @@ import { ExecutionEngine } from '@xec-sh/core';
 import { withControlDeadline } from '../daemon/private-control-client.js';
 import type { AppExecutionView } from '../orchestrator/execution-contract.js';
 
-/** Reviewed by the receiver together with both manifests and the standby topology. */
-export interface GatewaySocketBinding {
-  container: string;
-  volume: string;
-  offset: number;
-  ports: Record<string, number>;
-}
+import type { GatewaySocketBinding } from '../config/managed-handoff.js';
+export type { GatewaySocketBinding } from '../config/managed-handoff.js';
 
 const proxy = '/usr/lib/systemd/systemd-socket-proxyd';
 const safe = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;

@@ -1,10 +1,8 @@
 import type { IProcessEntry } from '../config/types.js';
 import type { InstalledAppBinding } from '../shared/dto/stack-execution.js';
 
-export interface StandbyTask {
-  label: string;
-  order: 'service' | 'scheduler';
-}
+import type { StandbyProcess, StandbyTask } from '../config/managed-handoff.js';
+export type { StandbyTask } from '../config/managed-handoff.js';
 
 export function reviewedTasks(tasks: readonly StandbyTask[]): Map<string, StandbyTask['order']> {
   if (!Array.isArray(tasks) || tasks.length > 128) throw Error('Invalid standby task inventory');
@@ -29,14 +27,7 @@ export interface StandbyPermit {
   installed: InstalledAppBinding;
   expiresAt: number;
   portOffset: number;
-  processes: Array<{
-    name: string;
-    module: string;
-    instances: number;
-    provides: string[];
-    sideEffects: 'none' | 'deferred';
-    tasks: StandbyTask[];
-  }>;
+  processes: StandbyProcess[];
 }
 
 export function standbyScope(name: string): boolean {

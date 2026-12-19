@@ -1,12 +1,10 @@
 import { defineSystem } from '../config/define-system.js';
 import type { IAppDefinition, IProcessEntry } from '../config/types.js';
 import type { InstalledRuntimeContext, RuntimeStandby } from '../runtime/context.js';
-import { listenerPorts, reviewedTasks, requestOnlyTopology, type StandbyPermit } from './standby-topology.js';
+import { listenerPorts, reviewedTasks, requestOnlyTopology } from './standby-topology.js';
 
-export interface RequestOnlySpec {
-  portOffset: number;
-  processes: Omit<StandbyPermit['processes'][number], 'sideEffects'>[];
-}
+import type { RequestOnlySpec } from '../config/managed-handoff.js';
+export type { RequestOnlySpec } from '../config/managed-handoff.js';
 
 export interface RequestOnlyDefinition extends IAppDefinition {
   readonly requestOnly: RequestOnlySpec & { protocol: 1 };

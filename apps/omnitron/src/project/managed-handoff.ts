@@ -2,9 +2,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import type { IEcosystemConfig } from '../config/types.js';
 import { assertExecutionCapabilities, STANDBY_OWNER_CAPABILITIES } from '../daemon/execution-capabilities.js';
-import { checkListenerOperations, GatewayHandoff, type GatewayGeneration, type GatewayWitness } from '../infrastructure/gateway-handoff.js';
+import { checkListenerOperations, GatewayHandoff, type GatewayWitness } from '../infrastructure/gateway-handoff.js';
 import { gatewayProbe } from '../infrastructure/gateway-probe.js';
-import { drainGatewaySockets, verifySelectedSockets, type GatewaySocketBinding } from '../infrastructure/gateway-listeners.js';
+import { drainGatewaySockets, verifySelectedSockets } from '../infrastructure/gateway-listeners.js';
 import { inventory, verifySourcePorts, type InstalledHandoffHost } from '../infrastructure/installed-handoff.js';
 import { artifactDirOnNode } from '../services/remote-deployer.service.js';
 import { GATEWAY_STATIC_ROOT } from '../services/static-carry-forward.js';
@@ -12,25 +12,8 @@ import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 import { nativeReleaseHandoff, type NativeHandoffApp, type NativeHandoffPair } from './native-release-handoff.js';
 import { handoffRequestFingerprint, type HandoffRequest, type HandoffTicket } from './release-handoff.js';
 import { topologyRevision } from './topology-plan.js';
-
-type Slot = GatewayGeneration['slot'];
-type Installation = Omit<NativeHandoffApp, 'entry'> & {
-  name: string;
-  directory: string;
-  file: string;
-  requestOnly?: {
-    directory: string;
-    file: string;
-    adapterSha256: string;
-    profile: import('../orchestrator/request-only.js').RequestOnlySpec;
-  };
-};
-interface SlotReview {
-  identity: HandoffRequest['source'];
-  build: string;
-  tree: string;
-  apps: readonly Installation[];
-}
+import type { ManagedHandoff, Slot, SlotReview } from '../config/managed-handoff.js';
+export type { ManagedHandoff } from '../config/managed-handoff.js';
 
 export interface SealedMember {
   app: string;
@@ -51,25 +34,6 @@ export function managedInstallationDigest(review: SlotReview) {
   return installationDigest(review.identity, review.apps.map(({ name: app, directory, requestOnly }) => ({
     app, directory, ...(requestOnly && { requestDirectory: requestOnly.directory }),
   })));
-}
-
-/** Local to the generated application allocation. The source and destination
- * are independent installations, never an override of the selected executable.
- * No environment, credentials or launch arguments in either review. */
-export interface ManagedHandoff {
-  protocol: 1;
-  nodeId: string;
-  owner: string;
-  inventory: string;
-  sockets: GatewaySocketBinding;
-  slots: Record<Slot, SlotReview>;
-  /** One locally admitted first entry only. No remote launch parameters. */
-  initial?: {
-    operationId: string;
-    expiresAt: number;
-    route: string;
-    source: import('../shared/dto/stack-execution.js').StackExecutionPlan;
-  };
 }
 
 type LocalHost = Pick<InstalledHandoffHost, 'config' | 'execution' | 'cwd' | 'store' | 'admit'>;

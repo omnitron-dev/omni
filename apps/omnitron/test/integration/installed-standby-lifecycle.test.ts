@@ -14,6 +14,7 @@ import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js
 import { installedEntryRevision } from '../../src/orchestrator/installed-execution.js';
 import type { StandbyPermit } from '../../src/orchestrator/standby-topology.js';
 import { GatewayHandoff, type GatewayWitness, type InstalledGatewayTransfer } from '../../src/infrastructure/gateway-handoff.js';
+import { gatewayProbe } from '../../src/infrastructure/gateway-probe.js';
 import { releaseTreeDigest, RELEASE_RECEIPT } from '../../src/release/runtime-provenance.js';
 import type { InstalledReleaseReceipt } from '../../src/release/installed-origin.js';
 import { targetRuntime } from '../../src/release/target-runtime.js';
@@ -215,15 +216,10 @@ it('moves the sole worker A → B → fresh A → fresh B, including a lost ackn
     const original = await gateway.adopt(a, witness);
     const pidB = owner.getApp(staged.name)?.processes?.find(p => p.name === 'http')?.pid;
     if (!pidB) throw Error('Missing candidate HTTP process');
+    const listeners = [{ app: staged.name, process: 'http', pid: pidB, operations: ['catalog.read'] }];
     const transfer: InstalledGatewayTransfer = {
-      execution: owner, stop: request, candidate,
-      listeners: [{ app: staged.name, process: 'http', pid: pidB, operations: ['catalog.read'] }],
-      probe: async (_app, _process, challenge, signal) => {
-        const response = await fetch('http://127.0.0.1:' + shifted + '/readyz', {
-          headers: { 'x-request-id': challenge }, redirect: 'error', signal,
-        });
-        return response.json();
-      },
+      execution: owner, stop: request, candidate, listeners,
+      probe: gatewayProbe(owner, candidate, next.manifestSha256, listeners),
       admit: async () => { expect(owner.getApp(staged.name)?.generation).toBe(staged.generation); },
       drain: async () => {
         expect(await fs.readFile(path.join(current, 'index.html'), 'utf8')).toBe('b');
@@ -301,12 +297,11 @@ it('moves the sole worker A → B → fresh A → fresh B, including a lost ackn
       const freshRoute = { ...template, listeners: { api: fresh.generation } };
       const http = owner.getApp(fresh.name)?.processes?.find(p => p.name === 'http')?.pid;
       if (!http) throw Error('Missing return listener');
+      const freshListeners = [{ app: fresh.name, process: 'http', pid: http, operations: ['catalog.read'] }];
       const work: InstalledGatewayTransfer = {
         execution: owner, stop: { operationId: randomUUID(), plan: serving }, candidate: freshPlan,
-        listeners: [{ app: fresh.name, process: 'http', pid: http, operations: ['catalog.read'] }],
-        probe: async (_app, _process, challenge, signal) => (await fetch('http://127.0.0.1:' + port + '/readyz', {
-          headers: { 'x-request-id': challenge }, redirect: 'error', signal,
-        })).json(),
+        listeners: freshListeners,
+        probe: gatewayProbe(owner, freshPlan, target.manifestSha256, freshListeners),
         admit: async () => { expect(owner.getApp(fresh.name)?.generation).toBe(fresh.generation); },
         drain: async () => {
           await Promise.all([health(base), health(shifted)]);

@@ -18,6 +18,7 @@ import { handoffDeployment, InstalledReleaseHandoff, type HandoffRequest } from 
 import type { InstalledReleaseReceipt } from '../../src/release/installed-origin.js';
 import { RELEASE_RECEIPT, releaseTreeDigest } from '../../src/release/runtime-provenance.js';
 import { targetRuntime } from '../../src/release/target-runtime.js';
+import { GATEWAY_STATIC_ROOT } from '../../src/services/static-carry-forward.js';
 import type { StackExecutionPlan } from '../../src/shared/dto/stack-execution.js';
 
 const scope = { project: 'sample', stack: 'public' };
@@ -149,18 +150,22 @@ async function fixture() {
   return { root, host, admissions, retired, request, pids, current, handles };
 }
 
-it('rejects an unrelated ticket and reopens the exact admission after a lost acknowledgement', async () => {
+it('reopens only the admitted handoff after losing the reply, even when the promoted service is degraded', async () => {
   const { host, root, admissions, request, retired } = await fixture();
   const input = await request();
   const { id, inventory } = await inspectInstalledHandoff(scope, host);
   const pair: HandoffRequest = {
     ...scope, nodeId: 'host', definition: '1'.repeat(64), route: id, membership: inventory,
+    statics: { source: input.source.tree, target: input.target.tree },
     source: { release: 'release-a', manifestSha256: input.source.manifestSha256, prepared: '2'.repeat(64) },
     target: { release: 'release-b', manifestSha256: input.target.manifestSha256, prepared: '3'.repeat(64) },
     retention: { mode: 'applications-only', continuity: 'interrupted', sourcePlacement: '4'.repeat(64),
       owner: input.source.owner, inventory: input.source.inventory, infrastructure: '5'.repeat(64),
       forward: '6'.repeat(64), rollback: '7'.repeat(64) },
   };
+  expect(() => new InstalledReleaseHandoff({
+    ...pair, statics: { source: input.source.tree, target: '1'.repeat(64) },
+  }, input, host)).toThrow(/prepared handoff/);
   const receiver = new InstalledReleaseHandoff(pair, input, host);
   const ticket = await receiver.review(pair);
   expect(await receiver.review(pair)).toEqual(ticket);
@@ -175,18 +180,24 @@ it('rejects an unrelated ticket and reopens the exact admission after a lost ack
     throw Error('lost acknowledgement');
   });
   await expect(receiver.execute(run)).rejects.toThrow('lost acknowledgement');
+  const probe = host.probe!;
+  const degraded = vi.fn(async () => { throw Error('Business operation unavailable after promotion'); });
+  host.probe = degraded;
   host.gateway = new GatewayHandoff(root, scope);
   const reopened = new InstalledReleaseHandoff(pair, input, host);
   const result = await reopened.execute(run);
   expect(result.operationId).toBe(ticket.operationId);
   expect(result.to).toBe((await host.gateway.selected()).id);
   expect(await reopened.execute(run)).toEqual(result);
+  expect(degraded).not.toHaveBeenCalled();
   expect(admissions).toHaveLength(2);
   expect(retired.size).toBe(1);
+  host.probe = probe;
   const live = await inspectInstalledHandoff(scope, host);
   const back = await request();
   const reverse: HandoffRequest = {
     ...pair, route: live.id, membership: live.inventory, source: pair.target, target: pair.source,
+    statics: { source: back.source.tree, target: back.target.tree },
     retention: { ...pair.retention, forward: pair.retention.rollback, rollback: pair.retention.forward },
   };
   const returning = new InstalledReleaseHandoff(reverse, back, host);
@@ -272,12 +283,16 @@ it('rejects wildcard listeners, colliding offsets and swapped application roles 
   const input = await request();
   const { gatewayRoot: _, ...native } = host;
   await expect(reviewInstalledHandoff(input, native)).rejects.toThrow('requires reviewed socket bindings');
+  const sockets = { container: '4'.repeat(64), volume: 'slots', offset: input.offset, ports: { web: 3011, assets: 3010 } };
+  await expect(reviewInstalledHandoff({ ...input, sockets }, native)).rejects.toThrow('Gateway root differs');
+  await expect(reviewInstalledHandoff({ ...input, sockets }, {
+    ...native, gateway: new GatewayHandoff(GATEWAY_STATIC_ROOT, scope),
+  })).rejects.toThrow('cannot substitute');
   const web = handles.get('sample/deployed/web')!.topologyProcesses![0]!.transports!.http!;
   web.host = '0.0.0.0';
   await expect(inspectInstalledHandoff(scope, host)).rejects.toThrow('listener');
   web.host = '127.0.0.1';
   await expect(reviewInstalledHandoff({ ...input, offset: 1 }, host)).rejects.toThrow('Overlapping');
-  const sockets = { container: '4'.repeat(64), volume: 'slots', offset: input.offset, ports: { web: 3011, assets: 3010 } };
   await expect(reviewInstalledHandoff({ ...input, sockets }, host)).rejects.toThrow('Gateway role');
   expect(admissions).toHaveLength(0);
 });

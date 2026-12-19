@@ -14,6 +14,7 @@ import { oppositeInstalledStack, stackExecutionKey, type InstalledAppBinding,
   type StackExecutionPlan, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import type { GatewayGeneration, GatewayHandoff, GatewayWitness, InstalledGatewayTransfer } from './gateway-handoff.js';
 import { verifyGatewayPorts, type GatewaySocketBinding } from './gateway-listeners.js';
+import { gatewayProbe } from './gateway-probe.js';
 
 /** Resolved on the recipient from verified installations and the process
  * review. Never accept entries, environment or operation lists from the wire. */
@@ -43,7 +44,8 @@ export interface InstalledHandoffHost {
   cwd: string;
   store: Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>;
   witness: GatewayWitness;
-  probe: InstalledGatewayTransfer['probe'];
+  /** Isolated gateway fixtures only. The native selector always probes its own listeners. */
+  probe?: InstalledGatewayTransfer['probe'];
   drain: InstalledGatewayTransfer['drain'];
   /** Revalidate the receiver's authenticated owner, inventory and placement. */
   admit: InstalledGatewayTransfer['admit'];
@@ -78,8 +80,12 @@ const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,126}$/;
 function validate(input: InstalledHandoffInput, host: InstalledHandoffHost) {
   const { source, target, offset, apps, sockets } = input;
   stackExecutionKey(input);
-  if (!sockets && resolve(host.gatewayRoot ?? GATEWAY_STATIC_ROOT) === GATEWAY_STATIC_ROOT)
+  const root = resolve(host.gatewayRoot ?? GATEWAY_STATIC_ROOT);
+  if (!sockets && root === GATEWAY_STATIC_ROOT)
     throw Error('Native installed handoff requires reviewed socket bindings');
+  host.gateway.assertRoot(root);
+  if (root === GATEWAY_STATIC_ROOT && host.probe !== undefined)
+    throw Error('Native installed handoff cannot substitute its readiness probe');
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(input.operationId) || !Number.isSafeInteger(input.expiresAt) ||
       !isAbsolute(host.cwd) || !Number.isSafeInteger(offset) || offset < 1 || offset > 65534 ||
       !Array.isArray(apps) || !apps.length || apps.length > 128 ||
@@ -91,6 +97,7 @@ function validate(input: InstalledHandoffInput, host: InstalledHandoffHost) {
         !isDeepStrictEqual(Object.keys(sockets.ports).sort(), Object.keys(source.listeners).sort()))))
     throw Error('Invalid installed handoff scope or gateway pair');
   assertExecutionCapabilities(host.execution.getExecutionCapabilities(), STANDBY_OWNER_CAPABILITIES, 'Installed handoff');
+  return root === GATEWAY_STATIC_ROOT ? undefined : host.probe;
 }
 
 async function verifyStatic(root: string, generation: InstalledHandoffInput['target']) {
@@ -342,7 +349,7 @@ export async function applyInstalledHandoff(input: InstalledHandoffInput, host: 
   review: InstalledHandoffReview): Promise<InstalledHandoffReceipt> {
   input = structuredClone(input);
   review = structuredClone(review);
-  validate(input, host);
+  const fixtureProbe = validate(input, host);
   if (!hash.test(review.from) || !hash.test(review.digest)) throw Error('Invalid installed handoff review');
   const key = 'installed-handoff:' + stackExecutionKey(input) + ':' + review.from;
   const request = topologyRevision({ input, review, bindings: input.apps.map(({ entry }) =>
@@ -370,7 +377,8 @@ export async function applyInstalledHandoff(input: InstalledHandoffInput, host: 
   };
   const selected = await host.gateway.switch(review.from, route(input, review.plan, candidate), host.witness, {
     execution: host.execution, stop: { operationId, plan: review.plan }, candidate, listeners,
-    probe: host.probe, admit, drain: host.drain, ...(input.sockets && { sockets: input.sockets }),
+    probe: fixtureProbe ?? gatewayProbe(host.execution, candidate, input.target.manifestSha256, listeners),
+    admit, drain: host.drain, ...(input.sockets && { sockets: input.sockets }),
   });
   const { plan, destination, selected: current } = await live(input, host);
   const revision = candidate.revision + (candidate.phase === 'standby' ? 1 : 0);

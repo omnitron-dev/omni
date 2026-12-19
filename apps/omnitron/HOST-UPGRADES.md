@@ -129,14 +129,33 @@ The stopped slot remains fenced while its new listeners report `standby`.
 After all former PIDs exit, one SQLite transaction rotates both ownership
 records. Only then can the new workers receive their grants.
 
+The recipient probes `GET /readyz` on each reviewed loopback HTTP listener.
+Each response must be a fresh HTTP 200 JSON object containing the request's
+`x-request-id` as `challenge`, the child `pid`, the consumer's `manifestSha256`
+and an ordered `ready` list of verified operations. Applications must check
+these operations without running background work or submitting transactions.
+The probe rejects redirects, changed bindings and responses larger than 32 KiB.
+
+Both directions inspect the mounted portal and the same retained resources.
+The recipient verifies each release's own static tree before issuing a ticket.
+The ticket binds the serving route separately, so a fresh generation on the
+return path can still prove the same pair of releases. Standalone preservation
+continues to require its original route-specific digest.
+
 Before dispatch the gateway can restore the serving route on its own.
-After a lost reply, rejoin the exact transfer. The admission deadline still
-applies to new transfers. A changed worker identity or partially failed
+After a lost reply, rejoin the exact transfer. A still-running predecessor
+requires a fresh readiness check before retirement. Once ownership has
+transferred, recovery verifies the stopped and running plans and the selected
+processes even if the new service has degraded. This allows the controller
+to evaluate a return using fresh observations of the confirmed launch.
+The admission deadline still applies to new transfers.
+A changed worker identity or partially failed
 activation requires reconciliation. A direct route change or a process
 restart cannot reassign the work. The owner contract alone does not grant
 a seamless deployment. The controller still needs a receiver review for
-both directions and a compatible installed bootstrap. The application-only
-deployment controller currently refuses overlap.
+both directions and a compatible installed bootstrap. A recipient without
+a native installation adapter refuses overlap. A retained assignment still
+governs stop requests after a backend restart.
 
 Both transition modes persist the reviewed pair before submission. Resume
 with the same mode. After confirmation Xec requires three matching healthy

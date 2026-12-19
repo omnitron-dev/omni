@@ -346,9 +346,18 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
       const hostServices = await inspectPreservedHosts(declared, data.overrides);
       const scope = { project: data.project!, stack: data.stack! };
       const native = await reviewExistingContainers([...definition.containers], undefined, scope);
+      const route = staticBinding?.route;
+      const tree = data.staticDigests?.['gateway'];
+      // Preserve the ordinary, route-bound admission unchanged. Only an
+      // observation may additionally identify the immutable shared resources.
+      const gateway = reviewOnly && native.digest && route && tree ? {
+        route, tree, retained: stackDefinitionFingerprint(['omnitron/retained-gateway/v1',
+          scope, native.digest, data.configFiles ?? {}, hostServices]),
+      } : undefined;
       const preservation = { ...native, ...(hostServices.length && { hostServices }),
+        ...(gateway && { gateway }),
         digest: native.digest && stackDefinitionFingerprint([native.digest, data.configFiles ?? {},
-          data.staticDigests ?? {}, ...(staticBinding?.route ? [staticBinding.route] : []), ...(hostServices.length ? [hostServices] : [])]) };
+          data.staticDigests ?? {}, ...(route ? [route] : []), ...(hostServices.length ? [hostServices] : [])]) };
       if (!reviewOnly) {
         if (!preservation.digest || preservation.digest !== data.review) throw Error('Native infrastructure changed since review');
         if (!this.hostedStacks) throw Error('This recipient cannot retain stack infrastructure authority');

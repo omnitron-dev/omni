@@ -178,6 +178,9 @@ export interface ExistingInfrastructureReview {
   containers: Array<{ name: string; id: string; fingerprint: string }>;
   hostServices?: Array<{ name: string; fingerprint: string }>;
   retainedIngress?: { name: string; id: string; generation: string; fingerprint: string };
+  /** A live selector is verified separately from the resources shared by both
+   * releases. The retained fingerprint never authorizes provisionStack. */
+  gateway?: { route: string; tree: string; retained: string };
 }
 
 /** A local observation can change without granting permission to launch new application bytes. */

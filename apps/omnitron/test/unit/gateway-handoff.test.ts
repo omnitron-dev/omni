@@ -52,7 +52,11 @@ function operation(state: Awaited<ReturnType<typeof fixture>>, from: GatewayGene
       apps: [{ name: 'sample/' + stack + '/api', generation: slot.listeners['api']! }] };
   };
   const plan = allocation(from, 'running'), candidate = allocation(to, initial ? 'running' : 'standby');
-  const retire = vi.fn(async () => ({ fingerprint: '1'.repeat(64), processes: 1 }));
+  let retired = false;
+  const retire = vi.fn(async () => {
+    retired = true;
+    return { fingerprint: '1'.repeat(64), processes: 1 };
+  });
   const drain = vi.fn(async () => { expect((await state.read())[0]).toBe(to.slot); });
   const transfer: InstalledGatewayTransfer = {
     stop: { plan, operationId: randomUUID() }, candidate, drain, admit: vi.fn(async () => {}),
@@ -62,7 +66,11 @@ function operation(state: Awaited<ReturnType<typeof fixture>>, from: GatewayGene
     }),
     execution: {
       retireInstalledPredecessor: retire,
-      inspectStackExecution: async ({ stack }) => stack === plan.stack ? plan : candidate,
+      async inspectStackExecution({ stack }) {
+        if (stack === plan.stack) return retired ? { ...plan, revision: plan.revision + 1, phase: 'stopped' } : plan;
+        return retired && candidate.phase === 'standby'
+          ? { ...candidate, revision: candidate.revision + 1, phase: 'running' } : candidate;
+      },
       getApp(name) {
         const first = name === plan.apps[0]!.name;
         const generation = (first ? plan : candidate).apps[0]!.generation;
@@ -197,6 +205,61 @@ it('restores service if an operation becomes unavailable while draining the prio
   expect(retire).not.toHaveBeenCalled();
 });
 
+it('requires proof of retirement before accepting the route or permitting a reverse handoff', async () => {
+  const state = await installed();
+  const { transfer, run, b, a, retire, read, gateway, witness } = state;
+  const inspect = transfer.execution.inspectStackExecution;
+  transfer.execution.inspectStackExecution = async target =>
+    target.stack === transfer.stop.plan.stack ? transfer.stop.plan : inspect(target);
+  await expect(run()).rejects.toThrow('allocation changed');
+  const selected = await gateway.selected();
+  expect((await read())[0]).toBe('b');
+  const next = fresh(a);
+  const reverse = operation(state, b, next);
+  await expect(gateway.switch(selected.id, next, witness, reverse.transfer)).rejects.toThrow('exact installed worker transfer');
+  expect(reverse.retire).not.toHaveBeenCalled();
+  transfer.execution.inspectStackExecution = inspect;
+  expect(await run()).toEqual(selected);
+  expect(retire).toHaveBeenCalledTimes(2);
+  expect(retire.mock.calls[0]).toEqual(retire.mock.calls[1]);
+});
+
+it('confirms the exact promoted listener without requiring another readiness challenge', async () => {
+  const { run, transfer, retire } = await installed();
+  const { execution, listeners, probe } = transfer;
+  const challenge = vi.fn(async (...args: Parameters<typeof probe>) => {
+    if (retire.mock.calls.length) throw Error('Unavailable after promotion');
+    return probe(...args);
+  });
+  transfer.probe = challenge;
+  const receipt = await run();
+  expect(await run()).toEqual(receipt);
+  expect(challenge).toHaveBeenCalledTimes(2);
+  transfer.listeners = [{ ...listeners[0]!, operations: ['catalog.read'] }];
+  await expect(run()).rejects.toThrow('transfer identity changed');
+  transfer.listeners = listeners;
+  const getApp = execution.getApp;
+  execution.getApp = name => {
+    const info = getApp(name);
+    if (info?.processes?.[0]) info.processes[0].pid = 3;
+    return info;
+  };
+  await expect(run()).rejects.toThrow('differs from its operation review');
+  execution.getApp = name => {
+    const info = getApp(name);
+    return info && { ...info, name: 'wrong-application' };
+  };
+  await expect(run()).rejects.toThrow('lost its confirmed gateway listeners');
+  execution.getApp = getApp;
+  const inspect = execution.inspectStackExecution;
+  execution.inspectStackExecution = async target => {
+    const plan = await inspect(target);
+    return plan.stack === transfer.candidate.stack ? { ...plan, revision: plan.revision + 1 } : plan;
+  };
+  await expect(run()).rejects.toThrow('allocation changed');
+  expect(retire).toHaveBeenCalledTimes(1);
+});
+
 it('rejects a cached readiness answer after the first probe and rechecks the child PID after a live answer', async () => {
   const { transfer, read, run, retire, drain } = await installed();
   const original = await read();
@@ -261,6 +324,13 @@ it('only rejoins the pinned owner operation after uncertain retirement and never
     .rejects.toThrow('exact installed worker transfer');
   vi.mocked(transfer.admit).mockRejectedValueOnce(Error('renewal unavailable'));
   await expect(run()).rejects.toThrow('renewal unavailable');
+  // A crash can also occur after durable dispatch intent but before the
+  // first owner call. The original generation is still running here.
+  const probe = transfer.probe;
+  transfer.probe = async () => ({ ready: [] });
+  await expect(run()).rejects.toThrow('required operations');
+  await expect(gateway.recover(witness)).rejects.toThrow('exact installed worker transfer');
+  transfer.probe = probe;
   expect((await read())[0]).toBe('b');
   expect(retire).toHaveBeenCalledTimes(1);
   const receipt = await run();

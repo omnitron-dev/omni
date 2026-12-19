@@ -7,6 +7,7 @@ import { ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { preservationDigest } from '../../src/infrastructure/existing-containers.js';
 import { localStackInventory } from '../../src/project/local-stack-inventory.js';
+import { retainedGatewayPair } from '../../src/project/release-handoff.js';
 import { assertRenewalAuthority, assertRenewalReceipt, preservedLaunchMaterial, renewalOwnerInventory, reviewRetainedPreservation, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
 import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
 import type { RuntimeRestartStack, RuntimeUpdateStack } from '../../src/shared/dto/runtime-update.js';
@@ -454,6 +455,44 @@ describe('stack preservation admission', () => {
       }
       expect(f.service.startStackOnce).toHaveBeenCalledOnce();
     } finally { await current.dispose(); }
+  });
+  it('keeps a reversible gateway pair without turning either handoff into provisioning authority', async () => {
+    const manager = new StackInfrastructureManager(logger);
+    const rpc = new InfrastructureRpcService(() => null, vi.fn(), undefined, logger, undefined, undefined, manager);
+    const routes = ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)];
+    const old = 'a'.repeat(64), next = 'b'.repeat(64);
+    let route = routes[0]!;
+    // Only the filesystem and container observations are synthetic. The
+    // preservation and transfer identities are computed by the real RPC.
+    Object.assign(rpc, {
+      checkStackConfigs: async () => new Map([['gateway', '/fixture/gateway']]),
+      checkStackStatics: async () => ({ roots: new Map([['gateway', '/fixture/current']]), route }),
+    });
+    const input = (tree: string, content = 'live') => ({
+      ...scope, infrastructure: 'preserve' as const, config: { redis: {}, gateway: { port: 8080 } },
+      configFiles: { gateway: [{ path: 'nginx.conf', content, mode: '0600' }] }, staticDigests: { gateway: tree },
+    });
+    const a = await rpc.reviewStack(input(old));
+    const forward = retainedGatewayPair(a, route, { source: old, target: next });
+    route = routes[1]!;
+    const b = await rpc.reviewStack(input(next));
+    expect(b.digest).not.toBe(a.digest);
+    const reverse = { source: next, target: old };
+    expect(retainedGatewayPair(b, route, reverse)).toBe(forward);
+    expect(() => retainedGatewayPair(a, route, reverse)).toThrow();
+    expect(() => retainedGatewayPair(b, route, { source: old, target: next })).toThrow();
+    expect(() => retainedGatewayPair({ ...b, digest: null }, route, reverse)).toThrow();
+    expect(() => retainedGatewayPair(observation(), route, reverse)).toThrow();
+    expect(retainedGatewayPair(b, route, { source: next, target: 'c'.repeat(64) })).not.toBe(forward);
+    expect(retainedGatewayPair(await rpc.reviewStack(input(next, 'changed')), route, reverse)).not.toBe(forward);
+    await expect(rpc.provisionStack({ ...input(next), review: forward })).rejects.toThrow(/changed since review/);
+    route = routes[2]!;
+    const again = await rpc.reviewStack(input(old));
+    expect(again.digest).not.toBe(a.digest);
+    expect(retainedGatewayPair(again, route, { source: old, target: next })).toBe(forward);
+    native.review.mockResolvedValue({ ...observation(), digest: 'c'.repeat(64) });
+    expect(retainedGatewayPair(await rpc.reviewStack(input(old)), route, { source: old, target: next })).not.toBe(forward);
+    expect(manager.listInstances()).toHaveLength(0);
   });
   it('reviews the complete remote declaration without creating an owner or changing recovery', async () => {
     const manager = new StackInfrastructureManager(logger);

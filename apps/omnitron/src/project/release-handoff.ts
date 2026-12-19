@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { applyInstalledHandoff, reviewInstalledHandoff, type InstalledHandoffHost, type InstalledHandoffInput,
   type InstalledHandoffReceipt, type InstalledHandoffReview } from '../infrastructure/installed-handoff.js';
-import type { ReleaseOverlap, ReleasePreservation, RemoteReleaseDeployment } from '../shared/dto/project.js';
+import type { ExistingInfrastructureReview, ReleaseOverlap, ReleasePreservation, RemoteReleaseDeployment } from '../shared/dto/project.js';
 import { oppositeInstalledStack, stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { topologyRevision } from './topology-plan.js';
 
@@ -17,6 +17,8 @@ export interface HandoffRequest extends StackExecutionScope {
   membership: string;
   definition: string;
   retention: ReleasePreservation;
+  /** Digests of the gateway trees provided by the two sealed releases. */
+  statics?: { source: string; target: string };
 }
 
 export interface HandoffTicket {
@@ -37,10 +39,25 @@ export interface HandoffExecution {
 type Deployment = RemoteReleaseDeployment & { preservation: ReleaseOverlap };
 const sha = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 const name = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(v);
+
+/** Both directions inspect the currently mounted tree. The candidate's
+ * independent installation is verified by the receiver before issuing a
+ * ticket. Bind the same unordered pair for the reverse launch, while the
+ * ticket binds direction, actual route, generations and both manifests. */
+export function retainedGatewayPair(review: ExistingInfrastructureReview, route: string,
+  statics: NonNullable<HandoffRequest['statics']>): string {
+  const gateway = review.gateway;
+  if (!sha(review.digest) || !gateway || !sha(route) || gateway.route !== route ||
+      !sha(gateway.retained) || !sha(statics.source) || !sha(statics.target) || gateway.tree !== statics.source)
+    throw Error('The current gateway and the reviewed release trees do not match');
+  return topologyRevision(['omnitron/retained-gateway-pair/v1', gateway.retained, [statics.source, statics.target].sort()]);
+}
+
 function fingerprint(request: HandoffRequest) {
   stackExecutionKey(request);
   const { source, target, retention } = request;
   if (!name(request.nodeId) || !name(source?.release) || !name(target?.release) ||
+      (request.statics !== undefined && (!sha(request.statics?.source) || !sha(request.statics?.target))) ||
       source.release === target.release || source.manifestSha256 === target.manifestSha256 || source.prepared === target.prepared ||
       retention?.mode !== 'applications-only' || retention.continuity !== 'interrupted' || retention.forward === retention.rollback ||
       ![request.definition, request.route, request.membership, source.manifestSha256, target.manifestSha256,
@@ -88,7 +105,9 @@ export class InstalledReleaseHandoff {
   constructor(private readonly pair: HandoffRequest, input: InstalledHandoffInput, private readonly host: InstalledHandoffHost) {
     this.pair = structuredClone(pair);
     this.input = structuredClone(input);
-    if (stackExecutionKey(input) !== stackExecutionKey(pair) || input.source.manifestSha256 !== pair.source.manifestSha256 ||
+    const treesMatch = pair.statics === undefined ? input.source.tree === input.target.tree :
+      pair.statics?.source === input.source.tree && pair.statics.target === input.target.tree;
+    if (!treesMatch || stackExecutionKey(input) !== stackExecutionKey(pair) || input.source.manifestSha256 !== pair.source.manifestSha256 ||
         input.target.manifestSha256 !== pair.target.manifestSha256 || input.source.owner !== pair.retention.owner ||
         input.source.inventory !== pair.retention.inventory || input.apps.some(({ installed }) =>
           (installed.consumer ?? installed).releaseId !== pair.target.release))

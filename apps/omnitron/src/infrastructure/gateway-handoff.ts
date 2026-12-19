@@ -77,37 +77,46 @@ function assignment(plan: StackExecutionPlan, sockets?: GatewaySocketBinding) {
     sockets && [sockets.container, sockets.volume, sockets.offset, Object.entries(sockets.ports).sort()]]);
 }
 
+async function verifyAllocation(owner: Execution, allocation: StackExecutionPlan) {
+  const { project, stack } = allocation;
+  if (!isDeepStrictEqual(await owner.inspectStackExecution({ project, stack }), allocation))
+    throw Error('Gateway allocation changed');
+}
+
+async function verifyListenerMembership(owner: Execution, candidate: StackExecutionPlan, manifest: string,
+  listeners: readonly ListenerReview[]) {
+  if (!Array.isArray(listeners) || !listeners.length || listeners.length > 128 ||
+      new Set(listeners.map(listener => listener.pid)).size !== listeners.length)
+    throw Error('Missing gateway operation review');
+  await owner.refreshObservation?.();
+  const remaining = new Set(listeners);
+  for (const app of candidate.apps) {
+    const info = owner.getApp(app.name);
+    const servers = info?.processes?.filter(p => p.type === 'server');
+    if (!info || info.name !== app.name || info.generation !== app.generation || info.status !== 'online' ||
+        info.release?.state !== 'confirmed' || info.release.launchId !== app.generation ||
+        (info.release.consumer ?? info.release).manifestSha256 !== manifest || !servers?.length)
+      throw Error('Candidate lost its confirmed gateway listeners');
+    for (const child of servers) {
+      const reviewed = listeners.find(item => item.app === app.name && item.process === child.name);
+      if (!reviewed || !remaining.delete(reviewed) || !Number.isSafeInteger(reviewed.pid) || reviewed.pid < 1 ||
+          child.pid !== reviewed.pid || child.status !== 'online' || child.instances !== 1 || child.declaredInstances !== 1 ||
+          !Array.isArray(reviewed.operations) || !reviewed.operations.length || reviewed.operations.length > 128 ||
+          new Set(reviewed.operations).size !== reviewed.operations.length ||
+          reviewed.operations.some((op: unknown) => typeof op !== 'string' || !identifier.test(op)))
+        throw Error('Gateway listener differs from its operation review');
+    }
+  }
+  if (remaining.size) throw Error('Unexpected gateway listener in operation review');
+}
+
 /** A listening process can still be waiting for service dependencies. Require a
  * fresh answer from every reviewed child before publishing and before retiring
  * the predecessor. No cached health or response from the old PID can qualify. */
 async function checkListenerOperations(owner: Execution, candidate: StackExecutionPlan, manifest: string,
   listeners: readonly ListenerReview[], probe: ListenerProbe) {
-  if (!Array.isArray(listeners) || !listeners.length || listeners.length > 128 || typeof probe !== 'function' ||
-      new Set(listeners.map(listener => listener.pid)).size !== listeners.length)
-    throw Error('Missing gateway operation review');
-  const verify = async () => {
-    await owner.refreshObservation?.();
-    const remaining = new Set(listeners);
-    for (const app of candidate.apps) {
-      const info = owner.getApp(app.name);
-      const servers = info?.processes?.filter(p => p.type === 'server');
-      if (!info || info.generation !== app.generation || info.status !== 'online' ||
-          info.release?.state !== 'confirmed' || info.release.launchId !== app.generation ||
-          (info.release.consumer ?? info.release).manifestSha256 !== manifest || !servers?.length)
-        throw Error('Candidate lost its confirmed gateway listeners');
-      for (const child of servers) {
-        const reviewed = listeners.find(item => item.app === app.name && item.process === child.name);
-        if (!reviewed || !remaining.delete(reviewed) || !Number.isSafeInteger(reviewed.pid) || reviewed.pid < 1 ||
-            child.pid !== reviewed.pid || child.status !== 'online' || child.instances !== 1 || child.declaredInstances !== 1 ||
-            !Array.isArray(reviewed.operations) || !reviewed.operations.length || reviewed.operations.length > 128 ||
-            new Set(reviewed.operations).size !== reviewed.operations.length ||
-            reviewed.operations.some((op: unknown) => typeof op !== 'string' || !identifier.test(op)))
-          throw Error('Gateway listener differs from its operation review');
-      }
-    }
-    if (remaining.size) throw Error('Unexpected gateway listener in operation review');
-  };
-  await verify();
+  if (typeof probe !== 'function') throw Error('Missing gateway operation review');
+  await verifyListenerMembership(owner, candidate, manifest, listeners);
   const controller = new AbortController();
   try {
     await withControlDeadline(Promise.all(listeners.map(async ({ app, process, pid, operations }) => {
@@ -117,7 +126,7 @@ async function checkListenerOperations(owner: Execution, candidate: StackExecuti
         throw Error('Candidate did not confirm its required operations');
     })), 5000, 'Gateway readiness deadline expired');
   } finally { controller.abort(); }
-  await verify();
+  await verifyListenerMembership(owner, candidate, manifest, listeners);
 }
 
 function canonical(generation: GatewayGeneration): GatewayGeneration {
@@ -170,6 +179,19 @@ export class GatewayHandoff {
     this.current = gatewayStaticLinkName(project, stack);
     this.live = 'live-' + project + '-' + stack;
     this.routes = 'routes-' + project + '-' + stack;
+  }
+
+  assertRoot(root: string) {
+    if (this.root !== root) throw Error('Gateway root differs from the installed operation');
+  }
+
+  /** A partial publication or a pending journal must not look like a
+   * registration that has never used the live gateway. */
+  async hasSelectionState() {
+    return !!(await optional(() => lstat(join(this.root, this.live))) ||
+      await optional(() => lstat(join(this.root, this.routes))) ||
+      await optional(() => lstat(join(this.root, '.' + this.live + '.json'))) ||
+      await optional(() => readlink(join(this.root, this.current))) === this.live + '/portal');
   }
 
   private describe(generation: GatewayGeneration): Selection {
@@ -391,24 +413,56 @@ export class GatewayHandoff {
         await checkListenerOperations(transfer.execution, request.candidate, candidate.generation.manifestSha256,
           request.listeners, transfer.probe);
       };
+      // The durable request pins the operations challenged before retirement.
+      // A service can degrade after taking over. Prove who owns the route and
+      // workers so the controller can assess health and authorize a fresh return.
+      const confirmServing = async (selected: Selection) => {
+        if (request && transfer) {
+          const owner = transfer.execution;
+          const { candidate: promoted, stop: { plan }, listeners } = request;
+          const revision = promoted.revision + (promoted.phase === 'standby' ? 1 : 0);
+          await verifyListenerMembership(owner, promoted, selected.generation.manifestSha256, listeners);
+          await verifyAllocation(owner, { ...plan, phase: 'stopped', revision: plan.revision + 1 });
+          await verifyAllocation(owner, { ...promoted, phase: 'running', revision });
+        }
+        await witness(selected, 'serving');
+        if (request && transfer)
+          await verifyListenerMembership(transfer.execution, request.candidate, selected.generation.manifestSha256,
+            request.listeners);
+        if ((await this.selected()).id !== selected.id) throw Error('Route changed during worker transfer');
+      };
       const delegate = async () => {
         if (!transfer || !request || !work || !nextAssignment || (await this.selected()).id !== candidate.id)
           throw Error('Resume the exact installed worker transfer');
-        const receipt = await transfer.execution.retireInstalledPredecessor(request.stop, request.candidate);
+        const receipt = await transfer.execution.retireInstalledPredecessor(structuredClone(request.stop),
+          structuredClone(request.candidate));
         if (!receipt || !digest.test(receipt.fingerprint) || !Number.isSafeInteger(receipt.processes) || receipt.processes < 0)
           throw Error('Invalid owner worker confirmation');
-        await ready();
-        await witness(candidate, 'serving');
-        if ((await this.selected()).id !== candidate.id) throw Error('Route changed during worker transfer');
+        await confirmServing(candidate);
         await this.record({ from: expected, to: candidate.id, state: 'accepted', work, assignment: nextAssignment });
         return candidate;
       };
       if (prior?.state === 'delegating') {
-        if (!transfer || !work || work !== prior.work || expected !== prior.from || candidate.id !== prior.to)
+        if (!transfer || !request || !work || work !== prior.work || expected !== prior.from || candidate.id !== prior.to)
           throw Error('Resume the exact installed worker transfer');
         // On recovery an earlier dispatch may already have retired the source.
         // Refusal to renew permission cannot establish that it is still live.
         await transfer.admit();
+        const { plan } = request.stop;
+        const owner = transfer.execution;
+        const source = await owner.inspectStackExecution({ project: plan.project, stack: plan.stack });
+        if (source.phase === 'running') {
+          // The original call might never have reached the owner. Qualify
+          // this dispatch again without ever undoing an ambiguous switch.
+          if (!isDeepStrictEqual(source, plan)) throw Error('Gateway allocation changed');
+          await verifyAllocation(owner, request.candidate);
+          await ready();
+          await verifyAllocation(owner, plan);
+          await transfer.admit();
+        } else if ((source.phase !== 'stopping' && source.phase !== 'stopped') ||
+            !isDeepStrictEqual(source, { ...plan, phase: source.phase, revision: plan.revision + 1 })) {
+          throw Error('Gateway allocation changed');
+        }
         return delegate();
       }
       if (prior?.state === 'pending') {
@@ -426,10 +480,9 @@ export class GatewayHandoff {
       }
       if (prior?.from === expected && prior.to === candidate.id) {
         if (prior.state === 'returned') throw Error('This gateway generation was already rolled back');
-        if (prior.work !== work) throw Error('Gateway worker transfer identity changed');
+        if (prior.work !== work || prior.assignment !== nextAssignment) throw Error('Gateway worker transfer identity changed');
         if (current.id !== prior.to) throw Error('A different release owns the gateway');
-        await ready();
-        await witness(current, 'serving');
+        await confirmServing(current);
         return current;
       }
       // A static-only change cannot transfer duties back to a retired owner.
@@ -463,9 +516,7 @@ export class GatewayHandoff {
         const owner = transfer.execution;
         await owner.refreshObservation?.();
         for (const [allocation, generation] of [[plan, a], [replacement, b]] as const) {
-          if (!isDeepStrictEqual(await owner.inspectStackExecution({
-            project: allocation.project, stack: allocation.stack,
-          }), allocation)) throw Error('Gateway allocation changed');
+          await verifyAllocation(owner, allocation);
           for (const app of allocation.apps) {
             const currentApp = owner.getApp(app.name);
             if (!currentApp || currentApp.name !== app.name || currentApp.generation !== app.generation ||

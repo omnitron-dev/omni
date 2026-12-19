@@ -771,12 +771,12 @@ describe('prepared source of one registered remote release', () => {
     let nativeReview = 'd'.repeat(64);
     let overlap: { owner: string; inventory: string } | undefined;
     let route = '4'.repeat(64);
-    let receipt: object | undefined;
+    const handoffReceipts = new Map<string, object>();
     let attempts = 0;
     const expiresAt = Date.now() + 120_000;
     const read = vi.fn(async (method: string, body?: { operationId: string; stoppedReleaseFor?: string; keepInfrastructure?: boolean }) => {
       if (handoff && method === 'getHealth') return { apps: Object.fromEntries(inv.execution.apps.map(app =>
-        [app.name, { generation: app.generation, status: 'healthy', checks: [] }])) };
+        [app.name, { generation: app.generation, status: inv.execution.stack === 'deployed-b' ? 'unhealthy' : 'healthy', checks: [] }])) };
       if (handoff && method === 'inspectNodeHandoff') {
         if (!overlap) throw Object.assign(Error('Unknown operation'), { code: 'PEER_METHOD_NOT_FOUND' });
         return { protocol: 1, project: 'sample', stack: 'test', definition: inv.definition, membership: '6'.repeat(64),
@@ -785,20 +785,25 @@ describe('prepared source of one registered remote release', () => {
       }
       if (handoff && method === 'reviewNodeHandoff') {
         const pair = body as unknown as HandoffRequest;
+        const back = inv.execution.stack === 'deployed-b';
         return { request: topologyRevision(['omnitron/installed-handoff/request/v1', pair]),
-          operationId: 'aaabbbcc-2222-4555-8999-000000000000', digest: '2'.repeat(64),
-          previousRoute: '3'.repeat(64), nextRoute: '5'.repeat(64), expiresAt };
+          operationId: back ? 'aaabbbcc-2222-4555-8999-000000000001' : 'aaabbbcc-2222-4555-8999-000000000000',
+          digest: (back ? '8' : '2').repeat(64),
+          previousRoute: (back ? '5' : '3').repeat(64), nextRoute: (back ? '3' : '5').repeat(64), expiresAt };
       }
       if (handoff && method === 'executeNodeHandoff') {
         const { request: pair, ticket } = body as unknown as HandoffExecution;
-        if (receipt) return receipt;
+        if (handoffReceipts.has(ticket.operationId)) return handoffReceipts.get(ticket.operationId);
         attempts++;
-        inv.execution = { ...inv.execution, stack: 'deployed-b', revision: 1,
-          apps: [{ name: 'sample/deployed-b/main', generation: 'second-launch' }] };
-        route = '9'.repeat(64);
+        const back = inv.execution.stack === 'deployed-b';
+        const destination = back ? 'deployed' : 'deployed-b';
+        inv.execution = { ...inv.execution, stack: destination, revision: back ? 12 : 1,
+          apps: [{ name: 'sample/' + destination + '/main', generation: back ? 'returned-launch' : 'second-launch' }] };
+        route = (back ? 'a' : '9').repeat(64);
         observedPid++;
         launched = { ...launched!, id: pair.target.release, manifestSha256: pair.target.manifestSha256 };
-        receipt = { operationId: ticket.operationId, from: pair.route, to: route, plan: inv.execution, digest: ticket.digest };
+        handoffReceipts.set(ticket.operationId, { operationId: ticket.operationId, from: pair.route, to: route,
+          plan: inv.execution, digest: ticket.digest });
         throw Error('Lost the handoff reply');
       }
       if (method === 'reviewStack') return { protocol: 1, mode: 'preserve', scope: { project: 'sample', stack: 'test' },
@@ -1444,6 +1449,20 @@ describe('prepared source of one registered remote release', () => {
             await expect(confirm()).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed', review } });
             expect(stopCount()).toBe(0);
             expect(attempts).toBe(1);
+            expect(launches).toHaveLength(1);
+            const reverse = { ...live, release: id };
+            const back = await rpc.checkRelease(reverse);
+            const forwardProof = admitted.deployment!.preservation!;
+            expect(back, back.because).toMatchObject({ ok: true, deployment: { preservation: {
+              mode: 'overlap', forward: forwardProof.rollback, rollback: forwardProof.forward, infrastructure: forwardProof.infrastructure,
+            } } });
+            const recover = () => rpc.deployReviewedRelease({ ...reverse, review: back.deployment!.digest });
+            await expect(recover()).rejects.toThrow('Lost the handoff reply');
+            await expect(recover()).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed' },
+              selectedRelease: { id }, launchConfirmation: { apps: [{ handle: 'sample/deployed/main', generation: 'returned-launch' }] } });
+            await expect(recover()).resolves.toMatchObject({ selectedRelease: { id } });
+            expect(stopCount()).toBe(0);
+            expect(attempts).toBe(2);
             expect(launches).toHaveLength(1);
             return;
           }

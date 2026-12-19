@@ -65,7 +65,7 @@ import type { FirstWriteInspection, InspectFirstWrite, PrepareRehearsalRequest, 
 import type { InspectPhysicalRestore, PhysicalRestoreEvidence } from '../shared/dto/physical-restore.js';
 import { validateRunId } from './pipeline-admission.js';
 import type { DeploymentRecoveryInput, PlacementProvisionIntent, RecoveryReleaseStores, ReleaseTransition, RemoteReleaseDeployment } from '../shared/dto/project.js';
-import { handoffDeployment, verifyHandoffReceipt, type InstalledReleaseHandoff, type HandoffExecution,
+import { handoffDeployment, retainedGatewayPair, verifyHandoffReceipt, type InstalledReleaseHandoff, type HandoffExecution,
   type HandoffRequest, type HandoffTicket } from '../project/release-handoff.js';
 import type { InstalledHandoffReceipt } from '../infrastructure/installed-handoff.js';
 import { effectiveStopDefinition, recordInstalledSlot } from '../project/installed-slot.js';
@@ -353,7 +353,12 @@ export class FrontendNotDeliveredError extends Error {
  */
 export type AttestAccounts = 'provisioned' | 'not-declared' | 'producer-cannot';
 
-/** What `ProjectService` takes beyond its three required collaborators. */
+interface GatewayPairReview {
+  route: string;
+  serving: string;
+  statics: NonNullable<HandoffRequest['statics']>;
+}
+
 interface HandoffOperation {
   execution: HandoffExecution;
   revision: number;
@@ -361,6 +366,7 @@ interface HandoffOperation {
   receipt?: InstalledHandoffReceipt;
 }
 
+/** What `ProjectService` takes beyond its three required collaborators. */
 export interface ProjectServiceOptions {
   /** The local installer alone may resolve a pair of verified native launch inputs.
    * A remote project may only reference previously admitted immutable identities. */
@@ -555,7 +561,7 @@ export class ProjectService extends EventEmitter {
     this.nodeStackStop = new NodeStackStop(daemonStateStore, {
       execution: orchestrator,
       definition: async (scope, cached) => effectiveStopDefinition(scope, await this.stopDefinition(scope, cached),
-        this.installedHandoff ? { store: this.daemonStateStore, execution: this.orchestrator } : undefined),
+        { store: this.daemonStateStore, execution: this.orchestrator, requireRoute: !!this.installedHandoff }),
       containers: scope => inspectStackContainers(scope),
       disableResume: (scope, keep) => {
         if (keep) this.setInfrastructurePolicy(scope.project, scope.stack, null);
@@ -2225,6 +2231,7 @@ export class ProjectService extends EventEmitter {
     retained?: RuntimeRestartStack | undefined; prepare?: boolean;
     prior?: { digest: string; start?: string };
     remoteSource?: Awaited<ReturnType<ProjectService['preparedRemoteRelease']>>;
+    gatewayPair?: GatewayPairReview;
     /** Only the caller's current inspection; never cached between preparations or starts. */
     installation?: Awaited<ReturnType<ProjectService['installedRelease']>> | undefined;
   } = {}): Promise<StackStartReview> {
@@ -2304,9 +2311,14 @@ export class ProjectService extends EventEmitter {
           services, stack.serviceOverrides);
         }
         for (const { node } of resolveNodePlacements(stack, entries)) {
-          const infrastructure = await this.reviewNodeInfrastructure(node, mergeInfrastructure(config, stack) ?? {}, services,
+          const gateway = context.gatewayPair;
+          const observation = await this.reviewNodeInfrastructure(node, mergeInfrastructure(config, stack) ?? {}, services,
             { project, stack: stackName, overrides: await this.resolveOverrideSecrets(project, stack.serviceOverrides) }, remote?.opened.sourceRoot ?? this.registry.get(project)!.path,
-            release?.staticsDir ?? undefined, remote?.target.managementIdentity);
+            gateway?.serving ?? release?.staticsDir ?? undefined, remote?.target.managementIdentity);
+          // This internal review can only produce a handoff ticket. The node
+          // still requires its original route-specific digest for provisionStack.
+          const infrastructure = gateway ? { ...observation,
+            digest: retainedGatewayPair(observation, gateway.route, gateway.statics) } : observation;
           const proofs = infrastructure.hostServices ?? [];
           if (!isDeepStrictEqual(profiles, proofs.map(proof => proof.name)) ||
               proofs.some(proof => typeof proof.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(proof.fingerprint)))
@@ -4007,6 +4019,7 @@ export class ProjectService extends EventEmitter {
         journal.inspect(scope).revision !== before.revision)
       throw Error('The running allocation, registered recipient or stop review changed during deployment admission');
     let preservation: import('../shared/dto/project.js').ReleasePreservation | undefined;
+    let gatewayPair: GatewayPairReview | undefined;
     if (preserve) {
       const [node] = before.nodes;
       if (recovery || previousDeclarationCommit || previous.receipt.digest !== selected.prepared ||
@@ -4014,8 +4027,15 @@ export class ProjectService extends EventEmitter {
           !stop.keepInfrastructure || before.nodes.length !== 1 || !node?.applications || node.host !== selected.host ||
           node.nodeId !== selected.nodeId || node.port !== selected.port)
         throw Error('Preservation requires the same running allocation, execution owner and unchanged registration');
+      if (live && (previous.admitted.staticsDir || next.admitted.staticsDir)) {
+        const serving = previous.admitted.staticsDir, incoming = next.admitted.staticsDir;
+        if (!serving || !incoming) throw Error('A gateway handoff requires both immutable static builds');
+        const { releaseTreeDigest } = await import('../release/runtime-provenance.js');
+        const [sourceTree, targetTree] = await Promise.all([releaseTreeDigest(serving, true), releaseTreeDigest(incoming, true)]);
+        gatewayPair = { route: live.route, serving, statics: { source: sourceTree, target: targetTree } };
+      }
       const inspect = (remoteSource: typeof next) => this.reviewStackStartIntent(project, stack,
-        { release: remoteSource.receipt.release, infrastructure: 'preserve' }, { remoteSource });
+        { release: remoteSource.receipt.release, infrastructure: 'preserve' }, { remoteSource, ...(gatewayPair && { gatewayPair }) });
       const [candidate, incumbent] = await Promise.all([inspect(next), inspect(previous)]);
       preservation = reviewReleasePreservation(scope, selected, placement.receipt.digest,
         target.inventorySha256, next.admitted.ownerFingerprint, candidate, incumbent);
@@ -4048,6 +4068,7 @@ export class ProjectService extends EventEmitter {
         throw Error('The reviewed owner, allocation or retained inventory changed during handoff');
       const request: HandoffRequest = { ...scope, nodeId: selected.nodeId, route: live.route, membership: live.membership,
         definition: live.definition, retention: preservation,
+        ...(gatewayPair && { statics: gatewayPair.statics }),
         source: { release: selected.release, prepared: selected.prepared, manifestSha256: selected.manifestSha256 },
         target: { release, prepared: next.receipt.digest, manifestSha256: next.receipt.manifestSha256 } };
       const ticket = await this.callStackTarget(scope, selected, 'OmnitronProject', 'reviewNodeHandoff', request) as HandoffTicket;

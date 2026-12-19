@@ -57,21 +57,28 @@ interface SlotHost {
   store: Pick<DaemonStateStore, 'kvGetSync'>;
   execution: Pick<OrchestratorControl, 'inspectStackExecution'>;
   gatewayRoot?: string;
+  requireRoute?: boolean;
 }
 
 /** Resolve stop authority only on the recipient, after its unique managedOrigin
  * registration was checked. A published link alone may still be awaiting the
  * worker transfer. A missing receipt never grants permission to stop the other slot. */
 export async function effectiveStopDefinition(scope: NodeStackStopRequest, base: NodeStopDefinition,
-  host?: SlotHost): Promise<NodeStopDefinition> {
-  if (!host || !base.runtime || !scope.applications) return base;
-  if (base.runtime.project !== scope.project || base.runtime.stack !== 'deployed')
-    throw Error('An installed handoff requires the canonical managed allocation');
+  host: SlotHost): Promise<NodeStopDefinition> {
+  if (!base.runtime || !scope.applications) return base;
   const key = slotKey(scope);
   const saved = host.store.kvGetSync<InstalledSlot>(key, { strict: true });
   if (saved) verifySlot(saved, scope);
+  const canonical = base.runtime.project === scope.project && base.runtime.stack === 'deployed';
+  if (!canonical) {
+    if (!saved && host.requireRoute === false) return base;
+    throw Error('An installed handoff requires the canonical managed allocation');
+  }
   const root = host.gatewayRoot ?? GATEWAY_STATIC_ROOT;
   const gateway = new GatewayHandoff(root, scope);
+  // A backend restart can remove the launcher. It cannot revoke a durable
+  // assignment, or make an unconfirmed selection safe to stop as slot A.
+  if (!saved && host.requireRoute === false && !await gateway.hasSelectionState()) return base;
   const { id, generation } = await gateway.selected();
   const { listeners, ...route } = generation;
   const stack = route.slot === 'a' ? 'deployed' : 'deployed-b';

@@ -89,8 +89,18 @@ async function fixture() {
   return { root, store, stops, exchange, host, ports, plans };
 }
 
-it('keeps the registered definition without an installed handoff adapter', async () => {
-  await expect(effectiveStopDefinition(request, definition)).resolves.toEqual(definition);
+it('recognizes a delegated slot after a backend restart without the original installer', async () => {
+  const { host, exchange, root } = await fixture();
+  const restarted = { ...host, requireRoute: false };
+  await expect(effectiveStopDefinition({ ...request, stack: 'other' }, definition, restarted)).resolves.toEqual(definition);
+  const forward = await exchange();
+  await expect(effectiveStopDefinition(request, definition, restarted)).rejects.toThrow(/receipt/);
+  forward.record();
+  await expect(effectiveStopDefinition(request, definition, restarted)).resolves.toMatchObject({
+    runtime: { stack: 'deployed-b' }, installed: { plan: forward.receipt.plan },
+  });
+  await rm(join(root, 'live-sample-prod'));
+  await expect(effectiveStopDefinition(request, definition, restarted)).rejects.toThrow();
 });
 
 it('requires publication and an exact local receipt, rejects a stale stop, and follows a reviewed return', async () => {

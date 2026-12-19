@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Kysely, SqliteDialect, sql } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
@@ -49,6 +49,34 @@ describe('durable replication evidence', () => {
     expect(after.executed).toEqual(legacy.executed);
     expect(after.unknownChecksums).toEqual(SLAVE_MIGRATIONS.map(row => row.name));
     expect(migrationIntegrity(after)).toBe('unverified');
+  });
+
+  it('keeps the recorded release time across restart while timing a slow acknowledgement at completion', async () => {
+    const { file, storage, append, db } = await open();
+    const ids = await append('late');
+    const recorded = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'], now: recorded });
+    try {
+      const slow = db.withPlugin({
+        transformQuery({ node }) {
+          if (node.kind === 'UpdateQueryNode') vi.setSystemTime(recorded + 75_000);
+          return node;
+        },
+        async transformResult({ result }) { return result; },
+      });
+      const service = new SyncService(slow, createNullLogger(), 'test-node', 'slave');
+      const receipt = { version: 1 as const, committedIds: ids, discardedIds: [] };
+      expect(await service.ackDrained(ids, receipt)).toEqual({ released: 1 });
+      const before = await service.getStatus();
+      expect(before).toMatchObject({ lastSyncAt: recorded, lastSyncAgeMs: 75_000, deliveryRatePerSecond: 1 / 60 });
+      expect(before.evidence?.committedRows).toBe(1);
+      await storage.dispose();
+      const reopened = await open(file);
+      expect(await reopened.service.ackDrained(ids, receipt)).toEqual({ released: 0 });
+      expect(await reopened.service.getStatus()).toMatchObject({
+        lastSyncAt: recorded, lastSyncAgeMs: 75_000, deliveryRatePerSecond: 0, evidence: before.evidence,
+      });
+    } finally { vi.useRealTimers(); }
   });
 
   it('keeps contiguous receipts, actual UTF-8 bytes and last release across restart and retention', async () => {

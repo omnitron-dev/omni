@@ -577,7 +577,8 @@ export class SyncService {
       // The source timestamp stored inside the transaction precedes its
       // durable commit. A slow writer can outlast the entire rate window.
       const finished = Date.now();
-      this.lastSyncAt = finished;
+      // Only legacy buffers without a durable release ledger use this fallback.
+      if (!tracked) this.lastSyncAt = finished;
       const second = Math.floor(finished / 1000);
       this.deliveries.set(second, (this.deliveries.get(second) ?? 0) + released);
       this.deliveryRate(finished);
@@ -1299,11 +1300,9 @@ export class SyncService {
     if (this.role === 'slave') {
       tracked = await this.replicationEvidence();
       if (tracked) {
-        ({ pendingItems, bufferSize, oldestPendingAgeMs } = tracked);
-        // A fresh process only has the persisted timestamp. Leave the
-        // database evidence untouched when a local completion is newer.
-        if (tracked.lastSyncAt !== null && (lastSyncAt === null || tracked.lastSyncAt > lastSyncAt))
-          lastSyncAt = tracked.lastSyncAt;
+        // A release must have the same timestamp before and after a restart.
+        // Only the rolling rate uses the local time at which the write finished.
+        ({ pendingItems, bufferSize, oldestPendingAgeMs, lastSyncAt } = tracked);
         try {
           const reconciled = (await this.getReconciliationSummaries()).find(r => r.nodeId === this.nodeId && r.epoch === tracked!.evidence.epoch);
           if (reconciled) tracked.evidence.reconciliation = { ...reconciled, scope: 'source' };

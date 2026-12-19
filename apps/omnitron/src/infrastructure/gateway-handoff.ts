@@ -291,7 +291,6 @@ export class GatewayHandoff {
       const delegate = async () => {
         if (!transfer || !request || !work || (await this.selected()).id !== candidate.id)
           throw Error('Resume the exact installed worker transfer');
-        await transfer.admit();
         const receipt = await transfer.execution.retireInstalledPredecessor(request.stop, request.candidate);
         if (!receipt || !digest.test(receipt.fingerprint) || !Number.isSafeInteger(receipt.processes) || receipt.processes < 0)
           throw Error('Invalid owner worker confirmation');
@@ -301,8 +300,11 @@ export class GatewayHandoff {
         return candidate;
       };
       if (prior?.state === 'delegating') {
-        if (!work || work !== prior.work || expected !== prior.from || candidate.id !== prior.to)
+        if (!transfer || !work || work !== prior.work || expected !== prior.from || candidate.id !== prior.to)
           throw Error('Resume the exact installed worker transfer');
+        // On recovery an earlier dispatch may already have retired the source.
+        // Refusal to renew permission cannot establish that it is still live.
+        await transfer.admit();
         return delegate();
       }
       if (prior?.state === 'pending') {
@@ -325,6 +327,9 @@ export class GatewayHandoff {
         await witness(current, 'serving');
         return current;
       }
+      // A static-only change cannot transfer duties back to a retired owner.
+      // Preserve this constraint across a controller restart and a fresh build.
+      if (prior?.work && !transfer) throw Error('A delegated gateway requires a worker transfer');
       const a = current.generation, b = candidate.generation;
       if (current.id !== expected || a.owner !== b.owner || a.inventory !== b.inventory || a.slot === b.slot ||
           a.manifestSha256 === b.manifestSha256 || !isDeepStrictEqual(Object.keys(a.listeners), Object.keys(b.listeners)) ||
@@ -394,6 +399,9 @@ export class GatewayHandoff {
           // Once the owner may have consumed this request, lost replies
           // must never redirect traffic to a possibly retired generation.
           await this.record({ ...change, state: 'delegating', work });
+          // This invocation still holds the route lock and has not sent the
+          // owner request. A failed final admission can safely restore A.
+          await transfer.admit();
         } else {
           const reverse = prior?.state === 'accepted' && prior.to === expected && prior.from === candidate.id;
           await this.record(reverse ? { from: prior.from, to: prior.to, state: 'returned' } : { ...change, state: 'accepted' });

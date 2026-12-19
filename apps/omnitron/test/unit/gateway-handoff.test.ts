@@ -103,12 +103,42 @@ it('only rejoins the pinned owner operation after uncertain retirement and never
   await expect(gateway.recover(witness)).rejects.toThrow('exact installed worker transfer');
   await expect(gateway.switch(before.id, b, witness, { ...transfer, stop: { ...transfer.stop, operationId: randomUUID() } }))
     .rejects.toThrow('exact installed worker transfer');
+  vi.mocked(transfer.admit).mockRejectedValueOnce(Error('renewal unavailable'));
+  await expect(run()).rejects.toThrow('renewal unavailable');
+  expect((await read())[0]).toBe('b');
+  expect(retire).toHaveBeenCalledTimes(1);
   const receipt = await run();
   expect(await run()).toEqual(receipt);
   expect(drain).toHaveBeenCalledTimes(1);
   expect(retire).toHaveBeenCalledTimes(2);
   expect(retire.mock.calls[0]).toEqual(retire.mock.calls[1]);
   expect((await read())[0]).toBe('b');
+});
+
+it('restores the old gateway if the final admission expires before the owner can receive a grant', async () => {
+  const { root, run, transfer, witness, before, retire, read } = await installed();
+  const original = await read();
+  const admit = vi.mocked(transfer.admit);
+  admit.mockImplementation(async () => {
+    if (admit.mock.calls.length === 3) throw Error('expired before dispatch');
+  });
+  await expect(run()).rejects.toThrow('expired before dispatch');
+  expect(retire).not.toHaveBeenCalled();
+  expect(await read()).toEqual(original);
+  expect(await new GatewayHandoff(root, scope).recover(witness)).toEqual(before);
+});
+
+it('cannot reverse a committed worker transfer by changing only the public route after restart', async () => {
+  const { root, a, run, witness, retire, read } = await installed();
+  const current = await run();
+  const serving = await read();
+  const recovered = new GatewayHandoff(root, scope);
+  await expect(recovered.switch(current.id, a, witness)).rejects.toThrow('requires a worker transfer');
+  await expect(recovered.switch(current.id, { ...a, manifestSha256: 'c'.repeat(64) }, witness))
+    .rejects.toThrow('requires a worker transfer');
+  expect(await recovered.recover(witness)).toEqual(current);
+  expect(await read()).toEqual(serving);
+  expect(retire).toHaveBeenCalledTimes(1);
 });
 
 it('publishes the entire verified gateway in one rename and joins a lost reply', async () => {

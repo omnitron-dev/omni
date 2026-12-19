@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { localCleanup, scheduleLocalCleanup } from '../../.xec/local-runtime-cleanup.js';
+import { existsSync } from 'node:fs';
 import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime } from '../../.xec/local-runtime.js';
 import { within } from '@xec-sh/core';
 import test from 'node:test';
@@ -523,6 +524,92 @@ function simulateSpace(t, bytes) {
     return { blocks: 16n * BigInt(GiB), bsize: 1n, bavail: BigInt(bytes(directory)) };
   });
 }
+
+async function buildCacheFixture(t) {
+  const fixture = await finalizationFixture(t);
+  const cache = path.join(fixture.cache, 'turbo');
+  await fs.mkdir(cache, { mode: 0o700 });
+  const env = ['TURBO_CACHE_DIR', 'OMNITRON_DEV_CACHE_BACKING'];
+  for (const key of env) {
+    const original = process.env[key];
+    delete process.env[key];
+    t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+  }
+  const create = async (digit, changes = {}) => {
+    const hash = digit.repeat(16);
+    const files = ['.tar.zst', '-meta.json', '-manifest.json'].map(ext => path.join(cache, hash + ext));
+    await fs.writeFile(files[0], Buffer.from('28b52ffd2000010000', 'hex'));
+    await fs.writeFile(files[1], JSON.stringify({ hash, sha: '1'.repeat(40), duration: 20, dirty_hash: null, ...changes }));
+    await fs.writeFile(files[2], JSON.stringify({ version: 1, files: { 'dist/entry.js': { size: 100 } } }));
+    const old = new Date(Date.now() - 8 * 86400000);
+    for (const file of files) await fs.utimes(file, old, old);
+    return files;
+  };
+  return { ...fixture, create, stage: () => runUpdate(['local-stage', '--cache-dir', fixture.cache], fixtureOptions(fixture)) };
+}
+
+test('local build space reclaims only old complete Turbo entries from its private cache', cleanupOptions, async t => {
+  const f = await buildCacheFixture(t);
+  const old = await f.create('1'), recent = await f.create('2'), shared = await f.create('3');
+  const dirty = await f.create('4', { dirty_hash: 'not-clean' }), linked = await f.create('5');
+  const current = await f.create('6', { sha: 'd'.repeat(40) }), wrong = await f.create('7', { hash: 'other' });
+  const incomplete = await f.create('8');
+  await fs.unlink(incomplete.pop());
+  await fs.utimes(recent[0], new Date(), new Date());
+  await fs.link(shared[0], path.join(f.cache, 'other'));
+  await fs.unlink(linked[0]);
+  await fs.symlink(shared[0], linked[0]);
+  simulateSpace(t, () => 3 * GiB + 1);
+  await runUpdate(['local-cleanup', '--status', '--cache-dir', f.cache], fixtureOptions(f));
+  for (const path of old) await fs.access(path);
+  await f.stage();
+  for (const path of old) await assert.rejects(fs.lstat(path), { code: 'ENOENT' });
+  for (const path of [...recent, ...shared, ...dirty, ...linked, ...current, ...wrong, ...incomplete]) await fs.access(path);
+});
+
+test('Turbo cleanup is bounded by real space and leaves custom caches alone', cleanupOptions, async t => {
+  const f = await buildCacheFixture(t);
+  const old = await f.create('1');
+  let free = 4 * GiB;
+  simulateSpace(t, () => free);
+  await f.stage();
+  for (const file of old) await fs.access(file);
+  free = 3 * GiB - 1;
+  const next = await finalizationFixture(t, { commit: 'e'.repeat(40), build: () => assert.fail('Build without space') });
+  const stage = () => runUpdate(['local-stage', '--cache-dir', f.cache], fixtureOptions(next));
+  process.env.TURBO_CACHE_DIR = path.join(f.cache, 'custom');
+  await assert.rejects(stage(), /Insufficient space/);
+  for (const file of old) await fs.access(file);
+  delete process.env.TURBO_CACHE_DIR;
+  await assert.rejects(stage(), /Insufficient space/);
+  for (const file of old) await assert.rejects(fs.lstat(file), { code: 'ENOENT' });
+});
+
+test('Turbo cleanup ignores malformed groups and stops once the volume has enough space', cleanupOptions, async t => {
+  const f = await buildCacheFixture(t);
+  const older = await f.create('a'), newer = await f.create('b');
+  const invalid = await f.create('0'), unknown = await f.create('c');
+  for (const [file, data] of [[invalid[1], 'null'], [unknown[0], 'unrelated']]) {
+    await fs.writeFile(file, data);
+    await fs.utimes(file, 100, 100);
+  }
+  await fs.utimes(older[0], 200, 200);
+  simulateSpace(t, () => existsSync(older[0]) ? 3 * GiB - 1 : 4 * GiB);
+  await f.stage();
+  for (const file of older) await assert.rejects(fs.lstat(file), { code: 'ENOENT' });
+  for (const file of [...invalid, ...unknown, ...newer]) await fs.access(file);
+});
+
+test('Turbo cleanup cannot follow a cache directory link', cleanupOptions, async t => {
+  const f = await buildCacheFixture(t);
+  const files = await f.create('3');
+  const original = path.dirname(files[0]);
+  await fs.rename(original, original + '-other');
+  await fs.symlink(original + '-other', original, 'dir');
+  simulateSpace(t, () => 3 * GiB + 1);
+  await f.stage();
+  for (const file of files) await fs.access(file);
+});
 
 test('low space retries only registered scratch and admits the next commit after remeasuring actual free space', cleanupOptions, async t => {
   const inherited = process.env.OMNITRON_DEV_CACHE_BACKING;

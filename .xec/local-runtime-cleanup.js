@@ -7,6 +7,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { readPrivateRecord, writePrivateRecord } from '../apps/omnitron/src/daemon/execution-journal.ts';
 import { checkCacheVolume, localBuildSpace, requireBuildSpace } from './local-runtime-space.js';
+import { reclaimTurboSpace } from './local-runtime-turbo.js';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const states = ['building', 'queued', 'removing', 'failed', 'cleaned'];
@@ -85,6 +86,7 @@ export async function buildInWorkspace(base, revision, onJob, build, progress, {
     return await withKernelFileLock(path.join(base, '.runtime-build.lock'), async () => {
       entered = true;
       signal.throwIfAborted();
+      await reclaimTurboSpace(base, revision, signal, progress);
       await ensureCheckoutSpace(base, run, signal, progress);
       signal.throwIfAborted();
       return produce(base, revision, onJob, build, progress);

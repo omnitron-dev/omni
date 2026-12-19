@@ -970,11 +970,21 @@ free space every two seconds during installation, compilation and sealing.
 If the reserve runs out, Xec cancels the command and waits for it to settle.
 These checks cannot reserve blocks against other processes.
 
-Only one new build can use a cache at a time. On low space Xec retries
+Only one new build can use a cache at a time. Before a fresh build, if
+the cache volume has less than 4 GiB free, Xec can evict old outputs
+from its own `OMNITRON_DEV_CACHE/turbo` directory under that build lock.
+It starts with the oldest archives and stops when measured free space
+reaches 4 GiB. Each archive needs matching Turbo metadata, a file manifest
+and a clean source revision different from the one being built. All three
+files must be regular files owned by the user, each with one hard link
+and at least 24 hours old. An explicit `TURBO_CACHE_DIR` disables this eviction.
+Status checks leave the cache untouched.
+
+On low space Xec retries
 registered workspace cleanup and measures space again before starting a
 checkout. An active producer, a replaced tree or a linked receipt prevents
 removal of that workspace. Cleanup leaves sealed runtimes, SDK snapshots,
-native archives, shared dependency caches and unregistered paths intact.
+native archives, shared dependency caches and unrelated paths intact.
 If space is still low, inspect the report and retry after freeing space.
 Reusing a verified runtime and recovering an installed version do not need
 the scratch budget.

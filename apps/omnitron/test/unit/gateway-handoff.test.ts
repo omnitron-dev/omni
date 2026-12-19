@@ -67,6 +67,16 @@ async function installed() {
   return { ...state, transfer, retire, drain, run };
 }
 
+it('refuses native sockets on an owner without listener evidence before publication', async () => {
+  const { run, transfer, read, retire, drain } = await installed();
+  const first = await read();
+  transfer.sockets = { container: 'c'.repeat(64), volume: 'edge', offset: 10000, ports: { api: 4401, stream: 4402 } };
+  await expect(run()).rejects.toThrow('Missing gateway topology evidence');
+  expect(await read()).toEqual(first);
+  expect(drain).not.toHaveBeenCalled();
+  expect(retire).not.toHaveBeenCalled();
+});
+
 it('automatically restores all routes on a drain failure, without retiring workers', async () => {
   const { read, drain, run, retire } = await installed();
   const previous = await read();

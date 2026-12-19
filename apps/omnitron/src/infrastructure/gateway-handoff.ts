@@ -7,6 +7,7 @@ import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { releaseTreeDigest } from '../release/runtime-provenance.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
 import type { StackExecutionStop, StackExecutionPlan } from '../shared/dto/stack-execution.js';
+import { ensureStandbySockets, verifyGatewayPorts, type GatewaySocketBinding } from './gateway-listeners.js';
 
 type Scope = { project: string; stack: string };
 type Slot = 'a' | 'b';
@@ -25,13 +26,16 @@ export interface GatewayGeneration {
 type Selection = { id: string; generation: GatewayGeneration };
 type Transition = { from: string; to: string; state: 'pending' | 'accepted' | 'returned' | 'delegating'; work?: string };
 type Execution = Pick<OrchestratorControl,
-  'inspectStackExecution' | 'refreshObservation' | 'getApp' | 'retireInstalledPredecessor'>;
+  'inspectStackExecution' | 'refreshObservation' | 'getApp' | 'retireInstalledPredecessor'> &
+  Partial<Pick<OrchestratorControl, 'getHandle'>>;
 /** Receiver-local authority. The signed request is revalidated by the
  * recipient at the boundary, even when resuming after a lost reply. */
 export interface InstalledGatewayTransfer {
   execution: Execution;
   stop: StackExecutionStop;
   candidate: StackExecutionPlan;
+  /** Only the receiver may supply this reviewed binding for a native gateway. */
+  sockets?: GatewaySocketBinding;
   admit: () => Promise<void>;
   drain: (prior: Readonly<Selection>) => Promise<void>;
 }
@@ -279,7 +283,8 @@ export class GatewayHandoff {
 
   async switch(expected: string, next: GatewayGeneration, witness: GatewayWitness, transfer?: InstalledGatewayTransfer) {
     const candidate = this.describe(next);
-    const request = transfer && structuredClone({ stop: transfer.stop, candidate: transfer.candidate });
+    const request = transfer && structuredClone({ stop: transfer.stop, candidate: transfer.candidate,
+      ...(transfer.sockets && { sockets: transfer.sockets }) });
     const work = request && createHash('sha256').update(JSON.stringify([expected, candidate.id, request])).digest('hex');
     return this.locked(async () => {
       const prior = await this.read();
@@ -347,13 +352,30 @@ export class GatewayHandoff {
               throw Error('Gateway process evidence changed');
           }
         }
+        if (request.sockets) {
+          if (!owner.getHandle) throw Error('Missing gateway topology evidence');
+          const topology = (p: StackExecutionPlan) => p.apps.map(app => {
+            const handle = owner.getHandle?.(app.name);
+            if (!handle || handle.name !== app.name || !handle.topologyProcesses || handle.status !== 'online')
+              throw Error('Missing gateway topology evidence');
+            return handle.topologyProcesses;
+          });
+          verifyGatewayPorts(request.sockets, topology(plan), topology(replacement));
+        }
         await transfer.admit();
       };
       await confirm();
       await this.stage(candidate);
       await this.verifyBuild(a);
       await witness(current, 'serving');
+      if (request?.sockets) {
+        await ensureStandbySockets(this.live.slice('live-'.length), Object.keys(a.listeners), request.sockets, async () => {
+          await confirm();
+          if ((await this.selected()).id !== expected) throw Error('Gateway changed during socket preparation');
+        });
+      }
       await witness(candidate, 'standby');
+      if (request?.sockets) await confirm();
       if ((await this.selected()).id !== expected) throw Error('Gateway selection changed before switch');
       await this.inspect(candidate.id);
       const change: Transition = { from: expected, to: candidate.id, state: 'pending' };

@@ -6,6 +6,7 @@
  */
 
 export { defineSystem } from './config/define-system.js';
+export { defineRequestOnly, type RequestOnlyDefinition, type RequestOnlySpec } from './orchestrator/request-only.js';
 export { defineEcosystem } from './config/define-ecosystem.js';
 export type { MigrationBinding } from './infrastructure/types.js';
 

@@ -85,6 +85,19 @@ export function verifyStandbyServices(permit: StandbyPermit | undefined, name: s
  * consumer attached to the serving generation or a broken standby. */
 export function standbyTopology(topology: IProcessEntry[], permit: StandbyRoute & Pick<StandbyPermit, 'processes'>,
   occupied: number[] = []): IProcessEntry[] {
+  return reviewedTopology(topology, permit, occupied, false);
+}
+
+/** Providers serving requests may run a fixed-size pool. They have no
+ * activation path, and each member registers its own disabled tasks. */
+export function requestOnlyTopology(topology: IProcessEntry[], permit: Pick<StandbyPermit, 'portOffset' | 'processes'>) {
+  if (topology.some(p => !listenerPorts([p]).length && !p.topology?.expose))
+    throw Error('Request-only topology cannot import background workers');
+  return reviewedTopology(topology, permit, [], true);
+}
+
+function reviewedTopology(topology: IProcessEntry[], permit: StandbyRoute & Pick<StandbyPermit, 'processes'>,
+  occupied: number[], requestOnly: boolean): IProcessEntry[] {
   standbyTarget(permit);
   const { portOffset, processes } = permit;
   const allowed = new Map(processes.map(p => [p.name, p]));
@@ -103,7 +116,7 @@ export function standbyTopology(topology: IProcessEntry[], permit: StandbyRoute 
     const review = allowed.get(process.name);
     if (!review || (review.sideEffects !== 'none' && review.sideEffects !== 'deferred') || review.module !== process.module ||
         !Number.isSafeInteger(review.instances) || review.instances < 1 || review.instances !== (process.instances ?? 1) ||
-        (review.sideEffects === 'deferred' && review.instances !== 1) ||
+        (!requestOnly && review.sideEffects === 'deferred' && review.instances !== 1) ||
         Boolean(process.topology?.expose) !== Boolean(review.provides.length) ||
         (!listenerPorts([process]).length && !review.provides.length && review.sideEffects !== 'deferred') ||
         process.scaling?.strategy === 'auto')

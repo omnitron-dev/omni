@@ -24,6 +24,7 @@ import { WebSocketTransport } from '@omnitron-dev/titan/netron/transport/websock
 import { loadBootstrapConfig } from './bootstrap-loader.js';
 import { listenerPorts, standbyTopology, type StandbyPermit } from './standby-topology.js';
 import { StandbyActivation } from './standby-activation.js';
+import { openRequestOnly, type RequestOnlyRuntime } from './request-only.js';
 import { compileCustomRoutes } from './http-routes.js';
 import type { AppHealthAnswer, IAppDefinition, IProcessEntry } from '../config/types.js';
 import type { IProcessTraffic } from '@omnitron-dev/titan-pm';
@@ -375,6 +376,24 @@ class BootstrapProcess {
     this.definition = await loadBootstrapConfig(bootstrapPath, { devMode: hasTsx || !!bundledModulePath });
     reportStage('config:loaded', this.definition.name);
 
+    if ('requestOnly' in this.definition) {
+      if (deps.__standby !== undefined || resolvedPortOffset !== undefined || bundledModulePath !== undefined)
+        throw Error('Request-only bootstrap must own its entire installed listener declaration');
+      const passive = openRequestOnly(this.definition, installedContext, resolvedProcessName);
+      this.definition = passive.definition;
+      this.entry = passive.entry;
+      try {
+        await this.#startApplication({ bootstrapPath, bundledModulePath, resolvedPortOffset, standby: true,
+          topologySocketUrl: deps.__daemonSocketUrl, topologyAccess: deps.__topologyConnects, passive }, installedContext);
+        passive.ready();
+      } catch (error) {
+        await this.shutdown();
+        throw error;
+      }
+      reportStage('ready');
+      return;
+    }
+
     if (deps.__standby) {
       if (resolvedPortOffset === undefined) throw Error('Missing standby listener offset');
       const { source, replaces, processes, ports } = deps.__standby;
@@ -452,6 +471,7 @@ class BootstrapProcess {
     topologySocketUrl: string | undefined;
     topologyAccess: string[] | undefined;
     standby: boolean;
+    passive?: RequestOnlyRuntime;
   }, installedContext: InstalledRuntimeContext): Promise<void> {
     if (!this.entry || !this.definition || this.#closing) throw Error('Bootstrap process is not available');
     const { bootstrapPath, bundledModulePath, resolvedPortOffset, topologySocketUrl, topologyAccess, standby } = options;
@@ -474,7 +494,10 @@ class BootstrapProcess {
     // workers imported at activation. Keep both local fields out of receipts.
     const runtimeContext: InstalledRuntimeContext = standby && identity.state === 'verified'
       ? Object.freeze(Object.defineProperties({ ...identity }, {
-        portOffset: { value: resolvedPortOffset },
+        // The owner has already seen the shifted ports in a request-only
+        // definition. Only internal clients still need its offset.
+        portOffset: { value: options.passive?.offset ?? resolvedPortOffset },
+        ...(options.passive && { standby: { value: options.passive.context } }),
         ...(this.#standby && { standby: { value: this.#standby.context } }),
       })) : identity;
     reportStage('module:imported');

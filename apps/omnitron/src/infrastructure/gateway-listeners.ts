@@ -92,6 +92,47 @@ export interface GatewayDrainHost extends SocketHost {
   sockets(args: string[]): Promise<string>;
 }
 
+type InitialListener = import('../config/managed-handoff.js').InitialListenerBinding;
+
+/** The fixed proxy still targets loopback. A source predating the loopback
+ * requirement may also be bound on wildcard. Match every listener to one
+ * reviewed PID and forbid a second ingress, even while the proxy is busy.
+ * Never use a port list supplied by an RPC caller. */
+async function initialSockets(host: GatewayDrainHost, bindings: readonly InitialListener[]) {
+  const ports = new Map(bindings.map(binding => [binding.port, binding]));
+  if (!ports.size || ports.size > 256 || ports.size !== bindings.length || bindings.some(b =>
+    !Number.isSafeInteger(b.port) || b.port < 1 || b.port > 65535 ||
+    !Number.isSafeInteger(b.pid) || b.pid < 1 || !['0.0.0.0', '127.0.0.1'].includes(b.host)))
+    throw Error('Invalid incumbent socket binding');
+  const filter = [...ports.keys()].sort((a, b) => a - b).map(n => 'sport = :' + n).join(' or ');
+  const text = await host.sockets(['-Htanp4', '( ' + filter + ' )']);
+  const listeners = new Set<number>();
+  let busy = false;
+  for (const line of text.trim().split('\n')) {
+    const fields = line.trim().split(/\s+/);
+    if (fields[0] === 'tcp') fields.shift();
+    const [state, receive, send, local, peer, ...users] = fields;
+    const port = Number(local?.split(':')[1]);
+    const binding = ports.get(port);
+    if (!binding || !state || !receive || !send || !/^\d+$/.test(receive) || !/^\d+$/.test(send))
+      throw Error('Incomplete initial socket observation');
+    if (state === 'LISTEN') {
+      const owner = /^users:\(\("[^"]+",pid=(\d+),fd=\d+\)\)$/.exec(users.join(' '));
+      if (local !== binding.host + ':' + port || peer !== '0.0.0.0:*' || listeners.has(port) ||
+          !owner || Number(owner[1]) !== binding.pid)
+        throw Error('Incumbent socket is not owned by the reviewed process');
+      listeners.add(port);
+      if (receive !== '0') busy = true;
+    } else {
+      if (local !== '127.0.0.1:' + port || !peer || !/^127\.0\.0\.1:\d+$/.test(peer))
+        throw Error('Unexpected connection outside the reviewed gateway');
+      if (state !== 'TIME-WAIT' || receive !== '0' || send !== '0') busy = true;
+    }
+  }
+  if (listeners.size !== ports.size) throw Error('Missing incumbent socket owner');
+  return !busy;
+}
+
 async function socketReview(scope: string, roles: readonly string[], review: GatewaySocketBinding, adapter?: SocketHost) {
   const binding = structuredClone(review);
   const host = adapter ?? systemdHost(scope, binding);
@@ -150,17 +191,20 @@ async function idle(host: GatewayDrainHost, unix: boolean, selected: readonly st
 }
 
 async function observeSlot(scope: string, roles: readonly string[], binding: GatewaySocketBinding,
-  slot: 'a' | 'b', host: GatewayDrainHost) {
+  slot: 'a' | 'b', host: GatewayDrainHost, initial?: readonly InitialListener[]) {
   if (slot !== 'a' && slot !== 'b') throw Error('Invalid gateway slot');
   const { units, inspect } = await socketReview(scope, roles, binding, host);
   const alternate = slot === 'b';
   const first = await inspect(alternate);
   const paths = units.map(unit => alternate ? unit.socket : unit.original);
   const ports = units.map(unit => String(alternate ? unit.next : unit.port));
+  if (initial && ((alternate && initial.some(item => item.host !== '127.0.0.1')) ||
+      units.some(unit => !initial.some(item => item.port === (alternate ? unit.next : unit.port)))))
+    throw Error('Initial listener review does not cover the serving ports');
   return {
     async poll() {
       const unix = await idle(host, true, paths);
-      const tcp = await idle(host, false, ports);
+      const tcp = initial ? await initialSockets(host, initial) : await idle(host, false, ports);
       return unix && tcp;
     },
     async recheck() {
@@ -171,8 +215,8 @@ async function observeSlot(scope: string, roles: readonly string[], binding: Gat
 
 /** A may be the initial serving generation, with no alternate units yet. */
 export async function verifySelectedSockets(scope: string, roles: readonly string[], binding: GatewaySocketBinding,
-  slot: 'a' | 'b', confirm: () => Promise<void>, adapter?: GatewayDrainHost): Promise<void> {
-  const selected = await observeSlot(scope, roles, binding, slot, adapter ?? systemdHost(scope, structuredClone(binding)));
+  slot: 'a' | 'b', confirm: () => Promise<void>, adapter?: GatewayDrainHost, initial?: readonly InitialListener[]): Promise<void> {
+  const selected = await observeSlot(scope, roles, binding, slot, adapter ?? systemdHost(scope, structuredClone(binding)), initial);
   await confirm();
   await selected.poll(); // Traffic is permitted on a serving listener.
   await selected.recheck();
@@ -183,11 +227,11 @@ export async function verifySelectedSockets(scope: string, roles: readonly strin
  * its accepted HTTP requests and WebSockets. Never close a socket to force
  * progress. A rejection here leaves the gateway exchange reversible. */
 export async function drainGatewaySockets(scope: string, roles: readonly string[], binding: GatewaySocketBinding,
-  slot: 'a' | 'b', confirm: () => Promise<void>, adapter?: GatewayDrainHost): Promise<void> {
+  slot: 'a' | 'b', confirm: () => Promise<void>, adapter?: GatewayDrainHost, initial?: readonly InitialListener[]): Promise<void> {
   const controller = new AbortController();
   const { signal } = controller;
   const drain = async () => {
-    const selected = await observeSlot(scope, roles, binding, slot, adapter ?? systemdHost(scope, structuredClone(binding), signal));
+    const selected = await observeSlot(scope, roles, binding, slot, adapter ?? systemdHost(scope, structuredClone(binding), signal), initial);
     let quiet = false;
     while (true) {
       signal.throwIfAborted();

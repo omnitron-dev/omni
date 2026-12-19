@@ -206,13 +206,15 @@ export async function verifyInitialListeners(input: InitialListeners, host: Init
 /** Prepare HTTP only. Each submission is recorded before entering startApp.
  * After a lost reply, only the exact owner observation can complete it. This
  * function has no route selector, stop, restart or background-work grant. */
-export async function startInitialListeners(request: InitialListeners, host: InitialListenerHost): Promise<InitialReceipt> {
+export async function startInitialListeners(request: InitialListeners,
+  host: InitialListenerHost & { confirm: () => Promise<void> }): Promise<InitialReceipt> {
   const input = structuredClone(request);
   validate(input);
   const key = journalKey(input);
   const digest = topologyRevision(input);
   const { store, execution } = host;
   const destination = () => execution.inspectStackExecution(scopeOf(input));
+  await host.confirm();
   let saved = store.kvGetSync<Journal>(key, { strict: true });
   if (saved && saved.digest !== digest) throw Error('Conflicting initial listener operation');
   if (saved?.receipt) {
@@ -241,6 +243,9 @@ export async function startInitialListeners(request: InitialListeners, host: Ini
         known.some(m => !current.apps.some(n => isDeepStrictEqual(n, m))))
       throw Error('Initial listener destination changed or occupied');
     if (!saved?.submitted) {
+      // Tree validation and earlier members can outlast the local review.
+      // Check the exclusive grant immediately before reserving each launch.
+      await host.confirm();
       if (Date.now() >= input.expiresAt) throw Error('Initial listener admission expired');
       saved = replace({ digest, revision: current.revision, members: known, submitted: entry.name });
       await execution.startApp(entry, host.config);

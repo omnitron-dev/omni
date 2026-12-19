@@ -141,7 +141,30 @@ function permits(input: InstalledHandoffInput, plan: StackExecutionPlan, destina
   });
 }
 
-export function inventory(host: Pick<InstalledHandoffHost, 'execution'>, plan: StackExecutionPlan, manifest: string) {
+type InitialListenerBinding = import('../config/managed-handoff.js').InitialListenerBinding;
+type InventoryHost = { execution: Pick<OrchestratorControl, 'getApp' | 'getHandle'> };
+
+export function inventory(host: InventoryHost, plan: StackExecutionPlan, manifest: string) {
+  return collectInventory(host, plan, manifest);
+}
+
+/** The first enrollment additionally pins all listener PIDs. Only the
+ * original serving slot may have pre-existing wildcard bindings. */
+export function initialInventory(host: InventoryHost, plan: StackExecutionPlan, manifest: string,
+  bindings: readonly InitialListenerBinding[], declared: ReadonlyMap<number, string>) {
+  if ((plan.stack !== 'deployed' && plan.stack !== 'requests') ||
+      (plan.stack === 'requests' && bindings.some(pin => pin.host !== '127.0.0.1')) ||
+      plan.phase !== 'running' || !bindings.length || bindings.length > 256 ||
+      new Set(bindings.map(item => item.port)).size !== bindings.length)
+    throw Error('Invalid initial socket inventory');
+  const reviewed = new Map(bindings.map(item => [item.port, item]));
+  const active = collectInventory(host, plan, manifest, reviewed, declared);
+  if (reviewed.size) throw Error('Incomplete initial socket inventory');
+  return active;
+}
+
+function collectInventory(host: InventoryHost, plan: StackExecutionPlan, manifest: string,
+  initial?: Map<number, InitialListenerBinding>, declared?: ReadonlyMap<number, string>) {
   const ports = new Set<number>();
   return plan.apps.map(({ name, generation }) => {
     const info = host.execution.getApp(name);
@@ -157,9 +180,14 @@ export function inventory(host: Pick<InstalledHandoffHost, 'execution'>, plan: S
           (type === 'server' && (!pid || instances !== 1))) throw Error('Incomplete installed process inventory');
       return { name: process, type, pid, instances };
     });
-    const topology = handle.topologyProcesses.map(({ name: process, instances, transports }) => ({
-      name: process, instances: instances ?? 1, ...(transports && { transports }),
-    }));
+    const topology = handle.topologyProcesses.map(({ name: process, instances, transports }) => {
+      if (initial && declared && transports?.http && !transports.websocket) {
+        const pin = [...initial.values()].find(item => item.app === name && item.process === process &&
+          item.transport === 'websocket' && declared.has(item.port));
+        if (pin) transports = { ...transports, websocket: { host: pin.host, port: pin.port, path: declared.get(pin.port)! } };
+      }
+      return { name: process, instances: instances ?? 1, ...(transports && { transports }) };
+    });
     if (topology.length !== processes.length || new Set(processes.map(p => p.name)).size !== topology.length ||
         !topology.some(child => child.transports?.http))
       throw Error('Incomplete installed topology');
@@ -167,9 +195,17 @@ export function inventory(host: Pick<InstalledHandoffHost, 'execution'>, plan: S
       const process = processes.find(p => p.name === child.name);
       if (!process || child.instances !== process.instances || (process.type === 'server') !== !!child.transports)
         throw Error('Installed process differs from topology');
-      for (const listener of [child.transports?.http, child.transports?.websocket]) {
+      for (const transport of ['http', 'websocket'] as const) {
+        const listener = child.transports?.[transport];
         if (!listener) continue;
-        if (listener.host !== '127.0.0.1' || !Number.isSafeInteger(listener.port) ||
+        if (initial) {
+          const pin = initial.get(listener.port);
+          if (!pin || !initial.delete(listener.port) || pin.host !== listener.host ||
+              pin.app !== name || pin.process !== child.name || pin.transport !== transport ||
+              pin.pid !== process.pid || !Number.isSafeInteger(pin.pid) || pin.pid < 1)
+            throw Error('Initial listener differs from the resident process');
+        }
+        if ((listener.host !== '127.0.0.1' && !(initial && listener.host === '0.0.0.0')) || !Number.isSafeInteger(listener.port) ||
             listener.port < 1 || listener.port > 65535 || ports.has(listener.port))
           throw Error('Unsafe installed listener address');
         ports.add(listener.port);

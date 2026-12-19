@@ -372,6 +372,9 @@ export interface ProjectServiceOptions {
    * A remote project may only reference previously admitted immutable identities. */
   readonly installedHandoff?: (request: HandoffRequest, ticket?: HandoffTicket) => Promise<InstalledReleaseHandoff>;
   readonly managedHandoff?: boolean;
+  /** Supplied only by the local runtime that owns the installed application
+   * evidence. No configuration or service request may construct an observer. */
+  readonly rollbackGrant?: (scope: StackExecutionScope) => import('./managed-rollback-compatibility.js').ManagedRollbackGrant | undefined;
   /** Master-owned artifact store. Thin nodes only consume the installed release selected by their controller. */
   readonly receiveRelease?: (id: string, root: string) => Promise<void>;
   /** Slave→master replication, handed to the lazily built mesh connector. */
@@ -490,6 +493,7 @@ export class ProjectService extends EventEmitter {
   private placementConfigurations?: Map<string, IEcosystemConfig>;
   private remoteDeployments?: Map<string, { release: string; digest: string; recovery?: DeploymentRecoveryInput; infrastructure?: ReleaseTransition; result: Promise<IStackInfo> }>;
   private readonly installedHandoff?: ProjectServiceOptions['installedHandoff'];
+  private readonly rollbackGrant: ProjectServiceOptions['rollbackGrant'];
   private readonly requiresManagedPair: boolean;
   private handingOff = false;
 
@@ -539,6 +543,7 @@ export class ProjectService extends EventEmitter {
     this.secrets = options.secrets;
     this.receiveRelease = options.receiveRelease;
     this.requiresManagedPair = options.managedHandoff === true && !options.installedHandoff;
+    this.rollbackGrant = options.rollbackGrant;
     this.installedHandoff = options.installedHandoff ?? (options.managedHandoff
       ? (request, ticket) => this.openManagedHandoff(request, ticket) : undefined);
     this.audit = options.audit;
@@ -800,6 +805,60 @@ export class ProjectService extends EventEmitter {
     this.assertStackMutable(scope);
   }
 
+  /** The existing gateway tree is addressed by its registered review. A peer
+   * cannot select a file, grant, application port or OS process. */
+  private async initialRouteHost(scope: StackExecutionScope, applying: boolean) {
+    this.assertHandoffIdle(scope, applying);
+    const policy = structuredClone(this.managedPair(scope));
+    const config = this.getLoadedConfig(scope.project);
+    const binding = await this.stopDefinition({ ...scope, applications: true }, true);
+    if (!this.requiresManagedPair || !config || !policy?.initial?.listeners ||
+        binding.runtime?.project !== scope.project || binding.runtime.stack !== 'deployed')
+      throw Error('No verified initial gateway policy is installed');
+    const { GatewayHandoff } = await import('../infrastructure/gateway-handoff.js');
+    const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope);
+    const { initial, slots } = policy;
+    const { managedRollbackObserver, requireManagedRollbackCompatibility } = await import('./managed-rollback-compatibility.js');
+    const observe = managedRollbackObserver(this.rollbackGrant?.(scope));
+    const confirm = async () => {
+      this.assertHandoffIdle(scope, applying);
+      await this.orchestrator.refreshObservation?.();
+      const current = await this.orchestrator.inspectStackExecution({ project: scope.project, stack: 'deployed' });
+      if (this.getLoadedConfig(scope.project) !== config || !isDeepStrictEqual(policy, this.managedPair(scope)) ||
+          !isDeepStrictEqual(initial.source, current) ||
+          !isDeepStrictEqual(binding, await this.stopDefinition({ ...scope, applications: true }, true)))
+        throw Error('Initial gateway registration changed');
+      requireManagedRollbackCompatibility(initial.rollback, {
+        project: scope.project, stack: scope.stack, owner: policy.owner, nodeId: policy.nodeId,
+        sourceManifest: slots.a.identity.manifestSha256, targetManifest: slots.b.identity.manifestSha256,
+        operationId: initial.operationId, route: initial.route, source: initial.source,
+        expiresAt: initial.expiresAt, execution: this.orchestrator, config, cwd: process.cwd(), slots, observe,
+      });
+    };
+    return { policy, binding, host: { execution: this.orchestrator, gateway, confirm } };
+  }
+
+  async reviewNodeInitialRoute({ project, stack }: StackExecutionScope) {
+    const scope = { project, stack };
+    const { reviewInitialRoute } = await import('../project/initial-route.js');
+    const { policy, host, binding } = await this.initialRouteHost(scope, false);
+    const { id, inventory, digest, installations } = await reviewInitialRoute(scope, policy, host);
+    return { protocol: 1 as const, ...scope, route: id, membership: inventory, installations, digest,
+      definition: binding.fingerprint, source: policy.slots.a.identity, target: policy.slots.b.identity };
+  }
+
+  @RecoveryMutation()
+  async adoptNodeInitialRoute({ project, stack, digest }: StackExecutionScope & { digest: string }) {
+    const scope = { project, stack };
+    this.assertHandoffIdle(scope);
+    this.handingOff = true;
+    try {
+      const { adoptInitialRoute } = await import('../project/initial-route.js');
+      const { policy, host } = await this.initialRouteHost(scope, true);
+      return { protocol: 1 as const, ...scope, route: await adoptInitialRoute(scope, policy, host, digest) };
+    } finally { this.handingOff = false; }
+  }
+
   /** No permit, entry, path or executable can be supplied by a mesh peer. */
   async inspectNodeHandoff({ project, stack }: StackExecutionScope) {
     const scope = { project, stack };
@@ -810,11 +869,21 @@ export class ProjectService extends EventEmitter {
     const { GatewayHandoff } = await import('../infrastructure/gateway-handoff.js');
     const { inspectInstalledHandoff } = await import('../infrastructure/installed-handoff.js');
     const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope);
-    const { id, generation, inventory, plan } = await inspectInstalledHandoff(scope, { gateway, execution: this.orchestrator });
+    const policy = this.managedPair(scope);
+    const inspectFirst = async () => {
+      const { reviewInitialRoute } = await import('../project/initial-route.js');
+      const current = await this.initialRouteHost(scope, false);
+      const observed = await reviewInitialRoute(scope, current.policy, current.host);
+      const selected = await gateway.selected();
+      if (observed.id !== selected.id || !isDeepStrictEqual(observed.generation, selected.generation))
+        throw Error('Initial gateway adoption must be confirmed before preparing listeners');
+      return observed;
+    };
+    const { id, generation, inventory, plan } = this.requiresManagedPair && policy?.initial?.listeners
+      ? await inspectFirst() : await inspectInstalledHandoff(scope, { gateway, execution: this.orchestrator });
     this.assertHandoffIdle(scope);
     if (!isDeepStrictEqual(binding, await this.stopDefinition({ project, stack, applications: true }, true)))
       throw Error('The installed allocation changed during inspection');
-    const policy = this.managedPair(scope);
     if (!this.installedHandoff || (this.requiresManagedPair && !policy))
       throw Error('The recipient has no verified installed handoff pair');
     const destination = policy?.slots[generation.slot === 'a' ? 'b' : 'a'];
@@ -844,8 +913,14 @@ export class ProjectService extends EventEmitter {
       const { prepareInitialGroup } = await import('../project/initial-listener-installation.js');
       const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope);
       const current = await gateway.selected();
+      const { reviewInitialRoute } = await import('../project/initial-route.js');
+      const initial = await this.initialRouteHost(scope, true);
+      const reviewed = await reviewInitialRoute(scope, policy, initial.host);
+      if (reviewed.id !== current.id || reviewed.inventory !== request.membership ||
+          initial.binding.fingerprint !== request.definition)
+        throw Error('The initial request does not identify the adopted gateway');
       const confirm = async () => {
-        this.assertHandoffIdle(scope, true);
+        await initial.host.confirm();
         const binding = await this.stopDefinition({ ...scope, applications: true }, true);
         const observed = await this.orchestrator.inspectStackExecution({ project, stack: 'deployed' });
         if (binding.fingerprint !== request.definition || binding.runtime?.project !== project ||

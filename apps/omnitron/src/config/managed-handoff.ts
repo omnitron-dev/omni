@@ -30,6 +30,18 @@ export interface GatewaySocketBinding {
   ports: Record<string, number>;
 }
 
+/** One socket in the incumbent's attested process table. Only the first
+ * adoption can observe an existing IPv4 wildcard. Future listeners must
+ * use the private loopback address. */
+export interface InitialListenerBinding {
+  app: string;
+  process: string;
+  pid: number;
+  transport: 'http' | 'websocket';
+  host: '127.0.0.1' | '0.0.0.0';
+  port: number;
+}
+
 export type Slot = 'a' | 'b';
 interface Installation {
   artifactSha256: string;
@@ -69,5 +81,7 @@ export interface ManagedHandoff {
     expiresAt: number;
     route: string;
     source: StackExecutionPlan;
+    listeners?: readonly InitialListenerBinding[];
+    rollback?: import('./managed-rollback-compatibility.js').ManagedRollbackCompatibility;
   };
 }

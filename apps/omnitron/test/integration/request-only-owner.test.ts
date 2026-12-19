@@ -155,7 +155,8 @@ it('serves a second installed HTTP listener through startApp without starting a 
     const execution = Object.assign(owner, {
       getExecutionOwnerPid: () => process.pid, getExecutionOwnerRuntime: async () => runtime,
     });
-    const host = { execution, store: db, cwd: root, config };
+    const confirm = vi.fn(async () => {});
+    const host = { execution, store: db, cwd: root, config, confirm };
     const adapter = path.join(b.entry.cwd, 'node_modules/@omnitron-dev/omnitron/dist/orchestrator/bootstrap-process.js');
     const input: InitialListeners = {
       source: await owner.inspectStackExecution({ project: 'sample', stack: 'deployed' }),
@@ -178,6 +179,8 @@ it('serves a second installed HTTP listener through startApp without starting a 
     const other = structuredClone(input);
     other.owner.execution!.lifetime = 'reused-pid';
     await expect(startInitialListeners(other, host)).rejects.toThrow(/owner/i);
+    confirm.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('exclusive admission revoked'));
+    await expect(startInitialListeners(input, host)).rejects.toThrow('exclusive admission revoked');
     expect(start).not.toHaveBeenCalled();
 
     // Absence after an uncertain submission is not proof that a fork never ran.

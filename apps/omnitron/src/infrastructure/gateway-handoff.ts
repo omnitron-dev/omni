@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, open, readFile, readdir, readlink, realpath, renam
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
-import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
+import { GATEWAY_STATIC_ROOT, gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { releaseTreeDigest } from '../release/runtime-provenance.js';
 import { withControlDeadline } from '../daemon/private-control-client.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
@@ -24,13 +24,15 @@ export interface GatewayGeneration {
   readonly listeners: Readonly<Record<string, string>>;
 }
 
-type Selection = { id: string; generation: GatewayGeneration };
+export type GatewaySelection = { id: string; generation: GatewayGeneration };
+type Selection = GatewaySelection;
 type Transition = {
   from: string; to: string; state: 'pending' | 'accepted' | 'returned' | 'delegating';
   /** Exact request which may have reached the owner. */
   work?: string;
   /** Current assignment survives a later, uncommitted transfer and its rollback. */
   assignment?: string;
+  requests?: true;
 };
 type Execution = Pick<OrchestratorControl,
   'inspectStackExecution' | 'refreshObservation' | 'getApp' | 'retireInstalledPredecessor'> &
@@ -140,6 +142,16 @@ function canonical(generation: GatewayGeneration): GatewayGeneration {
   return { manifestSha256, owner, inventory, slot, build, tree, listeners: Object.fromEntries(entries.sort(([a], [b]) => a < b ? -1 : 1)) };
 }
 
+export function gatewaySelection(scope: Scope, generation: GatewayGeneration): GatewaySelection {
+  const { project, stack } = scope;
+  if (!scopeName.test(project) || !scopeName.test(stack) || project.length + stack.length > 221)
+    throw Error('Invalid gateway scope');
+  const normalized = canonical(generation);
+  const id = hash(['gateway/v1', 'live-' + project + '-' + stack, normalized]);
+  Object.freeze(normalized.listeners);
+  return Object.freeze({ id, generation: Object.freeze(normalized) });
+}
+
 async function sync(path: string) {
   const dir = await open(path, 'r');
   try { await dir.sync(); } finally { await dir.close(); }
@@ -167,6 +179,7 @@ async function optional<T>(action: () => Promise<T>): Promise<T | undefined> {
 /** The gateway mounts the trusted static root read-only. The live link is the
  * only commit point. Existing connections keep their accepted sockets. */
 export class GatewayHandoff {
+  private readonly scope: Scope;
   private readonly project: string;
   private readonly current: string;
   private readonly live: string;
@@ -176,6 +189,7 @@ export class GatewayHandoff {
     if (!scopeName.test(project) || !scopeName.test(stack) || project.length + stack.length > 221)
       throw Error('Invalid gateway scope');
     this.project = project;
+    this.scope = { project, stack };
     this.current = gatewayStaticLinkName(project, stack);
     this.live = 'live-' + project + '-' + stack;
     this.routes = 'routes-' + project + '-' + stack;
@@ -195,10 +209,15 @@ export class GatewayHandoff {
   }
 
   private describe(generation: GatewayGeneration): Selection {
-    const normalized = canonical(generation);
-    const id = hash(['gateway/v1', this.live, normalized]);
-    Object.freeze(normalized.listeners);
-    return Object.freeze({ id, generation: Object.freeze(normalized) });
+    return gatewaySelection(this.scope, generation);
+  }
+
+  private async fleetPublisher() {
+    if (this.root !== GATEWAY_STATIC_ROOT || process.getuid?.() === 0) return undefined;
+    await regularDirectory(this.root);
+    if ((await lstat(this.root)).uid !== 0) return undefined;
+    const { requestGatewayPublication } = await import('./gateway-publisher.js');
+    return requestGatewayPublication;
   }
 
   private links({ slot, build, listeners }: GatewayGeneration) {
@@ -310,8 +329,13 @@ export class GatewayHandoff {
 
   /** Bind an already serving build before the gateway enables live routing.
    * A retry after either rename can finish only the same adoption. */
-  async adopt(generation: GatewayGeneration, witness: GatewayWitness) {
+  async adopt(generation: GatewayGeneration, witness: GatewayWitness, admission?: string) {
     const active = this.describe(generation);
+    const publisher = await this.fleetPublisher();
+    if (publisher) {
+      if (!admission) throw Error('Fleet gateway adoption requires an initial route review');
+      return publisher(this.scope, { operation: 'adopt', source: active.id, admission }, witness);
+    }
     return this.locked(async () => {
       const link = await readlink(join(this.root, this.current));
       const existing = await optional(() => this.selectedId());
@@ -363,6 +387,7 @@ export class GatewayHandoff {
     if (raw === undefined) return undefined;
     const value: Transition = JSON.parse(raw);
     if (!digest.test(value.from) || !digest.test(value.to) || value.from === value.to ||
+        (value.requests !== undefined && (value.requests !== true || value.assignment || value.work)) ||
         !['pending', 'accepted', 'returned', 'delegating'].includes(value.state) ||
         (value.state === 'delegating' && !value.work) ||
         (value.assignment !== undefined && (typeof value.assignment !== 'string' || !digest.test(value.assignment))) ||
@@ -391,16 +416,55 @@ export class GatewayHandoff {
   }
 
   /** Reconcile an interrupted exchange before any old listener may be retired. */
-  recover(witness: GatewayWitness) {
+  async recover(witness: GatewayWitness, pair?: { from: string; to: string }) {
+    const publisher = await this.fleetPublisher();
+    if (publisher) return publisher(this.scope, { operation: 'recover' }, witness);
     return this.locked(async () => {
       const prior = await this.read();
+      if (pair && (prior?.from !== pair.from || prior.to !== pair.to || prior.assignment || prior.work ||
+          (prior.state !== 'pending' && prior.state !== 'returned')))
+        throw Error('The gateway journal differs from the approved return');
       if (prior?.state === 'delegating') throw Error('Resume the exact installed worker transfer');
+      if (prior?.state === 'pending' && prior.requests) throw Error('Resume the reviewed request listener exchange');
       if (prior?.state === 'pending') await this.restore(prior, witness);
       return this.selected();
     });
   }
 
   async switch(expected: string, next: GatewayGeneration, witness: GatewayWitness, transfer?: InstalledGatewayTransfer) {
+    const publisher = await this.fleetPublisher();
+    if (publisher) {
+      if (transfer) throw Error('The first gateway publication cannot delegate background work');
+      return publisher(this.scope, { operation: 'switch', source: expected, target: this.describe(next).id }, witness);
+    }
+    return this.exchange(expected, next, witness, transfer);
+  }
+
+  /** Only the first, separately witnessed request group can return traffic to
+   * the same release's ordinary listeners. This does not move a worker grant. */
+  async moveRequests(source: GatewayGeneration, next: GatewayGeneration, witness: GatewayWitness,
+    verifyRequests: (generation: GatewayGeneration) => Promise<void>) {
+    const from = this.describe(source), to = this.describe(next);
+    const a = from.generation, b = to.generation;
+    if (typeof verifyRequests !== 'function' || a.slot === b.slot || a.build !== b.build || a.tree !== b.tree ||
+        a.manifestSha256 !== b.manifestSha256 || a.owner !== b.owner || a.inventory !== b.inventory)
+      throw Error('The request listener exchange must preserve the reviewed release');
+    const requests = a.slot === 'b' ? from : to;
+    const confirm = async () => verifyRequests(requests.generation);
+    const attest: GatewayWitness = async (selection, phase) => {
+      if (selection.id !== from.id && selection.id !== to.id) throw Error('Unexpected request listener generation');
+      // A failed return to B must not require B to be healthy to restore
+      // the ordinary, independently verified A listeners.
+      if (a.slot === 'b' || selection.id === requests.id) await confirm();
+      await witness(selection, phase);
+    };
+    const publisher = await this.fleetPublisher();
+    if (publisher) return publisher(this.scope, { operation: 'moveRequests', source: from.id, target: to.id }, attest);
+    return this.exchange(from.id, b, attest, undefined, true);
+  }
+
+  private async exchange(expected: string, next: GatewayGeneration, witness: GatewayWitness,
+    transfer?: InstalledGatewayTransfer, requests = false) {
     const candidate = this.describe(next);
     const request = transfer && structuredClone({ stop: transfer.stop, candidate: transfer.candidate, listeners: transfer.listeners,
       ...(transfer.sockets && { sockets: transfer.sockets }) });
@@ -408,6 +472,16 @@ export class GatewayHandoff {
     const nextAssignment = request && assignment(request.candidate, request.sockets);
     return this.locked(async () => {
       const prior = await this.read();
+      if (prior?.state === 'pending' && Boolean(prior.requests) !== requests)
+        throw Error('Resume the reviewed request listener exchange');
+      if (prior?.requests && !requests && ((prior.from === expected && prior.to === candidate.id) ||
+          (prior.to === expected && prior.from === candidate.id)))
+        throw Error('Resume the reviewed request listener exchange');
+      if (requests && (prior?.assignment || prior?.work || !prior ||
+          (prior.requests ? !((prior.from === expected && prior.to === candidate.id) ||
+            (prior.to === expected && prior.from === candidate.id && prior.state !== 'pending')) :
+            candidate.generation.slot !== 'a' || prior.state !== 'accepted' || prior.to !== expected)))
+        throw Error('The request listener exchange requires a published request group');
       const ready = async () => {
         if (!request || !transfer) return;
         await checkListenerOperations(transfer.execution, request.candidate, candidate.generation.manifestSha256,
@@ -466,6 +540,8 @@ export class GatewayHandoff {
         return delegate();
       }
       if (prior?.state === 'pending') {
+        if (prior.from !== expected || prior.to !== candidate.id)
+          throw Error('Resume the exact interrupted gateway operation');
         await this.restore(prior, witness);
         throw Error('Interrupted gateway switch was returned to the original release');
       }
@@ -490,7 +566,8 @@ export class GatewayHandoff {
       if (prior?.assignment && !transfer) throw Error('A delegated gateway requires a worker transfer');
       const a = current.generation, b = candidate.generation;
       if (current.id !== expected || a.owner !== b.owner || a.inventory !== b.inventory || a.slot === b.slot ||
-          a.manifestSha256 === b.manifestSha256 || !isDeepStrictEqual(Object.keys(a.listeners), Object.keys(b.listeners)) ||
+          (a.manifestSha256 === b.manifestSha256) !== requests || !isDeepStrictEqual(Object.keys(a.listeners), Object.keys(b.listeners)) ||
+          (requests && Object.values(a.listeners).some(id => Object.values(b.listeners).includes(id))) ||
           Object.keys(a.listeners).some(key => a.listeners[key] === b.listeners[key]))
         throw Error('Incompatible source, owner, inventory or listener generation');
       const confirm = async () => {
@@ -556,6 +633,7 @@ export class GatewayHandoff {
       await this.inspect(candidate.id);
       if (request && work) await this.reserveWorkers(request.stop, request.candidate, work, prior?.assignment ? undefined : expected);
       const change: Transition = { from: expected, to: candidate.id, state: 'pending',
+        ...(requests && { requests: true }),
         ...(prior?.assignment && { assignment: prior.assignment }) };
       await this.record(change);
       try {
@@ -576,7 +654,7 @@ export class GatewayHandoff {
           await this.record({ ...change, state: 'delegating', work });
         } else {
           const reverse = prior?.state === 'accepted' && prior.to === expected && prior.from === candidate.id;
-          await this.record(reverse ? { from: prior.from, to: prior.to, state: 'returned' } : { ...change, state: 'accepted' });
+          await this.record(reverse ? { ...change, from: prior.from, to: prior.to, state: 'returned' } : { ...change, state: 'accepted' });
           return observed;
         }
       } catch (error) {

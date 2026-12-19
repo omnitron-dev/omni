@@ -2,6 +2,11 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
+import { topologyRevision } from '../project/topology-plan.js';
+import { meshManagementIdentity } from '../cluster/mesh-link.js';
+import type { SlaveConnector } from '../cluster/slave-connector.js';
+import type { ManagedHandoff } from '../config/managed-handoff.js';
+import type { GatewayPublication } from '../infrastructure/gateway-publisher.js';
 import { readPreservationReview } from '../shared/release-reading.js';
 import { deploymentProgressKey } from '../shared/release-reading.js';
 /**
@@ -163,6 +168,30 @@ export interface DeployTarget {
   apps?: string[];
   /** What to call this node in logs and progress events. */
   label?: string;
+}
+
+/** Trusted Fleet inputs. Neither the policy nor a credential is part of a
+ * receiver request. Changing the pinned endpoint invalidates this review. */
+export interface InitialGatewayReview {
+  project: string;
+  stack: string;
+  policy: ManagedHandoff;
+  definition: string;
+  membership: string;
+  binding: GatewayPublication['binding'];
+  expiresAt: number;
+}
+
+function gatewayEndpoint(target: DeployTarget) {
+  const { host, sshPort: port, username, expectedHostFingerprint, registrationId } = target;
+  if (!registrationId || !expectedHostFingerprint || target[serviceAccount])
+    throw Error('Initial gateway adoption requires a registered administrative endpoint');
+  return { identity: meshManagementIdentity(registrationId, { host, port: port ?? 22, username: username ?? 'root', expectedHostFingerprint }),
+    port: target.daemonPort ?? 9700, nodeId: registrationId };
+}
+
+export function initialGatewayDigest(target: DeployTarget, review: InitialGatewayReview) {
+  return topologyRevision(['omnitron/fleet-initial-gateway/v1', gatewayEndpoint(target), review]);
 }
 
 function administrativeTarget(target: DeployTarget): DeployTarget {
@@ -2444,6 +2473,93 @@ export class RemoteDeployer {
     } finally {
       await fsp.rm(staging, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  /** Adopt only the already-serving route. Fleet and the pinned node
+   * independently reconstruct the same plan. The receiver consumes the
+   * administrative grant through its local one-shot publication service. */
+  async adoptInitialGateway(target: DeployTarget, connector: Pick<SlaveConnector, 'pinnedService'>,
+    review: InitialGatewayReview, digest: string) {
+    const machine = { ...target };
+    this.assertManagedTarget(machine);
+    const { nodeId, port, identity } = gatewayEndpoint(machine);
+    const fixed = structuredClone(review);
+    const { project, stack, definition, membership, policy, binding, expiresAt } = fixed;
+    const scope = { project, stack };
+    const { initial, slots } = policy;
+    if (initialGatewayDigest(machine, fixed) !== digest || policy.nodeId !== nodeId || !initial ||
+        expiresAt > initial.expiresAt || policy.sockets.container !== binding.container ||
+        policy.sockets.volume !== binding.volume || ![definition, membership].every(s => /^[a-f0-9]{64}$/.test(s)))
+      throw Error('Initial gateway approval does not match the registered recipient and socket review');
+    const { incumbentRoute } = await import('../project/initial-route.js');
+    const { managedInstallationDigest } = await import('../project/managed-handoff.js');
+    const { gatewayPublicationDigest, reviewGatewayPublication } = await import('../infrastructure/gateway-publisher.js');
+    const { id: route, generation: source } = incumbentRoute(scope, policy);
+    const installations = managedInstallationDigest(slots.b);
+    const admission = topologyRevision(['omnitron/initial-route/v1', project, stack, policy, membership]);
+    const grant: GatewayPublication = { protocol: 1, ...scope, operation: 'adopt', admission, source, binding, expiresAt };
+    const publication = gatewayPublicationDigest(grant);
+    reviewGatewayPublication(grant, publication);
+    const receipt = { protocol: 1 as const, ...scope, route };
+    const expected = { ...receipt, membership, installations, definition, digest: admission,
+      source: slots.a.identity, target: slots.b.identity };
+    const selected = { ...receipt, membership, installations, definition, runtime: initial.source.stack,
+      revision: initial.source.revision, owner: source.owner, inventory: source.inventory, manifestSha256: source.manifestSha256 };
+    return this.underLease(machine, 'initial gateway ' + project + '/' + stack, async () => {
+      const rpc = connector.pinnedService(machine.host, port, nodeId, identity, 'OmnitronProject');
+      const confirm = async () => {
+        await this.confirmLease(machine, 'confirm initial gateway review');
+        reviewGatewayPublication(grant, publication);
+      };
+      if (!isDeepStrictEqual(await rpc('reviewNodeInitialRoute', scope, confirm), expected))
+        throw Error('The recipient did not confirm this initial gateway review');
+      // The operation can complete before the RPC reply reaches the controller.
+      // Never issue a second mutation. Require both a verified Fleet receipt
+      // and a new read of the exact selected generation on the pinned node.
+      const reply = await this.withGatewayPublication(machine, grant, publication, async () => {
+        try { return { result: await rpc('adoptNodeInitialRoute', { ...scope, digest: admission }, confirm) }; }
+        catch (error) { return { error }; }
+      });
+      const observed = await rpc('inspectNodeHandoff', scope, confirm);
+      if (('result' in reply && !isDeepStrictEqual(reply.result, receipt)) || !isDeepStrictEqual(observed, selected))
+        throw Error('Initial gateway publication is unconfirmed. Inspect the retained operation before continuing',
+          { cause: 'error' in reply ? reply.error : undefined });
+      return { ...expected, publication, reconciled: 'error' in reply };
+    });
+  }
+
+  /** Only the registered administrative connection can hold the publication
+   * lock. The recipient's authenticated project RPC performs the live checks
+   * concurrently. Neither result by itself is a successful publication. */
+  async withGatewayPublication<T>(target: DeployTarget, grant: GatewayPublication,
+    digest: string, invoke: () => Promise<T>): Promise<T> {
+    this.assertManagedTarget(target);
+    if (!target.registrationId || target[serviceAccount]) throw Error('Gateway publication requires a registered administrative endpoint');
+    const publication = structuredClone(grant);
+    const { reviewGatewayPublication } = await import('../infrastructure/gateway-publisher.js');
+    reviewGatewayPublication(publication, digest);
+    const payload = Buffer.from(JSON.stringify(publication)).toString('base64url');
+    if (payload.length > 96 * 1024) throw Error('Oversized Fleet gateway publication');
+    return this.underLease(target, 'gateway ' + publication.project + '/' + publication.stack, async () => {
+      const bundle = await this.inspectInstalledBundle(target);
+      const runtime = bundle.applicationRuntime;
+      assertResidentApplicationRuntime(runtime);
+      if (!runtime.execution?.lifetime || bundle.managed?.applicationAccount?.uid !== publication.binding.uid ||
+          stackDefinitionFingerprint(runtime) !== publication.source.owner)
+        throw Error('Gateway publication does not match the service account and resident owner');
+      reviewGatewayPublication(publication, digest);
+      const [administration, receiver] = await Promise.allSettled([
+        this.sshExec(target, 'omnitron --json fleet gateway-operation ' + shellEscape(payload) + ' --review ' + shellEscape(digest), 200_000),
+        Promise.resolve().then(invoke),
+      ]);
+      if (receiver.status === 'rejected') throw receiver.reason;
+      if (administration.status === 'rejected') throw administration.reason;
+      const receipt = JSON.parse(administration.value);
+      if (receipt?.ok !== true || receipt.data?.digest !== digest || receipt.data?.operation !== publication.operation)
+        throw Error('The reviewed Fleet gateway operation was not confirmed');
+      assertSameApplicationRuntime(runtime, (await this.inspectInstalledBundle(target)).applicationRuntime);
+      return receiver.value;
+    });
   }
 
   /** Recheck under the receiver's gateway lock before publishing. A generation

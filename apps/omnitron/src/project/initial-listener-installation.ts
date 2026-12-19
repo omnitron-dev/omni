@@ -2,8 +2,10 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { IEcosystemConfig } from '../config/types.js';
 import type { GatewayGeneration } from '../infrastructure/gateway-handoff.js';
-import { verifySelectedSockets } from '../infrastructure/gateway-listeners.js';
-import { inventory, verifySourcePorts } from '../infrastructure/installed-handoff.js';
+import { ensureStandbySockets, verifySelectedSockets } from '../infrastructure/gateway-listeners.js';
+import { initialInventory, verifySourcePorts } from '../infrastructure/installed-handoff.js';
+import { verifyGatewayWebSocket } from '../infrastructure/gateway-websocket.js';
+import { initialWebSockets } from './initial-websocket.js';
 import { startInitialListeners, verifyInitialListeners, type InitialListeners, type InitialListenerHost,
   type InitialReceipt } from '../orchestrator/initial-handoff.js';
 import { validRequestOnlyEntry } from '../release/origin.js';
@@ -95,22 +97,47 @@ export function initialRoute(binding: Binding, receipt: InitialReceipt): Gateway
     owner: policy.owner, listeners };
 }
 
+export function requestSocketBindings(policy: ManagedHandoff, receipt: InitialReceipt) {
+  const pins = policy.initial?.listeners;
+  if (!pins?.length) throw Error('Missing initial listener review');
+  const oldPids = new Set(pins.map(pin => pin.pid));
+  return pins.map(pin => {
+    const app = pin.app.replace('/deployed/', '/requests/');
+    const [member, duplicate] = receipt.listeners.filter(item => item.app === app && item.process === pin.process);
+    const port = pin.port + policy.sockets.offset;
+    if (app === pin.app || !member || duplicate || !Number.isSafeInteger(member.pid) || member.pid < 1 ||
+        oldPids.has(member.pid) ||
+        !Number.isSafeInteger(port) || port <= pin.port || port > 65535)
+      throw Error('Missing or ambiguous request-only listener binding');
+    return { ...pin, app, pid: member.pid, host: '127.0.0.1' as const, port };
+  });
+}
+
 /** Bring up only the independently sealed listener role. No communication
  * failure, including a lost reply from startApp, authorizes stopping the source. */
 export async function prepareInitialGroup(binding: Binding, host: InitialListenerHost, confirm: () => Promise<void>) {
   const { request, policy, generation } = binding;
   const input = await initialListenerInput(binding, host);
   const scope = request.project + '-' + request.stack;
-  await verifySelectedSockets(scope, Object.keys(generation.listeners), policy.sockets, 'a', confirm);
-  const receipt = await startInitialListeners(input, host);
+  const roles = Object.keys(generation.listeners);
+  await verifySelectedSockets(scope, roles, policy.sockets, 'a', confirm, undefined, policy.initial?.listeners);
+  const receipt = await startInitialListeners(input, { ...host, confirm });
   const target = initialRoute(binding, receipt);
+  const pins = requestSocketBindings(policy, receipt);
+  const webSockets = initialWebSockets(host.execution);
   const recheck = async () => {
     await confirm();
     await verifyInitialListeners(input, host, receipt);
-    const members = inventory(host, receipt.plan, target.manifestSha256);
+    const declared = await webSockets(receipt.plan, target.manifestSha256, pins);
+    const members = initialInventory(host, receipt.plan, target.manifestSha256, pins, declared);
     verifySourcePorts({ source: target, offset: policy.sockets.offset, sockets: policy.sockets }, members);
     if (topologyRevision(input) !== receipt.digest) throw Error('Request-only allocation differs from its initial review');
   };
   await recheck();
+  await ensureStandbySockets(scope, roles, policy.sockets, recheck);
+  await verifySelectedSockets(scope, roles, policy.sockets, 'b', recheck, undefined, pins);
+  const declared = await webSockets(receipt.plan, target.manifestSha256, pins);
+  for (const [port, path] of declared) await verifyGatewayWebSocket(port, path);
+  if (declared.size) await verifySelectedSockets(scope, roles, policy.sockets, 'b', recheck, undefined, pins);
   return { target, receipt };
 }

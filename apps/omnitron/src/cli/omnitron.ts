@@ -1236,6 +1236,25 @@ fleet
     }
   });
 
+// One registered deployment lease, one exact route pair. The service account
+// may only attest the witnesses; it cannot select a path or another build.
+fleet
+  .command('gateway-operation <publication>', { hidden: true })
+  .requiredOption('--review <digest>', 'Digest of the approved Fleet gateway operation')
+  .structuredAction(async (publication: string, opts: { review: string }) => {
+    const { serveGatewayPublication } = await import('../infrastructure/gateway-publisher.js');
+    const { emitJson, emitSuccess, emitError } = await import('../commands/output.js');
+    try {
+      if (publication.length > 96 * 1024 || !/^[A-Za-z0-9_-]+$/.test(publication)) throw Error('Invalid Fleet gateway publication');
+      const grant = JSON.parse(Buffer.from(publication, 'base64url').toString('utf8'));
+      const result = await serveGatewayPublication(grant, opts.review);
+      if (!emitJson(result)) emitSuccess('Confirmed gateway publication ' + result.digest);
+    } catch (error) {
+      emitError((error as Error).message);
+      process.exitCode = 1;
+    }
+  });
+
 // Only a candidate installed in a verified host operation can retire older bundles.
 fleet
   .command('retain-bundles <receipt> <keep> <digest>', { hidden: true })

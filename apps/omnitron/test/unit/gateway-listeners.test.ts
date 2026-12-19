@@ -87,13 +87,55 @@ function observation(slot: 'a' | 'b' = 'a') {
   const established = '\nESTAB 0 0 127.0.0.1:' + (port + 1) + ' 127.0.0.1:54000';
   const sockets = vi.fn<GatewayDrainHost['sockets']>(async args => args[0] === '-Hxan' ? unix : tcp);
   const host = { ...state.host, sockets };
-  return { ...state, unix, tcp, established, sockets, base, port,
+  return { ...state, host, unix, tcp, established, sockets, base, port,
     verifySlot: () => verifySelectedSockets(scope, roles, binding, slot, state.confirm, host),
     drain: () => drainGatewaySockets(scope, roles, binding, slot, state.confirm, host),
   };
 }
 
 afterEach(() => { vi.useRealTimers(); });
+
+const incumbent = [
+  { app: 'sample/deployed/api', process: 'http', pid: 210, transport: 'http', host: '0.0.0.0', port: 4001 },
+  { app: 'sample/deployed/api', process: 'http', pid: 210, transport: 'websocket', host: '127.0.0.1', port: 4002 },
+] as const;
+const legacy = ['LISTEN 0 512 0.0.0.0:4001 0.0.0.0:* users:(("node",pid=210,fd=8))',
+  'LISTEN 0 512 127.0.0.1:4002 0.0.0.0:* users:(("node",pid=210,fd=10))'].join('\n');
+
+it('checks one existing wildcard listener under an exact first-adoption PID review only', async () => {
+  const f = observation();
+  f.sockets.mockResolvedValueOnce(f.unix).mockResolvedValueOnce(legacy + f.established);
+  await verifySelectedSockets(scope, roles, binding, 'a', f.confirm, f.host, incumbent);
+  expect(f.sockets.mock.calls[1]?.[0]).toEqual(['-Htanp4', '( sport = :4001 or sport = :4002 )']);
+  f.sockets.mockResolvedValueOnce(f.unix).mockResolvedValueOnce(legacy);
+  await expect(f.verifySlot()).rejects.toThrow('Incomplete gateway listener');
+  await expect(verifySelectedSockets(scope, roles, binding, 'b', f.confirm, f.host, incumbent)).rejects.toThrow('Initial listener');
+});
+
+it('requires the reviewed PID, loopback and shifted TCP ports for every request-only listener', async () => {
+  const f = observation('b');
+  const pins = incumbent.map(item => ({ ...item, port: item.port + binding.offset, host: '127.0.0.1' as const }));
+  const tcp = f.tcp.split('\n').map(line => line + ' users:(("node",pid=210,fd=5))').join('\n');
+  const check = () => verifySelectedSockets(scope, roles, binding, 'b', f.confirm, f.host, pins);
+  f.sockets.mockResolvedValueOnce(f.unix).mockResolvedValueOnce(tcp);
+  await check();
+  expect(f.sockets.mock.calls[1]?.[0]).toEqual(['-Htanp4', '( sport = :14001 or sport = :14002 )']);
+  f.sockets.mockResolvedValueOnce(f.unix).mockResolvedValueOnce(tcp.replace('pid=210', 'pid=209'));
+  await expect(check()).rejects.toThrow('reviewed process');
+  f.sockets.mockResolvedValueOnce(f.unix).mockResolvedValueOnce(tcp.replace('127.0.0.1', '0.0.0.0'));
+  await expect(check()).rejects.toThrow('reviewed process');
+});
+
+it.each([legacy.replace('210', '219'), legacy.replace('0.0.0.0:', '127.0.0.1:'),
+  legacy.replace('users:(("node",pid=210,fd=8))', ''), legacy.split('\n')[0]!, legacy + '\n' + legacy,
+  legacy.replace('fd=8)', 'fd=8),("other",pid=300,fd=4)'),
+  legacy + '\nESTAB 0 0 192.0.2.4:4001 192.0.2.9:3402'])(
+  'refuses uncertain, externally connected or changed listeners before draining case %#', async text => {
+    const f = observation();
+    f.sockets.mockResolvedValueOnce(f.unix).mockResolvedValueOnce(text);
+    await expect(drainGatewaySockets(scope, roles, binding, 'a', f.confirm, f.host, incumbent)).rejects.toThrow();
+    expect(f.start).not.toHaveBeenCalled();
+  });
 
 it.each(['a', 'b'] as const)('checks the selected %s paths and listener ports with traffic present', async slot => {
   const f = observation(slot);

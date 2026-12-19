@@ -670,6 +670,16 @@ export class ProjectRpcService {
   }
 
   @Public({ auth: { roles: ['service_role'] } })
+  async reviewNodeInitialRoute(data: import('../shared/dto/stack-execution.js').StackExecutionScope) {
+    return this.projectService.reviewNodeInitialRoute(data);
+  }
+
+  @Public({ auth: { roles: ['service_role'] } })
+  async adoptNodeInitialRoute(data: import('../shared/dto/stack-execution.js').StackExecutionScope & { digest: string }) {
+    return this.projectService.adoptNodeInitialRoute(data);
+  }
+
+  @Public({ auth: { roles: ['service_role'] } })
   async inspectNodeHandoff(data: import('../shared/dto/stack-execution.js').StackExecutionScope) {
     return this.projectService.inspectNodeHandoff(data);
   }

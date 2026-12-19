@@ -19,11 +19,15 @@ interface ApplicationClosure {
 }
 
 export async function stageApplicationClosure(source: string, directory: string, entry: IEcosystemAppEntry, checkouts: readonly string[],
-  verifyPackage?: import('./registry-framework.js').RegistryFramework['verifyPackage']): Promise<void> {
+  verifyPackage?: import('./registry-framework.js').RegistryFramework['verifyPackage'], copied?: () => void): Promise<void> {
   const nodeOptions = releaseOptionsForEnv(entry.env);
   const packages = await installedGraph(source, new Map(), await Promise.all(checkouts.map(root => fs.realpath(root))));
   const destinations = packages.map((_, index) => index === 0 ? directory : path.join(directory, 'node_modules/.omnitron', String(index)));
   await materializeGraph(packages, destinations, { application: true });
+  // Every subsequent read uses the private copies and the captured dependency
+  // graph. A new compiler may now write to the checkout. Only successful
+  // completion of this function authorizes use of the staged application.
+  copied?.();
   await verifyPublishedImports(packages, destinations);
   if (entry.bootstrap) {
     // Every bootstrap resolves its private Titan from the application package.

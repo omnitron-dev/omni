@@ -87,6 +87,12 @@ export interface BuildOptions {
   outputDir?: string;
 }
 
+interface ReleasePipeline {
+  compiled(): void;
+  copied(): void;
+  beforeArchive(): Promise<void>;
+}
+
 // =============================================================================
 // Builder
 // =============================================================================
@@ -230,7 +236,7 @@ export class ArtifactBuilder {
   }
 
   private async buildWithSession(
-    entry: IEcosystemAppEntry, options?: BuildOptions, session?: PackSession, sealed?: () => Promise<void>,
+    entry: IEcosystemAppEntry, options?: BuildOptions, session?: PackSession, pipeline?: ReleasePipeline,
   ): Promise<ArtifactInfo> {
     if (entry.releaseFrom) throw Error('Imported applications must be materialized through a checked release build: ' + entry.name);
     const appDir = this.resolveAppDir(entry, Boolean(options?.releaseCheckouts));
@@ -244,7 +250,7 @@ export class ArtifactBuilder {
     //    produce. See `decideBuild`; every unknown compiles.
     if (!options?.skipBuild) {
       // No other invocation can use a build record keyed by this private checkout.
-      const decision = sealed
+      const decision = pipeline
         ? { action: 'build', because: 'fresh release checkout' }
         : await this.decideRebuild(appDir, session);
       if (decision.action === 'reuse') {
@@ -267,6 +273,7 @@ export class ArtifactBuilder {
     if (!fs.existsSync(distDir)) {
       throw new Error(`No dist/ directory found for ${entry.name}. Build failed?`);
     }
+    pipeline?.compiled();
 
     // The checked release is identified by delivered bytes. Development builds
     // keep their input checksum for the existing redeployment decision.
@@ -274,7 +281,7 @@ export class ArtifactBuilder {
       ? path.relative(fs.realpathSync(this.projectRoot), fs.realpathSync(appDir)) || '.' : undefined;
     const frozen = options?.releaseCheckouts
       ? await this.createFrozenTarball(appDir, artifactPath, entry, options.releaseCheckouts,
-        options.verifyFrameworkPackage, options.migrationPrograms?.get(entry.name), sealed)
+        options.verifyFrameworkPackage, options.migrationPrograms?.get(entry.name), pipeline)
       : undefined;
     const checksum = frozen?.sha256 ?? await this.createTarball(appDir, artifactPath, entry.name, session);
 
@@ -301,7 +308,7 @@ export class ArtifactBuilder {
     // Recorded on the reuse path too: a run that compiles nothing can still
     // rebuild a vendored package while packing, and that leaves the record
     // of an app that was never touched describing inputs it no longer has.
-    if (!options?.skipBuild && !sealed) await this.recordBuild(appDir, session);
+    if (!options?.skipBuild && !pipeline) await this.recordBuild(appDir, session);
 
     const stat = fs.statSync(artifactPath);
     const tarballSha256 = options?.releaseCheckouts ? checksum : await sha256File(artifactPath);
@@ -345,9 +352,9 @@ export class ArtifactBuilder {
     const failed: Array<{ app: string; error: string }> = [];
 
     if (options?.freshRelease && options.releaseCheckouts) {
-      // The next compiler may change shared workspace outputs. Let it start only
-      // after all inputs to the preceding tarball are private copies. At most one
-      // archive and one compiler run together, even if the next compile fails.
+      // Compile at most one app while verifying or packing the previous one.
+      // Finish each private copy before releasing the checkout. The second
+      // barrier bounds disk use to two stages and keeps archive writes ordered.
       const results: Array<Promise<ArtifactInfo | { app: string; error: string }>> = [];
       let uncertain: unknown;
       for (const entry of entries) {
@@ -356,11 +363,19 @@ export class ArtifactBuilder {
         let ready!: () => void;
         const staged = new Promise<void>(resolve => { ready = resolve; });
         const started = performance.now();
-        const result = this.buildWithSession(entry, options, undefined, async () => {
-          const elapsed = Math.round(performance.now() - started);
-          await previous;
-          this.logger?.info(`${entry.name}: compiled and staged in ${elapsed} ms, packing archive`);
-          ready();
+        let compiledAt = started, copiedAt = started;
+        const result = this.buildWithSession(entry, options, undefined, {
+          compiled: () => { compiledAt = performance.now(); },
+          copied: () => {
+            copiedAt = performance.now();
+            this.logger?.info(`${entry.name}: build ${Math.round(compiledAt - started)} ms, private copy ${Math.round(copiedAt - compiledAt)} ms`);
+            ready();
+          },
+          beforeArchive: async () => {
+            const verifiedAt = performance.now();
+            await previous;
+            this.logger?.info(`${entry.name}: verified in ${Math.round(verifiedAt - copiedAt)} ms, waited ${Math.round(performance.now() - verifiedAt)} ms for archive slot`);
+          },
         }).catch((error: unknown) => {
           if (uncertainBuildStep(error)) uncertain = error;
           return { app: entry.name, error: error instanceof Error ? error.message : String(error) };
@@ -563,24 +578,31 @@ export class ArtifactBuilder {
   /** A checked release ships all production packages from its clean, target-specific install. */
   private async createFrozenTarball(appDir: string, artifactPath: string, entry: IEcosystemAppEntry, roots: readonly string[],
     verifyPackage?: import('../release/registry-framework.js').RegistryFramework['verifyPackage'],
-    programs: readonly import('../release/migration-programs.js').MigrationProgramInput[] = [], sealed?: () => Promise<void>) {
+    programs: readonly import('../release/migration-programs.js').MigrationProgramInput[] = [], pipeline?: ReleasePipeline) {
     const io = await import('node:fs/promises');
     const { stageApplicationClosure } = await import('../release/application-closure.js');
     const { archiveBundle } = await import('../services/bundle-builder.js');
     const staging = await io.mkdtemp(path.join(os.tmpdir(), 'omnitron-closure-'));
     try {
-      await stageApplicationClosure(appDir, staging, entry, roots, verifyPackage);
-      const { describeReleaseLaunch } = await import('../release/local-installation.js');
       const relativeScript = entry.script && path.relative(appDir, resolveAppPath(this.projectRoot, entry, entry.script));
+      await stageApplicationClosure(appDir, staging, entry, roots, verifyPackage, pipeline?.copied);
+      const { describeReleaseLaunch } = await import('../release/local-installation.js');
       const launch = await describeReleaseLaunch(staging, entry, relativeScript);
       const { packedMigrationPrograms } = await import('../release/migration-programs.js');
       const migrationPrograms = await packedMigrationPrograms(staging, programs);
-      await sealed?.();
+      await pipeline?.beforeArchive();
       const start = performance.now();
       await archiveBundle(staging, artifactPath);
-      this.logger?.info(`${entry.name}: archive packed in ${Math.round(performance.now() - start)} ms`);
-      return { sha256: await sha256File(artifactPath), closureSha256: await sha256File(path.join(staging, '.omnitron-closure.json')), launch, migrationPrograms };
-    } finally { await io.rm(staging, { recursive: true, force: true }); }
+      const packedAt = performance.now();
+      const sha256 = await sha256File(artifactPath);
+      const closureSha256 = await sha256File(path.join(staging, '.omnitron-closure.json'));
+      this.logger?.info(`${entry.name}: archive packed in ${Math.round(packedAt - start)} ms, hashed in ${Math.round(performance.now() - packedAt)} ms`);
+      return { sha256, closureSha256, launch, migrationPrograms };
+    } finally {
+      const cleanup = performance.now();
+      await io.rm(staging, { recursive: true, force: true });
+      this.logger?.info(`${entry.name}: staging cleanup ${Math.round(performance.now() - cleanup)} ms`);
+    }
   }
 
   /**

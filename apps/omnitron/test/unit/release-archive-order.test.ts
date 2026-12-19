@@ -6,6 +6,7 @@ import { ReleaseCommandError } from '@xec-sh/ops/release';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ArtifactBuilder } from '../../src/project/artifact-builder.js';
 import * as bundle from '../../src/services/bundle-builder.js';
+import * as imports from '../../src/release/published-imports.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -64,6 +65,48 @@ it('compresses a private snapshot during the next build and keeps archive order 
   expect(built.map(a => a.checksum)).toEqual(serial.built.map(a => a.checksum));
   for (const app of built)
     expect(createHash('sha256').update(await readFile(app.path)).digest('hex')).toBe(app.tarballSha256);
+});
+
+it('lets the next compiler run during private validation and archives only the original bytes', async () => {
+  const { root, entries, compiler, build } = await fixture();
+  const baseline = await new ArtifactBuilder(root, path.join(root, 'reference')).buildAll(entries, {
+    releaseCheckouts: [root], skipBuild: true,
+  });
+  expect(baseline.failed).toEqual([]);
+  const validate = imports.verifyPublishedImports;
+  const trace: string[] = [];
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(imports, 'verifyPublishedImports').mockImplementationOnce(async (packages, destinations) => {
+    const timeout = setTimeout(release, 3000);
+    try { await started; } finally { clearTimeout(timeout); }
+    trace.push('checked first');
+    expect(await readFile(path.join(destinations[0]!, 'dist/main.js'), 'utf8')).toBe('export default "first"');
+    await validate(packages, destinations);
+  });
+  compiler.mockImplementation(async (_dir, name) => {
+    if (name === 'second') {
+      await writeFile(path.join(root, 'first/dist/main.js'), 'workspace changed');
+      trace.push('compiled second');
+      release();
+    }
+  });
+  const result = await build();
+  expect(trace).toEqual(['compiled second', 'checked first']);
+  expect(result.failed).toEqual([]);
+  expect(result.built.map(item => [item.tarballSha256, item.closureSha256])).toEqual(
+    baseline.built.map(item => [item.tarballSha256, item.closureSha256]));
+});
+
+it('keeps a failed private verification out of the archives and reports the affected app', async () => {
+  const { compiler, build } = await fixture();
+  compiler.mockResolvedValue(undefined);
+  vi.spyOn(imports, 'verifyPublishedImports').mockRejectedValueOnce(Error('private import missing'));
+  const archive = vi.spyOn(bundle, 'archiveBundle');
+  const result = await build();
+  expect(result.failed).toEqual([{ app: 'first', error: 'private import missing' }]);
+  expect(result.built.map(item => item.app)).toEqual(['second', 'third']);
+  expect(archive.mock.calls.map(([, file]) => path.basename(file).split('-')[0])).toEqual(['second', 'third']);
 });
 
 it('drains the previous archive and starts no further app when a compiler outcome is unknown', async () => {

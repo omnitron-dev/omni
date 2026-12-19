@@ -19,6 +19,7 @@ import { OMNITRON_HOME } from '../config/defaults.js';
  *   - Zero Docker dependency
  */
 
+import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { Kysely, sql } from 'kysely';
@@ -28,6 +29,7 @@ import { DEFAULT_ALERT_RULES } from '../database/migrations/011_alerts_nobody_ha
 import { DISK_ALERT_RULE } from '../database/migrations/012_a_disk_nobody_watched.js';
 import { STORAGE_ALERT_RULE } from '../database/migrations/018_host_storage_alert.js';
 import { migrateSlaveDb } from '../database/slave-migrations/index.js';
+import { preparePendingAlerts } from './pending-alerts.js';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 
 
@@ -113,6 +115,31 @@ export interface SlaveDatabase {
 // =============================================================================
 // Service
 // =============================================================================
+
+// Fingerprint of the five trigger definitions from 001_replication_evidence
+// in sqlite_schema name order, with whitespace normalized. A name alone
+// cannot distinguish the old byte counters from the receipt-aware triggers.
+const TRACKED_BUFFER_TRIGGERS = 'd4d8b87a3cea708e2731f8a105c1c903587c7b746d5f912b4cf200f75f87a6bd';
+
+async function hasTrackedBuffer(db: Kysely<SlaveDatabase>): Promise<boolean> {
+  const triggers = await sql<{ sql: string }>`SELECT sql FROM sqlite_schema WHERE type = 'trigger'
+    AND name IN ('sync_buffer_immutable', 'sync_buffer_stats_insert', 'sync_buffer_stats_update',
+                  'sync_buffer_stats_delete', 'sync_buffer_stats_seed') ORDER BY name`.execute(db);
+  const ddl = triggers.rows.map(row => row.sql).join(' ').replace(/\s+/g, ' ').trim();
+  if (createHash('sha256').update(ddl).digest('hex') !== TRACKED_BUFFER_TRIGGERS) return false;
+  // The sequence also covers rows already removed by retention. Both existence
+  // checks seek directly into the (syncedAt, id) index, including on an empty queue.
+  const counters = await sql`SELECT 1 FROM sync_buffer_stats s JOIN sync_replication_state r ON r.id=s.id
+    WHERE s.id=1 AND r.producedThrough=coalesce((SELECT seq FROM sqlite_sequence WHERE name='sync_buffer'),0)
+      AND s.totalRows >= s.syncedRows AND s.syncedRows >= 0
+      AND s.totalBytes >= s.pendingBytes AND s.pendingBytes >= 0
+      AND (s.totalRows > 0) = EXISTS(SELECT 1 FROM sync_buffer)
+      AND (s.syncedRows > 0) = EXISTS(SELECT 1 FROM sync_buffer WHERE syncedAt IS NOT NULL)
+      AND (s.totalRows > s.syncedRows) = EXISTS(SELECT 1 FROM sync_buffer WHERE syncedAt IS NULL)
+      AND (s.syncedRows > 0 OR s.totalBytes = s.pendingBytes)
+      AND (s.totalRows > s.syncedRows OR s.pendingBytes = 0)`.execute(db);
+  return counters.rows.length === 1;
+}
 
 export class SlaveStorageService {
   private db: Kysely<SlaveDatabase> | null = null;
@@ -222,17 +249,11 @@ export class SlaveStorageService {
       CREATE INDEX IF NOT EXISTS idx_sync_pending
       ON sync_buffer (syncedAt, createdAt)
     `.execute(this.db);
-    // A very small ordered set even with millions of queued metrics.
-    // Keep this literal predicate identical to the negotiated alert read.
-    await sql`
-      CREATE INDEX IF NOT EXISTS idx_sync_pending_alerts
-      ON sync_buffer (category, createdAt, id)
-      WHERE category = 'alerts' AND syncedAt IS NULL
-    `.execute(this.db);
 
     await this.createBufferStats();
     await this.createAlertTables();
     await migrateSlaveDb(this.db as Kysely<unknown>);
+    await preparePendingAlerts(this.db);
 
     // logs — column names match OmnitronDatabase.LogsTable (camelCase)
     // id is TEXT (UUID) to match PG schema — allows LogCollectorService to work unchanged
@@ -277,16 +298,16 @@ export class SlaveStorageService {
    * the writer is right only for the writers somebody remembered. A trigger
    * sees every one of them, including a DELETE nobody has written yet.
    *
-   * Recounted once whenever storage opens, in the same transaction that
-   * (re)creates the triggers: the row is then exact from where the triggers
-   * take over, whatever wrote the table before them — an older daemon
-   * without them, a restore, a hand. That is one full pass per daemon start
-   * instead of one per thirty seconds.
+   * A normal backend handoff must not scan the outbox twice. In the
+   * transaction that checks the schema, reuse counters only for the known
+   * trigger set with a matching write frontier. A legacy database, a restore
+   * with missing triggers or inconsistent counters still needs a recount.
    */
   private async createBufferStats(): Promise<void> {
     if (!this.db) return;
 
     await this.db.transaction().execute(async (trx) => {
+      if (await hasTrackedBuffer(trx)) return;
       await sql`
         CREATE TABLE IF NOT EXISTS sync_buffer_stats (
           id INTEGER PRIMARY KEY CHECK (id = 1),

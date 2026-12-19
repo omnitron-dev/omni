@@ -9,6 +9,7 @@ import { TEST_POSTGRES_URL } from '@omnitron-dev/testing/env';
 import { readHostStorage, storageDecision, storageSnapshot } from '../../src/monitoring/host-storage.js';
 import { AlertService } from '../../src/services/alert.service.js';
 import { SlaveStorageService } from '../../src/services/slave-storage.service.js';
+import { pendingAlertPage } from '../../src/services/pending-alerts.js';
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
 import { SyncRpcService } from '../../src/services/sync.rpc-service.js';
 import { projectStorageAlert } from '../../src/services/host-storage-alert.js';
@@ -398,12 +399,9 @@ it('offers negotiated incidents in a short separate page ahead of telemetry, the
   await node();
   const rpc = new SyncRpcService(sync);
   const request = { limit: 1000, storageAlertVersion: 1, criticalAlertVersion: 1 };
-  const plan = await sql<{ detail: string }>`
-    EXPLAIN QUERY PLAN SELECT category, payload, createdAt, cast(id AS text) AS id FROM sync_buffer
-    WHERE syncedAt IS NULL AND category = 'alerts' AND payload ->> 'format' IN (${'critical-alert@1'}, ${'host-storage@1'})
-    ORDER BY createdAt, sync_buffer.id LIMIT 16
-  `.execute(db);
-  expect(plan.rows.map(row => row.detail).join(';')).toContain('idx_sync_pending_alerts');
+  const plan = await sql<{ detail: string }>`EXPLAIN QUERY PLAN ${pendingAlertPage(['critical-alert@1','host-storage@1'], 16)}`.execute(db);
+  expect(plan.rows.map(row => row.detail).join(';')).toContain('sync_alert_order');
+  expect(plan.rows.map(row => row.detail).join(';')).toMatch(/SEARCH b USING INTEGER PRIMARY KEY/);
   expect(plan.rows.map(row => row.detail).join(';')).not.toMatch(/TEMP B-TREE/);
   const fifo = await rpc.drainBuffer({ limit: 1, storageAlertVersion: 1 });
   expect(fifo.entries.map(e => e.payload['n'])).toEqual([0]);

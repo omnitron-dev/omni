@@ -9,7 +9,7 @@
  * Every RPC the node answered could queue behind it, twice a minute.
  *
  * The figures are now one row, `sync_buffer_stats`, kept by the buffer's own
- * triggers and recounted when storage opens. A kept figure is only worth
+ * triggers and recounted when the trigger chain is broken. A kept figure is only worth
  * keeping if it cannot drift, so the first check here is the drift: a long
  * pseudo-random run of every statement shape that writes the buffer —
  * inserts, the ack's update, the routine delete of old delivered rows, and
@@ -30,6 +30,7 @@ import { Kysely, SqliteDialect, sql } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 
 import { SyncService } from '../../src/services/sync.service.js';
+import { indexPendingAlerts, pendingAlertPage } from '../../src/services/pending-alerts.js';
 import { SlaveStorageService } from '../../src/services/slave-storage.service.js';
 import { withDateBinding } from '../../src/database/sqlite-date-binding.js';
 
@@ -153,7 +154,22 @@ describe('a bound that read the whole table to know its size', () => {
     expect((await statsOf(svc))!.totalBytes).toBe(987654321);
   });
 
-  it('recounts when storage opens, whatever wrote the table before', async () => {
+  it('reopens an intact outbox without replacing the singleton or invoking the seed scan', async () => {
+    const file = tempDbPath();
+    const { db, storage } = await open(file);
+    const service = slave(db, 1024 * 1024);
+    await service.bufferBatch([{ category: 'logs', payload: { message: 'ø' } }]);
+    const before = await sql`SELECT s.*,r.epoch FROM sync_buffer_stats s JOIN sync_replication_state r ON r.id=s.id`.execute(db);
+    await sql`CREATE TRIGGER detect_full_reseed BEFORE INSERT ON sync_buffer_stats
+      BEGIN SELECT raise(ABORT, 'unexpected buffer recount'); END`.execute(db);
+    await storage.dispose();
+    const reopened = await open(file);
+    const after = await sql`SELECT s.*,r.epoch FROM sync_buffer_stats s JOIN sync_replication_state r ON r.id=s.id`.execute(reopened.db);
+    expect(after.rows).toEqual(before.rows);
+    expect((await kept(reopened.db))!.totalRows).toBe(1);
+  });
+
+  it('recounts when storage opens after a writer lost a trigger', async () => {
     const file = tempDbPath();
     {
       const { storage, db } = await open(file);
@@ -185,5 +201,52 @@ describe('a bound that read the whole table to know its size', () => {
     const stats = await statsOf(svc);
     expect(stats!.totalRows).toBe(1);
     expect(stats!.totalBytes).toBeGreaterThan(20);
+  });
+
+  it('upgrades a backlog in bounded pages, resumes and never offers a released alert', async () => {
+    const file = tempDbPath();
+    const first = await open(file);
+    // An older storage opener has the receipt ledger, without a priority index.
+    for (const action of ['add', 'ack', 'delete']) {
+      await sql.raw('DROP TRIGGER sync_alert_' + action).execute(first.db);
+    }
+    await sql`DROP TABLE sync_alert_ids`.execute(first.db);
+    await sql`DROP TABLE sync_alert_cursor`.execute(first.db);
+    const alert = { category: 'alerts' as const, payload: { format: 'critical-alert@1' } };
+    const fifo = slave(first.db, 1024 * 1024);
+    await fifo.bufferBatch([alert]);
+    await fifo.bufferBatch(Array.from({ length: 600 }, () => ({ category: 'logs' as const, payload: {} })));
+    await fifo.bufferBatch([alert]);
+    await first.storage.dispose();
+
+    const next = await open(file);
+    const pending = pendingAlertPage(['critical-alert@1'], 16);
+    expect((await pending.execute(next.db)).rows).toEqual([]);
+    const cursor = async (db: Kysely<any>) =>
+      (await sql<{ throughId: number }>`SELECT throughId FROM sync_alert_cursor`.execute(db)).rows[0]!.throughId;
+    expect(await cursor(next.db)).toBe(602);
+    await indexPendingAlerts(next.db);
+    expect(await cursor(next.db)).toBe(346);
+    expect((await pending.execute(next.db)).rows.map(row => row.id)).toEqual(['602']);
+    await next.storage.dispose();
+
+    const { db } = await open(file);
+    expect(await cursor(db)).toBe(346);
+    await slave(db, 1024 * 1024).bufferBatch([alert, alert]);
+    await sql`UPDATE sync_buffer SET syncedAt='2026-03-01',syncOutcome='committed' WHERE id=602`.execute(db);
+    await sql`DELETE FROM sync_buffer WHERE id=603`.execute(db);
+    expect((await pending.execute(db)).rows.map(row => row.id)).toEqual(['604']);
+    await indexPendingAlerts(db);
+    await indexPendingAlerts(db);
+    expect(await cursor(db)).toBe(0);
+    expect((await pending.execute(db)).rows.map(row => row.id)).toEqual(['1', '604']);
+    expect((await pendingAlertPage(['host-storage@1'], 16).execute(db)).rows).toHaveLength(0);
+    const plan = await sql<{ detail: string }>`EXPLAIN QUERY PLAN ${pending}`.execute(db);
+    expect(plan.rows.map(row => row.detail).join(';')).toContain('sync_alert_order');
+    expect(plan.rows.map(row => row.detail).join(';')).toMatch(/SEARCH b USING INTEGER PRIMARY KEY/);
+    expect(plan.rows.map(row => row.detail).join(';')).not.toMatch(/TEMP B-TREE/);
+    expect(await kept(db)).toEqual(await recount(db));
+    expect((await sql`SELECT committedRows,evictedRows FROM sync_replication_state`.execute(db)).rows)
+      .toEqual([{ committedRows: 1, evictedRows: 1 }]);
   });
 });

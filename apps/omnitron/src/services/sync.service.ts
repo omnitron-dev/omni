@@ -42,6 +42,7 @@ import { RetentionPages } from './retention-pages.js';
 import { historyCoverage } from './replication-history.js';
 import { projectStorageAlert, STORAGE_ALERT_FORMAT } from './host-storage-alert.js';
 import { CRITICAL_ALERT_FORMAT, projectCriticalAlert } from './critical-alert.js';
+import { indexPendingAlerts, pendingAlertPage } from './pending-alerts.js';
 
 // =============================================================================
 // Types
@@ -476,11 +477,9 @@ export class SyncService {
     // metrics must not roll back their receipt. Alternate with FIFO after
     // an acknowledgement, even for a one-entry peer or a sustained alarm.
     const allowed = [...(storageAlerts ? [STORAGE_ALERT_FORMAT] : []), ...(criticalAlerts ? [CRITICAL_ALERT_FORMAT] : [])];
-    const priority = tracked && allowed.length && !this.fifoDue
-      ? await ordered.where(sql<boolean>`category = 'alerts'`)
-        .where(sql<boolean>`payload ->> 'format' IN (${sql.join(allowed)})`)
-        .limit(Math.min(requested, 16)).execute()
-      : [];
+    const prioritize = tracked && allowed.length && !this.fifoDue;
+    if (prioritize) await indexPendingAlerts(this.db);
+    const priority = prioritize ? (await pendingAlertPage(allowed, requested).execute(this.db)).rows : [];
     const rows = priority.length ? priority : await ordered.limit(requested).execute();
 
     const batchId = `${this.nodeId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

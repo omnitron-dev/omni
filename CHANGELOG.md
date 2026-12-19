@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.27] - 2026-12-19
+
 ### Added
 
 - Lumen search supports eight languages, localized status and error messages, exact title and heading matches, and language-specific Pagefind filters. The dialog waits for IME composition and reuses recent local results.

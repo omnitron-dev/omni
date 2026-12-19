@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/omnitron",
-  "version": "0.4.26",
+  "version": "0.4.27",
   "description": "Production-grade Titan application supervisor",
   "type": "module",
   "bin": {

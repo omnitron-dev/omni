@@ -16,7 +16,8 @@ export function nodePlacement(
   node: NonNullable<IStackConfig['nodes']>[number],
   processes: ProcessInfoDto[] | null,
   infrastructure: IStackInfraStatus | null,
-  observedAt: string
+  observedAt: string,
+  allocation?: import('../shared/dto/stack-execution.js').InstalledStack
 ): IStackPlacement {
   const selected = new Set(
     nodeApplicationNames(
@@ -27,15 +28,15 @@ export function nodePlacement(
   );
   const discovered = (processes ?? []).flatMap((process) => {
     const parts = process.name.split('/');
-    return parts.length === 3 && parts[0] === project && (parts[1] === info.name || parts[1] === 'deployed')
+    return parts.length === 3 && parts[0] === project && (allocation ? parts[1] === allocation : parts[1] === info.name || parts[1] === 'deployed')
       ? [parts[2]!]
       : [];
   });
   const apps = [...new Set([...info.apps.map((app) => app.name), ...discovered])].flatMap((name) => {
     const app = { name };
-    const qualified = `${project}/${info.name}/${app.name}`;
+    const qualified = `${project}/${allocation ?? info.name}/${app.name}`;
     const legacy = `${project}/deployed/${app.name}`;
-    const process = processes?.find((p) => p.name === qualified) ?? processes?.find((p) => p.name === legacy) ?? null;
+    const process = processes?.find((p) => p.name === qualified) ?? (allocation ? null : processes?.find((p) => p.name === legacy) ?? null);
     return selected.has(app.name) || process ? [{ name: app.name, expected: selected.has(app.name), process }] : [];
   });
   const errors = (infrastructure?.preservationIssues ?? []).map(issue => issue.resource + ': ' + issue.message);

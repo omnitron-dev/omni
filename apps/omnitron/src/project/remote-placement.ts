@@ -1,11 +1,28 @@
-import type { PlacementProvisionIntent, PlacementReceipt, PreparedRemoteReleaseSource, ReleasePreservation, StackLaunchConfirmation, StackStartReview, StackStopProgress } from '../shared/dto/project.js';
-import type { StackExecutionScope } from '../shared/dto/stack-execution.js';
+import { isDeepStrictEqual } from 'node:util';
+import type { PlacementProvisionIntent, PlacementReceipt, PreparedRemoteReleaseSource, ReleaseOverlap, ReleasePreservation, StackLaunchConfirmation, StackStartReview, StackStopProgress } from '../shared/dto/project.js';
+import { oppositeInstalledStack, type StackExecutionPlan, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { provisionedInventory, stackDefinitionFingerprint, type NodeStackStopInventory } from './node-stack-stop.js';
 import { stackNodeKey } from './stack-placement.js';
+import { topologyRevision } from './topology-plan.js';
 
 export interface PlacementEndpoint { nodeId: string; host: string; port: number; pin: string }
 export interface RemotePlacementSource extends PlacementEndpoint {
   release: string; prepared: string; manifestSha256: string;
+}
+interface RemoteHandoff {
+  source: RemotePlacementSource;
+  review: string;
+  operationId: string;
+  overlap: ReleaseOverlap;
+  /** The route observed after publication, including the new listener identities. */
+  route: string;
+  execution: StackExecutionPlan;
+}
+export interface RemoteHandoffEvidence extends RemoteHandoff {
+  revision: number;
+  registration: string;
+  target: RemotePlacementSource;
+  confirmation: StackLaunchConfirmation;
 }
 export interface RemotePlacement {
   registration: string;
@@ -15,6 +32,8 @@ export interface RemotePlacement {
   sourceStop: StackStopProgress;
   activated: boolean;
   confirmation?: StackLaunchConfirmation;
+  /** sourceStop remains the historical stop. Only this proof selects a live replacement. */
+  handoff?: RemoteHandoff;
   selected: RemotePlacementSource | null;
   receipt: PlacementReceipt;
 }
@@ -65,11 +84,97 @@ function endpoint(value: PlacementEndpoint): boolean {
   return !!value && typeof value.nodeId === 'string' && name.test(value.nodeId) && typeof value.host === 'string' && !!value.host && !/[\s/\\\0]/.test(value.host) &&
     Number.isInteger(value.port) && value.port > 0 && value.port <= 65535 && digest.test(value.pin);
 }
+function releaseSource(value: RemotePlacementSource): boolean {
+  return endpoint(value) && typeof value.release === 'string' && name.test(value.release) &&
+    fingerprint(value.prepared) && fingerprint(value.manifestSha256);
+}
+function confirmedLaunch(source: RemotePlacementSource, proof: StackLaunchConfirmation) {
+  return proof.id === source.release && proof.manifestSha256 === source.manifestSha256 &&
+    proof.nodeId === source.nodeId && proof.node === stackNodeKey(source.host, source.port) &&
+    typeof proof.confirmedAt === 'string' && Number.isFinite(Date.parse(proof.confirmedAt)) &&
+    Array.isArray(proof.apps) && proof.apps.length > 0;
+}
+function handoffDigest(value: RemotePlacement) {
+  // Journals can be attached to the same launch later without changing the placement.
+  return topologyRevision(['omnitron/remote-placement/handoff/v1', {
+    ...value, receipt: { ...value.receipt, digest: undefined },
+    confirmation: { ...value.confirmation, journalRuns: undefined },
+  }]);
+}
+
+function validateHandoff(value: RemotePlacement, scope: StackExecutionScope, handoff: RemoteHandoff) {
+  const { receipt, sourceStop, selected, confirmation } = value;
+  const { source, execution, overlap, route, operationId, review } = handoff;
+  const baseline = receipt.migrationBaseline;
+  if (!value.activated || !selected || !confirmation || !confirmedLaunch(selected, confirmation) ||
+      typeof confirmation.observedAt !== 'string' || !Number.isFinite(Date.parse(confirmation.observedAt)) ||
+      receipt.preservation || receipt.registrationChange || !baseline || !('release' in baseline) ||
+      !releaseSource(source) || !sameRecipient(source, selected) || !sameRecipient(source, value.from) ||
+      baseline.release !== source.release || baseline.manifestSha256 !== source.manifestSha256 ||
+      source.release === selected.release || source.manifestSha256 === selected.manifestSha256 || source.prepared === selected.prepared ||
+      sourceStop.phase !== 'stopped' || !sourceStop.intentCommitted || !sourceStop.completedAt ||
+      typeof operationId !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(operationId) ||
+      overlap?.mode !== 'overlap' || overlap.continuity !== 'uninterrupted' ||
+      ![overlap.sourcePlacement, overlap.owner, overlap.inventory, overlap.infrastructure, overlap.forward, overlap.rollback,
+        overlap.sourceSelection, overlap.previousRoute, overlap.nextRoute, overlap.workerFence, review, route].every(fingerprint) ||
+      overlap.forward === overlap.rollback || overlap.previousRoute === overlap.nextRoute || overlap.sourceSelection === route ||
+      execution?.phase !== 'running' || execution.project !== scope.project ||
+      !['deployed', 'deployed-b'].includes(execution.stack) || !Number.isSafeInteger(execution.revision) || execution.revision < 0 ||
+      !Array.isArray(execution.apps) || execution.apps.length !== confirmation.apps.length ||
+      receipt.digest !== handoffDigest(value))
+    throw Error('Corrupt remote handoff placement or confirmation');
+  const remaining = new Map(execution.apps.map(app => [app.name, app]));
+  const pids = new Set<number>(), generations = new Set<string>();
+  for (const { name: app, handle, generation, pid, health } of confirmation.apps) {
+    const observed = remaining.get(handle);
+    const binding = observed?.installed?.consumer ?? observed?.installed;
+    if (!observed || typeof app !== 'string' || !name.test(app) || handle !== scope.project + '/' + execution.stack + '/' + app ||
+        typeof generation !== 'string' || !generation || generations.has(generation) || observed.generation !== generation ||
+        (binding && (binding.releaseId !== selected.release || binding.manifestSha256 !== selected.manifestSha256)) ||
+        // Record the actual serving generation even when its health triggers an automatic return.
+        !['healthy', 'degraded', 'unhealthy'].includes(health) || pid === null || !Number.isSafeInteger(pid) || pid < 1 || pids.has(pid))
+      throw Error('Handoff launch differs from the confirmed running application generations');
+    remaining.delete(handle);
+    pids.add(pid);
+    generations.add(generation);
+  }
+}
+
+/** Bind an already witnessed traffic and worker transfer to the durable selection.
+ * The target journal owns the revision CAS and the final synchronous recheck. */
+export function confirmRemoteHandoff(scope: StackExecutionScope, prior: RemotePlacement, evidence: RemoteHandoffEvidence): RemotePlacement {
+  validateRemotePlacement(prior, scope);
+  const { revision, registration, source, target, overlap, route, confirmation, execution, operationId, review } = structuredClone(evidence);
+  const previous = prior.handoff;
+  if (!Number.isSafeInteger(revision) || revision < prior.receipt.generation || registration !== prior.registration ||
+      !prior.activated || !prior.selected || !prior.confirmation || !confirmedLaunch(prior.selected, prior.confirmation) ||
+      !isDeepStrictEqual(source, prior.selected) || overlap?.sourcePlacement !== prior.receipt.digest ||
+      execution?.stack !== oppositeInstalledStack(previous?.execution.stack ?? 'deployed') ||
+      (previous && (previous.route !== overlap.sourceSelection || previous.overlap.nextRoute !== overlap.previousRoute ||
+        previous.operationId === operationId || previous.review === review)) ||
+      !confirmation || !Array.isArray(confirmation.apps) || prior.confirmation.apps.length !== confirmation.apps.length ||
+      prior.confirmation.apps.some(app => !confirmation.apps.some(next => next.name === app.name) ||
+        confirmation.apps.some(next => next.generation === app.generation)))
+    throw Error('Handoff no longer matches the confirmed source placement');
+  const { nodeId, host, port, pin } = source;
+  const result: RemotePlacement = {
+    registration, origin: prior.origin, originCommit: prior.originCommit, from: { nodeId, host, port, pin },
+    sourceStop: prior.sourceStop, activated: true, selected: target, confirmation,
+    handoff: { source, review, operationId, overlap, route, execution },
+    receipt: { project: scope.project, stack: scope.stack, generation: revision + 1, fromNodeId: nodeId, toNodeId: nodeId,
+      stopId: prior.sourceStop.id, release: target.release, digest: '',
+      migrationBaseline: { release: source.release, manifestSha256: source.manifestSha256 } },
+  };
+  result.receipt.digest = handoffDigest(result);
+  validateRemotePlacement(result, scope);
+  return result;
+}
+
 export function validateRemotePlacement(value: RemotePlacement, scope: StackExecutionScope): void {
   const change = value?.receipt?.registrationChange;
   const baseline = value?.receipt?.migrationBaseline;
   const preservation = value?.receipt?.preservation;
-  if (preservation !== undefined || value?.sourceStop?.keepInfrastructure) {
+  if (preservation !== undefined || (!value?.handoff && value?.sourceStop?.keepInfrastructure)) {
     if (!preservation || !value.sourceStop || !validPreservation(preservation, value.sourceStop) ||
         !value.selected || !value.from || !sameRecipient(value.from, value.selected) || change || !baseline || !('release' in baseline) ||
         value.sourceStop.nodes[0]?.nodeId !== value.selected.nodeId)
@@ -89,12 +194,12 @@ export function validateRemotePlacement(value: RemotePlacement, scope: StackExec
   if (!value || !value.receipt || !digest.test(value.registration) || !endpoint(value.origin) || !endpoint(value.from) ||
       (value.originCommit !== null && (typeof value.originCommit !== 'string' || !/^[0-9a-f]{40}$/.test(value.originCommit))) || typeof value.activated !== 'boolean' ||
       !value.sourceStop || value.sourceStop.id !== value.receipt.stopId || value.from.nodeId !== value.receipt.fromNodeId ||
-      (value.selected !== null && (!endpoint(value.selected) || typeof value.selected.release !== 'string' || !name.test(value.selected.release) ||
-        !digest.test(value.selected.prepared) || !digest.test(value.selected.manifestSha256))) ||
+      (value.selected !== null && !releaseSource(value.selected)) ||
       !digest.test(value.receipt.digest) || value.receipt.project !== scope.project || value.receipt.stack !== scope.stack ||
       !Number.isSafeInteger(value.receipt.generation) || value.receipt.generation < 1 || !name.test(value.receipt.fromNodeId) ||
       value.receipt.toNodeId !== (value.selected ?? value.origin).nodeId || typeof value.receipt.stopId !== 'string' || !value.receipt.stopId ||
       value.receipt.release !== (value.selected?.release ?? null)) throw Error('Corrupt remote stack placement');
+  if (value.handoff !== undefined) validateHandoff(value, scope, value.handoff);
 }
 export function remotePlacementReview(scope: StackExecutionScope, generation: number, registration: string, originCommit: string | null, from: PlacementEndpoint,
   to: PlacementEndpoint, prepared: PreparedRemoteReleaseSource | null, stop: StackStopProgress | null, observed: NodeStackStopInventory,

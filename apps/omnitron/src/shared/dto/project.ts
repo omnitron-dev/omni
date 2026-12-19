@@ -476,16 +476,18 @@ export interface RecoveryReleaseStores {
   recovery: RecoveryReleaseStore;
 }
 
+export type ReleaseTransition = 'preserve' | 'seamless';
+
 export interface CheckReleaseRequest extends RuntimeStackScope {
   release: string;
-  infrastructure?: 'preserve';
+  infrastructure?: ReleaseTransition;
   prepare?: boolean;
   recovery?: DeploymentRecoveryInput;
 }
 
 export interface ReviewedReleaseRequest extends RuntimeStackScope {
   release: string;
-  infrastructure?: 'preserve';
+  infrastructure?: ReleaseTransition;
   review: string;
   recovery?: DeploymentRecoveryInput;
 }
@@ -503,8 +505,22 @@ export interface ReleasePreservation {
   rollback: string;
 }
 
+/** The proposed route binds an immutable build and a slot. Its actual
+ * selection, including listener identities, is verified after startup. */
+export interface ReleaseOverlap extends Omit<ReleasePreservation, 'mode' | 'continuity'> {
+  mode: 'overlap';
+  continuity: 'uninterrupted';
+  /** Exact gateway selection including the outgoing process generations.
+   * Route digests below exclude those ephemeral IDs so fresh rollback PIDs
+   * can reproduce the reviewed inverse mapping. */
+  sourceSelection: string;
+  previousRoute: string;
+  nextRoute: string;
+  workerFence: string;
+}
+
 export interface RemoteReleaseDeployment extends RuntimeStackScope {
-  preservation?: ReleasePreservation;
+  preservation?: ReleasePreservation | ReleaseOverlap;
   digest: string;
   nodeId: string;
   release: string;

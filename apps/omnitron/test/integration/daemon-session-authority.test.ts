@@ -66,6 +66,7 @@ describe('live session authority across HTTP cache and persistent WebSocket', ()
       checkRelease, deployReviewedRelease, planRecoveryQualification,
       inspectNodeStackStop: () => 'observed', prepareNodeStackStop: () => 'prepared', executeNodeStackStop: () => 'executed',
       inspectNodeStartPolicy: (input: object) => ({ ...input, protocol: 1, mode: 'reconcile' }),
+      inspectNodeHandoff: () => 'observed', reviewNodeHandoff: () => 'reviewed', executeNodeHandoff: () => 'executed',
       resumeInstalledStack: () => ({ outcome: 'running' }), prepareNodeInstalledResume: () => 'prepared',
       executeNodeInstalledResume: () => 'executed', getNodeInstalledResumeReceipt: () => 'observed',
     } as never));
@@ -136,7 +137,8 @@ describe('live session authority across HTTP cache and persistent WebSocket', ()
       expect((await request(credential, 'stopStack', stack)).status).toBe(['operator','admin'].includes(principal) ? 200 : 403);
       expect((await request(credential, 'resumeInstalledStack', stack)).status).toBe(['operator','admin'].includes(principal) ? 200 : 403);
       for (const method of ['inspectNodeStackStop', 'prepareNodeStackStop', 'executeNodeStackStop',
-        'inspectNodeStartPolicy', 'prepareNodeInstalledResume', 'executeNodeInstalledResume', 'getNodeInstalledResumeReceipt']) {
+        'inspectNodeStartPolicy', 'inspectNodeHandoff', 'reviewNodeHandoff', 'executeNodeHandoff',
+        'prepareNodeInstalledResume', 'executeNodeInstalledResume', 'getNodeInstalledResumeReceipt']) {
         expect((await request(credential, method, { service: 'OmnitronProject', input: [{}] })).status).toBe(principal === 'service_role' ? 200 : 403);
       }
     }
@@ -150,6 +152,7 @@ describe('live session authority across HTTP cache and persistent WebSocket', ()
       const service = await peer.queryInterface<ProjectRpcService>('OmnitronProject');
       const origin = { project: 'sample', stack: 'production' }, runtime = { project: 'sample', stack: 'allocation' };
       await expect(service.inspectNodeStartPolicy({ origin, runtime })).resolves.toEqual({ protocol: 1, origin, runtime, mode: 'reconcile' });
+      await expect(service.inspectNodeHandoff(origin)).resolves.toBe('observed');
       await expect(service.getStack(runtime)).rejects.toThrow();
       await expect(service.reviewStackStart({ ...runtime, infrastructure: 'preserve' })).rejects.toThrow();
       for (const method of ['getStack', 'reviewStackStart']) {

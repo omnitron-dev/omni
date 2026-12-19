@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { nodePlacement, observeStack } from '../../src/project/stack-observation.js';
+import { observeStackHealth } from '../../src/project/stack-health.js';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
 import type { ProcessInfoDto } from '../../src/config/types.js';
 
@@ -58,6 +59,31 @@ const node = (index: number, processes: ProcessInfoDto[] | null) =>
   nodePlacement('sample', base, base.config.nodes![index]!, processes, infra, at);
 
 describe('node-qualified stack observations', () => {
+  it.each(['deployed', 'deployed-b'] as const)('reads the serving %s slot without counting the other slot or public alias', slot => {
+    const other = slot === 'deployed' ? 'deployed-b' : 'deployed';
+    const selected = { ...process('sample/' + slot + '/api', 42), generation: 'active' };
+    const retired = { ...process('sample/' + other + '/api', 41), generation: 'previous' };
+    const unrelated = [retired, process('sample/' + other + '/old-worker'), process('sample/prod/api')];
+    const placement = (processes: ProcessInfoDto[] | null) =>
+      nodePlacement('sample', base, base.config.nodes![0]!, processes, infra, at, slot);
+    const active = placement([...unrelated, selected]);
+    expect(active.apps).toEqual([{ name: 'api', expected: true, process: selected }]);
+    expect(active.errors).toEqual([]);
+    const live = observeStack(base, [active]);
+    expect(live.apps).toMatchObject([{ handleKey: selected.name, generation: selected.generation, pid: 42, instances: 1 }]);
+    const healthy = { status: 'healthy', generation: selected.generation, checks: [] };
+    const observe = (info: IStackInfo, answers: Record<string, typeof healthy>) =>
+      observeStackHealth(info, new Map([[active.nodeKey, answers]]), at);
+    expect(observe(live, { [selected.name]: healthy }).health?.status).toBe('healthy');
+    expect(observe(live, { [retired.name]: healthy }).health?.status).toBe('unknown');
+    expect(observe(live, { [selected.name]: { ...healthy, generation: retired.generation } }).health?.status).toBe('unknown');
+    const missing = observe(observeStack(live, [placement(unrelated)]), { [retired.name]: healthy });
+    expect(missing.placements![0]!.apps).toEqual([{ name: 'api', expected: true, process: null }]);
+    expect(missing.apps[0]).toMatchObject({ status: 'stopped', pid: null, instances: 0, health: 'not-running' });
+    expect(missing.apps[0]!.generation).toBeUndefined();
+    expect(observe(observeStack(live, [placement(null)]), { [retired.name]: healthy }).health?.status).toBe('unknown');
+  });
+
   it('reports preserved infrastructure drift on its node while the application stays online', () => {
     const issue = { code: 'infrastructure.preservation-drift', state: 'blocked' as const, resource: 'sample-prod-queue',
       message: 'Container identity differs from the preservation review.', scope: { project: 'sample', stack: 'prod' } };

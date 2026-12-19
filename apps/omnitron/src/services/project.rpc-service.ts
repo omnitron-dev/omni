@@ -40,14 +40,15 @@ import type {
 } from '../shared/dto/project.js';
 
 function deploymentOptions(data: CheckReleaseRequest | ReviewedReleaseRequest):
-  [recovery?: CheckReleaseRequest['recovery'], infrastructure?: 'preserve'] {
-  if (data.infrastructure === 'preserve') return [undefined, data.infrastructure];
+  [recovery?: CheckReleaseRequest['recovery'], infrastructure?: CheckReleaseRequest['infrastructure']] {
+  if (data.infrastructure !== undefined) return [undefined, data.infrastructure];
   return data.recovery === undefined ? [] : [data.recovery];
 }
 
 function checkPreservation(data: CheckReleaseRequest | ReviewedReleaseRequest) {
   if (data.infrastructure === undefined) return;
-  if (data.infrastructure !== 'preserve' || data.recovery !== undefined || ('prepare' in data && data.prepare !== undefined && data.prepare !== false))
+  if ((data.infrastructure !== 'preserve' && data.infrastructure !== 'seamless') ||
+      data.recovery !== undefined || ('prepare' in data && data.prepare !== undefined && data.prepare !== false))
     throw Errors.badRequest('Preservation requires an immutable replacement without preparation or post-write recovery');
 }
 
@@ -666,6 +667,21 @@ export class ProjectRpcService {
   @Public({ auth: { roles: ['service_role'] } })
   async inspectNodeStartPolicy(data: import('../shared/dto/project.js').NodeStartPolicyRequest) {
     return this.projectService.inspectNodeStartPolicy(data);
+  }
+
+  @Public({ auth: { roles: ['service_role'] } })
+  async inspectNodeHandoff(data: import('../shared/dto/stack-execution.js').StackExecutionScope) {
+    return this.projectService.inspectNodeHandoff(data);
+  }
+
+  @Public({ auth: { roles: ['service_role'] } })
+  async reviewNodeHandoff(data: import('../project/release-handoff.js').HandoffRequest) {
+    return this.projectService.reviewNodeHandoff(data);
+  }
+
+  @Public({ auth: { roles: ['service_role'] } })
+  async executeNodeHandoff(data: import('../project/release-handoff.js').HandoffExecution) {
+    return this.projectService.executeNodeHandoff(data);
   }
 
   @Public({ auth: { roles: ['service_role'] } })

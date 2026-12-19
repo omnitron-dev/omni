@@ -10,6 +10,8 @@ import { StateStore } from '../../src/daemon/state-store.js';
 import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
 import * as containers from '../../src/infrastructure/container-runtime.js';
 import { StackTargets } from '../../src/project/stack-targets.js';
+import { topologyRevision } from '../../src/project/topology-plan.js';
+import type { HandoffRequest, HandoffExecution } from '../../src/project/release-handoff.js';
 import { BootstrapMetadataStore, readBootstrapMetadata } from '../../src/project/bootstrap-metadata.js';
 import { InstallationIncomplete, verifyDeploymentMigrations, verifyRegisteredDeploymentMigrations } from '../../src/project/remote-release-deployment.js';
 import { ProjectService } from '../../src/services/project.service.js';
@@ -713,7 +715,8 @@ describe('prepared source of one registered remote release', () => {
   async function exercisePlacement(registrationMode: string) {
     const f = fixture();
     const service = f.service;
-    const retainedDeployment = registrationMode === 'retained';
+    const handoff = registrationMode === 'seamless';
+    const retainedDeployment = registrationMode === 'retained' || handoff;
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     const store = new DaemonStateStore(log as never, path.join(root, 'placement-' + registrationMode + '.db'));
     Object.assign(service, { daemonStateStore: store });
@@ -766,13 +769,44 @@ describe('prepared source of one registered remote release', () => {
     let retained: StoppedReleaseEvidence | undefined;
     let receiverMode: 'reconcile' | 'preserve' = 'reconcile';
     let nativeReview = 'd'.repeat(64);
+    let overlap: { owner: string; inventory: string } | undefined;
+    let route = '4'.repeat(64);
+    let receipt: object | undefined;
+    let attempts = 0;
+    const expiresAt = Date.now() + 120_000;
     const read = vi.fn(async (method: string, body?: { operationId: string; stoppedReleaseFor?: string; keepInfrastructure?: boolean }) => {
+      if (handoff && method === 'getHealth') return { apps: Object.fromEntries(inv.execution.apps.map(app =>
+        [app.name, { generation: app.generation, status: 'healthy', checks: [] }])) };
+      if (handoff && method === 'inspectNodeHandoff') {
+        if (!overlap) throw Object.assign(Error('Unknown operation'), { code: 'PEER_METHOD_NOT_FOUND' });
+        return { protocol: 1, project: 'sample', stack: 'test', definition: inv.definition, membership: '6'.repeat(64),
+          owner: overlap.owner, inventory: overlap.inventory, route, runtime: inv.execution.stack,
+          revision: inv.execution.revision, manifestSha256: launched?.manifestSha256 };
+      }
+      if (handoff && method === 'reviewNodeHandoff') {
+        const pair = body as unknown as HandoffRequest;
+        return { request: topologyRevision(['omnitron/installed-handoff/request/v1', pair]),
+          operationId: 'aaabbbcc-2222-4555-8999-000000000000', digest: '2'.repeat(64),
+          previousRoute: '3'.repeat(64), nextRoute: '5'.repeat(64), expiresAt };
+      }
+      if (handoff && method === 'executeNodeHandoff') {
+        const { request: pair, ticket } = body as unknown as HandoffExecution;
+        if (receipt) return receipt;
+        attempts++;
+        inv.execution = { ...inv.execution, stack: 'deployed-b', revision: 1,
+          apps: [{ name: 'sample/deployed-b/main', generation: 'second-launch' }] };
+        route = '9'.repeat(64);
+        observedPid++;
+        launched = { ...launched!, id: pair.target.release, manifestSha256: pair.target.manifestSha256 };
+        receipt = { operationId: ticket.operationId, from: pair.route, to: route, plan: inv.execution, digest: ticket.digest };
+        throw Error('Lost the handoff reply');
+      }
       if (method === 'reviewStack') return { protocol: 1, mode: 'preserve', scope: { project: 'sample', stack: 'test' },
         digest: nativeReview, checks: [], containers: inv.containers.map(c => ({ ...c, fingerprint: 'a'.repeat(64) })) };
       if (method === 'status') {
         const generation = inv.execution.apps[0]!.generation;
         return { apps: launched && inv.execution.phase === 'running' ? [{
-          name: 'sample/deployed/main', pid: observedPid, status: 'online', generation, instances: 1, cpu: 0, memory: 0, restarts: 0, uptime: 5000,
+          name: inv.execution.apps[0]!.name, pid: observedPid, status: 'online', generation, instances: 1, cpu: 0, memory: 0, restarts: 0, uptime: 5000,
           release: { state: 'confirmed', basis: 'verified-launch', releaseId: launched.id, manifestSha256: launched.manifestSha256,
             artifactSha256: launched.artifactSha256, launchId: generation, observedAt: new Date().toISOString() },
         }] : [] };
@@ -844,7 +878,7 @@ describe('prepared source of one registered remote release', () => {
         await release.placement.recheck();
         if (retainedDeployment && receiverMode === 'preserve') expect(inv.execution.phase).toBe('stopped');
         if (failInstallation) throw new InstallationIncomplete('Artifact installation incomplete');
-        if (['deployment', 'migration', 'legacy', 'qualified', 'unacknowledged', 'retained'].includes(registrationMode)) {
+        if (['deployment', 'migration', 'legacy', 'qualified', 'unacknowledged', 'retained', 'seamless'].includes(registrationMode)) {
           inv.execution.phase = 'running';
           inv.execution.revision++;
           inv.execution.apps[0]!.generation = 'launch-' + inv.execution.revision;
@@ -1384,6 +1418,35 @@ describe('prepared source of one registered remote release', () => {
             infrastructure: nativeReview, inventory: expect.any(String), owner: expect.any(String),
           }, rollback: { release: id, prepared: ready.digest } } });
           const plan = inspected.deployment!, proof = plan.preservation!;
+          if (handoff) {
+            const live = { ...request, infrastructure: 'seamless' as const };
+            const first = journal.inspect(scope);
+            expect(first.placement?.activated).toBe(true);
+            if (!first.placement?.confirmation) {
+              const { launchConfirmation } = await import('../../src/project/remote-release-deployment.js');
+              journal.activated(scope, first.placement!.receipt.digest, launchConfirmation(await rpc.getStack(scope),
+                { id, manifestSha256: f.input.manifestSha256 }, nodeId, new Date().toISOString()));
+            }
+            await expect(rpc.checkRelease(live)).resolves.toMatchObject({ ok: false, because: expect.stringMatching(/receiver lacks/) });
+            overlap = { inventory: proof.inventory, owner: proof.owner };
+            const admitted = await rpc.checkRelease(live);
+            expect(admitted, admitted.because).toMatchObject({ ok: true, deployment: { stop: { applications: [], containers: [] },
+              preservation: { mode: 'overlap', continuity: 'uninterrupted' } } });
+            const review = admitted.deployment!.digest;
+            await expect(rpc.deployReviewedRelease({ ...live, review: plan.digest })).rejects.toThrow(/changed/);
+            await expect(rpc.deployReviewedRelease({ ...live, review })).rejects.toThrow('Lost the handoff reply');
+            await expect(rpc.checkRelease(keep)).resolves.toMatchObject({ ok: false });
+            await expect(rpc.checkRelease(live)).resolves.toMatchObject({ deploymentPhase: 'starting', deployment: { digest: review } });
+            await expect(rpc.deployReviewedRelease({ ...keep, review })).rejects.toThrow(/handoff/);
+            const confirm = () => rpc.deployReviewedRelease({ ...live, review });
+            await expect(confirm()).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed', review },
+              selectedRelease: { id: second }, launchConfirmation: { apps: [{ handle: 'sample/deployed-b/main' }] } });
+            await expect(confirm()).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed', review } });
+            expect(stopCount()).toBe(0);
+            expect(attempts).toBe(1);
+            expect(launches).toHaveLength(1);
+            return;
+          }
           expect(plan.stop.containers).toEqual([]);
           expect(plan.stop.retainedContainers).toEqual(['sample-test-redis']);
           const confirm = { ...keep, review: plan.digest };
@@ -1571,7 +1634,7 @@ describe('prepared source of one registered remote release', () => {
   }
 
   // Every placement verifies real Git checkouts and launches isolated declaration readers.
-  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'retained'])(
+  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'retained', 'seamless'])(
     'routes a selected placement with a %s registered declaration', exercisePlacement, 120_000);
 
   it('refuses a source digest on the mutating public start before resolving the incumbent stack', async () => {

@@ -64,7 +64,12 @@ import type { MigrationRehearsalPlan, MigrationRehearsalResult, RehearseMigratio
 import type { FirstWriteInspection, InspectFirstWrite, PrepareRehearsalRequest, PrepareRehearsalResult, RehearsalCopyPlan, RehearsalCopyReceipt } from '../shared/dto/first-write.js';
 import type { InspectPhysicalRestore, PhysicalRestoreEvidence } from '../shared/dto/physical-restore.js';
 import { validateRunId } from './pipeline-admission.js';
-import type { DeploymentRecoveryInput, PlacementProvisionIntent, RecoveryReleaseStores, RemoteReleaseDeployment } from '../shared/dto/project.js';
+import type { DeploymentRecoveryInput, PlacementProvisionIntent, RecoveryReleaseStores, ReleaseTransition, RemoteReleaseDeployment } from '../shared/dto/project.js';
+import { handoffDeployment, verifyHandoffReceipt, type InstalledReleaseHandoff, type HandoffExecution,
+  type HandoffRequest, type HandoffTicket } from '../project/release-handoff.js';
+import type { InstalledHandoffReceipt } from '../infrastructure/installed-handoff.js';
+import { effectiveStopDefinition, recordInstalledSlot } from '../project/installed-slot.js';
+import { oppositeInstalledStack, type InstalledStack } from '../shared/dto/stack-execution.js';
 import type { PipelineService } from './pipeline.service.js';
 import { loadIssuedRecoverySources, recoveryQualificationInputs } from '../project/recovery-sources.js';
 import { defineEcosystem } from '../config/define-ecosystem.js';
@@ -349,7 +354,17 @@ export class FrontendNotDeliveredError extends Error {
 export type AttestAccounts = 'provisioned' | 'not-declared' | 'producer-cannot';
 
 /** What `ProjectService` takes beyond its three required collaborators. */
+interface HandoffOperation {
+  execution: HandoffExecution;
+  revision: number;
+  registration: string;
+  receipt?: InstalledHandoffReceipt;
+}
+
 export interface ProjectServiceOptions {
+  /** The local installer alone may resolve a pair of verified native launch inputs.
+   * A remote project may only reference previously admitted immutable identities. */
+  readonly installedHandoff?: (scope: StackExecutionScope) => Promise<InstalledReleaseHandoff>;
   /** Master-owned artifact store. Thin nodes only consume the installed release selected by their controller. */
   readonly receiveRelease?: (id: string, root: string) => Promise<void>;
   /** Slave→master replication, handed to the lazily built mesh connector. */
@@ -466,14 +481,18 @@ export class ProjectService extends EventEmitter {
   private installedResume?: InstalledStackResume;
   private coordinatingResume = false;
   private placementConfigurations?: Map<string, IEcosystemConfig>;
-  private remoteDeployments?: Map<string, { release: string; digest: string; recovery?: DeploymentRecoveryInput; infrastructure?: 'preserve'; result: Promise<IStackInfo> }>;
+  private remoteDeployments?: Map<string, { release: string; digest: string; recovery?: DeploymentRecoveryInput; infrastructure?: ReleaseTransition; result: Promise<IStackInfo> }>;
+  private readonly installedHandoff?: ProjectServiceOptions['installedHandoff'];
+  private handingOff = false;
 
   private assertDeploymentOwner(scope: StackExecutionScope, digest?: string): void {
     const active = this.remoteDeployments?.get(stackExecutionKey(scope));
     if (active && active.digest !== digest) throw Error('A reviewed remote release deployment owns this stack');
+    const pending = this.pendingHandoff(scope);
+    if (pending && pending.execution.review !== digest) throw Error('Reconcile the submitted handoff before another lifecycle operation');
   }
 
-  private get resumingInstalled(): boolean { return this.coordinatingResume || this.installedResume?.busy === true; }
+  private get resumingInstalled(): boolean { return this.handingOff || this.coordinatingResume || this.installedResume?.busy === true; }
   private hostedInfrastructure: () => InfrastructureService | undefined = () => undefined;
   private drainHostedProvisioning: (scope: StackExecutionScope) => Promise<void> = async () => {};
   private readonly stopsInFlight = new Map<string, { keepInfrastructure: boolean; promise: Promise<IStackInfo> }>();
@@ -511,6 +530,7 @@ export class ProjectService extends EventEmitter {
     this.syncService = options.syncService;
     this.secrets = options.secrets;
     this.receiveRelease = options.receiveRelease;
+    this.installedHandoff = options.installedHandoff;
     this.audit = options.audit;
     // T-7 — registry persistence routed through DaemonStateStore
     // (SQLite, transactional, co-located with daemon-state-kv,
@@ -534,7 +554,8 @@ export class ProjectService extends EventEmitter {
     this.infraManager = new StackInfrastructureManager(logger);
     this.nodeStackStop = new NodeStackStop(daemonStateStore, {
       execution: orchestrator,
-      definition: (scope, cached) => this.stopDefinition(scope, cached),
+      definition: async (scope, cached) => effectiveStopDefinition(scope, await this.stopDefinition(scope, cached),
+        this.installedHandoff ? { store: this.daemonStateStore, execution: this.orchestrator } : undefined),
       containers: scope => inspectStackContainers(scope),
       disableResume: (scope, keep) => {
         if (keep) this.setInfrastructurePolicy(scope.project, scope.stack, null);
@@ -724,6 +745,63 @@ export class ProjectService extends EventEmitter {
   inspectNodeStackStop(scope: NodeStackStopRequest & { stoppedReleaseFor?: string }): Promise<NodeStackStopInventory> {
     return scope.stoppedReleaseFor === undefined ? this.nodeStackStop.inspect(scope)
       : this.nodeStackStop.inspectStoppedRelease(scope, scope.stoppedReleaseFor, (...args) => this.orchestrator.inspectInstalledStack(...args));
+  }
+
+  private assertHandoffIdle(scope: StackExecutionScope) {
+    stackExecutionKey(scope);
+    if (this.clusterStop) throw Error('A cluster handoff requires a recipient-fenced deployment adapter');
+    if (this.ownershipFrozen || this.resumingInstalled || this.reconcilingStacks || this.nodeStackStop.busy ||
+        this.startsInFlight.size || this.stopsInFlight.size || this.rereading?.size)
+      throw Error('A lifecycle operation is in progress on the handoff recipient');
+    this.assertStackMutable(scope);
+  }
+
+  /** No permit, entry, path or executable can be supplied by a mesh peer. */
+  async inspectNodeHandoff({ project, stack }: StackExecutionScope) {
+    const scope = { project, stack };
+    this.assertHandoffIdle(scope);
+    const binding = await this.stopDefinition({ project, stack, applications: true }, true);
+    if (binding.runtime?.project !== project || binding.runtime.stack !== 'deployed')
+      throw Error('A registered managed allocation is required for installed handoff');
+    const { GatewayHandoff } = await import('../infrastructure/gateway-handoff.js');
+    const { inspectInstalledHandoff } = await import('../infrastructure/installed-handoff.js');
+    const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope);
+    const { id, generation, inventory, plan } = await inspectInstalledHandoff(scope, { gateway, execution: this.orchestrator });
+    this.assertHandoffIdle(scope);
+    if (!isDeepStrictEqual(binding, await this.stopDefinition({ project, stack, applications: true }, true)))
+      throw Error('The installed allocation changed during inspection');
+    if (!this.installedHandoff) throw Error('The recipient has no verified installed handoff pair');
+    return { protocol: 1 as const, ...scope, route: id, membership: inventory, definition: binding.fingerprint,
+      runtime: plan.stack, revision: plan.revision, manifestSha256: generation.manifestSha256, owner: generation.owner,
+      inventory: generation.inventory };
+  }
+
+  async reviewNodeHandoff(request: HandoffRequest) {
+    const { project, stack } = request;
+    const current = await this.inspectNodeHandoff({ project, stack });
+    if (!this.installedHandoff || request.route !== current.route || request.membership !== current.membership ||
+        request.definition !== current.definition || request.source?.manifestSha256 !== current.manifestSha256 ||
+        request.retention?.inventory !== current.inventory || request.retention.owner !== current.owner)
+      throw Error('The retained deployment differs from the live receiver');
+    const receiver = await this.installedHandoff({ project, stack });
+    this.assertHandoffIdle({ project, stack });
+    return receiver.review(request);
+  }
+
+  @RecoveryMutation()
+  async executeNodeHandoff(execution: HandoffExecution) {
+    const { project, stack } = execution.request;
+    const scope = { project, stack };
+    this.assertHandoffIdle(scope);
+    if (!this.installedHandoff) throw Error('No native release pair is available for handoff');
+    this.handingOff = true;
+    try {
+      const binding = await this.stopDefinition({ ...scope, applications: true }, true);
+      if (binding.fingerprint !== execution.request.definition || binding.runtime?.project !== project ||
+          binding.runtime.stack !== 'deployed') throw Error('Handoff allocation changed');
+      const receiver = await this.installedHandoff(scope);
+      return recordInstalledSlot(this.daemonStateStore, execution, await receiver.execute(execution));
+    } finally { this.handingOff = false; }
   }
 
   /** Machine-only observation of the same allocation and preserve authority that will govern startup. */
@@ -2828,6 +2906,9 @@ export class ProjectService extends EventEmitter {
   }
 
   private validateStopInventory(request: NodeStackStopRequest, result: NodeStackStopInventory): void {
+    const handoff = request.applications && this.placement(request.project, request.stack)?.handoff;
+    if (handoff && (result?.execution?.stack !== handoff.execution.stack || result.execution.project !== handoff.execution.project))
+      throw Error('The receiver reported another active slot');
     if (result?.protocol !== 1 || result.project !== request.project || result.stack !== request.stack ||
         result.applications !== request.applications || !result.definition || !Array.isArray(result.containers) ||
         (request.applications ? !result.execution || !Array.isArray(result.execution.apps) : result.execution !== null)) {
@@ -3693,6 +3774,7 @@ export class ProjectService extends EventEmitter {
     }
     const op = deployment && deployment === stop?.deploymentReview ? this.recordedDeployment(project, stack, deployment) : null;
     const preservation = op?.review.preservation;
+    if (preservation?.mode === 'overlap') throw Error('A traffic handoff cannot authorize a stopped placement');
     if (!stop || stop.phase !== 'stopped' || stop.supersededAt || !!stop.keepInfrastructure !== !!preservation ||
         current.nodes.length !== (preservation ? 1 : 0))
       throw Error('Complete a full stop on every source recipient before changing placement');
@@ -3876,15 +3958,37 @@ export class ProjectService extends EventEmitter {
     return this.recoveryPipelines.recoveryQualificationDefinition(expected, qaNodeId);
   }
 
-  private async reviewReleaseDeployment(project: string, stack: string, release: string, recovery?: DeploymentRecoveryInput, infrastructure?: 'preserve') {
+  private async reviewReleaseDeployment(project: string, stack: string, release: string, recovery?: DeploymentRecoveryInput, infrastructure?: ReleaseTransition) {
     const { scope, scopeKey, journal, before, placement, selected, baseline, previous, next, requestFor, previousDeclarationCommit } =
       await this.releaseDeploymentSources(project, stack, release);
+    const overlap = infrastructure === 'seamless';
+    if (overlap && (this.clusterStop || recovery || previousDeclarationCommit || !placement.activated ||
+        !placement.confirmation || placement.confirmation.id !== selected.release ||
+        placement.confirmation.manifestSha256 !== selected.manifestSha256 || next.receipt.digest === selected.prepared))
+      throw Error('Handoff requires a confirmed immutable allocation, unchanged registration and a different prepared release');
+    if (!overlap && placement.handoff)
+      throw Error('A live delegation requires a reviewed handoff. A conventional replacement cannot address a delegated slot');
+    let live: Awaited<ReturnType<ProjectService['inspectNodeHandoff']>> | undefined;
+    if (overlap) {
+      try {
+        live = await this.callStackTarget(scope, selected, 'OmnitronProject', 'inspectNodeHandoff', scope) as typeof live;
+      } catch (error) {
+        if ((error as { code?: string })?.code === 'PEER_METHOD_NOT_FOUND')
+          throw Error('The enrolled receiver lacks installed handoff. No stop or migration was requested', { cause: error });
+        throw error;
+      }
+      if (live?.protocol !== 1 || live.project !== project || live.stack !== stack ||
+          live.runtime !== (placement.handoff?.execution.stack ?? 'deployed') ||
+          live.manifestSha256 !== selected.manifestSha256 || live.owner !== previous.admitted.ownerFingerprint ||
+          (placement.handoff && placement.handoff.route !== live.route))
+        throw Error('The installed owner and serving gateway did not attest the selected release');
+    }
     const fallback = recovery ? await this.replacementSource(scope, recovery.release, selected.nodeId, baseline.fingerprint) : previous;
     const qualified = recovery ? await this.inspectRecoveryHistory(scope, placement.receipt.digest, previous, next, fallback, recovery) : undefined;
     const forward = await this.placementPreflight(requestFor(next.receipt), next, previous, qualified);
-    await this.checkReceiverStart(scope, placement, forward.source);
+    await this.checkReceiverStart(scope, placement, live ? { project, stack: 'deployed' } : forward.source);
     const reverse = next === fallback ? forward : await this.placementPreflight(requestFor(fallback.receipt), fallback, previous, qualified);
-    const preserve = infrastructure === 'preserve';
+    const preserve = infrastructure === 'preserve' || overlap;
     // Check the actual publication authority before an application stop, including a
     // return that needs static files when the incoming release carries none.
     if (!preserve && (next.admitted.staticsDir || fallback.admitted.staticsDir)) {
@@ -3902,7 +4006,7 @@ export class ProjectService extends EventEmitter {
         runtime.project !== forward.source.project || runtime.stack !== forward.source.stack || runtime.revision !== forward.source.revision ||
         journal.inspect(scope).revision !== before.revision)
       throw Error('The running allocation, registered recipient or stop review changed during deployment admission');
-    let preservation: RemoteReleaseDeployment['preservation'];
+    let preservation: import('../shared/dto/project.js').ReleasePreservation | undefined;
     if (preserve) {
       const [node] = before.nodes;
       if (recovery || previousDeclarationCommit || previous.receipt.digest !== selected.prepared ||
@@ -3921,6 +4025,7 @@ export class ProjectService extends EventEmitter {
       const info = await this.withRemoteAppStatuses(project, this.getStack(project, stack));
       const identity = { id: selected.release, manifestSha256: selected.manifestSha256 };
       if (!confirmsRelease(info, identity)) {
+        if (overlap) throw Error('A handoff cannot replace a partially started allocation');
         const lastStop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + scopeKey + ':last-stop', { strict: true });
         const parent = lastStop?.deploymentReview && this.daemonStateStore.kvGetSync<RemoteDeploymentOperation>(
           'release:deployment:' + scopeKey + ':' + lastStop.deploymentReview, { strict: true });
@@ -3936,6 +4041,23 @@ export class ProjectService extends EventEmitter {
     }
     if (journal.inspect(scope).revision !== before.revision || this.registeredRemoteScope(project, stack).fingerprint !== baseline.fingerprint)
       throw Error('Release selection or registration changed during deployment admission');
+    if (overlap) {
+      if (!live || !preservation || live.inventory !== preservation.inventory || live.revision !== runtime.revision ||
+          live.runtime !== runtime.stack || runtime.project !== project ||
+          next.receipt.release !== release || next.receipt.nodeId !== selected.nodeId)
+        throw Error('The reviewed owner, allocation or retained inventory changed during handoff');
+      const request: HandoffRequest = { ...scope, nodeId: selected.nodeId, route: live.route, membership: live.membership,
+        definition: live.definition, retention: preservation,
+        source: { release: selected.release, prepared: selected.prepared, manifestSha256: selected.manifestSha256 },
+        target: { release, prepared: next.receipt.digest, manifestSha256: next.receipt.manifestSha256 } };
+      const ticket = await this.callStackTarget(scope, selected, 'OmnitronProject', 'reviewNodeHandoff', request) as HandoffTicket;
+      const review = handoffDeployment(request, ticket);
+      if (ticket.expiresAt <= Date.now() || before.revision !== journal.inspect(scope).revision ||
+          baseline.fingerprint !== this.registeredRemoteScope(project, stack).fingerprint)
+        throw Error('The recipient admission expired or the deployment changed during handoff');
+      return { review, priorSelection: placement.receipt.digest, next, previous, fallback,
+        handoff: { request, ticket, review: review.digest }, revision: before.revision };
+    }
     const values = { ...scope, nodeId: selected.nodeId, release, prepared: next.receipt.digest,
       rollback: { release: fallback.receipt.release, prepared: fallback.receipt.digest },
       ...(preservation && { preservation }),
@@ -4206,6 +4328,15 @@ export class ProjectService extends EventEmitter {
 
   private deploymentProgress(project: string, stack: string, placement: RemotePlacement, stop: StackStopProgress | null): StackDeploymentProgress | undefined {
     const active = this.remoteDeployments?.get(stackExecutionKey({ project, stack }));
+    const pending = this.pendingHandoff({ project, stack }, placement);
+    if (pending) {
+      const { review, request } = pending.execution;
+      return { review, phase: 'starting', nodeId: request.nodeId, release: request.target.release, rollbackRelease: request.source.release };
+    }
+    const handoff = placement.handoff;
+    if (handoff && placement.selected && (!active || active.digest === handoff.review))
+      return { review: handoff.review, phase: 'confirmed', nodeId: placement.selected.nodeId,
+        release: placement.selected.release, rollbackRelease: handoff.source.release, manifestSha256: placement.selected.manifestSha256 };
     const digest = active?.digest ?? stop?.deploymentReview;
     if (!digest) return undefined;
     const op = this.recordedDeployment(project, stack, digest);
@@ -4233,6 +4364,8 @@ export class ProjectService extends EventEmitter {
 
   /** Reopening the deploy dialog must lead back to the same durable stop and selection. */
   private pendingReleaseDeployment(project: string, stack: string, placement: RemotePlacement) {
+    const pending = this.pendingHandoff({ project, stack }, placement);
+    if (pending) return { review: handoffDeployment(pending.execution.request, pending.execution.ticket), phase: 'starting' as const };
     const key = stackExecutionKey({ project, stack });
     const stop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + key + ':last-stop', { strict: true });
     if (!stop?.deploymentReview) return null;
@@ -4286,9 +4419,9 @@ export class ProjectService extends EventEmitter {
 
   @RecoveryMutation()
   async deployReviewedRelease(project: string, stack: string, release: string, digest: string, recovery?: DeploymentRecoveryInput,
-    infrastructure?: 'preserve'): Promise<IStackInfo> {
+    infrastructure?: ReleaseTransition): Promise<IStackInfo> {
     const scope = { project, stack }, key = stackExecutionKey(scope);
-    if (infrastructure !== undefined && (infrastructure !== 'preserve' || recovery !== undefined))
+    if (infrastructure !== undefined && ((infrastructure !== 'preserve' && infrastructure !== 'seamless') || recovery !== undefined))
       throw Error('Invalid preserved deployment options');
     if (!/^[a-f0-9]{64}$/.test(digest)) throw Error('An exact deployment review from check-release is required');
     if (recovery !== undefined) await validateDeploymentRecovery(recovery);
@@ -4300,15 +4433,98 @@ export class ProjectService extends EventEmitter {
       if (recovery && !isDeepStrictEqual(active.recovery, recovery)) throw Error('Conflicting recovery qualification for an active deployment');
       return active.result;
     }
-    const result = this.runReviewedRelease(scope, release, digest, recovery, infrastructure).finally(() => inFlight.delete(key));
+    const result = (infrastructure === 'seamless'
+      ? this.runReviewedHandoff(scope, release, digest)
+      : this.runReviewedRelease(scope, release, digest, recovery, infrastructure)).finally(() => inFlight.delete(key));
     inFlight.set(key, { release, digest, ...(recovery && { recovery }), ...(infrastructure && { infrastructure }), result });
     return result;
+  }
+
+  /** The placement CAS is the durable commit point. Loss of the response
+   * before it may only resume the same operation against the original pin. */
+  private pendingHandoff(scope: StackExecutionScope, placement?: RemotePlacement): HandoffOperation | null {
+    const op = this.daemonStateStore.kvGetSync<HandoffOperation>('release:handoff:' + stackExecutionKey(scope), { strict: true });
+    if (!op) return null;
+    const { request, ticket, review } = op.execution;
+    if (stackExecutionKey(request) !== stackExecutionKey(scope) || handoffDeployment(request, ticket).digest !== review)
+      throw Error('The recorded handoff no longer matches its review');
+    const live = placement ?? this.placement(scope.project, scope.stack);
+    if (live?.handoff?.review === review && live.handoff.operationId === ticket.operationId &&
+        live.selected?.prepared === request.target.prepared && op.receipt?.to === live.handoff.route) return null;
+    if (!live?.selected || live.receipt.digest !== request.retention.sourcePlacement ||
+        live.selected.prepared !== request.source.prepared || live.selected.nodeId !== request.nodeId)
+      throw Error('Handoff lost its original placement. Inspect both slots before continuing');
+    return op;
+  }
+
+  private async runReviewedHandoff(scope: StackExecutionScope, release: string, digest: string): Promise<IStackInfo> {
+    await this.requireNoColdBatch();
+    this.migrations.assertIdle(scope);
+    if (this.clusterStop) throw Error('A cluster handoff requires a recipient-fenced deployment adapter');
+    const { project, stack } = scope, journal = new StackTargets(this.daemonStateStore);
+    const key = 'release:handoff:' + stackExecutionKey(scope);
+    const { placement, revision } = journal.inspect(scope), selected = placement?.selected;
+    if (!placement || !selected) throw Error('A confirmed live placement is required');
+    const read = () => this.withRemoteAppStatuses(project, this.getStack(project, stack));
+    let op = this.pendingHandoff(scope, placement);
+    if (!op && placement.handoff?.review === digest && selected.release === release) return read();
+    if (!op) {
+      const previous = this.daemonStateStore.kvGetSync<HandoffOperation>(key, { strict: true });
+      const proof = await this.reviewReleaseDeployment(project, stack, release, undefined, 'seamless');
+      if (!proof.handoff || proof.handoff.review !== digest || proof.revision !== revision ||
+          proof.priorSelection !== placement.receipt.digest || journal.inspect(scope).revision !== revision)
+        throw Error('The reviewed handoff or its return path changed before submission');
+      this.rememberRemoteSource(proof.previous.receipt, proof.previous.record);
+      this.rememberRemoteSource(proof.next.receipt, proof.next.record);
+      const reservation = { execution: proof.handoff, registration: placement.registration, revision };
+      op = this.daemonStateStore.kvUpdateSync<HandoffOperation>(key, current => {
+        if (!isDeepStrictEqual(previous, current)) throw Error('Another release handoff owns the stack');
+        return reservation;
+      });
+    }
+    const { execution, registration, revision: expectedRevision } = op, { request, ticket } = execution;
+    const recheck = () => {
+      this.migrations.assertIdle(scope);
+      if (expectedRevision !== revision || registration !== this.registeredRemoteScope(project, stack).fingerprint ||
+          execution.review !== digest || request.target.release !== release || selected.manifestSha256 !== request.source.manifestSha256 ||
+          selected.release !== request.source.release || this.ownershipFrozen)
+        throw Error('The registered source or controller changed during handoff');
+      this.placementRecipient(selected.nodeId, selected);
+    };
+    recheck();
+    if (!op.receipt) {
+      const answer = await this.callStackTarget(scope, selected, 'OmnitronProject', 'executeNodeHandoff', execution);
+      const receipt = verifyHandoffReceipt(execution, answer as InstalledHandoffReceipt);
+      op = this.daemonStateStore.kvUpdateSync<HandoffOperation>(key, current => {
+        if (!current || !isDeepStrictEqual(current, op)) throw Error('The handoff reservation changed');
+        return { ...current, receipt };
+      });
+    }
+    const receipt = verifyHandoffReceipt(execution, op.receipt!);
+    const slot = oppositeInstalledStack(placement.handoff?.execution.stack ?? 'deployed');
+    if (receipt.plan.stack !== slot) throw Error('The handoff did not reach the reviewed slot');
+    const live = await this.callStackTarget(scope, selected, 'OmnitronProject', 'inspectNodeHandoff', scope) as
+      Awaited<ReturnType<ProjectService['inspectNodeHandoff']>>;
+    if (live?.protocol !== 1 || live.project !== project || live.stack !== stack || live.route !== receipt.to ||
+        live.runtime !== slot || live.revision !== receipt.plan.revision || live.definition !== request.definition ||
+        live.inventory !== request.retention.inventory || live.owner !== request.retention.owner ||
+        live.manifestSha256 !== request.target.manifestSha256)
+      throw Error('The recipient has not confirmed the new gateway and worker assignment');
+    const identity = { id: release, manifestSha256: request.target.manifestSha256 };
+    const info = await this.askNodes(project, { ...this.getStack(project, stack), selectedRelease: identity }, slot);
+    const confirmation = launchConfirmation(info.info, identity, selected.nodeId, new Date().toISOString());
+    const target = { ...selected, ...request.target };
+    const overlap = handoffDeployment(request, ticket).preservation;
+    journal.confirmHandoff(scope, { revision, registration, source: selected, target, overlap,
+      route: receipt.to, confirmation, execution: receipt.plan, operationId: ticket.operationId, review: digest }, recheck);
+    return read();
   }
 
   private async runReviewedRelease(scope: StackExecutionScope, release: string, digest: string, recovery?: DeploymentRecoveryInput,
     infrastructure?: 'preserve'): Promise<IStackInfo> {
     await this.requireNoColdBatch();
     const { project, stack } = scope, scopeKey = stackExecutionKey(scope);
+    if (this.pendingHandoff(scope)) throw Error('A live handoff cannot continue through the stop and start path');
     const key = 'release:deployment:' + scopeKey + ':' + digest;
     const currentStop = () => this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + scopeKey + ':last-stop', { strict: true });
     const route = () => this.placement(project, stack);
@@ -4327,7 +4543,7 @@ export class ProjectService extends EventEmitter {
     if (op.review.release !== release || op.review.project !== project || op.review.stack !== stack || op.review.digest !== digest)
       throw Error('Release does not match the reviewed operation');
     const plan = op.review;
-    if (!!plan.preservation !== (infrastructure === 'preserve'))
+    if (plan.preservation?.mode === 'overlap' || !!plan.preservation !== (infrastructure === 'preserve'))
       throw Error('Infrastructure mode differs from the reviewed deployment');
     const originalRecovery = recoveryFromDeployment(plan);
     if (recovery && !isDeepStrictEqual(recovery, originalRecovery)) throw Error('Recovery does not match the original deployment review');
@@ -4542,7 +4758,7 @@ export class ProjectService extends EventEmitter {
     releaseId: string,
     prepare = false,
     recovery?: DeploymentRecoveryInput,
-    infrastructure?: 'preserve',
+    infrastructure?: ReleaseTransition,
   ): Promise<import('../shared/dto/project.js').ReleaseAdmission> {
     let preparedArtifactVolumes: import('../shared/dto/project.js').PreparedArtifactVolume[] | undefined;
     let declarationReason: string | undefined;
@@ -4550,9 +4766,11 @@ export class ProjectService extends EventEmitter {
     try {
       const placement = this.placement(projectName, stackName), selected = placement?.selected;
       const pending = placement?.selected && this.pendingReleaseDeployment(projectName, stackName, placement);
+      if (pending?.review.preservation?.mode === 'overlap' && (pending.review.release !== releaseId || infrastructure !== 'seamless'))
+        throw Error('The original handoff must be reconciled before any other deployment');
       if (infrastructure !== undefined) {
         replacing = true;
-        if (infrastructure !== 'preserve' || prepare || recovery || !selected ||
+        if ((infrastructure !== 'preserve' && infrastructure !== 'seamless') || prepare || recovery || !selected ||
             (releaseId === selected.release && pending?.review.release !== releaseId))
           throw Error('Preservation requires a different prepared release and no post-write recovery');
       }
@@ -4567,6 +4785,8 @@ export class ProjectService extends EventEmitter {
       if (replacing && placement && !(pending?.phase === 'starting' && releaseId === pending.review.release))
         await this.verifyPendingPlacementHistory({ project: projectName, stack: stackName }, placement);
       if (pending?.review.release === releaseId) {
+        if ((infrastructure === 'seamless') !== (pending.review.preservation?.mode === 'overlap'))
+          throw Error('The saved deployment uses another transition mode');
         if (infrastructure === 'preserve' && !pending.review.preservation)
           throw Error('An existing full-stop operation cannot resume as a preserved deployment');
         return { ok: true, deployment: pending.review, deploymentPhase: pending.phase,
@@ -4575,6 +4795,8 @@ export class ProjectService extends EventEmitter {
       if (selected && (selected.release !== releaseId || placement.registration !== this.registeredRemoteScope(projectName, stackName).fingerprint)) {
         replacing = true;
         const { review } = await this.reviewReleaseDeployment(projectName, stackName, releaseId, recovery, infrastructure);
+        if (review.preservation?.mode === 'overlap')
+          return { ok: true, deployment: review, because: 'The receiver verified the live route, retained services and exclusive worker transfer.' };
         return { ok: true, deployment: review, because: review.preservation
           ? 'Applications will stop. Both releases were checked against the same retained containers. No migration or provisioning is authorized.'
           : 'The full stop, release selection and return source have been verified on the selected node.' };
@@ -8147,9 +8369,13 @@ export class ProjectService extends EventEmitter {
   private async askNodes(
     projectName: string,
     info: IStackInfo,
+    observedSlot?: InstalledStack,
   ): Promise<{ info: IStackInfo; answered: number }> {
     if (info.type !== 'remote' && info.type !== 'cluster') return { info, answered: 0 };
     const scope = { project: projectName, stack: info.name };
+    const selectedSlot = observedSlot ?? this.placement(projectName, info.name)?.handoff?.execution.stack;
+    if (selectedSlot !== undefined && selectedSlot !== 'deployed' && selectedSlot !== 'deployed-b')
+      throw Error('Invalid installed slot in the placement journal');
     const nodes = [...(info.config.nodes ?? [])];
     // Keep the last actual runtime footprint visible if its source configuration changes.
     // Unadmitted target plans are never evidence that a workload ran on a node.
@@ -8179,7 +8405,7 @@ export class ProjectService extends EventEmitter {
         health.set(stackNodeKey(node.host, node.port), reading?.apps ?? null);
         return nodePlacement(projectName, info, node, processes,
           infrastructureAnswer.status === 'fulfilled' ? infrastructureAnswer.value : null,
-          new Date().toISOString());
+          new Date().toISOString(), selectedSlot);
       })));
     }
     return { info: observeStackHealth(observeStack(info, placements), health, new Date().toISOString()), answered: placements.filter(node => node.appsObserved).length };

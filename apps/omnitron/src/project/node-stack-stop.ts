@@ -50,10 +50,16 @@ interface StopRecord {
   error?: string;
   suspended?: boolean;
 }
+export interface NodeStopDefinition {
+  runtime: StackExecutionScope | null;
+  fingerprint: string;
+  /** The registered resume policy remains attached to the canonical allocation. */
+  installed?: { registration: StackExecutionScope; plan: StackExecutionPlan };
+}
 interface StackStopPorts {
   execution: Pick<OrchestratorControl, 'inspectStackExecution' | 'stopStackExecution'>;
   /** Fails closed for unbound legacy app allocations. Never guesses ownership. */
-  definition(scope: NodeStackStopRequest, cached?: boolean): Promise<{ runtime: StackExecutionScope | null; fingerprint: string }>;
+  definition(scope: NodeStackStopRequest, cached?: boolean): Promise<NodeStopDefinition>;
   containers(scope: StackExecutionScope): Promise<Array<{ id: string; name: string }>>;
   disableResume(scope: StackExecutionScope, keepInfrastructure?: boolean): void;
   /** Runs inside the same state-store transaction that commits a verified full stop. */
@@ -225,7 +231,10 @@ export class NodeStackStop {
     try { return await this.preparePlan(scope); }
     finally { this.preparing--; }
   }
-  async inspect(scope: NodeStackStopRequest, cached = true): Promise<NodeStackStopInventory> {
+  inspect(scope: NodeStackStopRequest, cached = true): Promise<NodeStackStopInventory> {
+    return this.observe(scope, cached, false);
+  }
+  private async observe(scope: NodeStackStopRequest, cached: boolean, preparing: boolean): Promise<NodeStackStopInventory> {
     const key = stackExecutionKey(scope);
     if (typeof scope.applications !== 'boolean') throw new Error('Application placement must be explicit');
     if (scope.keepInfrastructure !== undefined && typeof scope.keepInfrastructure !== 'boolean') throw new Error('Invalid infrastructure retention mode');
@@ -234,7 +243,12 @@ export class NodeStackStop {
     }
     if (this.active.has(key)) throw new Error(`Stack '${key}' is already stopping`);
     const definition = await this.ports.definition(scope, cached);
-    const execution = definition.runtime ? await this.ports.execution.inspectStackExecution(definition.runtime) : null;
+    // A second stop would advance the exact revision required to release the
+    // predecessor's delegation. Recover the first operation via execute().
+    if (preparing && definition.installed && definition.installed.plan.phase !== 'running')
+      throw Error('Reconcile the existing installed slot stop before preparing another');
+    const execution = definition.installed?.plan ??
+      (definition.runtime ? await this.ports.execution.inspectStackExecution(definition.runtime) : null);
     const containers = await this.ports.containers(scope);
     if (this.active.has(key)) throw new Error(`Stack '${key}' changed while preparing its stop`);
     const record = this.records()[key];
@@ -246,7 +260,7 @@ export class NodeStackStop {
       ...(this.recipient && { audience: { ...this.recipient.audience } }) };
   }
   private async preparePlan(scope: NodeStackStopRequest): Promise<NodeStackStopPlan> {
-    const inventory = await this.inspect(scope, false);
+    const inventory = await this.observe(scope, false, true);
     if (this.active.has(stackExecutionKey(scope))) throw new Error('Stack changed while preparing its stop');
     const { provisioned: _previousProvision, ...observation } = inventory;
     const plan = { ...observation, operationId: randomUUID(), expiresAt: Date.now() + 10 * 60_000 };
@@ -284,7 +298,12 @@ export class NodeStackStop {
     }
     const admit = () => this.recipient?.admit(plan, scope.permit);
     const definition = await this.ports.definition(plan);
-    if (definition.fingerprint !== plan.definition) throw new Error('Node allocation changed; prepare a new stop');
+    if (definition.fingerprint !== plan.definition ||
+        (definition.installed && (!plan.execution || stackExecutionKey(plan.execution) !== stackExecutionKey(definition.installed.plan) ||
+          !isDeepStrictEqual(plan.execution.apps, definition.installed.plan.apps) ||
+          (record.phase === 'prepared' && !isDeepStrictEqual(plan.execution, definition.installed.plan)))))
+      throw new Error('Node allocation changed; prepare a new stop');
+    const registration = definition.installed?.registration ?? definition.runtime;
     if (record.phase === 'stopped' && record.receipt) {
       await admit();
       if ((record.receipt.keepInfrastructure === true) !== (plan.keepInfrastructure === true)) throw new Error('Stop receipt infrastructure mode differs from its plan');
@@ -311,7 +330,7 @@ export class NodeStackStop {
       };
       await checkInventory();
       await admit();
-      if (definition.runtime) this.ports.disableResume(definition.runtime, plan.keepInfrastructure);
+      if (registration) this.ports.disableResume(registration, plan.keepInfrastructure);
       if (plan.keepInfrastructure) { await this.ports.holdInfrastructure?.(plan); await checkInventory(); }
       const applications = plan.execution
         ? await this.ports.execution.stopStackExecution({ operationId: plan.operationId, plan: plan.execution }) : null;
@@ -338,7 +357,7 @@ export class NodeStackStop {
       }
       this.write(scope, currentRecord => {
         if (currentRecord?.plan.operationId !== plan.operationId) throw new Error('Stop authority changed');
-        if (!plan.keepInfrastructure && definition.runtime) this.ports.forgetInfrastructureHold(definition.runtime);
+        if (!plan.keepInfrastructure && registration) this.ports.forgetInfrastructureHold(registration);
         return { plan, phase: 'stopped', receipt };
       });
       return receipt;

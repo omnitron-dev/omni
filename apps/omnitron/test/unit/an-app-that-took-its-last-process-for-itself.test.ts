@@ -70,6 +70,7 @@ function orchestratorWith(workers: Record<string, number>) {
   Object.assign(self, {
     ownerOptions: {},
     installedLaunches: new WeakMap(),
+    standby: new WeakMap(),
     pm: {
       pool: async () => Object.assign(new EventEmitter(), { getWorkerIds: () => [], getWorkerHandle: () => undefined }),
       createSupervisor: (cfg: { children: Array<{ name: string }> }) => (supervisor = new ScriptedSupervisor(cfg)),

@@ -16,6 +16,8 @@ import { GatewayHandoff, type GatewayWitness } from '../../src/infrastructure/ga
 import { releaseTreeDigest, RELEASE_RECEIPT } from '../../src/release/runtime-provenance.js';
 import type { InstalledReleaseReceipt } from '../../src/release/installed-origin.js';
 import { targetRuntime } from '../../src/release/target-runtime.js';
+import { CLOSURE_FILE } from '../../src/release/application-closure.js';
+import { closureLibraryDirectories } from '../../src/release/closure-library-path.js';
 import { linkFixtureDependencies } from '../helpers/installed-dependencies.js';
 
 const root = await vi.hoisted(async () => {
@@ -90,8 +92,15 @@ async function release(which: 'old' | 'next', port: number) {
   `);
   const manifestSha256 = (which === 'old' ? '1' : '2').repeat(64);
   const consumer = { app: 'api', manifestSha256, releaseId: which };
+  // Linux resolves shared libraries even for dependency-free payloads.
+  // Validate the physical closure on every platform before sealing the tree.
+  const target = await targetRuntime();
+  const closure = { protocol: 1, runtime: target, nodeOptions: '',
+    payloadSha256: await releaseTreeDigest(directory, true, false, [CLOSURE_FILE]) };
+  await fs.writeFile(path.join(directory, CLOSURE_FILE), JSON.stringify(closure), { mode: 0o600, flag: 'wx' });
+  expect(closureLibraryDirectories({ verifiedRoot: directory })).toEqual([]);
   const receipt: InstalledReleaseReceipt = {
-    root: directory, version: 2, nodeOptions: '', target: await targetRuntime(), ownerPackage: installation,
+    root: directory, version: 2, nodeOptions: '', target, ownerPackage: installation,
     treeSha256: await releaseTreeDigest(directory), installedFrameworkCommit: 'a'.repeat(40),
     frameworkContentUnchanged: true, artifactPayloadUnchanged: true,
     origin: { ...consumer, artifactBytes: 120, artifactSha256: (which === 'old' ? '3' : '4').repeat(64),
@@ -130,7 +139,9 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
   };
   try {
     const source = await owner.startApp(old.entry, old.config);
-    expect(source.release).toMatchObject({ state: 'confirmed', manifestSha256: old.manifestSha256 });
+    expect(source.release, source.lastExit?.message).toMatchObject({
+      state: 'confirmed', manifestSha256: old.manifestSha256,
+    });
     await health(base);
     const before = await log();
     expect(before).toEqual([expect.stringMatching(/^old import \d+$/), expect.stringMatching(/^old active \d+$/)]);

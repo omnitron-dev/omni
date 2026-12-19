@@ -78,13 +78,19 @@ async function release(which: 'old' | 'next', port: number) {
     import { createToken } from '@omnitron-dev/titan/nexus';
     import { existsSync, readFileSync } from 'node:fs';
     const catalog = ${JSON.stringify(path.join(root, which + '.catalog'))};
-    let manifestSha256;
+    let manifestSha256, runtime;
     export default { name: 'api', version: '1.0.0', processes: [
       { name: 'http', module: './api.js', transports: { http: { port: ${port}, host: '127.0.0.1' } },
         hooks: { afterStart(app) {
-          manifestSha256 = app.container.resolve(createToken('omnitron.runtime-context')).consumer.manifestSha256;
+          runtime = app.container.resolve(createToken('omnitron.runtime-context'));
+          if ('standby' in runtime || !Object.isFrozen(runtime)) throw Error('Unexpected activation control');
+          manifestSha256 = runtime.consumer.manifestSha256;
         } },
         customRoutes: [
+          { method: 'GET', pattern: '/listener', handler: async () => Response.json({
+            port: ${port} + (runtime.portOffset ?? 0), offsetPresent: 'portOffset' in runtime,
+            serialized: 'portOffset' in JSON.parse(JSON.stringify(runtime)),
+          }) },
           { method: 'GET', pattern: '/catalog', handler: async () => existsSync(catalog)
             ? new Response(readFileSync(catalog, 'utf8')) : new Response(null, { status: 503 }) },
           { method: 'GET', pattern: '/readyz', handler: async request => Response.json({
@@ -166,12 +172,16 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
       source: source.name, generation: source.generation, sourceManifest: old.manifestSha256,
       installed: next.installed, expiresAt: Date.now() + 60_000, portOffset: shifted - base,
       processes: [
-        { name: 'http', module: './api.js', instances: 1, provides: [], sideEffects: 'none' },
-        { name: 'worker', module: './worker.js', instances: 1, provides: [], sideEffects: 'deferred' },
+        { name: 'http', module: './api.js', instances: 1, provides: [], sideEffects: 'none', tasks: [] },
+        { name: 'worker', module: './worker.js', instances: 1, provides: [], sideEffects: 'deferred',
+          tasks: [{ label: 'consume', order: 'service' }] },
       ],
     });
     expect(staged.release).toMatchObject({ state: 'confirmed', manifestSha256: next.manifestSha256 });
     await Promise.all([health(base), health(shifted)]);
+    const listener = (port: number) => fetch('http://127.0.0.1:' + port + '/listener').then(response => response.json());
+    expect(await listener(base)).toEqual({ port: base, offsetPresent: false, serialized: false });
+    expect(await listener(shifted)).toEqual({ port: shifted, offsetPresent: true, serialized: false });
     expect(await log()).toEqual(before);
     const plan = await owner.inspectStackExecution({ project: 'sample', stack: 'deployed' });
     const candidate = await owner.inspectStackExecution({ project: 'sample', stack: 'deployed-b' });

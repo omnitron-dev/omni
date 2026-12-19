@@ -1,6 +1,23 @@
 import type { IProcessEntry } from '../config/types.js';
 import type { InstalledAppBinding } from '../shared/dto/stack-execution.js';
 
+export interface StandbyTask {
+  label: string;
+  order: 'service' | 'scheduler';
+}
+
+export function reviewedTasks(tasks: readonly StandbyTask[]): Map<string, StandbyTask['order']> {
+  if (!Array.isArray(tasks) || tasks.length > 128) throw Error('Invalid standby task inventory');
+  const seen = new Map<string, StandbyTask['order']>();
+  for (const task of tasks) {
+    if (!task || typeof task.label !== 'string' || !task.label || task.label.length > 256 ||
+        task.label.trim() !== task.label || seen.has(task.label) ||
+        (task.order !== 'service' && task.order !== 'scheduler')) throw Error('Invalid standby task inventory');
+    seen.set(task.label, task.order);
+  }
+  return seen;
+}
+
 /** An owner review of the exact installed code, including hooks and DI startup.
  * Passive behaviour cannot be inferred from the presence of a listener. */
 export interface StandbyPermit {
@@ -16,6 +33,7 @@ export interface StandbyPermit {
     instances: number;
     provides: string[];
     sideEffects: 'none' | 'deferred';
+    tasks: StandbyTask[];
   }>;
 }
 
@@ -68,6 +86,10 @@ export function standbyTopology(topology: IProcessEntry[], permit: Pick<StandbyP
         (!listenerPorts([process]).length && !review.provides.length && review.sideEffects !== 'deferred') ||
         process.scaling?.strategy === 'auto')
       throw Error('Unreviewed standby process');
+    const tasks = reviewedTasks(review.tasks);
+    if (review.sideEffects === 'none' ? tasks.size !== 0 :
+      (listenerPorts([process]).length > 0 || process.topology?.expose) && tasks.size === 0)
+      throw Error('Standby task inventory does not match the process');
     allowed.delete(process.name);
     for (const service of review.provides) {
       if (!service || providers.has(service)) throw Error('Ambiguous standby provider');

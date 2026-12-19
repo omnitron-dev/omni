@@ -124,6 +124,7 @@ async function standbyFixture(provider: boolean, register = true) {
         afterStart(app) {
           const value = app.container.resolve(createToken('omnitron.runtime-context'));
           if (!Object.isFrozen(value) || !Object.isFrozen(value.standby) || value.standby.active ||
+              value.portOffset !== 100 || Object.hasOwn(JSON.parse(JSON.stringify(value)), 'portOffset') ||
               Object.hasOwn(JSON.parse(JSON.stringify(value)), 'standby')) throw Error('Invalid runtime context');
           record('started');
           if (${register}) value.standby.defer('run', () => record('activated'));
@@ -134,8 +135,9 @@ async function standbyFixture(provider: boolean, register = true) {
   const updated = { ...receipt, root: directory, treeSha256: await releaseTreeDigest(directory) };
   await fs.writeFile(path.join(directory, '.omnitron-release.json'), JSON.stringify(updated), { mode: 0o600 });
   const processes: StandbyPermit['processes'] = [
-    { name: 'http', module: './api.js', instances: 1, provides: [], sideEffects: 'none' },
-    { name: 'jobs', module: './jobs.js', instances: 1, provides: provider ? ['Jobs'] : [], sideEffects: 'deferred' },
+    { name: 'http', module: './api.js', instances: 1, provides: [], sideEffects: 'none', tasks: [] },
+    { name: 'jobs', module: './jobs.js', instances: 1, provides: provider ? ['Jobs'] : [], sideEffects: 'deferred',
+      tasks: [{ label: 'run', order: 'service' }] },
   ];
   const capability = randomBytes(32).toString('hex');
   const capabilitySha256 = createHash('sha256').update(capability).digest('hex');

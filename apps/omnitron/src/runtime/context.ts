@@ -28,6 +28,9 @@ export type InstalledRuntimeContext =
       executableSha256: string;
       observedAt: string;
       ownerAttestation: null;
+      /** Verified displacement of this generation's internal listeners.
+       * Remains fixed after activation and grants no authority to start tasks. */
+      portOffset?: number;
       standby?: RuntimeStandby;
     }>
   | Readonly<{

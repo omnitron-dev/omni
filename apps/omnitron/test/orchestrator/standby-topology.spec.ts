@@ -12,8 +12,8 @@ const permit: StandbyPermit = {
   installed: { artifactSha256: 'b'.repeat(64), entrySha256: 'c'.repeat(64), manifestSha256: 'd'.repeat(64),
     releaseId: 'release', treeSha256: 'e'.repeat(64) },
   portOffset: 100, processes: [
-    { name: 'api', module: 'api.js', instances: 1, sideEffects: 'none', provides: [] },
-    { name: 'render', module: 'render.js', instances: 2, sideEffects: 'none', provides: ['Render'] },
+    { name: 'api', module: 'api.js', instances: 1, sideEffects: 'none', provides: [], tasks: [] },
+    { name: 'render', module: 'render.js', instances: 2, sideEffects: 'none', provides: ['Render'], tasks: [] },
   ],
 };
 
@@ -45,12 +45,21 @@ describe('owner standby admission', () => {
   });
   it('allows a background-only process only as a single explicitly deferred worker', () => {
     const app = [...topology, { name: 'jobs', module: 'jobs.js' }];
-    const worker = { name: 'jobs', module: 'jobs.js', instances: 1, sideEffects: 'deferred' as const, provides: [] };
+    const worker = { name: 'jobs', module: 'jobs.js', instances: 1, sideEffects: 'deferred' as const, provides: [], tasks: [] };
     expect(standbyTopology(app, { ...permit, processes: [...permit.processes, worker] })).toHaveLength(3);
     expect(() => standbyTopology(app, { ...permit, processes: [...permit.processes, { ...worker, sideEffects: 'none' }] }))
       .toThrow('Unreviewed');
     expect(() => standbyTopology(topology, { ...permit, processes: permit.processes.map(p =>
       p.name === 'render' ? { ...p, sideEffects: 'deferred' } : p) })).toThrow('Unreviewed');
+  });
+  it('requires a task inventory consistent with immediate startup and deferred listeners', () => {
+    const api = permit.processes[0]!, render = permit.processes[1]!;
+    const task = { label: 'timer', order: 'scheduler' as const };
+    const check = (entry: typeof api) => standbyTopology(topology, { ...permit, processes: [entry, render] });
+    expect(() => check({ ...api, tasks: [task] })).toThrow('task inventory');
+    expect(() => check({ ...api, sideEffects: 'deferred' })).toThrow('task inventory');
+    expect(() => check({ ...api, sideEffects: 'deferred', tasks: [task, task] })).toThrow('task inventory');
+    expect(check({ ...api, sideEffects: 'deferred', tasks: [task] })).toHaveLength(2);
   });
   it('refuses ordinary starts even when the caller supplies an environment flag', async () => {
     const owner = new OrchestratorService({ child: vi.fn() } as never, {} as never, {} as never);

@@ -27,7 +27,8 @@ const permit: StandbyPermit = {
   installed: { releaseId: 'next', artifactSha256: 'b'.repeat(64), entrySha256: 'c'.repeat(64),
     manifestSha256: 'd'.repeat(64), treeSha256: 'e'.repeat(64) },
   expiresAt: Number.MAX_SAFE_INTEGER, portOffset: 1000,
-  processes: [{ name: 'http', module: './http.js', instances: 1, sideEffects: 'deferred', provides: [] }],
+  processes: [{ name: 'http', module: './http.js', instances: 1, sideEffects: 'deferred', provides: [],
+    tasks: [{ label: 'refresh', order: 'scheduler' }] }],
 };
 const stop = { operationId: randomUUID(), plan: { project: 'sample', stack: 'deployed', phase: 'running' as const,
   revision: 8, apps: [{ name: permit.source, generation: permit.generation }] } };

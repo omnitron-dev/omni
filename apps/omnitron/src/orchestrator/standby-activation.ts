@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { AppHealthAnswer } from '../config/types.js';
 import type { RuntimeStandby } from '../runtime/context.js';
+import { reviewedTasks, type StandbyTask } from './standby-topology.js';
 
 type Start = () => void | Promise<void>;
 type Phase = 'registering' | 'ready' | 'activating' | 'active' | 'failed' | 'closed';
@@ -14,24 +15,25 @@ function checkKey(value: unknown): asserts value is string {
  * to application modules is the frozen registration interface. */
 export class StandbyActivation {
   readonly #proof: Buffer;
+  readonly #expected: ReadonlyMap<string, StandbyTask['order']>;
   readonly #tasks = new Map<string, { start: Start; order: 'service' | 'scheduler' }>();
   #phase: Phase = 'registering';
   #deferredImport: Start | undefined;
   #activation?: Promise<void>;
   readonly context: RuntimeStandby;
 
-  constructor(capabilitySha256: unknown) {
+  constructor(capabilitySha256: unknown, tasks: readonly StandbyTask[]) {
     // A fork can inspect its creation envelope. It contains only the proof,
     // so copying it into an RPC cannot authorize this worker's activation.
     checkKey(capabilitySha256);
+    this.#expected = reviewedTasks(tasks);
     this.#proof = Buffer.from(capabilitySha256, 'hex');
     const isActive = () => this.#phase === 'active';
     this.context = Object.freeze<RuntimeStandby>({
       get active() { return isActive(); },
       defer: (label, start, order = 'service') => {
         if (this.#phase !== 'registering') throw Error('Standby registration is closed');
-        if (typeof label !== 'string' || !label || label !== label.trim() || label.length > 256 ||
-            this.#tasks.has(label) || typeof start !== 'function' || (order !== 'service' && order !== 'scheduler')) {
+        if (this.#expected.get(label) !== order || this.#tasks.has(label) || typeof start !== 'function') {
           this.#phase = 'failed';
           throw Error('Invalid or duplicate standby registration');
         }
@@ -40,11 +42,19 @@ export class StandbyActivation {
     });
   }
 
+  #checkRegistrations(): void {
+    if (this.#tasks.size !== this.#expected.size) {
+      this.#phase = 'failed';
+      throw Error('Incomplete standby task registration');
+    }
+  }
+
   /** An HTTP listener or topology provider has already started its application.
    * A background-only child defers even its application import until activation. */
   ready(deferredImport?: Start): void {
     if (this.#phase !== 'registering' || (deferredImport ? this.#tasks.size !== 0 : !this.#tasks.size))
       throw Error('Standby process has no valid startup registration');
+    if (!deferredImport) this.#checkRegistrations();
     this.#deferredImport = deferredImport;
     this.#phase = 'ready';
   }
@@ -74,6 +84,7 @@ export class StandbyActivation {
         this.#phase = 'registering';
         await this.#deferredImport();
         this.#expect('registering');
+        this.#checkRegistrations();
         this.#phase = 'activating';
       }
       for (const order of ['service', 'scheduler']) {

@@ -15,7 +15,8 @@ const permit: StandbyPermit = {
   installed: { releaseId: 'next', artifactSha256: 'b'.repeat(64), entrySha256: 'c'.repeat(64),
     manifestSha256: 'd'.repeat(64), treeSha256: 'e'.repeat(64) },
   expiresAt: Number.MAX_SAFE_INTEGER, portOffset: 1000,
-  processes: ['http', 'jobs'].map(name => ({ name, module: name + '.js', provides: [], instances: 1, sideEffects: 'deferred' })),
+  processes: ['http', 'jobs'].map(name => ({ name, module: name + '.js', provides: [], instances: 1, sideEffects: 'deferred',
+    tasks: [{ label: 'refresh', order: 'service' }] })),
 };
 
 function prior(alive: boolean, pid?: number) {

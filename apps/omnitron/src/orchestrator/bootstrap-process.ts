@@ -398,12 +398,8 @@ class BootstrapProcess {
       topologySocketUrl: deps.__daemonSocketUrl, topologyAccess: deps.__topologyConnects };
     const review = deps.__standby?.processes.find(p => p.name === resolvedProcessName);
     if (review?.sideEffects === 'deferred' && installedContext.state === 'verified') {
-      const gate = new StandbyActivation(deps.__standby?.capabilitySha256);
+      const gate = new StandbyActivation(deps.__standby?.capabilitySha256, review.tasks);
       this.#standby = gate;
-      // The runtime identity is also used as a serializable receipt. The
-      // process-local activation interface must never become part of it.
-      const withStandby = (context: typeof installedContext) =>
-        Object.freeze(Object.defineProperty({ ...context }, 'standby', { value: gate.context }));
       if (!listenerPorts([this.entry]).length && !this.entry.topology?.expose) {
         // Do not even import a worker's application module while the
         // predecessor can still consume jobs. Reopen its installed proof
@@ -412,11 +408,11 @@ class BootstrapProcess {
           const current = await verifyInstalledRuntime(bootstrapUrl);
           if (current.state !== 'verified' || !isDeepStrictEqual(installedContext, { ...current, observedAt: installedContext.observedAt }))
             throw Error('Standby installed runtime changed before activation');
-          await this.#startApplication(options, withStandby(current));
+          await this.#startApplication(options, current);
         });
       } else {
         try {
-          await this.#startApplication(options, withStandby(installedContext));
+          await this.#startApplication(options, installedContext);
           gate.ready();
         } catch (error) {
           await this.shutdown();
@@ -461,9 +457,16 @@ class BootstrapProcess {
 
     const modulePath = bundledModulePath ?? path.resolve(path.dirname(bootstrapPath), this.entry.module);
     reportStage('module:importing', modulePath);
-    const { moduleFile, runtimeContext } = await importRuntimeModule(
+    const { moduleFile, runtimeContext: identity } = await importRuntimeModule(
       installedContext, bootstrapUrl, pathToFileURL(modulePath), bundledModulePath ? this.entry.name : undefined
     );
+    // Routing applies to every process, including read-only providers and
+    // workers imported at activation. Keep both local fields out of receipts.
+    const runtimeContext: InstalledRuntimeContext = standby && identity.state === 'verified'
+      ? Object.freeze(Object.defineProperties({ ...identity }, {
+        portOffset: { value: resolvedPortOffset },
+        ...(this.#standby && { standby: { value: this.#standby.context } }),
+      })) : identity;
     reportStage('module:imported');
 
     // ────────────────────────────────────────────────────────────────────

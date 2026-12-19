@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Improved
 
 - Lumen indexes document routes and aliases, limits concurrent durable writes and reuses verified identical output.
+- Search keeps its result list inert during loading, clears stale links and filters weak partial matches for long words.
 - Managed workspace installs verify the committed SDK, package hooks and frozen dependency graph. Release preparation resumes from checked source and capacity receipts.
 - Replication prioritizes critical alerts and adapts PostgreSQL writes to each sender. Retention resumes from the previous batch and log rotation reopens the active file.
 - Archive preparation can overlap compilation and verification. Files can reuse verified chunks at the destination.

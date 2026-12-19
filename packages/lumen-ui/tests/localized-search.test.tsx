@@ -59,6 +59,25 @@ it('loads one title file on demand, promotes exact headings before slicing and c
   expect(await new PagefindAdapter(url, 'fr').search('files')).toEqual([]);
 });
 
+it('drops excessive reverse prefixes without another fragment window or losing stems and completions', async () => {
+  const url = pathToFileURL(resolve(import.meta.dirname, 'fixtures/pagefind-highlights.js')).href;
+  const api = await import(/* @vite-ignore */ url);
+  const adapter = new PagefindAdapter(url, 'uk');
+  const names = async (q: string, limit = 7) => (await adapter.search(q, limit)).map(row => row.title);
+  expect(await names('zzunknownword', 1)).toEqual([]);
+  expect(await names('notanindexedtoken123', 2)).toEqual([]);
+  expect(api.reads).toEqual([0, 0, 1]);
+  expect(await names('zed', 1)).toEqual(['Letter']);
+  expect(await names('running')).toContain('English');
+  expect(await names('documentation')).toContain('Documentation');
+  expect(await names('referen')).toContain('Accents');
+  expect(await names('читателя')).toContain('Reading');
+  expect(await names('未知の単語検索', 1)).toEqual(['Letter']);
+  expect(await names('one two', 1)).toEqual(['Letter']);
+  expect(await names('"quoted"', 1)).toEqual(['Letter']);
+  expect(await names('external')).toContain('Unmarked');
+});
+
 it('drops stale work before reading fragments and permits a fresh request after a failed title load', async () => {
   const url = pathToFileURL(resolve(import.meta.dirname, 'fixtures/pagefind-titles.js')).href;
   const api = await import(/* @vite-ignore */ url);

@@ -49,6 +49,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 360, height: 740
     await query.fill('slow');
     await expect(results).toHaveAttribute('aria-busy', 'true');
     await expect(dialog.getByRole('list', { name: 'Search results' })).toHaveAttribute('inert', '');
+    await expect(results.locator('a')).toHaveCount(0);
     await stable();
     await expect.poll(() => typeof release).toBe('function');
     await query.fill('empty');

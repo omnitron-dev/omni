@@ -24,6 +24,28 @@ function normalizedTitle(text: string, locale: string): string {
   return text.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase(locale);
 }
 
+const foldWord = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+
+// Pagefind can fall back to an indexed prefix of the query, down to a single
+// letter. For one long word require at least its first half in a highlighted
+// token or the title. Leave other scripts, phrases and unmarked excerpts alone.
+function evidencePrefix(query: string): string | undefined {
+  const word = foldWord(query.trim());
+  if (!/^[\p{Script=Latin}\p{Script=Cyrillic}\p{Nd}]{6,}$/u.test(word)) return undefined;
+  const points = Array.from(word);
+  return points.slice(0, Math.floor(points.length / 2)).join('');
+}
+
+function supportsWord(prefix: string, title: string, excerpt: string): boolean {
+  if (!excerpt.includes('<mark>') || foldWord(title).includes(prefix)) return true;
+  let marked = false;
+  for (const match of excerpt.matchAll(/<mark>([^<]+)<\/mark>/gu)) {
+    marked = true;
+    if (foldWord(match[1]!).includes(prefix)) return true;
+  }
+  return !marked;
+}
+
 function loadTitles(pagefind: PagefindModule, path: string, language: string): Promise<TitleIndex> {
   const name = pagefind.lumenTitleIndexes?.[language];
   if (typeof name !== 'string' || !/^lumen-titles\.[a-zA-Z0-9-]+\.[a-f0-9]{16}\.json$/.test(name)) {
@@ -175,7 +197,9 @@ export class PagefindAdapter {
         };
       }));
       if (generation !== this.generation) return [];
+      const prefix = evidencePrefix(query);
       for (const fragment of fragments) {
+        if (prefix && !supportsWord(prefix, fragment.title, fragment.excerpt)) continue;
         const key = resultKey(fragment.url);
         const match = found.get(key);
         if (!match && found.size < maxResults) found.set(key, fragment);

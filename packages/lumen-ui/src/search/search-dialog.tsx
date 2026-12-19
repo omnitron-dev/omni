@@ -357,8 +357,9 @@ export function LumenSearchDialogContent({
         {!term && <Typography color="text.secondary" variant="body2" sx={{ py: 3 }}>
           {text.hint}
         </Typography>}
-        {results.length > 0 && <List disablePadding aria-label={text.results} inert={isLoading || undefined}
-          sx={{ opacity: isLoading ? 0.5 : 1, '& mark': {
+        {/* Preserve the list while busy, without exposing links from a previous query. */}
+        {(isLoading || results.length > 0) && <List disablePadding aria-label={text.results} inert={isLoading || undefined}
+          sx={{ '& mark': {
             bgcolor: 'action.selected', color: 'text.primary', borderRadius: '2px', px: '1px',
             '@media (forced-colors: active)': { bgcolor: 'Highlight', color: 'HighlightText' },
           } }}>

@@ -108,6 +108,8 @@ The `/runtime`, `/layout`, `/blocks` and `/search` entries expose their correspo
 
 ## Localized search
 
+While a new request is pending the list is inert and contains no links from earlier queries. Exact page and heading matches are always retained. Pagefind can match a short indexed word at the beginning of a much longer query. For a single Latin or Cyrillic word of six or more characters (including digits), Lumen checks the first half of the word, rounded down, against the title and marked excerpt. This heuristic can hide heavily inflected forms. It leaves short prefixes, phrases, other scripts and unmarked results unchanged. Filtering uses the existing result window and never fetches extra fragments to fill it.
+
 ```tsx
 import { LumenSearchDialog } from '@omnitron-dev/lumen-ui/search'
 

@@ -12,7 +12,7 @@ import { OMNITRON_HOME } from '../../src/config/defaults.js';
 import { StateStore } from '../../src/daemon/state-store.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
 import { installedEntryRevision } from '../../src/orchestrator/installed-execution.js';
-import { GatewayHandoff, type GatewayWitness } from '../../src/infrastructure/gateway-handoff.js';
+import { GatewayHandoff, type GatewayWitness, type InstalledGatewayTransfer } from '../../src/infrastructure/gateway-handoff.js';
 import { releaseTreeDigest, RELEASE_RECEIPT } from '../../src/release/runtime-provenance.js';
 import type { InstalledReleaseReceipt } from '../../src/release/installed-origin.js';
 import { targetRuntime } from '../../src/release/target-runtime.js';
@@ -76,8 +76,22 @@ async function release(which: 'old' | 'next', port: number) {
   await fs.writeFile(path.join(directory, 'worker.js'), record + module + "record('import');");
   await fs.writeFile(path.join(directory, 'bootstrap.js'), `${record}
     import { createToken } from '@omnitron-dev/titan/nexus';
+    import { existsSync, readFileSync } from 'node:fs';
+    const catalog = ${JSON.stringify(path.join(root, which + '.catalog'))};
+    let manifestSha256;
     export default { name: 'api', version: '1.0.0', processes: [
-      { name: 'http', module: './api.js', transports: { http: { port: ${port}, host: '127.0.0.1' } } },
+      { name: 'http', module: './api.js', transports: { http: { port: ${port}, host: '127.0.0.1' } },
+        hooks: { afterStart(app) {
+          manifestSha256 = app.container.resolve(createToken('omnitron.runtime-context')).consumer.manifestSha256;
+        } },
+        customRoutes: [
+          { method: 'GET', pattern: '/catalog', handler: async () => existsSync(catalog)
+            ? new Response(readFileSync(catalog, 'utf8')) : new Response(null, { status: 503 }) },
+          { method: 'GET', pattern: '/readyz', handler: async request => Response.json({
+            challenge: request.headers.get('x-request-id'), pid: process.pid, manifestSha256,
+            ready: existsSync(catalog) ? ['catalog.read'] : [],
+          }) },
+        ] },
       { name: 'worker', module: './worker.js', hooks: {
         afterStart(app) {
           const runtime = app.container.resolve(createToken('omnitron.runtime-context'));
@@ -138,6 +152,7 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
     expect(response.status).toBe(200);
   };
   try {
+    await fs.writeFile(path.join(root, 'old.catalog'), 'published');
     const source = await owner.startApp(old.entry, old.config);
     expect(source.release, source.lastExit?.message).toMatchObject({
       state: 'confirmed', manifestSha256: old.manifestSha256,
@@ -184,8 +199,17 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
         expect(await fs.readFile(path.join(current, 'index.html'), 'utf8')).toBe(generation.slot);
     };
     const original = await gateway.adopt(a, witness);
-    const transfer = {
+    const pidB = owner.getApp(staged.name)?.processes?.find(p => p.name === 'http')?.pid;
+    if (!pidB) throw Error('Missing candidate HTTP process');
+    const transfer: InstalledGatewayTransfer = {
       execution: owner, stop: request, candidate,
+      listeners: [{ app: staged.name, process: 'http', pid: pidB, operations: ['catalog.read'] }],
+      probe: async (_app, _process, challenge, signal) => {
+        const response = await fetch('http://127.0.0.1:' + shifted + '/readyz', {
+          headers: { 'x-request-id': challenge }, redirect: 'error', signal,
+        });
+        return response.json();
+      },
       admit: async () => { expect(owner.getApp(staged.name)?.generation).toBe(staged.generation); },
       drain: async () => {
         expect(await fs.readFile(path.join(current, 'index.html'), 'utf8')).toBe('b');
@@ -193,10 +217,23 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
         expect(await log()).toEqual(before);
       },
     };
+    const catalog = async (port: number) => {
+      const response = await fetch('http://127.0.0.1:' + port + '/catalog', { signal: AbortSignal.timeout(3000) });
+      return [response.status, await response.text()];
+    };
+    await health(shifted);
+    expect(await catalog(shifted)).toEqual([503, '']);
+    await expect(gateway.switch(original.id, b, witness, transfer)).rejects.toThrow('required operations');
+    expect(await gateway.recover(witness)).toEqual(original);
+    expect(await catalog(base)).toEqual([200, 'published']);
+    expect(await log()).toEqual(before);
+    await fs.writeFile(path.join(root, 'next.catalog'), 'candidate');
+    expect(await catalog(shifted)).toEqual([200, 'candidate']);
     const switched = await gateway.switch(original.id, b, witness, transfer);
     expect(switched.generation.slot).toBe('b');
     expect(() => process.kill(oldPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
     await health(shifted);
+    expect(await catalog(shifted)).toEqual([200, 'candidate']);
     const after = await log();
     expect(after).toEqual([...before, 'old stop ' + oldPid, expect.stringMatching(/^next import \d+$/),
       expect.stringMatching(/^next active \d+$/)]);

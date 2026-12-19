@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { releaseTreeDigest } from '../release/runtime-provenance.js';
+import { withControlDeadline } from '../daemon/private-control-client.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
 import type { StackExecutionStop, StackExecutionPlan } from '../shared/dto/stack-execution.js';
 import { ensureStandbySockets, verifyGatewayPorts, type GatewaySocketBinding } from './gateway-listeners.js';
@@ -28,12 +29,18 @@ type Transition = { from: string; to: string; state: 'pending' | 'accepted' | 'r
 type Execution = Pick<OrchestratorControl,
   'inspectStackExecution' | 'refreshObservation' | 'getApp' | 'retireInstalledPredecessor'> &
   Partial<Pick<OrchestratorControl, 'getHandle'>>;
+type ListenerReview = { app: string; process: string; pid: number; operations: readonly string[] };
+type ListenerProbe = (app: string, process: string, challenge: string, signal: AbortSignal) => Promise<unknown>;
 /** Receiver-local authority. The signed request is revalidated by the
  * recipient at the boundary, even when resuming after a lost reply. */
 export interface InstalledGatewayTransfer {
   execution: Execution;
   stop: StackExecutionStop;
   candidate: StackExecutionPlan;
+  /** Required operations come from the receiver's review. The local, read-only
+   * adapter must probe the candidate directly, never through the selected route. */
+  listeners: readonly ListenerReview[];
+  probe: ListenerProbe;
   /** Only the receiver may supply this reviewed binding for a native gateway. */
   sockets?: GatewaySocketBinding;
   admit: () => Promise<void>;
@@ -48,6 +55,50 @@ const digest = /^[0-9a-f]{64}$/;
 const name = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 const scopeName = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,126}$/;
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,126}$/;
+
+/** A listening process can still be waiting for service dependencies. Require a
+ * fresh answer from every reviewed child before publishing and before retiring
+ * the predecessor. No cached health or response from the old PID can qualify. */
+async function checkListenerOperations(owner: Execution, candidate: StackExecutionPlan, manifest: string,
+  listeners: readonly ListenerReview[], probe: ListenerProbe) {
+  if (!Array.isArray(listeners) || !listeners.length || listeners.length > 128 || typeof probe !== 'function' ||
+      new Set(listeners.map(listener => listener.pid)).size !== listeners.length)
+    throw Error('Missing gateway operation review');
+  const verify = async () => {
+    await owner.refreshObservation?.();
+    const remaining = new Set(listeners);
+    for (const app of candidate.apps) {
+      const info = owner.getApp(app.name);
+      const servers = info?.processes?.filter(p => p.type === 'server');
+      if (!info || info.generation !== app.generation || info.status !== 'online' ||
+          info.release?.state !== 'confirmed' || info.release.launchId !== app.generation ||
+          (info.release.consumer ?? info.release).manifestSha256 !== manifest || !servers?.length)
+        throw Error('Candidate lost its confirmed gateway listeners');
+      for (const child of servers) {
+        const reviewed = listeners.find(item => item.app === app.name && item.process === child.name);
+        if (!reviewed || !remaining.delete(reviewed) || !Number.isSafeInteger(reviewed.pid) || reviewed.pid < 1 ||
+            child.pid !== reviewed.pid || child.status !== 'online' || child.instances !== 1 || child.declaredInstances !== 1 ||
+            !Array.isArray(reviewed.operations) || !reviewed.operations.length || reviewed.operations.length > 128 ||
+            new Set(reviewed.operations).size !== reviewed.operations.length ||
+            reviewed.operations.some((op: unknown) => typeof op !== 'string' || !identifier.test(op)))
+          throw Error('Gateway listener differs from its operation review');
+      }
+    }
+    if (remaining.size) throw Error('Unexpected gateway listener in operation review');
+  };
+  await verify();
+  const controller = new AbortController();
+  try {
+    await withControlDeadline(Promise.all(listeners.map(async ({ app, process, pid, operations }) => {
+      const challenge = randomUUID();
+      const answer = await probe(app, process, challenge, controller.signal);
+      if (!isDeepStrictEqual(answer, { challenge, pid, manifestSha256: manifest, ready: operations }))
+        throw Error('Candidate did not confirm its required operations');
+    })), 5000, 'Gateway readiness deadline expired');
+  } finally { controller.abort(); }
+  await verify();
+}
+
 function canonical(generation: GatewayGeneration): GatewayGeneration {
   const { manifestSha256, owner, inventory, slot, build, tree, listeners } = generation;
   const entries = Object.entries(listeners);
@@ -283,17 +334,23 @@ export class GatewayHandoff {
 
   async switch(expected: string, next: GatewayGeneration, witness: GatewayWitness, transfer?: InstalledGatewayTransfer) {
     const candidate = this.describe(next);
-    const request = transfer && structuredClone({ stop: transfer.stop, candidate: transfer.candidate,
+    const request = transfer && structuredClone({ stop: transfer.stop, candidate: transfer.candidate, listeners: transfer.listeners,
       ...(transfer.sockets && { sockets: transfer.sockets }) });
     const work = request && createHash('sha256').update(JSON.stringify([expected, candidate.id, request])).digest('hex');
     return this.locked(async () => {
       const prior = await this.read();
+      const ready = async () => {
+        if (!request || !transfer) return;
+        await checkListenerOperations(transfer.execution, request.candidate, candidate.generation.manifestSha256,
+          request.listeners, transfer.probe);
+      };
       const delegate = async () => {
         if (!transfer || !request || !work || (await this.selected()).id !== candidate.id)
           throw Error('Resume the exact installed worker transfer');
         const receipt = await transfer.execution.retireInstalledPredecessor(request.stop, request.candidate);
         if (!receipt || !digest.test(receipt.fingerprint) || !Number.isSafeInteger(receipt.processes) || receipt.processes < 0)
           throw Error('Invalid owner worker confirmation');
+        await ready();
         await witness(candidate, 'serving');
         if ((await this.selected()).id !== candidate.id) throw Error('Route changed during worker transfer');
         await this.record({ from: expected, to: candidate.id, state: 'accepted', work });
@@ -324,6 +381,7 @@ export class GatewayHandoff {
         if (prior.state === 'returned') throw Error('This gateway generation was already rolled back');
         if (prior.work !== work) throw Error('Gateway worker transfer identity changed');
         if (current.id !== prior.to) throw Error('A different release owns the gateway');
+        await ready();
         await witness(current, 'serving');
         return current;
       }
@@ -380,6 +438,7 @@ export class GatewayHandoff {
         });
       }
       await witness(candidate, 'standby');
+      await ready();
       if (request?.sockets) await confirm();
       if ((await this.selected()).id !== expected) throw Error('Gateway selection changed before switch');
       await this.inspect(candidate.id);
@@ -395,6 +454,7 @@ export class GatewayHandoff {
           if (!work) throw Error('Missing worker transfer identity');
           await transfer.drain(current);
           await confirm();
+          await ready();
           if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed during drain');
           // Once the owner may have consumed this request, lost replies
           // must never redirect traffic to a possibly retired generation.

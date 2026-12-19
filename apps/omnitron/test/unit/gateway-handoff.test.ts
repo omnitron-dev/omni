@@ -49,6 +49,10 @@ async function installed() {
   const drain = vi.fn(async () => { expect((await state.read())[0]).toBe('b'); });
   const transfer: InstalledGatewayTransfer = {
     stop: { plan, operationId: randomUUID() }, candidate, drain, admit: vi.fn(async () => {}),
+    listeners: [{ app: candidate.apps[0]!.name, process: 'http', pid: 2, operations: ['catalog.read', 'orders.submit'] }],
+    probe: async (_app, _process, challenge) => ({
+      challenge, pid: 2, manifestSha256: state.b.manifestSha256, ready: ['catalog.read', 'orders.submit'],
+    }),
     execution: {
       retireInstalledPredecessor: retire,
       inspectStackExecution: async ({ stack }) => stack === 'deployed' ? plan : candidate,
@@ -57,6 +61,8 @@ async function installed() {
         const generation = (first ? plan : candidate).apps[0]!.generation;
         return { name, generation, status: 'online', pid: first ? 1 : 2, instances: 1, mode: 'bootstrap',
           cpu: 0, memory: 0, uptime: 1, port: null, critical: false, restarts: 0,
+          processes: [{ name: 'http', type: 'server', pid: first ? 1 : 2, status: 'online', cpu: 0, memory: 0,
+            uptime: 1, restarts: 0, instances: 1, declaredInstances: 1 }],
           release: { state: 'confirmed', releaseId: first ? 'old' : 'new', observedAt: new Date().toISOString(),
             artifactSha256: '1'.repeat(64), manifestSha256: (first ? state.a : state.b).manifestSha256,
             basis: 'verified-launch', launchId: generation } };
@@ -66,6 +72,63 @@ async function installed() {
   const run = () => state.gateway.switch(state.before.id, state.b, state.witness, transfer);
   return { ...state, transfer, retire, drain, run };
 }
+
+it('requires a complete fresh operation answer from the reviewed listener before changing the route', async () => {
+  const { run, transfer, read, b, retire, drain } = await installed();
+  const original = await read();
+  const listeners = transfer.listeners;
+  for (const incomplete of [[], [...listeners, ...listeners], [{ ...listeners[0]!, operations: [] }]]) {
+    transfer.listeners = incomplete;
+    await expect(run()).rejects.toThrow('operation review');
+  }
+  transfer.listeners = listeners;
+  for (const mismatch of [{ pid: 1 }, { challenge: 'cached' }, { manifestSha256: 'f'.repeat(64) },
+    { ready: ['catalog.read'] }, { ready: ['orders.submit', 'orders.submit'] }]) {
+    transfer.probe = async (_app, _process, challenge) => ({
+      challenge, pid: 2, manifestSha256: b.manifestSha256, ready: ['catalog.read', 'orders.submit'], ...mismatch,
+    });
+    await expect(run()).rejects.toThrow('required operations');
+  }
+  expect(await read()).toEqual(original);
+  expect(drain).not.toHaveBeenCalled();
+  expect(retire).not.toHaveBeenCalled();
+});
+
+it('restores service if an operation becomes unavailable while draining the prior generation', async () => {
+  const { run, transfer, read, drain, retire } = await installed();
+  const original = await read();
+  const answer = transfer.probe;
+  transfer.probe = async (...args) => drain.mock.calls.length ? { ready: [] } : answer(...args);
+  await expect(run()).rejects.toThrow('required operations');
+  expect(await read()).toEqual(original);
+  expect(retire).not.toHaveBeenCalled();
+});
+
+it('rejects a cached readiness answer after the first probe and rechecks the child PID after a live answer', async () => {
+  const { transfer, read, run, retire, drain } = await installed();
+  const original = await read();
+  const probe = transfer.probe;
+  const current = transfer.execution.getApp;
+  let changed = false;
+  transfer.execution.getApp = app => {
+    const info = current(app);
+    if (changed && info?.processes?.[0]) info.processes[0].pid = 3;
+    return info;
+  };
+  transfer.probe = async (...args) => {
+    const answer = await probe(...args);
+    changed = true;
+    return answer;
+  };
+  await expect(run()).rejects.toThrow('differs from its operation review');
+  expect(drain).not.toHaveBeenCalled();
+  changed = false;
+  let cached: unknown;
+  transfer.probe = async (...args) => cached ??= await probe(...args);
+  await expect(run()).rejects.toThrow('required operations');
+  expect(await read()).toEqual(original);
+  expect(retire).not.toHaveBeenCalled();
+});
 
 it('refuses native sockets on an owner without listener evidence before publication', async () => {
   const { run, transfer, read, retire, drain } = await installed();

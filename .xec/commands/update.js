@@ -268,6 +268,8 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
       .choices(['preserve', 'seamless']).conflicts('until'))
     .addOption(program.createOption('--retry-capacity <run/step>', 'Queue one new isolated attempt for the preparation watcher after resolving a proven disk shortage')
       .conflicts(['watch', 'transition', 'dryRun']))
+    .addOption(program.createOption('--retry-preflight <run/digest>', 'Queue one isolated attempt after a journal disconnect during source verification, before publisher dispatch')
+      .conflicts(['watch', 'transition', 'dryRun', 'retryCapacity']))
     .option('--watch', 'Follow new commits and continue interrupted work until cancelled')
     .action((file, values) => stackAuto(path.resolve(file), values));
   update.command('stack <profile> <release>').description('Review a published stack replacement or continue its exact reviewed operation')

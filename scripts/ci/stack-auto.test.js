@@ -456,6 +456,80 @@ test('one isolated successor after a capacity refusal retains the failed run and
   }
 });
 
+test('a cancelled verification may queue exactly one isolated preflight, without dispatching the publisher', async t => {
+  const { policy, projects, first, add, starts } = await fixture(t);
+  const { repository } = policy.profile;
+  const { directory } = policy;
+  await writeFile(join(repository, 'pnpm-lock.yaml'), 'dependencies');
+  await releaseCommand(repository, 'git', ['add', 'pnpm-lock.yaml']);
+  const { commit } = await add('three');
+  const tree = await releaseCommand(repository, 'git', ['rev-parse', 'HEAD^{tree}']);
+  const sourceRoot = join(directory, 'source-' + commit);
+  await releaseCommand(directory, 'git', ['clone', '--quiet', repository, sourceRoot]);
+  await writeFile(join(directory, commit + '.bundle'), 'source');
+  const target = { project: scope.project, stack: scope.stack, issuer: 'local-vm', host: '127.0.0.1',
+    fingerprint: 'fixed', projectCommit: '{{commit}}', omniCommit: sdk };
+  const template = JSON.stringify({ name: 'build', description: 'pinned', triggers: [{ type: 'manual', config: {} }],
+    steps: [{ kind: 'build-issuer', name: 'check-build-issuer', target },
+      { kind: 'xec', name: 'setup', nodeId: 'local', retries: 0, dependsOn: ['check-build-issuer'], run: 'setup' },
+      { kind: 'xec', name: 'verify-sources', nodeId: 'local', retries: 0, dependsOn: ['setup'], run: '{{tree}} {{bundle}} {{bundleSha256}}' },
+      { kind: 'xec', name: 'build-candidate', nodeId: 'local', retries: 0, dependsOn: ['verify-sources'], run: '{{commit}} {{attempt}}' }] });
+  const builder = Object.assign(policy.builder, { input: directory, store: directory, issuer: { instance: target.issuer },
+    step: 'build-candidate', base: first.commit, template: join(directory, 'pinned.json'), sha256: hash(template) });
+  await writeFile(builder.template, template);
+  const runId = randomUUID(), pipelineId = randomUUID(), revision = hash('reviewed');
+  const pin = hash(JSON.stringify(policy));
+  const file = join(directory, hash(JSON.stringify([pin, commit])) + '.issuer.json');
+  const state = { commit, tree, pin, sourceRoot, bundleSha256: hash('source'), runId, pipelineId, revision };
+  await writeFile(file, JSON.stringify(state));
+  const stored = { id: pipelineId, revision,
+    ...bindIssuer(template, scope, builder, { ...state, attempt: runId.replaceAll('-', '') }) };
+  const source = { phase: 'source-verified', role: 'candidate', commit, tree, baseline: builder.base, lock: hash('dependencies') };
+  const error = 'Connection terminated unexpectedly';
+  const original = { id: runId, pipelineId, status: 'failed', completedAt: 'end', params: {},
+    activity: { kind: 'build-workflow', project: scope.project, stack: scope.stack, issuer: target.issuer,
+      nodeId: 'local', projectCommit: commit, omniCommit: sdk },
+    review: { definitionRevision: revision, protocol: 1, projects: [scope.project], parameterNames: [], digest: hash('admission') },
+    recovery: { pending: ['check-build-issuer', 'build-candidate'], completed: ['setup'], blocked: ['verify-sources'] },
+    steps: stored.steps.map((s, i) => ({ kind: s.kind, name: s.name, nodeId: 'local', sourceHash: hash(JSON.stringify(s)),
+      ...i < 3 && { startedAt: 'start', completedAt: 'end', attempts: 1 },
+      ...i < 2 ? { status: 'success', exitCode: 0 } : i === 2
+        ? { status: 'cancelled', error, exitCode: -1, output: JSON.stringify(source) + '\n', outputTruncated: false }
+        : { status: 'failed', error: 'Error: ' + error, duration: 0 } })) };
+  let observed;
+  const pipelines = { getPipeline: async () => stored, getRunStatus: async () => observed };
+  const queue = async (mutate = noop, options = {}) => {
+    observed = structuredClone(original);
+    mutate(observed);
+    observed.recovery.digest = hash(JSON.stringify([runId, observed.status, observed.steps]));
+    return updateBranch(policy, { projects, pipelines },
+      { until: 'prepare', retryPreflight: runId + '/' + observed.recovery.digest, ...options });
+  };
+  for (const options of [{ until: undefined }, { dryRun: true }, { retryCapacity: 'other' },
+    { retryPreflight: runId + '/' + hash('stale') }, { retryPreflight: randomUUID() + '/' + hash('wrong') }])
+    await assert.rejects(queue(noop, options));
+  for (const mutate of [v => v.status = 'running', v => v.activity.omniCommit = 'a'.repeat(40),
+    v => v.steps[1].sourceHash = hash('changed'), v => v.steps[1].exitCode = 1, v => v.steps[2].attempts++,
+    v => v.steps[2].outputTruncated = true, v => v.steps[2].status = 'failed', v => v.steps[2].error = 'Cancelled',
+    v => v.steps[2].output = JSON.stringify({ ...source, lock: hash('changed') }), v => v.recovery.completed = [],
+    v => v.recovery.blocked.push('build-candidate'), v => v.steps[3].startedAt = 'now', v => v.steps[3].exitCode = 0,
+    v => v.steps[3].attempts = 1, v => v.steps[3].releaseBuild = {}, v => v.steps[3].output = 'issued'])
+    await assert.rejects(queue(mutate), /preflight disconnect|Source verification/);
+  assert.deepEqual(JSON.parse(await readFile(file)), state);
+  const queued = await queue();
+  const saved = JSON.parse(await readFile(file));
+  assert.notEqual(saved.runId, runId);
+  assert.equal(saved.runId, queued.runId);
+  assert.equal(queued.state, 'queued');
+  assert.equal(saved.pipelineId, undefined);
+  assert.equal(saved.revision, undefined);
+  assert.equal(saved.preflightPredecessor.runId, runId);
+  assert.equal(saved.preflightPredecessor.recovery, observed.recovery.digest);
+  assert.deepEqual(saved.preflightPredecessor.source, source);
+  await assert.rejects(queue(), /attempt changed/);
+  assert.deepEqual(starts, []);
+});
+
 test('pipeline admission is bound before starting and a lost reply is observed by the same run ID', async () => {
   const builder = { sdk, issuer: { instance: 'builder' }, step: 'produce' };
   const state = { commit: 'a'.repeat(40), tree: 'b'.repeat(40), runId: randomUUID(), bundleSha256: hash('file') };

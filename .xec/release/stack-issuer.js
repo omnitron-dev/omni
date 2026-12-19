@@ -11,6 +11,7 @@ import { collect } from './intake.js';
 
 const sha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const jsonDigest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const exists = file => lstat(file).then(() => true, e => { if (e.code !== 'ENOENT') throw e; return false; });
 async function hash(path) {
   const h = createHash('sha256');
@@ -268,14 +269,14 @@ export function capacitySuccessor(definition, state, run, stepName) {
   const at = definition.steps.findIndex(step => step.name === stepName);
   const failed = run?.steps?.[at];
   const check = run?.recovery;
-  if (at < 1 || at >= definition.steps.length - 1 || state.issued || state.target || state.capacityPredecessor ||
+  if (at < 1 || at >= definition.steps.length - 1 || state.issued || state.target || state.capacityPredecessor || state.preflightPredecessor ||
       !state.runId || run?.id !== state.runId || run.pipelineId !== state.pipelineId || run.status !== 'failed' ||
       !run.completedAt || run.review?.definitionRevision !== state.revision || run.review.protocol !== 1 ||
       !digest(run.review.digest) || !digest(check?.digest) || run.review.parameterNames?.length !== 0 ||
       !isDeepStrictEqual(run.review.projects, [definition.steps[0].target.project]) ||
       !isDeepStrictEqual(check.blocked, [stepName]) || run.steps.length !== definition.steps.length ||
       !run.steps.every((s, i) => s.kind === definition.steps[i].kind && s.name === definition.steps[i].name &&
-        s.sourceHash === createHash('sha256').update(JSON.stringify(definition.steps[i])).digest('hex') &&
+        s.sourceHash === jsonDigest(definition.steps[i]) &&
         !s.releaseBuild && !s.executions?.length && !s.deployment && (i < at ? s.status === 'success' && s.exitCode === 0 :
           i === at ? s.kind === 'xec' && s.status === 'failed' && s.exitCode === 1 && s.attempts === 1 && !!s.completedAt :
           s.status === 'skipped' && !s.attempts && !s.startedAt && check.pending?.includes(s.name))) ||
@@ -292,6 +293,50 @@ export function capacitySuccessor(definition, state, run, stepName) {
       required: sample.required, available: sample.available } };
 }
 
+// A journal failure marks even undispatched steps as failed. Require the
+// original empty publisher record, not merely an error or a missing result.
+// The cancelled run stays blocked forever. Its successor starts a fresh graph.
+function preflightSuccessor(stored, state, run, expectedDigest, baseline, lock) {
+  const { runId, pipelineId, revision, commit, tree } = state;
+  const { steps } = stored;
+  const { project, stack, issuer, omniCommit } = steps[0].target;
+  const check = run?.recovery;
+  const at = steps.length - 2;
+  const verify = run?.steps?.[at];
+  const last = steps.at(-1);
+  if (state.issued || state.target || state.capacityPredecessor || state.preflightPredecessor || state.resumeDigest ||
+      at < 1 || steps[at].name !== 'verify-sources' || last.name !== 'build-candidate' ||
+      !last.run?.includes(runId.replaceAll('-', '')) || !last.run.includes(commit) ||
+      !digest(expectedDigest) || check?.digest !== expectedDigest || run.id !== runId ||
+      run.pipelineId !== pipelineId || run.status !== 'failed' || !run.completedAt || run.deployment ||
+      run.review?.definitionRevision !== revision || run.review.protocol !== 1 || !digest(run.review.digest) ||
+      !isDeepStrictEqual(run.review.parameterNames, []) || !isDeepStrictEqual(run.review.projects, [project]) ||
+      !isDeepStrictEqual(run.params, {}) || !isDeepStrictEqual(run.activity,
+        { kind: 'build-workflow', project, stack, nodeId: 'local', issuer, projectCommit: commit, omniCommit }) ||
+      !isDeepStrictEqual(check.blocked, [steps[at].name]) ||
+      !isDeepStrictEqual(check.completed, steps.slice(1, at).map(step => step.name)) ||
+      !isDeepStrictEqual(check.pending, [steps[0].name, last.name]) ||
+      !Array.isArray(run.steps) || run.steps.length !== steps.length ||
+      jsonDigest([run.id, run.status, run.steps]) !== expectedDigest ||
+      !run.steps.every((step, i) => {
+        const source = steps[i];
+        if (step.kind !== source.kind || step.name !== source.name || step.nodeId !== 'local' ||
+            step.sourceHash !== jsonDigest(source) || step.releaseBuild || step.deployment || step.executions?.length) return false;
+        if (i > at) return isDeepStrictEqual(step, { kind: 'xec', name: last.name, nodeId: 'local', status: 'failed',
+          sourceHash: step.sourceHash, duration: 0, error: 'Error: Connection terminated unexpectedly' });
+        if (step.attempts !== 1 || !step.startedAt || !step.completedAt) return false;
+        if (i < at) return step.status === 'success' && step.exitCode === 0;
+        return step.status === 'cancelled' && step.exitCode === -1 && step.error === 'Connection terminated unexpectedly' &&
+          step.outputTruncated === false && typeof step.output === 'string';
+      })) throw Error('No confirmed preflight disconnect before publisher dispatch');
+  const proof = JSON.parse(verify.output.trim().split('\n').at(-1));
+  if (!isDeepStrictEqual(proof, { phase: 'source-verified', role: 'candidate', commit, tree, baseline, lock }))
+    throw Error('Source verification does not match the pinned checkout');
+  return { pipelineId: undefined, revision: undefined, runId: randomUUID(),
+    preflightPredecessor: { runId, pipelineId, revision, review: run.review.digest, recovery: expectedDigest,
+      stepName: verify.name, completedAt: run.completedAt, source: proof } };
+}
+
 export async function renewIssuer(profile, builder, pipelines, state, request) {
   if (state.runId !== request.runId || !digest(state.revision) || !state.pipelineId) throw Error('Issuer attempt changed');
   const template = await issuerTemplate(builder);
@@ -304,6 +349,16 @@ export async function renewIssuer(profile, builder, pipelines, state, request) {
         steps: stored.steps, triggers: stored.triggers }, definition))
     throw Error('Stored issuer definition changed');
   const run = await pipelines.getRunStatus({ runId: state.runId });
+  if (request.expectedDigest !== undefined) {
+    const root = join(builder.store, 'source-' + state.commit);
+    const git = gitFor(profile);
+    if (state.sourceRoot !== root || await realpath(root) !== root ||
+        await git('-C', root, 'rev-parse', 'HEAD') !== state.commit ||
+        await git('-C', root, 'rev-parse', 'HEAD^{tree}') !== state.tree || await git('-C', root, 'status', '--porcelain') ||
+        await hash(join(builder.input, state.commit + '.bundle')) !== state.bundleSha256)
+      throw Error('Issuer source changed after the interrupted preflight');
+    return preflightSuccessor(stored, state, run, request.expectedDigest, builder.base, await hash(join(root, 'pnpm-lock.yaml')));
+  }
   return capacitySuccessor(stored, state, run, request.step);
 }
 

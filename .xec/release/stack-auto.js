@@ -92,7 +92,9 @@ export async function updateBranch(policy, services, options = {}) {
   const { projects, pipelines, files } = services;
   const { dryRun, until, transition, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
   if (until !== undefined && !['build', 'prepare'].includes(until)) throw Error('Expected build or prepare');
-  if (options.retryCapacity && (until !== 'prepare' || dryRun)) throw Error('Capacity recovery requires --until prepare');
+  const recovering = options.retryCapacity !== undefined || options.retryPreflight !== undefined;
+  if (recovering && (until !== 'prepare' || dryRun || options.retryCapacity !== undefined && options.retryPreflight !== undefined))
+    throw Error('Issuer recovery requires exactly one request and --until prepare');
   if (transition !== undefined && (until || !['preserve', 'seamless'].includes(transition)))
     throw Error('Expected a preserve or seamless transition on activation only');
   const scope = { project, stack };
@@ -151,10 +153,11 @@ export async function updateBranch(policy, services, options = {}) {
       const state = await read(file) ?? { pin, commit };
       if (state.pin !== pin || state.commit !== commit) throw Error('Wrong issuer checkpoint');
       const save = async fields => { Object.assign(state, fields); await saveEvidence(file, state); };
-      if (options.retryCapacity) {
-        const [runId, step, ...other] = options.retryCapacity.split('/');
-        if (!runId || !step || other.length) throw Error('Expected the exact failed run ID and capacity step');
-        const successor = await renewIssuer(profile, builder, pipelines, state, { runId, step });
+      if (recovering) {
+        const [runId, proof, ...other] = (options.retryPreflight ?? options.retryCapacity).split('/');
+        if (!runId || !proof || other.length) throw Error('Expected the failed run ID and its recovery digest or capacity step');
+        const successor = await renewIssuer(profile, builder, pipelines, state, options.retryPreflight !== undefined
+          ? { runId, expectedDigest: proof } : { runId, step: proof });
         if (await head() !== commit) throw Error('The branch changed during issuer recovery');
         await save(successor);
         return { ...scope, nodeId, commit, state: 'queued', runId: state.runId, predecessor: runId };
@@ -228,6 +231,8 @@ export async function updateBranch(policy, services, options = {}) {
 
 export async function stackAuto(file, values) {
   if (values.watch && values.dryRun) throw Error('Choose either observation or automatic updates');
+  if (values.watch && (values.retryPreflight !== undefined || values.retryCapacity !== undefined))
+    throw Error('Issuer recovery is a one-shot request');
   const signal = getExecutionSignal();
   const { createDaemonClient } = await import('../../apps/omnitron/dist/daemon/daemon-client.js');
   const progress = event => console.error(JSON.stringify(event));
@@ -242,7 +247,8 @@ export async function stackAuto(file, values) {
         const pipelines = await client.service('OmnitronPipelines');
         const files = values.until === 'build' || values.dryRun ? undefined : await client.service('OmnitronFiles');
         const response = await updateBranch(policy, { projects, pipelines, files }, {
-          dryRun: values.dryRun, until: values.until, transition: values.transition, retryCapacity: values.retryCapacity, progress,
+          dryRun: values.dryRun, until: values.until, transition: values.transition,
+          retryCapacity: values.retryCapacity, retryPreflight: values.retryPreflight, progress,
         });
         console.log(JSON.stringify(response));
         last = response.commit;

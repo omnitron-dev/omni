@@ -53,7 +53,7 @@ export function retainedGatewayPair(review: ExistingInfrastructureReview, route:
   return topologyRevision(['omnitron/retained-gateway-pair/v1', gateway.retained, [statics.source, statics.target].sort()]);
 }
 
-function fingerprint(request: HandoffRequest) {
+export function handoffRequestFingerprint(request: HandoffRequest) {
   stackExecutionKey(request);
   const { source, target, retention } = request;
   if (!name(request.nodeId) || !name(source?.release) || !name(target?.release) ||
@@ -69,7 +69,7 @@ function fingerprint(request: HandoffRequest) {
 
 export function handoffDeployment(request: HandoffRequest, ticket: HandoffTicket): Deployment {
   const { project, stack, nodeId, source, target, retention } = request;
-  if (ticket?.request !== fingerprint(request) || !sha(ticket.digest) || !sha(ticket.nextRoute) ||
+  if (ticket?.request !== handoffRequestFingerprint(request) || !sha(ticket.digest) || !sha(ticket.nextRoute) ||
       !sha(ticket.previousRoute) || ticket.nextRoute === ticket.previousRoute || typeof ticket.operationId !== 'string' ||
       !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(ticket.operationId) ||
       !Number.isSafeInteger(ticket.expiresAt) || ticket.expiresAt <= 0)
@@ -94,7 +94,33 @@ export function verifyHandoffReceipt(execution: HandoffExecution, receipt: Insta
   return receipt;
 }
 
-type Admission = { ticket: HandoffTicket; verified: InstalledHandoffReview; binding: string };
+interface Admission {
+  ticket: HandoffTicket;
+  verified: InstalledHandoffReview;
+  binding: string;
+  source: InstalledHandoffInput['source'];
+}
+
+function admissionKey(pair: HandoffRequest) {
+  return 'release:handoff:receiver:' + stackExecutionKey(pair) + ':' + handoffRequestFingerprint(pair);
+}
+
+/** A reply can be lost after publication. Retain the public route descriptor
+ * in the admission itself, never the launch entries, environment or paths. */
+export function installedHandoffAdmission(pair: HandoffRequest, store: InstalledHandoffHost['store']) {
+  const saved = store.kvGetSync<Admission>(admissionKey(pair), { strict: true });
+  if (!saved) return null;
+  handoffDeployment(pair, saved.ticket);
+  const { listeners, ...source } = saved.source;
+  if (!sha(saved.binding) || saved.verified?.digest !== saved.ticket.digest ||
+      saved.verified.from !== pair.route || saved.verified.inventory !== pair.membership ||
+      topologyRevision(source) !== saved.ticket.previousRoute || source.manifestSha256 !== pair.source.manifestSha256 ||
+      !listeners || !Object.keys(listeners).length ||
+      Object.values(listeners).some(id => !saved.verified.plan.apps.some(app => app.generation === id)))
+    throw Error('The saved handoff admission differs from its source');
+  return saved;
+}
+
 /** Constructed locally by the installer, never by deserializing a service request.
  * Reopening the same native installation after backend handoff must reproduce the
  * input and operation ID. Only hashes, revisions and owner generations persist. */
@@ -112,7 +138,7 @@ export class InstalledReleaseHandoff {
         input.source.inventory !== pair.retention.inventory || input.apps.some(({ installed }) =>
           (installed.consumer ?? installed).releaseId !== pair.target.release))
       throw Error('The installed pair differs from the prepared handoff');
-    this.key = 'release:handoff:receiver:' + stackExecutionKey(pair) + ':' + fingerprint(pair);
+    this.key = admissionKey(pair);
     this.binding = topologyRevision(this.input);
   }
 
@@ -122,11 +148,11 @@ export class InstalledReleaseHandoff {
     if (verified.from !== this.pair.route || verified.inventory !== this.pair.membership)
       throw Error('The serving route or process membership changed');
     const { listeners: _listeners, ...source } = this.input.source;
-    const ticket = { request: fingerprint(this.pair), operationId: this.input.operationId, previousRoute: topologyRevision(source),
+    const ticket = { request: handoffRequestFingerprint(this.pair), operationId: this.input.operationId, previousRoute: topologyRevision(source),
       nextRoute: topologyRevision(this.input.target), expiresAt: this.input.expiresAt, digest: verified.digest };
     handoffDeployment(this.pair, ticket);
     this.host.store.kvUpdateSync<Admission>(this.key, previous => {
-      const next = { ticket, verified, binding: this.binding };
+      const next = { ticket, verified, binding: this.binding, source: this.input.source };
       if (previous && !isDeepStrictEqual(previous, next))
         throw Error('Reconcile the previous handoff admission before replacing it');
       return next;
@@ -138,9 +164,9 @@ export class InstalledReleaseHandoff {
     const { request, ticket, review } = execution;
     if (!isDeepStrictEqual(this.pair, request) || handoffDeployment(request, ticket).digest !== review)
       throw Error('The signed-in controller supplied a different handoff review');
-    const saved = this.host.store.kvGetSync<Admission>(this.key, { strict: true });
+    const saved = installedHandoffAdmission(request, this.host.store);
     if (!saved || saved.binding !== this.binding || !isDeepStrictEqual(saved.ticket, ticket) ||
-        saved.verified.digest !== ticket.digest || saved.verified.from !== request.route)
+        !isDeepStrictEqual(saved.source, this.input.source))
       throw Error('This receiver has no matching installed handoff admission');
     const result = await applyInstalledHandoff(this.input, this.host, saved.verified);
     return verifyHandoffReceipt(execution, result);

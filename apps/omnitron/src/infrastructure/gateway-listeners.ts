@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ExecutionEngine } from '@xec-sh/core';
+import { withControlDeadline } from '../daemon/private-control-client.js';
 import type { AppExecutionView } from '../orchestrator/execution-contract.js';
 
 /** Reviewed by the receiver together with both manifests and the standby topology. */
@@ -92,6 +93,10 @@ export interface SocketHost {
   start(units: readonly Unit[]): Promise<void>;
 }
 
+export interface GatewayDrainHost extends SocketHost {
+  sockets(args: string[]): Promise<string>;
+}
+
 async function socketReview(scope: string, roles: readonly string[], review: GatewaySocketBinding, adapter?: SocketHost) {
   const binding = structuredClone(review);
   const host = adapter ?? systemdHost(scope, binding);
@@ -119,6 +124,92 @@ export async function verifyExistingSockets(scope: string, roles: readonly strin
   await confirm();
   if (await inspect(true) !== original) throw Error('Gateway socket changed');
   await confirm();
+}
+
+/** Read the exact listener rows for every reviewed endpoint. Recv-Q on a
+ * listening socket counts pending accepts. Send-Q there is the backlog limit.
+ * Connected Unix sockets also cover a proxy which has not opened TCP yet. */
+async function idle(host: GatewayDrainHost, unix: boolean, selected: readonly string[]) {
+  const filter = selected.map(value => unix ? 'src unix:' + value : 'sport = :' + value).join(' or ');
+  const text = await host.sockets([unix ? '-Hxan' : '-Htan4', '( ' + filter + ' )']);
+  const expected = new Set(unix ? selected : selected.map(port => '127.0.0.1:' + port));
+  const listeners = new Set<string>();
+  let busy = false;
+  for (const line of text.trim().split('\n')) {
+    const fields = line.trim().split(/\s+/);
+    if (fields[0] === (unix ? 'u_str' : 'tcp')) fields.shift();
+    const [state, receive, send, local] = fields;
+    if (fields.length !== (unix ? 7 : 5) || !local || !expected.has(local) || !state ||
+        !receive || !send || !/^\d+$/.test(receive) || !/^\d+$/.test(send))
+      throw Error('Incomplete gateway listener observation');
+    if (state === 'LISTEN') {
+      if (listeners.has(local)) throw Error('Ambiguous gateway listener');
+      listeners.add(local);
+      if (receive !== '0') busy = true;
+    } else if (unix || state !== 'TIME-WAIT' || receive !== '0' || send !== '0') {
+      busy = true;
+    }
+  }
+  if (listeners.size !== expected.size) throw Error('Missing gateway listener');
+  return !busy;
+}
+
+async function observeSlot(scope: string, roles: readonly string[], binding: GatewaySocketBinding,
+  slot: 'a' | 'b', host: GatewayDrainHost) {
+  if (slot !== 'a' && slot !== 'b') throw Error('Invalid gateway slot');
+  const { units, inspect } = await socketReview(scope, roles, binding, host);
+  const alternate = slot === 'b';
+  const first = await inspect(alternate);
+  const paths = units.map(unit => alternate ? unit.socket : unit.original);
+  const ports = units.map(unit => String(alternate ? unit.next : unit.port));
+  return {
+    async poll() {
+      const unix = await idle(host, true, paths);
+      const tcp = await idle(host, false, ports);
+      return unix && tcp;
+    },
+    async recheck() {
+      if (await inspect(alternate) !== first) throw Error('Gateway socket changed');
+    },
+  };
+}
+
+/** A may be the initial serving generation, with no alternate units yet. */
+export async function verifySelectedSockets(scope: string, roles: readonly string[], binding: GatewaySocketBinding,
+  slot: 'a' | 'b', confirm: () => Promise<void>, adapter?: GatewayDrainHost): Promise<void> {
+  const selected = await observeSlot(scope, roles, binding, slot, adapter ?? systemdHost(scope, structuredClone(binding)));
+  await confirm();
+  await selected.poll(); // Traffic is permitted on a serving listener.
+  await selected.recheck();
+  await confirm();
+}
+
+/** Called after publication while the previous generation is still serving
+ * its accepted HTTP requests and WebSockets. Never close a socket to force
+ * progress. A rejection here leaves the gateway exchange reversible. */
+export async function drainGatewaySockets(scope: string, roles: readonly string[], binding: GatewaySocketBinding,
+  slot: 'a' | 'b', confirm: () => Promise<void>, adapter?: GatewayDrainHost): Promise<void> {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const drain = async () => {
+    const selected = await observeSlot(scope, roles, binding, slot, adapter ?? systemdHost(scope, structuredClone(binding), signal));
+    let quiet = false;
+    while (true) {
+      signal.throwIfAborted();
+      await confirm();
+      const empty = await selected.poll();
+      if (empty && quiet) {
+        await selected.recheck();
+        signal.throwIfAborted();
+        await confirm();
+        if (await selected.poll()) return;
+        quiet = false;
+      } else quiet = empty;
+      await new Promise<void>(resolve => setTimeout(resolve, 500));
+    }
+  };
+  try { await withControlDeadline(drain(), 60_000, 'Gateway requests did not drain before the deadline'); }
+  finally { controller.abort(); }
 }
 
 /** Called under the route selector lock, before publication or worker delegation.
@@ -170,7 +261,7 @@ async function publish(path: string, contents: string) {
   } finally { await file.close(); await unlink(tmp); }
 }
 
-function systemdHost(scope: string, binding: GatewaySocketBinding): SocketHost {
+function systemdHost(scope: string, binding: GatewaySocketBinding, deadline?: AbortSignal): GatewayDrainHost {
   const uid = process.getuid?.();
   if (process.platform !== 'linux' || !uid) throw Error('Gateway sockets require the Linux service account');
   const home = homedir();
@@ -178,11 +269,15 @@ function systemdHost(scope: string, binding: GatewaySocketBinding): SocketHost {
   const runDir = '/run/user/' + uid;
   const engine = new ExecutionEngine({ defaultShell: false, preferLocal: false, quiet: true, enableEvents: false, retry: { retries: 0 } });
   const execute = async (command: string, args: string[]) => {
+    const signal = AbortSignal.timeout(15_000);
+    const monitoring = command === '/usr/bin/ss';
+    const maxBuffer = monitoring ? 4 * 1024 * 1024 : 65536;
     const result = await engine.execute({ adapter: 'local', command, args, shell: false, envMode: 'replace',
       env: { HOME: home, LC_ALL: 'C', PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: runDir,
         DBUS_SESSION_BUS_ADDRESS: 'unix:path=' + runDir + '/bus', DOCKER_HOST: 'unix://' + runDir + '/docker.sock' },
-      signal: AbortSignal.timeout(15_000), timeout: 0, maxBuffer: 65536, nothrow: true });
-    if (result.exitCode !== 0) throw Error('Gateway listener operation failed: ' + command + ' ' + args[0]);
+      signal: deadline ? AbortSignal.any([signal, deadline]) : signal, timeout: 0, maxBuffer, nothrow: true });
+    if (result.exitCode !== 0 || (monitoring && (result.stderr.trim() || Buffer.byteLength(result.stdout) >= maxBuffer)))
+      throw Error('Gateway listener operation failed: ' + command + ' ' + args[0]);
     return result.stdout.trim();
   };
   const manager = (...args: string[]) => execute('/usr/bin/systemctl', ['--user', '--no-pager', ...args]);
@@ -213,6 +308,7 @@ function systemdHost(scope: string, binding: GatewaySocketBinding): SocketHost {
     return socket;
   };
   return {
+    sockets: args => execute('/usr/bin/ss', args),
     async inspect() {
       if (!/^[0-9a-f]{64}$/.test(binding.container)) throw Error('Invalid gateway container ID');
       const description = await execute('/usr/bin/docker', ['inspect', '--type=container', '--format',

@@ -1,5 +1,6 @@
-import { expect, it, vi } from 'vitest';
-import { ensureStandbySockets, standbySocketUnits, verifyExistingSockets, verifyGatewayPorts, type SocketHost } from '../../src/infrastructure/gateway-listeners.js';
+import { afterEach, expect, it, vi } from 'vitest';
+import { drainGatewaySockets, ensureStandbySockets, standbySocketUnits, verifyExistingSockets, verifyGatewayPorts,
+  verifySelectedSockets, type GatewayDrainHost, type SocketHost } from '../../src/infrastructure/gateway-listeners.js';
 
 const binding = { container: 'f'.repeat(64), volume: 'sample-web-upstreams', offset: 10000, ports: { api: 4001, ws: 4002 } };
 const roles = ['ws', 'api'];
@@ -73,8 +74,94 @@ function fixture() {
   const host = { inspect, verify, prepare, start };
   const run = () => ensureStandbySockets(scope, roles, binding, confirm, host);
   const existing = () => verifyExistingSockets(scope, roles, binding, confirm, host);
-  return { confirm, run, existing, verify, prepare, start, rotate: () => { instance = 'gateway:2'; }, replace: () => { inode++; } };
+  return { confirm, run, existing, host, verify, prepare, start, rotate: () => { instance = 'gateway:2'; }, replace: () => { inode++; } };
 }
+
+function observation(slot: 'a' | 'b' = 'a') {
+  const state = fixture();
+  const base = slot === 'a' ? source : source + '/b';
+  const port = slot === 'a' ? 4001 : 14001;
+  const unix = ['api', 'ws'].map((role, i) =>
+    'u_str LISTEN 0 4096 ' + base + '/' + role + '.sock ' + (5200 + i) + ' * 0').join('\n');
+  const tcp = [port, port + 1].map(p => 'LISTEN 0 512 127.0.0.1:' + p + ' 0.0.0.0:*').join('\n');
+  const established = '\nESTAB 0 0 127.0.0.1:' + (port + 1) + ' 127.0.0.1:54000';
+  const sockets = vi.fn<GatewayDrainHost['sockets']>(async args => args[0] === '-Hxan' ? unix : tcp);
+  const host = { ...state.host, sockets };
+  return { ...state, unix, tcp, established, sockets, base, port,
+    verifySlot: () => verifySelectedSockets(scope, roles, binding, slot, state.confirm, host),
+    drain: () => drainGatewaySockets(scope, roles, binding, slot, state.confirm, host),
+  };
+}
+
+afterEach(() => { vi.useRealTimers(); });
+
+it.each(['a', 'b'] as const)('checks the selected %s paths and listener ports with traffic present', async slot => {
+  const f = observation(slot);
+  f.sockets.mockResolvedValueOnce(f.unix).mockResolvedValueOnce(f.tcp + f.established);
+  await f.verifySlot();
+  expect(f.sockets.mock.calls).toEqual([
+    [['-Hxan', '( src unix:' + f.base + '/api.sock or src unix:' + f.base + '/ws.sock )']],
+    [['-Htan4', '( sport = :' + f.port + ' or sport = :' + (f.port + 1) + ' )']],
+  ]);
+  expect(f.verify.mock.calls.some(([, alternate]) => alternate)).toBe(slot === 'b');
+  expect(f.start).not.toHaveBeenCalled();
+  expect(f.prepare).not.toHaveBeenCalled();
+});
+
+it('waits for systemd accepts, Unix streams, TCP accepts and established WebSockets across quiet samples', async () => {
+  vi.useFakeTimers();
+  const f = observation();
+  const timeWait = f.tcp + f.established.replace('ESTAB', 'TIME-WAIT');
+  f.sockets.mockResolvedValueOnce(f.unix.replace('LISTEN 0', 'LISTEN 1')).mockResolvedValueOnce(f.tcp)
+    .mockResolvedValueOnce(f.unix + '\nu_str ESTAB 0 0 ' + f.base + '/api.sock 234 * 57').mockResolvedValueOnce(f.tcp)
+    .mockResolvedValueOnce(f.unix).mockResolvedValueOnce(f.tcp.replace('LISTEN 0', 'LISTEN 1'))
+    .mockResolvedValueOnce(f.unix).mockResolvedValueOnce(timeWait)
+    .mockResolvedValueOnce(f.unix).mockResolvedValueOnce(f.tcp + f.established)
+    .mockResolvedValueOnce(f.unix).mockResolvedValueOnce(timeWait)
+    .mockResolvedValueOnce(f.unix).mockResolvedValueOnce(timeWait)
+    .mockResolvedValueOnce(f.unix).mockResolvedValueOnce(timeWait);
+  const done = vi.fn();
+  const work = f.drain().then(done);
+  await vi.advanceTimersByTimeAsync(2999);
+  expect(done).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await work;
+  expect(f.sockets).toHaveBeenCalledTimes(16);
+  expect(f.start).not.toHaveBeenCalled();
+  expect(f.prepare).not.toHaveBeenCalled();
+});
+
+it('rejects a persistent old WebSocket without closing the listener, enabling units or retrying past the deadline', async () => {
+  vi.useFakeTimers();
+  const f = observation('b');
+  f.sockets.mockImplementation(async args => args[0] === '-Hxan' ? f.unix : f.tcp + f.established);
+  const work = expect(f.drain()).rejects.toThrow('did not drain');
+  await vi.advanceTimersByTimeAsync(60_000);
+  await work;
+  const reads = f.sockets.mock.calls.length;
+  expect(reads).toBeGreaterThan(2);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.sockets).toHaveBeenCalledTimes(reads);
+  expect(f.start).not.toHaveBeenCalled();
+  expect(f.prepare).not.toHaveBeenCalled();
+});
+
+it('refuses truncated, swapped or missing evidence and never accepts a different socket identity', async () => {
+  const f = observation();
+  for (const bad of ['', f.unix.split('\n')[0]!, f.unix.replace('ws.sock', 'extra.sock'),
+    f.unix + '\n' + f.unix, f.unix.replace('LISTEN 0', 'LISTEN ?')]) {
+    f.sockets.mockResolvedValueOnce(bad);
+    await expect(f.verifySlot()).rejects.toThrow(/listener/);
+  }
+  for (const bad of [f.tcp.replace('127.0.0.1', '0.0.0.0'), f.tcp.replace('4001', '14001'), '']) {
+    f.sockets.mockResolvedValueOnce(f.unix).mockResolvedValueOnce(bad);
+    await expect(f.verifySlot()).rejects.toThrow(/listener/);
+  }
+  f.confirm.mockImplementationOnce(async () => f.replace());
+  await expect(f.verifySlot()).rejects.toThrow('socket changed');
+  f.confirm.mockRejectedValueOnce(Error('Owner changed'));
+  await expect(f.drain()).rejects.toThrow('Owner changed');
+});
 
 it('checks both socket sets without preparing or starting a unit on subsequent handoffs', async () => {
   const f = fixture();

@@ -113,7 +113,7 @@ async function verifyListenerMembership(owner: Execution, candidate: StackExecut
 /** A listening process can still be waiting for service dependencies. Require a
  * fresh answer from every reviewed child before publishing and before retiring
  * the predecessor. No cached health or response from the old PID can qualify. */
-async function checkListenerOperations(owner: Execution, candidate: StackExecutionPlan, manifest: string,
+export async function checkListenerOperations(owner: Execution, candidate: StackExecutionPlan, manifest: string,
   listeners: readonly ListenerReview[], probe: ListenerProbe) {
   if (typeof probe !== 'function') throw Error('Missing gateway operation review');
   await verifyListenerMembership(owner, candidate, manifest, listeners);

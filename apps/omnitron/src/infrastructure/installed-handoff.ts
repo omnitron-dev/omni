@@ -141,7 +141,7 @@ function permits(input: InstalledHandoffInput, plan: StackExecutionPlan, destina
   });
 }
 
-function inventory(host: Pick<InstalledHandoffHost, 'execution'>, plan: StackExecutionPlan, manifest: string) {
+export function inventory(host: Pick<InstalledHandoffHost, 'execution'>, plan: StackExecutionPlan, manifest: string) {
   const ports = new Set<number>();
   return plan.apps.map(({ name, generation }) => {
     const info = host.execution.getApp(name);
@@ -182,7 +182,7 @@ function inventory(host: Pick<InstalledHandoffHost, 'execution'>, plan: StackExe
 
 /** Bind roles to the application which actually serves the port. Checking
  * only membership of the port set would accept two swapped routes. */
-function verifySourcePorts(input: InstalledHandoffInput, active: ReturnType<typeof inventory>) {
+export function verifySourcePorts(input: Pick<InstalledHandoffInput, 'source' | 'offset' | 'sockets'>, active: ReturnType<typeof inventory>) {
   const serving = new Map<number, string>();
   const shift = input.source.slot === 'a' ? 0 : input.offset;
   for (const app of active) for (const child of app.topology) {

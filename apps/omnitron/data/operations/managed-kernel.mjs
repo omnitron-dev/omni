@@ -87,6 +87,11 @@ try {
     owner = await checkout(config.owner.artifact);
   const ownerPid = await managedJobPid(config, 'owner'),
     guardianPid = Number(guardian);
+  const ownerRequire = createRequire(path.join(owner.directory, '../package.json'));
+  const reader = fs.realpathSync(ownerRequire.resolve('@omnitron-dev/common/process-identity'));
+  if (!reader.startsWith(owner.runtimeRoot + path.sep)) throw Error('Foreign process identity reader');
+  const { readProcessLifetime } = await import(pathToFileURL(reader).href);
+  const assertOwnerLifetime = managedOwnerLifetime(ownerPid, readProcessLifetime);
   await verifyManagedIsolation(config, ownerPid, guardianPid, status.pid);
   const executable = (pid) => fs.realpathSync('/proc/' + pid + '/exe');
   const argv = (pid) => fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0');
@@ -111,6 +116,7 @@ try {
   if (manifest.sha256 !== selection.current || manifest.platform !== process.platform || manifest.arch !== process.arch || manifest.nodeVersion !== nodeVersion)
     throw Error('Serving runtime metadata differs from its native executable');
   const assertSelection = () => {
+    assertOwnerLifetime();
     const now = registry.settledSelection();
     if (now.current !== selection.current || now.revision !== selection.revision)
       throw Error('Runtime selection changed during inspection');
@@ -151,8 +157,8 @@ try {
       ownerId: live.owner.id,
       ownerPid,
     },
-    applicationRuntime: { root: path.dirname(owner.directory), executable: owner.execPath, commit: owner.build.commit, target,
-      execution: { mode: 'resident', protocol: snap.protocol, ownerId: snap.status.owner.id, pid: ownerPid, epoch: snap.status.controller.epoch } },
+    applicationRuntime: residentApplicationRuntime(path.dirname(owner.directory), owner.execPath, owner.build.commit, target,
+      snap.status.owner, snap.status.controller.epoch, assertOwnerLifetime()),
   };
   if (wanted.operation === 'inspect') {
     await current.assertUnchanged();

@@ -1,4 +1,5 @@
 import { registeredAppName } from '../orchestrator/app-name.js';
+import { residentApplicationRuntime } from './resident-application-runtime.js';
 import { parsePoolScaleRequest } from '../shared/pool-scale.js';
 import type { LogCollectorService } from '../services/log-collector.service.js';
 import { logEntryOf } from '../monitoring/log-entry.js';
@@ -470,9 +471,8 @@ export class ExecutionClient {
         if (JSON.stringify(before.status.owner) !== JSON.stringify(after.status.owner) ||
             before.status.controller.epoch !== after.status.controller.epoch)
           throw Error('Execution owner changed during installed-origin admission');
-        return { root: proof.packageRoot, executable: proof.executable, commit: proof.build.commit,
-          target: proof.target, execution: { mode: 'resident' as const, protocol: 1 as const,
-            ownerId: after.status.owner.id, pid: after.status.owner.pid, epoch: after.status.controller.epoch, lifetime: proof.lifetime } };
+        return residentApplicationRuntime(proof.packageRoot, proof.executable, proof.build.commit, proof.target,
+          after.status.owner, after.status.controller.epoch, proof.lifetime);
       },
       refreshObservation: async () => { await withControlDeadline(this.recoverySnapshot(), 4000, 'Execution owner observation timed out'); },
       list: (filter?: { prefix?: string }) => this.view().apps.filter(app => !filter?.prefix || app.info.name.startsWith(filter.prefix)).map(app => app.info),

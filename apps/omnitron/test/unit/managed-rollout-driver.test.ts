@@ -7,8 +7,42 @@ import * as kernelDistribution from '../../src/services/kernel-distribution.js';
 import { RemoteDeployer } from '../../src/services/remote-deployer.service.js';
 import { backendHandoffAdmissionForApply } from '../../src/daemon/backend-handoff-types.js';
 import { assertKernelHandoffFence } from '../../src/daemon/backend-upgrade.js';
+import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
+import { residentApplicationRuntime } from '../../src/daemon/resident-application-runtime.js';
 import { activateManagedTarget, planManagedRollout, reconcileManagedTarget, observeSupersedingRuntime, managedControlClients,
+  managedKernelInvocation, type managedOwnerLifetime,
   type ManagedHostEvidence, type ManagedHostRequest, type ManagedRolloutObservation } from '../../src/services/managed-rollout.js';
+
+it('binds both native observations to identical fingerprint bytes, including the owner birth', () => {
+  const { source } = managedKernelInvocation({ operation: 'inspect' });
+  const wire = source.slice(source.indexOf('const residentApplicationRuntime='), source.indexOf('const executionInventory='));
+  const remote: { runtime: typeof residentApplicationRuntime; guard: typeof managedOwnerLifetime } =
+    runInNewContext(wire + '\n({runtime:residentApplicationRuntime,guard:managedOwnerLifetime})');
+  const target = { platform: 'linux', arch: 'x64', node: 'v24', abi: '137', executableSha256: '1'.repeat(64), libc: '2.39' };
+  const read = vi.fn(() => ({ state: 'alive' as const, identity: 'boot:473922' }));
+  const lifetime = remote.guard(42, read);
+  const owner = { id: 'real-owner', pid: 42 };
+  const args = ['/a', '/b', 'a'.repeat(40)] as const;
+  const local = residentApplicationRuntime(...args, target, owner, 9, 'boot:473922');
+  const reversed = Object.fromEntries(Object.entries(target).reverse()) as typeof target;
+  const evidence = remote.runtime(...args, reversed, owner, 9, lifetime());
+  expect(JSON.stringify(evidence)).toBe(JSON.stringify({ root: '/a', executable: '/b', commit: args[2], target,
+    execution: { mode: 'resident', protocol: 1, ownerId: owner.id, pid: 42, epoch: 9, lifetime: 'boot:473922' } }));
+  expect(stackDefinitionFingerprint(evidence)).toBe(stackDefinitionFingerprint(local));
+  expect(read.mock.calls).toEqual([[42], [42]]);
+  read.mockReturnValue({ state: 'alive', identity: 'boot:473923' });
+  expect(lifetime).toThrow(/lifetime changed/);
+  for (const state of ['unknown', 'dead'] as const) {
+    expect(() => remote.guard(42, () => ({ state }))).toThrow(/unavailable/);
+    let observed = false;
+    const recheck = remote.guard(42, () => {
+      if (observed) return { state };
+      observed = true;
+      return read();
+    });
+    expect(recheck).toThrow(/lifetime changed/);
+  }
+});
 
 it.each(['inspect', 'observe', 'plan', 'switch'] as const)(
   'bounds the backend and both owner handshakes during %s without retrying the operation',

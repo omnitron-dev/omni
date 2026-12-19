@@ -9,6 +9,7 @@ import type { InstalledBundle, ManagedApplicationAccount } from './host-upgrade.
 import type { DeployTarget } from './remote-deployer.service.js';
 import { assertResidentApplicationRuntime, remoteNode } from './host-upgrade.js';
 import { targetRuntime } from '../release/target-runtime.js';
+import { residentApplicationRuntime } from '../daemon/resident-application-runtime.js';
 import { EXECUTION_INVENTORY } from '../orchestrator/execution-contract.js';
 import { assertBackendHandoffAdmission, type BackendHandoffAdmission } from '../daemon/backend-handoff-types.js';
 import type { ExecutionHostService } from '../daemon/execution-host.js';
@@ -160,12 +161,26 @@ export function managedApplicationCommand(
     process.exitCode=result.status??1;`);
 }
 
+/** A successful PID lookup alone cannot distinguish a reused PID. */
+export function managedOwnerLifetime(pid: number, read: typeof import('@omnitron-dev/common/process-identity').readProcessLifetime) {
+  const before = read(pid);
+  if (before.state !== 'alive' || !before.identity) throw Error('Execution owner lifetime unavailable');
+  return () => {
+    const after = read(pid);
+    if (after.state !== 'alive' || after.identity !== before.identity)
+      throw Error('Execution owner lifetime changed during managed inspection');
+    return before.identity;
+  };
+}
+
 /** The exact program and request passed to the installed guardian's Node. */
 export function managedKernelInvocation(request: ManagedHostRequest) {
   const program = readFileSync(new URL('../../data/operations/managed-kernel.mjs', import.meta.url), 'utf8');
   const source = [
     'const commandFailure=' + commandFailure.toString() + ';',
     'const targetRuntime=' + targetRuntime.toString() + ';',
+    'const residentApplicationRuntime=' + residentApplicationRuntime.toString() + ';',
+    'const managedOwnerLifetime=' + managedOwnerLifetime.toString() + ';',
     'const executionInventory=' + JSON.stringify(EXECUTION_INVENTORY) + ';',
     'const inspectServingArtifact=' + inspectServingArtifact.toString() + ';',
     'const managedControlClients=' + managedControlClients.toString() + ';',

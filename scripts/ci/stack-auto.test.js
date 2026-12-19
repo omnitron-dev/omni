@@ -476,6 +476,118 @@ test('one isolated successor after a capacity refusal retains the failed run and
   }
 });
 
+test('a physical reserve refusal requires the entire read-only history and two undispatched steps', async t => {
+  const { policy, projects, first, add, starts } = await fixture(t);
+  const { directory } = policy;
+  const { repository } = policy.profile;
+  const { commit } = await add('physical');
+  const tree = await releaseCommand(repository, 'git', ['rev-parse', 'HEAD^{tree}']);
+  const input = join(directory, 'input'), store = join(directory, 'store');
+  const sourceRoot = join(store, 'source-' + commit);
+  await Promise.all([mkdir(input), mkdir(store), writeFile(join(directory, 'STORE.json'), 'marker')]);
+  await releaseCommand(directory, 'git', ['clone', '--quiet', repository, sourceRoot]);
+  await writeFile(join(input, commit + '.bundle'), 'source');
+  const target = { ...scope, issuer: 'vm', host: '127.0.0.1', fingerprint: 'fixed',
+    projectCommit: '{{commit}}', omniCommit: sdk };
+  const name = 'prepare-external-workspace';
+  const names = ['check-build-issuer', 'restore-isolated-fixtures', name, 'verify-sources', 'build-candidate'];
+  const template = JSON.stringify({ name: 'issue', description: 'immutable', triggers: [{ type: 'manual', config: {} }],
+    steps: names.map((step, i) => i === 0 ? { kind: 'build-issuer', name: step, target } :
+      { name: step, kind: 'xec', retries: 0, nodeId: 'local', dependsOn: [names[i - 1]],
+        run: i === 4 ? '{{tree}} {{bundle}} {{bundleSha256}} {{commit}} {{attempt}}' : step }) });
+  const builder = Object.assign(policy.builder, { input, store, issuer: { instance: target.issuer, kind: 'lima',
+    exchange: directory, backing: directory, markerSha256: hash('marker') },
+    step: names.at(-1), base: first.commit, template: join(directory, 'pinned.json'), sha256: hash(template) });
+  await writeFile(builder.template, template);
+  const runId = randomUUID(), pipelineId = randomUUID(), revision = hash('issuer');
+  const pin = hash(JSON.stringify(policy));
+  const file = join(directory, hash(JSON.stringify([pin, commit])) + '.issuer.json');
+  const state = { commit, tree, pin, sourceRoot, bundleSha256: hash('source'), runId, pipelineId, revision };
+  await writeFile(file, JSON.stringify(state));
+  const definition = { id: pipelineId, revision,
+    ...bindIssuer(template, scope, builder, { ...state, attempt: runId.replaceAll('-', '') }) };
+  const reserve = 4 * 1024 ** 3;
+  const proof = { phase: 'physical-capacity', remaining: 1024, required: reserve + 1024,
+    ready: false, available: [reserve * 3, reserve] };
+  function failure(alter = noop) {
+    const samples = [{ phase: 'reviewed-issuer-inputs', checked: 1, mode: 'read-only' },
+      structuredClone(proof), structuredClone(proof)];
+    const run = { id: runId, pipelineId, status: 'failed', completedAt: 'end', params: {},
+      activity: { kind: 'build-workflow', project: scope.project, stack: scope.stack, issuer: target.issuer,
+        nodeId: 'local', projectCommit: commit, omniCommit: sdk },
+      review: { definitionRevision: revision, protocol: 1, projects: [scope.project], parameterNames: [], digest: hash('review') },
+      recovery: { blocked: [name], completed: [names[1]], pending: [names[0], names[3], names[4]] },
+      steps: definition.steps.map((s, i) => ({ kind: s.kind, name: s.name, nodeId: 'local',
+        sourceHash: hash(JSON.stringify(s)), completedAt: 'end', outputTruncated: false,
+        ...i <= 2 && { startedAt: 'start', attempts: 1 },
+        ...i < 2 ? { status: 'success', exitCode: 0 } : i === 2 ?
+          { status: 'failed', exitCode: 1, error: 'Command exited with code 1',
+            stderr: 'AssertionError [ERR_ASSERTION]: Issuer storage has not reached the required physical reserve\n' } :
+          { status: 'skipped', exitCode: -1, duration: 0, output: '', stderr: '', error: 'Skipped due to dependency failure' } })) };
+    alter(run, samples);
+    run.steps[2].output = samples.map(v => JSON.stringify(v)).join('\n') + '\n';
+    run.recovery.digest = hash(JSON.stringify([runId, run.status, run.steps]));
+    return run;
+  }
+  const successor = attempt => capacitySuccessor(definition, state, attempt, name);
+  assert.deepEqual(successor(failure()).capacityPredecessor.available, proof.available);
+  const other = failure((_, samples) => samples[2].available.reverse());
+  assert.deepEqual(successor(other).capacityPredecessor.available, [...proof.available].reverse());
+  other.recovery.digest = hash('different');
+  assert.throws(() => successor(other));
+  for (const mutate of [
+    (v, s) => s[1].ready = true, (v, s) => s[0].mode = 'write', (v, s) => s[2].available.pop(),
+    (v, s) => s[1].remaining++, (v, s) => s[2].required--, (v, s) => s[2].available[0] = -1,
+    (v, s) => s[2].available[1] = s[2].required, (v, s) => s[2].available[1] = 1.5,
+    v => v.steps[3].startedAt = 'start', v => v.steps[4].attempts = 1, v => v.steps[4].output = 'unexpected',
+    v => v.steps[2].stderr = 'another failure', v => v.steps[1].nodeId = 'remote',
+    v => v.recovery.completed.push(names[3]), v => v.activity.projectCommit = first.commit,
+    v => v.deployment = {}, v => v.steps[4].executions = [{}], v => v.steps[2].outputTruncated = true,
+  ]) assert.throws(() => successor(failure(mutate)));
+  let observed = failure((_, samples) => {
+    for (const sample of samples.slice(1)) {
+      sample.required = Number.MAX_SAFE_INTEGER;
+      sample.remaining = sample.required - reserve;
+    }
+  });
+  const queue = (options = { retryCapacity: runId + '/' + name }) => updateBranch(policy, { projects, pipelines: {
+    getPipeline: async () => definition, getRunStatus: async () => observed,
+  } }, { until: 'prepare', ...options });
+  const events = [], issued = [];
+  const watch = { watch: true, progress: event => events.push(event), issue: async (_profile, _builder, _pipelines, next) => {
+    issued.push(structuredClone(next));
+    throw Error('Stop before dispatch in the fixture');
+  } };
+  await assert.rejects(queue(watch), /Insufficient release capacity/);
+  await assert.rejects(queue(), /Insufficient release capacity/);
+  assert.deepEqual(JSON.parse(await readFile(file)), state);
+  assert.deepEqual(issued, []);
+  observed = failure(v => v.steps[4].attempts = 1);
+  await assert.rejects(queue(watch), /capacity refusal/);
+  assert.deepEqual(JSON.parse(await readFile(file)), state);
+  observed = failure();
+  const queued = await queue();
+  const saved = JSON.parse(await readFile(file));
+  assert.equal(queued.state, 'queued');
+  assert.equal(queued.runId, saved.runId);
+  assert.notEqual(queued.runId, runId);
+  assert.equal(saved.capacityPredecessor.remaining, proof.remaining);
+  assert.deepEqual(saved.capacityPredecessor.available, proof.available);
+  assert.equal(saved.pipelineId, undefined);
+  await assert.rejects(queue(), /attempt changed/);
+  await writeFile(file, JSON.stringify(state));
+  await assert.rejects(queue(watch), /Stop before dispatch/);
+  const renewed = JSON.parse(await readFile(file));
+  assert.equal(renewed.capacityPredecessor.runId, runId);
+  assert.notEqual(renewed.runId, runId);
+  assert.deepEqual(issued, [renewed]);
+  await assert.rejects(queue(watch), /Stop before dispatch/);
+  assert.deepEqual(issued, [renewed, renewed]);
+  assert.deepEqual(events.filter(event => event.phase === 'capacity-restored'),
+    [{ phase: 'capacity-restored', predecessor: runId, runId: renewed.runId, commit }]);
+  assert.deepEqual(starts, []);
+});
+
 test('a cancelled verification may queue exactly one isolated preflight, without dispatching the publisher', async t => {
   const { policy, projects, first, add, starts } = await fixture(t);
   const { repository } = policy.profile;

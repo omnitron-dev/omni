@@ -124,19 +124,25 @@ export async function validateIssuer(profile, builder) {
   await checkPipelineDefinition(definition);
 }
 
-// The Linux issuer sees a read-only delta from its pinned base. The controller
-// keeps an independent Git snapshot, so later commits cannot change admission.
-export async function snapshot(profile, builder, commit, signal = getExecutionSignal()) {
-  const { input, store, base, issuer } = builder;
-  const git = gitFor(profile);
+const physicalReserve = 4 * 1024 ** 3;
+
+async function checkReleaseCapacity({ input, store, issuer, base }, commit, required = physicalReserve) {
   if (!sha(commit) || !sha(base) || commit === base || issuer.kind !== 'lima' ||
       !store.startsWith(issuer.exchange + '/') || await realpath(store) !== store || await realpath(input) !== input ||
       await hash(join(issuer.exchange, 'STORE.json')) !== issuer.markerSha256)
     throw Error('Expected mounted issuer input and release volumes');
   for (const location of [store, issuer.backing]) {
     const free = await statfs(location, { bigint: true });
-    if (free.bavail * free.bsize < 4n * 1024n ** 3n) throw Error('Insufficient release capacity before build');
+    if (free.bavail * free.bsize < BigInt(required)) throw Error('Insufficient release capacity before build');
   }
+}
+
+// The Linux issuer sees a read-only delta from its pinned base. The controller
+// keeps an independent Git snapshot, so later commits cannot change admission.
+export async function snapshot(profile, builder, commit, signal = getExecutionSignal()) {
+  const { input, store, base } = builder;
+  const git = gitFor(profile);
+  await checkReleaseCapacity(builder, commit);
   const ref = 'refs/heads/' + profile.publication.branch;
   await git('merge-base', '--is-ancestor', base, commit);
   const tree = await git('rev-parse', '--verify', commit + '^{tree}');
@@ -262,6 +268,44 @@ export async function servingSdkReceipt(builder, incumbent) {
   return sdkReproduction(manifestSha256, manifest.omni, manifest.builtWith.target);
 }
 
+// Both the backing disk and the exchange must have room for the unallocated
+// bytes in addition to the reserve. A ready observation could have allowed
+// writes, even if the very last observation reports another shortage.
+function physicalRefusal(definition, state, run, at) {
+  const { steps } = definition;
+  const { project, stack, issuer, projectCommit, omniCommit } = steps[0].target;
+  const { recovery, activity } = run;
+  const last = steps.at(-1);
+  const failed = run.steps[at];
+  if (at !== steps.length - 3 || steps[at].name !== 'prepare-external-workspace' ||
+      steps[at + 1].name !== 'verify-sources' || last.name !== 'build-candidate' ||
+      !last.run?.includes(state.runId.replaceAll('-', '')) || !last.run.includes(state.commit) ||
+      state.commit !== projectCommit || state.resumeDigest || run.deployment || run.releaseBuild ||
+      !isDeepStrictEqual(run.params, {}) || !isDeepStrictEqual(run.review.parameterNames, []) ||
+      !isDeepStrictEqual(activity, { kind: 'build-workflow', project, stack, nodeId: 'local', issuer, projectCommit, omniCommit }) ||
+      jsonDigest([run.id, run.status, run.steps]) !== recovery.digest ||
+      !isDeepStrictEqual(recovery.completed, steps.slice(1, at).map(step => step.name)) ||
+      !isDeepStrictEqual(recovery.pending, [steps[0].name, steps[at + 1].name, last.name]) ||
+      failed.error !== 'Command exited with code 1' || failed.outputTruncated !== false ||
+      failed.stderr?.split('\n', 1)[0] !== 'AssertionError [ERR_ASSERTION]: Issuer storage has not reached the required physical reserve' ||
+      !run.steps.every((step, i) => step.nodeId === 'local' &&
+        (i <= at ? step.attempts === 1 && step.startedAt && step.completedAt :
+          step.attempts === undefined && step.startedAt === undefined && step.duration === 0 &&
+          step.exitCode === -1 && step.error === 'Skipped due to dependency failure' &&
+          step.output === '' && step.stderr === '' && step.outputTruncated === false)))
+    throw Error('Physical capacity refusal does not prove an undispatched publisher');
+  const [inputs, ...samples] = failed.output.trim().split('\n').map(line => JSON.parse(line));
+  const remaining = samples.at(-1)?.remaining;
+  if (!isDeepStrictEqual(inputs, { phase: 'reviewed-issuer-inputs', checked: 1, mode: 'read-only' }) ||
+      !Number.isSafeInteger(remaining) || remaining < 0 || !Number.isSafeInteger(physicalReserve + remaining) ||
+      !samples.every(sample => sample?.phase === 'physical-capacity' && sample.ready === false &&
+        sample.remaining === remaining && sample.required === physicalReserve + remaining &&
+        Array.isArray(sample.available) && sample.available.length === 2 &&
+        sample.available.every(bytes => Number.isSafeInteger(bytes) && bytes >= 0) &&
+        sample.available.some(bytes => bytes < sample.required)))
+    throw Error('Invalid physical capacity evidence before publication');
+}
+
 /** A terminal capacity refusal is retained intact. An isolated successor
  * gets a fresh attempt directory and a new pipeline admission. Never use
  * stderr alone, or retry after verification, publication or unknown work. */
@@ -284,13 +328,16 @@ export function capacitySuccessor(definition, state, run, stepName) {
     throw Error('No terminal pre-build capacity refusal for this exact issuer attempt');
   const line = failed.output.trim().split('\n').at(-1);
   const sample = JSON.parse(line);
-  if (sample?.phase !== 'staging-capacity' || !Number.isSafeInteger(sample.available) || sample.available < 0 ||
+  const physical = sample?.phase === 'physical-capacity';
+  if (physical) physicalRefusal(definition, state, run, at);
+  else if (sample?.phase !== 'staging-capacity' || !Number.isSafeInteger(sample.available) || sample.available < 0 ||
       !Number.isSafeInteger(sample.required) || sample.available >= sample.required)
     throw Error('The last observed capacity does not prove a shortage');
   const { pipelineId, runId, revision } = state;
   return { pipelineId: undefined, revision: undefined, resumeDigest: undefined, runId: randomUUID(),
     capacityPredecessor: { runId, pipelineId, revision, review: run.review.digest, recovery: check.digest, stepName,
-      required: sample.required, available: sample.available } };
+      required: sample.required, available: sample.available,
+      ...(physical && { phase: sample.phase, remaining: sample.remaining }) } };
 }
 
 // A journal failure marks even undispatched steps as failed. Require the
@@ -349,7 +396,8 @@ export async function renewIssuer(profile, builder, pipelines, state, request) {
         steps: stored.steps, triggers: stored.triggers }, definition))
     throw Error('Stored issuer definition changed');
   const run = await pipelines.getRunStatus({ runId: state.runId });
-  if (request.expectedDigest !== undefined) {
+  const successor = request.expectedDigest === undefined ? capacitySuccessor(stored, state, run, request.step) : undefined;
+  if (!successor || successor.capacityPredecessor.phase === 'physical-capacity') {
     const root = join(builder.store, 'source-' + state.commit);
     const git = gitFor(profile);
     if (state.sourceRoot !== root || await realpath(root) !== root ||
@@ -357,9 +405,13 @@ export async function renewIssuer(profile, builder, pipelines, state, request) {
         await git('-C', root, 'rev-parse', 'HEAD^{tree}') !== state.tree || await git('-C', root, 'status', '--porcelain') ||
         await hash(join(builder.input, state.commit + '.bundle')) !== state.bundleSha256)
       throw Error('Issuer source changed after the interrupted preflight');
-    return preflightSuccessor(stored, state, run, request.expectedDigest, builder.base, await hash(join(root, 'pnpm-lock.yaml')));
+    if (!successor)
+      return preflightSuccessor(stored, state, run, request.expectedDigest, builder.base, await hash(join(root, 'pnpm-lock.yaml')));
+    // Do not consume the single successor while either volume is still short.
+    // The new graph also repeats the checks inside the issuer before writing.
+    await checkReleaseCapacity(builder, state.commit, successor.capacityPredecessor.required);
   }
-  return capacitySuccessor(stored, state, run, request.step);
+  return successor;
 }
 
 export async function issueCandidate(profile, builder, pipelines, state, save, progress, incumbent) {

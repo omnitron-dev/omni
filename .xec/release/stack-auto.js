@@ -186,6 +186,24 @@ export async function updateBranch(policy, services, options = {}) {
       }
       if (dryRun) return { ...scope, nodeId, commit, serving: incumbent.commit, rollback: incumbent.release,
         state: state.target ? 'prepared' : state.issued ? 'issued' : state.runId ? 'building' : 'build-required' };
+      // Only a preparation watcher may renew a terminal physical refusal.
+      // Keep the checkpoint intact while either disk is short. After saving,
+      // re-read HEAD and the serving generation before any new dispatch.
+      if (options.watch && until === 'prepare' && state.runId && state.pipelineId && !state.issued && !state.target &&
+          !state.capacityPredecessor && !state.preflightPredecessor && !state.resumeDigest) {
+        const runId = state.runId, step = 'prepare-external-workspace';
+        const run = await pipelines.getRunStatus({ runId });
+        if (run?.status === 'failed' && isDeepStrictEqual(run.recovery?.blocked, [step])) {
+          const successor = await renewIssuer(profile, builder, pipelines, state, { runId, step });
+          if (successor.capacityPredecessor.phase !== 'physical-capacity')
+            throw Error('A preparation watcher requires a confirmed physical reserve refusal');
+          signal?.throwIfAborted();
+          if (await head() !== commit) continue;
+          await save(successor);
+          progress({ phase: 'capacity-restored', predecessor: runId, runId: state.runId, commit });
+          continue;
+        }
+      }
       let next, intent, moved = false;
       const stale = async () => (moved ||= await head() !== commit);
       const pipeline = Pipeline.create('stack-update');
@@ -271,7 +289,7 @@ export async function stackAuto(file, values) {
         const pipelines = await client.service('OmnitronPipelines');
         const files = values.until === 'build' || values.dryRun ? undefined : await client.service('OmnitronFiles');
         const response = await updateBranch(policy, { projects, pipelines, files }, {
-          dryRun: values.dryRun, until: values.until, transition: values.transition,
+          watch: values.watch, dryRun: values.dryRun, until: values.until, transition: values.transition,
           retryCapacity: values.retryCapacity, retryPreflight: values.retryPreflight, progress,
         });
         console.log(JSON.stringify(response));

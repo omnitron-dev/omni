@@ -617,7 +617,7 @@ async function executeLumenCommand(command: string, cliOpts: ParsedCliOptions, p
         if (!doc.ast) throw new Error(`PDF document has no parsed content: ${doc.id}`);
         files.set(`${doc.id}.pdf`, await compileTypst(doc.ast));
       }
-      publishGeneration(pdfOutDir, files);
+      await publishGeneration(pdfOutDir, files);
       break;
     }
 
@@ -640,7 +640,7 @@ async function executeLumenCommand(command: string, cliOpts: ParsedCliOptions, p
       const { projectCorpus } = await import('../corpus/projection.js');
       const projectedGraph = projectCorpus(graph, { roles: ['anonymous'] });
       const dtsContent = generateCorpusTypesDeclaration(projectedGraph);
-      publishGeneration(typesOutDir, new Map([['lumen-corpus.d.ts', dtsContent]]));
+      await publishGeneration(typesOutDir, new Map([['lumen-corpus.d.ts', dtsContent]]));
       break;
     }
 

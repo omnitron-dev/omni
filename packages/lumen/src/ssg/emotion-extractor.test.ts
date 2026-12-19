@@ -114,3 +114,26 @@ describe('critical Emotion style ownership', () => {
       .toThrow('Emotion style is missing its cache key');
   });
 });
+
+it('shares adjacent classes without moving Global, scoped or relative styles', () => {
+  const sheet = '.a{color:red}'.repeat(48);
+  const other = '.b{color:blue}'.repeat(48);
+  const globalTag = '<style data-emotion="x-global G">' + sheet + '</style>';
+  const relative = '<style data-emotion="x Z">' + sheet + '.z{background:url(../p.png)}</style>';
+  const scoped = '<style nonce="abc" media="print" data-emotion="x M">' + sheet + '</style>';
+  const html = '<head></head><body>' + globalTag + '<style data-emotion="x A K">' + sheet +
+    '</style><style data-emotion="x B K">' + other + '</style>' + globalTag + relative + scoped + '</body>';
+  const emitted = new Map<string, string>();
+  const result = extractCriticalEmotionCss(html, undefined, css => {
+    if (!emitted.has(css)) emitted.set(css, '/static/' + emitted.size + '.css');
+    return emitted.get(css)!;
+  });
+  expect([...emitted.keys()]).toEqual([sheet, sheet + '\n' + other]);
+  expect(result.styleTag.match(/rel="preload"/g)).toHaveLength(2);
+  expect(result.styleTag.match(/@import url\("[^"]+"\);/g)).toEqual([
+    '@import url("/static/0.css");', '@import url("/static/1.css");', '@import url("/static/0.css");',
+  ]);
+  expect(result.styleTag).toContain('data-emotion="x A K B K"');
+  expect(result.styleTag.endsWith(relative + scoped)).toBe(true);
+  expect(result.css).toEqual(extractCriticalEmotionCss(html).css);
+});

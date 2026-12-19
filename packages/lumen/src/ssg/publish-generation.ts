@@ -2,6 +2,7 @@ import {
   closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
+import { open, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { computeContentHash } from '../manifest/hashing.js';
@@ -158,42 +159,87 @@ export function recoverGeneration(outDir: string): 'none' | 'previous' | 'next' 
   return recover(canonicalTarget(outDir));
 }
 
-/** Staged replacement with a durable recovery journal; not an atomic directory exchange. */
-export function publishGeneration(outDir: string, files: ReadonlyMap<string, StaticFile>): string[] {
+// Bound open descriptors and let the filesystem coalesce concurrent flushes.
+// Drain every writer before removing a failed stage or installing its journal.
+async function writeBatch<T>(items: T[], write: (item: T) => Promise<void>, signal?: AbortSignal): Promise<void> {
+  let next = 0;
+  let stopped = false;
+  const worker = async () => {
+    try {
+      while (!stopped && next < items.length) {
+        signal?.throwIfAborted();
+        await write(items[next++]!);
+      }
+    } catch (error) {
+      stopped = true;
+      throw error;
+    }
+  };
+  const finished = await Promise.allSettled(Array.from({ length: Math.min(items.length, 8) }, worker));
+  for (const result of finished) if (result.status === 'rejected') throw result.reason;
+}
+
+async function flushDirectory(path: string): Promise<void> {
+  const handle = await open(path, 'r');
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+/** Stage files concurrently, then commit under the durable recovery journal. */
+export async function publishGeneration(
+  outDir: string,
+  files: ReadonlyMap<string, StaticFile>,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  signal?.throwIfAborted();
   const target = canonicalTarget(outDir);
   recover(target);
   const previous = present(target) ? verifyGeneration(target).digest : null;
   const lifetime = readProcessLifetime(process.pid);
   if (lifetime.state !== 'alive') throw new Error('Durable Lumen publication requires a verifiable native process identity (macOS or Linux)');
   const owner: PublicationOwner = { pid: process.pid, identity: lifetime.identity };
+  const inventory: Inventory = Object.create(null);
+  const inputs = [...files];
+  for (const [path, content] of inputs) {
+    if (!safePath(path)) throw new Error(`Unsafe output path: ${path}`);
+    if (path === inventoryFile) throw new Error('Reserved output inventory path');
+    inventory[path] = { bytes: Buffer.byteLength(content), sha256: hash(content) };
+  }
+  const proof = JSON.stringify({ generator: '@omnitron-dev/lumen', files: inventory }, null, 2);
+  const digest = hash(proof);
+  const written = [...files.keys(), inventoryFile];
+  // The previous generation has just been verified byte for byte. Preserve
+  // its inodes and all active previews when the complete input is identical.
+  if (previous === digest) return written;
   const stage = mkdtempSync(join(dirname(target), `.${basename(target)}-stage-`));
   const backup = `${stage}.previous`;
-  const inventory: Inventory = Object.create(null);
   let journalInstalled = false;
   const journalId = randomUUID();
   const prepare = `${journalPath(target)}.prepare-${journalId}`;
   try {
-    for (const [path, content] of files) {
-      if (!safePath(path)) throw new Error(`Unsafe output path: ${path}`);
-      if (path === inventoryFile) throw new Error('Reserved output inventory path');
-      const destination = join(stage, path);
-      mkdirSync(dirname(destination), { recursive: true });
-      writeFileSync(destination, content, { flag: 'wx' });
-      syncPath(destination);
-      inventory[path] = { bytes: Buffer.byteLength(content), sha256: hash(content) };
-    }
-    const proof = JSON.stringify({ generator: '@omnitron-dev/lumen', files: inventory }, null, 2);
-    writeFileSync(join(stage, inventoryFile), proof, { flag: 'wx' });
-    syncPath(join(stage, inventoryFile));
-    // Sync nested directory entries before the durable journal can admit their tree.
-    const directories = new Set([stage]);
-    for (const path of Object.keys(inventory)) {
+    const directories = new Map<number, Set<string>>();
+    for (const [path] of inputs) {
       let directory = dirname(join(stage, path));
-      while (directory !== dirname(stage)) { directories.add(directory); directory = dirname(directory); }
+      if (directory !== stage) mkdirSync(directory, { recursive: true });
+      let depth = path.split('/').length - 1;
+      while (depth > 0) {
+        const peers = directories.get(depth) ?? new Set<string>();
+        if (peers.has(directory)) break;
+        peers.add(directory);
+        directories.set(depth--, peers);
+        directory = dirname(directory);
+      }
     }
-    for (const directory of [...directories].sort((a, b) => b.length - a.length)) syncPath(directory);
+    await writeBatch(inputs, ([path, content]) =>
+      writeFile(join(stage, path), content, { flag: 'wx', flush: true, signal }), signal);
+    await writeFile(join(stage, inventoryFile), proof, { flag: 'wx', flush: true, signal });
+    // Each child level must be durable before its parent can attest to it.
+    for (const depth of [...directories.keys()].sort((a, b) => b - a)) {
+      await writeBatch([...directories.get(depth)!], flushDirectory, signal);
+    }
+    syncPath(stage);
+    signal?.throwIfAborted();
     const journal: Journal = { protocol: 1, id: journalId, target: basename(target), stage: basename(stage), backup: basename(backup),
-      next: hash(proof), previous, owner };
+      next: digest, previous, owner };
     writeFileSync(prepare, JSON.stringify(journal), { flag: 'wx', mode: 0o600 });
     syncPath(prepare);
     // Atomic create, never overwrite another publisher's journal with rename().
@@ -211,7 +257,7 @@ export function publishGeneration(outDir: string, files: ReadonlyMap<string, Sta
     syncPath(dirname(target));
     recover(target, journalId);
     journalInstalled = false;
-    return [...files.keys(), inventoryFile];
+    return written;
   } catch (error) {
     if (journalInstalled) { recover(target, journalId); journalInstalled = false; }
     throw error;

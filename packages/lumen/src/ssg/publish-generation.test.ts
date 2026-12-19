@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, statSync, readFileSync, rmSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureGeneration, publishGeneration, recoverGeneration, verifyGeneration } from './publish-generation.js';
@@ -10,18 +10,18 @@ const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-it('replaces the complete generation and retains the prior build when validation fails', () => {
+it('replaces the complete generation and retains the prior build when validation fails', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lumen-publish-'));
   roots.push(root);
   const output = join(root, 'out');
-  publishGeneration(
+  await publishGeneration(
     output,
     new Map([
       ['index.html', 'one'],
       ['retired.md', 'old public text'],
     ])
   );
-  expect(() =>
+  await expect(
     publishGeneration(
       output,
       new Map([
@@ -29,29 +29,29 @@ it('replaces the complete generation and retains the prior build when validation
         ['../escape', 'unsafe'],
       ])
     )
-  ).toThrow('Unsafe output');
+  ).rejects.toThrow('Unsafe output');
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('one');
   expect(existsSync(join(root, 'escape'))).toBe(false);
-  publishGeneration(output, new Map([['index.html', 'two']]));
+  await publishGeneration(output, new Map([['index.html', 'two']]));
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('two');
   expect(existsSync(join(output, 'retired.md'))).toBe(false);
   const inventory = JSON.parse(readFileSync(join(output, '.lumen-generation.json'), 'utf8'));
   expect(Object.keys(inventory.files)).toEqual(['index.html']);
   expect(inventory.files['index.html'].sha256).toMatch(/^[a-f0-9]{64}$/);
 });
-it('refuses to replace an existing directory without Lumen ownership evidence', () => {
+it('refuses to replace an existing directory without Lumen ownership evidence', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lumen-unowned-'));
   roots.push(root);
-  expect(() => publishGeneration(root, new Map([['index.html', 'new']]))).toThrow('not a Lumen generation');
+  await expect(publishGeneration(root, new Map([['index.html', 'new']]))).rejects.toThrow('not a Lumen generation');
 });
 
-it('holds a verified preview generation while later builds replace the published tree', () => {
+it('holds a verified preview generation while later builds replace the published tree', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lumen-preview-'));
   roots.push(root);
   const output = join(root, 'out');
-  publishGeneration(output, new Map([['index.html', 'old page'], ['old.js', 'old asset']]));
+  await publishGeneration(output, new Map([['index.html', 'old page'], ['old.js', 'old asset']]));
   const preview = captureGeneration(output);
-  publishGeneration(output, new Map([['index.html', 'new page'], ['new.js', 'new asset']]));
+  await publishGeneration(output, new Map([['index.html', 'new page'], ['new.js', 'new asset']]));
   expect(readFileSync(join(preview.directory, 'index.html'), 'utf8')).toBe('old page');
   expect(readFileSync(join(preview.directory, 'old.js'), 'utf8')).toBe('old asset');
   expect(existsSync(join(output, 'old.js'))).toBe(false);
@@ -60,11 +60,11 @@ it('holds a verified preview generation while later builds replace the published
   expect(existsSync(preview.directory)).toBe(false);
 });
 
-function interruptedPublication(point: string, initial = true): { root: string; output: string; journal: string } {
+async function interruptedPublication(point: string, initial = true) {
   const root = mkdtempSync(join(tmpdir(), 'lumen-killpoint-'));
   roots.push(root);
   const output = join(root, 'out');
-  if (initial) publishGeneration(output, new Map([['index.html', 'old'], ['retired.js', 'retired']]));
+  if (initial) await publishGeneration(output, new Map([['index.html', 'old'], ['retired.js', 'retired']]));
   // This fixture is deliberately outside a package boundary, hence .mjs.
   const fixture = join(root, 'publisher.mjs');
   writeFileSync(fixture, `
@@ -87,7 +87,7 @@ fs.rmSync = (path, options) => {
 };
 syncBuiltinESMExports();
 const { publishGeneration } = await import(${JSON.stringify(new URL('./publish-generation.ts', import.meta.url).href)});
-try { publishGeneration(output, new Map([['index.html', 'new'], ['new.js', 'new asset']])); }
+try { await publishGeneration(output, new Map([['index.html', 'new'], ['new.js', 'new asset']])); }
 catch (error) { if (point !== 'write-fault' || !error.message.includes('injected rename failure')) throw error; }
 `);
   const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), fixture], {
@@ -98,34 +98,34 @@ catch (error) { if (point !== 'write-fault' || !error.message.includes('injected
   return { root, output, journal: join(root, '.out.lumen-publication.json') };
 }
 
-it.each(['before-move', 'after-move', 'after-commit', 'cleanup'])('recovers a real SIGKILL at %s without exposing a partial generation', point => {
-  const { output, journal } = interruptedPublication(point);
+it.each(['before-move', 'after-move', 'after-commit', 'cleanup'])('recovers a real SIGKILL at %s without exposing a partial generation', async point => {
+  const { output, journal } = await interruptedPublication(point);
   expect(existsSync(journal)).toBe(true);
   const expected = ['before-move', 'after-move'].includes(point) ? 'old' : 'new';
   expect(recoverGeneration(output)).toBe(expected === 'old' ? 'previous' : 'next');
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe(expected);
   expect(Object.keys(verifyGeneration(output).files).sort()).toEqual(expected === 'old' ? ['index.html', 'retired.js'] : ['index.html', 'new.js']);
   expect(existsSync(journal)).toBe(false);
-  publishGeneration(output, new Map([['index.html', 'subsequent']]));
+  await publishGeneration(output, new Map([['index.html', 'subsequent']]));
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('subsequent');
 });
 
-it('rolls back an actual rename failure and can complete the next build', () => {
-  const { output, journal } = interruptedPublication('write-fault');
+it('rolls back an actual rename failure and can complete the next build', async () => {
+  const { output, journal } = await interruptedPublication('write-fault');
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('old');
   expect(existsSync(journal)).toBe(false);
-  publishGeneration(output, new Map([['index.html', 'recovered']]));
+  await publishGeneration(output, new Map([['index.html', 'recovered']]));
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('recovered');
 });
 
-it('retains a committed first generation after a killed first build', () => {
-  const { output } = interruptedPublication('after-commit', false);
+it('retains a committed first generation after a killed first build', async () => {
+  const { output } = await interruptedPublication('after-commit', false);
   expect(recoverGeneration(output)).toBe('next');
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('new');
 });
 
-it('fences a live publisher by boot and process birth, and distinguishes a reused PID', () => {
-  const { output, journal } = interruptedPublication('before-move');
+it('fences a live publisher by boot and process birth, and distinguishes a reused PID', async () => {
+  const { output, journal } = await interruptedPublication('before-move');
   const record = JSON.parse(readFileSync(journal, 'utf8'));
   const owner = readProcessLifetime(process.pid);
   if (owner.state !== 'alive') throw new Error('Native identity unavailable');
@@ -138,8 +138,8 @@ it('fences a live publisher by boot and process birth, and distinguishes a reuse
   expect(recoverGeneration(output)).toBe('previous');
 });
 
-it('rejects forged journal paths and symbolic links without touching unrelated files', () => {
-  const { root, output, journal } = interruptedPublication('before-move');
+it('rejects forged journal paths and symbolic links without touching unrelated files', async () => {
+  const { root, output, journal } = await interruptedPublication('before-move');
   const record = JSON.parse(readFileSync(journal, 'utf8'));
   const unrelated = join(root, 'unrelated');
   mkdirSync(unrelated);
@@ -154,17 +154,36 @@ it('rejects forged journal paths and symbolic links without touching unrelated f
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('old');
 });
 
-it('completes a verified first generation when killed before its final rename', () => {
-  const { output } = interruptedPublication('before-commit', false);
+it('completes a verified first generation when killed before its final rename', async () => {
+  const { output } = await interruptedPublication('before-commit', false);
   expect(existsSync(output)).toBe(false);
   expect(recoverGeneration(output)).toBe('next');
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('new');
 });
 
-it('restores the previous verified tree if the interrupted new generation is damaged', () => {
-  const { output } = interruptedPublication('after-commit');
+it('restores the previous verified tree if the interrupted new generation is damaged', async () => {
+  const { output } = await interruptedPublication('after-commit');
   writeFileSync(join(output, 'index.html'), 'damaged');
   expect(recoverGeneration(output)).toBe('previous');
   expect(readFileSync(join(output, 'index.html'), 'utf8')).toBe('old');
   expect(verifyGeneration(output).files['retired.js']).toBeDefined();
+});
+
+it('reuses only byte-verified complete generations and drains cancellation before cleanup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lumen-batch-'));
+  roots.push(root);
+  const output = join(root, 'site');
+  const files = new Map(Array.from({ length: 28 }, (_, i) => ['docs/' + i + '/index.html', 'entry ' + i] as const));
+  await publishGeneration(output, files);
+  const first = statSync(output).ino;
+  await publishGeneration(output, files);
+  expect(statSync(output).ino).toBe(first);
+  const controller = new AbortController();
+  const pending = publishGeneration(output, new Map([...files, ['late.js', 'next']]), controller.signal);
+  controller.abort();
+  await expect(pending).rejects.toThrow();
+  expect(statSync(output).ino).toBe(first);
+  expect(Object.keys(verifyGeneration(output).files)).toHaveLength(files.size);
+  writeFileSync(join(output, 'docs/1/index.html'), 'changed');
+  await expect(publishGeneration(output, files)).rejects.toThrow();
 });

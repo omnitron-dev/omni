@@ -92,3 +92,18 @@ it.each([false, true])('publishes relocatable Pagefind routes and public result 
   });
   expect(paths.sort()).toEqual(canonical.sort());
 });
+
+it('publishes only projected title and level-one heading aliases by language, with deployed URLs', async () => {
+  const graph = corpus(['ja', 'zh', 'ja']);
+  const [one, two, hidden] = graph.getAllDocuments();
+  one!.ast = parseDocumentSync('# 検証**手順**\n\n## その他');
+  two!.ast = parseDocumentSync('# 验证步骤');
+  hidden!.frontmatter = { access: 'confidential' };
+  const config = defineLumenConfig({ title: 'Manual', baseUrl: '/docs/', trailingSlash: true });
+  const { files } = await buildSearchIndex(graph, config);
+  const runtime = String(files['pagefind/pagefind.js']);
+  const directory = JSON.parse(runtime.match(/export const lumenTitleIndexes = (.*);/)![1]!);
+  expect(Object.keys(directory).sort()).toEqual(['ja', 'zh']);
+  expect(JSON.parse(String(files['pagefind/' + directory.ja]))).toEqual([['/docs/guide-0/', 'Guide 0', '検証手順']]);
+  expect(JSON.parse(String(files['pagefind/' + directory.zh]))).toEqual([['/docs/guide-1/', 'Guide 1', '验证步骤']]);
+});

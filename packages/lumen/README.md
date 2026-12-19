@@ -132,3 +132,19 @@ For development against an unpublished Omni checkout, use the [Omnitron SDK brid
 ## License
 
 [MIT](../../LICENSE).
+
+## Large multilingual sites
+
+```ts
+export default defineLumenConfig({
+  title: 'Manual',
+  baseUrl: '/manual/',
+  locales: ['en', 'ru', 'uk', 'de', 'es', 'fr', 'ja', 'zh'],
+  externalSsrStyles: true,
+  cacheSsrThemes: true,
+})
+```
+
+Both optimizations are opt-in. External styles share fingerprinted CSS between pages. Preloads start the requests in the head, and imports stay at their original cascade positions under the corresponding Emotion identifiers. Each Global instance keeps its lifecycle. Small styles, relative asset URLs, nonce and media attributes stay inline. Deploy the complete generated asset directory with the HTML. Permit your asset origin in the site's style policy. Use the theme cache only for immutable inputs and pure overrides. A fresh scope is created for each build.
+
+React 19 layout links, metadata and resource hints are rendered in the document head. Search generates a language facet and a compact title and first-level heading index for each projected locale. Rebuild and deploy the UI and index together. Link lookups use a lazy route and source index. Call `addDocument` with the updated document to invalidate those indexes after changing a path, slug or route.

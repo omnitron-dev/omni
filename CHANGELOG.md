@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Lumen search supports eight languages, localized status and error messages, exact title and heading matches, and language-specific Pagefind filters. The dialog waits for IME composition and reuses recent local results.
+- Static builds can share fingerprinted Emotion styles and compiled Prism themes across pages. React layout metadata and resource hints are emitted in the document head.
+- Omnitron can stage reviewed application releases and preserve verified infrastructure. Installed standby transfers check listener readiness, process ownership and the previous generation before assigning background work.
+
+### Improved
+
+- Lumen indexes document routes and aliases, limits concurrent durable writes and reuses verified identical output.
+- Managed workspace installs verify the committed SDK, package hooks and frozen dependency graph. Release preparation resumes from checked source and capacity receipts.
+- Replication prioritizes critical alerts and adapts PostgreSQL writes to each sender. Retention resumes from the previous batch and log rotation reopens the active file.
+- Archive preparation can overlap compilation and verification. Files can reuse verified chunks at the destination.
+
 ## [0.4.26] - 2026-12-17
 
 ### Fixed

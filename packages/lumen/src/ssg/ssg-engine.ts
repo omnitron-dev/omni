@@ -1,5 +1,6 @@
 import { publishGeneration, type StaticFile } from './publish-generation.js';
 import React from 'react';
+import { createPrismSsrThemeScope } from '@omnitron-dev/prism/core';
 import { pLimit } from '@omnitron-dev/common';
 import { resolveExampleSources } from '../corpus/examples.js';
 import { buildClientAssets } from './client-build.js';
@@ -102,6 +103,7 @@ export async function buildStaticSite(
     throw new RangeError('renderConcurrency must be a positive safe integer');
   }
   const limitRender = pLimit(renderConcurrency);
+  const themeScope = config.cacheSsrThemes ? createPrismSsrThemeScope() : undefined;
   const audience: CorpusProjectionOptions = {
     roles: options?.roles ?? ['anonymous'],
     accessFilter: options?.accessFilter,
@@ -192,7 +194,14 @@ export async function buildStaticSite(
     sizeBytes: Buffer.byteLength(stylesCss),
     hash: stylesHash,
   };
-  const stylesheetLinkTag = `<link rel="stylesheet" href="${normalizedBase}${stylesRelPath}" />`;
+  const stylesheetLinkTag = `<link rel="stylesheet" href="${escapeHtml(normalizedBase + stylesRelPath)}" />`;
+  const writeStyle = config.externalSsrStyles ? (css: string) => {
+    const name = `assets/lumen-ssr.${computeContentHash(css, 20)}.css`;
+    const existing = assets.get(name);
+    if (existing !== undefined && existing !== css) throw new Error(`Conflicting stylesheet: ${name}`);
+    if (existing === undefined) assets.set(name, css);
+    return assetUrl(name);
+  } : undefined;
 
   // Acquire a slot before starting a page's renderer and deadline.
   const renderController = new AbortController();
@@ -215,6 +224,8 @@ export async function buildStaticSite(
           currentPath: route,
           signal: renderSignal,
           renderTimeoutMs: options?.renderTimeoutMs,
+          writeStyle,
+          themeScope,
           islands: config.islands,
           extraHead: [
             stylesheetLinkTag,
@@ -336,7 +347,7 @@ export async function buildStaticSite(
       writeSafeDiskFile(assetPath, assetContent);
     }
 
-    writtenFiles = publishGeneration(resolvedOutDir, files);
+    writtenFiles = await publishGeneration(resolvedOutDir, files, renderSignal);
   }
 
   return {

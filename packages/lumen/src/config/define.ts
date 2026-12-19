@@ -35,6 +35,8 @@ export function defineLumenConfig(input: LumenUserConfig): LumenConfig {
     url: userConfig.url ?? 'http://localhost:3000',
     baseUrl,
     trailingSlash: userConfig.trailingSlash ?? false,
+    externalSsrStyles: userConfig.externalSsrStyles ?? false,
+    cacheSsrThemes: userConfig.cacheSsrThemes ?? false,
     renderConcurrency: userConfig.renderConcurrency,
     onBrokenLinks: userConfig.onBrokenLinks ?? 'throw',
     onBrokenAnchors: userConfig.onBrokenAnchors ?? 'throw',

@@ -9,7 +9,7 @@
 
 import type { ReactNode } from 'react';
 import type {} from '@mui/material/themeCssVarsAugmentation';
-import { useMemo, useEffect, useCallback, useState } from 'react';
+import { useMemo, useEffect, useCallback, useState, useContext } from 'react';
 import createCache from '@emotion/cache';
 import { CacheProvider } from '@emotion/react';
 import { ThemeProvider as MuiThemeProvider, useColorScheme, useTheme } from '@mui/material/styles';
@@ -24,7 +24,8 @@ import type { PrismTheme, ThemeMode } from '../types/theme.js';
 import { defaultPrismConfig } from '../types/config.js';
 import { PrismContext } from './context.js';
 import type { PrismSettingsState, PrismContextValue } from './context.js';
-import { createPrismTheme, type PrismThemeOverrides } from '../theme/create-theme.js';
+import { ThemeFactoryContext } from './ssr-theme-scope.js';
+import type { PrismThemeOverrides } from '../theme/create-theme.js';
 import { useSettingsStore, type SettingsValues } from '../state/stores/settings.js';
 import { useResolvedMode } from './hooks/use-media-query.js';
 
@@ -256,9 +257,10 @@ export function PrismProvider({
   }, [fontSize]);
 
   // Create theme based on current settings
+  const compile = useContext(ThemeFactoryContext);
   const buildTheme = useCallback(
     (themeMode: ThemeMode) =>
-      createPrismTheme({
+      compile({
         preset,
         mode: themeMode,
         direction: storeDirection,
@@ -272,6 +274,7 @@ export function PrismProvider({
         overrides: themeOverrides,
       }),
     [
+      compile,
       preset,
       storeDirection,
       primaryColor,

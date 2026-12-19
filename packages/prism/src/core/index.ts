@@ -8,6 +8,7 @@
 
 // Provider
 export { PrismProvider } from './provider.js';
+export { createPrismSsrThemeScope } from './ssr-theme-scope.js';
 export type { PrismProviderProps } from './provider.js';
 export type { PrismThemeOverrides, PrismThemeOverrideContext } from '../theme/create-theme.js';
 export { PrismThemeScript } from './theme-script.js';

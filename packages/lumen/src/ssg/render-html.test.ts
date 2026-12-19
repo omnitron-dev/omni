@@ -325,3 +325,50 @@ describe('complete static React rendering', () => {
     }
   });
 });
+
+it('puts React metadata and preload hints in the head before the body', async () => {
+  const ast = await parseDocument('# Public');
+  const result = await renderDocumentHtml(ast, {
+    extraHead: ['<link rel="canonical" href="https://example.org/public">'],
+    renderLayout: content => React.createElement('main', null,
+      React.createElement('link', { rel: 'alternate', hrefLang: 'fr', href: '/fr/public' }),
+      React.createElement('meta', { property: 'og:image', content: '/cover.png' }),
+      React.createElement('link', { rel: 'icon', href: '/image.svg' }),
+      React.createElement('link', { rel: 'preload', as: 'font', href: '/regular.woff2', crossOrigin: 'anonymous' }),
+      content),
+  });
+  const [head, body] = result.split('</head>');
+  for (const marker of ['rel="canonical"', 'rel="alternate"', 'property="og:image"', 'rel="icon"', 'rel="preload"']) {
+    expect(head!.split(marker)).toHaveLength(2);
+    expect(body).not.toContain(marker);
+  }
+  expect(body).toContain('<main>');
+});
+
+it('keeps shared CSS in each generation, with a fresh URL when the layout changes', async () => {
+  const graph = new CorpusGraph();
+  for (const id of ['one', 'two']) {
+    graph.addDocument({ id, title: id, path: id + '.md', ast: await parseDocument('# ' + id),
+      hash: id, anchors: [], mathObjects: [], backlinks: [] });
+  }
+  const build = (color: string, externalSsrStyles: boolean) => buildStaticSite(graph, defineLumenConfig({
+    title: 'Site', baseUrl: '/kb/', externalSsrStyles,
+    theme: { layout: ({ children }) => React.createElement(ClassNames, {
+      children: ({ css }) => React.createElement('main', {
+        className: css({ color, content: '"' + 'a'.repeat(700) + '"' }),
+      }, children),
+    }) },
+  }));
+  const [inline, first, second, changed] = await Promise.all([
+    build('crimson', false), build('crimson', true), build('crimson', true), build('teal', true),
+  ]);
+  expect(inline.pages.get('/one')).toContain('color:crimson');
+  const css = (site: typeof first) => [...site.assets].filter(([path]) => path.startsWith('assets/lumen-ssr.')).sort();
+  expect(css(first)).toEqual(css(second));
+  expect(css(first)).not.toEqual(css(changed));
+  expect(css(first).some(([, contents]) => String(contents).includes('color:crimson'))).toBe(true);
+  for (const page of first.pages.values()) {
+    expect(page).not.toContain('color:crimson');
+    for (const [name] of css(first)) expect(page).toContain('/kb/' + name);
+  }
+});

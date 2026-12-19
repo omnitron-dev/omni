@@ -5,6 +5,7 @@ import { renderToString } from 'react-dom/server';
 import { hydrateRoot } from 'react-dom/client';
 import { useTheme } from '@mui/material/styles';
 import Button from '@mui/material/Button';
+import { createPrismSsrThemeScope } from './ssr-theme-scope.js';
 import { PrismProvider } from './provider.js';
 import { usePrismContext } from './context.js';
 import { useSettingsStore } from '../state/stores/settings.js';
@@ -176,4 +177,24 @@ describe('mode-aware application themes at the provider boundary', () => {
     expect(() => renderToString(<PrismProvider modeStorageKey="theme" config={{ theme: { cssVariables: { enabled: false } } }}><Probe /></PrismProvider>))
       .toThrow('modeStorageKey requires CSS variables');
   });
+});
+
+it('shares compiled themes only within a static scope and keeps insertions independent', () => {
+  const overrides = vi.fn(() => ({ typography: { fontFamily: 'StaticFace' } }));
+  const Scope = createPrismSsrThemeScope();
+  const Other = createPrismSsrThemeScope();
+  const page = (mode: 'dark' | 'light', Page = Scope) => renderToString(
+    <Page><PrismProvider mode={mode} themeOverrides={overrides}><Probe /><Button>Read</Button></PrismProvider></Page>
+  );
+  const first = page('dark');
+  const count = overrides.mock.calls.length;
+  expect(count).toBeGreaterThan(0);
+  expect(page('dark')).toEqual(first);
+  expect(overrides).toHaveBeenCalledTimes(count);
+  expect(page('light')).not.toEqual(first);
+  expect(overrides).toHaveBeenCalledTimes(2 * count);
+  expect(page('dark', Other)).toEqual(first);
+  expect(overrides).toHaveBeenCalledTimes(3 * count);
+  expect(page('dark')).toEqual(first);
+  expect(overrides).toHaveBeenCalledTimes(3 * count);
 });

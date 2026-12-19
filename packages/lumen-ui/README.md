@@ -105,3 +105,22 @@ The `/runtime`, `/layout`, `/blocks` and `/search` entries expose their correspo
 ## License
 
 [MIT](../../LICENSE).
+
+## Localized search
+
+```tsx
+import { LumenSearchDialog } from '@omnitron-dev/lumen-ui/search'
+
+<LumenSearchDialog
+  open={open}
+  onClose={() => setOpen(false)}
+  locale={language}
+  pagefindUrl="/manual/pagefind/pagefind.js"
+  maxResults={14}
+  debounceMs={90}
+/>
+```
+
+The dialog and `LumenSearchDialogContent` use the surrounding Lumen locale or the HTML language when `locale` is omitted. English, Russian, Ukrainian, German, Spanish, French, Japanese and Chinese include translated labels, navigation, errors and counts. Pass `messages` as a partial `LumenSearchMessages` object to customize text. The `resultCount(number)` and `noResults(query)` callbacks return plain text.
+
+Rebuild the site's index for language filtering and exact title matches. Match the page language to the indexed language. `pagefindLanguage` overrides the filter. Use `false` for an external index with no language facet. The first nonempty query loads Pagefind and the current language's title file. Each request reads at most `maxResults` fragments. The dialog waits for IME composition and debounces new queries by 100 ms by default. Its 12-entry local result cache is discarded when the dialog closes or the index changes. Netron results stay out of that cache.

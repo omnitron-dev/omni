@@ -93,7 +93,7 @@ it.each(['directory', 'file'])('refuses a symbolic link at an export %s without 
   const output = join(root, 'papers');
   if (kind === 'directory') symlinkSync(outside, output);
   else {
-    publishGeneration(output, new Map([['guide.pdf', 'original']]));
+    await publishGeneration(output, new Map([['guide.pdf', 'original']]));
     rmSync(join(output, 'guide.pdf'));
     symlinkSync(join(outside, 'keep.pdf'), join(output, 'guide.pdf'));
   }
@@ -105,7 +105,7 @@ it.each(['directory', 'file'])('refuses a symbolic link at an export %s without 
 it.each(['dist', 'dist/pdf', '.', 'alias/pdf'])('rejects export output overlapping the site: %s', async output => {
   const root = fixture();
   document(root);
-  publishGeneration(join(root, 'dist'), new Map([['index.html', 'last valid site']]));
+  await publishGeneration(join(root, 'dist'), new Map([['index.html', 'last valid site']]));
   symlinkSync(join(root, 'dist'), join(root, 'alias'));
   await expect(runLumenCli(['pdf', '--root', root, '--outDir', output])).rejects.toThrow('separate from the static site');
   expect(readFileSync(join(root, 'dist/index.html'), 'utf8')).toBe('last valid site');
@@ -115,7 +115,7 @@ it.each(['dist', 'dist/pdf', '.', 'alias/pdf'])('rejects export output overlappi
 
 it('publishes empty corpus types and replaces the entire prior export', async () => {
   const root = fixture();
-  publishGeneration(join(root, 'generated'), new Map([['stale.d.ts', 'previous']]));
+  await publishGeneration(join(root, 'generated'), new Map([['stale.d.ts', 'previous']]));
   await runLumenCli(['types', '--root', root, '--outDir', 'generated']);
   expect(readFileSync(join(root, 'generated/lumen-corpus.d.ts'), 'utf8')).toContain('export type LumenDocumentId = never;');
   expect(existsSync(join(root, 'generated/stale.d.ts'))).toBe(false);
@@ -132,7 +132,7 @@ it('publishes nested PDF identifiers as one verified generation', async () => {
   const root = fixture();
   document(root, 'papers/guide');
   const output = join(root, 'papers');
-  publishGeneration(output, new Map([['retired.pdf', 'previous']]));
+  await publishGeneration(output, new Map([['retired.pdf', 'previous']]));
   await runLumenCli(['pdf', '--root', root, '--outDir', 'papers']);
   expect(Object.keys(verifyGeneration(output).files)).toEqual(['papers/guide.pdf']);
   expect(readFileSync(join(output, 'papers/guide.pdf'), 'utf8')).toBe('%PDF-synthetic');
@@ -163,7 +163,7 @@ it('keeps the entire last PDF generation if a later compilation fails', async ()
   document(root, 'first', 'one.md');
   document(root, 'second', 'two.md');
   const output = join(root, 'papers');
-  publishGeneration(output, new Map([['first.pdf', 'previous first'], ['second.pdf', 'previous second']]));
+  await publishGeneration(output, new Map([['first.pdf', 'previous first'], ['second.pdf', 'previous second']]));
   const previous = verifyGeneration(output).digest;
   vi.mocked(compileTypst).mockResolvedValueOnce(new TextEncoder().encode('%PDF-new')).mockRejectedValueOnce(new Error('Typst compilation failed'));
   await expect(runLumenCli(['pdf', '--root', root, '--outDir', 'papers'])).rejects.toThrow('Typst compilation failed');

@@ -2,6 +2,8 @@ import React, { useState, useEffect, useMemo, useRef, useId } from 'react';
 import { Alert, Box, Dialog, DialogContent, IconButton, List, ListItem, ListItemButton, ListItemText, Stack, Tab, Tabs, TextField, Typography } from '@omnitron-dev/prism/ui';
 import { CloseIcon } from '@omnitron-dev/prism/icons';
 import { Scrollbar } from '@omnitron-dev/prism/components';
+import { useLumen, defaultLumenContextValue } from '../hydration/context.js';
+import { getLumenSearchMessages, type LumenSearchMessages } from './messages.js';
 import { PagefindAdapter } from './pagefind-adapter.js';
 import { NetronAdapter, type NetronSearchClient } from './netron-adapter.js';
 
@@ -10,6 +12,11 @@ export interface LumenSearchDialogProps {
   open?: boolean;
   /** Callback invoked to close the dialog */
   onClose?: () => void;
+  /** UI language. Defaults to the surrounding Lumen shell or the page language. */
+  locale?: string;
+  messages?: Partial<LumenSearchMessages>;
+  /** Override the indexed language, or disable filtering for an external Pagefind bundle. */
+  pagefindLanguage?: string | false;
   /** Initial query text */
   initialQuery?: string;
   /** Active search tab ('local' | 'semantic') */
@@ -20,6 +27,8 @@ export interface LumenSearchDialogProps {
   rpcClient?: NetronSearchClient;
   /** Maximum number of search results to return */
   maxResults?: number;
+  /** Delay for new queries in milliseconds. Local repeats are immediate. */
+  debounceMs?: number;
   /** Callback when result is selected */
   onSelectResult?: (result: { url: string; title: string }) => void;
   className?: string;
@@ -215,81 +224,92 @@ export function parseSearchSnippet(snippet: string): React.ReactNode[] {
   return nodes;
 }
 
+function useSearchLocale(locale?: string) {
+  const context = useLumen();
+  const page = context === defaultLumenContextValue && typeof document !== 'undefined'
+    ? document.documentElement.lang : context.locale;
+  return Intl.getCanonicalLocales(locale || page || 'en')[0];
+}
+
 export function LumenSearchDialogContent({
   onClose,
   initialQuery = '',
   defaultTab = 'local',
   pagefindUrl = '/pagefind/pagefind.js',
+  locale,
+  messages,
+  pagefindLanguage,
   rpcClient,
   maxResults = 10,
+  debounceMs = 100,
   onSelectResult,
 }: Omit<LumenSearchDialogProps, 'open' | 'className'>): React.JSX.Element {
+  const language = useSearchLocale(locale);
+  const text = useMemo(() => getLumenSearchMessages(language, messages), [language, messages]);
+  const indexLanguage = pagefindLanguage ?? language;
   const [query, setQuery] = useState(initialQuery);
   const [activeTab, setActiveTab] = useState<'local' | 'semantic'>(rpcClient ? defaultTab : 'local');
-  const [results, setResults] = useState<Array<{ id: string; title: string; url: string; snippet: string }>>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [composing, setComposing] = useState(false);
+  if (!Number.isInteger(debounceMs) || debounceMs < 0 || debounceMs > 2_147_483_647)
+    throw new RangeError('debounceMs must be a non-negative timer interval');
 
   const tabsId = useId();
-  const requestIdRef = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
 
-  const pagefindAdapter = useMemo(() => new PagefindAdapter(pagefindUrl), [pagefindUrl]);
+  const pagefindAdapter = useMemo(() => new PagefindAdapter(pagefindUrl, indexLanguage), [pagefindUrl, indexLanguage]);
   const netronAdapter = useMemo(() => rpcClient ? new NetronAdapter(rpcClient) : null, [rpcClient]);
 
   useEffect(() => { if (!rpcClient) setActiveTab('local'); }, [rpcClient]);
 
+  type Hit = { id: string; title: string; url: string; snippet: string };
+  // A dialog owns its cache. No queries survive closing it or changing the index,
+  // and private service responses never enter the local cache.
+  const local = useMemo(() => ({
+    adapter: pagefindAdapter, language, limit: maxResults, cache: new Map<string, Hit[]>(),
+  }), [pagefindAdapter, language, maxResults]);
+  const term = composing ? '' : query.trim().slice(0, 256);
+  const request = useMemo(() => ({
+    term, tab: activeTab, local, netronAdapter,
+  }), [term, activeTab, local, netronAdapter]);
+  const [answer, setAnswer] = useState<{ request: typeof request; hits: Hit[]; failed?: boolean }>();
+  const cached = activeTab === 'local' ? local.cache.get(term) : undefined;
+  const current = answer?.request === request ? answer : undefined;
+  const results = cached ?? current?.hits ?? [];
+  const searchError = current?.failed ? activeTab : null;
+  const isLoading = Boolean(term && !cached && !current);
+
   useEffect(() => {
-    const raw = query.trim();
     if (resultsRef.current) resultsRef.current.scrollTop = 0;
-    setSearchError(null);
-    if (!raw) {
-      requestIdRef.current += 1;
-      setResults([]);
-      setIsLoading(false);
-      return undefined;
-    }
-
-    const currentRequestId = requestIdRef.current + 1;
-    requestIdRef.current = currentRequestId;
-    const truncated = raw.slice(0, 256);
+    if (!request.term || request.tab === 'local' && request.local.cache.has(request.term)) return undefined;
     let cancelled = false;
-    setIsLoading(true);
-
-    async function executeSearch() {
-      if (cancelled || currentRequestId !== requestIdRef.current) return;
+    const run = async () => {
       try {
-        if (activeTab === 'local') {
-          const res = await pagefindAdapter.search(truncated, maxResults);
-          if (!cancelled && currentRequestId === requestIdRef.current) {
-            setResults(res.map((r) => ({ id: r.id, title: r.title, url: r.url, snippet: r.excerpt })));
-          }
+        let hits: Hit[];
+        if (request.tab === 'local') {
+          const entries = await request.local.adapter.search(request.term, request.local.limit);
+          if (cancelled) return;
+          hits = entries.map(r => ({ id: r.id, title: r.title, url: r.url, snippet: r.excerpt }));
+          if (request.local.cache.size >= 12) request.local.cache.delete(request.local.cache.keys().next().value!);
+          request.local.cache.set(request.term, hits);
         } else {
-          if (!netronAdapter) throw new Error('Semantic search is not connected.');
-          const res = await netronAdapter.search(truncated, maxResults);
-          if (!cancelled && currentRequestId === requestIdRef.current) {
-            setResults(res.map((r) => ({ id: r.id, title: r.title, url: r.path, snippet: r.snippet })));
-          }
+          if (!request.netronAdapter) return;
+          const entries = await request.netronAdapter.search(request.term, request.local.limit);
+          if (cancelled) return;
+          hits = entries.map(r => ({ id: r.id, title: r.title, url: r.path, snippet: r.snippet }));
         }
-      } catch (error) {
-        if (!cancelled && currentRequestId === requestIdRef.current) {
-          setResults([]);
-          setSearchError(error instanceof Error ? error.message : 'Search is unavailable.');
-        }
-      } finally {
-        if (!cancelled && currentRequestId === requestIdRef.current) {
-          setIsLoading(false);
-        }
+        setAnswer({ request, hits });
+      } catch {
+        if (!cancelled) setAnswer({ request, hits: [], failed: true });
       }
-    }
-
-    const timer = setTimeout(executeSearch, 150);
+    };
+    const timer = setTimeout(run, debounceMs);
     return () => {
       cancelled = true;
+      request.local.adapter.cancelPending();
       clearTimeout(timer);
     };
-  }, [query, activeTab, maxResults, pagefindAdapter, netronAdapter]);
+  }, [request, debounceMs]);
 
   const moveResultFocus = (event: React.KeyboardEvent, index: number) => {
     if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || isLoading) return;
@@ -303,40 +323,41 @@ export function LumenSearchDialogContent({
     if (next < 0 || next >= links.length) inputRef.current?.focus();
     else links[next]?.focus();
   };
-  const status = isLoading ? 'Searching…' : searchError ? 'Search unavailable'
-    : !query.trim() ? 'Type to search the documentation'
-      : `${results.length} ${results.length === 1 ? 'result' : 'results'}`;
+  const status = isLoading ? text.loading : searchError ? text.unavailable
+    : !term ? text.prompt : text.resultCount(results.length);
 
   return (
-    <Box className="lumen-search-content" sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+    <Box lang={language} className="lumen-search-content" sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexShrink: 0 }}>
-        <TextField type="search" fullWidth autoFocus label="Search query" placeholder="Search documentation..."
+        <TextField type="search" fullWidth autoFocus label={text.query} placeholder={text.placeholder}
           value={query} inputRef={inputRef} slotProps={{ htmlInput: { maxLength: 256, 'aria-controls': `${tabsId}-results` } }}
+          onCompositionStart={() => setComposing(true)}
+          onCompositionEnd={() => setComposing(false)}
           onKeyDown={event => moveResultFocus(event, -1)}
           onChange={event => setQuery(event.target.value)} />
-        {onClose && <IconButton type="button" aria-label="Close search" onClick={onClose}><CloseIcon /></IconButton>}
+        {onClose && <IconButton type="button" aria-label={text.close} onClick={onClose}><CloseIcon /></IconButton>}
       </Stack>
       {rpcClient && <Tabs value={activeTab} onChange={(_, tab: 'local' | 'semantic') => setActiveTab(tab)}
-        aria-label="Search source" sx={{ mt: 1, flexShrink: 0 }}>
-        <Tab value="local" label="Local Docs" id={`${tabsId}-local`} aria-controls={`${tabsId}-results`} />
-        <Tab value="semantic" label="Semantic AI" id={`${tabsId}-semantic`} aria-controls={`${tabsId}-results`} />
+        aria-label={text.source} sx={{ mt: 1, flexShrink: 0 }}>
+        <Tab value="local" label={text.local} id={`${tabsId}-local`} aria-controls={`${tabsId}-results`} />
+        <Tab value="semantic" label={text.semantic} id={`${tabsId}-semantic`} aria-controls={`${tabsId}-results`} />
       </Tabs>}
       <Typography role="status" aria-live="polite" aria-atomic="true" variant="caption" color="text.secondary"
         sx={{ py: 1.5, flexShrink: 0 }}>
         {status}
       </Typography>
       <Scrollbar ref={resultsRef} id={`${tabsId}-results`} role={rpcClient ? 'tabpanel' : 'region'}
-        aria-label={rpcClient ? undefined : 'Search matches'} aria-busy={isLoading}
+        aria-label={rpcClient ? undefined : text.matches} aria-busy={isLoading}
         aria-labelledby={rpcClient ? `${tabsId}-${activeTab}` : undefined}
         sx={{ flex: 1, minHeight: 0, overscrollBehavior: 'contain', scrollbarGutter: 'stable', overflowWrap: 'anywhere' }}>
-        {!isLoading && searchError && <Alert severity="error">{searchError}</Alert>}
-        {!isLoading && !searchError && query.trim() && results.length === 0 && (
-          <Typography color="text.secondary" sx={{ py: 3 }}>No results found for &quot;{query.slice(0, 32)}&quot;.</Typography>
+        {!isLoading && searchError && <Alert severity="error">{searchError === 'local' ? text.localError : text.semanticError}</Alert>}
+        {!isLoading && !searchError && term && results.length === 0 && (
+          <Typography color="text.secondary" sx={{ py: 3 }}>{text.noResults(Array.from(query).slice(0, 64).join(''))}</Typography>
         )}
-        {!query.trim() && <Typography color="text.secondary" variant="body2" sx={{ py: 3 }}>
-          Search by topic, API name or phrase.
+        {!term && <Typography color="text.secondary" variant="body2" sx={{ py: 3 }}>
+          {text.hint}
         </Typography>}
-        {results.length > 0 && <List disablePadding aria-label="Search results" inert={isLoading || undefined}
+        {results.length > 0 && <List disablePadding aria-label={text.results} inert={isLoading || undefined}
           sx={{ opacity: isLoading ? 0.5 : 1, '& mark': {
             bgcolor: 'action.selected', color: 'text.primary', borderRadius: '2px', px: '1px',
             '@media (forced-colors: active)': { bgcolor: 'Highlight', color: 'HighlightText' },
@@ -359,7 +380,7 @@ export function LumenSearchDialogContent({
         </List>}
       </Scrollbar>
       <Typography variant="caption" color="text.secondary" sx={{ pt: 1.5, flexShrink: 0, borderTop: 1, borderColor: 'divider' }}>
-        ↑ ↓ Navigate · Enter Open{onClose ? ' · Esc Close' : ''}
+        ↑ ↓ {text.navigate} · Enter {text.open}{onClose ? ` · Esc ${text.dismiss}` : ''}
       </Typography>
     </Box>
   );
@@ -371,18 +392,23 @@ export function LumenSearchDialog({
   initialQuery = '',
   defaultTab = 'local',
   pagefindUrl = '/pagefind/pagefind.js',
+  locale,
+  messages,
+  pagefindLanguage,
   rpcClient,
   maxResults = 10,
+  debounceMs = 100,
   onSelectResult,
   className,
 }: LumenSearchDialogProps): React.JSX.Element | null {
+  const language = useSearchLocale(locale);
   if (!open) return null;
 
   return <Dialog open onClose={onClose} maxWidth="sm" fullWidth className={className}
     slotProps={{
       container: { sx: { alignItems: 'flex-start' } },
       paper: {
-        'aria-label': 'Search documentation',
+        'aria-label': messages?.dialog ?? getLumenSearchMessages(language).dialog,
         sx: {
           m: 2, mt: 'clamp(16px, 8dvh, 64px)', width: 'calc(100% - 32px)',
           height: '38rem', maxHeight: 'calc(100dvh - clamp(16px, 8dvh, 64px) - 16px)',
@@ -392,6 +418,7 @@ export function LumenSearchDialog({
     }}>
     <DialogContent sx={{ p: { xs: 2, sm: 3 }, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
       <LumenSearchDialogContent onClose={onClose} initialQuery={initialQuery} defaultTab={defaultTab}
+        locale={language} messages={messages} debounceMs={debounceMs} pagefindLanguage={pagefindLanguage}
         pagefindUrl={pagefindUrl} rpcClient={rpcClient} maxResults={maxResults} onSelectResult={onSelectResult} />
     </DialogContent>
   </Dialog>;

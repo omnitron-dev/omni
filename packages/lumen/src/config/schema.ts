@@ -86,6 +86,8 @@ export const LumenUserConfigSchema = z.object({
   url: z.string().optional(),
   baseUrl: z.string().optional(),
   trailingSlash: z.boolean().optional(),
+  externalSsrStyles: z.boolean().optional(),
+  cacheSsrThemes: z.boolean().optional(),
   renderConcurrency: z.number().int().positive().optional(),
   onBrokenLinks: z.enum(['throw', 'warn', 'ignore', 'log']).optional(),
   onBrokenAnchors: z.enum(['throw', 'warn', 'ignore', 'log']).optional(),
@@ -117,6 +119,10 @@ export interface LumenConfig {
   url?: string;
   baseUrl: string;
   trailingSlash?: boolean;
+  /** Share fingerprinted Emotion styles between static pages. */
+  externalSsrStyles?: boolean;
+  /** Reuse immutable Prism themes and pure overrides within a single static build. */
+  cacheSsrThemes?: boolean;
   /** Maximum number of static documents rendering at once. Defaults to four. */
   renderConcurrency?: number;
   onBrokenLinks?: 'throw' | 'warn' | 'ignore' | 'log';

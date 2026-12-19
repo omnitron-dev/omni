@@ -13,7 +13,7 @@ it.each(['0', '1'])('the ordinary serve CLI retains its generation and releases 
   // External fixture without a package.json: explicit ESM config boundary.
   writeFileSync(join(root, 'title.js'), 'export default "Preview";');
   writeFileSync(join(root, 'lumen.config.mjs'), 'const modules = import.meta.glob("./title.js", { eager: true, import: "default" }); export default { title: modules["./title.js"], outDir: "out", baseUrl: "/manual/", trailingSlash: true };');
-  publishGeneration(output, new Map([
+  await publishGeneration(output, new Map([
     ['index.html', '<h1>Previous generation</h1>'], ['previous.js', 'previous asset'],
     ['docs/api/index.html', '<h1>API directory</h1>'],
     ['docs/日本語/index.html', '<h1>Unicode directory</h1>'],
@@ -58,7 +58,7 @@ it.each(['0', '1'])('the ordinary serve CLI retains its generation and releases 
     for (const path of ['/%2f%2fexample.com', '/%2e%2e%2fdocs%2fapi', '/docs%00api', '/%5c%5cexample.com', '/docs/%E0%A4%A']) {
       expect((await fetch(`${origin}${path}`, { redirect: 'manual' })).headers.get('location')).toBeNull();
     }
-    publishGeneration(output, new Map([['index.html', '<h1>Next generation</h1>'], ['next.js', 'next asset']]));
+    await publishGeneration(output, new Map([['index.html', '<h1>Next generation</h1>'], ['next.js', 'next asset']]));
     expect(await (await fetch(origin)).text()).toContain('Previous generation');
     expect(await (await fetch(`${origin}/previous.js`)).text()).toBe('previous asset');
     expect((await fetch(`${origin}/next.js`)).status).toBe(404);

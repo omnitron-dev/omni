@@ -12,6 +12,7 @@ import {
   type LumenDocumentAst,
 } from '@omnitron-dev/lumen-ast';
 import type { CorpusProjectionOptions } from '../corpus/projection.js';
+import type { ExternalStyleWriter } from './emotion-extractor.js';
 import { buildHtmlPage } from './assemble-html.js';
 import { renderDocumentContent } from './render-react.js';
 
@@ -22,6 +23,8 @@ export interface RenderDocumentHtmlOptions extends CorpusProjectionOptions {
   baseUrl?: string;
   currentPath?: string;
   extraHead?: string[];
+  writeStyle?: ExternalStyleWriter;
+  themeScope?: React.ComponentType<{ children?: React.ReactNode }>;
   bodyScripts?: string[];
   renderLayout?: (content: React.ReactNode) => React.ReactNode;
   islands?: IslandRegistry;
@@ -92,39 +95,51 @@ export async function renderDocumentHtml(ast: LumenDocumentAst, options?: Render
     ? renderDocumentContent(effectiveAst, { macros: options?.macros, islands: options?.islands })
     : React.createElement('article', { className: 'lumen-doc' }, React.createElement('h1', null, 'Restricted'));
 
-  const renderedShellHtml = await prerenderDocument(
-    React.createElement(
-      CacheProvider,
-      { value: cache },
-      React.createElement(Global, { styles: {
-        ':is(.lumen-code-block,.lumen-doc pre,.lumen-doc table,.lumen-file-tree,.lumen-diagram-content,.lumen-api-explorer-list-container)':
-          mixins.scrollbarStyles(undefined, {
-            thumbColor: 'color-mix(in srgb,var(--lumen-muted) 55%,transparent)',
-            hoverThumbColor: 'var(--lumen-muted)',
-          }),
-      } }),
-      React.createElement(ClassNames, {
-        children: ({ css, cx }) =>
-          React.createElement(
-            LumenShell,
-            { theme, locale, currentPath, islands: options?.islands, disablePrismProvider: Boolean(options?.renderLayout) },
-            (options?.renderLayout ?? ((content) => content))(
-              React.createElement('div', {
-                className: cx(
-                  'lumen-doc-container',
-                  css`
-                    display: block;
-                    width: 100%;
-                    color: inherit;
-                  `
-                ),
-              }, article)
-            )
-          ),
-      })
-    ),
-    options,
+  const shell = React.createElement(
+    CacheProvider,
+    { value: cache },
+    React.createElement(Global, { styles: {
+      ':is(.lumen-code-block,.lumen-doc pre,.lumen-doc table,.lumen-file-tree,.lumen-diagram-content,.lumen-api-explorer-list-container)':
+        mixins.scrollbarStyles(undefined, {
+          thumbColor: 'color-mix(in srgb,var(--lumen-muted) 55%,transparent)',
+          hoverThumbColor: 'var(--lumen-muted)',
+        }),
+    } }),
+    React.createElement(ClassNames, {
+      children: ({ css, cx }) =>
+        React.createElement(
+          LumenShell,
+          { theme, locale, currentPath, islands: options?.islands, disablePrismProvider: Boolean(options?.renderLayout) },
+          (options?.renderLayout ?? ((content) => content))(
+            React.createElement('div', {
+              className: cx(
+                'lumen-doc-container',
+                css`
+                  display: block;
+                  width: 100%;
+                  color: inherit;
+                `
+              ),
+            }, article)
+          )
+        ),
+    })
   );
+
+  // Give React a real document boundary. In fragment mode React places
+  // resource hints, links and metadata before the shell, inside our body.
+  const documentHtml = await prerenderDocument(React.createElement('html', null,
+    React.createElement('head'),
+    React.createElement('body', null, options?.themeScope ? React.createElement(options.themeScope, null, shell) : shell),
+  ), options);
+  const start = documentHtml.indexOf('<head>');
+  const separator = '</head><body>';
+  const boundary = documentHtml.indexOf(separator);
+  const end = documentHtml.lastIndexOf('</body>');
+  if (start < 0 || boundary <= start || end < boundary + separator.length)
+    throw new Error('Unexpected static document structure');
+  const head = documentHtml.slice(start + '<head>'.length, boundary);
+  const renderedShellHtml = documentHtml.slice(boundary + separator.length, end);
 
   return buildHtmlPage({
     title: String(effectiveAst.frontmatter?.title ?? 'Documentation'),
@@ -133,7 +148,8 @@ export async function renderDocumentHtml(ast: LumenDocumentAst, options?: Render
     theme,
     contentHtml: renderedShellHtml,
     baseUrl: options?.baseUrl,
-    extraHead: options?.extraHead,
+    extraHead: [...(options?.extraHead ?? []), ...(head ? [head] : [])],
+    writeStyle: options?.writeStyle,
     bodyScripts: options?.bodyScripts,
     shellWrapped: true,
     emotionCache: cache,

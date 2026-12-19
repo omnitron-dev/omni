@@ -1,5 +1,5 @@
 import type { EmotionCache } from '@emotion/cache';
-import { extractCriticalEmotionCss } from './emotion-extractor.js';
+import { extractCriticalEmotionCss, type ExternalStyleWriter } from './emotion-extractor.js';
 
 export function escapeHtml(str: string): string {
   return str
@@ -21,6 +21,7 @@ export interface HtmlPageOptions {
   bodyScripts?: string[];
   shellWrapped?: boolean;
   emotionCache?: EmotionCache;
+  writeStyle?: ExternalStyleWriter;
 }
 
 export function buildHtmlPage(options: HtmlPageOptions): string {
@@ -55,6 +56,6 @@ export function buildHtmlPage(options: HtmlPageOptions): string {
 </html>`;
 
   // Extract and consolidate critical Emotion CSS into <head>
-  const { html } = extractCriticalEmotionCss(initialHtml, options.emotionCache);
+  const { html } = extractCriticalEmotionCss(initialHtml, options.emotionCache, options.writeStyle);
   return html;
 }

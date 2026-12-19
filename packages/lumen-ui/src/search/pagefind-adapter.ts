@@ -8,11 +8,66 @@ export interface PagefindSearchResult {
 
 interface PagefindModule {
   init?: () => Promise<unknown>;
-  search: (query: string) => Promise<unknown>;
+  search: (query: string, options?: { filters: { language: string } }) => Promise<unknown>;
+  lumenTitleIndexes?: Record<string, string>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+type TitleIndex = Map<string, PagefindSearchResult[]>;
+
+const cachedIndexes = new WeakMap<PagefindModule, Map<string, Promise<TitleIndex>>>();
+
+function normalizedTitle(text: string, locale: string): string {
+  return text.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase(locale);
+}
+
+function loadTitles(pagefind: PagefindModule, path: string, language: string): Promise<TitleIndex> {
+  const name = pagefind.lumenTitleIndexes?.[language];
+  if (typeof name !== 'string' || !/^lumen-titles\.[a-zA-Z0-9-]+\.[a-f0-9]{16}\.json$/.test(name)) {
+    throw new Error('Invalid local title index');
+  }
+  const url = new URL(name, new URL(path, typeof document === 'undefined' ? undefined : document.baseURI));
+  const cache = cachedIndexes.get(pagefind) ?? new Map<string, Promise<TitleIndex>>();
+  cachedIndexes.set(pagefind, cache);
+  const hit = cache.get(url.href);
+  if (hit) return hit;
+  const pending = (async () => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Local title index is unavailable');
+    const rows: unknown = await response.json();
+    if (!Array.isArray(rows)) throw new Error('Invalid local title index');
+    const index: TitleIndex = new Map();
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length < 2 || !row.every(v => typeof v === 'string') ||
+          !/^\/(?![\\/])/.test(row[0])) throw new Error('Invalid local title entry');
+      const [route, ...labels] = row as string[];
+      const seen = new Set<string>();
+      for (const label of labels) {
+        const key = normalizedTitle(label, language);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const matches = index.get(key) ?? [];
+        matches.push({ id: 'title:' + route, url: route, title: label, excerpt: '' });
+        index.set(key, matches);
+      }
+    }
+    return index;
+  })();
+  cache.set(url.href, pending);
+  void pending.catch(() => cache.delete(url.href));
+  return pending;
+}
+
+function resultKey(url: string): string {
+  try {
+    const base = typeof document === 'undefined' ? 'https://localhost/' : document.baseURI;
+    return new URL(url, base).href;
+  } catch {
+    return url;
+  }
 }
 
 /** Loads only the explicitly configured index; failures can be retried. */
@@ -21,7 +76,15 @@ export class PagefindAdapter {
   private loadPromise: Promise<boolean> | null = null;
   private loadError: unknown;
 
-  constructor(private readonly pagefindPath: string = '/pagefind/pagefind.js') {}
+  private generation = 0;
+
+  constructor(
+    private readonly pagefindPath: string = '/pagefind/pagefind.js',
+    private readonly language?: string | false,
+  ) {}
+
+  /** Suppress fragment reads for a query abandoned while its index was loading. */
+  cancelPending(): void { this.generation++; }
 
   get isFailedState(): boolean { return this.loadError !== undefined; }
   get isReady(): boolean { return this.pagefindInstance !== null; }
@@ -60,16 +123,41 @@ export class PagefindAdapter {
       throw new RangeError('Search query must be text of at most 4096 UTF-8 bytes');
     }
     if (!query.trim() || maxResults === 0) return [];
+    const generation = this.generation;
     if (!await this.init() || !this.pagefindInstance) {
       throw new Error('Local search index is unavailable. Try again when the connection is restored.', { cause: this.loadError });
     }
 
     try {
-      const response = await this.pagefindInstance.search(query);
+      if (generation !== this.generation) return [];
+      const api = this.pagefindInstance;
+      const requested = this.language ? Intl.getCanonicalLocales(this.language)[0] : undefined;
+      const directory = api.lumenTitleIndexes;
+      let language = requested;
+      if (language && directory && !Object.hasOwn(directory, language)) {
+        language = new Intl.Locale(language).language;
+        if (!Object.hasOwn(directory, language)) return [];
+      }
+      const [response, titles] = await Promise.all([
+        language ? api.search(query, { filters: { language } }) : api.search(query),
+        language && directory ? loadTitles(api, this.pagefindPath, language) : undefined,
+      ]);
+      if (generation !== this.generation) return [];
       if (!isRecord(response) || !Array.isArray(response.results)) {
         throw new Error('Pagefind returned an invalid search response');
       }
-      return await Promise.all(response.results.slice(0, maxResults).map(async (result: unknown) => {
+      // Promote exact titles even for words omitted by the full-text tokenizer.
+      // A full title-only window needs no fragment reads.
+      const found = new Map<string, PagefindSearchResult>();
+      if (titles && language) {
+        for (const title of titles.get(normalizedTitle(query, language)) ?? []) {
+          found.set(resultKey(title.url), { ...title });
+          if (found.size === maxResults) return [...found.values()];
+        }
+      }
+      // Pagefind discloses URLs only in data(). Fetch at most the original
+      // window in parallel to avoid a second round-trip after deduplication.
+      const fragments = await Promise.all(response.results.slice(0, maxResults).map(async (result: unknown) => {
         if (!isRecord(result) || typeof result.data !== 'function') {
           throw new Error('Pagefind returned an invalid search result');
         }
@@ -86,6 +174,14 @@ export class PagefindAdapter {
           score: typeof result.score === 'number' && Number.isFinite(result.score) ? result.score : undefined,
         };
       }));
+      if (generation !== this.generation) return [];
+      for (const fragment of fragments) {
+        const key = resultKey(fragment.url);
+        const match = found.get(key);
+        if (!match && found.size < maxResults) found.set(key, fragment);
+        else if (match?.id.startsWith('title:')) match.excerpt = fragment.excerpt;
+      }
+      return [...found.values()];
     } catch (cause) {
       throw new Error('Local search failed. Try the search again.', { cause });
     }

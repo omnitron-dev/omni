@@ -90,3 +90,7 @@ In the research editor, press the arrow key toward an adjacent inline equation t
 ## License
 
 [MIT](../../LICENSE).
+
+### Reusing themes in a static build
+
+Create a `createPrismSsrThemeScope()` component from `@omnitron-dev/prism/core` once per build and wrap each page's `PrismProvider` in it. The scope keeps up to eight compiled themes. The inputs must be immutable and override functions must depend only on their arguments. Keep object and callback references stable across pages. Emotion insertions, provider state and request data remain separate. Discard the component at the end of the build. Lumen handles this lifecycle with `cacheSsrThemes: true`.

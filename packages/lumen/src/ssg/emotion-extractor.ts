@@ -26,8 +26,58 @@ export interface EmotionExtractionResult {
   styleTag: string;
 }
 
-export function extractCriticalEmotionCss(html: string, cache?: EmotionCache): EmotionExtractionResult {
-  const chunks: Array<{ key: string; ids: string[]; css: string; tag: string }> = [];
+interface StyleChunk { key: string; ids: string[]; css: string; tag: string }
+
+export type ExternalStyleWriter = (css: string) => string;
+
+function canExternalize(chunk: StyleChunk): boolean {
+  // Preserve attributes such as nonce and media verbatim. Relative CSS URLs
+  // would resolve against the asset directory rather than against the page.
+  return /^<style data-emotion="[a-z0-9_-]+(?: [\w-]+)+">/i.test(chunk.tag)
+    && !/@(?:charset|import|namespace)\b|(?:image-set|src)\s*\(/i.test(chunk.css)
+    && !/url\s*\((?!\s*['"]?(?:https?:|data:|\/))/i.test(chunk.css);
+}
+
+/**
+ * Adjacent classes in the same cache can share a sheet. Global instances
+ * must remain independent so Emotion can replace or unmount each one.
+ * An import stays in its original style element across cache hydration.
+ */
+function writeCriticalStyles(chunks: StyleChunk[], write: ExternalStyleWriter): string {
+  const preloads = new Set<string>();
+  const tags: string[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    if (!canExternalize(chunk)) {
+      tags.push(chunk.tag);
+      continue;
+    }
+    const group = [chunk];
+    if (!chunk.key.endsWith('-global')) {
+      while (chunks[i + 1]?.key === chunk.key && canExternalize(chunks[i + 1]!)) {
+        group.push(chunks[++i]!);
+      }
+    }
+    const css = group.map(part => part.css).join('\n');
+    if (css.length < 512) {
+      tags.push(...group.map(part => part.tag));
+      continue;
+    }
+    const href = write(css);
+    if (!/^\/(?!\/)[^\s"'<>\\]+$/.test(href)) throw new Error('Invalid external style URL');
+    const ids = group.flatMap(part => part.ids).join(' ');
+    preloads.add('<link rel="preload" as="style" href="' + href.replaceAll('&', '&amp;') + '" />');
+    tags.push('<style data-emotion="' + chunk.key + ' ' + ids + '">@import url("' + href + '");</style>');
+  }
+  return [...preloads, ...tags].join('');
+}
+
+export function extractCriticalEmotionCss(
+  html: string,
+  cache?: EmotionCache,
+  writeStyle?: ExternalStyleWriter,
+): EmotionExtractionResult {
+  const chunks: StyleChunk[] = [];
   const inlineChunks: typeof chunks = [];
 
   // Emotion lists serialized dependencies, including shared keyframes and IDs
@@ -60,7 +110,8 @@ export function extractCriticalEmotionCss(html: string, cache?: EmotionCache): E
 
   // Lumen's static baseline is not an Emotion insertion and must not occupy its IDs.
   const styleTag =
-    `<style data-lumen-theme>${BASE_LUMEN_THEME_CSS}</style>` + chunks.map((chunk) => chunk.tag).join('');
+    `<style data-lumen-theme>${BASE_LUMEN_THEME_CSS}</style>` +
+    (writeStyle ? writeCriticalStyles(chunks, writeStyle) : chunks.map((chunk) => chunk.tag).join(''));
   const finalHtml = /<\/head\s*>/i.test(cleaned)
     ? cleaned.replace(/<\/head\s*>/i, (closing) => styleTag + closing)
     : `${styleTag}\n${cleaned}`;

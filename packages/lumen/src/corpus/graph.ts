@@ -30,7 +30,46 @@ function docContainsAnchor(doc: CorpusDocument, anchor: string): boolean {
   return false;
 }
 
+interface DocumentMatch {
+  doc: CorpusDocument;
+  ordinal: number;
+}
+
+/** One lazy snapshot per graph revision. First-insertion priority applies
+ * across direct and index paths, and across route and mirror aliases. */
+function indexSources(documents: Iterable<CorpusDocument>) {
+  const relative = new Map<string, CorpusDocument>();
+  const raw = new Map<string, DocumentMatch>();
+  const exact = new Map<string, DocumentMatch>();
+  const suffix = new Map<string, CorpusDocument | undefined>();
+  let ordinal = 0;
+  for (const doc of documents) {
+    const match = { doc, ordinal: ordinal++ };
+    const stem = stripDocExtension(normalizeSlashPath(doc.path));
+    if (!relative.has(stem)) relative.set(stem, doc);
+    if (stem.endsWith('/index')) {
+      const parent = stem.slice(0, -6);
+      if (!relative.has(parent)) relative.set(parent, doc);
+    }
+    if (!raw.has(doc.path)) raw.set(doc.path, match);
+    if (!exact.has(doc.path)) exact.set(doc.path, match);
+    if (!exact.has(stem)) exact.set(stem, match);
+    if (doc.routePath) {
+      const route = doc.routePath.replace(/^\.?\//, '');
+      if (!raw.has(doc.routePath)) raw.set(doc.routePath, match);
+      if (!exact.has(route)) exact.set(route, match);
+    }
+    for (let slash = stem.indexOf('/'); slash !== -1; slash = stem.indexOf('/', slash + 1)) {
+      const key = stem.slice(slash + 1);
+      suffix.set(key, suffix.has(key) ? undefined : doc);
+    }
+  }
+  return { relative, raw, exact, suffix };
+}
+
 export class CorpusGraph {
+  private sources: ReturnType<typeof indexSources> | undefined;
+  private routes: Map<string, CorpusDocument> | undefined;
   private readonly documents = new Map<string, CorpusDocument>();
   private readonly mathObjects = new Map<string, CorpusMathObject>();
   private readonly docMathObjects = new Map<string, Set<string>>();
@@ -80,14 +119,10 @@ export class CorpusGraph {
         }
       }
     }
-    // Defensive cleanup: purge any lingering math objects belonging to doc.id
-    for (const [mathId, math] of this.mathObjects.entries()) {
-      if (math.docId === doc.id) {
-        this.mathObjects.delete(mathId);
-      }
-    }
-
+    // Both addMathObject and addDocument register ownership in docMathObjects.
     this.documents.set(doc.id, doc);
+    this.sources = undefined;
+    this.routes = undefined;
 
     // 3. Register new math objects (preserving primary locale owner if already registered by another locale)
     const currentMathIds = new Set<string>();
@@ -195,14 +230,8 @@ export class CorpusGraph {
     }
 
     const joinedStem = stripDocExtension(joined).replace(/\/$/, '');
-    for (const candidate of this.documents.values()) {
-      const candidateStem = stripDocExtension(normalizeSlashPath(candidate.path));
-      if (candidateStem === joinedStem || candidateStem === `${joinedStem}/index`) {
-        return candidate;
-      }
-    }
-
-    return undefined;
+    this.sources ??= indexSources(this.documents.values());
+    return this.sources.relative.get(joinedStem);
   }
 
   /**
@@ -216,11 +245,18 @@ export class CorpusGraph {
     const slashRef = ref.replace(/\\/g, '/').trim();
     if (slashRef.startsWith('/')) {
       const path = slashRef.replace(/\/$/, '') || '/';
-      const isMirror = path.endsWith('.md');
-      for (const doc of this.documents.values()) {
-        const route = corpusDocumentRoute(doc);
-        if (route === path || (isMirror && markdownMirrorPath(route) === path)) return doc;
+      if (!this.routes) {
+        const routes = new Map<string, CorpusDocument>();
+        for (const doc of this.documents.values()) {
+          const route = corpusDocumentRoute(doc);
+          const mirror = markdownMirrorPath(route);
+          if (!routes.has(route)) routes.set(route, doc);
+          if (!routes.has(mirror)) routes.set(mirror, doc);
+        }
+        this.routes = routes;
       }
+      const routed = this.routes.get(path);
+      if (routed) return routed;
     }
     const clean = stripDocExtension(slashRef).replace(/^\.?\//, '');
     if (!clean || clean === '.' || clean.startsWith('..')) {
@@ -231,33 +267,12 @@ export class CorpusGraph {
     const byId = this.documents.get(clean);
     if (byId) return byId;
 
-    // 2. Exact match on id, path, or routePath
-    for (const doc of this.documents.values()) {
-      if (doc.id === clean) return doc;
-
-      const normDocPath = stripDocExtension(normalizeSlashPath(doc.path));
-      if (doc.path === slashRef || doc.path === clean || normDocPath === clean) return doc;
-
-      if (doc.routePath) {
-        const normRoute = doc.routePath.replace(/^\.?\//, '');
-        if (normRoute === clean || doc.routePath === slashRef) return doc;
-      }
-    }
-
-    // 3. Unambiguous suffix match on path segment boundary (e.g. 'tutorials/guide' matches 'docs/tutorials/guide')
-    const suffixMatches: CorpusDocument[] = [];
-    for (const doc of this.documents.values()) {
-      const normDocPath = stripDocExtension(normalizeSlashPath(doc.path));
-      if (normDocPath.endsWith(`/${clean}`)) {
-        suffixMatches.push(doc);
-      }
-    }
-
-    if (suffixMatches.length === 1) {
-      return suffixMatches[0];
-    }
-
-    return undefined;
+    this.sources ??= indexSources(this.documents.values());
+    const raw = this.sources.raw.get(slashRef);
+    const exact = this.sources.exact.get(clean);
+    if (raw && (!exact || raw.ordinal < exact.ordinal)) return raw.doc;
+    if (exact) return exact.doc;
+    return this.sources.suffix.get(clean);
   }
 
   resolveAnchor(href: string, fromDocId?: string): AnchorResolutionResult {

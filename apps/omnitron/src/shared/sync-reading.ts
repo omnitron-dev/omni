@@ -8,13 +8,15 @@ export const PULL_OVERDUE_MS = 60_000;
 type PendingFinding = { readonly pending: number; readonly lastPullMs: number | null; readonly oldestPendingMs: number | null };
 type QueueFinding =
   | { readonly state: 'synced' }
-  | (PendingFinding & { readonly state: 'pulling' | 'catching-up' | 'behind' | 'unknown' });
-export type SyncFinding = QueueFinding & { readonly evidence?: ReplicationEvidence; readonly reconciliationError?: string; readonly history?: ISyncStatus['history'] };
+  | (PendingFinding & { readonly state: 'pulling' | 'catching-up' | 'behind' | 'backlogged' | 'unknown' });
+export type SyncFinding = QueueFinding & Pick<ISyncStatus, 'deliveryWindow'> &
+  { readonly evidence?: ReplicationEvidence; readonly reconciliationError?: string; readonly history?: ISyncStatus['history'] };
 
-type SyncEvidence = Pick<ISyncStatus, 'pendingItems' | 'lastSyncAt' | 'lastSyncAgeMs' | 'oldestPendingAgeMs' | 'evidence' | 'reconciliationError' | 'history'>;
+type SyncEvidence = Pick<ISyncStatus, 'pendingItems' | 'lastSyncAt' | 'lastSyncAgeMs' | 'oldestPendingAgeMs' | 'evidence' | 'reconciliationError' | 'history' | 'deliveryWindow'>;
 
 export function syncFinding(status: SyncEvidence, now: number = Date.now()): SyncFinding {
   return { ...queueFinding(status, now), ...(status.evidence && { evidence: status.evidence }),
+    ...(status.deliveryWindow && { deliveryWindow: status.deliveryWindow }),
     ...(status.reconciliationError && { reconciliationError: status.reconciliationError }), ...(status.history && { history: status.history }) };
 }
 
@@ -28,17 +30,30 @@ function queueFinding(status: SyncEvidence, now: number): QueueFinding {
   if (lastPullMs === null || lastPullMs >= PULL_OVERDUE_MS) return { ...pending, state: 'behind' };
   // An older peer's recent acknowledgement proves activity, not an up-to-date queue.
   if (oldestPendingMs === null) return { ...pending, state: 'unknown' };
-  return { ...pending, state: oldestPendingMs >= PULL_OVERDUE_MS ? 'catching-up' : 'pulling' };
+  if (oldestPendingMs < PULL_OVERDUE_MS) return { ...pending, state: 'pulling' };
+  const window = status.deliveryWindow;
+  if (window && (window.pendingDelta >= 0 || window.evicted || window.discarded || window.unverified))
+    return { ...pending, state: 'backlogged' };
+  return { ...pending, state: 'catching-up' };
 }
 
 /** Only verified empty or young queues count as keeping up. */
 export const inSync = (finding: SyncFinding): boolean => finding.state === 'synced' || finding.state === 'pulling';
 export const syncSeverity = (finding: SyncFinding): 'success' | 'info' | 'warning' =>
   finding.reconciliationError || (finding.evidence && finding.evidence.discardedRows + finding.evidence.evictedRows > 0) ? 'warning'
-    : finding.state === 'behind' ? 'warning' : finding.evidence?.unverifiedRows ? 'info' : inSync(finding) ? 'success' : 'info';
+    : finding.state === 'behind' || finding.state === 'backlogged' ? 'warning'
+      : finding.evidence?.unverifiedRows ? 'info' : inSync(finding) ? 'success' : 'info';
 
 export function syncWords(finding: SyncFinding): string {
   const words = [queueWords(finding)];
+  const window = finding.deliveryWindow;
+  if (window) {
+    const rate = (rows: number) => (rows * 1000 / window.elapsedMs).toFixed(1);
+    const change = window.pendingDelta > 0 ? '+' + window.pendingDelta : String(window.pendingDelta);
+    words.push(`${rate(window.produced)}/s in, ${rate(window.committed)}/s committed, queue ${change} in ${Math.round(window.elapsedMs / 1000)} s`);
+    if (window.evicted || window.discarded || window.unverified)
+      words.push(`in this interval ${window.evicted} evicted, ${window.discarded} rejected, ${window.unverified} unverified`);
+  }
   if (finding.evidence) {
     const { discardedRows, evictedRows, unverifiedRows } = finding.evidence;
     if (discardedRows) words.push(`${discardedRows} rejected permanently`);
@@ -76,8 +91,8 @@ export function syncProgressWords(evidence: ReplicationEvidence): string {
 function queueWords(finding: QueueFinding): string {
   if (finding.state === 'synced') return 'in sync';
   if (finding.state === 'unknown') return `delivery active · ${finding.pending} waiting, queue age unavailable`;
-  if (finding.state === 'pulling' || finding.state === 'catching-up') {
-    const label = finding.state === 'pulling' ? 'keeping up' : 'catching up';
+  if (finding.state === 'pulling' || finding.state === 'catching-up' || finding.state === 'backlogged') {
+    const label = finding.state === 'pulling' ? 'keeping up' : finding.state === 'backlogged' ? 'backlogged' : 'catching up';
     return `${label} · ${finding.pending} waiting, oldest ${Math.round(finding.oldestPendingMs! / 1000)} s`;
   }
   return finding.lastPullMs === null

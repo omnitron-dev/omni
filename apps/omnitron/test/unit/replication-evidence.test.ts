@@ -10,16 +10,28 @@ import type { OmnitronDatabase } from '../../src/database/schema.js';
 const databases: Kysely<OmnitronDatabase>[] = [];
 afterEach(async () => { vi.useRealTimers(); await Promise.all(databases.splice(0).map(db => db.destroy())); });
 async function fixture() {
-  const db = new Kysely<OmnitronDatabase>({ dialect: new SqliteDialect({ database: withDateBinding(new Database(':memory:')) }) });
+  const sqlite = new Database(':memory:');
+  const db = new Kysely<OmnitronDatabase>({ dialect: new SqliteDialect({ database: withDateBinding(sqlite) }) });
   databases.push(db);
   await sql`CREATE TABLE sync_buffer (id TEXT PRIMARY KEY, category TEXT, payload TEXT, createdAt TEXT NOT NULL, syncedAt TEXT)`.execute(db);
   const service = new SyncService(db, createNullLogger(), 'node', 'slave');
-  return { db, service, add: async (id: string, age: number) => {
+  return { db, sqlite, service, add: async (id: string, age: number) => {
     await sql`INSERT INTO sync_buffer (id, createdAt) VALUES (${id}, ${new Date(Date.now() - age).toISOString()})`.execute(db);
   } };
 }
 
 describe('replication evidence from the buffer', () => {
+  it('starts the one-minute rate window after a slow SQLite acknowledgement has completed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { service, add, sqlite } = await fixture();
+    await add('late', 1000);
+    sqlite.function('slow_ack', () => { vi.setSystemTime(Date.now() + 75_000); return 1; });
+    sqlite.exec('CREATE TRIGGER pause_receipt BEFORE UPDATE ON sync_buffer BEGIN SELECT slow_ack(); END;');
+    expect(await service.ackDrained(['late'])).toEqual({ released: 1 });
+    expect(await service.getStatus()).toMatchObject({ lastSyncAgeMs: 0, deliveryRatePerSecond: 1 / 60 });
+    vi.setSystemTime(Date.now() + 60_000);
+    expect((await service.getStatus()).deliveryRatePerSecond).toBe(0);
+  });
   it('distinguishes a healthy current batch from a backlog with recent acknowledgements', async () => {
     const { service, add } = await fixture();
     await add('oldest', 3_600_000); await add('acknowledged', 1000); await add('newest', 100);

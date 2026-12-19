@@ -52,10 +52,16 @@ export function nextConfirmedPull(
   // SQL cancellation recovery also counts durable retries after a lost reply.
   if (limit < CONTROLLER_PAGE_ROWS) return Math.min(CONTROLLER_PAGE_ROWS, limit + Math.ceil(limit / 4));
   if (!fullyReleased || entries.some(entry => entry.category === 'alerts')) return limit;
-  if (sourceMs < 4_000 || sourceMs < ingestMs) return CONTROLLER_PAGE_ROWS;
+  // Reading and acknowledging a page can each wait for a writer. If
+  // controller and source alternate as the slow side, resetting to the
+  // minimum on every crossing doubles the number of these waits. Only
+  // grow when source-bound. Release extra capacity when ingestion costs
+  // more than twice as much, or the round trips are short again.
+  if (sourceMs < 4_000 || sourceMs * 2 < ingestMs) return CONTROLLER_PAGE_ROWS;
   const bytes = Buffer.byteLength(JSON.stringify(entries));
   const projected = Math.floor(limit * TARGET_PULL_BYTES / bytes);
-  return Math.max(CONTROLLER_PAGE_ROWS, Math.min(MAX_PULL_ROWS, limit * 2, projected));
+  const requested = sourceMs >= ingestMs ? limit * 2 : limit;
+  return Math.max(CONTROLLER_PAGE_ROWS, Math.min(MAX_PULL_ROWS, requested, projected));
 }
 
 /** What the master did with each entry of a batch. */

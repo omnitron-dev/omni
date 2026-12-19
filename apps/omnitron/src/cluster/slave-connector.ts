@@ -30,6 +30,7 @@ import type { AlertDrillStart, AlertDrillTicket } from '../shared/dto/alerts.js'
 import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
 import { checkTicket } from '../services/alert-drill.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
+import { DeliveryWindow } from './delivery-window.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
 import { CONTROLLER_PAGE_ROWS, nextConfirmedPull, sweepMadeProgress } from '../services/sync-policy.js';
 import { assertMeshCredentialEndpoint, directLink, stableNodeUuid, type MeshDialer, type MeshLink } from './mesh-link.js';
@@ -94,6 +95,7 @@ export interface SlaveConnection {
    * zero about a buffer nobody has asked about reads as «up to date».
    */
   syncStatus: ISyncStatus | null;
+  delivery?: DeliveryWindow;
   /** A heartbeat timeout does not cancel an RPC already queued on the worker. */
   statusRead?: { peer: unknown } | null;
   /** The last refusal seen for that read, so it is reported once, not every 15 s. */
@@ -388,9 +390,16 @@ export class SlaveConnector {
   // Queries
   // ===========================================================================
 
-  /**
-   * Get status of all slave connections.
-   */
+  /** Read-only projection for the node details page. Queries cannot age out heartbeat samples. */
+  deliveryForNode(nodeId: string, status: ISyncStatus, at: number) {
+    for (const conn of this.connections.values()) {
+      if (conn.config.nodeId === nodeId && conn.status === 'connected' && conn.authenticated && conn.peer &&
+          conn.link?.token && (conn.link.expiresAt ?? 0) > Date.now())
+        return conn.delivery?.read(status, at).deliveryWindow;
+    }
+    return undefined;
+  }
+
   getConnections(): Array<{
     host: string;
     port: number;
@@ -744,6 +753,7 @@ export class SlaveConnector {
     conn.syncStatus = null;
     conn.syncStatusAt = null;
     conn.statusRead = null;
+    delete conn.delivery;
     delete conn.nextPullRows;
     conn.lastSyncStatusError = null;
     conn.lastPullError = null;
@@ -893,7 +903,7 @@ export class SlaveConnector {
           if (conn.peer !== peer || conn.status !== 'connected' || conn.statusRead !== read) return;
           // Late answers stay useful, but transport latency must count towards
           // their age. Never make a delayed observation look new.
-          conn.syncStatus = status ?? null;
+          conn.syncStatus = status ? (conn.delivery ??= new DeliveryWindow()).read(status, read.startedAt, true) : null;
           conn.syncStatusAt = read.startedAt;
           conn.lastSyncStatusError = null;
         } finally {

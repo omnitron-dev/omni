@@ -574,10 +574,13 @@ export class SyncService {
       released = Number(result.numUpdatedRows);
     }
     if (released > 0) {
-      this.lastSyncAt = now;
-      const second = Math.floor(now / 1000);
+      // The source timestamp stored inside the transaction precedes its
+      // durable commit. A slow writer can outlast the entire rate window.
+      const finished = Date.now();
+      this.lastSyncAt = finished;
+      const second = Math.floor(finished / 1000);
       this.deliveries.set(second, (this.deliveries.get(second) ?? 0) + released);
-      this.deliveryRate(now);
+      this.deliveryRate(finished);
     }
     return released;
   }
@@ -1296,7 +1299,11 @@ export class SyncService {
     if (this.role === 'slave') {
       tracked = await this.replicationEvidence();
       if (tracked) {
-        ({ pendingItems, bufferSize, oldestPendingAgeMs, lastSyncAt } = tracked);
+        ({ pendingItems, bufferSize, oldestPendingAgeMs } = tracked);
+        // A fresh process only has the persisted timestamp. Leave the
+        // database evidence untouched when a local completion is newer.
+        if (tracked.lastSyncAt !== null && (lastSyncAt === null || tracked.lastSyncAt > lastSyncAt))
+          lastSyncAt = tracked.lastSyncAt;
         try {
           const reconciled = (await this.getReconciliationSummaries()).find(r => r.nodeId === this.nodeId && r.epoch === tracked!.evidence.epoch);
           if (reconciled) tracked.evidence.reconciliation = { ...reconciled, scope: 'source' };

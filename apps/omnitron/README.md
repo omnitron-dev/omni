@@ -1142,6 +1142,12 @@ Open **Alerts** for the incident. In **System → Storage**, select the affected
 
 Repeated readings update the open incident. A lost reading keeps it open. After a repair, Omnitron looks for positive evidence that the affected devices or their redundant mirrors have recovered. The originating node delivers critical transitions through the configured `monitoring.alertSink`. Update the controller before its mesh nodes so their incidents can also appear in the controller's **Alerts**.
 
+### Check whether replication is catching up
+
+Open **Nodes** in Console or run `omnitron stack status <project> <stack>`. For each connected node the controller compares authenticated heartbeat observations over the last 1–15 minutes. An increasing queue can still have recent acknowledgements. For example, 22 entries/s arriving and 11 entries/s committed adds about 660 pending entries per minute if no other records leave the queue.
+
+The committed rate counts durable receipts. Evictions, rejected entries and unverified releases appear separately. A negative queue change alone cannot establish delivery. The controller starts a new interval after a reconnect, a source epoch change or inconsistent counters. Until it has a full minute of observations, the node details page can show the source's 60-second release rate instead. This rate includes releases without a durable receipt.
+
 ### Critical alerts from mesh nodes
 
 Upgrade the controller first, then the originating node. The node's `sync.categories` includes `alerts` by default. If you list categories explicitly, keep `alerts` alongside the other categories you need. The Console can be closed during delivery.

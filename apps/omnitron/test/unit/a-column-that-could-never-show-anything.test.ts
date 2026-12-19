@@ -26,7 +26,7 @@
  *   - a disconnected node must report nothing for the same reason.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 
 import { SlaveConnector } from '../../src/cluster/slave-connector.js';
@@ -77,6 +77,35 @@ function connectedSlave(connector: SlaveConnector, answer: () => Promise<ISyncSt
 }
 
 describe('a column that could never show anything', () => {
+  it('measures delivery on the authenticated connection and discards a remote estimate', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const connector = new SlaveConnector(createNullLogger(), null);
+    try {
+      const report = status({ pendingItems: 8, evidence: {
+        epoch: 'epoch', firstTrackedId: '1', since: '2026-01-01T00:00:00Z', producedThrough: '8',
+        releasedThrough: '0', committedThrough: '0', committedRows: 0, discardedRows: 0, evictedRows: 0,
+        unverifiedRows: 0, lastCommittedAt: null, lastLossAt: null,
+      }, deliveryWindow: { committed: 99, elapsedMs: 1, produced: 0, pendingDelta: -99, discarded: 0, evicted: 0, unverified: 0 } });
+      const conn = connectedSlave(connector, async () => structuredClone(report));
+      Object.assign(conn.config, { nodeId: 'worker' });
+      const refresh = () => (connector as unknown as { refreshSyncStatus(c: unknown): Promise<void> }).refreshSyncStatus(conn);
+      await refresh();
+      expect(connector.getConnections()[0]?.syncStatus?.deliveryWindow).toBeUndefined();
+      vi.setSystemTime(Date.now() + 70000);
+      Object.assign(report.evidence!, { committedRows: 4, releasedThrough: '4', committedThrough: '4' });
+      report.pendingItems = 4;
+      await refresh();
+      expect(connector.getConnections()[0]?.syncStatus?.deliveryWindow?.committed).toBe(4);
+      expect(connector.deliveryForNode('worker', report, Date.now() + 1)?.pendingDelta).toBe(-4);
+      expect(connector.deliveryForNode('other', report, Date.now() + 1)).toBeUndefined();
+      conn.authenticated = false;
+      expect(connector.deliveryForNode('worker', report, Date.now() + 1)).toBeUndefined();
+    } finally {
+      connector.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it('carries what the node said about its own buffer', async () => {
     const connector = new SlaveConnector(createNullLogger(), null);
     connectedSlave(connector, async () => status({ pendingItems: 47_407, lastSyncAt: null }));

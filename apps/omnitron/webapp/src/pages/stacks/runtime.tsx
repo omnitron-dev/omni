@@ -112,7 +112,7 @@ function Applications({ stack }: { stack: IStackInfo }) {
 function replicationWords(nodes: IStackNodeStatus[]) {
   if (nodes.length === 0) return 'No nodes configured';
   const findings = nodes.map(node => node.syncStatus && syncFinding(node.syncStatus));
-  const behind = findings.filter(finding => finding?.state === 'behind').length;
+  const behind = findings.filter(finding => finding?.state === 'behind' || finding?.state === 'backlogged').length;
   const catchingUp = findings.filter(finding => finding?.state === 'catching-up').length;
   const unknown = findings.filter(finding => finding?.state === 'unknown').length;
   const silent = findings.filter(finding => !finding).length;

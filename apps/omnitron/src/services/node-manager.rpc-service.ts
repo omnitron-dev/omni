@@ -850,6 +850,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
    */
   @Public({ auth: { roles: VIEWER_ROLES } })
   async getNodeSyncStatus(data: { nodeId: string }): Promise<INodeSyncStatus> {
+    const startedAt = Date.now();
     const r = await this.askNode<ISyncStatus>(
       data.nodeId,
       'OmnitronSync',
@@ -859,6 +860,9 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     );
     if (!r.ok) return { nodeId: data.nodeId, reachable: false, error: r.error, sync: null };
     const sync = { ...r.value };
+    delete sync.deliveryWindow;
+    const measured = this.slaveConnector?.deliveryForNode?.(data.nodeId, sync, startedAt);
+    if (measured) sync.deliveryWindow = measured;
     try {
       const summary = (await this.syncService?.getReconciliationSummaries?.() ?? [])
         .find(row => row.nodeId === data.nodeId && row.epoch === sync.evidence?.epoch);

@@ -983,7 +983,7 @@ export function NodeSyncStatus({ data }: { data: INodeSyncStatus | null }) {
         <Typography variant="caption" sx={{ color: 'text.secondary' }}>
           {syncWords(finding)} · {s.bufferSizeAccuracy !== 'measured' && '~'}{Math.round(s.bufferSize / 1024)} KB pending · last release{' '}
           {s.lastSyncAt ? formatAge(new Date(s.lastSyncAgeMs != null ? Date.now() - s.lastSyncAgeMs : s.lastSyncAt).toISOString()) : 'not recorded'}
-          {s.deliveryRatePerSecond !== undefined && ` · ${s.deliveryRatePerSecond.toFixed(1)} entries/s (60 s)`}
+          {!s.deliveryWindow && s.deliveryRatePerSecond !== undefined && ` · ${s.deliveryRatePerSecond.toFixed(1)} released/s (60 s)`}
         </Typography>
         {s.failedAttempts > 0 && (
           <Chip size="small" color="error" label={`${s.failedAttempts} failed attempts`} sx={{ height: 18, fontSize: 10 }} />

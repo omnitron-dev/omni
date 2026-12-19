@@ -702,6 +702,17 @@ export interface HistoryCoverage {
   }>;
 }
 
+/** Differences between two authenticated observations of one source epoch. */
+export interface ReplicationWindow {
+  elapsedMs: number;
+  produced: number;
+  committed: number;
+  pendingDelta: number;
+  discarded: number;
+  evicted: number;
+  unverified: number;
+}
+
 export interface ISyncStatus {
   /** Legacy reverse-channel indicator. Pull connectivity is observed by the controller. */
   connected: boolean;
@@ -715,6 +726,8 @@ export interface ISyncStatus {
   lastSyncAgeMs?: number | null;
   /** Actual rows acknowledged per second over the last 60 seconds, including idle time. */
   deliveryRatePerSecond?: number;
+  /** Computed by the controller from heartbeats. A release alone does not prove delivery. */
+  deliveryWindow?: ReplicationWindow;
   /** Pending payload bytes (UTF-8), measured on new nodes; older nodes estimate it. */
   bufferSize: number;
   bufferSizeAccuracy?: 'measured';

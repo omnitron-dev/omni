@@ -19,6 +19,12 @@ import {
 
 describe('source-limited replication', () => {
   const metrics = Array.from({ length: 1_000 }, () => ({ category: 'metrics' }));
+  it('keeps a proven page when two slow sides briefly trade places', () => {
+    const page = metrics.concat(metrics);
+    expect(nextConfirmedPull(2_000, page, 20_000, 21_000, true)).toBe(2_000);
+    expect(nextConfirmedPull(2_000, page, 4_000, 12_000, true)).toBe(1_000);
+    expect(nextConfirmedPull(2_000, page.map(row => ({ ...row, payload: 'x'.repeat(5_000) })), 20_000, 21_000, true)).toBe(1_000);
+  });
   it('grows only when the source bounds throughput and proves release', () => {
     expect(nextConfirmedPull(1_000, metrics, 3_999, 200, true)).toBe(1_000);
     expect(nextConfirmedPull(1_000, metrics, 4_000, 200, true)).toBe(2_000);

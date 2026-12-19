@@ -12,7 +12,7 @@ interface Transfer {
   status(): Promise<FileUpload>;
   reuse?: {
     members: FileArchiveMember[];
-    copy(chunk: FileChunk, member: FileArchiveMember, length: number): Promise<FileUpload | null>;
+    copy(chunk: Pick<FileChunk, 'offset' | 'sha256'>, member: FileArchiveMember, length: number): Promise<FileUpload | null>;
   };
   progress(offset: number, reusedBytes?: number): void;
 }
@@ -56,6 +56,7 @@ export async function transferChunks(admission: FileUpload, transfer: Transfer):
   const pending: Frame[] = [];
   const drain = () => Promise.all(pending.map((frame) => frame.outcome));
   const reuse = transfer.localArchive && admission.archiveReuse === true ? transfer.reuse : undefined;
+  const rangeBytes = FILE_LIMITS.archiveReuse;
   const literal = new Set<number>();
   transfer.progress(next, confirmed.reusedBytes);
   try {
@@ -67,6 +68,25 @@ export async function transferChunks(admission: FileUpload, transfer: Transfer):
         // A cache miss needs a literal retry at the same offset. Keep that
         // decision ordered with respect to the receiver's durable cursor.
         if (inside && pending.length) break;
+        // A digest-only request can commit several frames in one durable write.
+        // An explicit miss retries the first small frame at the same offset.
+        // A lost reply goes through the ordinary journal reconciliation below.
+        if (reuse && member && inside && admission.archiveReuseBytes === rangeBytes &&
+            member.ranges?.bytes === rangeBytes && next + rangeBytes <= Math.min(size, member.offset + member.size)) {
+          const index = (next - member.offset) / rangeBytes;
+          const sha256 = Number.isSafeInteger(index) && member.ranges.sha256[index];
+          if (sha256 && /^[0-9a-f]{64}$/.test(sha256)) {
+            const offset = next;
+            const outcome = await Promise.resolve().then(() => reuse.copy({ offset, sha256 }, member, rangeBytes))
+              .then(receipt => receipt === null ? null : { receipt }, (error: unknown) => ({ error }));
+            if (outcome !== null) {
+              next += rangeBytes;
+              pending.push({ end: next, outcome: Promise.resolve(outcome) });
+              break;
+            }
+            await transfer.checkpoint();
+          }
+        }
         const maximum = member
           ? Math.min(limit, member.offset + (inside ? member.size : 0) - next)
           : limit;

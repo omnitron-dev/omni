@@ -53,6 +53,8 @@ export interface FileUpload {
   archiveChunkBytes?: number;
   /** Capability of this specific TAR upload. A missing hint always uses literal frames. */
   archiveReuse?: true;
+  /** Receiver-only copies can span multiple frames without raising the wire limit. */
+  archiveReuseBytes?: number;
   reusedBytes?: number;
   state: 'receiving' | 'committing' | 'complete' | 'aborted' | 'failed';
   phase?: 'restoring' | 'publishing';
@@ -97,7 +99,13 @@ export interface FileArchiveStatus {
   /** Optional plain TAR offsets for large members, in the sealed source only. */
   members?: FileArchiveMember[];
 }
-export interface FileArchiveMember { entry: number; offset: number; size: number }
+export interface FileArchiveMember {
+  entry: number;
+  offset: number;
+  size: number;
+  /** Full consecutive ranges starting at this member's offset in the sealed TAR. */
+  ranges?: { bytes: number; sha256: string[] };
+}
 export interface FileTransfer {
   id: string;
   ownerId: string;

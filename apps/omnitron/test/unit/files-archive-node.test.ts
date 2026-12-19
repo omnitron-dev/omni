@@ -449,9 +449,10 @@ describe('archive source snapshots and durable directory publication', () => {
     const direct = path.join(pkg, 'node_modules/.omnitron/1');
     await fs.mkdir(stable, { recursive: true });
     await fs.mkdir(direct);
-    await fs.writeFile(path.join(stable, 'large.bin'), randomBytes(2 * FILE_LIMITS.archiveChunk + 25_000));
+    await fs.writeFile(path.join(stable, 'large.bin'), randomBytes(6 * FILE_LIMITS.archiveChunk + 25_000));
     const owner = { userId: actor, roles: ['admin'], permissions: [], metadata: { sessionId: 'session' } };
     let sent = 0, lost = false, attempts = 0;
+    const copied: number[] = [];
     const service = new FilesRpcService(source, async (_node, identity, request) => {
       if (request.op === 'writeChunk') sent += Buffer.byteLength(request.data, 'base64');
       if (request.op === 'reuseArchiveChunk') {
@@ -460,6 +461,7 @@ describe('archive source snapshots and durable directory publication', () => {
         await expect(target.invoke('other', request)).rejects.toThrow('does not belong');
       }
       const receipt = await target.invoke(identity, request);
+      if (request.op === 'reuseArchiveChunk' && receipt) copied.push(request.length);
       if (request.op === 'reuseArchiveChunk' && receipt && !lost) {
         lost = true;
         throw new Error('reply lost after local copy');
@@ -496,11 +498,13 @@ describe('archive source snapshots and durable directory publication', () => {
       expect(attempts).toBe(0);
       const second = await publish('a-longer-second-name');
       expect(lost).toBe(true);
-      expect(second.reusedBytes).toBe(2 * FILE_LIMITS.archiveChunk);
+      expect(second.reusedBytes).toBe(6 * FILE_LIMITS.archiveChunk);
+      // The first durable reply was lost. Its bytes were accepted exactly once.
+      expect(copied).toEqual([4 * FILE_LIMITS.archiveChunk, FILE_LIMITS.archiveChunk, FILE_LIMITS.archiveChunk]);
       expect(sent).toBeLessThan(100_000);
       await fs.writeFile(path.join(targetRoot, 'a-longer-second-name/app.tar.gz'), 'stale');
       const third = await publish('third');
-      expect(attempts).toBe(1);
+      expect(attempts).toBe(2); // A missed range still allows a shorter matching prefix.
       expect(sent).toBe(third.totalBytes);
     } finally {
       await service.dispose();

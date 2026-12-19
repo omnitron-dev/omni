@@ -30,6 +30,29 @@ const MAX_BYTES = 100 * 1024 ** 3;
 const stamp = (stat: BigIntStats) => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 
+/** Hash the sealed TAR as it passes the version check, including across short reads.
+ * Keep at most 16 KiB of hex digests even for a 100 GiB transfer. */
+function rangeIndexer() {
+  const bytes = FILE_LIMITS.archiveReuse;
+  let remaining = 256;
+  let current: ReturnType<typeof createHash> | undefined;
+  return (member: FileArchiveMember, block: Buffer, position: number) => {
+    const end = member.offset + Math.floor(member.size / bytes) * bytes;
+    for (let at = Math.max(position, member.offset); remaining && at < end && at < position + block.length;) {
+      const left = bytes - (at - member.offset) % bytes;
+      const length = Math.min(left, position + block.length - at);
+      current ??= createHash('sha256');
+      current.update(block.subarray(at - position, at - position + length));
+      if (length === left) {
+        (member.ranges ??= { bytes, sha256: [] }).sha256.push(current.digest('hex'));
+        current = undefined;
+        remaining--;
+      }
+      at += length;
+    }
+  };
+}
+
 /** Durable private source snapshots. Public paths are always read through FileNode's confined API. */
 export class ArchiveNode {
   private active = new Map<string, { controller: AbortController; done: Promise<void> }>();
@@ -317,6 +340,7 @@ export class ArchiveNode {
     const fd = await fs.open(payload, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let size: number, version: string, fingerprint: string;
     const members: FileArchiveMember[] = [];
+    const indexRanges = rangeIndexer();
     try {
       const before = await fd.stat({ bigint: true });
       size = Number(before.size);
@@ -330,12 +354,16 @@ export class ArchiveNode {
         if (!read.bytesRead) throw new Error('Archive ended unexpectedly');
         const block = bytes.subarray(0, read.bytesRead);
         hash.update(block);
+        const previous = members.at(-1);
+        if (previous) indexRanges(previous, block, offset);
         const candidate = heads[0];
         if (candidate) {
-          const end = members.length ? members.at(-1)!.offset + members.at(-1)!.size : 0;
+          const end = previous ? previous.offset + previous.size : 0;
           const index = block.indexOf(candidate.head, Math.max(0, end - offset));
           if (index >= 0 && (offset + index) % 512 === 0 && offset + index + candidate.size <= size) {
-            members.push({ entry: candidate.entry, offset: offset + index, size: candidate.size });
+            const member = { entry: candidate.entry, offset: offset + index, size: candidate.size };
+            members.push(member);
+            indexRanges(member, block, offset);
             heads.shift();
           }
         }

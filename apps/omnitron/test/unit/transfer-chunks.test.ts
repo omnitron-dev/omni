@@ -37,6 +37,51 @@ function setup() {
 }
 
 describe('durable mesh archive transfer', () => {
+  it('requires explicit range support and keeps the matching prefix on a large digest miss', async () => {
+    const frame = FILE_LIMITS.archiveChunk, size = FILE_LIMITS.archiveReuse;
+    const data = Buffer.alloc(frame, 5);
+    const chunk = { data: data.toString('base64'), sha256: createHash('sha256').update(data).digest('hex') };
+    for (const enabled of [false, true]) {
+      const { transfer, writes, progress } = setup();
+      transfer.size = size;
+      const attempts: number[] = [];
+      const reads: number[] = [];
+      transfer.read = async (offset, maximum) => {
+        expect(maximum).toBe(frame);
+        reads.push(offset);
+        return { ...chunk, offset, eof: offset + frame === size };
+      };
+      transfer.reuse = {
+        members: [{ entry: 0, offset: 0, size, ranges: { bytes: size, sha256: ['a'.repeat(64)] } }],
+        copy: async ({ offset }, _member, length) => {
+          attempts.push(length);
+          return length === size ? null : { ...receipt(offset + length), size };
+        },
+      };
+      await transferChunks({ ...admission, size, archiveReuse: true, archiveChunkBytes: frame,
+        ...(enabled && { archiveReuseBytes: size }) }, transfer);
+      expect(attempts).toEqual([...(enabled ? [size] : []), frame, frame, frame, frame]);
+      expect(reads).toEqual([0, frame, frame * 2, frame * 3]);
+      expect(progress).toEqual([0, frame, frame * 2, frame * 3, size]);
+      expect(writes).toEqual([]);
+    }
+  });
+
+  it('refuses an intermediate journal position after a lost range reply without a second copy', async () => {
+    const { transfer, writes, progress } = setup();
+    const size = FILE_LIMITS.archiveReuse;
+    transfer.size = size;
+    const copy = vi.fn(async () => { throw new Error('lost range acknowledgement'); });
+    transfer.reuse = { members: [{ entry: 0, offset: 0, size, ranges: { bytes: size, sha256: ['a'.repeat(64)] } }], copy };
+    transfer.read = async () => { throw new Error('unexpected source read'); };
+    transfer.status = async () => ({ ...receipt(FILE_LIMITS.archiveChunk), size });
+    await expect(transferChunks({ ...admission, size, archiveReuse: true, archiveReuseBytes: size }, transfer))
+      .rejects.toThrow('lost range acknowledgement');
+    expect(copy).toHaveBeenCalledOnce();
+    expect(writes).toEqual([]);
+    expect(progress).toEqual([0]);
+  });
+
   it('does not infer receiver support from a local hint or offer remote source data for reuse', async () => {
     for (const localArchive of [true, false]) {
       const { transfer, writes } = setup();

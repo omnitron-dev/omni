@@ -23,6 +23,8 @@ export const FILE_LIMITS = {
   chunk: 256 * 1024,
   // Only admitted, immutable archives on the mesh. Base64 stays below 3 MiB per RPC.
   archiveChunk: 2 * 1024 * 1024,
+  // A digest-only request never sends the member bytes over the mesh.
+  archiveReuse: 8 * 1024 * 1024,
   text: 1024 * 1024,
   entries: 10_000,
   page: 200,
@@ -361,7 +363,10 @@ export class FileNode {
       }
       case 'reuseArchiveChunk': {
         const u = this.upload(actor, request.id);
-        return this.locked(u.rootId, () => this.reuseArchiveChunk(actor, request));
+        const copy = () => this.reuseArchiveChunk(actor, request);
+        // At most one extended buffer per node, including duplicate reconciliation.
+        return this.locked(u.rootId, () => request.length > FILE_LIMITS.archiveChunk
+          ? this.locked('archive:reuse:range', copy) : copy());
       }
       case 'writeChunk': {
         const u = this.upload(actor, request.id);
@@ -717,7 +722,7 @@ export class FileNode {
     return {
       ...this.viewUpload(this.upload(actor, r.id)),
       archiveChunkBytes: FILE_LIMITS.archiveChunk,
-      ...(r.format === 'tar' && { archiveReuse: true }),
+      ...(r.format === 'tar' && { archiveReuse: true, archiveReuseBytes: FILE_LIMITS.archiveReuse }),
     };
   }
   private async startArchiveCommit(actor: string, id: string): Promise<FileUpload> {
@@ -779,7 +784,7 @@ export class FileNode {
   }
   private async reuseArchiveChunk(actor: string, r: Extract<FileNodeRequest, { op: 'reuseArchiveChunk' }>) {
     const u = this.upload(actor, r.id);
-    const length = integer(r.length, FILE_LIMITS.archiveChunk);
+    const length = integer(r.length, FILE_LIMITS.archiveReuse);
     const start = integer(r.sourceOffset, FILE_LIMITS.fileBytes);
     const member = u.archive?.manifest.entries[integer(r.entry, FILE_LIMITS.entries)];
     if (u.state !== 'receiving' || u.archive?.format !== 'tar' || !length || !member || member.kind !== 'file' ||

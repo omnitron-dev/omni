@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { getExecutionSignal } from '@xec-sh/core';
+import { releaseCommand } from '@xec-sh/ops/release';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { verifiedSdkArchives } from './build.js';
+import { gitFor } from './stack.js';
+
+const yaml = createRequire(new URL('../../apps/omnitron/package.json', import.meta.url))('yaml');
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const inventory = 'vendor/framework-manifest.json';
+const workspace = 'pnpm-workspace.yaml';
+const lock = 'pnpm-lock.yaml';
+
+function index(entries) {
+  assert.ok(Array.isArray(entries) && entries.length, 'Missing SDK package list');
+  const packages = new Map();
+  for (const row of entries) {
+    assert.match(row.name, /^@omnitron-dev\/[a-z0-9-]+$/);
+    assert.match(row.version, /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/);
+    assert.match(row.sha256, /^[0-9a-f]{64}$/);
+    assert.equal(row.filename, row.name.slice(1).replace('/', '-') + '-' + row.version + '-' + row.sha256.slice(0, 12) + '.tgz');
+    assert.ok(!packages.has(row.name), 'Duplicate SDK dependency');
+    packages.set(row.name, row);
+  }
+  return packages;
+}
+
+/** Preserve the consumer's package set. An SDK adding a mandatory peer
+ * needs an explicit dependency decision, never a registry fallback. */
+export function selectPackages(current, next) {
+  const source = index(next);
+  const chosen = index(current);
+  return [...chosen.keys()].map(name => {
+    const entry = source.get(name);
+    assert.ok(entry, 'Missing SDK dependency ' + name);
+    for (const group of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+      for (const dependency of Object.keys(entry[group] ?? {})) {
+        if (dependency.startsWith('@omnitron-dev/')) assert.ok(chosen.has(dependency), 'New SDK dependency ' + dependency);
+      }
+    }
+    return entry;
+  });
+}
+
+async function regular(root, file) {
+  const target = path.join(root, file);
+  assert.ok((await fs.lstat(target)).isFile() && await fs.realpath(target) === target, 'Invalid SDK input ' + file);
+  return fs.readFile(target);
+}
+
+// Prepare and validate all outputs first. Never replace a local edit. The
+// original bytes remain available until the final file is committed.
+async function publish(root, changes) {
+  const done = [];
+  const replace = async (file, bytes, expected) => {
+    const destination = path.join(root, file);
+    if (!expected) return fs.writeFile(destination, bytes, { flag: 'wx', mode: 0o644 });
+    const temporary = destination + '.' + randomUUID();
+    try {
+      if (bytes) await fs.writeFile(temporary, bytes, { flag: 'wx', mode: (await fs.stat(destination)).mode & 0o777 });
+      assert.deepEqual(hash(await regular(root, file)), hash(expected), 'Consumer changed during SDK update: ' + file);
+      if (bytes) await fs.rename(temporary, destination);
+      else await fs.unlink(destination);
+    } finally { await fs.rm(temporary, { force: true }); }
+  };
+  try {
+    for (const change of changes) {
+      getExecutionSignal()?.throwIfAborted();
+      await replace(...change);
+      done.push(change);
+    }
+  } catch (cause) {
+    const failures = [];
+    for (const [file, next, prior] of done.reverse()) {
+      try { await replace(file, prior, next); } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new AggregateError([cause, ...failures], 'Inspect concurrent edits during SDK restoration');
+    throw cause;
+  }
+}
+
+export async function adoptSdk({ project, qualification, scratch, revision, manifest, dryRun, offline }) {
+  assert.match(revision, /^[a-f0-9]{40}$/);
+  assert.match(manifest, /^[a-f0-9]{64}$/);
+  const root = await fs.realpath(project), input = await fs.realpath(qualification);
+  const git = gitFor({ repository: root });
+  assert.equal(await git('rev-parse', '--show-toplevel'), root);
+  const base = await git('rev-parse', '--verify', 'HEAD');
+  const clean = async () => {
+    assert.equal(await git('status', '--porcelain'), '', 'Consumer working tree must be clean');
+    assert.equal(await git('rev-parse', 'HEAD'), base, 'Consumer revision changed');
+  };
+  await clean();
+  const proof = JSON.parse(await regular(input, 'QUALIFICATION.json'));
+  assert.equal(proof.revision, revision);
+  assert.equal(proof.independentBuilds, 2);
+  assert.equal(proof.sdk.manifestSha256, manifest);
+  const incoming = await regular(input, 'sdk/framework-manifest.json');
+  assert.equal(hash(incoming), manifest);
+  const records = JSON.parse(incoming);
+  index(records);
+  await verifiedSdkArchives(input, revision, proof.sdk);
+  const sums = records.map(entry => Buffer.from(entry.integrity.slice(7), 'base64').toString('hex') +
+    '  ' + entry.filename + '\n').join('');
+  assert.equal((await regular(input, 'sdk/SHA512SUMS')).toString(), sums, 'SDK checksum list differs');
+  const original = await regular(root, inventory);
+  const current = JSON.parse(original);
+  const selected = selectPackages(current, records);
+  const directory = await fs.realpath(scratch);
+  assert.ok(directory !== root && !directory.startsWith(root + path.sep), 'Use scratch outside the consumer');
+  const temp = await fs.mkdtemp(path.join(directory, 'adopt-sdk-'));
+  try {
+    const changes = [], removed = [];
+    const write = async (file, bytes) => {
+      const dest = path.join(temp, file);
+      await fs.mkdir(path.dirname(dest), { recursive: true });
+      await fs.writeFile(dest, bytes, { flag: 'wx' });
+    };
+    for (const [i, entry] of selected.entries()) {
+      const before = current[i], file = 'vendor/' + entry.filename;
+      const prior = await regular(root, 'vendor/' + before.filename);
+      assert.equal(hash(prior), before.sha256);
+      const content = await regular(input, 'sdk/' + entry.filename);
+      assert.equal(hash(content), entry.sha256);
+      await write(file, content);
+      if (before.filename !== entry.filename) {
+        changes.push([file, content]);
+        removed.push(['vendor/' + before.filename, undefined, prior]);
+      }
+    }
+    const pinned = Buffer.from(JSON.stringify(selected, null, 2) + '\n');
+    if (!pinned.equals(original)) changes.push([inventory, pinned, original]);
+    const files = (await git('ls-files', '-z', '--', 'package.json', '*/package.json', workspace, lock, 'patches/')).split('\0').filter(Boolean);
+    assert.ok(files.includes(lock) && files.includes(workspace) && files.includes('package.json'));
+    for (const file of files) {
+      const initial = await regular(root, file);
+      let content = initial;
+      if (file === workspace || path.basename(file) === 'package.json') {
+        let text = initial.toString();
+        for (const [i, entry] of selected.entries()) text = text.replaceAll('vendor/' + current[i].filename, 'vendor/' + entry.filename);
+        if (file === workspace) {
+          const { overrides } = yaml.parse(text);
+          for (const entry of selected) assert.equal(overrides[entry.name], 'file:vendor/' + entry.filename);
+        } else JSON.parse(text);
+        content = Buffer.from(text);
+        if (!content.equals(initial)) changes.push([file, content, initial]);
+      }
+      await write(file, content);
+    }
+    // Use pnpm's own resolver with the distribution inputs only. No linked
+    // development profile, workspace scripts, app builds or node_modules.
+    const initial = await regular(root, lock);
+    await releaseCommand(temp, 'pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile',
+      '--no-frozen-lockfile', ...(offline ? ['--offline'] : [])], { signal: getExecutionSignal(), timeoutMs: 240000 });
+    const resolved = await regular(temp, lock);
+    const documents = yaml.parseAllDocuments(resolved.toString());
+    assert.ok(documents.every(document => !document.errors.length), 'Invalid generated pnpm lock');
+    const packages = documents.at(-1)?.toJS().packages;
+    for (const entry of selected) {
+      const file = 'file:vendor/' + entry.filename;
+      const record = packages?.[entry.name + '@' + file];
+      assert.ok(record?.version === entry.version && record.resolution?.tarball === file &&
+        record.resolution.integrity === entry.integrity, 'Missing SDK lock integrity: ' + entry.name);
+    }
+    for (const [file] of removed) assert.ok(!resolved.includes(file), 'Superseded SDK archive remains in the lock');
+    if (!resolved.equals(initial)) changes.push([lock, resolved, initial]);
+    changes.push(...removed);
+    const result = { base, revision, manifest, packages: selected.length, lock: hash(resolved),
+      files: changes.map(([file]) => file), applied: !dryRun };
+    if (dryRun) { await clean(); return result; }
+    const guard = path.join(await git('rev-parse', '--absolute-git-dir'), 'sdk-publication');
+    await fs.mkdir(guard, { mode: 0o700, recursive: true });
+    assert.equal(await fs.realpath(guard), guard);
+    await withKernelFileLock(path.join(guard, 'adopt.lock'), async () => {
+      await clean();
+      await publish(root, changes);
+    });
+    return result;
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+}

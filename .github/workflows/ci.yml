@@ -389,7 +389,7 @@ jobs:
           OMNITRON_REGISTRY_READ_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.OMNITRON_REGISTRY_READ_PASSWORD || '' }}
         run: node .github/registry.js
       - name: Verify build diagnostics and package consumer checks
-        run: node --test scripts/ci/reproducibility.test.mjs scripts/ci/release-packages.test.js
+        run: node --test scripts/ci/reproducibility.test.mjs scripts/ci/release-packages.test.js scripts/ci/adopt-sdk.test.js
       - run: pnpm check:reproducibility --out "${{ runner.temp }}/qualified" --diagnostics "${{ runner.temp }}/reproducibility-evidence"
       - name: Preserve reproducibility failure evidence
         if: failure()

@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { releaseCommand } from '@xec-sh/ops/release';
+import { adoptSdk, selectPackages } from '../../.xec/release/adopt-sdk.js';
+
+const sha = content => createHash('sha256').update(content).digest('hex');
+const revision = '2'.repeat(40);
+const name = '@omnitron-dev/common';
+const json = value => JSON.stringify(value, null, 2) + '\n';
+
+async function pack(dir, version, sourceRevision) {
+  const pkg = path.join(dir, 'package');
+  await fs.mkdir(pkg, { recursive: true });
+  await fs.writeFile(path.join(pkg, 'package.json'), json({ name, version }));
+  await releaseCommand(dir, 'tar', ['-czf', 'archive.tgz', 'package']);
+  const data = await fs.readFile(path.join(dir, 'archive.tgz'));
+  const sha256 = sha(data), filename = 'omnitron-dev-common-' + version + '-' + sha256.slice(0, 12) + '.tgz';
+  const row = { name, version, sourceRevision, sourceDirty: false, sha256, filename,
+    integrity: 'sha512-' + createHash('sha512').update(data).digest('base64') };
+  await fs.writeFile(path.join(dir, filename), data);
+  await fs.writeFile(path.join(dir, 'framework-manifest.json'), json([row]));
+  return row;
+}
+
+test('resolve an offline workspace against verified archives before publishing any pins', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'consumer-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const project = path.join(root, 'consumer'), qualification = path.join(root, 'issuer');
+  const old = await pack(path.join(project, 'vendor'), '1.0.0', '1'.repeat(40));
+  const next = await pack(path.join(qualification, 'sdk'), '1.0.1', revision);
+  const manifest = sha(json([next]));
+  const proof = { revision, independentBuilds: 2, sdk: { packages: 1, manifestSha256: manifest } };
+  await fs.writeFile(path.join(qualification, 'QUALIFICATION.json'), json(proof));
+  await fs.writeFile(path.join(qualification, 'sdk/SHA512SUMS'),
+    Buffer.from(next.integrity.slice(7), 'base64').toString('hex') + '  ' + next.filename + '\n');
+  const git = (...args) => releaseCommand(project, 'git', args);
+  const workspace = 'packages:\n  - apps/*\noverrides:\n  "' + name + '": file:vendor/' + old.filename + '\n';
+  await fs.writeFile(path.join(project, 'pnpm-workspace.yaml'), workspace);
+  const { packageManager } = JSON.parse(await fs.readFile(new URL('../../package.json', import.meta.url)));
+  await fs.writeFile(path.join(project, 'package.json'), json({ name: 'sample', private: true, packageManager }));
+  const fragment = path.join(project, 'apps/api/package.json');
+  await fs.mkdir(path.dirname(fragment), { recursive: true });
+  await fs.writeFile(fragment, json({ name: 'api', private: true, dependencies: { [name]: 'file:../../vendor/' + old.filename } }));
+  await releaseCommand(project, 'pnpm', ['install', '--offline', '--ignore-scripts', '--lockfile-only']);
+  await git('init', '--quiet');
+  await git('add', '.');
+  await git('-c', 'user.name=Unit', '-c', 'user.email=unit@example.invalid', 'commit', '-qm', 'fixture');
+  const options = { scratch: root, qualification, project, revision, manifest, offline: true };
+  assert.throws(() => selectPackages([old], [{ ...next, dependencies: { '@omnitron-dev/missing': '*' } }]), /New SDK/);
+  await assert.rejects(adoptSdk({ ...options, manifest: '0'.repeat(64) }));
+  const archive = path.join(qualification, 'sdk', next.filename);
+  const bytes = await fs.readFile(archive);
+  await fs.appendFile(archive, '.');
+  await assert.rejects(adoptSdk(options), /SDK archive changed/);
+  await fs.writeFile(archive, bytes);
+  const preview = await adoptSdk({ ...options, dryRun: true });
+  assert.equal(await git('status', '--porcelain'), '');
+  await fs.appendFile(fragment, ' ');
+  await assert.rejects(adoptSdk(options), /must be clean/);
+  assert.ok((await fs.readFile(fragment, 'utf8')).endsWith(' '));
+  await git('restore', 'apps/api/package.json');
+  const result = await adoptSdk(options);
+  assert.deepEqual(result, { ...preview, applied: true });
+  assert.ok(result.files.includes('pnpm-lock.yaml'));
+  assert.equal(JSON.parse(await fs.readFile(fragment)).dependencies[name], 'file:../../vendor/' + next.filename);
+  await assert.rejects(fs.stat(path.join(project, 'vendor', old.filename)), { code: 'ENOENT' });
+  assert.ok(bytes.equals(await fs.readFile(path.join(project, 'vendor', next.filename))));
+  await releaseCommand(project, 'pnpm', ['install', '--offline', '--frozen-lockfile', '--ignore-scripts']);
+});

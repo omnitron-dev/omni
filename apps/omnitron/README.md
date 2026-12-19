@@ -409,6 +409,15 @@ Run **Prepare vendored SDK** with the package version and full Git commit. By de
 
 Both modes independently build two clean checkouts and compare every packed public workspace byte for byte. The artifact includes the source selection in `QUALIFICATION.json`, the package inventory in `sdk/framework-manifest.json`, and the archive checksums in `sdk/SHA512SUMS`. Run `sha512sum -c SHA512SUMS` inside `sdk/` before committing the required archives to your project. Pass the same full commit to `omnitron release build --omni-commit`.
 
+To refresh an existing vendored pnpm workspace, run the following from the Omnitron checkout. Take the inventory SHA-256 and revision from the successful producer job.
+
+```sh
+pnpm exec xec adopt-sdk --project "$CONSUMER" --qualification "$ARTIFACT" \
+  --revision "$COMMIT" --manifest "$MANIFEST_SHA256" --scratch "$BUILD_DIRECTORY" --dry-run
+```
+
+The command verifies the two-build receipt, archive checksums and package set. It resolves the distribution lock in a separate scratch directory. Omit `--dry-run` to write the archives, manifest, workspace overrides, package references and lock to a clean checkout. Review and commit those inputs together. Running applications and local SDK links remain untouched.
+
 For a vendored release, commit the `.tgz` files and the pnpm lockfile that resolves every framework package to its project-relative `file:` archive. Supply the full upstream commit when building on the target platform.
 
 ```sh

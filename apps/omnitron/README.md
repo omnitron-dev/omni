@@ -420,6 +420,8 @@ The command verifies the two-build receipt, archive checksums and package set. I
 
 On a managed controller, use `--managed-registry` for both the preview and the update when pnpm needs private metadata. Only the isolated lockfile resolver receives a temporary read-only registry session. It runs with scripts and pnpm hooks disabled. Use `--offline` separately when the local cache is complete.
 
+After that session closes, Xec checks the distribution lock offline. If the repository tracks a root pnpm hook, its bytes must match the checksum in the committed lock. pnpm runs that hook in the scratch workspace without the development profile. The dependency graph must match the isolated resolution and a frozen install must leave the lock unchanged. Qualify changes to a hook separately before adopting an SDK.
+
 For a vendored release, commit the `.tgz` files and the pnpm lockfile that resolves every framework package to its project-relative `file:` archive. Supply the full upstream commit when building on the target platform.
 
 ```sh

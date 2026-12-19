@@ -15,6 +15,39 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const inventory = 'vendor/framework-manifest.json';
 const workspace = 'pnpm-workspace.yaml';
 const lock = 'pnpm-lock.yaml';
+const hooks = ['.pnpmfile.mjs', '.pnpmfile.cjs', '.pnpmfile.js'];
+
+function lockDocuments(bytes) {
+  const documents = yaml.parseAllDocuments(bytes.toString());
+  assert.ok(documents.length && documents.every(document => !document.errors.length), 'Invalid pnpm lock');
+  return documents.map(document => document.toJS());
+}
+
+// A registry reader must never share a process with consumer hooks. Only
+// restore a hook pinned by the previous distribution lock, after that reader
+// has closed. pnpm itself records the checksum and validates the frozen lock.
+async function verifyDistributionLock(root, directory, files, initial) {
+  const tracked = hooks.filter(file => files.includes(file));
+  const checksum = lockDocuments(initial).at(-1).pnpmfileChecksum;
+  assert.equal(tracked.length, checksum === undefined ? 0 : 1, 'Expected a single pinned distribution hook or none');
+  const install = mode => releaseCommand(directory, 'pnpm', ['install', '--lockfile-only', '--ignore-scripts',
+    '--offline', mode], { signal: getExecutionSignal(), timeoutMs: 240000 });
+  if (tracked.length) {
+    const file = tracked[0];
+    const content = await regular(root, file);
+    assert.equal('sha256-' + createHash('sha256').update(content).digest('base64'), checksum,
+      'Distribution hook differs from the committed lock');
+    const expected = lockDocuments(await regular(directory, lock));
+    expected.at(-1).pnpmfileChecksum = checksum;
+    await fs.writeFile(path.join(directory, file), content, { flag: 'wx' });
+    await install('--no-frozen-lockfile');
+    assert.deepEqual(lockDocuments(await regular(directory, lock)), expected, 'Distribution hook changed the resolved dependencies');
+  }
+  const resolved = await regular(directory, lock);
+  await install('--frozen-lockfile');
+  assert.equal(hash(await regular(directory, lock)), hash(resolved), 'Frozen install modified the lock');
+  return resolved;
+}
 
 function index(entries) {
   assert.ok(Array.isArray(entries) && entries.length, 'Missing SDK package list');
@@ -148,9 +181,10 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
     }
     const pinned = Buffer.from(JSON.stringify(selected, null, 2) + '\n');
     if (!pinned.equals(original)) changes.push([inventory, pinned, original]);
-    const files = (await git('ls-files', '-z', '--', 'package.json', '*/package.json', workspace, lock, 'patches/')).split('\0').filter(Boolean);
+    const files = (await git('ls-files', '-z', '--', 'package.json', '*/package.json', workspace, lock, 'patches/', ...hooks)).split('\0').filter(Boolean);
     assert.ok(files.includes(lock) && files.includes(workspace) && files.includes('package.json'));
     for (const file of files) {
+      if (hooks.includes(file)) continue;
       const initial = await regular(root, file);
       let content = initial;
       if (file === workspace || path.basename(file) === 'package.json') {
@@ -169,10 +203,8 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
     // development profile, workspace scripts, app builds or node_modules.
     const initial = await regular(root, lock);
     await resolveSdkLock(temp, { offline, managedRegistry });
-    const resolved = await regular(temp, lock);
-    const documents = yaml.parseAllDocuments(resolved.toString());
-    assert.ok(documents.every(document => !document.errors.length), 'Invalid generated pnpm lock');
-    const packages = documents.at(-1)?.toJS().packages;
+    const resolved = await verifyDistributionLock(root, temp, files, initial);
+    const packages = lockDocuments(resolved).at(-1)?.packages;
     for (const entry of selected) {
       const file = 'file:vendor/' + entry.filename;
       const record = packages?.[entry.name + '@' + file];

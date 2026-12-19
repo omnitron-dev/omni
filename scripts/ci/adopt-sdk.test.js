@@ -56,7 +56,8 @@ async function pack(dir, version, sourceRevision) {
   return row;
 }
 
-test('resolve an offline workspace against verified archives before publishing any pins', async t => {
+for (const withHook of [false, true]) test('resolve verified archives ' +
+  (withHook ? 'with a committed distribution hook' : 'without a pnpm hook'), async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'consumer-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const project = path.join(root, 'consumer'), qualification = path.join(root, 'issuer');
@@ -72,6 +73,8 @@ test('resolve an offline workspace against verified archives before publishing a
   await fs.writeFile(path.join(project, 'pnpm-workspace.yaml'), workspace);
   const { packageManager } = JSON.parse(await fs.readFile(new URL('../../package.json', import.meta.url)));
   await fs.writeFile(path.join(project, 'package.json'), json({ name: 'sample', private: true, packageManager }));
+  const hook = path.join(project, '.pnpmfile.mjs');
+  if (withHook) await fs.writeFile(hook, 'export const hooks = { updateConfig(config) { return config } };\n');
   const fragment = path.join(project, 'apps/api/package.json');
   await fs.mkdir(path.dirname(fragment), { recursive: true });
   await fs.writeFile(fragment, json({ name: 'api', private: true, dependencies: { [name]: 'file:../../vendor/' + old.filename } }));
@@ -106,5 +109,20 @@ test('resolve an offline workspace against verified archives before publishing a
   assert.equal(JSON.parse(await fs.readFile(fragment)).dependencies[name], 'file:../../vendor/' + next.filename);
   await assert.rejects(fs.stat(path.join(project, 'vendor', old.filename)), { code: 'ENOENT' });
   assert.ok(bytes.equals(await fs.readFile(path.join(project, 'vendor', next.filename))));
+  const published = await fs.readFile(path.join(project, 'pnpm-lock.yaml'), 'utf8');
+  if (withHook) {
+    const fingerprint = createHash('sha256').update(await fs.readFile(hook)).digest('base64');
+    assert.ok(published.includes('pnpmfileChecksum: sha256-' + fingerprint));
+  } else assert.doesNotMatch(published, /pnpmfileChecksum/);
+  if (withHook) {
+    const originalHook = await fs.readFile(hook);
+    await fs.writeFile(hook, 'throw Error("unverified hook ran");\n');
+    await git('add', '.');
+    await git('-c', 'user.name=Unit', '-c', 'user.email=unit@example.invalid', 'commit', '-qm', 'changed hook');
+    await assert.rejects(adoptSdk(options), /Distribution hook differs from the committed lock/);
+    assert.equal(await git('status', '--porcelain'), '');
+    await fs.writeFile(hook, originalHook);
+  }
   await releaseCommand(project, 'pnpm', ['install', '--offline', '--frozen-lockfile', '--ignore-scripts']);
+  assert.equal(await fs.readFile(path.join(project, 'pnpm-lock.yaml'), 'utf8'), published);
 });

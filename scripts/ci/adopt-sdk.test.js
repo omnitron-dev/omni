@@ -45,7 +45,14 @@ test('resolve an offline workspace against verified archives before publishing a
   const fragment = path.join(project, 'apps/api/package.json');
   await fs.mkdir(path.dirname(fragment), { recursive: true });
   await fs.writeFile(fragment, json({ name: 'api', private: true, dependencies: { [name]: 'file:../../vendor/' + old.filename } }));
-  await releaseCommand(project, 'pnpm', ['install', '--offline', '--ignore-scripts', '--lockfile-only']);
+  // pnpm 12 resolves its own distribution before it resolves file: packages.
+  // Carry only the reviewed manager document into this empty offline consumer.
+  const lock = await fs.readFile(new URL('../../pnpm-lock.yaml', import.meta.url), 'utf8');
+  const [manager, dependencies] = lock.replaceAll('\r\n', '\n').split('\n---\n');
+  assert.ok(dependencies && manager.includes('packageManagerDependencies:'));
+  await fs.writeFile(path.join(project, 'pnpm-lock.yaml'), manager + "\n---\nlockfileVersion: '9.0'\n");
+  await releaseCommand(project, 'pnpm', ['install', '--offline', '--ignore-scripts', '--lockfile-only', '--no-frozen-lockfile'],
+    { env: { XDG_CACHE_HOME: path.join(root, 'empty-cache') } });
   await git('init', '--quiet');
   await git('add', '.');
   await git('-c', 'user.name=Unit', '-c', 'user.email=unit@example.invalid', 'commit', '-qm', 'fixture');

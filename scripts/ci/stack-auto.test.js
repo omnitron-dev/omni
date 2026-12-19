@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
-import { updateBranch } from '../../.xec/release/stack-auto.js';
+import { updateBranch, waitForAutomationInputs } from '../../.xec/release/stack-auto.js';
 import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
-import { bindIssuer, buildRun, capacitySuccessor, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
+import { bindIssuer, buildRun, capacitySuccessor, issuerTemplate, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const sdk = 'c'.repeat(40);
@@ -370,6 +370,26 @@ test('issuer snapshot really transports only the branch update and never pushes 
   assert.equal((await readFile(join(input, second.commit + '.bundle'), 'utf8')).includes('-' + first.commit), true);
   assert.deepEqual(await snapshot(policy.profile, builder, second.commit), pin);
   await assert.rejects(snapshot(policy.profile, { ...builder, base: second.commit }, second.commit), /mounted/);
+});
+
+test('watch waits for a missing volume and rechecks pinned input before opening the controller', async t => {
+  const { policy } = await fixture(t);
+  const builder = { template: join(policy.directory, 'mounted.json'), sha256: hash('approved') };
+  const read = () => issuerTemplate(builder);
+  const events = [], delays = [];
+  const restored = await waitForAutomationInputs(read, event => events.push(event), undefined, async ms => {
+    delays.push(ms);
+    if (delays.length === 6) await writeFile(builder.template, 'approved');
+  });
+  assert.equal(restored, 'approved');
+  assert.deepEqual(delays, [2000, 4000, 8000, 16000, 30000, 30000]);
+  assert.deepEqual(events, [{ phase: 'waiting-for-inputs', code: 'ENOENT' }, { phase: 'inputs-restored' }]);
+  await rm(builder.template);
+  await assert.rejects(waitForAutomationInputs(read, noop, undefined, () => writeFile(builder.template, 'changed')),
+    /approved issuer template changed/);
+  const abort = new AbortController();
+  const disconnected = () => { throw Object.assign(Error('unmounted'), { code: 'ENXIO' }); };
+  await assert.rejects(waitForAutomationInputs(disconnected, () => abort.abort(), abort.signal), { name: 'AbortError' });
 });
 
 test('a pinned Linux publisher is staged once, independent of the application SDK', async t => {

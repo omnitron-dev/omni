@@ -25,7 +25,7 @@ const privateFile = async file => {
 
 export async function loadAutomation(file) {
   await privateFile(file);
-  const policy = await read(file);
+  const policy = JSON.parse(await readFile(file, 'utf8'));
   const profile = stackProfile(policy.profile);
   const { builder, directory, destination } = policy;
   if (policy.schema !== 1 || !isAbsolute(directory) || await realpath(directory) !== directory ||
@@ -40,6 +40,28 @@ export async function loadAutomation(file) {
   await privateFile(builder.template);
   await validateIssuer(profile, builder);
   return policy;
+}
+
+// A removable store may disappear while the watcher is idle or asleep. Retry
+// only input discovery. Never retain the previous policy or replay a mutation.
+export async function waitForAutomationInputs(readInputs, progress, signal, wait = sleep) {
+  let delay = 2000, reason;
+  for (;;) {
+    signal?.throwIfAborted();
+    try {
+      const policy = await readInputs();
+      signal?.throwIfAborted();
+      if (reason) progress({ phase: 'inputs-restored' });
+      return policy;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!['ENOENT', 'ENXIO', 'ENODEV', 'ESTALE', 'EIO'].includes(error.code)) throw error;
+      if (reason !== error.code) progress({ phase: 'waiting-for-inputs', code: error.code });
+      reason = error.code;
+      await wait(delay, undefined, { signal });
+      delay = Math.min(30_000, delay * 2);
+    }
+  }
 }
 
 async function tip(profile) {
@@ -238,7 +260,9 @@ export async function stackAuto(file, values) {
   const progress = event => console.error(JSON.stringify(event));
   let last, failures = 0;
   do {
-    const policy = await loadAutomation(file);
+    const policy = values.watch
+      ? await waitForAutomationInputs(() => loadAutomation(file), progress, signal)
+      : await loadAutomation(file);
     const commit = await gitFor(policy.profile)('rev-parse', '--verify', 'refs/heads/' + policy.profile.publication.branch);
     if (commit !== last) {
       const client = createDaemonClient(undefined, 60 * 60_000);

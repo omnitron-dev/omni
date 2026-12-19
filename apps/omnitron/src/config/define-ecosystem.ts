@@ -6,7 +6,7 @@ import { Errors } from '@omnitron-dev/titan/errors';
 import type { IEcosystemAppEntry, IEcosystemConfig } from './types.js';
 import { DEFAULT_ECOSYSTEM } from './defaults.js';
 import { validateReadiness } from '../health/contracts.js';
-import { assertReleaseArtifactReference } from '../release/origin.js';
+import { assertReleaseArtifactReference, validRequestOnlyEntry } from '../release/origin.js';
 
 /** Validate declarations and activation targets, without rewriting historical observations. */
 export function assertApplicationInstances(entry: IEcosystemAppEntry): void {
@@ -18,9 +18,13 @@ export function assertApplicationInstances(entry: IEcosystemAppEntry): void {
 export function defineEcosystem(config: Partial<IEcosystemConfig> & Pick<IEcosystemConfig, 'apps'>): IEcosystemConfig {
   for (const app of config.apps) {
     assertApplicationInstances(app);
+    if (app.requestOnlyEntry !== undefined &&
+        (!app.bootstrap || app.script || app.releaseFrom || app.releaseRoot ||
+          !validRequestOnlyEntry(app.requestOnlyEntry, app.releaseEntry ?? 'dist/bootstrap.js')))
+      throw Error('A request-only entry must be a separate compiled bootstrap: ' + app.name);
     if (app.releaseFrom !== undefined) {
       assertReleaseArtifactReference(app.releaseFrom);
-      if (app.bootstrap || app.script || app.releaseEntry || app.releaseRoot || (app.watch !== undefined && app.watch !== false))
+      if (app.bootstrap || app.script || app.releaseEntry || app.requestOnlyEntry || app.releaseRoot || (app.watch !== undefined && app.watch !== false))
         throw Error('An imported application cannot override its release entry, boundary or watcher: ' + app.name);
     }
     if (app.readiness !== undefined) {

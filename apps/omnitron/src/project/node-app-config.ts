@@ -41,6 +41,8 @@ export interface NodeArtifact {
 }
 
 export interface NodeConfigInput {
+  /** Both slots must come from the same recipient installation review. */
+  installedHandoff?: import('./managed-handoff.js').ManagedHandoff;
   project: string;
   /** Source stack that owns this node allocation. */
   sourceStack: string;
@@ -99,7 +101,7 @@ export interface NodeConfigInput {
  * follow a path that does not exist — or, worse, one that does and belongs to
  * something else.
  */
-const DROPPED = new Set(['watch', 'cwd', 'script', 'bootstrap', 'releaseRoot', 'releaseFrom', 'releaseEntry']);
+const DROPPED = new Set(['watch', 'cwd', 'script', 'bootstrap', 'releaseRoot', 'releaseFrom', 'releaseEntry', 'requestOnlyEntry']);
 
 /**
  * The app definitions a node should be given.
@@ -202,6 +204,7 @@ export function renderNodeAppConfig(input: NodeConfigInput): string {
         // from the master's side and this machine's own from here.
         stacks: {
           [NODE_STACK]: { type: 'local', apps: apps.map((a) => a['name'] as string),
+            ...(input.installedHandoff && { installedHandoff: input.installedHandoff }),
             infrastructureOwnership: 'controller', managedOrigin: { project: input.project, stack: input.sourceStack } },
         },
         ...(input.alertSink && { monitoring: { alertSink: input.alertSink } }),

@@ -178,6 +178,10 @@ export async function inspectReleaseArtifact(
     const nodeOptions = releaseNodeOptions(closure.nodeOptions);
     const verify = () => launch ? verifyFrozenApplication(payload, launch, target, nodeOptions) : verifyFrozenPayload(payload, closureSha256, target, nodeOptions);
     await verify();
+    if (launch && producer.artifact.requestOnlyLaunch) {
+      const { verifyRequestOnlyEntry } = await import('./request-only-launch.js');
+      await verifyRequestOnlyEntry(payload, launch, producer.artifact.requestOnlyLaunch);
+    }
     const files: InspectedReleaseFile[] = [];
     let total = 0;
     const selected = launch ? [{ path: launch.file, includeContents: requested.find(file => file.path === launch.file)?.includeContents ?? false },

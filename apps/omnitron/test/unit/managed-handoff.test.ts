@@ -1,0 +1,151 @@
+import { expect, it, vi } from 'vitest';
+import { defineEcosystem } from '../../src/config/define-ecosystem.js';
+import { OWNER_CAPABILITIES } from '../../src/daemon/execution-capabilities.js';
+import { AppHandle } from '../../src/orchestrator/app-handle.js';
+import { initialRoute, requestInstallations } from '../../src/project/initial-listener-installation.js';
+import { installationDigest, managedInstallationDigest, managedWitness, resolveManagedHandoff, type ManagedHandoff } from '../../src/project/managed-handoff.js';
+import { renderNodeAppConfig } from '../../src/project/node-app-config.js';
+import type { HandoffRequest } from '../../src/project/release-handoff.js';
+
+vi.mock(import('../../src/infrastructure/gateway-listeners.js'), async original => ({
+  ...await original(), verifySelectedSockets: vi.fn(async (_scope, _roles, _binding, _slot, confirm) => {
+    await confirm();
+  }),
+}));
+
+function fixture() {
+  const owner = 'a'.repeat(64), retained = 'b'.repeat(64);
+  const slot = (id: 'a' | 'b') => ({
+    identity: { release: 'release-' + id, prepared: (id === 'a' ? '1' : '2').repeat(64), manifestSha256: id.repeat(64) },
+    build: id.repeat(16), tree: (id === 'a' ? '3' : '4').repeat(64), apps: [{
+      name: 'api', directory: 'verified-' + id, file: 'dist/' + id + '.js', artifactSha256: '9'.repeat(64),
+      processes: [{ name: 'http', module: './api.js', instances: 1, provides: [], sideEffects: 'none' as const, tasks: [] }],
+      operations: { http: ['read.' + id] },
+    }],
+  });
+  const slots = { a: slot('a'), b: slot('b') };
+  const review: ManagedHandoff = { protocol: 1, nodeId: 'node', owner, inventory: retained, slots,
+    sockets: { container: 'f'.repeat(64), volume: 'ports', offset: 10000, ports: { api: 4200 } } };
+  const scope = { project: 'sample', stack: 'web' };
+  const pair: HandoffRequest = {
+    ...scope, nodeId: review.nodeId, source: { ...slots.a.identity }, target: { ...slots.b.identity },
+    statics: { source: slots.a.tree, target: slots.b.tree }, definition: '3'.repeat(64), route: '4'.repeat(64),
+    membership: '5'.repeat(64), retention: { owner, inventory: retained, mode: 'applications-only',
+      continuity: 'interrupted', sourcePlacement: '6'.repeat(64), infrastructure: '7'.repeat(64),
+      forward: '8'.repeat(64), rollback: '9'.repeat(64) },
+  };
+  const dir = '/opt/omnitron/artifacts/sample/api/verified-a';
+  const config = defineEcosystem({ apps: [{ name: 'api', bootstrap: dir + '/dist/a.js', cwd: dir, releaseRoot: dir,
+    env: { SAMPLE: 'local' } }] });
+  return { config, review, pair };
+}
+
+it('binds independent executable, process and operation lists in each direction without taking environment from the caller', () => {
+  const { config, pair, review } = fixture();
+  const body = renderNodeAppConfig({ project: pair.project, sourceStack: pair.stack, artifactRoot: '/opt/omnitron/artifacts',
+    artifacts: [{ app: 'api', version: 'verified-a' }], apps: config.apps, installedHandoff: review });
+  expect(body).toContain('"installedHandoff"');
+  const forward = resolveManagedHandoff(pair, review, config);
+  expect(forward.apps[0]).toMatchObject({ operations: { http: ['read.b'] }, entry: { name: 'sample/deployed-b/api',
+    env: { SAMPLE: 'local', OMNITRON_STACK: 'web' }, bootstrap: '/opt/omnitron/artifacts/sample/api/verified-b/dist/b.js' } });
+  const back = resolveManagedHandoff({ ...pair, target: pair.source, source: pair.target,
+    statics: { source: review.slots.b.tree, target: review.slots.a.tree } }, review, config);
+  expect(back.apps[0]).toMatchObject({ operations: { http: ['read.a'] }, entry: { name: 'sample/deployed/api',
+    bootstrap: '/opt/omnitron/artifacts/sample/api/verified-a/dist/a.js' } });
+  expect(config.apps[0]!.name).toBe('api');
+});
+
+it('requires the full reviewed pair even when only one slot is being opened', () => {
+  const { config, pair, review } = fixture();
+  for (const request of [{ ...pair, nodeId: 'foreign' }, { ...pair, statics: { source: 'f'.repeat(64), target: review.slots.b.tree } },
+    { ...pair, source: { ...pair.source, prepared: '0'.repeat(64) } }, { ...pair, target: { ...pair.target, release: 'other' } }])
+    expect(() => resolveManagedHandoff(request, review, config)).toThrow(/pair/);
+  for (const file of ['../app.js', '/app.js', 'dist/../../app.js', 'arbitrary.ts', 'dist\\app.js']) {
+    review.slots.a.apps[0]!.file = file;
+    expect(() => resolveManagedHandoff(pair, review, config)).toThrow(/installation/);
+  }
+  review.slots.a.apps[0]!.file = 'dist/a.js';
+  review.slots.a.apps[0]!.directory = 'verified-b';
+  expect(() => resolveManagedHandoff(pair, review, config)).toThrow(/reuse/);
+});
+
+it('only selects an independent request-only installation with a pinned former generation', () => {
+  const { config, pair: request, review: policy } = fixture();
+  const { a, b } = policy.slots;
+  policy.initial = {
+    operationId: '7416bd63-b8be-48b9-aaaf-18d99616a872', expiresAt: 1000, route: request.route,
+    source: { project: 'sample', stack: 'deployed', revision: 3, phase: 'running',
+      apps: [{ name: 'sample/deployed/api', generation: 'active' }] },
+  };
+  const generation = { slot: 'a' as const, build: a.build, manifestSha256: a.identity.manifestSha256, tree: a.tree,
+    owner: policy.owner, inventory: policy.inventory, listeners: { api: 'active' } };
+  const binding = { policy, request, generation };
+  const open = () => requestInstallations(binding, config);
+  expect(open).toThrow(/own reviewed installation/);
+  const item = b.apps[0]!;
+  item.requestOnly = { file: 'dist/requests.js', directory: 'sealed-requests', adapterSha256: 'd'.repeat(64),
+    profile: { portOffset: 10000, processes: [{ name: 'http', module: './api.js', instances: 1, provides: [], tasks: [] }] } };
+  const first = open();
+  const proof = managedInstallationDigest(b);
+  expect(installationDigest(b.identity, [{ app: 'api', directory: item.directory, requestDirectory: 'sealed-requests' }]))
+    .toBe(proof);
+  expect(installationDigest(a.identity, [{ app: 'api', directory: item.directory, requestDirectory: 'sealed-requests' }]))
+    .not.toBe(proof);
+  expect(() => managedInstallationDigest(a)).toThrow(/paired/);
+  expect(first.apps[0]!.candidate.entry).toMatchObject({ name: 'sample/requests/api',
+    bootstrap: '/opt/omnitron/artifacts/sample/api/sealed-requests/dist/requests.js' });
+  expect(first.apps[0]!.candidate.operations).toEqual(item.operations);
+  const receipt = { digest: '5'.repeat(64), plan: { project: 'sample', stack: 'requests', phase: 'running' as const,
+    revision: 7, apps: [{ name: 'sample/requests/api', generation: 'passive' }] }, listeners: [] };
+  expect(initialRoute(binding, receipt).listeners).toEqual({ api: 'passive' });
+  receipt.plan.apps[0]!.generation = 'active';
+  expect(() => initialRoute(binding, receipt)).toThrow(/membership/);
+  item.requestOnly.directory = a.apps[0]!.directory;
+  expect(managedInstallationDigest(b)).not.toBe(proof);
+  expect(open).toThrow(/own reviewed installation/);
+  item.requestOnly.directory = b.apps[0]!.directory;
+  expect(open).toThrow(/installation/);
+  item.requestOnly.directory = 'sealed-requests';
+  item.requestOnly.profile.portOffset = 1;
+  expect(open).toThrow(/own reviewed installation/);
+  item.requestOnly.profile.portOffset = 10000;
+  policy.initial.source.apps[0]!.generation = 'replaced';
+  expect(open).toThrow(/allocation/);
+});
+
+it('rejects a changed process or swapped port while observing the registered service', async () => {
+  const { config, pair, review } = fixture();
+  const resolved = resolveManagedHandoff(pair, review, config);
+  const { entry, artifactSha256 } = resolved.apps[0]!;
+  const handle = new AppHandle(entry, 'bootstrap');
+  handle.status = 'online';
+  const http = { host: '127.0.0.1', port: 14200 };
+  handle.topologyProcesses = [{ name: 'http', module: './api.js', transports: { http } }];
+  const { name, generation } = handle;
+  const plan = { project: 'sample', stack: 'deployed-b', phase: 'standby' as const, revision: 1, apps: [{ name, generation }] };
+  let pid = 23;
+  const witness = managedWitness(pair, review, {
+    cwd: '/runtime', config, admit: vi.fn(async () => {}), store: { kvGetSync: vi.fn(), kvUpdateSync: vi.fn() },
+    execution: {
+      getExecutionCapabilities: () => OWNER_CAPABILITIES, getHandle: () => handle, inspectStackExecution: async () => plan,
+      getApp: () => ({ name, generation, pid, mode: 'bootstrap', status: 'online', instances: 1, cpu: 0, memory: 0,
+        uptime: 1, port: null, critical: false, restarts: 0, processes: [{ name: 'http', pid, type: 'server', status: 'online',
+          instances: 1, declaredInstances: 1, uptime: 1, cpu: 0, memory: 0, restarts: 0 }],
+        release: { state: 'confirmed', basis: 'verified-launch', launchId: generation, observedAt: new Date().toISOString(),
+          artifactSha256, releaseId: pair.target.release, manifestSha256: pair.target.manifestSha256 } }),
+      startInstalledStandby: vi.fn(), retireInstalledPredecessor: vi.fn(),
+    },
+  });
+  const next = { id: '1'.repeat(64), generation: { ...resolved.gateway, listeners: { api: generation } } };
+  await witness(next, 'standby');
+  http.port = 14201;
+  await expect(witness(next, 'standby')).rejects.toThrow(/different application/);
+  http.port = 14200;
+  const { verifySelectedSockets } = await import('../../src/infrastructure/gateway-listeners.js');
+  vi.mocked(verifySelectedSockets).mockImplementationOnce(async (_scope, _roles, _binding, _slot, confirm) => {
+    pid++;
+    await confirm();
+  });
+  await expect(witness(next, 'standby')).rejects.toThrow(/changed/);
+  await expect(witness(next, 'return')).rejects.toThrow(/scope/);
+});

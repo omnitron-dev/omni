@@ -45,6 +45,42 @@ describe('verified application execution authority', () => {
     });
     return service;
   }
+  function dualBootstrap(file: string) {
+    const entry = { mode: 'bootstrap' as const, relativeFile: file };
+    return { ...artifact, launch: { ...launch, mode: entry.mode, file }, release: {
+      ...release, runtimeOrigin: { ...release.runtimeOrigin, entry },
+    } };
+  }
+  it('prepares two independently sealed entries without a second transfer or launch', async () => {
+    const service = splitAccountFixture(true);
+    const app = dualBootstrap('dist/bootstrap.js');
+    const listener = dualBootstrap('dist/request-only.js');
+    const install = vi.fn(async (_target, current, _project, options) => {
+      expect(options.startAfterInstall).toBe(false);
+      return { status: 'success', directory: current === listener ? 'passive' : 'normal', migrationNode: runtime.executable };
+    });
+    Object.assign(service, { deployToNode: install });
+    const input = [{ artifact: app, requestOnly: listener, nodeOptions: '' }];
+    expect(await service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn()))
+      .toEqual([{ app: 'worker', directory: 'normal', requestDirectory: 'passive' }]);
+    expect(service.underLease).toHaveBeenCalledOnce();
+    expect(install.mock.calls.map(call => call[1])).toEqual([app, listener]);
+    expect(service.signalRemoteDaemon).not.toHaveBeenCalled();
+    expect(service.scpTransfer).not.toHaveBeenCalled();
+    install.mockResolvedValue({ status: 'success', directory: 'alias', migrationNode: runtime.executable });
+    await expect(service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn())).rejects.toThrow(/separate/);
+  });
+  it('refuses an alternate origin, payload, closure or ordinary bootstrap before acquiring the lease', async () => {
+    const service = splitAccountFixture(true);
+    const app = dualBootstrap('dist/bootstrap.js');
+    const next = dualBootstrap('dist/request-only.js');
+    for (const requestOnly of [app, { ...next, size: 40 }, { ...next, release: { ...next.release, manifestSha256: 'a'.repeat(64) } },
+      { ...next, launch: { ...next.launch, closureSha256: 'a'.repeat(64) } }]) {
+      await expect(service.preparePublishedApplications(recipient, bundle, scope,
+        [{ artifact: app, requestOnly, nodeOptions: '' }], vi.fn())).rejects.toThrow(/same sealed artifact/);
+    }
+    expect(service.underLease).not.toHaveBeenCalled();
+  });
   it('seals a Files publication under lease without activating it and reopens the seal on deployment', async () => {
     const service = splitAccountFixture(true);
     const current = vi.fn();

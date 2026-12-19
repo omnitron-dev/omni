@@ -184,7 +184,7 @@ import { expandServiceDeclarations, normalizeInfraConfig } from '../infrastructu
 import { createDefaultRegistry } from '../infrastructure/presets/index.js';
 import type { LoadedRelease } from '../release/load.js';
 import { readArchiveInfrastructure } from '../release/infrastructure.js';
-import { releaseArtifactOrigins } from '../release/origin.js';
+import { releaseArtifactOrigins, requestOnlyArtifactOrigins } from '../release/origin.js';
 import type { DeclaredConfig } from '../project/declared-config.js';
 
 import type { SyncService } from './sync.service.js';
@@ -370,7 +370,8 @@ interface HandoffOperation {
 export interface ProjectServiceOptions {
   /** The local installer alone may resolve a pair of verified native launch inputs.
    * A remote project may only reference previously admitted immutable identities. */
-  readonly installedHandoff?: (scope: StackExecutionScope) => Promise<InstalledReleaseHandoff>;
+  readonly installedHandoff?: (request: HandoffRequest, ticket?: HandoffTicket) => Promise<InstalledReleaseHandoff>;
+  readonly managedHandoff?: boolean;
   /** Master-owned artifact store. Thin nodes only consume the installed release selected by their controller. */
   readonly receiveRelease?: (id: string, root: string) => Promise<void>;
   /** Slave→master replication, handed to the lazily built mesh connector. */
@@ -489,6 +490,7 @@ export class ProjectService extends EventEmitter {
   private placementConfigurations?: Map<string, IEcosystemConfig>;
   private remoteDeployments?: Map<string, { release: string; digest: string; recovery?: DeploymentRecoveryInput; infrastructure?: ReleaseTransition; result: Promise<IStackInfo> }>;
   private readonly installedHandoff?: ProjectServiceOptions['installedHandoff'];
+  private readonly requiresManagedPair: boolean;
   private handingOff = false;
 
   private assertDeploymentOwner(scope: StackExecutionScope, digest?: string): void {
@@ -536,7 +538,9 @@ export class ProjectService extends EventEmitter {
     this.syncService = options.syncService;
     this.secrets = options.secrets;
     this.receiveRelease = options.receiveRelease;
-    this.installedHandoff = options.installedHandoff;
+    this.requiresManagedPair = options.managedHandoff === true && !options.installedHandoff;
+    this.installedHandoff = options.installedHandoff ?? (options.managedHandoff
+      ? (request, ticket) => this.openManagedHandoff(request, ticket) : undefined);
     this.audit = options.audit;
     // T-7 — registry persistence routed through DaemonStateStore
     // (SQLite, transactional, co-located with daemon-state-kv,
@@ -561,7 +565,8 @@ export class ProjectService extends EventEmitter {
     this.nodeStackStop = new NodeStackStop(daemonStateStore, {
       execution: orchestrator,
       definition: async (scope, cached) => effectiveStopDefinition(scope, await this.stopDefinition(scope, cached),
-        { store: this.daemonStateStore, execution: this.orchestrator, requireRoute: !!this.installedHandoff }),
+        { store: this.daemonStateStore, execution: this.orchestrator,
+          requireRoute: !!options.installedHandoff || !!this.managedPair(scope) }),
       containers: scope => inspectStackContainers(scope),
       disableResume: (scope, keep) => {
         if (keep) this.setInfrastructurePolicy(scope.project, scope.stack, null);
@@ -753,10 +758,43 @@ export class ProjectService extends EventEmitter {
       : this.nodeStackStop.inspectStoppedRelease(scope, scope.stoppedReleaseFor, (...args) => this.orchestrator.inspectInstalledStack(...args));
   }
 
-  private assertHandoffIdle(scope: StackExecutionScope) {
+  private managedPair(scope: StackExecutionScope) {
+    const config = this.getLoadedConfig(scope.project);
+    const stack = config && this.resolveStacks(config, scope.project)['deployed'];
+    return stack && stack.type === 'local' && stack.infrastructureOwnership === 'controller' &&
+      stack.managedOrigin?.project === scope.project && stack.managedOrigin.stack === scope.stack
+      ? stack.installedHandoff : undefined;
+  }
+
+  private async openManagedHandoff(request: HandoffRequest, ticket?: HandoffTicket) {
+    const { project, stack, definition } = request;
+    const policy = this.managedPair(request);
+    const config = this.getLoadedConfig(project);
+    const registration = this.registry.get(project);
+    if (!config || !policy || !registration) throw Error('Missing recipient installation review');
+    const { managedReleaseHandoff } = await import('../project/managed-handoff.js');
+    return managedReleaseHandoff(request, ticket, policy, {
+      execution: this.orchestrator, store: this.daemonStateStore, config, cwd: process.cwd(),
+      admit: async () => {
+        this.assertHandoffIdle({ project, stack }, ticket !== undefined);
+        const owner = await this.orchestrator.getExecutionOwnerRuntime?.();
+        assertResidentApplicationRuntime(owner);
+        if (stackDefinitionFingerprint(owner) !== policy.owner)
+          throw Error('The resident execution owner differs from the installation review');
+        const binding = await this.stopDefinition({ project, stack, applications: true }, true);
+        if (binding.fingerprint !== definition || binding.runtime?.project !== project ||
+            binding.runtime.stack !== 'deployed' || this.getLoadedConfig(project) !== config ||
+            !isDeepStrictEqual(this.registry.get(project), registration) || !isDeepStrictEqual(this.managedPair(request), policy))
+          throw Error('The installed application allocation changed during handoff');
+      },
+    });
+  }
+
+  private assertHandoffIdle(scope: StackExecutionScope, executing = false) {
     stackExecutionKey(scope);
     if (this.clusterStop) throw Error('A cluster handoff requires a recipient-fenced deployment adapter');
-    if (this.ownershipFrozen || this.resumingInstalled || this.reconcilingStacks || this.nodeStackStop.busy ||
+    if (this.ownershipFrozen || this.handingOff !== executing || this.coordinatingResume || this.installedResume?.busy ||
+        this.reconcilingStacks || this.nodeStackStop.busy ||
         this.startsInFlight.size || this.stopsInFlight.size || this.rereading?.size)
       throw Error('A lifecycle operation is in progress on the handoff recipient');
     this.assertStackMutable(scope);
@@ -776,10 +814,54 @@ export class ProjectService extends EventEmitter {
     this.assertHandoffIdle(scope);
     if (!isDeepStrictEqual(binding, await this.stopDefinition({ project, stack, applications: true }, true)))
       throw Error('The installed allocation changed during inspection');
-    if (!this.installedHandoff) throw Error('The recipient has no verified installed handoff pair');
+    const policy = this.managedPair(scope);
+    if (!this.installedHandoff || (this.requiresManagedPair && !policy))
+      throw Error('The recipient has no verified installed handoff pair');
+    const destination = policy?.slots[generation.slot === 'a' ? 'b' : 'a'];
+    const installations = destination?.apps.some(app => app.requestOnly)
+      ? (await import('../project/managed-handoff.js')).managedInstallationDigest(destination) : undefined;
     return { protocol: 1 as const, ...scope, route: id, membership: inventory, definition: binding.fingerprint,
+      ...(installations && { installations }),
       runtime: plan.stack, revision: plan.revision, manifestSha256: generation.manifestSha256, owner: generation.owner,
       inventory: generation.inventory };
+  }
+
+  /** Unlike a handoff ticket, this proof cannot select a route or retire a worker.
+   * The machine owns the deadline, role, application set and both entry points. */
+  @RecoveryMutation()
+  async prepareNodeInitialListeners(input: HandoffRequest) {
+    const request = structuredClone(input);
+    const { project, stack } = request;
+    const scope = { project, stack };
+    this.assertHandoffIdle(scope);
+    const config = this.getLoadedConfig(project);
+    const policy = structuredClone(this.managedPair(scope));
+    if (!this.requiresManagedPair || !config || !policy?.initial)
+      throw Error('No verified initial listener installation is available');
+    this.handingOff = true;
+    try {
+      const { GatewayHandoff } = await import('../infrastructure/gateway-handoff.js');
+      const { prepareInitialGroup } = await import('../project/initial-listener-installation.js');
+      const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope);
+      const current = await gateway.selected();
+      const confirm = async () => {
+        this.assertHandoffIdle(scope, true);
+        const binding = await this.stopDefinition({ ...scope, applications: true }, true);
+        const observed = await this.orchestrator.inspectStackExecution({ project, stack: 'deployed' });
+        if (binding.fingerprint !== request.definition || binding.runtime?.project !== project ||
+            binding.runtime.stack !== 'deployed' || this.getLoadedConfig(project) !== config ||
+            !isDeepStrictEqual(policy, this.managedPair(scope)) || !isDeepStrictEqual(observed, policy.initial?.source) ||
+            current.id !== request.route || !isDeepStrictEqual(current, await gateway.selected()))
+          throw Error('The initial listener allocation changed during preparation');
+      };
+      await confirm();
+      const { receipt, target } = await prepareInitialGroup({ request, policy, generation: current.generation }, {
+        execution: this.orchestrator, config, store: this.daemonStateStore, cwd: process.cwd(),
+      }, confirm);
+      await confirm();
+      return { protocol: 1 as const, ...scope, operationId: policy.initial.operationId,
+        digest: receipt.digest, route: current.id, generation: target, plan: receipt.plan };
+    } finally { this.handingOff = false; }
   }
 
   async reviewNodeHandoff(request: HandoffRequest) {
@@ -789,7 +871,7 @@ export class ProjectService extends EventEmitter {
         request.definition !== current.definition || request.source?.manifestSha256 !== current.manifestSha256 ||
         request.retention?.inventory !== current.inventory || request.retention.owner !== current.owner)
       throw Error('The retained deployment differs from the live receiver');
-    const receiver = await this.installedHandoff({ project, stack });
+    const receiver = await this.installedHandoff(request);
     this.assertHandoffIdle({ project, stack });
     return receiver.review(request);
   }
@@ -805,7 +887,7 @@ export class ProjectService extends EventEmitter {
       const binding = await this.stopDefinition({ ...scope, applications: true }, true);
       if (binding.fingerprint !== execution.request.definition || binding.runtime?.project !== project ||
           binding.runtime.stack !== 'deployed') throw Error('Handoff allocation changed');
-      const receiver = await this.installedHandoff(scope);
+      const receiver = await this.installedHandoff(execution.request, execution.ticket);
       return recordInstalledSlot(this.daemonStateStore, execution, await receiver.execute(execution));
     } finally { this.handingOff = false; }
   }
@@ -3376,13 +3458,34 @@ export class ProjectService extends EventEmitter {
     assertResidentApplicationRuntime(bundle.applicationRuntime);
     assertReleaseTarget(admitted.manifest.builtWith.target, bundle.applicationRuntime.target);
     const env = await this.stackEnvFor(project, stack, opened.stackConfig, apps.map(app => app.name));
-    const applications = artifacts.map((artifact, i) => ({
-      artifact, nodeOptions: releaseOptionsForEnv({ ...placement.apps[i]!.env, ...env[artifact.app] }),
-    }));
-    await this.deployer.preparePublishedApplications(admin, bundle, { project, stack, operationId,
+    const listeners = new Map(requestOnlyArtifactOrigins(admitted.manifest, admitted.manifestSha256)
+      .map(proof => [proof.app, proof]));
+    const applications = artifacts.map((artifact, i) => {
+      const configured = placement.apps[i]!;
+      // An imported payload cannot carry its producer's listener privileges
+      // into another consumer. Its ordinary installation is still admissible.
+      const listener = configured.releaseFrom ? undefined : listeners.get(artifact.app);
+      if (listener?.artifact.requestOnlyLaunch.file !== configured.requestOnlyEntry)
+        throw Error('The declared request-only entry differs from the published application');
+      return { artifact, nodeOptions: releaseOptionsForEnv({ ...configured.env, ...env[artifact.app] }),
+        ...(listener && { requestOnly: { ...artifact, release: listener.origin, launch: listener.artifact.requestOnlyLaunch } }) };
+    });
+    const sealed = await this.deployer.preparePublishedApplications(admin, bundle, { project, stack, operationId,
       releaseId: release, manifestSha256 }, applications, checkRegistration);
     await opened.verifyTree();
     checkRegistration();
+    if (applications.some(item => item.requestOnly)) {
+      if (!sealed || sealed.length !== applications.length || !sealed.every((item, i) =>
+        item.app === applications[i]?.artifact.app && item.requestDirectory && item.requestDirectory !== item.directory))
+        throw Error('Missing installed request-only group');
+      const { installationDigest } = await import('../project/managed-handoff.js');
+      const proof = installationDigest({ release, manifestSha256, prepared: receipt.digest }, sealed);
+      checkRegistration();
+      this.daemonStateStore.kvUpdateSync<string>('release:installations:' + receipt.digest, previous => {
+        if (previous && previous !== proof) throw Error('The published installations changed under the same receipt');
+        return proof;
+      });
+    }
   }
 
   private preparationCurrent(scope: RuntimeStackScope) {
@@ -3994,6 +4097,10 @@ export class ProjectService extends EventEmitter {
           live.manifestSha256 !== selected.manifestSha256 || live.owner !== previous.admitted.ownerFingerprint ||
           (placement.handoff && placement.handoff.route !== live.route))
         throw Error('The installed owner and serving gateway did not attest the selected release');
+      if (next.opened.config.apps.some(app => app.requestOnlyEntry)) {
+        const proof = this.daemonStateStore.kvGetSync<string>('release:installations:' + next.receipt.digest, { strict: true });
+        if (!proof || proof !== live.installations) throw Error('The paired application installations were not confirmed');
+      }
     }
     const fallback = recovery ? await this.replacementSource(scope, recovery.release, selected.nodeId, baseline.fingerprint) : previous;
     const qualified = recovery ? await this.inspectRecoveryHistory(scope, placement.receipt.digest, previous, next, fallback, recovery) : undefined;
@@ -8745,5 +8852,5 @@ export const SLAVE_PROJECT_SERVICE_PROVIDER: {
     orchestrator: OrchestratorService,
     daemonStateStore: DaemonStateStore,
     secrets: SecretsService,
-  ): ProjectService => new ProjectService(loggerModule.logger, orchestrator, daemonStateStore, { secrets }),
+  ): ProjectService => new ProjectService(loggerModule.logger, orchestrator, daemonStateStore, { secrets, managedHandoff: true }),
 };

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { validProducerGates } from '../shared/release-reading.js';
-import type { ReleaseArtifact, ReleaseArtifactReference, ReleaseManifest } from './manifest.js';
+import type { ReleaseArtifact, ReleaseArtifactReference, ReleaseLaunch, ReleaseManifest } from './manifest.js';
 import { validOrigin, type ReleaseArtifactOrigin } from './installed-origin.js';
 import { assertReleaseRepositoryIdentities, isSafeRepositoryIdentity } from './repository-identity.js';
 import { isFrameworkRef } from '../shared/framework-source.js';
@@ -159,8 +159,27 @@ function validMigrationPrograms(value: unknown): boolean {
   });
 }
 
+export function validRequestOnlyEntry(file: unknown, main: unknown): file is string {
+  return typeof file === 'string' && file.length <= 4096 && /^dist\/(?:[\w-]+\/)*[\w-]+\.m?js$/.test(file) &&
+    !file.split('/').includes('node_modules') && typeof main === 'string' && file.toLowerCase() !== main.toLowerCase();
+}
+
+/** A second launch cannot introduce new bytes, an alternate closure or another launch mode. */
+export function assertRequestOnlyLaunch(artifact: Pick<ReleaseArtifact, 'app' | 'launch' | 'requestOnlyLaunch' | 'closureSha256'>): void {
+  const { launch, requestOnlyLaunch: alternate, closureSha256 } = artifact;
+  if (alternate === undefined) return;
+  const bootstrap = (value: unknown): value is ReleaseLaunch => object(value) &&
+    Object.keys(value).sort().join(',') === 'closureSha256,file,mode' &&
+    value['mode'] === 'bootstrap' && sha256(value['closureSha256']) && relative(value['file']) &&
+    !/[?#%]/.test(value['file']) && !value['file'].split('/').includes('node_modules') && /\.[cm]?js$/.test(value['file']);
+  if (!bootstrap(launch) || !bootstrap(alternate) || !validRequestOnlyEntry(alternate.file, launch.file) ||
+      alternate.closureSha256 !== launch.closureSha256 || (closureSha256 !== undefined && closureSha256 !== launch.closureSha256))
+    throw Error('Invalid request-only bootstrap or closure for ' + artifact.app);
+}
+
 /** An import is an independently portable application, not a claim inferred from a legacy tar. */
 export function assertImportableArtifact(manifest: ReleaseManifest, artifact: ReleaseArtifact): void {
+  assertRequestOnlyLaunch(artifact);
   const launch = artifact.launch, source = artifact.packageSource, target = manifest.builtWith?.target;
   if (!object(source) || !object(target) || (!object(launch) && !sha256(artifact.closureSha256)))
     throw Error('Imported application needs a recorded package source, frozen entry or payload closure, and execution target: ' + artifact.app);
@@ -178,6 +197,7 @@ function context(
   manifest: ReleaseManifest, app: string, records: ReturnType<typeof evidence>, chain: ReleaseArtifactReference[] = [],
 ): ArtifactReleaseContext {
   const artifact = oneArtifact(manifest, app);
+  assertRequestOnlyLaunch(artifact);
   if (!validMigrationPrograms(artifact.packageSource?.migrationPrograms)) throw Error('Invalid declared migration provenance for ' + app);
   if (!artifact.origin) return { manifest, artifact, chain };
   assertReleaseArtifactReference(artifact.origin);
@@ -206,29 +226,45 @@ export function artifactReleaseContexts(manifest: ReleaseManifest): ReadonlyArra
   return manifest.artifacts.map(artifact => ({ app: artifact.app, ...context(manifest, artifact.app, records) }));
 }
 
+type ResolvedSource = ArtifactReleaseContext & { readonly app: string };
+type InstalledSource = ResolvedSource & { readonly origin: ReleaseArtifactOrigin };
+
 /** One receipt mapping for local installation and remote delivery. Imported bytes
  * always retain the original producer; only the launch alias belongs to the consumer. */
-export function releaseArtifactOrigins(manifest: ReleaseManifest, manifestSha256: string):
-  ReadonlyArray<ArtifactReleaseContext & { readonly app: string; readonly origin: ReleaseArtifactOrigin }> {
+function installedOrigin(manifest: ReleaseManifest, manifestSha256: string, source: ResolvedSource, launch?: ReleaseLaunch): ReleaseArtifactOrigin {
+  const origin: ReleaseArtifactOrigin = {
+    releaseId: source.manifest.id,
+    manifestSha256: source.chain.at(-1)?.manifestSha256 ?? manifestSha256,
+    artifactSha256: source.artifact.sha256,
+    artifactBytes: source.artifact.bytes,
+    app: source.app,
+    frameworkCommit: source.manifest.omni.commit,
+    ...(launch && { runtimeOrigin: {
+      projectCommit: source.manifest.project.commit,
+      producerApp: source.artifact.app,
+      consumer: { releaseId: manifest.id, manifestSha256, app: source.app },
+      entry: { relativeFile: launch.file, mode: launch.mode },
+    } }),
+  };
+  if (!validOrigin(origin)) throw Error('Invalid installed artifact origin for ' + source.app);
+  return origin;
+}
+
+export function releaseArtifactOrigins(manifest: ReleaseManifest, manifestSha256: string): readonly InstalledSource[] {
   if (!sha256(manifestSha256)) throw Error('Invalid release manifest digest');
-  return artifactReleaseContexts(manifest).map(source => {
-    const launch = source.artifact.launch;
-    const origin: ReleaseArtifactOrigin = {
-      releaseId: source.manifest.id,
-      manifestSha256: source.chain.at(-1)?.manifestSha256 ?? manifestSha256,
-      artifactSha256: source.artifact.sha256,
-      artifactBytes: source.artifact.bytes,
-      app: source.app,
-      frameworkCommit: source.manifest.omni.commit,
-      ...(launch && { runtimeOrigin: {
-        projectCommit: source.manifest.project.commit,
-        producerApp: source.artifact.app,
-        consumer: { releaseId: manifest.id, manifestSha256, app: source.app },
-        entry: { relativeFile: launch.file, mode: launch.mode },
-      } }),
-    };
-    if (!validOrigin(origin)) throw Error('Invalid installed artifact origin for ' + source.app);
-    return { ...source, origin };
+  return artifactReleaseContexts(manifest).map(source =>
+    ({ ...source, origin: installedOrigin(manifest, manifestSha256, source, source.artifact.launch) }));
+}
+
+/** An absent request-only entry grants no alternate launch, even if a similarly named file exists. */
+export function requestOnlyArtifactOrigins(manifest: ReleaseManifest, manifestSha256: string):
+  ReadonlyArray<InstalledSource & { readonly artifact: ReleaseArtifact & { readonly requestOnlyLaunch: ReleaseLaunch } }> {
+  if (!sha256(manifestSha256)) throw Error('Invalid release manifest digest');
+  return artifactReleaseContexts(manifest).flatMap(source => {
+    const { requestOnlyLaunch } = source.artifact;
+    if (!requestOnlyLaunch) return [];
+    return [{ ...source, artifact: { ...source.artifact, requestOnlyLaunch },
+      origin: installedOrigin(manifest, manifestSha256, source, requestOnlyLaunch) }];
   });
 }
 
@@ -260,6 +296,7 @@ export function importedReleaseRefusal(manifest: ReleaseManifest, apps: readonly
   const visit = (source: ReleaseManifest, app: string): string | null => {
     const artifact = oneArtifact(source, app);
     if (!artifact.origin) {
+      assertRequestOnlyLaunch(artifact);
       if (requiredProducerGates !== undefined) {
         if (source === manifest) return 'requiredProducerGates requires a verified producer for ' + app;
         assertProducerGates(source, requiredProducerGates);

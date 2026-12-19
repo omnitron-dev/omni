@@ -101,7 +101,7 @@ export async function inspectLocalReleaseInstallation(release: LoadedRelease, st
       throw Error('The selected release does not carry the configured producer for ' + entry.name);
     if (unique.length !== 1 || !launch || files.length !== 1 || !artifact || !digest(artifact.sha256) ||
         artifact.sha256 !== unique[0]!.sha256 || !digest(launch.closureSha256) ||
-        (entry.releaseFrom ? !!entry.bootstrap || !!entry.script : !!entry.bootstrap === !!entry.script ||
+        (entry.releaseFrom ? !!entry.bootstrap || !!entry.script || entry.requestOnlyEntry !== undefined : !!entry.bootstrap === !!entry.script ||
           launch.mode !== (entry.bootstrap ? 'bootstrap' : 'script')))
       throw Error('No unique verified local launch for ' + stack + '/' + entry.name + '; rebuild with a packaged entry');
     if (typeof launch.file !== 'string' || !componentPath(launch.file) || !/\.[cm]?js$/.test(launch.file))
@@ -187,7 +187,8 @@ export async function inspectLocalReleasePayloads(release: LoadedRelease, entrie
     const artifact = artifacts[0], file = files[0];
     if (!source || artifacts.length !== 1 || files.length !== 1 || !artifact || !file || !digest(file.sha256) || file.sha256 !== artifact.sha256 || file.bytes !== artifact.bytes)
       throw Error('No unique verified local payload for ' + entry.name);
-    if (!isDeepStrictEqual(artifact.origin, entry.releaseFrom)) throw Error('Configured payload source differs from the selected release for ' + entry.name);
+    if (!isDeepStrictEqual(artifact.origin, entry.releaseFrom) || (entry.releaseFrom && entry.requestOnlyEntry !== undefined))
+      throw Error('Configured payload source differs from the selected release for ' + entry.name);
     assertImportableArtifact(source.manifest, source.artifact);
     const closureSha256 = source.artifact.closureSha256 ?? source.artifact.launch?.closureSha256;
     if (!closureSha256 || !digest(closureSha256)) throw Error('Payload lacks an admitted closure: ' + entry.name);

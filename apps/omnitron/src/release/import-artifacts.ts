@@ -54,7 +54,8 @@ export async function importReleaseArtifacts(entries: readonly IEcosystemAppEntr
     names.add(entry.name);
     assertReleaseArtifactReference(entry.releaseFrom);
     const ref = entry.releaseFrom;
-    if (entry.bootstrap || entry.script || entry.releaseRoot || entry.releaseEntry || (entry.watch !== undefined && entry.watch !== false))
+    if (entry.bootstrap || entry.script || entry.releaseRoot || entry.releaseEntry || entry.requestOnlyEntry !== undefined ||
+        (entry.watch !== undefined && entry.watch !== false))
       throw Error('An imported application cannot override its release entry, boundary or watcher: ' + entry.name);
     const source = await loadRelease(ref.release, store);
     if (source.manifestSha256 !== ref.manifestSha256) throw Error('Producer manifest differs from the pinned release: ' + ref.release);

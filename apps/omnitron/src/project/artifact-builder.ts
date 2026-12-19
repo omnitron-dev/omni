@@ -63,6 +63,7 @@ export interface ArtifactInfo {
    */
   tarballSha256?: string;
   launch?: import('../release/manifest.js').ReleaseLaunch;
+  requestOnlyLaunch?: import('../release/manifest.js').ReleaseLaunch;
   closureSha256?: string;
   /** Workspace-relative physical package whose build and closure produced this checked archive. */
   sourceDirectory?: string;
@@ -323,6 +324,7 @@ export class ArtifactBuilder {
       tarballSha256,
       ...(sourceDirectory && { sourceDirectory }),
       ...(frozen?.launch && { launch: frozen.launch }),
+      ...(frozen?.requestOnlyLaunch && { requestOnlyLaunch: frozen.requestOnlyLaunch }),
       ...(frozen && { closureSha256: frozen.closureSha256 }),
       ...(frozen?.migrationPrograms.length && { migrationPrograms: frozen.migrationPrograms }),
     };
@@ -588,6 +590,8 @@ export class ArtifactBuilder {
       await stageApplicationClosure(appDir, staging, entry, roots, verifyPackage, pipeline?.copied);
       const { describeReleaseLaunch } = await import('../release/local-installation.js');
       const launch = await describeReleaseLaunch(staging, entry, relativeScript);
+      const requestOnlyLaunch = entry.requestOnlyEntry === undefined ? undefined :
+        await (await import('../release/request-only-launch.js')).describeRequestOnlyLaunch(staging, entry, launch);
       const { packedMigrationPrograms } = await import('../release/migration-programs.js');
       const migrationPrograms = await packedMigrationPrograms(staging, programs);
       await pipeline?.beforeArchive();
@@ -596,8 +600,10 @@ export class ArtifactBuilder {
       const packedAt = performance.now();
       const sha256 = await sha256File(artifactPath);
       const closureSha256 = await sha256File(path.join(staging, '.omnitron-closure.json'));
+      if (requestOnlyLaunch && closureSha256 !== requestOnlyLaunch.closureSha256)
+        throw Error('Request-only launch closure changed during packaging');
       this.logger?.info(`${entry.name}: archive packed in ${Math.round(packedAt - start)} ms, hashed in ${Math.round(performance.now() - packedAt)} ms`);
-      return { sha256, closureSha256, launch, migrationPrograms };
+      return { sha256, closureSha256, launch, requestOnlyLaunch, migrationPrograms };
     } finally {
       const cleanup = performance.now();
       await io.rm(staging, { recursive: true, force: true });

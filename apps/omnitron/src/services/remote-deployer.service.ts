@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
 import { readPreservationReview } from '../shared/release-reading.js';
@@ -745,8 +746,8 @@ export class RemoteDeployer {
    * tree digest. An installation receipt never records a successful launch. */
   async preparePublishedApplications(
     admin: DeployTarget, bundle: InstalledBundle, scope: TransferScope & { releaseId: string; manifestSha256: string },
-    applications: readonly { artifact: ArtifactInfo; nodeOptions: string }[], checkRegistration: () => void,
-  ): Promise<void> {
+    applications: readonly { artifact: ArtifactInfo; nodeOptions: string; requestOnly?: ArtifactInfo }[], checkRegistration: () => void,
+  ): Promise<readonly { app: string; directory: string; requestDirectory?: string }[]> {
     const owner = bundle.applicationRuntime;
     assertResidentApplicationRuntime(owner);
     if (!bundle.managed?.applicationAccount || !admin.expectedHostFingerprint || !applications.length ||
@@ -754,30 +755,50 @@ export class RemoteDeployer {
         new Set(applications.map(({ artifact }) => artifact.app)).size !== applications.length)
       throw Error('Passive installation requires a pinned service account and unique release applications');
     const target = applicationTarget(admin, bundle);
-    for (const { artifact, nodeOptions } of applications) {
+    const paired = applications.some(item => item.requestOnly);
+    for (const { artifact, nodeOptions, requestOnly } of applications) {
       const consumer = artifact.release?.runtimeOrigin?.consumer;
       if (!consumer || consumer.releaseId !== scope.releaseId || consumer.manifestSha256 !== scope.manifestSha256 ||
           consumer.app !== artifact.app || (admin.apps && !admin.apps.includes(artifact.app)))
         throw Error('Application does not belong to the published release placement');
       assertFrozenLaunch(artifact.launch, artifact.release);
+      if (paired) {
+        if (!requestOnly || !requestOnly.release?.runtimeOrigin) throw Error('Incomplete request-only installation group');
+        assertFrozenLaunch(requestOnly.launch, requestOnly.release);
+        const { launch, release: origin, ...archive } = requestOnly;
+        if (launch.mode !== 'bootstrap' || artifact.launch.mode !== 'bootstrap' || launch.file === artifact.launch.file ||
+            launch.closureSha256 !== artifact.launch.closureSha256 ||
+            !isDeepStrictEqual(artifact, { ...archive, launch: artifact.launch, release: { ...origin,
+              runtimeOrigin: { ...origin.runtimeOrigin, entry: artifact.release?.runtimeOrigin?.entry } } }))
+          throw Error('A request-only installation requires a distinct bootstrap from the same sealed artifact');
+      }
       releaseOptionsForEnv({ NODE_OPTIONS: nodeOptions });
     }
     checkRegistration();
+    const installed: { app: string; directory: string; requestDirectory?: string }[] = [];
     await withDeploymentProgress(scope, () => this.underLease(admin, `prepare ${scope.project}/${scope.stack}`, async () => {
       assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
       // A machine has one exclusive remote execution fence. Do not queue a
       // second writer behind an extraction that can outlive the guard wait.
-      for (const { artifact, nodeOptions } of applications) {
+      const install = async (artifact: ArtifactInfo, nodeOptions: string) => {
         checkRegistration();
         const result = await this.deployToNode(target, artifact, scope.project, {
           startAfterInstall: false, launchEnv: { NODE_OPTIONS: nodeOptions },
         });
         if (result.status !== 'success' || !result.directory || result.migrationNode !== owner.executable)
           throw Error('Passive installation failed for ' + artifact.app + ': ' + (result.error ?? 'missing installation proof'));
+        return assertRemotePathSegment('application directory', result.directory);
+      };
+      for (const { artifact, nodeOptions, requestOnly } of applications) {
+        const directory = await install(artifact, nodeOptions);
+        const requestDirectory = requestOnly && await install(requestOnly, nodeOptions);
+        if (requestDirectory === directory) throw Error('A passive bootstrap requires a separate installation');
+        installed.push({ app: artifact.app, directory, ...(requestDirectory && { requestDirectory }) });
       }
       assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
       checkRegistration();
     }));
+    return installed;
   }
 
   /**

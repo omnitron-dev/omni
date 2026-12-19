@@ -236,6 +236,8 @@ export type StackName = 'dev' | 'test' | 'staging' | 'prod' | string;
 export interface IStackConfig {
   /** Generated node allocation binding. Never inferred from a project basename. */
   managedOrigin?: { project: string; stack: string };
+  /** Recipient-local, verified installations. Never supplied by a handoff RPC. */
+  installedHandoff?: import('../project/managed-handoff.js').ManagedHandoff;
   /** Who provisions infrastructure and owns its migrations. Non-owning stacks use explicit app connection settings. */
   infrastructureOwnership?: 'stack' | 'controller' | 'external';
   /** Stack deployment type */
@@ -640,6 +642,8 @@ export interface IEcosystemAppEntry {
   releaseRoot?: string;
   /** Optional package-relative compiled entry in a frozen release (for example dist/server.js). */
   releaseEntry?: string;
+  /** Separately sealed request-only bootstrap in the same frozen payload. */
+  requestOnlyEntry?: string;
   /** External readiness, independent of process liveness. Re-read applies probes without restarting the app. */
   readiness?: import('../health/contracts.js').AppReadinessConfig;
   /** Bootstrap mode: app exports defineSystem() */

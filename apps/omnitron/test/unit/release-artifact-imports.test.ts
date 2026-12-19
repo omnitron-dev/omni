@@ -3,7 +3,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { artifactReleaseContext, artifactReleaseContexts, importedReleaseRefusal, validateReleaseOrigins } from '../../src/release/origin.js';
+import { artifactReleaseContext, artifactReleaseContexts, importedReleaseRefusal, releaseArtifactOrigins,
+  requestOnlyArtifactOrigins, validateReleaseOrigins } from '../../src/release/origin.js';
 import { decideStackRelease, type ReleaseArtifactReference, type ReleaseManifest } from '../../src/release/manifest.js';
 import { importReleaseArtifacts, producerGateRequirements } from '../../src/release/import-artifacts.js';
 import { loadRelease } from '../../src/release/load.js';
@@ -47,6 +48,33 @@ async function store(manifest: ReleaseManifest) {
 }
 
 describe('independent release artifact provenance', () => {
+  it('keeps producer and consumer identity on the distinct alternate origin and refuses metadata substitution', () => {
+    const upstream = producer(), artifact = upstream.artifacts[0]!;
+    const requestOnlyLaunch = { ...artifact.launch!, file: 'dist/requests.js' };
+    const imported = consumer({ ...upstream, artifacts: [{ ...artifact, requestOnlyLaunch }] });
+    const digest = hash(JSON.stringify(imported));
+    const ordinary = releaseArtifactOrigins(imported, digest)[0]!;
+    const alternate = requestOnlyArtifactOrigins(imported, digest)[0]!;
+    expect(alternate.artifact.launch).toEqual(artifact.launch);
+    expect(alternate.artifact.requestOnlyLaunch).toEqual(requestOnlyLaunch);
+    expect(alternate.origin).toEqual({ ...ordinary.origin, runtimeOrigin: { ...ordinary.origin.runtimeOrigin,
+      entry: { relativeFile: 'dist/requests.js', mode: 'bootstrap' } } });
+    expect(alternate.origin.runtimeOrigin).toMatchObject({ producerApp: 'worker',
+      consumer: { app: 'collector', releaseId: imported.id, manifestSha256: digest } });
+    Object.assign(imported.artifacts[0]!, { requestOnlyLaunch: { ...requestOnlyLaunch, file: 'dist/other.js' } });
+    expect(() => requestOnlyArtifactOrigins(imported, digest)).toThrow('metadata differs');
+    expect(() => releaseArtifactOrigins(imported, digest)).toThrow('metadata differs');
+  });
+
+  it('refuses a local override before copying or installing an imported application', async () => {
+    const release = consumer(), f = await store(release);
+    const entry = { name: 'collector', releaseFrom: release.artifacts[0]!.origin!, requestOnlyEntry: 'dist/requests.js' };
+    expect(() => defineEcosystem({ apps: [entry] })).toThrow('request-only entry');
+    await expect(importReleaseArtifacts([entry], f.destination, f.root)).rejects.toThrow('cannot override');
+    await expect(inspectLocalReleaseInstallation(await loadRelease(release.id, f.root), 'local', [entry],
+      { prepare: true })).rejects.toThrow('No unique verified local launch');
+  });
+
   it('refuses an imported application multiplier before preparing an installation', async () => {
     const manifest = consumer(), f = await store(manifest);
     const loaded = await loadRelease(manifest.id, f.root);

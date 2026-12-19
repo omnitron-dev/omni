@@ -1,0 +1,116 @@
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import type { IEcosystemConfig } from '../config/types.js';
+import type { GatewayGeneration } from '../infrastructure/gateway-handoff.js';
+import { verifySelectedSockets } from '../infrastructure/gateway-listeners.js';
+import { inventory, verifySourcePorts } from '../infrastructure/installed-handoff.js';
+import { startInitialListeners, verifyInitialListeners, type InitialListeners, type InitialListenerHost,
+  type InitialReceipt } from '../orchestrator/initial-handoff.js';
+import { validRequestOnlyEntry } from '../release/origin.js';
+import { assertResidentApplicationRuntime } from '../services/host-upgrade.js';
+import { artifactDirOnNode } from '../services/remote-deployer.service.js';
+import { admitInstalledApp } from './native-release-handoff.js';
+import { resolveManagedHandoff, type ManagedHandoff } from './managed-handoff.js';
+import { stackDefinitionFingerprint } from './node-stack-stop.js';
+import type { HandoffRequest } from './release-handoff.js';
+import { topologyRevision } from './topology-plan.js';
+
+type Binding = {
+  request: HandoffRequest;
+  policy: ManagedHandoff;
+  generation: GatewayGeneration;
+};
+
+export function requestInstallations({ request, policy, generation }: Binding, config: IEcosystemConfig) {
+  const pair = resolveManagedHandoff(request, policy, config);
+  const initial = policy.initial;
+  const { a, b } = policy.slots;
+  const source = initial?.source;
+  if (!initial || !source || request.route !== initial.route || generation.slot !== 'a' ||
+      source.project !== pair.project || source.stack !== 'deployed' || source.phase !== 'running' ||
+      source.apps.length !== pair.apps.length || new Set(source.apps.map(app => app.generation)).size !== pair.apps.length ||
+      source.apps.some(app => !app.generation) || pair.gateway.slot !== 'b' || generation.build !== a.build ||
+      generation.tree !== a.tree || generation.manifestSha256 !== pair.source.manifestSha256 ||
+      generation.inventory !== policy.inventory || generation.owner !== policy.owner ||
+      !isDeepStrictEqual(Object.keys(generation.listeners).sort(), Object.keys(policy.sockets.ports).sort()) ||
+      Object.values(generation.listeners).some(id => !source.apps.some(app => app.generation === id)))
+    throw Error('No matching initial listener allocation');
+  const apps = pair.apps.map((item, index) => {
+    const { name, requestOnly, file } = b.apps[index]!;
+    if (!requestOnly || !validRequestOnlyEntry(requestOnly.file, file) ||
+        requestOnly.profile.portOffset !== policy.sockets.offset ||
+        !/^[a-f0-9]{64}$/.test(requestOnly.adapterSha256) ||
+        !source.apps.some(app => app.name === pair.project + '/deployed/' + name) ||
+        [...a.apps, ...b.apps].some(app => app.name === name && app.directory === requestOnly.directory))
+      throw Error('The request-only group requires its own reviewed installation');
+    const cwd = artifactDirOnNode(pair.project, name, requestOnly.directory);
+    const entry = { ...item.entry, name: pair.project + '/requests/' + name,
+      cwd, releaseRoot: cwd, bootstrap: join(cwd, requestOnly.file) };
+    return { candidate: { ...item, entry }, requestOnly };
+  });
+  return { pair, initial, apps };
+}
+
+export async function initialListenerInput(binding: Binding, host: InitialListenerHost): Promise<InitialListeners> {
+  const { pair, initial, apps } = requestInstallations(binding, host.config);
+  const owner = await host.execution.getExecutionOwnerRuntime?.();
+  assertResidentApplicationRuntime(owner);
+  if (stackDefinitionFingerprint(owner) !== binding.policy.owner)
+    throw Error('Initial listener execution owner changed');
+  const verified: InitialListeners['apps'][number][] = [];
+  for (const { candidate, requestOnly } of apps) {
+    const { installed, entry, operations } = await admitInstalledApp(candidate, pair, host, 'requests');
+    const normal = pair.apps[verified.length]!;
+    const active = await admitInstalledApp(normal, pair, host, 'applications');
+    if (!isDeepStrictEqual(active.installed.consumer, installed.consumer) ||
+        active.installed.manifestSha256 !== installed.manifestSha256 ||
+        active.installed.releaseId !== installed.releaseId || active.installed.artifactSha256 !== installed.artifactSha256)
+      throw Error('The request-only and ordinary installations have different origins');
+    verified.push({ installed, entry, operations, adapterSha256: requestOnly.adapterSha256, requestOnly: requestOnly.profile });
+  }
+  return { operationId: initial.operationId, expiresAt: initial.expiresAt, source: initial.source,
+    sourceManifest: pair.source.manifestSha256, stack: pair.stack, owner, apps: verified };
+}
+
+/** Resolve roles by the source application's full name, never by incidental
+ * process order. HTTP and websocket roles may belong to the same member. */
+export function initialRoute(binding: Binding, receipt: InitialReceipt): GatewayGeneration {
+  const { policy, request, generation } = binding;
+  const { source } = policy.initial!;
+  const { plan } = receipt;
+  const { build, tree, identity } = policy.slots.b;
+  if (plan.project !== request.project || plan.stack !== 'requests' || plan.phase !== 'running' ||
+      source.apps.length !== plan.apps.length || new Set(plan.apps.map(app => app.generation)).size !== plan.apps.length ||
+      source.apps.some(app => !plan.apps.some(next =>
+        next.name === app.name.replace('/deployed/', '/requests/') && next.generation &&
+        !source.apps.some(old => old.generation === next.generation))))
+    throw Error('Unexpected request-only listener membership');
+  const listeners = Object.fromEntries(Object.entries(generation.listeners).map(([role, id]) => {
+    const member = source.apps.find(app => app.generation === id);
+    const next = plan.apps.find(app => app.name === member?.name.replace('/deployed/', '/requests/'));
+    if (!next) throw Error('Missing request-only listener');
+    return [role, next.generation];
+  }));
+  return { slot: 'b', build, tree, manifestSha256: identity.manifestSha256, inventory: policy.inventory,
+    owner: policy.owner, listeners };
+}
+
+/** Bring up only the independently sealed listener role. No communication
+ * failure, including a lost reply from startApp, authorizes stopping the source. */
+export async function prepareInitialGroup(binding: Binding, host: InitialListenerHost, confirm: () => Promise<void>) {
+  const { request, policy, generation } = binding;
+  const input = await initialListenerInput(binding, host);
+  const scope = request.project + '-' + request.stack;
+  await verifySelectedSockets(scope, Object.keys(generation.listeners), policy.sockets, 'a', confirm);
+  const receipt = await startInitialListeners(input, host);
+  const target = initialRoute(binding, receipt);
+  const recheck = async () => {
+    await confirm();
+    await verifyInitialListeners(input, host, receipt);
+    const members = inventory(host, receipt.plan, target.manifestSha256);
+    verifySourcePorts({ source: target, offset: policy.sockets.offset, sockets: policy.sockets }, members);
+    if (topologyRevision(input) !== receipt.digest) throw Error('Request-only allocation differs from its initial review');
+  };
+  await recheck();
+  return { target, receipt };
+}

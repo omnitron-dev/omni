@@ -101,6 +101,8 @@ export interface ReleaseArtifact {
    */
   readonly inputs?: string;
   readonly launch?: ReleaseLaunch;
+  /** Explicit alternate bootstrap in this same closure, with its own installed runtime origin. */
+  readonly requestOnlyLaunch?: ReleaseLaunch;
   /** Payload proof independent of an executable entry. Older applications carry this in launch. */
   readonly closureSha256?: string;
   /** Older releases did not attribute migration files to individual packages. */

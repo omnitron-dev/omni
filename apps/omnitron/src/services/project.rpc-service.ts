@@ -675,6 +675,11 @@ export class ProjectRpcService {
   }
 
   @Public({ auth: { roles: ['service_role'] } })
+  async prepareNodeInitialListeners(data: import('../project/release-handoff.js').HandoffRequest) {
+    return this.projectService.prepareNodeInitialListeners(data);
+  }
+
+  @Public({ auth: { roles: ['service_role'] } })
   async reviewNodeHandoff(data: import('../project/release-handoff.js').HandoffRequest) {
     return this.projectService.reviewNodeHandoff(data);
   }

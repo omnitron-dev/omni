@@ -5,7 +5,37 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
-import { adoptSdk, selectPackages } from '../../.xec/release/adopt-sdk.js';
+import { adoptSdk, resolveSdkLock, selectPackages } from '../../.xec/release/adopt-sdk.js';
+import { projectRegistry } from '../../.xec/release-registry.js';
+
+test('use the controller reader only for the isolated lock resolver and close the session on failure', async () => {
+  const directory = os.tmpdir();
+  let logins = 0, calls = 0, config;
+  const session = async (root, registry, role) => {
+    assert.equal(root, path.resolve(import.meta.dirname, '../..'));
+    assert.equal(registry, projectRegistry);
+    assert.equal(role, 'reader');
+    logins++;
+    return 'fixture';
+  };
+  const run = async (cwd, command, args, { env }) => {
+    calls++;
+    assert.equal(cwd, directory);
+    assert.equal(command, 'pnpm');
+    assert.deepEqual(args, ['install', '--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile', '--no-frozen-lockfile']);
+    assert.equal(env.PNPM_CONFIG_REGISTRY, projectRegistry);
+    assert.equal(env.NPM_CONFIG_REGISTRY, projectRegistry);
+    config = env.NPM_CONFIG_USERCONFIG;
+    assert.equal((await fs.stat(config)).mode & 0o777, 0o600);
+    throw Error('resolution failed');
+  };
+  await assert.rejects(resolveSdkLock(directory, { managedRegistry: true, offline: true }, { session, run }), /either/);
+  assert.equal(logins, 0);
+  await assert.rejects(resolveSdkLock(directory, { managedRegistry: true }, { session, run }), /resolution failed/);
+  assert.equal(logins, 1);
+  assert.equal(calls, 1);
+  await assert.rejects(fs.stat(config), { code: 'ENOENT' });
+});
 
 const sha = content => createHash('sha256').update(content).digest('hex');
 const revision = '2'.repeat(40);

@@ -418,6 +418,8 @@ pnpm exec xec adopt-sdk --project "$CONSUMER" --qualification "$ARTIFACT" \
 
 The command verifies the two-build receipt, archive checksums and package set. It resolves the distribution lock in a separate scratch directory. Omit `--dry-run` to write the archives, manifest, workspace overrides, package references and lock to a clean checkout. Review and commit those inputs together. Running applications and local SDK links remain untouched.
 
+On a managed controller, use `--managed-registry` for both the preview and the update when pnpm needs private metadata. Only the isolated lockfile resolver receives a temporary read-only registry session. It runs with scripts and pnpm hooks disabled. Use `--offline` separately when the local cache is complete.
+
 For a vendored release, commit the `.tgz` files and the pnpm lockfile that resolves every framework package to its project-relative `file:` archive. Supply the full upstream commit when building on the target platform.
 
 ```sh

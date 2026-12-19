@@ -9,6 +9,7 @@ export function command(program) {
     .requiredOption('--scratch <directory>', 'External workspace for lock resolution')
     .option('--dry-run', 'Check all inputs and resolve the lock without writing consumer files')
     .option('--offline', 'Use only packages available in the pnpm store')
+    .option('--managed-registry', 'Resolve the lock with the controller’s private registry reader')
     .allowExcessArguments(false)
     .action(async options => console.log(JSON.stringify(await adoptSdk(options))));
 }

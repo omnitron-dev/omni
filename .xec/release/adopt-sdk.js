@@ -8,6 +8,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { verifiedSdkArchives } from './build.js';
 import { gitFor } from './stack.js';
+import { authenticatedRegistryCommand, controllerSession, projectRegistry } from '../release-registry.js';
 
 const yaml = createRequire(new URL('../../apps/omnitron/package.json', import.meta.url))('yaml');
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -83,7 +84,20 @@ async function publish(root, changes) {
   }
 }
 
-export async function adoptSdk({ project, qualification, scratch, revision, manifest, dryRun, offline }) {
+export async function resolveSdkLock(directory, { offline, managedRegistry },
+  { session = controllerSession, run = releaseCommand } = {}) {
+  if (offline && managedRegistry) throw Error('Choose either offline resolution or the managed registry');
+  const options = { signal: getExecutionSignal(), timeoutMs: 240000 };
+  if (managedRegistry) {
+    const root = path.resolve(import.meta.dirname, '../..');
+    run = authenticatedRegistryCommand(await session(root, projectRegistry, 'reader'), run);
+    options.env = { PNPM_CONFIG_REGISTRY: projectRegistry, NPM_CONFIG_REGISTRY: projectRegistry };
+  }
+  await run(directory, 'pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile',
+    '--no-frozen-lockfile', ...(offline ? ['--offline'] : [])], options);
+}
+
+export async function adoptSdk({ project, qualification, scratch, revision, manifest, dryRun, offline, managedRegistry }) {
   assert.match(revision, /^[a-f0-9]{40}$/);
   assert.match(manifest, /^[a-f0-9]{64}$/);
   const root = await fs.realpath(project), input = await fs.realpath(qualification);
@@ -154,8 +168,7 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
     // Use pnpm's own resolver with the distribution inputs only. No linked
     // development profile, workspace scripts, app builds or node_modules.
     const initial = await regular(root, lock);
-    await releaseCommand(temp, 'pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile',
-      '--no-frozen-lockfile', ...(offline ? ['--offline'] : [])], { signal: getExecutionSignal(), timeoutMs: 240000 });
+    await resolveSdkLock(temp, { offline, managedRegistry });
     const resolved = await regular(temp, lock);
     const documents = yaml.parseAllDocuments(resolved.toString());
     assert.ok(documents.every(document => !document.errors.length), 'Invalid generated pnpm lock');

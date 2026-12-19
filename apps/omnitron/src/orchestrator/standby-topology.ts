@@ -15,7 +15,7 @@ export interface StandbyPermit {
     module: string;
     instances: number;
     provides: string[];
-    sideEffects: 'none';
+    sideEffects: 'none' | 'deferred';
   }>;
 }
 
@@ -61,10 +61,12 @@ export function standbyTopology(topology: IProcessEntry[], permit: Pick<StandbyP
   const providers = new Set<string>();
   for (const process of result) {
     const review = allowed.get(process.name);
-    if (!review || review.sideEffects !== 'none' || review.module !== process.module ||
+    if (!review || (review.sideEffects !== 'none' && review.sideEffects !== 'deferred') || review.module !== process.module ||
         !Number.isSafeInteger(review.instances) || review.instances < 1 || review.instances !== (process.instances ?? 1) ||
+        (review.sideEffects === 'deferred' && review.instances !== 1) ||
         Boolean(process.topology?.expose) !== Boolean(review.provides.length) ||
-        (!listenerPorts([process]).length && !review.provides.length) || process.scaling?.strategy === 'auto')
+        (!listenerPorts([process]).length && !review.provides.length && review.sideEffects !== 'deferred') ||
+        process.scaling?.strategy === 'auto')
       throw Error('Unreviewed standby process');
     allowed.delete(process.name);
     for (const service of review.provides) {

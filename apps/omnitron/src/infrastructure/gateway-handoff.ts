@@ -5,6 +5,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { releaseTreeDigest } from '../release/runtime-provenance.js';
+import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
+import type { StackExecutionStop, StackExecutionPlan } from '../shared/dto/stack-execution.js';
 
 type Scope = { project: string; stack: string };
 type Slot = 'a' | 'b';
@@ -21,7 +23,18 @@ export interface GatewayGeneration {
 }
 
 type Selection = { id: string; generation: GatewayGeneration };
-type Transition = { from: string; to: string; state: 'pending' | 'accepted' | 'returned' };
+type Transition = { from: string; to: string; state: 'pending' | 'accepted' | 'returned' | 'delegating'; work?: string };
+type Execution = Pick<OrchestratorControl,
+  'inspectStackExecution' | 'refreshObservation' | 'getApp' | 'retireInstalledPredecessor'>;
+/** Receiver-local authority. The signed request is revalidated by the
+ * recipient at the boundary, even when resuming after a lost reply. */
+export interface InstalledGatewayTransfer {
+  execution: Execution;
+  stop: StackExecutionStop;
+  candidate: StackExecutionPlan;
+  admit: () => Promise<void>;
+  drain: (prior: Readonly<Selection>) => Promise<void>;
+}
 type Phase = 'standby' | 'serving' | 'return';
 /** Must verify the live owner, the listener bindings in the gateway namespace and
  * the exclusive worker assignment. A successful socket connect alone cannot grant this. */
@@ -153,7 +166,8 @@ export class GatewayHandoff {
     }
     const active = await this.selected();
     const change = await this.read();
-    if (change && (change.state === 'pending' || active.id !== (change.state === 'accepted' ? change.to : change.from)))
+    if (change && (change.state === 'pending' || change.state === 'delegating' ||
+        active.id !== (change.state === 'accepted' ? change.to : change.from)))
       throw Error('Gateway transition requires reconciliation');
     if (active.generation.tree !== tree || join(this.root, active.generation.build) !== buildPath ||
         (await this.selected()).id !== active.id) throw Error('Gateway route changed during review');
@@ -228,7 +242,10 @@ export class GatewayHandoff {
     if (raw === undefined) return undefined;
     const value: Transition = JSON.parse(raw);
     if (!digest.test(value.from) || !digest.test(value.to) || value.from === value.to ||
-        !['pending', 'accepted', 'returned'].includes(value.state)) throw Error('Invalid gateway change record');
+        !['pending', 'accepted', 'returned', 'delegating'].includes(value.state) ||
+        (value.state === 'delegating' && !value.work) ||
+        (value.work !== undefined && (typeof value.work !== 'string' || !digest.test(value.work) ||
+          !['delegating', 'accepted'].includes(value.state)))) throw Error('Invalid gateway change record');
     return value;
   }
 
@@ -254,15 +271,35 @@ export class GatewayHandoff {
   recover(witness: GatewayWitness) {
     return this.locked(async () => {
       const prior = await this.read();
+      if (prior?.state === 'delegating') throw Error('Resume the exact installed worker transfer');
       if (prior?.state === 'pending') await this.restore(prior, witness);
       return this.selected();
     });
   }
 
-  async switch(expected: string, next: GatewayGeneration, witness: GatewayWitness) {
+  async switch(expected: string, next: GatewayGeneration, witness: GatewayWitness, transfer?: InstalledGatewayTransfer) {
     const candidate = this.describe(next);
+    const request = transfer && structuredClone({ stop: transfer.stop, candidate: transfer.candidate });
+    const work = request && createHash('sha256').update(JSON.stringify([expected, candidate.id, request])).digest('hex');
     return this.locked(async () => {
       const prior = await this.read();
+      const delegate = async () => {
+        if (!transfer || !request || !work || (await this.selected()).id !== candidate.id)
+          throw Error('Resume the exact installed worker transfer');
+        await transfer.admit();
+        const receipt = await transfer.execution.retireInstalledPredecessor(request.stop, request.candidate);
+        if (!receipt || !digest.test(receipt.fingerprint) || !Number.isSafeInteger(receipt.processes) || receipt.processes < 0)
+          throw Error('Invalid owner worker confirmation');
+        await witness(candidate, 'serving');
+        if ((await this.selected()).id !== candidate.id) throw Error('Route changed during worker transfer');
+        await this.record({ from: expected, to: candidate.id, state: 'accepted', work });
+        return candidate;
+      };
+      if (prior?.state === 'delegating') {
+        if (!work || work !== prior.work || expected !== prior.from || candidate.id !== prior.to)
+          throw Error('Resume the exact installed worker transfer');
+        return delegate();
+      }
       if (prior?.state === 'pending') {
         await this.restore(prior, witness);
         throw Error('Interrupted gateway switch was returned to the original release');
@@ -278,6 +315,7 @@ export class GatewayHandoff {
       }
       if (prior?.from === expected && prior.to === candidate.id) {
         if (prior.state === 'returned') throw Error('This gateway generation was already rolled back');
+        if (prior.work !== work) throw Error('Gateway worker transfer identity changed');
         if (current.id !== prior.to) throw Error('A different release owns the gateway');
         await witness(current, 'serving');
         return current;
@@ -287,6 +325,31 @@ export class GatewayHandoff {
           a.manifestSha256 === b.manifestSha256 || !isDeepStrictEqual(Object.keys(a.listeners), Object.keys(b.listeners)) ||
           Object.keys(a.listeners).some(key => a.listeners[key] === b.listeners[key]))
         throw Error('Incompatible source, owner, inventory or listener generation');
+      const confirm = async () => {
+        if (!request || !transfer) return;
+        const { plan } = request.stop, replacement = request.candidate;
+        if (a.slot !== 'a' || b.slot !== 'b' || plan.stack !== 'deployed' || replacement.stack !== 'deployed-b' ||
+            plan.project !== replacement.project || !plan.apps.length || plan.apps.length !== replacement.apps.length ||
+            plan.apps.some((app, i) => !app.name.startsWith(plan.project + '/deployed/') ||
+              replacement.apps[i]?.name !== app.name.replace('/deployed/', '/deployed-b/')))
+          throw Error('Invalid gateway worker inventories');
+        const owner = transfer.execution;
+        await owner.refreshObservation?.();
+        for (const [allocation, generation] of [[plan, a], [replacement, b]] as const) {
+          if (allocation.phase !== 'running' || !isDeepStrictEqual(await owner.inspectStackExecution({
+            project: allocation.project, stack: allocation.stack,
+          }), allocation)) throw Error('Gateway allocation changed');
+          for (const app of allocation.apps) {
+            const currentApp = owner.getApp(app.name);
+            if (!currentApp || currentApp.name !== app.name || currentApp.generation !== app.generation ||
+                currentApp.status !== 'online' || currentApp.release?.state !== 'confirmed' || currentApp.release.launchId !== app.generation ||
+                (currentApp.release.consumer ?? currentApp.release).manifestSha256 !== generation.manifestSha256)
+              throw Error('Gateway process evidence changed');
+          }
+        }
+        await transfer.admit();
+      };
+      await confirm();
       await this.stage(candidate);
       await this.verifyBuild(a);
       await witness(current, 'serving');
@@ -301,14 +364,26 @@ export class GatewayHandoff {
         if (observed.id !== candidate.id) throw Error('Gateway lost selection');
         await witness(observed, 'serving');
         if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed during acceptance');
-        const reverse = prior?.state === 'accepted' && prior.to === expected && prior.from === candidate.id;
-        await this.record(reverse ? { ...prior, state: 'returned' } : { ...change, state: 'accepted' });
-        return observed;
+        if (transfer) {
+          if (!work) throw Error('Missing worker transfer identity');
+          await transfer.drain(current);
+          await confirm();
+          if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed during drain');
+          // Once the owner may have consumed this request, lost replies
+          // must never redirect traffic to a possibly retired generation.
+          await this.record({ ...change, state: 'delegating', work });
+        } else {
+          const reverse = prior?.state === 'accepted' && prior.to === expected && prior.from === candidate.id;
+          await this.record(reverse ? { from: prior.from, to: prior.to, state: 'returned' } : { ...change, state: 'accepted' });
+          return observed;
+        }
       } catch (error) {
         try { await this.restore(change, witness); }
         catch (cause) { throw new AggregateError([error, cause], 'Gateway rollback requires reconciliation', { cause }); }
         throw error;
       }
+      // Keep uncertain owner acknowledgements outside the route rollback.
+      return delegate();
     });
   }
 }

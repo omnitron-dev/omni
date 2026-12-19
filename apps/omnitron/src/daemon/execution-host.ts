@@ -24,6 +24,7 @@ const OWNER_ROLES = ['execution-controller'];
 
 export const EXECUTION_READS = ['inspectExecution', 'inspectInstalledStack', 'inspectStackExecution', 'inspectSourceWatch', 'getDependencyGraph', 'getMetrics', 'getHealth', 'getLogs', 'explainPortConflict'] as const;
 export const EXECUTION_MUTATIONS = [
+  'startInstalledStandby', 'retireInstalledPredecessor',
   'reconcileStoppedStack', 'stopExecution', 'enableExecution', 'openInstalledStack', 'resumeInstalledApp', 'stopStackExecution', 'enableStackExecution', 'startAll', 'startApp', 'stopApp', 'stopAll', 'redefineApp', 'restartApp', 'startKnownApp',
   'restartAfterChange', 'reloadApp', 'scaleApp', 'setWatchMode', 'suspendSourceWatch', 'resumeSourceWatch', 'setConfig',
   'configureReadiness', 'drainChildSamples', 'setMetricsEnabled',
@@ -132,7 +133,10 @@ export class ExecutionHostService {
         // controller needs topology identity and transport declarations.
         topology: handle.topologyProcesses?.map(item => ({
           name: item.name, ...(item.instances !== undefined && { instances: item.instances }),
-          ...(item.transports?.http && { transports: { http: item.transports.http } }),
+          ...(item.transports && { transports: {
+            ...(item.transports.http && { http: item.transports.http }),
+            ...(item.transports.websocket && { websocket: item.transports.websocket }),
+          } }),
         })) ?? null,
         children, pools,
         declaredReadiness: this.orchestrator.hasDeclaredReadiness(info.name),
@@ -275,6 +279,12 @@ export class ExecutionHostService {
     if (!(EXECUTION_MUTATIONS as readonly string[]).includes(method)) throw new Error('Unsupported execution mutation');
     const fn = this.orchestrator[method as typeof EXECUTION_MUTATIONS[number]] as (...values: unknown[]) => unknown;
     const result = await fn.apply(this.orchestrator, args);
+    if (method === 'startInstalledStandby') {
+      // Never serialize the native supervisor, pools or hooks. Bind this
+      // receipt to its own generation even if a newer snapshot arrives first.
+      const app = result as Awaited<ReturnType<OrchestratorService['startInstalledStandby']>>;
+      return { appName: app.name, generation: app.generation };
+    }
     if (['startApp', 'startKnownApp', 'restartApp', 'reloadApp', 'scaleApp'].includes(method)) {
       return result ? { appName: (result as { name: string }).name } : undefined;
     }

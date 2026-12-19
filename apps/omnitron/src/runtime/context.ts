@@ -10,6 +10,13 @@ import { releaseNodeOptions, targetRuntime } from '../release/target-runtime.js'
 
 import { type ArtifactIdentity, parseArtifactIdentity, RuntimeOriginVerificationError } from './identity.js';
 
+/** Present only in an installed worker the execution owner has explicitly
+ * admitted for deferred work. Application code cannot grant activation. */
+export interface RuntimeStandby {
+  readonly active: boolean;
+  readonly defer: (label: string, start: () => void | Promise<void>, order?: 'service' | 'scheduler') => void;
+}
+
 export type InstalledRuntimeContext =
   | Readonly<{
       state: 'verified';
@@ -21,6 +28,7 @@ export type InstalledRuntimeContext =
       executableSha256: string;
       observedAt: string;
       ownerAttestation: null;
+      standby?: RuntimeStandby;
     }>
   | Readonly<{
       state: 'unavailable';

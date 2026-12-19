@@ -1,4 +1,4 @@
-export { RUNTIME_CONTEXT, verifyInstalledRuntime, type InstalledRuntimeContext } from './context.js';
+export { RUNTIME_CONTEXT, verifyInstalledRuntime, type InstalledRuntimeContext, type RuntimeStandby } from './context.js';
 export {
   RuntimeOriginVerificationError,
   assertArtifactIdentity,

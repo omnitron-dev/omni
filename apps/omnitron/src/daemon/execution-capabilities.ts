@@ -5,8 +5,16 @@ export type ExecutionCapabilities = Readonly<Record<string, number>>;
 // process exit. Merely having an RPC with the same name is not sufficient.
 // Runtime resolution v2 requires SDK writers to respect migration admission
 // and durable source holds; v1 clients must not switch dependencies online.
-export const OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({ stackControl: 1, installedStackStart: 1, processPoolResize: 1, applicationTopology: 1, executionScopes: 1, stoppedStackReconciliation: 1, applicationRuntimeResolution: 2, sourceRefresh: 1, sourceWatchSuspension: 1 });
 export const REQUIRED_OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({ stackControl: 1 });
+// Only overlap needs these contracts. Confirm both retirement and the
+// installed return path before admitting even the first passive child.
+export const STANDBY_OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({
+  ...REQUIRED_OWNER_CAPABILITIES, installedStandby: 1, installedStackStart: 1, stoppedStackReconciliation: 1,
+});
+export const OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({
+  ...STANDBY_OWNER_CAPABILITIES, processPoolResize: 1, applicationTopology: 1, executionScopes: 1,
+  applicationRuntimeResolution: 2, sourceRefresh: 1, sourceWatchSuspension: 1,
+});
 
 export function readExecutionCapabilities(value: unknown): ExecutionCapabilities {
   if (value === undefined) return {};

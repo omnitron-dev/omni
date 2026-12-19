@@ -23,7 +23,7 @@ export interface AppExecutionView extends Pick<AppHandle,
   topologyPools: Map<string, { getWorkerIds(): string[] }>;
 }
 
-type HandleMethods = 'startApp' | 'startKnownApp' | 'restartApp' | 'reloadApp' | 'scaleApp';
+type HandleMethods = 'startInstalledStandby' | 'startApp' | 'startKnownApp' | 'restartApp' | 'reloadApp' | 'scaleApp';
 type Methods = Omit<OrchestratorService, HandleMethods | 'getHandle' | 'getWorkerHandle' | 'getChildProcessInfo' | 'getLogs' | 'setConfig' | 'configureReadiness'>;
 
 /** The backend has no direct access to ProcessManager, forks or threads. */
@@ -36,6 +36,7 @@ export interface OrchestratorControl extends Methods {
   getExecutionOwnerPid?(): number;
   /** Native service-manager proof; does not require a new owner protocol. */
   getExecutionOwnerRuntime?(): Promise<import('../services/host-upgrade.js').ApplicationRuntime>;
+  startInstalledStandby(...args: Parameters<OrchestratorService['startInstalledStandby']>): Promise<AppExecutionView & Pick<AppHandle, 'generation'>>;
   startApp(...args: Parameters<OrchestratorService['startApp']>): Promise<AppExecutionView>;
   startKnownApp(name: string): Promise<AppExecutionView | undefined>;
   restartApp(name: string): Promise<AppExecutionView>;

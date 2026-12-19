@@ -43,6 +43,15 @@ describe('owner standby admission', () => {
     })).toThrow();
     expect(() => standbyTopology([...topology, topology[0]!], permit)).toThrow();
   });
+  it('allows a background-only process only as a single explicitly deferred worker', () => {
+    const app = [...topology, { name: 'jobs', module: 'jobs.js' }];
+    const worker = { name: 'jobs', module: 'jobs.js', instances: 1, sideEffects: 'deferred' as const, provides: [] };
+    expect(standbyTopology(app, { ...permit, processes: [...permit.processes, worker] })).toHaveLength(3);
+    expect(() => standbyTopology(app, { ...permit, processes: [...permit.processes, { ...worker, sideEffects: 'none' }] }))
+      .toThrow('Unreviewed');
+    expect(() => standbyTopology(topology, { ...permit, processes: permit.processes.map(p =>
+      p.name === 'render' ? { ...p, sideEffects: 'deferred' } : p) })).toThrow('Unreviewed');
+  });
   it('refuses ordinary starts even when the caller supplies an environment flag', async () => {
     const owner = new OrchestratorService({ child: vi.fn() } as never, {} as never, {} as never);
     await expect(owner.startApp({ name: standbyName(permit), bootstrap: '/app.js', env: { STANDBY: 'true' } }))

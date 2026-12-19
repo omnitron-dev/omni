@@ -24,6 +24,7 @@ import { executionScopeKey, validateStackExecutionIntent, type ExecutionScope, t
  */
 
 import fs from 'node:fs';
+import { assertExited } from '../orchestrator/standby-workers.js';
 import type { AppStatus } from '../config/types.js';
 import type { DaemonStateStore } from './daemon-state-store.service.js';
 
@@ -69,8 +70,25 @@ export class StateStore {
 
   updateExecutionIntent(scope: ExecutionScope, update: (current: StackExecutionIntent) => StackExecutionIntent): StackExecutionIntent {
     const key = `execution:${scope.application === undefined ? 'stack' : 'application'}:${executionScopeKey(scope)}`;
-    return this.store.kvUpdateSync(key,
-      current => validateStackExecutionIntent(update(validateStackExecutionIntent(current))));
+    return this.store.kvUpdateSync(key, current => {
+      const previous = validateStackExecutionIntent(current);
+      const delegation = previous.delegated && structuredClone(previous.delegated);
+      const next = validateStackExecutionIntent(update(previous));
+      if (delegation || next.delegated) {
+        // Read both sides under the same SQLite write transaction.
+        if (scope.stack !== 'deployed' || scope.application !== undefined) throw Error('Invalid delegation scope');
+        const successor = this.getStackIntent({ project: scope.project, stack: 'deployed-b' });
+        if (delegation) {
+          if (successor.phase !== 'stopped' || successor.revision !== delegation.revision + 1 ||
+              successor.fingerprint !== delegation.requiredStop)
+            throw Error('Successor stop must be confirmed before resuming delegated work');
+          for (const pid of delegation.pids) assertExited(pid, 'Successor');
+        }
+        if (next.delegated && (successor.phase !== 'running' || successor.revision !== next.delegated.revision))
+          throw Error('Standby changed before delegation');
+      }
+      return next;
+    });
   }
   /** Cached snapshot for synchronous `load()` after `init()` ran. */
   private cached: PersistedState | null = null;

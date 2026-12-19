@@ -224,7 +224,7 @@ test('automatic return requires the controller to bind the failed launch, with n
   assert.equal(invocations.at(-1), reverse.digest);
 });
 
-async function retained(t, sample) {
+async function retained(t, sample, transition = 'preserve') {
   const f = await fixture(t);
   const { first, second, projects, plan, forward, starts, serving, select, operation } = f;
   const proof = { mode: 'applications-only', continuity: 'interrupted', owner: hash('owner'), inventory: hash('inventory'),
@@ -233,7 +233,7 @@ async function retained(t, sample) {
   const reverse = { ...plan(first, second), preservation: { ...proof,
     sourcePlacement: hash('changed'), forward: proof.rollback, rollback: proof.forward } };
   projects.checkRelease = async r => {
-    assert.equal(r.infrastructure, 'preserve');
+    assert.equal(r.infrastructure, transition);
     return { ok: true, deployment: r.release === first.release ? reverse : forward };
   };
   const get = projects.getStack;
@@ -250,7 +250,7 @@ async function retained(t, sample) {
     return info;
   };
   projects.deployReviewedRelease = async r => {
-    assert.equal(r.infrastructure, 'preserve');
+    assert.equal(r.infrastructure, transition);
     starts.push(r.release);
     const next = r.release === first.release ? first : second;
     select(serving(next, operation(next === first ? reverse : forward, 'confirmed')));
@@ -260,11 +260,30 @@ async function retained(t, sample) {
 }
 
 test('a preserved start must never authorize a request for uninterrupted service', async t => {
-  const { run, starts, forward } = await retained(t);
+  const { run, starts } = await retained(t, undefined, 'seamless');
   await assert.rejects(run({ transition: 'seamless' }), /overlapping generations/);
-  delete forward.preservation;
-  await assert.rejects(run({ transition: 'preserve' }), /preservation proof/);
+  const interrupted = await retained(t);
+  delete interrupted.forward.preservation;
+  await assert.rejects(interrupted.run({ transition: 'preserve' }), /preservation proof/);
+  assert.deepEqual(interrupted.starts, []);
   assert.deepEqual(starts, []);
+});
+
+test('seamless stays explicit through admission, lost replies and automatic return', async t => {
+  const { run, forward, reverse, starts } = await retained(t, (info) =>
+    info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {}, 'seamless');
+  const a = hash('previous'), b = hash('candidate');
+  for (const plan of [forward, reverse]) {
+    Object.assign(plan.stop, { applications: [], containers: [] });
+    Object.assign(plan.preservation, { mode: 'overlap', continuity: 'uninterrupted',
+      previousRoute: plan === forward ? a : b, nextRoute: plan === forward ? b : a, workerFence: hash('workers') });
+  }
+  forward.stop.applications = ['catalog'];
+  await assert.rejects(run({ transition: 'seamless' }), /overlapping generations/);
+  assert.deepEqual(starts, []);
+  forward.stop.applications = [];
+  await assert.rejects(run({ transition: 'seamless' }), /rollback confirmed/);
+  assert.deepEqual(starts, ['two', 'one']);
 });
 
 test('the original launch must yield three different healthy observations after a lost reply', async t => {

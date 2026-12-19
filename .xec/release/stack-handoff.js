@@ -24,7 +24,7 @@ export function requireServing(info, receipt, profile) {
 // qualified post-write return. Matching release names alone grant no authority.
 export async function reviewSwitch(projects, profile, current, next, recovery, pipelines, transition) {
   let admission;
-  try { admission = await admittedDeployment(projects, profile, next, recovery, !!transition); }
+  try { admission = await admittedDeployment(projects, profile, next, recovery, transition); }
   catch (error) {
     if (transition || recovery || error.migrationHistory?.kind !== 'added-migrations' || !pipelines) throw error;
     // A previous qualification for exactly these bytes may already exist.
@@ -68,7 +68,8 @@ function preservationFor(plan, transition) {
   if (transition === 'seamless') {
     if (p.mode !== 'overlap' || p.continuity !== 'uninterrupted' || !hash(p.previousRoute) ||
         !hash(p.nextRoute) || p.previousRoute === p.nextRoute || !hash(p.workerFence) ||
-        plan.stop.applications?.length !== 0 || plan.stop.containers?.length !== 0)
+        !Array.isArray(plan.stop.applications) || plan.stop.applications.length !== 0 ||
+        !Array.isArray(plan.stop.containers) || plan.stop.containers.length !== 0)
       throw Error('Controller has not admitted overlapping generations. The serving release is unchanged');
   } else if (transition !== 'preserve' || p.mode !== 'applications-only' || p.continuity !== 'interrupted') {
     throw Error('Unexpected preservation mode');
@@ -138,7 +139,7 @@ export async function handoff(profile, projects, intent, save, progress, options
     signal?.throwIfAborted();
     progress({ phase: intent.returnOf ? 'rollback' : 'deploy', release: target.release, review: intent.review });
     await projects.deployReviewedRelease({ ...scope, release: target.release, review: intent.review,
-      ...(intent.transition && { infrastructure: 'preserve' }),
+      ...(intent.transition && { infrastructure: intent.transition }),
       ...(intent.recovery && { recovery: intent.recovery }) });
   };
   let lastError, failedLaunch;
@@ -153,7 +154,7 @@ export async function handoff(profile, projects, intent, save, progress, options
     // The initial caller has just obtained the complete controller admission.
     // After interruption, re-read the exact stored operation before continuing.
     if (!options.admitted || attempt > 0) {
-      const { plan, phase } = await admittedDeployment(projects, profile, target, intent.recovery, !!intent.transition);
+      const { plan, phase } = await admittedDeployment(projects, profile, target, intent.recovery, intent.transition);
       if (intent.transition && owns(info.deploymentOperation, intent, profile) &&
           info.deploymentOperation.phase === 'starting' && !['starting', 'confirmed'].includes(phase))
         throw Error('The controller did not retain its submitted start');
@@ -186,7 +187,7 @@ export async function handoff(profile, projects, intent, save, progress, options
       latest.selectedRelease?.id !== target.release || latest.selectedRelease.manifestSha256 !== target.manifestSha256)
     throw lastError ?? Error('Cannot prove a failed launch owned by this operation');
   const fallback = await pinnedSource(projects, profile, intent.fallback);
-  const { plan, phase } = await admittedDeployment(projects, profile, fallback, undefined, !!intent.transition);
+  const { plan, phase } = await admittedDeployment(projects, profile, fallback, undefined, intent.transition);
   if (phase !== 'planned' || (plan.recoveryOf !== intent.review && (!failedLaunch || plan.recoveryOf !== undefined)) || !matches(target, plan.rollback) ||
       plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this partial launch');
   const reverseProof = preservationFor(plan, intent.transition);

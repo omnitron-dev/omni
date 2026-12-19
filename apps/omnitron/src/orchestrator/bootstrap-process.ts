@@ -15,6 +15,7 @@
 
 import 'reflect-metadata';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { Application } from '@omnitron-dev/titan';
 import { createToken } from '@omnitron-dev/titan/nexus';
 import { Errors } from '@omnitron-dev/titan/errors';
@@ -22,11 +23,12 @@ import { HttpTransport, type HttpTrafficSnapshot } from '@omnitron-dev/titan/net
 import { WebSocketTransport } from '@omnitron-dev/titan/netron/transport/websocket';
 import { loadBootstrapConfig } from './bootstrap-loader.js';
 import { listenerPorts, standbyTopology, type StandbyPermit } from './standby-topology.js';
+import { StandbyActivation } from './standby-activation.js';
 import { compileCustomRoutes } from './http-routes.js';
 import type { AppHealthAnswer, IAppDefinition, IProcessEntry } from '../config/types.js';
 import type { IProcessTraffic } from '@omnitron-dev/titan-pm';
 import { pathToFileURL } from 'node:url';
-import { RUNTIME_CONTEXT, verifyInstalledRuntime, importRuntimeModule } from '../runtime/context.js';
+import { RUNTIME_CONTEXT, verifyInstalledRuntime, importRuntimeModule, type InstalledRuntimeContext } from '../runtime/context.js';
 import { queryTopologyService } from './topology-query.js';
 
 /**
@@ -328,6 +330,9 @@ class BootstrapProcess {
   private entry: IProcessEntry | null = null;
   private app: Application | null = null;
   private port: number | null = null;
+  #standby?: StandbyActivation;
+  #initialized = false;
+  #closing = false;
 
   /**
    * Initialize the bootstrap process by loading config and starting the Application.
@@ -340,24 +345,26 @@ class BootstrapProcess {
     bootstrapPath: string;
     processName?: string;
     portOffset?: number;
-    __standby?: { processes: StandbyPermit['processes']; ports: number[] };
+    __standby?: { processes: StandbyPermit['processes']; ports: number[]; capabilitySha256?: string };
     bundledModulePath?: string;
     __daemonSocketUrl?: string;
     __topologyConnects?: string[];
   }): Promise<void> {
+    if (this.#initialized || this.#closing) throw Error('Bootstrap process cannot be initialized twice');
+    this.#initialized = true;
     const {
       bootstrapPath,
       processName: resolvedProcessName,
       portOffset: resolvedPortOffset,
       bundledModulePath,
-      __daemonSocketUrl: topologySocketUrl,
-      __topologyConnects: topologyAccess,
     } = deps;
 
     // Prefer bundled module path (esbuild pre-built) over tsx runtime
     const hasTsx = !bundledModulePath && (process.execArgv ?? []).some((a) => a.includes('tsx'));
     const bootstrapUrl = pathToFileURL(bootstrapPath);
     const installedContext = await verifyInstalledRuntime(bootstrapUrl);
+    if (deps.__standby && (installedContext.state !== 'verified' || !resolvedProcessName || bundledModulePath !== undefined))
+      throw Error('Standby requires an installed bootstrap and declared process');
     reportStage('config:loading', bootstrapPath);
     this.definition = await loadBootstrapConfig(bootstrapPath, { devMode: hasTsx || !!bundledModulePath });
     reportStage('config:loaded', this.definition.name);
@@ -366,8 +373,7 @@ class BootstrapProcess {
       const shifted = standbyTopology(this.definition.processes, {
         portOffset: resolvedPortOffset ?? 0, processes: deps.__standby.processes,
       });
-      if (!resolvedProcessName || installedContext.state !== 'verified' ||
-          listenerPorts(shifted).join(',') !== deps.__standby.ports.join(','))
+      if (!isDeepStrictEqual(listenerPorts(shifted), deps.__standby.ports))
         throw Error('Standby runtime or listener declaration changed');
     }
 
@@ -386,6 +392,64 @@ class BootstrapProcess {
       }
     }
 
+    // Retain only launch options. The owner capability never goes into
+    // application DI, startup stage details or a second bootstrap call.
+    const options = { bootstrapPath, bundledModulePath, resolvedPortOffset, standby: Boolean(deps.__standby),
+      topologySocketUrl: deps.__daemonSocketUrl, topologyAccess: deps.__topologyConnects };
+    const review = deps.__standby?.processes.find(p => p.name === resolvedProcessName);
+    if (review?.sideEffects === 'deferred' && installedContext.state === 'verified') {
+      const gate = new StandbyActivation(deps.__standby?.capabilitySha256);
+      this.#standby = gate;
+      // The runtime identity is also used as a serializable receipt. The
+      // process-local activation interface must never become part of it.
+      const withStandby = (context: typeof installedContext) =>
+        Object.freeze(Object.defineProperty({ ...context }, 'standby', { value: gate.context }));
+      if (!listenerPorts([this.entry]).length && !this.entry.topology?.expose) {
+        // Do not even import a worker's application module while the
+        // predecessor can still consume jobs. Reopen its installed proof
+        // at activation because the worker may have waited for some time.
+        gate.ready(async () => {
+          const current = await verifyInstalledRuntime(bootstrapUrl);
+          if (current.state !== 'verified' || !isDeepStrictEqual(installedContext, { ...current, observedAt: installedContext.observedAt }))
+            throw Error('Standby installed runtime changed before activation');
+          await this.#startApplication(options, withStandby(current));
+        });
+      } else {
+        try {
+          await this.#startApplication(options, withStandby(installedContext));
+          gate.ready();
+        } catch (error) {
+          await this.shutdown();
+          throw error;
+        }
+      }
+      reportStage('standby:ready');
+      return;
+    }
+    if (deps.__standby && (review?.sideEffects !== 'none' || deps.__standby.capabilitySha256 !== undefined))
+      throw Error('Unexpected standby capability or process');
+    await this.#startApplication(options, installedContext);
+    reportStage('ready');
+  }
+
+  async __activateStandby(capability: unknown): Promise<{ state: 'active'; process: string }> {
+    if (this.#closing || !this.#standby || !this.entry) throw Error('No deferred standby in this process');
+    await this.#standby.activate(capability);
+    if (this.#closing || !this.#standby.context.active) throw Error('Standby process is closing');
+    return { state: 'active', process: this.entry.name };
+  }
+
+  async #startApplication(options: {
+    bootstrapPath: string;
+    bundledModulePath: string | undefined;
+    resolvedPortOffset: number | undefined;
+    topologySocketUrl: string | undefined;
+    topologyAccess: string[] | undefined;
+    standby: boolean;
+  }, installedContext: InstalledRuntimeContext): Promise<void> {
+    if (!this.entry || !this.definition || this.#closing) throw Error('Bootstrap process is not available');
+    const { bootstrapPath, bundledModulePath, resolvedPortOffset, topologySocketUrl, topologyAccess, standby } = options;
+    const bootstrapUrl = pathToFileURL(bootstrapPath);
     // Resolve hooks: process-level overrides app-level
     const hooks = this.entry.hooks ?? this.definition.hooks;
 
@@ -475,7 +539,7 @@ class BootstrapProcess {
 
       const transportOptions: Record<string, unknown> = {
         port: this.port,
-        host: deps.__standby ? '127.0.0.1' : httpConfig.host ?? '0.0.0.0',
+        host: standby ? '127.0.0.1' : httpConfig.host ?? '0.0.0.0',
         cors: httpConfig.cors ?? true,
         requestTimeout: httpConfig.requestTimeout ?? 120_000,
         keepAliveTimeout: httpConfig.keepAliveTimeout ?? 65_000,
@@ -511,7 +575,7 @@ class BootstrapProcess {
 
       const wsOptions: Record<string, unknown> = {
         port: wsPort,
-        host: deps.__standby ? '127.0.0.1' : wsConfig.host ?? '0.0.0.0',
+        host: standby ? '127.0.0.1' : wsConfig.host ?? '0.0.0.0',
         ...(wsConfig.path && { pathPrefix: wsConfig.path }),
         ...(wsConfig.keepAlive && { keepAlive: { enabled: true, ...wsConfig.keepAlive } }),
       };
@@ -549,8 +613,6 @@ class BootstrapProcess {
       await hooks.afterStart(this.app);
       reportStage('hook:afterStart:done');
     }
-
-    reportStage('ready');
   }
 
   /**
@@ -561,6 +623,7 @@ class BootstrapProcess {
   @HealthCheck()
   async checkHealth(): Promise<AppHealthAnswer> {
     if (!this.app) {
+      if (this.#standby) return this.#standby.health();
       return {
         status: 'unhealthy',
         checks: [{ name: 'application', status: 'fail', message: 'the application has not started in this process' }],
@@ -568,11 +631,8 @@ class BootstrapProcess {
     }
 
     const hooks = this.entry?.hooks ?? this.definition?.hooks;
-    if (hooks?.onHealthCheck) {
-      return hooks.onHealthCheck(this.app);
-    }
-
-    return { status: 'healthy' };
+    const answer: AppHealthAnswer = hooks?.onHealthCheck ? await hooks.onHealthCheck(this.app) : { status: 'healthy' };
+    return this.#standby?.health(answer) ?? answer;
   }
 
   /**
@@ -580,6 +640,9 @@ class BootstrapProcess {
    */
   @OnShutdown()
   async shutdown(): Promise<void> {
+    this.#closing = true;
+    await this.#standby?.close();
+    if (this.#standby && !this.app) return;
     const hooks = this.entry?.hooks ?? this.definition?.hooks;
 
     if (hooks?.beforeStop && this.app) {

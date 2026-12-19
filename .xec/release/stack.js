@@ -185,10 +185,12 @@ export async function planStackRecovery(file, options) {
   } finally { await client.disconnect(); }
 }
 
-export async function admittedDeployment(service, profile, receipt, recovery, preserve = false) {
+export async function admittedDeployment(service, profile, receipt, recovery, transition) {
   const { project, stack, nodeId } = profile, { release } = receipt;
-  if (preserve && recovery) throw Error('Preservation cannot run post-write recovery migrations');
-  const input = { project, stack, release, ...(recovery && { recovery }), ...(preserve && { infrastructure: 'preserve' }) };
+  if (transition !== undefined && transition !== 'preserve' && transition !== 'seamless')
+    throw Error('Unknown deployment transition');
+  if (transition && recovery) throw Error('Preservation cannot run post-write recovery migrations');
+  const input = { project, stack, release, ...(recovery && { recovery }), ...(transition && { infrastructure: transition }) };
   const admission = await service.checkRelease(input);
   const plan = admission.deployment;
   if (!admission.ok || !plan)

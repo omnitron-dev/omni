@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import fs from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { build as buildAdapter } from 'esbuild';
+import { ProcessManager } from '@omnitron-dev/titan-pm';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import {
   verifyInstalledRuntime,
   assertArtifactIdentity,
@@ -12,6 +15,8 @@ import {
 import { assertInstalledRuntimeModule, importRuntimeModule } from '../../src/runtime/context.js';
 import { BuildService } from '../../src/orchestrator/build-service.js';
 import BootstrapProcess from '../../src/orchestrator/bootstrap-process.js';
+import { AppHandle } from '../../src/orchestrator/app-handle.js';
+import type { StandbyPermit } from '../../src/orchestrator/standby-topology.js';
 import { linkFixtureDependencies } from '../helpers/installed-dependencies.js';
 import { releaseTreeDigest } from '../../src/release/runtime-provenance.js';
 import { targetRuntime } from '../../src/release/target-runtime.js';
@@ -87,6 +92,126 @@ it('preserves ordinary TS development when no admitted receipt exists', async ()
   process.execArgv = ['--import', 'tsx'];
   expect((await verifyInstalledRuntime(pathToFileURL(path.join(root, 'bootstrap.ts')))).state).toBe('unavailable');
 });
+
+async function standbyFixture(provider: boolean, register = true) {
+  // Keep the fixture's package links outside its signed tree. The module
+  // records its top-level import separately from its application startup.
+  await fs.unlink(path.join(root, '.omnitron-release.json'));
+  await linkFixtureDependencies(root, ['@omnitron-dev/titan', 'reflect-metadata']);
+  const directory = path.join(root, 'installed'), dist = path.join(directory, 'dist');
+  const log = path.join(root, 'calls');
+  await fs.mkdir(dist, { recursive: true });
+  await fs.writeFile(path.join(directory, 'package.json'), '{"type":"module"}');
+  await fs.writeFile(log, '');
+  const bootstrapPath = path.join(dist, 'bootstrap.js');
+  const module = path.join(dist, 'jobs.js');
+  await fs.writeFile(module, `
+    import { appendFileSync } from 'node:fs';
+    import { Module } from '@omnitron-dev/titan';
+    appendFileSync(${JSON.stringify(log)}, 'import ');
+    class Jobs {}
+    Module({})(Jobs);
+    export default Jobs;
+  `);
+  await fs.writeFile(bootstrapPath, `
+    import { appendFileSync } from 'node:fs';
+    import { createToken } from '@omnitron-dev/titan/nexus';
+    const record = text => appendFileSync(${JSON.stringify(log)}, text + ' ');
+    export default { name: 'alias', version: '1', processes: [
+      { name: 'http', module: './api.js', transports: { http: { port: 7001 } } },
+      { name: 'jobs', module: './jobs.js', topology: { expose: ${provider} }, hooks: {
+        beforeCreate() { record('hook'); },
+        afterStart(app) {
+          const value = app.container.resolve(createToken('omnitron.runtime-context'));
+          if (!Object.isFrozen(value) || !Object.isFrozen(value.standby) || value.standby.active ||
+              Object.hasOwn(JSON.parse(JSON.stringify(value)), 'standby')) throw Error('Invalid runtime context');
+          record('started');
+          if (${register}) value.standby.defer('run', () => record('activated'));
+        }
+      } }
+    ] };
+  `);
+  const updated = { ...receipt, root: directory, treeSha256: await releaseTreeDigest(directory) };
+  await fs.writeFile(path.join(directory, '.omnitron-release.json'), JSON.stringify(updated), { mode: 0o600 });
+  const processes: StandbyPermit['processes'] = [
+    { name: 'http', module: './api.js', instances: 1, provides: [], sideEffects: 'none' },
+    { name: 'jobs', module: './jobs.js', instances: 1, provides: provider ? ['Jobs'] : [], sideEffects: 'deferred' },
+  ];
+  const capability = randomBytes(32).toString('hex');
+  const capabilitySha256 = createHash('sha256').update(capability).digest('hex');
+  return {
+    boot: new BootstrapProcess(), capability, module, calls: () => fs.readFile(log, 'utf8'),
+    deps: { bootstrapPath, processName: 'jobs', portOffset: 100, __standby: { processes, ports: [7101], capabilitySha256 } },
+  };
+}
+
+it.each([true, false])('uses the installed runtime to defer a process with provider=%s', async provider => {
+  const { boot, deps, calls, capability } = await standbyFixture(provider);
+  try {
+    await boot.init(deps);
+    await expect(boot.init(deps)).rejects.toThrow('twice');
+    expect(await boot.checkHealth()).toMatchObject({ status: 'degraded', checks: [{ name: 'standby', message: 'ready' }] });
+    await expect(boot.__activateStandby(deps.__standby.capabilitySha256)).rejects.toThrow('capability');
+    expect(await calls()).toBe(provider ? 'hook import started ' : '');
+    const answer = { state: 'active', process: 'jobs' };
+    expect(await Promise.all([boot.__activateStandby(capability), boot.__activateStandby(capability)])).toEqual([answer, answer]);
+    expect(await boot.checkHealth()).toEqual({ status: 'healthy' });
+    expect(await calls()).toBe('hook import started activated ');
+  } finally { await boot.shutdown(); }
+  await expect(boot.__activateStandby(capability)).rejects.toThrow('No deferred standby');
+});
+
+it('rejects an exposed process that starts without registering its deferred work', async () => {
+  const { boot, deps, capability } = await standbyFixture(true, false);
+  await expect(boot.init(deps)).rejects.toThrow('registration');
+  await expect(boot.__activateStandby(capability)).rejects.toThrow('No deferred standby');
+});
+
+it('refuses a replaced module before even invoking the deferred worker startup hook', async () => {
+  const { boot, deps, calls, module, capability } = await standbyFixture(false);
+  try {
+    await boot.init(deps);
+    await fs.appendFile(module, '\n// changed');
+    await expect(boot.__activateStandby(capability)).rejects.toThrow('payload changed');
+    expect(await boot.checkHealth()).toMatchObject({ status: 'unhealthy' });
+    expect(await calls()).toBe('');
+  } finally { await boot.shutdown(); }
+});
+
+it('activates once through the actual supervised child RPC and rejects the fork envelope as a grant', async () => {
+  const { deps, calls, capability } = await standbyFixture(false);
+  const runtime = path.join(root, 'bootstrap-process.mjs');
+  await buildAdapter({
+    entryPoints: [path.resolve(import.meta.dirname, '../../src/orchestrator/bootstrap-process.ts')],
+    outfile: runtime, bundle: true, packages: 'external', platform: 'node', format: 'esm', target: 'node22',
+  });
+  const pm = new ProcessManager(createNullLogger(), { isolation: 'child', testing: { useMockSpawner: false } });
+  const handle = new AppHandle({ name: 'probe/deployed-b/alias', bootstrap: deps.bootstrapPath }, 'bootstrap');
+  const name = handle.name + '/' + deps.processName;
+  try {
+    handle.supervisor = pm.createSupervisor({
+      maxRestarts: 0,
+      children: [{ name, process: runtime, critical: true, spawnOptions: {
+        name, cwd: root, dependencies: deps, allMethodsPublic: true, startupTimeout: 30_000,
+      } }],
+    });
+    await handle.supervisor.start();
+    const proxy = handle.supervisor.getChildProxy(name);
+    expect(pm.getWorkerHandle(proxy.__processId)?.pid).not.toBe(process.pid);
+    expect(await proxy.checkHealth()).toMatchObject({ status: 'degraded', checks: [{ name: 'standby', message: 'ready' }] });
+    await expect(proxy.__activateStandby(deps.__standby.capabilitySha256)).rejects.toThrow();
+    await expect(proxy.init(deps)).rejects.toThrow();
+    expect(await calls()).toBe('');
+    const answer = { state: 'active', process: 'jobs' };
+    expect(await proxy.__activateStandby(capability)).toEqual(answer);
+    expect(await proxy.__activateStandby(capability)).toEqual(answer);
+    expect(await proxy.checkHealth()).toEqual({ status: 'healthy' });
+    expect(await calls()).toBe('hook import started activated ');
+  } finally {
+    try { await handle.supervisor?.stop(); }
+    finally { await pm.shutdown({ force: true, timeout: 10_000 }); }
+  }
+}, 60_000);
 
 async function generatedWorker(source = 'export default 42') {
   await fs.unlink(path.join(root, '.omnitron-release.json'));

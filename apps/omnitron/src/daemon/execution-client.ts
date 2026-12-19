@@ -18,7 +18,7 @@ import { runtimeDiagnostics } from '../monitoring/runtime-diagnostics.js';
 import { RpcConnection } from './rpc-connection.js';
 import { recoveryState } from './recovery-state.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
-import { readExecutionCapabilities, type ExecutionCapabilities } from './execution-capabilities.js';
+import { assertExecutionCapabilities, readExecutionCapabilities, STANDBY_OWNER_CAPABILITIES, type ExecutionCapabilities } from './execution-capabilities.js';
 import type { BuildStamp } from '../shared/build-stamp.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
 
@@ -354,6 +354,8 @@ export class ExecutionClient {
   }
 
   private async submit(method: ExecutionMutation, args: unknown[]): Promise<unknown> {
+    if (method === 'startInstalledStandby' || method === 'retireInstalledPredecessor')
+      assertExecutionCapabilities(this.view().capabilities, STANDBY_OWNER_CAPABILITIES, 'Installed standby');
     if (method === 'suspendSourceWatch' || method === 'resumeSourceWatch') this.requireSourceWatchControl();
     if (method === 'restartAfterChange' && args[1] !== undefined && this.view().capabilities?.['sourceRefresh'] !== 1)
       throw new Error('Execution owner does not support confirmed source refresh; prepare an owner transition before refreshing the development SDK. Backend updates remain available.');
@@ -373,6 +375,26 @@ export class ExecutionClient {
   private async submitMutation(method: ExecutionMutation, args: unknown[]): Promise<unknown> {
     const reply = await this.rpc().mutate({ ...EXECUTION_INVENTORY, grant: this.currentGrant(), sequence: ++this.sequence, method, args });
     this.apply(reply.snapshot);
+    if (method === 'startInstalledStandby') {
+      const entry = args[0], receipt = reply.value;
+      if (!entry || typeof entry !== 'object' || !('name' in entry) || typeof entry.name !== 'string' ||
+          !receipt || typeof receipt !== 'object' || !('appName' in receipt) || receipt.appName !== entry.name ||
+          !('generation' in receipt) || typeof receipt.generation !== 'string' || !receipt.generation ||
+          this.registeredApp(entry.name)?.info.generation !== receipt.generation)
+        throw Error('Standby receipt does not match the observed generation');
+      const handle = this.handle(entry.name);
+      if (handle?.status !== 'online') throw Error('Standby application is no longer online');
+      return handle;
+    }
+    if (method === 'retireInstalledPredecessor') {
+      const receipt = reply.value;
+      if (!receipt || typeof receipt !== 'object' || !('fingerprint' in receipt) ||
+          typeof receipt.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.fingerprint) ||
+          !('processes' in receipt) || typeof receipt.processes !== 'number' ||
+          !Number.isSafeInteger(receipt.processes) || receipt.processes < 0)
+        throw Error('Invalid standby retirement receipt');
+      return { fingerprint: receipt.fingerprint, processes: receipt.processes };
+    }
     if (['startApp', 'startKnownApp', 'restartApp', 'reloadApp', 'scaleApp'].includes(method)) {
       return reply.value ? this.handle((reply.value as { appName: string }).appName) : undefined;
     }

@@ -79,6 +79,7 @@ import type {
 } from '../config/types.js';
 import { AppHandle } from './app-handle.js';
 import { listenerPorts, standbyName, standbyScope, standbyTopology, verifyStandbyServices, type StandbyPermit } from './standby-topology.js';
+import { captureMembers, StandbyWorkers, startStandbyWorkers, type WorkerActivation } from './standby-workers.js';
 import { verifyLaunchRelease } from '../release/runtime-provenance.js';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
 import { parsePsLine, parsePsBatch } from './ps-metrics.js';
@@ -155,6 +156,20 @@ interface InstalledLaunch {
 interface ReleaseMembership {
   pools: Array<{ name: string; pool: IProcessPool<unknown>; ids: string[] }>;
   workers: Array<{ id: string; worker: IWorkerHandle }>;
+}
+
+interface InstalledStandby {
+  permit: StandbyPermit;
+  workers: StandbyWorkers;
+  check: () => void;
+  successor?: ReturnType<typeof captureMembers>;
+  retirement?: string;
+}
+
+// Bind stops to the owner's exact, ordered app/generation inventory. An
+// empty replacement inventory after a crash must not release a delegation.
+function stopFingerprint(plan: ExecutionPlan) {
+  return createHash('sha256').update(JSON.stringify(plan)).digest('hex');
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -974,7 +989,7 @@ export class OrchestratorService extends EventEmitter {
     return pids;
   }
 
-  private readonly standby = new WeakMap<AppHandle, { permit: StandbyPermit; check: () => void }>();
+  private readonly standby = new WeakMap<AppHandle, InstalledStandby>();
 
   /** Owner-internal admission only. No declaration, RPC or environment variable
    * grants a second execution. The caller must independently attest passivity. */
@@ -990,6 +1005,7 @@ export class OrchestratorService extends EventEmitter {
     if (!source || !this.installedLaunches.has(source)) throw Error('Missing installed standby predecessor');
     const fence = this.releaseObservationFence(source);
     const revision = source.releaseRevision, members = this.releaseMembership(source, true).workers;
+    const membership = captureMembers(members);
     const check = () => {
       fence();
       this.assertAppStartAllowed(permit.source);
@@ -999,16 +1015,109 @@ export class OrchestratorService extends EventEmitter {
           revision !== source.releaseRevision || source.release.state !== 'confirmed' ||
           (source.release.consumer?.manifestSha256 ?? source.release.manifestSha256) !== permit.sourceManifest)
         throw Error('Standby predecessor changed');
-      const current = this.releaseMembership(source, true).workers;
-      if (current.length !== members.length || current.some(({ id, worker }, i) =>
-          members[i]?.id !== id || members[i]?.worker !== worker)) throw Error('Standby predecessor membership changed');
+      membership(this.releaseMembership(source, true).workers);
     };
     check();
     return this.lifecycleQueue.enqueue(name, 'start', async () => {
       check();
       if (this.handles.has(name) || this.appStopIntents.get(name)?.stopped)
         throw Error('Standby identity is occupied or stopped');
-      return this.startAppInternal(entry, cfg, permit.installed, { permit, check });
+      const workers = new StandbyWorkers(permit, members.map(member => member.worker));
+      const staged: InstalledStandby = { permit, check, workers };
+      return this.startAppInternal(entry, cfg, permit.installed, staged);
+    });
+  }
+
+  /** The original stop is already durable before the private process grants
+   * can be used. A lost acknowledgement can only rejoin this exact handoff. */
+  private async activateInstalledStandby(stop: StackExecutionReceipt, candidate: StackExecutionPlan) {
+    const old = structuredClone(stop), next = structuredClone(candidate);
+    const scope = { project: old.project, stack: old.stack };
+    if (scope.stack !== 'deployed' || next.project !== scope.project || next.stack !== 'deployed-b' ||
+        next.phase !== 'running' || !next.apps.length || (old as ExecutionReceipt).application !== undefined ||
+        (next as ExecutionPlan).application !== undefined)
+      throw Error('Invalid standby handoff scopes');
+    const stopIntent = this.stateStore.getStackIntent(scope);
+    const fingerprint = topologyRevision({ kind: 'activate-standby', scope, stop: stopIntent.fingerprint,
+      operation: old.operationId, revision: old.revision, stopped: old.stopped, next });
+    return this.executionOperation(scope, old.operationId, fingerprint, async () => {
+      this.assertExecutionIdle(next);
+      const earlier = this.stackExecutionPlan(scope);
+      if (earlier.phase !== 'stopped' || earlier.revision !== old.revision ||
+          earlier.apps.length !== next.apps.length || earlier.apps.length !== old.stopped.length ||
+          earlier.apps.some((app, i) => app.name !== old.stopped[i]) ||
+          topologyRevision(this.stackExecutionPlan(next)) !== topologyRevision(next))
+        throw Error('Standby requires the complete stopped predecessor and live successor');
+      const tasks: WorkerActivation[] = [];
+      const pids: number[] = [];
+      const guards: Array<() => void> = [];
+      const manifests = new Set<string>(), sources = new Set<string>();
+      for (const [i, app] of next.apps.entries()) {
+        const predecessor = earlier.apps[i]!;
+        const handle = this.handles.get(app.name);
+        const staged = handle && this.standby.get(handle);
+        if (!handle || !staged?.successor || staged.retirement !== old.operationId || standbyName(staged.permit) !== app.name ||
+            staged.permit.source !== predecessor.name || staged.permit.generation !== predecessor.generation ||
+            !handle.supervisor || handle.status !== 'online' || handle.release.state !== 'confirmed')
+          throw Error('Standby application was not admitted for this predecessor');
+        const { workers, permit, successor } = staged;
+        const members = this.releaseMembership(handle, true).workers;
+        successor(members);
+        for (const { worker } of members) {
+          if (!worker.pid || pids.includes(worker.pid)) throw Error('Ambiguous standby pid');
+          pids.push(worker.pid);
+        }
+        const previous = this.retainedApp(predecessor.name, predecessor.generation);
+        if ((previous.binding.consumer ?? previous.binding).manifestSha256 !== permit.sourceManifest)
+          throw Error('Predecessor manifest changed');
+        sources.add(permit.sourceManifest);
+        manifests.add((permit.installed.consumer ?? permit.installed).manifestSha256);
+        const fence = this.releaseObservationFence(handle);
+        const revision = handle.releaseRevision;
+        guards.push(() => {
+          fence();
+          workers.assertRetired();
+          this.assertApplicationFence(app.name);
+          successor(this.releaseMembership(handle, true).workers);
+          if (standbyName(permit) !== app.name || handle.releaseRevision !== revision ||
+              handle.generation !== app.generation || handle.status !== 'online' ||
+              handle.release.state !== 'confirmed' ||
+              (handle.release.consumer ?? handle.release).manifestSha256 !== (permit.installed.consumer ?? permit.installed).manifestSha256)
+            throw Error('Standby membership changed during activation');
+        });
+        for (const proc of permit.processes) {
+          if (proc.sideEffects !== 'deferred') continue;
+          const listener = handle.topologyProcesses?.find(p => p.name === proc.name)?.transports;
+          tasks.push(workers.activation(proc.name, proc.provides.length ? 'provider' :
+            listener?.http || listener?.websocket ? 'listener' : 'background',
+          handle.supervisor.getChildProxy(`${app.name}/${proc.name}`)));
+        }
+      }
+      if (sources.size !== 1 || manifests.size !== 1) throw Error('Mixed standby release pair');
+      const verify = () => {
+        this.assertExecutionIdle(next);
+        const current = this.stateStore.getStackIntent(scope);
+        if (current.operationId !== old.operationId || current.phase !== 'stopped' || current.revision !== old.revision ||
+            (current.delegated && current.delegated.fingerprint !== fingerprint) ||
+            topologyRevision(this.stackExecutionPlan(next)) !== topologyRevision(next))
+          throw Error('Standby handoff was superseded');
+        for (const guard of guards) guard();
+      };
+      verify();
+      if (!this.stateStore.getStackIntent(scope).delegated) {
+        const requiredStop = stopFingerprint(this.stackExecutionPlan(next));
+        this.stateStore.updateStackIntent(scope, current => {
+          if (current.phase !== 'stopped' || current.revision !== old.revision ||
+              current.operationId !== old.operationId || current.delegated) throw Error('Standby stop changed');
+          return { ...current, delegated: { stack: 'deployed-b', revision: next.revision, fingerprint, requiredStop, pids } };
+        });
+      }
+      await startStandbyWorkers(tasks, () => {
+        verify();
+        if (this.stateStore.getStackIntent(scope).delegated?.fingerprint !== fingerprint)
+          throw Error('Worker delegation was lost');
+      });
+      return { fingerprint, processes: tasks.length };
     });
   }
 
@@ -1065,7 +1174,7 @@ export class OrchestratorService extends EventEmitter {
   }
 
   private async startAppInternal(entry: IEcosystemAppEntry, config?: IEcosystemConfig, installed?: InstalledAppBinding,
-    standby?: { permit: StandbyPermit; check: () => void }): Promise<AppHandle> {
+    standby?: InstalledStandby): Promise<AppHandle> {
     if (standbyScope(entry.name) !== Boolean(standby)) throw Error('Invalid standby admission');
     standby?.check();
     assertApplicationInstances(entry);
@@ -1219,6 +1328,7 @@ export class OrchestratorService extends EventEmitter {
         standby.check();
         if (handle.status !== 'online') throw Error('Standby did not become ready');
         requireInstalledBinding(handle.release, installedEntryRevision(entry, cfg, this.cwd), installed);
+        standby.successor = captureMembers(this.releaseMembership(handle, true).workers);
       }
       // «App started» only for an app that is. It was logged in the same
       // millisecond as a child's «Process failed to start», for an app whose
@@ -1610,6 +1720,42 @@ export class OrchestratorService extends EventEmitter {
     return this.stopExecution(request);
   }
 
+  /** Only an authenticated owner operation which already witnessed the new
+   * route may request delegation. A routine stack stop never grants it. */
+  async retireInstalledPredecessor(request: StackExecutionStop, candidate: StackExecutionPlan) {
+    const { plan, operationId } = structuredClone(request);
+    const next = structuredClone(candidate);
+    if (plan.stack !== 'deployed' || plan.phase !== 'running' || next.stack !== 'deployed-b' ||
+        next.project !== plan.project || next.phase !== 'running' || !next.apps.length ||
+        next.apps.length !== plan.apps.length || topologyRevision(this.stackExecutionPlan(next)) !== topologyRevision(next))
+      throw Error('Expected both complete installed generations');
+    const stages = next.apps.map((app, i) => {
+      const handle = this.handles.get(app.name);
+      const staged = handle && this.standby.get(handle);
+      if (!handle || !staged?.successor || staged.permit.source !== plan.apps[i]?.name ||
+          staged.permit.generation !== plan.apps[i]?.generation || handle.status !== 'online' ||
+          handle.release.state !== 'confirmed') throw Error('Unconfirmed standby replacement');
+      staged.successor(this.releaseMembership(handle, true).workers);
+      return staged;
+    });
+    const intent = this.stateStore.getStackIntent(plan);
+    if (intent.phase === 'running') {
+      if (topologyRevision(this.stackExecutionPlan(plan)) !== topologyRevision(plan))
+        throw Error('Predecessor changed during handoff');
+      for (const staged of stages) staged.check();
+      for (const staged of stages) staged.retirement = operationId;
+    } else if (intent.operationId !== operationId || stages.some(stage => stage.retirement !== operationId))
+      throw Error('Unrelated predecessor stop');
+    if (intent.phase === 'stopped') {
+      if (intent.fingerprint !== stopFingerprint(plan) ||
+          intent.revision !== plan.revision + 1) throw Error('Changed retirement request');
+      return this.activateInstalledStandby({ project: plan.project, stack: plan.stack, operationId,
+        revision: intent.revision, stopped: plan.apps.map(app => app.name), observedAt: new Date().toISOString() }, next);
+    }
+    const stopped = await this.stopStackExecution({ plan, operationId });
+    return this.activateInstalledStandby(stopped, next);
+  }
+
   stopExecution(request: ExecutionStop): Promise<ExecutionReceipt> {
     const fingerprint = topologyRevision({ kind: 'stop', plan: request.plan });
     return this.executionOperation(request.plan, request.operationId, fingerprint, () => this.stopExecutionNow(request));
@@ -1617,7 +1763,7 @@ export class OrchestratorService extends EventEmitter {
 
   private async stopExecutionNow({ operationId, plan }: ExecutionStop): Promise<ExecutionReceipt> {
     const key = executionScopeKey(plan);
-    const fingerprint = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+    const fingerprint = stopFingerprint(plan);
     const prior = this.stateStore.getExecutionIntent(plan);
     const retry = prior.operationId === operationId && prior.fingerprint === fingerprint;
     if (prior.operationId === operationId && !retry) throw new Error('Stop operation identity was reused with different arguments');
@@ -2810,8 +2956,9 @@ export class OrchestratorService extends EventEmitter {
       topology = standbyTopology(topology, standby.permit, occupied);
       handle.topologyProcesses = topology;
     }
-    const shifted = standby ? { portOffset: standby.permit.portOffset,
-      __standby: { processes: standby.permit.processes, ports: listenerPorts(topology) } } : {};
+    const shifted = (name: string) => standby ? { portOffset: standby.permit.portOffset,
+      __standby: { processes: standby.permit.processes, ports: listenerPorts(topology),
+        ...standby.workers.dependency(name) } } : {};
     const policy = buildRestartPolicy(entry, config);
     const spawnEnv = withClosureLibraryPath(entry.env, entry.releaseRoot
       ? { verifiedRoot: entry.releaseRoot } : [entry.cwd, bootstrapAbsPath]);
@@ -2863,7 +3010,7 @@ export class OrchestratorService extends EventEmitter {
           ...(spawnEnv && { env: spawnEnv }),
           cwd: entry.cwd ?? this.cwd,
           dependencies: {
-            ...shifted,
+            ...shifted(procEntry.name),
             bootstrapPath: bootstrapAbsPath,
             processName: procEntry.name,
             ...(bundledModulePath && { bundledModulePath }),
@@ -2968,7 +3115,7 @@ export class OrchestratorService extends EventEmitter {
         ...(spawnEnv && { env: spawnEnv }),
         cwd: entry.cwd ?? this.cwd,
         dependencies: {
-          ...shifted,
+          ...shifted(procEntry.name),
           bootstrapPath: bootstrapAbsPath,
           processName: procEntry.name,
           ...(bundledModulePath && { bundledModulePath }),

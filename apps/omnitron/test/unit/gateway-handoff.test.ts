@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, unlin
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { GatewayHandoff, type GatewayGeneration, type GatewayWitness } from '../../src/infrastructure/gateway-handoff.js';
+import { GatewayHandoff, type GatewayGeneration, type GatewayWitness, type InstalledGatewayTransfer } from '../../src/infrastructure/gateway-handoff.js';
 import { releaseTreeDigest } from '../../src/release/runtime-provenance.js';
 import { selectDirectGatewayBuild } from '../../src/infrastructure/gateway-static-selector.js';
 
@@ -37,6 +37,69 @@ async function fixture() {
     readlink(join(root, live, 'api.sock')), readlink(join(root, live, 'stream.sock'))]);
   return { root, a, b, gateway, before, witness, seen, read };
 }
+
+async function installed() {
+  const state = await fixture();
+  const allocation = (stack: string) => ({
+    project: 'sample', stack, phase: 'running' as const, revision: 1,
+    apps: [{ name: 'sample/' + stack + '/api', generation: randomUUID() }],
+  });
+  const plan = allocation('deployed'), candidate = allocation('deployed-b');
+  const retire = vi.fn(async () => ({ fingerprint: '1'.repeat(64), processes: 1 }));
+  const drain = vi.fn(async () => { expect((await state.read())[0]).toBe('b'); });
+  const transfer: InstalledGatewayTransfer = {
+    stop: { plan, operationId: randomUUID() }, candidate, drain, admit: vi.fn(async () => {}),
+    execution: {
+      retireInstalledPredecessor: retire,
+      inspectStackExecution: async ({ stack }) => stack === 'deployed' ? plan : candidate,
+      getApp(name) {
+        const first = name === plan.apps[0]!.name;
+        const generation = (first ? plan : candidate).apps[0]!.generation;
+        return { name, generation, status: 'online', pid: first ? 1 : 2, instances: 1, mode: 'bootstrap',
+          cpu: 0, memory: 0, uptime: 1, port: null, critical: false, restarts: 0,
+          release: { state: 'confirmed', releaseId: first ? 'old' : 'new', observedAt: new Date().toISOString(),
+            artifactSha256: '1'.repeat(64), manifestSha256: (first ? state.a : state.b).manifestSha256,
+            basis: 'verified-launch', launchId: generation } };
+      },
+    },
+  };
+  const run = () => state.gateway.switch(state.before.id, state.b, state.witness, transfer);
+  return { ...state, transfer, retire, drain, run };
+}
+
+it('automatically restores all routes on a drain failure, without retiring workers', async () => {
+  const { read, drain, run, retire } = await installed();
+  const previous = await read();
+  drain.mockRejectedValueOnce(Error('requests outstanding'));
+  await expect(run()).rejects.toThrow('requests outstanding');
+  expect(await read()).toEqual(previous);
+  expect(retire).not.toHaveBeenCalled();
+});
+
+it('rechecks live membership after draining the predecessor', async () => {
+  const { drain, transfer, read, run, retire } = await installed();
+  const previous = await read();
+  drain.mockImplementationOnce(async () => { transfer.candidate.apps[0]!.generation = randomUUID(); });
+  await expect(run()).rejects.toThrow('allocation changed');
+  expect(await read()).toEqual(previous);
+  expect(retire).not.toHaveBeenCalled();
+});
+
+it('only rejoins the pinned owner operation after uncertain retirement and never repeats a confirmed transfer', async () => {
+  const { gateway, witness, before, b, read, drain, run, retire, transfer } = await installed();
+  retire.mockRejectedValueOnce(Error('lost reply'));
+  await expect(run()).rejects.toThrow('lost reply');
+  expect((await read())[0]).toBe('b');
+  await expect(gateway.recover(witness)).rejects.toThrow('exact installed worker transfer');
+  await expect(gateway.switch(before.id, b, witness, { ...transfer, stop: { ...transfer.stop, operationId: randomUUID() } }))
+    .rejects.toThrow('exact installed worker transfer');
+  const receipt = await run();
+  expect(await run()).toEqual(receipt);
+  expect(drain).toHaveBeenCalledTimes(1);
+  expect(retire).toHaveBeenCalledTimes(2);
+  expect(retire.mock.calls[0]).toEqual(retire.mock.calls[1]);
+  expect((await read())[0]).toBe('b');
+});
 
 it('publishes the entire verified gateway in one rename and joins a lost reply', async () => {
   const { root, a, b, gateway, before, witness, read } = await fixture();

@@ -5,6 +5,9 @@ export interface ExecutionScope extends StackExecutionScope { application?: stri
 export interface StackExecutionIntent {
   revision: number;
   phase: 'running' | 'stopping' | 'stopped' | 'starting';
+  /** Persist before delegating any background work. Only a later, durable
+   * whole-stack stop of the successor can release the old application set. */
+  delegated?: { stack: 'deployed-b'; revision: number; fingerprint: string; requiredStop: string; pids: number[] };
   remaining?: string[];
   pendingApp?: string;
   operationId?: string;
@@ -65,6 +68,13 @@ export function executionScopeOwns(scope: ExecutionScope, name: string): boolean
 export function validateStackExecutionIntent(value: StackExecutionIntent | null): StackExecutionIntent {
   if (value === null) return { revision: 0, phase: 'running' };
   if (!Number.isSafeInteger(value.revision) || value.revision < 0 ||
+      (value.delegated !== undefined && (value.phase !== 'stopped' || value.delegated?.stack !== 'deployed-b' ||
+        !Number.isSafeInteger(value.delegated.revision) || value.delegated.revision < 0 ||
+        !Array.isArray(value.delegated.pids) || value.delegated.pids.length === 0 ||
+        !value.delegated.pids.every(pid => Number.isSafeInteger(pid) && pid > 0) ||
+        new Set(value.delegated.pids).size !== value.delegated.pids.length ||
+        typeof value.delegated.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(value.delegated.fingerprint) ||
+        typeof value.delegated.requiredStop !== 'string' || !/^[a-f0-9]{64}$/.test(value.delegated.requiredStop))) ||
       !['running', 'stopping', 'stopped', 'starting'].includes(value.phase) ||
       (value.phase === 'starting' && (!Array.isArray(value.remaining) || !value.remaining.length ||
         !value.remaining.every(name => typeof name === 'string') || new Set(value.remaining).size !== value.remaining.length ||

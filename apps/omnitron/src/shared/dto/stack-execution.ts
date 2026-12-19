@@ -2,12 +2,18 @@
 export interface StackExecutionScope { project: string; stack: string }
 /** A child scope never grants authority over the other applications of its stack. */
 export interface ExecutionScope extends StackExecutionScope { application?: string }
+export type InstalledStack = 'deployed' | 'deployed-b';
+export function oppositeInstalledStack(stack: string): InstalledStack {
+  if (stack === 'deployed') return 'deployed-b';
+  if (stack === 'deployed-b') return 'deployed';
+  throw Error('Invalid delegation scope');
+}
 export interface StackExecutionIntent {
   revision: number;
   phase: 'running' | 'stopping' | 'stopped' | 'starting';
   /** Persist before delegating any background work. Only a later, durable
    * whole-stack stop of the successor can release the old application set. */
-  delegated?: { stack: 'deployed-b'; revision: number; fingerprint: string; requiredStop: string; pids: number[] };
+  delegated?: { stack: InstalledStack; revision: number; fingerprint: string; requiredStop: string; pids: number[] };
   remaining?: string[];
   pendingApp?: string;
   operationId?: string;
@@ -23,7 +29,8 @@ export interface InstalledAppBinding {
 }
 export interface StackExecutionPlan extends StackExecutionScope {
   revision: number;
-  phase: StackExecutionIntent['phase'];
+  /** Passive listeners may be observed while their durable intent remains stopped. */
+  phase: StackExecutionIntent['phase'] | 'standby';
   apps: Array<{ name: string; generation: string; installed?: InstalledAppBinding }>;
 }
 export interface InstalledStackExecutionPlan extends StackExecutionPlan {
@@ -65,10 +72,13 @@ export function executionScopeOwns(scope: ExecutionScope, name: string): boolean
   const key = executionScopeKey(scope);
   return scope.application === undefined ? name.startsWith(`${key}/`) : name === key;
 }
-export function validateStackExecutionIntent(value: StackExecutionIntent | null): StackExecutionIntent {
+export function validateStackExecutionIntent(value: StackExecutionIntent | null, scope: ExecutionScope): StackExecutionIntent {
   if (value === null) return { revision: 0, phase: 'running' };
+  if (value.delegated !== undefined &&
+      (scope.application !== undefined || value.delegated?.stack !== oppositeInstalledStack(scope.stack)))
+    throw Error('Invalid delegation scope');
   if (!Number.isSafeInteger(value.revision) || value.revision < 0 ||
-      (value.delegated !== undefined && (value.phase !== 'stopped' || value.delegated?.stack !== 'deployed-b' ||
+      (value.delegated !== undefined && (value.phase !== 'stopped' ||
         !Number.isSafeInteger(value.delegated.revision) || value.delegated.revision < 0 ||
         !Array.isArray(value.delegated.pids) || value.delegated.pids.length === 0 ||
         !value.delegated.pids.every(pid => Number.isSafeInteger(pid) && pid > 0) ||

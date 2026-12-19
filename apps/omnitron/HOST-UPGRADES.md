@@ -119,6 +119,25 @@ an exclusive worker assignment and a plan that stops no applications or
 containers. A controller offering only an application stop cannot activate
 this mode. Preparation remains available with `--until prepare`.
 
+The private owner contract `installedStandby@2` supports a second handoff
+back to a fresh generation on the original ports. The receiver must supply
+the stopped generation in `replaces`, the exact serving inventory, and a new
+operation ID. Only a return from `deployed-b` can use an explicit zero port
+offset. Listeners stay on loopback. The receiver verifies existing socket
+units and probes every required operation before retiring the serving group.
+The stopped slot remains fenced while its new listeners report `standby`.
+After all former PIDs exit, one SQLite transaction rotates both ownership
+records. Only then can the new workers receive their grants.
+
+Before dispatch the gateway can restore the serving route on its own.
+After a lost reply, rejoin the exact transfer. The admission deadline still
+applies to new transfers. A changed worker identity or partially failed
+activation requires reconciliation. A direct route change or a process
+restart cannot reassign the work. The owner contract alone does not grant
+a seamless deployment. The controller still needs a receiver review for
+both directions and a compatible installed bootstrap. The application-only
+deployment controller currently refuses overlap.
+
 Both transition modes persist the reviewed pair before submission. Resume
 with the same mode. After confirmation Xec requires three matching healthy
 observations at least five seconds apart. A repeated unhealthy application

@@ -24,8 +24,9 @@ async function fixture() {
     await mkdir(dir);
     await chmod(dir, 0o755);
     await writeFile(join(dir, 'index.html'), letter);
+    const generation = randomUUID();
     return { slot: letter, manifestSha256: letter.repeat(64), build, tree: await releaseTreeDigest(dir, true),
-      inventory: '1'.repeat(64), owner: 'node-1', listeners: { api: randomUUID(), stream: randomUUID() } };
+      inventory: '1'.repeat(64), owner: 'node-1', listeners: { api: generation, stream: generation } };
   }
   const a = await slot('a'), b = await slot('b');
   const gateway = new GatewayHandoff(root, scope);
@@ -38,24 +39,30 @@ async function fixture() {
   return { root, a, b, gateway, before, witness, seen, read };
 }
 
-async function installed() {
-  const state = await fixture();
-  const allocation = (stack: string) => ({
-    project: 'sample', stack, phase: 'running' as const, revision: 1,
-    apps: [{ name: 'sample/' + stack + '/api', generation: randomUUID() }],
-  });
-  const plan = allocation('deployed'), candidate = allocation('deployed-b');
+function fresh(generation: GatewayGeneration) {
+  const api = randomUUID();
+  return { ...generation, listeners: { api, stream: api } };
+}
+
+function operation(state: Awaited<ReturnType<typeof fixture>>, from: GatewayGeneration, to: GatewayGeneration,
+  initial = false, revision = 1) {
+  const allocation = (slot: GatewayGeneration, phase: 'running' | 'standby') => {
+    const stack = slot.slot === 'a' ? 'deployed' : 'deployed-b';
+    return { project: 'sample', stack, phase, revision: phase === 'running' ? revision : 1,
+      apps: [{ name: 'sample/' + stack + '/api', generation: slot.listeners['api']! }] };
+  };
+  const plan = allocation(from, 'running'), candidate = allocation(to, initial ? 'running' : 'standby');
   const retire = vi.fn(async () => ({ fingerprint: '1'.repeat(64), processes: 1 }));
-  const drain = vi.fn(async () => { expect((await state.read())[0]).toBe('b'); });
+  const drain = vi.fn(async () => { expect((await state.read())[0]).toBe(to.slot); });
   const transfer: InstalledGatewayTransfer = {
     stop: { plan, operationId: randomUUID() }, candidate, drain, admit: vi.fn(async () => {}),
     listeners: [{ app: candidate.apps[0]!.name, process: 'http', pid: 2, operations: ['catalog.read', 'orders.submit'] }],
     probe: async (_app, _process, challenge) => ({
-      challenge, pid: 2, manifestSha256: state.b.manifestSha256, ready: ['catalog.read', 'orders.submit'],
+      challenge, pid: 2, manifestSha256: to.manifestSha256, ready: ['catalog.read', 'orders.submit'],
     }),
     execution: {
       retireInstalledPredecessor: retire,
-      inspectStackExecution: async ({ stack }) => stack === 'deployed' ? plan : candidate,
+      inspectStackExecution: async ({ stack }) => stack === plan.stack ? plan : candidate,
       getApp(name) {
         const first = name === plan.apps[0]!.name;
         const generation = (first ? plan : candidate).apps[0]!.generation;
@@ -64,14 +71,100 @@ async function installed() {
           processes: [{ name: 'http', type: 'server', pid: first ? 1 : 2, status: 'online', cpu: 0, memory: 0,
             uptime: 1, restarts: 0, instances: 1, declaredInstances: 1 }],
           release: { state: 'confirmed', releaseId: first ? 'old' : 'new', observedAt: new Date().toISOString(),
-            artifactSha256: '1'.repeat(64), manifestSha256: (first ? state.a : state.b).manifestSha256,
+            artifactSha256: '1'.repeat(64), manifestSha256: (first ? from : to).manifestSha256,
             basis: 'verified-launch', launchId: generation } };
       },
     },
   };
-  const run = () => state.gateway.switch(state.before.id, state.b, state.witness, transfer);
-  return { ...state, transfer, retire, drain, run };
+  return { transfer, retire, drain };
 }
+
+async function installed() {
+  const state = await fixture();
+  const step = operation(state, state.a, state.b, true);
+  const run = () => state.gateway.switch(state.before.id, state.b, state.witness, step.transfer);
+  return { ...state, ...step, run };
+}
+
+it('returns with a fresh worker generation, joins a lost reply, and switches forward again', async () => {
+  const state = await installed();
+  const { root, a, b, run, read, witness } = state;
+  const original = await read();
+  const active = await run();
+  const returned = fresh(a);
+  const back = operation(state, b, returned);
+  const retry = () => new GatewayHandoff(root, scope).switch(active.id, returned, witness, back.transfer);
+  back.retire.mockRejectedValueOnce(Error('lost reverse reply'));
+  await expect(retry()).rejects.toThrow('lost reverse reply');
+  expect(await read()).toEqual(original);
+  await expect(new GatewayHandoff(root, scope).switch(active.id, returned, witness, operation(state, b, returned).transfer))
+    .rejects.toThrow('exact installed worker transfer');
+  const again = await retry();
+  expect(await retry()).toEqual(again);
+  expect(back.retire).toHaveBeenCalledTimes(2);
+  expect(back.drain).toHaveBeenCalledTimes(1);
+  expect(back.retire.mock.calls[0]).toEqual(back.retire.mock.calls[1]);
+  expect(again.id).not.toBe(state.before.id);
+  const next = fresh(b);
+  const stale = operation(state, returned, next);
+  await expect(state.gateway.switch(again.id, next, witness, stale.transfer)).rejects.toThrow('inventories');
+  expect(stale.drain).not.toHaveBeenCalled();
+  const forward = operation(state, returned, next, false, 2);
+  const result = await state.gateway.switch(again.id, next, witness, forward.transfer);
+  expect(result.id).not.toBe(active.id);
+  expect((await read())[0]).toEqual('b');
+  expect(forward.retire).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the worker fence across failed and interrupted reverse handoffs', async () => {
+  const state = await installed();
+  const { root, a, b, run, read, witness } = state;
+  const active = await run(), serving = await read();
+  for (const interrupted of [false, true]) {
+    const back = fresh(a);
+    const { transfer, drain, retire } = operation(state, b, back);
+    drain.mockRejectedValueOnce(Error('requests outstanding'));
+    const gateway = new GatewayHandoff(root, scope);
+    await expect(gateway.switch(active.id, back, async (selection, phase) => {
+      if (interrupted && phase === 'return') throw Error('temporary loss of owner');
+      await witness(selection, phase);
+    }, transfer)).rejects.toThrow(interrupted ? 'requires reconciliation' : 'requests outstanding');
+    const restarted = new GatewayHandoff(root, scope);
+    expect(await restarted.recover(witness)).toEqual(active);
+    await expect(restarted.switch(active.id, fresh(a), witness)).rejects.toThrow('requires a worker transfer');
+    await expect(restarted.switch(active.id, back, witness, transfer)).rejects.toThrow('already rolled back');
+    expect(await read()).toEqual(serving);
+    expect(retire).not.toHaveBeenCalled();
+  }
+  const back = fresh(a);
+  await state.gateway.switch(active.id, back, witness, operation(state, b, back).transfer);
+  expect((await read())[0]).toEqual('a');
+});
+
+it('rejects retired generation IDs, reused operation IDs, and active targets before changing the route', async () => {
+  const state = await installed();
+  const { a, b, run, read, witness, gateway } = state;
+  const active = await run(), serving = await read();
+  const back = fresh(a);
+  const stale = operation(state, b, a);
+  const reused = operation(state, b, back);
+  reused.transfer.stop.operationId = state.transfer.stop.operationId;
+  const wrong = operation(state, b, back, true);
+  for (const op of [stale, reused, wrong]) {
+    await expect(gateway.switch(active.id, op === stale ? a : back, witness, op.transfer)).rejects.toThrow();
+    expect(op.drain).not.toHaveBeenCalled();
+    expect(op.retire).not.toHaveBeenCalled();
+    expect(await read()).toEqual(serving);
+  }
+  const current = await gateway.switch(active.id, back, witness, operation(state, b, back).transfer);
+  const forward = fresh(b);
+  const before = await read();
+  const third = operation(state, back, forward, false, 2);
+  third.transfer.stop.operationId = state.transfer.stop.operationId;
+  await expect(gateway.switch(current.id, forward, witness, third.transfer)).rejects.toThrow('already used');
+  expect(await read()).toEqual(before);
+  expect(third.drain).not.toHaveBeenCalled();
+});
 
 it('requires a complete fresh operation answer from the reviewed listener before changing the route', async () => {
   const { run, transfer, read, b, retire, drain } = await installed();

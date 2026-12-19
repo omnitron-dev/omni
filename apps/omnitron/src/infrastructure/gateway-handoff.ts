@@ -8,7 +8,7 @@ import { releaseTreeDigest } from '../release/runtime-provenance.js';
 import { withControlDeadline } from '../daemon/private-control-client.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
 import type { StackExecutionStop, StackExecutionPlan } from '../shared/dto/stack-execution.js';
-import { ensureStandbySockets, verifyGatewayPorts, type GatewaySocketBinding } from './gateway-listeners.js';
+import { ensureStandbySockets, verifyExistingSockets, verifyGatewayPorts, type GatewaySocketBinding } from './gateway-listeners.js';
 
 type Scope = { project: string; stack: string };
 type Slot = 'a' | 'b';
@@ -25,7 +25,13 @@ export interface GatewayGeneration {
 }
 
 type Selection = { id: string; generation: GatewayGeneration };
-type Transition = { from: string; to: string; state: 'pending' | 'accepted' | 'returned' | 'delegating'; work?: string };
+type Transition = {
+  from: string; to: string; state: 'pending' | 'accepted' | 'returned' | 'delegating';
+  /** Exact request which may have reached the owner. */
+  work?: string;
+  /** Current assignment survives a later, uncommitted transfer and its rollback. */
+  assignment?: string;
+};
 type Execution = Pick<OrchestratorControl,
   'inspectStackExecution' | 'refreshObservation' | 'getApp' | 'retireInstalledPredecessor'> &
   Partial<Pick<OrchestratorControl, 'getHandle'>>;
@@ -55,6 +61,21 @@ const digest = /^[0-9a-f]{64}$/;
 const name = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 const scopeName = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,126}$/;
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,126}$/;
+const allocationStack = { a: 'deployed', b: 'deployed-b' } as const;
+
+function hash(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+// Only the first passive allocation is already running. Reused slots advance
+// their durable revision exactly once when the owner rotates the delegation.
+function assignment(plan: StackExecutionPlan, sockets?: GatewaySocketBinding) {
+  const revision = plan.phase === 'standby' ? plan.revision + 1 : plan.revision;
+  if (!Number.isSafeInteger(revision) || !Number.isSafeInteger(plan.revision) || plan.revision < 0)
+    throw Error('Invalid gateway allocation revision');
+  return hash([plan.project, plan.stack, revision, plan.apps.map(app => [app.name, app.generation]),
+    sockets && [sockets.container, sockets.volume, sockets.offset, Object.entries(sockets.ports).sort()]]);
+}
 
 /** A listening process can still be waiting for service dependencies. Require a
  * fresh answer from every reviewed child before publishing and before retiring
@@ -137,6 +158,7 @@ async function optional<T>(action: () => Promise<T>): Promise<T | undefined> {
 /** The gateway mounts the trusted static root read-only. The live link is the
  * only commit point. Existing connections keep their accepted sockets. */
 export class GatewayHandoff {
+  private readonly project: string;
   private readonly current: string;
   private readonly live: string;
   private readonly routes: string;
@@ -144,6 +166,7 @@ export class GatewayHandoff {
     const { project, stack } = scope;
     if (!scopeName.test(project) || !scopeName.test(stack) || project.length + stack.length > 221)
       throw Error('Invalid gateway scope');
+    this.project = project;
     this.current = gatewayStaticLinkName(project, stack);
     this.live = 'live-' + project + '-' + stack;
     this.routes = 'routes-' + project + '-' + stack;
@@ -151,7 +174,7 @@ export class GatewayHandoff {
 
   private describe(generation: GatewayGeneration): Selection {
     const normalized = canonical(generation);
-    const id = createHash('sha256').update(JSON.stringify(['gateway/v1', this.live, normalized])).digest('hex');
+    const id = hash(['gateway/v1', this.live, normalized]);
     Object.freeze(normalized.listeners);
     return Object.freeze({ id, generation: Object.freeze(normalized) });
   }
@@ -292,6 +315,27 @@ export class GatewayHandoff {
     await sync(this.root);
   }
 
+  /** Each owner operation and candidate generation belongs to just one edge,
+   * including after a failed drain or multiple changes of the serving slot.
+   * A retry before publication can only rejoin the same reviewed request. */
+  private async reserveWorkers(stop: StackExecutionStop, next: StackExecutionPlan, work: string, initial?: string) {
+    const directory = join(this.root, this.routes);
+    const claim = async (key: string, expected: string) => {
+      const path = join(directory, '.claim-' + hash(key));
+      const existing = await optional(() => readFile(path, 'utf8'));
+      if (existing === undefined) {
+        // A crash before publication must not strand an empty claim.
+        const tmp = join(directory, '.' + randomUUID());
+        await writeNew(tmp, expected);
+        await rename(tmp, path);
+      } else if (existing !== expected) throw Error('Worker operation or generation was already used');
+    };
+    await claim('operation/' + stop.operationId, work);
+    if (initial) for (const app of stop.plan.apps) await claim('generation/' + app.generation, initial);
+    for (const app of next.apps) await claim('generation/' + app.generation, work);
+    await sync(directory);
+  }
+
   private async read(): Promise<Transition | undefined> {
     const raw = await optional(() => readFile(join(this.root, '.' + this.live + '.json'), 'utf8'));
     if (raw === undefined) return undefined;
@@ -299,6 +343,8 @@ export class GatewayHandoff {
     if (!digest.test(value.from) || !digest.test(value.to) || value.from === value.to ||
         !['pending', 'accepted', 'returned', 'delegating'].includes(value.state) ||
         (value.state === 'delegating' && !value.work) ||
+        (value.assignment !== undefined && (typeof value.assignment !== 'string' || !digest.test(value.assignment))) ||
+        (value.state === 'accepted' && Boolean(value.work) !== Boolean(value.assignment)) ||
         (value.work !== undefined && (typeof value.work !== 'string' || !digest.test(value.work) ||
           !['delegating', 'accepted'].includes(value.state)))) throw Error('Invalid gateway change record');
     return value;
@@ -336,7 +382,8 @@ export class GatewayHandoff {
     const candidate = this.describe(next);
     const request = transfer && structuredClone({ stop: transfer.stop, candidate: transfer.candidate, listeners: transfer.listeners,
       ...(transfer.sockets && { sockets: transfer.sockets }) });
-    const work = request && createHash('sha256').update(JSON.stringify([expected, candidate.id, request])).digest('hex');
+    const work = request && hash([expected, candidate.id, request]);
+    const nextAssignment = request && assignment(request.candidate, request.sockets);
     return this.locked(async () => {
       const prior = await this.read();
       const ready = async () => {
@@ -345,7 +392,7 @@ export class GatewayHandoff {
           request.listeners, transfer.probe);
       };
       const delegate = async () => {
-        if (!transfer || !request || !work || (await this.selected()).id !== candidate.id)
+        if (!transfer || !request || !work || !nextAssignment || (await this.selected()).id !== candidate.id)
           throw Error('Resume the exact installed worker transfer');
         const receipt = await transfer.execution.retireInstalledPredecessor(request.stop, request.candidate);
         if (!receipt || !digest.test(receipt.fingerprint) || !Number.isSafeInteger(receipt.processes) || receipt.processes < 0)
@@ -353,7 +400,7 @@ export class GatewayHandoff {
         await ready();
         await witness(candidate, 'serving');
         if ((await this.selected()).id !== candidate.id) throw Error('Route changed during worker transfer');
-        await this.record({ from: expected, to: candidate.id, state: 'accepted', work });
+        await this.record({ from: expected, to: candidate.id, state: 'accepted', work, assignment: nextAssignment });
         return candidate;
       };
       if (prior?.state === 'delegating') {
@@ -373,7 +420,7 @@ export class GatewayHandoff {
         throw Error('A different release owns the gateway');
       // A retry of the reverse operation after a lost reply must not
       // reopen the same forward edge when the original route is live again.
-      if (prior?.state === 'returned' && expected === prior.to && candidate.id === prior.from) {
+      if (!transfer && !prior?.assignment && prior?.state === 'returned' && expected === prior.to && candidate.id === prior.from) {
         await witness(current, 'serving');
         return current;
       }
@@ -387,7 +434,7 @@ export class GatewayHandoff {
       }
       // A static-only change cannot transfer duties back to a retired owner.
       // Preserve this constraint across a controller restart and a fresh build.
-      if (prior?.work && !transfer) throw Error('A delegated gateway requires a worker transfer');
+      if (prior?.assignment && !transfer) throw Error('A delegated gateway requires a worker transfer');
       const a = current.generation, b = candidate.generation;
       if (current.id !== expected || a.owner !== b.owner || a.inventory !== b.inventory || a.slot === b.slot ||
           a.manifestSha256 === b.manifestSha256 || !isDeepStrictEqual(Object.keys(a.listeners), Object.keys(b.listeners)) ||
@@ -396,15 +443,27 @@ export class GatewayHandoff {
       const confirm = async () => {
         if (!request || !transfer) return;
         const { plan } = request.stop, replacement = request.candidate;
-        if (a.slot !== 'a' || b.slot !== 'b' || plan.stack !== 'deployed' || replacement.stack !== 'deployed-b' ||
-            plan.project !== replacement.project || !plan.apps.length || plan.apps.length !== replacement.apps.length ||
-            plan.apps.some((app, i) => !app.name.startsWith(plan.project + '/deployed/') ||
-              replacement.apps[i]?.name !== app.name.replace('/deployed/', '/deployed-b/')))
+        const prefix = this.project + '/' + allocationStack[a.slot] + '/';
+        const target = this.project + '/' + allocationStack[b.slot] + '/';
+        const apps = [...plan.apps, ...replacement.apps];
+        if (plan.stack !== allocationStack[a.slot] || replacement.stack !== allocationStack[b.slot] ||
+            plan.project !== this.project || replacement.project !== this.project ||
+            plan.phase !== 'running' || replacement.phase !== (prior?.assignment ? 'standby' : 'running') ||
+            (prior?.assignment ? assignment(plan, request.sockets) !== prior.assignment : a.slot !== 'a') ||
+            !/^[a-f0-9-]{36}$/.test(request.stop.operationId) ||
+            !plan.apps.length || plan.apps.length !== replacement.apps.length ||
+            new Set(apps.map(app => app.generation)).size !== apps.length ||
+            new Set(apps.map(app => app.name)).size !== apps.length ||
+            apps.some(app => !identifier.test(app.generation)) ||
+            plan.apps.some((app, i) => !app.name.startsWith(prefix) || !scopeName.test(app.name.slice(prefix.length)) ||
+              replacement.apps[i]?.name !== target + app.name.slice(prefix.length)) ||
+            Object.keys(a.listeners).some(role => !plan.apps.some((app, i) =>
+              app.generation === a.listeners[role] && replacement.apps[i]?.generation === b.listeners[role])))
           throw Error('Invalid gateway worker inventories');
         const owner = transfer.execution;
         await owner.refreshObservation?.();
         for (const [allocation, generation] of [[plan, a], [replacement, b]] as const) {
-          if (allocation.phase !== 'running' || !isDeepStrictEqual(await owner.inspectStackExecution({
+          if (!isDeepStrictEqual(await owner.inspectStackExecution({
             project: allocation.project, stack: allocation.stack,
           }), allocation)) throw Error('Gateway allocation changed');
           for (const app of allocation.apps) {
@@ -423,7 +482,8 @@ export class GatewayHandoff {
               throw Error('Missing gateway topology evidence');
             return handle.topologyProcesses;
           });
-          verifyGatewayPorts(request.sockets, topology(plan), topology(replacement));
+          const [base, shifted] = a.slot === 'a' ? [plan, replacement] : [replacement, plan];
+          verifyGatewayPorts(request.sockets, topology(base), topology(shifted));
         }
         await transfer.admit();
       };
@@ -432,7 +492,8 @@ export class GatewayHandoff {
       await this.verifyBuild(a);
       await witness(current, 'serving');
       if (request?.sockets) {
-        await ensureStandbySockets(this.live.slice('live-'.length), Object.keys(a.listeners), request.sockets, async () => {
+        const sockets = prior?.assignment ? verifyExistingSockets : ensureStandbySockets;
+        await sockets(this.live.slice('live-'.length), Object.keys(a.listeners), request.sockets, async () => {
           await confirm();
           if ((await this.selected()).id !== expected) throw Error('Gateway changed during socket preparation');
         });
@@ -442,7 +503,9 @@ export class GatewayHandoff {
       if (request?.sockets) await confirm();
       if ((await this.selected()).id !== expected) throw Error('Gateway selection changed before switch');
       await this.inspect(candidate.id);
-      const change: Transition = { from: expected, to: candidate.id, state: 'pending' };
+      if (request && work) await this.reserveWorkers(request.stop, request.candidate, work, prior?.assignment ? undefined : expected);
+      const change: Transition = { from: expected, to: candidate.id, state: 'pending',
+        ...(prior?.assignment && { assignment: prior.assignment }) };
       await this.record(change);
       try {
         await this.publish(this.live, this.routes + '/' + candidate.id);
@@ -456,12 +519,10 @@ export class GatewayHandoff {
           await confirm();
           await ready();
           if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed during drain');
-          // Once the owner may have consumed this request, lost replies
-          // must never redirect traffic to a possibly retired generation.
-          await this.record({ ...change, state: 'delegating', work });
-          // This invocation still holds the route lock and has not sent the
-          // owner request. A failed final admission can safely restore A.
+          // A failed final admission still leaves the pending route reversible.
+          // Once dispatch is recorded, recovery must rejoin this exact request.
           await transfer.admit();
+          await this.record({ ...change, state: 'delegating', work });
         } else {
           const reverse = prior?.state === 'accepted' && prior.to === expected && prior.from === candidate.id;
           await this.record(reverse ? { from: prior.from, to: prior.to, state: 'returned' } : { ...change, state: 'accepted' });

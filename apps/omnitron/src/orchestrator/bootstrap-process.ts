@@ -345,7 +345,13 @@ class BootstrapProcess {
     bootstrapPath: string;
     processName?: string;
     portOffset?: number;
-    __standby?: { processes: StandbyPermit['processes']; ports: number[]; capabilitySha256?: string };
+    __standby?: {
+      source?: string;
+      replaces?: string;
+      processes: StandbyPermit['processes'];
+      ports: number[];
+      capabilitySha256?: string;
+    };
     bundledModulePath?: string;
     __daemonSocketUrl?: string;
     __topologyConnects?: string[];
@@ -370,10 +376,14 @@ class BootstrapProcess {
     reportStage('config:loaded', this.definition.name);
 
     if (deps.__standby) {
+      if (resolvedPortOffset === undefined) throw Error('Missing standby listener offset');
+      const { source, replaces, processes, ports } = deps.__standby;
       const shifted = standbyTopology(this.definition.processes, {
-        portOffset: resolvedPortOffset ?? 0, processes: deps.__standby.processes,
+        portOffset: resolvedPortOffset, processes,
+        ...(source !== undefined && { source }),
+        ...(replaces !== undefined && { replaces }),
       });
-      if (!isDeepStrictEqual(listenerPorts(shifted), deps.__standby.ports))
+      if (!isDeepStrictEqual(listenerPorts(shifted), ports))
         throw Error('Standby runtime or listener declaration changed');
     }
 

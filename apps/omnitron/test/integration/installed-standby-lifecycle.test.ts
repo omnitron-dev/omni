@@ -12,6 +12,7 @@ import { OMNITRON_HOME } from '../../src/config/defaults.js';
 import { StateStore } from '../../src/daemon/state-store.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
 import { installedEntryRevision } from '../../src/orchestrator/installed-execution.js';
+import type { StandbyPermit } from '../../src/orchestrator/standby-topology.js';
 import { GatewayHandoff, type GatewayWitness, type InstalledGatewayTransfer } from '../../src/infrastructure/gateway-handoff.js';
 import { releaseTreeDigest, RELEASE_RECEIPT } from '../../src/release/runtime-provenance.js';
 import type { InstalledReleaseReceipt } from '../../src/release/installed-origin.js';
@@ -137,7 +138,7 @@ async function release(which: 'old' | 'next', port: number) {
   return { entry, manifestSha256, config, installed };
 }
 
-it('serves both installed HTTP listeners and hands the only worker to the candidate after predecessor exit', async () => {
+it('moves the sole worker A → B → fresh A → fresh B, including a lost acknowledgement after return', async () => {
   expect(OMNITRON_HOME).toBe(root);
   const Owner = await compileOwner();
   const ports = await Promise.all([reservePort(), reservePort()]);
@@ -168,7 +169,7 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
     expect(before).toEqual([expect.stringMatching(/^old import \d+$/), expect.stringMatching(/^old active \d+$/)]);
     const oldPid = Number(before[1]!.split(' ').at(-1));
     expect(oldPid).not.toBe(process.pid);
-    const staged = await owner.startInstalledStandby(next.entry, next.config, {
+    const permit: StandbyPermit = {
       source: source.name, generation: source.generation, sourceManifest: old.manifestSha256,
       installed: next.installed, expiresAt: Date.now() + 60_000, portOffset: shifted - base,
       processes: [
@@ -176,7 +177,8 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
         { name: 'worker', module: './worker.js', instances: 1, provides: [], sideEffects: 'deferred',
           tasks: [{ label: 'consume', order: 'service' }] },
       ],
-    });
+    };
+    const staged = await owner.startInstalledStandby(next.entry, next.config, permit);
     expect(staged.release).toMatchObject({ state: 'confirmed', manifestSha256: next.manifestSha256 });
     await Promise.all([health(base), health(shifted)]);
     const listener = (port: number) => fetch('http://127.0.0.1:' + port + '/listener').then(response => response.json());
@@ -184,7 +186,9 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
     expect(await listener(shifted)).toEqual({ port: shifted, offsetPresent: true, serialized: false });
     expect(await log()).toEqual(before);
     const plan = await owner.inspectStackExecution({ project: 'sample', stack: 'deployed' });
-    const candidate = await owner.inspectStackExecution({ project: 'sample', stack: 'deployed-b' });
+    const { apps, ...observed } = await owner.inspectStackExecution({ project: 'sample', stack: 'deployed-b' });
+    // Property order of the same plan may differ on the controller.
+    const candidate = { apps, ...observed };
     const request = { operationId: randomUUID(), plan };
     const portal = path.join(root, 'portal');
     await fs.mkdir(portal);
@@ -250,6 +254,10 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
     const pid = Number(after[4]!.split(' ').at(-1));
     expect(pid).not.toBe(oldPid);
     expect(process.kill(pid, 0)).toBe(true);
+    await expect(owner.restartApp(staged.name)).rejects.toThrow('reviewed generation transfer');
+    await expect(owner.reloadApp(staged.name)).rejects.toThrow('reviewed generation transfer');
+    await expect(owner.restartAppChild(staged.name, 'http')).rejects.toThrow('reviewed generation transfer');
+    await health(shifted);
     expect(await gateway.switch(original.id, b, witness, transfer)).toEqual(switched);
     expect(await owner.retireInstalledPredecessor(request, candidate)).toMatchObject({ processes: 1 });
     expect(await log()).toEqual(after);
@@ -257,6 +265,85 @@ it('serves both installed HTTP listeners and hands the only worker to the candid
     const resume = { plan: suspended, operationId: randomUUID() };
     await expect(owner.openInstalledStack(resume)).rejects.toThrow('Successor stop');
     expect(await log()).toEqual(after);
+
+    let active = switched;
+    let activePid = pid;
+    for (const [target, template, replaced, port, contents] of [
+      [old, a, source, base, 'published'],
+      [next, b, staged, shifted, 'candidate'],
+    ] as const) {
+      const returning = port === base;
+      const serving = await owner.inspectStackExecution({ project: 'sample', stack: returning ? 'deployed-b' : 'deployed' });
+      const original = serving.apps[0]!;
+      const review = { ...permit, source: original.name, generation: original.generation,
+        sourceManifest: active.generation.manifestSha256, installed: target.installed, portOffset: port - base,
+        replaces: replaced.generation, expiresAt: Date.now() + 60_000 };
+      const snapshot = await log();
+      await expect(owner.startInstalledStandby(target.entry, target.config, { ...review, replaces: randomUUID() }))
+        .rejects.toThrow();
+      await expect(owner.startInstalledStandby(target.entry, target.config, {
+        ...review, processes: review.processes.map(p => p.name === 'worker' ? { ...p, instances: 2 } : p),
+      })).rejects.toThrow('one identified process');
+      await expect(owner.startInstalledStandby(target.entry, target.config, {
+        ...review, installed: { ...review.installed, treeSha256: '0'.repeat(64) },
+      })).rejects.toThrow();
+      expect((await owner.inspectInstalledStack({ project: 'sample', stack: returning ? 'deployed' : 'deployed-b' }))
+        .apps[0]?.generation).toBe(replaced.generation);
+      expect(await log()).toEqual(snapshot);
+      const fresh = await owner.startInstalledStandby(target.entry, target.config, review);
+      expect(fresh.generation).not.toBe(replaced.generation);
+      await Promise.all([health(base), health(shifted)]);
+      expect(await catalog(port)).toEqual([200, contents]);
+      expect(await log()).toEqual(snapshot);
+      const freshPlan = await owner.inspectStackExecution({ project: 'sample', stack: returning ? 'deployed' : 'deployed-b' });
+      expect(freshPlan.phase).toBe('standby');
+      await expect(owner.startApp(target.entry, target.config)).rejects.toThrow();
+      const freshRoute = { ...template, listeners: { api: fresh.generation } };
+      const http = owner.getApp(fresh.name)?.processes?.find(p => p.name === 'http')?.pid;
+      if (!http) throw Error('Missing return listener');
+      const work: InstalledGatewayTransfer = {
+        execution: owner, stop: { operationId: randomUUID(), plan: serving }, candidate: freshPlan,
+        listeners: [{ app: fresh.name, process: 'http', pid: http, operations: ['catalog.read'] }],
+        probe: async (_app, _process, challenge, signal) => (await fetch('http://127.0.0.1:' + port + '/readyz', {
+          headers: { 'x-request-id': challenge }, redirect: 'error', signal,
+        })).json(),
+        admit: async () => { expect(owner.getApp(fresh.name)?.generation).toBe(fresh.generation); },
+        drain: async () => {
+          await Promise.all([health(base), health(shifted)]);
+          expect(await log()).toEqual(snapshot);
+        },
+      };
+      if (returning) {
+        await expect(gateway.switch(active.id, freshRoute, async (selection, phase) => {
+          await witness(selection, phase);
+          if ((await log()).length > snapshot.length) throw Error('Lost acceptance');
+        }, work)).rejects.toThrow('Lost acceptance');
+        await expect(gateway.recover(witness)).rejects.toThrow('exact installed worker transfer');
+        await expect(gateway.switch(active.id, freshRoute, witness, {
+          ...work, stop: { ...work.stop, operationId: randomUUID() },
+        })).rejects.toThrow('exact installed worker transfer');
+      }
+      // A new admission would now be expired. An exact in-flight operation
+      // must still be recoverable after its stop has become irreversible.
+      const now = returning ? vi.spyOn(Date, 'now').mockReturnValue(review.expiresAt + 1) : undefined;
+      try { active = await gateway.switch(active.id, freshRoute, witness, work); }
+      finally { now?.mockRestore(); }
+      expect(active.generation.slot).toBe(template.slot);
+      const events = await log();
+      const version = returning ? 'old' : 'next';
+      const previous = returning ? 'next' : 'old';
+      expect(events.slice(0, -3)).toEqual(snapshot);
+      expect(() => process.kill(activePid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+      expect(events.at(-3)).toBe(previous + ' stop ' + activePid);
+      activePid = Number(events.at(-1)!.split(' ').at(-1));
+      expect(events.slice(-2)).toEqual([version + ' import ' + activePid, version + ' active ' + activePid]);
+      expect(process.kill(activePid, 0)).toBe(true);
+      await expect(owner.restartApp(fresh.name)).rejects.toThrow('reviewed generation transfer');
+      expect(await owner.retireInstalledPredecessor(work.stop, freshPlan)).toMatchObject({ processes: 1 });
+      await expect(owner.retireInstalledPredecessor(request, candidate)).rejects.toThrow();
+      expect(await log()).toEqual(events);
+      expect(await catalog(port)).toEqual([200, contents]);
+    }
   } finally {
     try { await owner.stopAll(); }
     finally {

@@ -1,4 +1,3 @@
-import { executionScopeKey, validateStackExecutionIntent, type ExecutionScope, type StackExecutionIntent } from '../shared/dto/stack-execution.js';
 /**
  * State Store — Persist/recover process state across daemon restarts.
  *
@@ -25,6 +24,10 @@ import { executionScopeKey, validateStackExecutionIntent, type ExecutionScope, t
 
 import fs from 'node:fs';
 import { assertExited } from '../orchestrator/standby-workers.js';
+import {
+  executionScopeKey, oppositeInstalledStack, validateStackExecutionIntent,
+  type ExecutionScope, type StackExecutionIntent, type StackExecutionPlan, type StackExecutionReceipt, type StackExecutionScope,
+} from '../shared/dto/stack-execution.js';
 import type { AppStatus } from '../config/types.js';
 import type { DaemonStateStore } from './daemon-state-store.service.js';
 
@@ -51,45 +54,76 @@ export interface StatePersistenceStatus {
 }
 
 const STATE_KV_KEY = 'orchestrator:persisted-state';
+type Delegation = NonNullable<StackExecutionIntent['delegated']>;
+
+function intentKey(scope: ExecutionScope) {
+  return `execution:${scope.application === undefined ? 'stack' : 'application'}:${executionScopeKey(scope)}`;
+}
+
+function confirmSuccessorStop(grant: Delegation, successor: StackExecutionIntent): void {
+  if (successor.phase !== 'stopped' || successor.delegated || successor.revision !== grant.revision + 1 ||
+      successor.fingerprint !== grant.requiredStop)
+    throw Error('Successor stop must be confirmed before resuming delegated work');
+  for (const pid of grant.pids) assertExited(pid, 'Successor');
+}
 
 export class StateStore {
-  getStackIntent(scope: import('../shared/dto/stack-execution.js').StackExecutionScope): import('../shared/dto/stack-execution.js').StackExecutionIntent {
+  getStackIntent(scope: StackExecutionScope): StackExecutionIntent {
     return this.getExecutionIntent({ project: scope.project, stack: scope.stack });
   }
 
-  updateStackIntent(scope: import('../shared/dto/stack-execution.js').StackExecutionScope,
-    update: (current: import('../shared/dto/stack-execution.js').StackExecutionIntent) => import('../shared/dto/stack-execution.js').StackExecutionIntent,
-  ): import('../shared/dto/stack-execution.js').StackExecutionIntent {
+  updateStackIntent(scope: StackExecutionScope, update: (current: StackExecutionIntent) => StackExecutionIntent): StackExecutionIntent {
+    if ('application' in scope && scope.application !== undefined) throw Error('Invalid stack intent scope');
     return this.updateExecutionIntent({ project: scope.project, stack: scope.stack }, update);
   }
 
   getExecutionIntent(scope: ExecutionScope): StackExecutionIntent {
-    const key = `execution:${scope.application === undefined ? 'stack' : 'application'}:${executionScopeKey(scope)}`;
-    return validateStackExecutionIntent(this.store.kvGetSync(key, { strict: true }));
+    return validateStackExecutionIntent(this.store.kvGetSync(intentKey(scope), { strict: true }), scope);
   }
 
   updateExecutionIntent(scope: ExecutionScope, update: (current: StackExecutionIntent) => StackExecutionIntent): StackExecutionIntent {
-    const key = `execution:${scope.application === undefined ? 'stack' : 'application'}:${executionScopeKey(scope)}`;
-    return this.store.kvUpdateSync(key, current => {
-      const previous = validateStackExecutionIntent(current);
-      const delegation = previous.delegated && structuredClone(previous.delegated);
-      const next = validateStackExecutionIntent(update(previous));
-      if (delegation || next.delegated) {
+    return this.store.kvUpdateSync(intentKey(scope), current => {
+      const previous = validateStackExecutionIntent(current, scope);
+      const next = validateStackExecutionIntent(update(structuredClone(previous)), scope);
+      if (previous.delegated || next.delegated) {
         // Read both sides under the same SQLite write transaction.
-        if (scope.stack !== 'deployed' || scope.application !== undefined) throw Error('Invalid delegation scope');
-        const successor = this.getStackIntent({ project: scope.project, stack: 'deployed-b' });
-        if (delegation) {
-          if (successor.phase !== 'stopped' || successor.revision !== delegation.revision + 1 ||
-              successor.fingerprint !== delegation.requiredStop)
-            throw Error('Successor stop must be confirmed before resuming delegated work');
-          for (const pid of delegation.pids) assertExited(pid, 'Successor');
-        }
-        if (next.delegated && (successor.phase !== 'running' || successor.revision !== next.delegated.revision))
+        const successor = this.getStackIntent({ project: scope.project, stack: oppositeInstalledStack(scope.stack) });
+        if (previous.delegated) confirmSuccessorStop(previous.delegated, successor);
+        // Only the first grant can be written as a single-row update.
+        if (next.delegated && (scope.stack !== 'deployed' || previous.phase !== 'stopped' ||
+            previous.revision !== next.revision || previous.operationId !== next.operationId ||
+            previous.fingerprint !== next.fingerprint || successor.phase !== 'running' || successor.revision !== next.delegated.revision))
           throw Error('Standby changed before delegation');
       }
       return next;
     });
   }
+
+  /** Rotate both fences in the FULL SQLite transaction opened by kvUpdateSync.
+   * Until commit the returning slot has no durable start permission. */
+  rotateInstalledDelegation(stopped: StackExecutionReceipt, next: StackExecutionPlan, grant: Delegation): void {
+    const prefix = executionScopeKey(stopped) + '/', replacement = executionScopeKey(next) + '/';
+    if (stopped.project !== next.project || next.stack !== oppositeInstalledStack(stopped.stack) ||
+        'application' in stopped || 'application' in next || next.phase !== 'standby' ||
+        grant.stack !== next.stack || grant.revision !== next.revision + 1 ||
+        !stopped.stopped.length || stopped.stopped.length !== next.apps.length ||
+        stopped.stopped.some((name, i) => !name.startsWith(prefix) || next.apps[i]?.name !== replacement + name.slice(prefix.length)))
+      throw Error('Invalid installed delegation rotation');
+    this.store.kvUpdateSync<StackExecutionIntent>(intentKey(stopped), row => {
+      const retiring = validateStackExecutionIntent(row, stopped);
+      const returning = this.getStackIntent(next);
+      const prior = returning.delegated;
+      if (!prior || returning.revision !== next.revision ||
+          retiring.revision !== stopped.revision || retiring.operationId !== stopped.operationId)
+        throw Error('Installed delegation changed before rotation');
+      confirmSuccessorStop(prior, retiring);
+      const fenced = validateStackExecutionIntent({ ...retiring, delegated: grant }, stopped);
+      const running = validateStackExecutionIntent({ phase: 'running', revision: grant.revision }, next);
+      this.store.kvSetSync(intentKey(next), running);
+      return fenced;
+    });
+  }
+
   /** Cached snapshot for synchronous `load()` after `init()` ran. */
   private cached: PersistedState | null = null;
   /** True once `init()` has read from SQLite (or attempted the legacy JSON migration). */

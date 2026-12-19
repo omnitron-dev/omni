@@ -23,6 +23,26 @@ function prior(alive: boolean, pid?: number) {
   return { isAlive: () => alive, pid } as IWorkerHandle;
 }
 
+function handback() {
+  const a = { project: 'sample', stack: 'deployed' as const };
+  const b = { project: 'sample', stack: 'deployed-b' as const };
+  const held = { phase: 'stopped' as const, revision: 3, operationId: randomUUID(), fingerprint: 'a'.repeat(64) };
+  const stop = { ...held, revision: 1, operationId: randomUUID(), fingerprint: 'b'.repeat(64) };
+  const prior = { stack: b.stack, revision: 0, fingerprint: 'c'.repeat(64),
+    requiredStop: stop.fingerprint, pids: [process.pid, process.pid + 1] };
+  const grant = { stack: a.stack, revision: 4, fingerprint: 'd'.repeat(64),
+    requiredStop: 'e'.repeat(64), pids: [process.pid + 2] };
+  const standby = { ...a, phase: 'standby' as const, revision: 3,
+    apps: [{ name: 'sample/deployed/catalog', generation: randomUUID() }] };
+  const receipt = { ...b, operationId: stop.operationId, revision: 1, observedAt: new Date().toISOString(),
+    stopped: ['sample/deployed-b/catalog'] };
+  return { a, b, held, stop, prior, grant, standby, receipt };
+}
+
+function exited(): never {
+  throw Object.assign(Error(), { code: 'ESRCH' });
+}
+
 describe('standby worker delegation', () => {
   it('does not issue a second grant after a replaced child or PID reuse inside one generation', () => {
     const worker = prior(true, 101);
@@ -118,6 +138,106 @@ describe('standby worker delegation', () => {
         expect(resume().phase).toBe('running');
         expect(probe).toHaveBeenLastCalledWith(process.pid, 0);
       } finally { probe.mockRestore(); }
+    } finally {
+      await db.dispose();
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it('binds each handback to the exact project, stop, standby revision and all former workers', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'standby-store-'));
+    const db = new DaemonStateStore(createNullLogger(), join(dir, 'owner.db'));
+    try {
+      const store = new StateStore(db);
+      const { a, b, held, stop, prior, grant, standby, receipt } = handback();
+      const resume = () => store.updateStackIntent(a, () => ({ phase: 'running', revision: 4 }));
+      const rotate = () => store.rotateInstalledDelegation(receipt, standby, grant);
+      expect(() => store.updateStackIntent(a, () => ({ ...held, delegated: prior }))).toThrow('Standby changed');
+      const child = { ...a, application: 'catalog' };
+      expect(() => store.updateStackIntent(child, () => held)).toThrow('Invalid stack intent scope');
+      db.kvSetSync('execution:stack:sample/old', { phase: 'standby', revision: 1 });
+      expect(() => store.getStackIntent({ ...a, stack: 'old' })).toThrow('Corrupt');
+      store.updateStackIntent(a, () => held);
+      expect(() => store.updateStackIntent(a, () => ({ ...held, delegated: grant }))).toThrow('Invalid delegation scope');
+      expect(() => store.updateStackIntent(a, current => {
+        current.operationId = randomUUID();
+        return { ...current, delegated: prior };
+      })).toThrow('Standby changed');
+      store.updateStackIntent(a, () => ({ ...held, delegated: prior }));
+      expect(rotate).toThrow('changed before rotation');
+      store.updateStackIntent(b, () => ({ ...stop, fingerprint: 'f'.repeat(64) }));
+      expect(rotate).toThrow('Successor stop');
+      expect(resume).toThrow('Successor stop');
+      store.updateStackIntent(b, () => stop);
+      expect(() => store.rotateInstalledDelegation({ ...receipt, operationId: randomUUID() }, standby, grant))
+        .toThrow('changed before rotation');
+      expect(() => store.rotateInstalledDelegation(receipt, { ...standby, project: 'other' }, grant)).toThrow('Invalid');
+      expect(() => store.rotateInstalledDelegation(receipt, { ...standby, stack: b.stack }, grant)).toThrow('Invalid');
+      expect(() => store.rotateInstalledDelegation(receipt, { ...standby, phase: 'running' }, grant)).toThrow('Invalid');
+      expect(() => store.rotateInstalledDelegation(receipt, standby, { ...grant, revision: 5 })).toThrow('Invalid');
+      expect(() => store.rotateInstalledDelegation(receipt, { ...standby, revision: 2 }, { ...grant, revision: 3 }))
+        .toThrow('changed before rotation');
+      const probe = vi.spyOn(process, 'kill');
+      try {
+        probe.mockImplementationOnce(exited).mockReturnValueOnce(true);
+        expect(rotate).toThrow('Successor process still present');
+        expect(probe.mock.calls).toEqual(prior.pids.map(pid => [pid, 0]));
+        expect(store.getStackIntent(a)).toEqual({ ...held, delegated: prior });
+        expect(store.getStackIntent(b)).toEqual(stop);
+        probe.mockImplementationOnce(exited).mockImplementationOnce(exited);
+        rotate();
+        expect(store.getStackIntent(a)).toEqual({ phase: 'running', revision: grant.revision });
+        expect(store.getStackIntent(b)).toEqual({ ...stop, delegated: grant });
+        expect(rotate).toThrow('changed before rotation');
+        expect(() => store.updateStackIntent(b, () => ({ phase: 'running', revision: 2 }))).toThrow('Successor stop');
+        expect(() => store.updateStackIntent(b, current => {
+          delete current.delegated;
+          return current;
+        })).toThrow('Successor stop');
+        const operationId = randomUUID();
+        store.updateStackIntent(a, () => ({ ...held, revision: 5, operationId, fingerprint: grant.requiredStop }));
+        probe.mockImplementationOnce(exited);
+        store.rotateInstalledDelegation(
+          { ...receipt, ...a, operationId, revision: 5, stopped: ['sample/deployed/catalog'] },
+          { ...standby, ...b, revision: stop.revision, apps: [{ name: 'sample/deployed-b/catalog', generation: randomUUID() }] },
+          { ...prior, fingerprint: 'f'.repeat(64), revision: 2 },
+        );
+        expect(store.getStackIntent(b)).toEqual({ phase: 'running', revision: 2 });
+        expect(store.getStackIntent(a).delegated).toMatchObject({ stack: b.stack, revision: 2 });
+        expect(resume).toThrow('Successor stop');
+      } finally { probe.mockRestore(); }
+    } finally {
+      await db.dispose();
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it('rolls back both rows when a write fails midway through a handback', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'standby-store-'));
+    const open = () => new DaemonStateStore(createNullLogger(), join(dir, 'owner.db'));
+    let db = open();
+    try {
+      const store = new StateStore(db);
+      const { a, b, held, stop, prior, grant, standby, receipt } = handback();
+      store.updateStackIntent(a, () => held);
+      store.updateStackIntent(a, () => ({ ...held, delegated: prior }));
+      store.updateStackIntent(b, () => stop);
+      const probe = vi.spyOn(process, 'kill').mockImplementationOnce(exited).mockImplementationOnce(exited);
+      const write = db.kvSetSync.bind(db);
+      const writes = vi.spyOn(db, 'kvSetSync').mockImplementationOnce(write)
+        .mockImplementationOnce(() => { throw Error('second write failed'); });
+      try {
+        expect(() => store.rotateInstalledDelegation(receipt, standby, grant)).toThrow('second write failed');
+        expect(writes).toHaveBeenCalledTimes(2);
+      } finally {
+        writes.mockRestore();
+        probe.mockRestore();
+      }
+      await db.dispose();
+      db = open();
+      const restored = new StateStore(db);
+      expect(restored.getStackIntent(a)).toEqual({ ...held, delegated: prior });
+      expect(restored.getStackIntent(b)).toEqual(stop);
     } finally {
       await db.dispose();
       await rm(dir, { force: true, recursive: true });

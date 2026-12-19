@@ -127,7 +127,8 @@ it('refuses an incomplete retirement acknowledgment', async () => {
   await expect(control.retireInstalledPredecessor(stop, next)).rejects.toThrow('Invalid standby retirement receipt');
 });
 
-it.each([undefined, { stackControl: 1 }, { ...OWNER_CAPABILITIES, installedStandby: 2 },
+it.each([undefined, { stackControl: 1 }, { ...OWNER_CAPABILITIES, installedStandby: 1 },
+  { ...OWNER_CAPABILITIES, installedStandby: 3 },
   { ...OWNER_CAPABILITIES, installedStackStart: 2 }, { ...OWNER_CAPABILITIES, stoppedStackReconciliation: 2 }])(
   'refuses unsupported overlap before invalidation or RPC without raising global requirements', async capabilities => {
     expect(REQUIRED_OWNER_CAPABILITIES).toEqual({ stackControl: 1 });

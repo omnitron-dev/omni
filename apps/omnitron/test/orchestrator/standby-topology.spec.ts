@@ -18,6 +18,41 @@ const permit: StandbyPermit = {
 };
 
 describe('owner standby admission', () => {
+  const returning = { ...permit, source: 'sample/deployed-b/example', replaces: 'stopped-a', portOffset: 0 };
+  it('reclaims the original ports on loopback only for an explicit return to a stopped generation', () => {
+    expect(standbyName(returning)).toBe('sample/deployed/example');
+    const restored = standbyTopology(topology, returning, [8100, 8101]);
+    expect(restored[0]?.transports).toEqual({
+      http: { host: '127.0.0.1', port: 8000 }, websocket: { host: '127.0.0.1', port: 8001 },
+    });
+    expect(topology[0]?.transports?.http).toEqual({ port: 8000 });
+    expect(() => standbyTopology(topology, returning, [8001])).toThrow('duplicate');
+    expect(() => standbyTopology([{ ...topology[0]!, transports: {
+      http: { port: 8000 }, websocket: { port: 8000 },
+    } }, topology[1]!], returning)).toThrow('duplicate');
+    const again = { ...permit, replaces: 'stopped-b' };
+    expect(standbyName(again)).toBe('sample/deployed-b/example');
+    expect(listenerPorts(standbyTopology(topology, again, [8000, 8001]))).toEqual([8100, 8101]);
+  });
+  it('rejects offset and slot mismatches in the owner and in the child', () => {
+    for (const invalid of [
+      { ...permit, portOffset: 0 },
+      { ...permit, source: returning.source, portOffset: 0 },
+      { ...returning, replaces: ' ' },
+      { ...returning, portOffset: -1 },
+      { ...returning, portOffset: 100 },
+      { ...returning, source: 'sample/deployed-b/example/extra' },
+      { ...returning, source: 'sample/deployed-x/example' },
+      { ...returning, source: permit.source },
+    ]) {
+      expect(() => standbyName(invalid)).toThrow();
+      expect(() => standbyTopology(topology, invalid)).toThrow();
+    }
+    expect(() => standbyName({ ...returning, replaces: permit.generation })).toThrow();
+    expect(() => standbyTopology(topology, { processes: permit.processes, source: returning.source, portOffset: 0 })).toThrow();
+    expect(() => standbyTopology(topology, { processes: permit.processes, portOffset: 0 })).toThrow();
+    expect(() => standbyTopology(topology, { processes: permit.processes, replaces: 'stopped-a', portOffset: 0 })).toThrow();
+  });
   it('binds both effective listeners to loopback without mutating the serving declaration', () => {
     const handle = new AppHandle({ name: standbyName(permit), bootstrap: '/app.js' }, 'bootstrap');
     handle.topologyProcesses = standbyTopology(topology, permit);

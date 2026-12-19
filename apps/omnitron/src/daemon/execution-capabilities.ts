@@ -8,8 +8,10 @@ export type ExecutionCapabilities = Readonly<Record<string, number>>;
 export const REQUIRED_OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({ stackControl: 1 });
 // Only overlap needs these contracts. Confirm both retirement and the
 // installed return path before admitting even the first passive child.
+// Version 2 fences both directions and admits a fresh passive generation
+// on a previously delegated slot. A one-way owner cannot promise rollback.
 export const STANDBY_OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({
-  ...REQUIRED_OWNER_CAPABILITIES, installedStandby: 1, installedStackStart: 1, stoppedStackReconciliation: 1,
+  ...REQUIRED_OWNER_CAPABILITIES, installedStandby: 2, installedStackStart: 1, stoppedStackReconciliation: 1,
 });
 export const OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({
   ...STANDBY_OWNER_CAPABILITIES, processPoolResize: 1, applicationTopology: 1, executionScopes: 1,

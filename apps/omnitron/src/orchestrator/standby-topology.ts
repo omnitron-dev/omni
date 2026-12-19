@@ -23,6 +23,8 @@ export function reviewedTasks(tasks: readonly StandbyTask[]): Map<string, Standb
 export interface StandbyPermit {
   source: string;
   generation: string;
+  /** The stopped generation being replaced at the destination, verified by the owner. */
+  replaces?: string;
   sourceManifest: string;
   installed: InstalledAppBinding;
   expiresAt: number;
@@ -41,14 +43,31 @@ export function standbyScope(name: string): boolean {
   return name.split('/')[1] === 'deployed-b';
 }
 
+type StandbyRoute = Pick<StandbyPermit, 'portOffset' | 'replaces'> & { source?: string };
+
+/** The child's first shifted launch only needs an offset. Reusing a slot
+ * always requires its direction and the retired destination generation. */
+function standbyTarget({ source, replaces, portOffset }: StandbyRoute): string | undefined {
+  if (!Number.isSafeInteger(portOffset) || portOffset < 0 || portOffset > 65534 ||
+      (replaces !== undefined && (typeof replaces !== 'string' || !replaces || replaces.trim() !== replaces)))
+    throw Error('Invalid standby offset or replacement');
+  if (source === undefined && replaces === undefined && portOffset > 0) return undefined;
+  const parts = typeof source === 'string' && /^([a-zA-Z0-9][\w.-]{0,126})\/(deployed|deployed-b)\/([a-zA-Z0-9][\w.-]{0,126})$/.exec(source);
+  if (!parts) throw Error('Invalid standby source');
+  const returning = parts[2] === 'deployed-b';
+  if (returning !== (portOffset === 0) || (returning && replaces === undefined))
+    throw Error('Standby offset or replacement does not match the source');
+  return parts[1] + (returning ? '/deployed/' : '/deployed-b/') + parts[3];
+}
+
 export function standbyName(permit: StandbyPermit): string {
-  const parts = /^([a-zA-Z0-9][\w.-]{0,126})\/deployed\/([a-zA-Z0-9][\w.-]{0,126})$/.exec(permit.source);
-  if (!parts || !permit.generation || !/^[a-f0-9]{64}$/.test(permit.sourceManifest) ||
+  const target = standbyTarget(permit);
+  if (!target || !permit.generation || permit.generation === permit.replaces || !/^[a-f0-9]{64}$/.test(permit.sourceManifest) ||
       !/^[a-f0-9]{64}$/.test(permit.installed.manifestSha256) ||
       (permit.installed.consumer?.manifestSha256 ?? permit.installed.manifestSha256) === permit.sourceManifest ||
       !Number.isSafeInteger(permit.expiresAt) || permit.expiresAt <= Date.now())
     throw Error('Invalid or expired standby admission');
-  return parts[1] + '/deployed-b/' + parts[2];
+  return target;
 }
 
 export function listenerPorts(topology: readonly IProcessEntry[]): number[] {
@@ -64,18 +83,21 @@ export function verifyStandbyServices(permit: StandbyPermit | undefined, name: s
 
 /** Validate the entire declaration. Silently dropping a provider can leave a
  * consumer attached to the serving generation or a broken standby. */
-export function standbyTopology(topology: IProcessEntry[], permit: Pick<StandbyPermit, 'portOffset' | 'processes'>,
+export function standbyTopology(topology: IProcessEntry[], permit: StandbyRoute & Pick<StandbyPermit, 'processes'>,
   occupied: number[] = []): IProcessEntry[] {
+  standbyTarget(permit);
   const { portOffset, processes } = permit;
   const allowed = new Map(processes.map(p => [p.name, p]));
-  if (!Number.isSafeInteger(portOffset) || portOffset <= 0 || portOffset > 65534 ||
-      !topology.length || allowed.size !== topology.length || processes.length !== topology.length)
-    throw Error('Invalid standby offset or process inventory');
+  if (!topology.length || allowed.size !== topology.length || processes.length !== topology.length)
+    throw Error('Invalid standby process inventory');
   const result: IProcessEntry[] = topology.map(p => ({ ...p, ...(p.transports && { transports: {
     ...(p.transports.http && { http: { ...p.transports.http } }),
     ...(p.transports.websocket && { websocket: { ...p.transports.websocket } }),
   } }) }));
-  const ports = new Set([...occupied, ...listenerPorts(topology)]);
+  // On return those base ports are precisely the requested listeners.
+  // Actual live bindings, and duplicates within the request, still block them.
+  const ports = new Set(occupied);
+  if (portOffset > 0) for (const port of listenerPorts(topology)) ports.add(port);
   const providers = new Set<string>();
   for (const process of result) {
     const review = allowed.get(process.name);

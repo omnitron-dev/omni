@@ -92,29 +92,46 @@ export interface SocketHost {
   start(units: readonly Unit[]): Promise<void>;
 }
 
-/** Called under the route selector lock, before publication or worker delegation.
- * A partial install owns only B. Reconciliation must match every existing file.
- * Never restart, stop or disable a serving unit as part of recovery. */
-export async function ensureStandbySockets(scope: string, roles: readonly string[], review: GatewaySocketBinding,
-  confirm: () => Promise<void>, adapter?: SocketHost) {
+async function socketReview(scope: string, roles: readonly string[], review: GatewaySocketBinding, adapter?: SocketHost) {
   const binding = structuredClone(review);
   const host = adapter ?? systemdHost(scope, binding);
   const names = [...roles];
   const observed = await host.inspect();
   const units = standbySocketUnits(scope, names, binding, observed.source);
-  const inspectSource = async () => {
+  const inspect = async (both = false) => {
     const current = await host.inspect();
     if (current.instance !== observed.instance || current.source !== observed.source)
       throw Error('Gateway container or private mount changed');
     const ids = [];
     for (const entry of units) ids.push(await host.verify(entry, false));
+    if (both) for (const entry of units) ids.push(await host.verify(entry, true));
     return ids.join(',');
   };
-  const original = await inspectSource();
+  return { host, units, inspect };
+}
+
+/** Once B has served requests both slots are permanent. A return or a later
+ * forward transfer may only observe the two sets, never recreate either one. */
+export async function verifyExistingSockets(scope: string, roles: readonly string[], review: GatewaySocketBinding,
+  confirm: () => Promise<void>, adapter?: SocketHost) {
+  const { inspect } = await socketReview(scope, roles, review, adapter);
+  const original = await inspect(true);
+  await confirm();
+  if (await inspect(true) !== original) throw Error('Gateway socket changed');
+  await confirm();
+}
+
+/** Called under the route selector lock, before publication or worker delegation.
+ * A partial install owns only B. Reconciliation must match every existing file.
+ * Never restart, stop or disable a serving unit as part of recovery. */
+export async function ensureStandbySockets(scope: string, roles: readonly string[], review: GatewaySocketBinding,
+  confirm: () => Promise<void>, adapter?: SocketHost) {
+  const { host, units, inspect } = await socketReview(scope, roles, review, adapter);
+  const original = await inspect();
   await confirm();
   await host.prepare(units);
   const fence = async () => {
-    if (await inspectSource() !== original) throw Error('Serving socket changed');
+    if (await inspect() !== original) throw Error('Serving socket changed');
     await confirm();
   };
   await fence();

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { ensureStandbySockets, standbySocketUnits, verifyGatewayPorts, type SocketHost } from '../../src/infrastructure/gateway-listeners.js';
+import { ensureStandbySockets, standbySocketUnits, verifyExistingSockets, verifyGatewayPorts, type SocketHost } from '../../src/infrastructure/gateway-listeners.js';
 
 const binding = { container: 'f'.repeat(64), volume: 'sample-web-upstreams', offset: 10000, ports: { api: 4001, ws: 4002 } };
 const roles = ['ws', 'api'];
@@ -70,9 +70,26 @@ function fixture() {
   const inspect = vi.fn(async () => ({ source, instance }));
   const prepare = vi.fn<SocketHost['prepare']>(async () => {});
   const start = vi.fn<SocketHost['start']>(async () => {});
-  const run = () => ensureStandbySockets(scope, roles, binding, confirm, { inspect, verify, prepare, start });
-  return { confirm, run, verify, prepare, start, rotate: () => { instance = 'gateway:2'; }, replace: () => { inode++; } };
+  const host = { inspect, verify, prepare, start };
+  const run = () => ensureStandbySockets(scope, roles, binding, confirm, host);
+  const existing = () => verifyExistingSockets(scope, roles, binding, confirm, host);
+  return { confirm, run, existing, verify, prepare, start, rotate: () => { instance = 'gateway:2'; }, replace: () => { inode++; } };
 }
+
+it('checks both socket sets without preparing or starting a unit on subsequent handoffs', async () => {
+  const f = fixture();
+  await f.existing();
+  for (const standby of [false, true])
+    expect(f.verify.mock.calls.filter(([, b]) => b === standby).map(([u]) => u.role).sort()).toEqual(['api', 'api', 'ws', 'ws']);
+  for (const change of ['rotate', 'replace'] as const) {
+    f.confirm.mockImplementationOnce(async () => f[change]());
+    await expect(f.existing()).rejects.toThrow('changed');
+  }
+  f.verify.mockRejectedValueOnce(Error('socket missing'));
+  await expect(f.existing()).rejects.toThrow('socket missing');
+  expect(f.prepare).not.toHaveBeenCalled();
+  expect(f.start).not.toHaveBeenCalled();
+});
 
 it('checks the same live mount and original sockets before preparation, start and acceptance', async () => {
   const f = fixture();

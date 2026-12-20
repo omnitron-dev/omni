@@ -3,7 +3,7 @@ import { defineEcosystem } from '../../src/config/define-ecosystem.js';
 import { OWNER_CAPABILITIES } from '../../src/daemon/execution-capabilities.js';
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import { initialRoute, requestInstallations } from '../../src/project/initial-listener-installation.js';
-import { installationDigest, managedInstallationDigest, managedWitness, resolveManagedHandoff, type ManagedHandoff } from '../../src/project/managed-handoff.js';
+import { installationDigest, managedInstallationDigest, managedReleaseHandoff, managedWitness, resolveManagedHandoff, type ManagedHandoff } from '../../src/project/managed-handoff.js';
 import { renderNodeAppConfig } from '../../src/project/node-app-config.js';
 import type { HandoffRequest } from '../../src/project/release-handoff.js';
 
@@ -53,6 +53,54 @@ it('binds independent executable, process and operation lists in each direction 
   expect(back.apps[0]).toMatchObject({ operations: { http: ['read.a'] }, entry: { name: 'sample/deployed/api',
     bootstrap: '/opt/omnitron/artifacts/sample/api/verified-a/dist/a.js' } });
   expect(config.apps[0]!.name).toBe('api');
+});
+
+it('requires continuity on the same listener of both releases before opening either slot', () => {
+  const { config, pair, review } = fixture();
+  const { a, b } = review.slots;
+  const reverse = { ...pair, source: pair.target, target: pair.source, statics: { source: b.tree, target: a.tree } };
+  const prior = a.apps[0]!, next = b.apps[0]!;
+  const submit = 'continuity.orders.submit.v1', receipt = 'continuity.orders.receipt.v1';
+  next.operations = { http: ['read.b', submit, receipt] };
+  for (const request of [pair, reverse]) {
+    for (const operations of [
+      { http: ['read.a'] },
+      { http: [submit], worker: [receipt] },
+      { http: [submit, 'continuity.orders.receipt.v2'] },
+    ]) {
+      prior.operations = operations;
+      expect(() => resolveManagedHandoff(request, review, config)).toThrow(/operation coverage/);
+    }
+    prior.operations = { http: [receipt, submit, 'read.a'] };
+    expect(resolveManagedHandoff(request, review, config).apps[0]?.operations)
+      .toEqual(request === pair ? next.operations : prior.operations);
+  }
+});
+
+it('rejects ambiguous operation lists on the other side before creating a handoff', () => {
+  const { config, pair, review } = fixture();
+  for (const operations of [['continuity.'], ['continuity..'], ['status', 'status'], [], Array<string>(1)]) {
+    review.slots.a.apps[0]!.operations = { http: operations };
+    expect(() => resolveManagedHandoff(pair, review, config)).toThrow(/operation/);
+  }
+});
+
+it('refuses moving protected operations between apps before acquiring admission or touching the host', async () => {
+  const { config, pair, review } = fixture();
+  const operation = 'continuity.orders.submit.v1';
+  config.apps.push({ ...config.apps[0]!, name: 'other' });
+  for (const slot of ['a', 'b'] as const) {
+    const side = review.slots[slot];
+    const first = side.apps[0]!;
+    const required = { http: [operation] };
+    const ordinary = { http: ['status'] };
+    side.apps = [{ ...first, operations: slot === 'a' ? required : ordinary },
+      { ...first, name: 'other', operations: slot === 'a' ? ordinary : required }];
+  }
+  const admit = vi.fn();
+  const host = { config, admit } as unknown as Parameters<typeof managedReleaseHandoff>[3];
+  await expect(managedReleaseHandoff(pair, undefined, review, host)).rejects.toThrow(/operation coverage/);
+  expect(admit).not.toHaveBeenCalled();
 });
 
 it('requires the full reviewed pair even when only one slot is being opened', () => {

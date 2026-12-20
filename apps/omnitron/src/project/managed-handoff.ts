@@ -37,6 +37,29 @@ export function managedInstallationDigest(review: SlotReview) {
 }
 
 const operation = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,126}$/;
+function validOperations(ops: readonly string[] | undefined): ops is readonly string[] {
+  return Array.isArray(ops) && ops.length > 0 && ops.length <= 128 && new Set(ops).size === ops.length &&
+    Array.from(ops).every(op => typeof op === 'string' && operation.test(op));
+}
+
+// An application can mark operations whose semantics must survive a change
+// of release with "continuity.". A different endpoint cannot stand in for
+// the one receiving retries. Other probes can still be release-specific.
+function continuityOperations(side: SlotReview) {
+  const required = new Map<string, Map<string, Set<string>>>();
+  for (const app of side.apps) {
+    const listeners = new Map<string, Set<string>>();
+    for (const [process, ops] of Object.entries(app.operations)) {
+      if (!validOperations(ops)) throw Error('Invalid managed listener operations');
+      const names = ops.filter(op => op.startsWith('continuity.'));
+      if (names.some(name => !operation.test(name.slice('continuity.'.length))))
+        throw Error('Invalid continuity operation');
+      if (names.length) listeners.set(process, new Set(names));
+    }
+    if (listeners.size) required.set(app.name, listeners);
+  }
+  return required;
+}
 
 /** The initial bridge retains the incumbent's listener mapping even during
  * rollback. A smaller readiness declaration must not silently drop a probe.
@@ -44,9 +67,6 @@ const operation = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,126}$/;
 export function requireInitialOperationCoverage(project: string, policy: ManagedHandoff) {
   const { a, b } = policy.slots;
   const pins = policy.initial?.listeners;
-  const valid = (ops: readonly string[] | undefined): ops is readonly string[] =>
-    Array.isArray(ops) && ops.length > 0 && ops.length <= 128 && new Set(ops).size === ops.length &&
-    Array.from(ops).every(op => typeof op === 'string' && operation.test(op));
   for (const app of a.apps) {
     const target = b.apps.find(item => item.name === app.name);
     const listeners = new Set(pins?.filter(pin => pin.app === project + '/deployed/' + app.name &&
@@ -56,7 +76,7 @@ export function requireInitialOperationCoverage(project: string, policy: Managed
         Object.keys(after).length !== listeners.size || [...listeners].some(name => {
           if (!Object.hasOwn(before, name) || !Object.hasOwn(after, name)) return true;
           const prev = before[name], next = after[name];
-          return !valid(prev) || !valid(next) || prev.length !== next.length || prev.some(op => !next.includes(op));
+          return !validOperations(prev) || !validOperations(next) || prev.length !== next.length || prev.some(op => !next.includes(op));
         })) throw Error('Incomplete initial listener operation coverage');
   }
 }
@@ -103,6 +123,8 @@ export function resolveManagedHandoff(request: HandoffRequest, policy: ManagedHa
   const previous = installedApps(project, stack, slot === 'a' ? 'b' : 'a', source, config);
   if (previous.some(app => apps.some(next => next.entry.releaseRoot === app.entry.releaseRoot)))
     throw Error('A handoff cannot reuse the serving installation');
+  if (!isDeepStrictEqual(continuityOperations(source), continuityOperations(target)))
+    throw Error('Incomplete managed listener operation coverage for the return path');
   return { project, stack, nodeId, definition, source: source.identity, target: target.identity, apps, sockets,
     gateway: { manifestSha256: target.identity.manifestSha256, slot, owner, inventory: retained, build: target.build, tree: target.tree } };
 }

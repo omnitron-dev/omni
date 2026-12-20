@@ -155,6 +155,17 @@ and an ordered `ready` list of verified operations. Applications must check
 these operations without running background work or submitting transactions.
 The probe rejects redirects, changed bindings and responses larger than 32 KiB.
 
+Prefix a required operation with `continuity.` when a request can be retried
+across a release boundary. For example, `continuity.orders.submit.v1` must
+appear in the receiver's review for the same application and HTTP process in
+both slots. A missing operation, a different version, or a move to another
+listener blocks the handoff in either direction. Each listener must still
+return its own exact ordered list on every challenge. The application must
+check the backing service and storage before reporting the operation. The
+name alone cannot establish the outcome of an earlier request. First
+adoption requires matching coverage of all operations, including those
+without this prefix.
+
 Both directions inspect the mounted portal and the same retained resources.
 The recipient verifies each release's own static tree before issuing a ticket.
 The ticket binds the serving route separately, so a fresh generation on the

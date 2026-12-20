@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import { runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
 import * as platform from '../../src/commands/systemd-pair.js';
 import * as native from '../../src/commands/systemd-pair-driver.js';
+import * as groups from '../../src/daemon/system-guardian-cgroup.js';
 import { checkActiveReceipt, recordPairEffect, transitionSession } from '../../src/commands/systemd-pair-session.js';
 import { parsePairPlan } from '../../src/commands/systemd-pair-plan.js';
 import { pairFrames, type PairTask } from '../../src/commands/systemd-pair-worker.js';
@@ -92,6 +93,22 @@ function fixture(project = false) {
 }
 
 describe('Independent operator and instance protocol', () => {
+  it('reobserves only attestation and never the check within a journaled stop', async () => {
+    const f = fixture();
+    f.prepare();
+    const handle = f.bind(f.open('apply'));
+    const current = f.real.before;
+    const wait = vi.spyOn(groups, 'observeServiceFence');
+    expect(() => handle({ method: 'attest', current: { ...current, retiredPids: [current.guardianPid] } })).toThrow('Incomplete');
+    expect(wait).not.toHaveBeenCalled();
+    await expect(handle({ method: 'attest', current })).resolves.toBe(true);
+    expect(wait).toHaveBeenCalledWith([current.ownerPid, ...current.retiredPids], expect.any(Function));
+    f.phase('stopping');
+    handle({ method: 'stop', current });
+    expect(f.effects).toEqual(['stop previous']);
+    expect(wait).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])('binds both sides of the host plan to the instance and durable operator intent (project=%s)', project => {
     const f = fixture(project);
     f.prepare();

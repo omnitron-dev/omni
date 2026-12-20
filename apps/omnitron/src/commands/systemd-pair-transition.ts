@@ -93,7 +93,7 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
       const { sequence, request } = frame as { sequence: number; request: NativeRequest };
       if (sequence !== expected++) throw Error('Invalid system pair request order');
       try {
-        const result = session.handle(request);
+        const result = await session.handle(request);
         child.stdin.write(JSON.stringify({ sequence, result }) + '\n');
       } catch (error) {
         // The instance coordinator must still be able to recover its exact partial publication.

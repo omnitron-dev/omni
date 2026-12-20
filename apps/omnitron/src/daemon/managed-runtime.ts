@@ -6,7 +6,7 @@ import { OMNITRON_HOME } from '../config/defaults.js';
 import { readPrivateRecord } from './execution-journal.js';
 import type { ServiceScope } from '../shared/dto/runtime-update.js';
 import { checkGuardianStopEffects, guardianStopProperties } from './system-guardian-unit.js';
-import { checkGuardianStopFence, guardianControlGroup, prepareGuardianFence, verifyStoppedServiceGroup, type GuardianStopFence } from './system-guardian-cgroup.js';
+import { checkGuardianStopFence, guardianControlGroup, observeServiceFence, verifyStoppedServiceGroup, type GuardianStopFence } from './system-guardian-cgroup.js';
 import { readHostBootIdentity, isStableHostBootIdentity, provesDifferentHostBoot } from '@omnitron-dev/common/process-identity';
 
 export interface ManagedRuntime {
@@ -118,7 +118,7 @@ export async function managedGuardianStopFence(
     return checkGuardianStopFence(guardianControlGroup(config.backend.unit, guardianPid, facts), guardianPid, backendPid, expected, retired);
   };
   // A saved plan (including --check), drain, retirement and stop must use the current scope immediately.
-  return expected || retired ? inspect() : prepareGuardianFence(guardianPid, backendPid, inspect);
+  return expected || retired ? inspect() : observeServiceFence([guardianPid, backendPid], inspect);
 }
 
 export async function assertGuardianStopped(config: ManagedRuntime, fence?: GuardianStopFence): Promise<void> {

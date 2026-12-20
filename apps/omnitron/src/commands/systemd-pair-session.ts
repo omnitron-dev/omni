@@ -1,3 +1,4 @@
+import { observeServiceFence } from '../daemon/system-guardian-cgroup.js';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -173,9 +174,16 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         validate(request.plan);
         checked = true;
         return true;
-      case 'attest':
-        driver.attest(request.current);
-        return true;
+      case 'attest': {
+        // Only an observation can wait out an extra process. In particular,
+        // the driver's checks after recording a stop intent remain one-shot.
+        const { ownerPid, guardianPid, backendPid, retiredPids } = request.current;
+        if (!Array.isArray(retiredPids) || !retiredPids.includes(guardianPid) ||
+            !retiredPids.includes(backendPid) || guardianPid === backendPid)
+          throw Error('Incomplete service attestation');
+        const inspect = driver.attest;
+        return observeServiceFence([ownerPid, ...retiredPids], () => inspect(request.current)).then(() => true);
+      }
       case 'stop': {
         const rollback = request.current.owner === original.to.owner;
         const receipt = admitted(rollback ? 'stopping-candidate' : 'stopping');

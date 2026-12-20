@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { guardianControlGroup, guardianGroupIdentity, prepareGuardianFence, checkGuardianStopFence, verifyStoppedServiceGroup } from '../../src/daemon/system-guardian-cgroup.js';
+import { guardianControlGroup, guardianGroupIdentity, observeServiceFence, checkGuardianStopFence, verifyStoppedServiceGroup } from '../../src/daemon/system-guardian-cgroup.js';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 
 vi.mock('@omnitron-dev/common/process-identity', async importOriginal => ({ ...await importOriginal<typeof import('@omnitron-dev/common/process-identity')>(), readProcessLifetime: vi.fn() }));
@@ -91,12 +91,35 @@ it('prepares only after an extra root member leaves and the original lifetimes a
     const file = path.join(root, 'cgroup.procs');
     fs.writeFileSync(file, '101\n102\n999\n');
     const inspect = vi.fn(async () => checkGuardianStopFence(group, guardian, backend));
-    const pending = prepareGuardianFence(guardian, backend, inspect);
+    const pending = observeServiceFence([guardian, backend], inspect);
     await vi.advanceTimersByTimeAsync(100);
     expect(inspect).toHaveBeenCalledTimes(2);
     fs.writeFileSync(file, '101\n102\n');
     await vi.advanceTimersByTimeAsync(100);
     expect(await pending).toEqual(checkGuardianStopFence(group, guardian, backend));
+    expect(inspect).toHaveBeenCalledTimes(4);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(['owner', 'worker', 'group'])('refuses a changed %s while attesting the whole pair', async change => {
+  vi.mocked(readProcessLifetime).mockImplementation(pid => ({ state: 'alive', identity: 'boot:' + pid }));
+  vi.useFakeTimers();
+  try {
+    const pids = [100, guardian, backend, 103];
+    const inspect = vi.fn(() => guardianGroupIdentity(root, pids));
+    domain(root, [...pids, 999]);
+    const pending = expect(observeServiceFence(pids, inspect)).rejects.toThrow('identity changed');
+    await vi.advanceTimersByTimeAsync(0);
+    domain(root, pids);
+    if (change === 'group') {
+      inspect.mockImplementationOnce(() => 'different group');
+    } else {
+      const reused = change === 'owner' ? 100 : 103;
+      vi.mocked(readProcessLifetime).mockImplementation(pid => ({ state: 'alive', identity: (pid === reused ? 'new:' : 'boot:') + pid }));
+    }
+    await vi.advanceTimersByTimeAsync(100);
+    await pending;
+    expect(inspect).toHaveBeenCalledTimes(change === 'group' ? 3 : 1);
   } finally { vi.useRealTimers(); }
 });
 
@@ -105,16 +128,16 @@ it('keeps the refusal for a persistent, missing or nested member and never admit
   const inspect = vi.fn(async () => checkGuardianStopFence(group, guardian, backend));
   try {
     write(root, 'cgroup.procs', '101\n102\n999');
-    const timeout = expect(prepareGuardianFence(guardian, backend, inspect)).rejects.toThrow('observed [101 102 999]');
+    const timeout = expect(observeServiceFence([guardian, backend], inspect)).rejects.toThrow('observed [101 102 999]');
     await vi.advanceTimersByTimeAsync(1600); await timeout;
     inspect.mockClear(); write(root, 'cgroup.procs', '101');
-    await expect(prepareGuardianFence(guardian, backend, inspect)).rejects.toThrow('observed [101]');
+    await expect(observeServiceFence([guardian, backend], inspect)).rejects.toThrow('observed [101]');
     expect(inspect).toHaveBeenCalledTimes(1);
     inspect.mockClear(); domain(root, [guardian, backend], 1); domain(path.join(root, 'child'), [999]);
-    await expect(prepareGuardianFence(guardian, backend, inspect)).rejects.toThrow('cgroup "child"');
+    await expect(observeServiceFence([guardian, backend], inspect)).rejects.toThrow('cgroup "child"');
     expect(inspect).toHaveBeenCalledTimes(1);
     domain(path.join(root, 'child'), []); write(root, 'cgroup.procs', '101\n102\n999');
-    const reused = expect(prepareGuardianFence(guardian, backend, inspect)).rejects.toThrow('identity changed');
+    const reused = expect(observeServiceFence([guardian, backend], inspect)).rejects.toThrow('identity changed');
     await vi.advanceTimersByTimeAsync(0);
     write(root, 'cgroup.procs', '101\n102');
     vi.mocked(readProcessLifetime).mockImplementation(pid => ({state:'alive', identity:'replacement:' + pid}));

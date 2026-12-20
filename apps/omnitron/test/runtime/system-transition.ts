@@ -63,6 +63,26 @@ for (const item of [base, '/run/omnitron-system-pair', '/var/lib/omnitron-system
 }
 
 const mark = (stage: string) => console.log(JSON.stringify({ stage, at: new Date().toISOString() }));
+// Only sample our disposable units on failure. The counts cannot authorize
+// admission and contain no paths, arguments, free-form names or process IDs.
+async function reportGroupCounts() {
+  for (const unit of ['omnitron-owner', 'omnitron-daemon']) {
+    const group = '/sys/fs/cgroup/system.slice/' + unit + '.service/cgroup.procs';
+    const members: string = await fs.readFile(group, 'utf8');
+    const pids = new Set(members.trim().split(/\s+/));
+    const counts = { node: 0, esbuild: 0, ps: 0, other: 0, exited: 0 };
+    for (const pid of pids) {
+      if (!/^[1-9]\d*$/.test(pid)) continue;
+      const name = await fs.readFile('/proc/' + pid + '/comm', 'utf8').catch(() => null);
+      if (name === null) counts.exited++;
+      else if (name === 'node\n') counts.node++;
+      else if (name === 'esbuild\n') counts.esbuild++;
+      else if (name === 'ps\n') counts.ps++;
+      else counts.other++;
+    }
+    console.log(JSON.stringify({ stage: 'group-sample', unit, counts }));
+  }
+}
 mark('install-verified-runtimes');
 await root('/usr/bin/mkdir', '-m', '0755', base);
 let operatorHash = '';
@@ -124,8 +144,10 @@ try {
         '--state', site.state, '--revision', String(revision), '--plan', file, '--host-review', hostReview,
         ...(review ? ['--review', review] : [])],
     });
-    if (reply.exitCode !== 0) throw Error(operation + ' failed on the isolated host: ' +
-      (reply.stdout || reply.stderr).slice(-1024));
+    if (reply.exitCode !== 0) {
+      await reportGroupCounts().catch(() => mark('group-sample-unavailable'));
+      throw Error(operation + ' failed on the isolated host: ' + (reply.stdout || reply.stderr).slice(-1024));
+    }
     const { ok, data } = JSON.parse(reply.stdout);
     assert.equal(ok, true);
     assert.equal(data.phase, phase);

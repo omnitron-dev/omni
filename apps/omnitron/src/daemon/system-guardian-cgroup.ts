@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
@@ -95,10 +96,11 @@ export function guardianGroupIdentity(directory: string, permitted: number[]): s
   return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
-/** During preparation only, a concurrent native query may briefly add a child.
+/** For read-only observations. A concurrent native query may briefly add a child.
  * Re-read the complete unit and fence. Never signal, adopt or allow that PID. */
-export async function prepareGuardianFence(guardianPid: number, backendPid: number, inspect: () => Promise<GuardianStopFence>): Promise<GuardianStopFence> {
-  const pids = [guardianPid, backendPid];
+export async function observeServiceFence<T>(pids: readonly number[], inspect: () => T | Promise<T>): Promise<T> {
+  if (!pids.length || !pids.every(pid => Number.isSafeInteger(pid) && pid > 0) || new Set(pids).size !== pids.length)
+    throw Error('Expected the complete set of distinct service PIDs');
   const original = pids.map(readProcessLifetime);
   const unchanged = () => original.every((initial, i) => {
     const current = readProcessLifetime(pids[i]!);
@@ -109,13 +111,14 @@ export async function prepareGuardianFence(guardianPid: number, backendPid: numb
   for (;;) {
     try {
       const fence = await inspect();
-      if (waited && !unchanged()) throw Error('Guardian or backend process identity changed while waiting for its cgroup');
+      if (waited && (!unchanged() || !isDeepStrictEqual(fence, await inspect()) || !unchanged()))
+        throw Error('Service process or cgroup identity changed while waiting for its cgroup');
       return fence;
     } catch (error) {
       if (!(error instanceof ExtraGuardianRootProcess) || performance.now() >= deadline) throw error;
-      if (!unchanged()) throw Error('Guardian or backend identity could not be confirmed while inspecting its cgroup', { cause: error });
+      if (!unchanged()) throw Error('Service process identity could not be confirmed while inspecting its cgroup', { cause: error });
       await new Promise(resolve => setTimeout(resolve, Math.min(100, deadline - performance.now())));
-      if (!unchanged()) throw Error('Guardian or backend identity changed while waiting for its cgroup', { cause: error });
+      if (!unchanged()) throw Error('Service process identity changed while waiting for its cgroup', { cause: error });
       if (performance.now() >= deadline) throw error;
       waited = true;
     }

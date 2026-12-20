@@ -234,7 +234,7 @@ export interface RuntimeUpdateReceipt extends PreparedRuntimeUpdate {
   phaseEnteredAt?: Partial<Record<RuntimeUpdatePhase, string>>;
   /** Set before contacting the serving daemon after a reviewed Console has been allocated. */
   admissionRequestedAt?: string;
-  consoleAllocation?: Partial<Record<'target' | 'previous', { startedAt: string; readyAt?: string }>>;
+  consoleAllocation?: Partial<Record<'target' | 'previous', { startedAt: string; readyAt?: string; creation?: string }>>;
   /** The update was aborted before admission. Only cleanup of this stopped allocation is allowed. */
   consoleCleanup?: { creation: string; completedAt?: string };
   rollbackOwner?: RuntimeUpdateRetiringIdentity;

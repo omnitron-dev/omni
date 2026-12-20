@@ -7,6 +7,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { beforeAll, beforeEach, afterAll, afterEach, expect, it, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
+import * as journal from '../../src/daemon/execution-journal.js';
 import { readRuntimeUpdateReceipt, runtimeUpdatePlanDigest, runRuntimeUpdate, type RuntimeUpdateActions } from '../../src/daemon/runtime-update.js';
 import { runtimeUpdateActions, verifyRuntimeUpdateTarget } from '../../src/daemon/runtime-update-host.js';
 import { readColdBatch } from '../../src/project/cold-stack-start.js';
@@ -35,7 +36,7 @@ vi.mock('../../src/infrastructure/phantom-endpoint-janitor.js', () => ({
 vi.mock('@xec-sh/core', async original => ({
   ...await original<object>(),
   ExecutionEngine: class {
-    execute(command: { args: string[] }) { return execute(command.args); }
+    execute(command: { args: string[]; timeout: number }) { return execute(command.args, command.timeout); }
     async dispose() {}
   },
   DockerAdapter: class {
@@ -60,7 +61,7 @@ let previous: RuntimeUpdateReference, target: RuntimeUpdateReference, configurat
 const configFile = path.join(home, 'webapp/nginx/nginx.conf');
 const retainedText = '# Legacy Console configuration\n';
 const targetText = () => generateNginxConfig('host.docker.internal', port + 1, port + 2);
-let onInspect: (ref: string) => void, beforeRemove: (id: string) => void, afterRemove: () => void, beforeRename: () => void, beforeCreate: () => Promise<void>, afterCreate: () => void, afterRename: () => void, beforeStart: () => void, afterStart: () => void, afterAdmission: () => void | Promise<void>;
+let onInspect: (ref: string, timeout?: number) => void, beforeRemove: (id: string) => void, afterRemove: () => void, beforeRename: () => void, beforeCreate: () => Promise<void>, afterCreate: () => void, afterRename: () => void, beforeStart: () => void, afterStart: () => void, afterAdmission: () => void | Promise<void>;
 
 function native(id: string, name: string, status: string, labels: Record<string, string>, mounts: string[], binding: string) {
   const [ip, hostPort, containerPort] = binding.split(':');
@@ -81,7 +82,7 @@ function inspect(ref: string) {
   if (!item) throw refused('No such container: ' + ref);
   return item;
 }
-async function execute(args: string[]) {
+async function execute(args: string[], timeout?: number) {
   expect(args[0]).toBe('container');
   const ref = args.at(-1)!;
   switch (args[1]) {
@@ -91,7 +92,7 @@ async function execute(args: string[]) {
         expect(format).toContain('$m.Type');
         expect(format).toContain('$m.Name');
       }
-      onInspect(ref);
+      onInspect(ref, timeout);
       return { stdout: JSON.stringify([inspect(ref)]) };
     }
     case 'create': {
@@ -235,11 +236,11 @@ function scenario() {
     new ReviewedConsoleAllocation(home, digest, direction, direction === 'target' ? target : previous, plan.consolePublication!, target);
   const actions: RuntimeUpdateActions = {
     prepare: async () => plan,
-    prepareConsole: (plan, direction) => host.prepareConsole(plan, direction),
+    prepareConsole: (...args) => host.prepareConsole(...args),
     async admit() { events.push('admit'); await afterAdmission(); },
-    async releaseAdmission(review, key, requested, defer) {
-      if (requested) { events.push('release'); await allocation('target').discard(); return; }
-      return host.releaseAdmission(review, key, requested, defer);
+    async releaseAdmission(review, key, requested, defer, expectedCreation) {
+      if (requested) { events.push('release'); await allocation('target').discard(false, undefined, expectedCreation); return; }
+      return host.releaseAdmission(review, key, requested, defer, expectedCreation);
     },
     async validateStop(owner, forward, rollback) {
       if (forward) await allocation('target').verify();
@@ -272,6 +273,125 @@ function scenario() {
     runRuntimeUpdate({ operation, actions, directory, ...(operation !== 'prepare' && { digest }) });
   return { run, digest, allocation, ids, plan, actions };
 }
+
+// Simulate losing the CLI at the indicated write boundary. Preserve exactly
+// the last durable bytes and the pending Docker effect, without editing a receipt.
+async function interruptCreation(at: 'issued' | 'ack' | 'observed' | 'ready' | 'admission') {
+  const fixture = scenario();
+  await fixture.run('prepare');
+  const file = path.join(directory, fixture.digest + '-console-target.json');
+  const persist = journal.writePrivateRecord;
+  const interrupted = Error('Interrupted local CLI');
+  let dead = false;
+  const writes = vi.spyOn(journal, 'writePrivateRecord').mockImplementation(async (name, data) => {
+    if (dead) throw interrupted;
+    if (data && typeof data === 'object') {
+      if (name === file) {
+        dead = at === 'issued' && 'acknowledgedId' in data ||
+          at === 'ack' && 'firstObservedAt' in data || at === 'observed' && 'phase' in data && data.phase === 'allocated';
+      }
+      if (name === path.join(directory, 'current.json') && 'admissionRequestedAt' in data) {
+        if (at === 'admission') await persist(name, data);
+        dead = at === 'ready' || at === 'admission';
+      }
+    }
+    if (dead) throw interrupted;
+    await persist(name, data);
+  });
+  const release = vi.spyOn(fixture.actions, 'releaseAdmission').mockRejectedValue(interrupted);
+  try { await expect(fixture.run('apply')).rejects.toThrow(interrupted.message); }
+  finally { writes.mockRestore(); release.mockRestore(); }
+  expect(dead).toBe(true);
+  const staged = [...containers.values()].find(item => item.State.Status === 'created')!;
+  const creation = staged.Config.Labels['omnitron.creation'];
+  expect(await readRuntimeUpdateReceipt(directory)).toMatchObject({ phase: 'draining', consoleAllocation: { target: { creation } } });
+  const evidence = () => journal.readPrivateRecord<{ creation: string; createIssuedAt: number; phase: string }>(file);
+  expect(await evidence()).toMatchObject({ creation, createIssuedAt: expect.any(Number) });
+  return { ...fixture, file, staged, evidence };
+}
+
+it.each(['issued', 'ack', 'observed', 'ready'] as const)('resumes only the original Console creation after CLI exit at %s', async at => {
+  const { run, staged, evidence } = await interruptCreation(at);
+  const issued = await evidence();
+  const lookup = at === 'issued' ? staged.Name.slice(1) : staged.Id;
+  if (at !== 'issued') expect(issued).toMatchObject({ acknowledgedId: staged.Id, createAcknowledgedAt: expect.any(Number) });
+  if (at === 'observed' || at === 'ready') expect(issued).toMatchObject({ id: staged.Id, firstObservedAt: expect.any(Number) });
+  const reads: string[] = [];
+  onInspect = ref => reads.push(ref);
+  await expect(run('apply')).resolves.toMatchObject({ phase: 'accepted' });
+  expect(reads[0]).toBe(lookup);
+  expect(events.map(value => value.split(' ')[0])).toEqual(['create', 'admit', 'stop', 'retire', 'rename', 'start']);
+  expect(inspect(canonical).Id).toBe(staged.Id);
+  expect(await evidence()).toMatchObject({ creation: issued!.creation, createIssuedAt: issued!.createIssuedAt,
+    firstObservedAt: expect.any(Number), ...(at === 'issued' && { outcomeUnknownAt: expect.any(Number) }),
+    id: staged.Id, phase: 'published' });
+});
+
+it('uses only the unspent portion of the original observation window', async () => {
+  const { run, evidence, staged } = await interruptCreation('ack');
+  const issued = (await evidence())!.createIssuedAt;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(issued + 1_199_000);
+  const reads: number[] = [];
+  onInspect = (ref, timeout) => { if (ref === staged.Id && !reads.length) reads.push(timeout!); };
+  try { await expect(run('apply')).resolves.toMatchObject({ phase: 'accepted' }); }
+  finally { clock.mockRestore(); }
+  expect(reads[0]).toBeGreaterThan(0);
+  expect(reads[0]).toBeLessThanOrEqual(1000);
+});
+
+it.each(['late', 'backward', 'missing', 'foreign', 'plan', 'admission', 'config'] as const)(
+  'never creates again or claims admission on a %s interrupted allocation', async fault => {
+    const { run, file, evidence, staged, ids, plan } = await interruptCreation(fault === 'admission' ? 'admission' : 'ack');
+    const issued = (await evidence())!.createIssuedAt;
+    if (fault === 'missing') await fs.unlink(file);
+    if (fault === 'foreign') staged.Config.Labels['omnitron.creation'] = 'unrelated';
+    if (fault === 'plan') plan.before.ownerPid++;
+    if (fault === 'config') await fs.writeFile(configFile, '# changed');
+    const clock = fault === 'late' || fault === 'backward'
+      ? vi.spyOn(Date, 'now').mockReturnValue(issued + (fault === 'late' ? 1_200_001 : -1)) : undefined;
+    try { await expect(run('apply')).rejects.toThrow(); }
+    finally { clock?.mockRestore(); }
+    expect(events.map(value => value.split(' ')[0])).toEqual(['create']);
+    expect(inspect(canonical).Id).toBe(originalId);
+    expect(pids()).toEqual(ids);
+    expect((await readRuntimeUpdateReceipt(directory))?.phase).toBe('draining');
+  });
+
+it('records timeout and first confirmed observation separately from a Docker acknowledgement', async () => {
+  const { run, digest } = scenario();
+  afterCreate = () => { throw lost(); };
+  await run('prepare');
+  await run('apply');
+  const record = await journal.readPrivateRecord(path.join(directory, digest + '-console-target.json'));
+  expect(record).toMatchObject({ createIssuedAt: expect.any(Number), createTimedOutAt: expect.any(Number),
+    outcomeUnknownAt: expect.any(Number), firstObservedAt: expect.any(Number), id: inspect(canonical).Id });
+  expect(record).not.toHaveProperty('acknowledgedId');
+});
+
+it('fences an acknowledged yet unobserved ID after cancellation even when its name is reused', async () => {
+  const { run, ids, evidence, staged, digest } = await interruptCreation('ack');
+  containers.delete(staged.Id);
+  const foreign = { ...staged, Id: '9'.repeat(64) };
+  containers.set(foreign.Id, foreign);
+  const reads: string[] = [];
+  onInspect = ref => reads.push(ref);
+  await expect(run('recover')).resolves.toMatchObject({ phase: 'aborted',
+    consoleCleanup: { creation: staged.Config.Labels['omnitron.creation'] } });
+  expect(await evidence()).toMatchObject({ acknowledgedId: staged.Id, phase: 'discard-pending' });
+  expect(reads).toContain(staged.Id);
+  expect(reads).not.toContain(staged.Name.slice(1));
+  await expect(run('apply')).rejects.toThrow();
+  expect(containers.get(foreign.Id)).toBe(foreign);
+  expect(events.map(value => value.split(' ')[0])).toEqual(['create']);
+  containers.delete(foreign.Id);
+  containers.set(staged.Id, staged);
+  const next = await run('prepare');
+  expect(next.plan.retryAfter).toBe(digest);
+  expect(next.digest).not.toBe(digest);
+  expect(await evidence()).toMatchObject({ id: staged.Id, phase: 'discarded' });
+  expect(events.slice(1)).toEqual(['remove ' + staged.Id]);
+  expect(pids()).toEqual(ids);
+});
 
 it('verifies a prepared named volume by Docker name and rejects a different volume on the same target', async () => {
   const declaration = { ...consoleSpecification(home, dist(target), port, address), name: 'example-prepared',

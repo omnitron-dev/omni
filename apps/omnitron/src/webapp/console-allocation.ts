@@ -6,7 +6,8 @@ import { isIP } from 'node:net';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { RuntimeObservationConflict, RuntimeObservationUnconfirmed } from '../daemon/runtime-observation.js';
 import { readPrivateRecord, writePrivateRecord } from '../daemon/execution-journal.js';
-import { ContainerAllocationRefused, PreparedContainerNotObserved, containerSpecHash, ensureImage, preparedContainer, reviewedContainerState, requestReviewedContainerRemoval } from '../infrastructure/container-runtime.js';
+import { ContainerAllocationRefused, PreparedContainerNotObserved, containerSpecHash, ensureImage, preparedContainer,
+  reviewedContainerState, requestReviewedContainerRemoval, type PreparedCreateEvent } from '../infrastructure/container-runtime.js';
 import { resolveOmnitronNginx } from '../infrastructure/service-resolver.js';
 import { CONSOLE_INSTANCE_LABEL, assertConsoleOwnership, consoleContainerName, inspectInstalledConsole } from './console-container.js';
 import type { ResolvedContainer } from '../infrastructure/types.js';
@@ -59,8 +60,30 @@ interface Allocation {
   originalConfig: string;
   sourceHash: string;
   desiredHash: string;
+  /** Times in epoch milliseconds. A Docker acknowledgement pins the ID but
+   * does not establish that its native configuration has been observed. */
+  createIssuedAt?: number;
+  createAcknowledgedAt?: number;
+  acknowledgedId?: string;
+  createTimedOutAt?: number;
+  outcomeUnknownAt?: number;
+  firstObservedAt?: number;
   id?: string;
   phase: 'allocating' | 'refused' | 'allocated' | 'renaming' | 'starting' | 'published' | 'discard-pending' | 'discarded';
+}
+
+function checkCreation(record: Allocation) {
+  const { createIssuedAt: issued, createAcknowledgedAt: ack, acknowledgedId, createTimedOutAt: timeout,
+    outcomeUnknownAt: unknown, firstObservedAt: observed } = record;
+  const times = [ack, timeout, unknown, observed];
+  if (issued === undefined && acknowledgedId === undefined && times.every(value => value === undefined)) return;
+  if (record.direction !== 'target' || issued === undefined || !Number.isSafeInteger(issued) || issued < 1 ||
+      times.some(value => value !== undefined && (!Number.isSafeInteger(value) || value < issued)) ||
+      (ack !== undefined) !== (acknowledgedId !== undefined) ||
+      acknowledgedId !== undefined && (!/^[a-f0-9]{64}$/.test(acknowledgedId) || record.id && acknowledgedId !== record.id) ||
+      ack !== undefined && unknown !== undefined || timeout !== undefined && timeout !== unknown ||
+      observed !== undefined && (!record.id || observed < (ack ?? unknown ?? issued)))
+    throw Error('Invalid Console creation evidence');
 }
 
 /** The native update owns one private journal per reviewed plan and direction, including a lost Docker reply. */
@@ -92,6 +115,7 @@ export class ReviewedConsoleAllocation {
         !['allocating', 'refused', 'allocated', 'renaming', 'starting', 'published', 'discard-pending', 'discarded'].includes(record.phase) ||
         (record.id !== undefined || !['allocating', 'refused', 'discard-pending', 'discarded'].includes(record.phase)) && !/^[a-f0-9]{64}$/.test(record.id ?? '')))
       throw Error('Prepared Console receipt differs from its reviewed allocation');
+    if (record) checkCreation(record);
     return record;
   }
 
@@ -101,7 +125,31 @@ export class ReviewedConsoleAllocation {
       throw Error('The Console configuration differs from its reviewed inode or contents');
   }
 
-  async prepare(rendered: string, verified?: { directory: string; assertUnchanged: () => Promise<void> }): Promise<void> {
+  private observation(saved: Allocation) {
+    const issuedAt = saved.createIssuedAt;
+    if (!issuedAt) throw Error('The Console creation was not issued');
+    return { issuedAt, record: async (event: PreparedCreateEvent) => {
+      const now = Date.now();
+      if ('id' in event && (saved.acknowledgedId && event.id !== saved.acknowledgedId || saved.id && event.id !== saved.id))
+        throw Error('Unexpected Docker ID during Console creation');
+      if (event.kind === 'ack') {
+        saved.acknowledgedId = event.id;
+        saved.createAcknowledgedAt = now;
+      } else if (event.kind === 'observed') {
+        if (saved.firstObservedAt !== undefined) return;
+        saved.id = event.id;
+        saved.firstObservedAt = now;
+      } else {
+        saved.outcomeUnknownAt ??= now;
+        if (event.kind === 'timeout') saved.createTimedOutAt = now;
+      }
+      checkCreation(saved);
+      await writePrivateRecord(this.file, saved);
+    } };
+  }
+
+  async prepare(rendered: string, verified?: { directory: string; assertUnchanged: () => Promise<void> },
+    issue?: { creation: string; observeOnly: boolean }): Promise<void> {
     await withKernelFileLock(this.file + '.lock', async () => {
       await verified?.assertUnchanged();
       const { inspection } = await inspectInstalledConsole(this.home, this.release,
@@ -115,19 +163,33 @@ export class ReviewedConsoleAllocation {
         return { originalConfig: previous?.originalConfig ?? contents, sourceHash: identity.sha256, desiredHash: hash(previous?.originalConfig ?? rendered) };
       });
       let record = await this.read();
+      if (issue && (this.direction !== 'target' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(issue.creation)))
+        throw Error('Invalid Console creation identity');
+      if (issue?.observeOnly && (!record || record.creation !== issue.creation ||
+          !record.createIssuedAt || !['allocating', 'allocated'].includes(record.phase)))
+        throw Error('No matching pending Console creation to observe');
+      if (record?.createIssuedAt && !issue?.observeOnly)
+        throw Error('The reviewed Console creation has already been issued');
       if (record && !['refused', 'discarded'].includes(record.phase)) {
         if (record.phase !== 'allocating' && record.phase !== 'allocated') throw Error('Prepared Console already entered publication');
         if (record.sourceHash !== source.sourceHash || record.desiredHash !== source.desiredHash) throw Error('The reviewed Console configuration changed');
-        const id = await preparedContainer(this.staged, { operation: record.id ? 'verify' : 'discover', creation: record.creation,
-          ...(record.id && { id: record.id }) });
+        if (issue && !issue.observeOnly) throw Error('A previous Console creation is unresolved');
+        const observation = issue ? this.observation(record) : undefined;
+        const known = record.id ?? record.acknowledgedId;
+        if (observation && !known && !record.outcomeUnknownAt) await observation.record({ kind: 'unknown' });
+        const id = await preparedContainer(this.staged, record.id && !observation
+          ? { operation: 'verify', creation: record.creation, id: record.id }
+          : { operation: 'discover', creation: record.creation, ...(known && { id: known }), ...(observation && { observation }) });
         await writePrivateRecord(this.file, { ...record, id, phase: 'allocated' });
       } else {
+        if (issue?.observeOnly) throw Error('Cannot issue a new container while observing a Console creation');
         await ensureImage(this.spec.image);
         record = { protocol: 1, digest: this.digest, direction: this.direction, ...this.release, specHash: containerSpecHash(this.spec),
-          ...source, creation: randomUUID(), phase: 'allocating' };
+          ...source, creation: issue?.creation ?? randomUUID(), phase: 'allocating', ...(issue && { createIssuedAt: Date.now() }) };
         await writePrivateRecord(this.file, record);
         try {
-          const id = await preparedContainer(this.staged, { operation: 'allocate', creation: record.creation });
+          const id = await preparedContainer(this.staged, { operation: 'allocate', creation: record.creation,
+            ...(issue && { observation: this.observation(record) }) });
           await writePrivateRecord(this.file, { ...record, id, phase: 'allocated' });
         } catch (error) {
           if (error instanceof ContainerAllocationRefused) await writePrivateRecord(this.file, { ...record, phase: 'refused' });
@@ -238,9 +300,11 @@ export class ReviewedConsoleAllocation {
 
   /** A lost create can still produce a stopped container. Retire its exact
    * name and nonce before releasing a pre-admission update. Never publish it. */
-  async discard(restored = false, defer?: { creation?: string }): Promise<string | undefined> {
+  async discard(restored = false, defer?: { creation?: string }, expectedCreation?: string): Promise<string | undefined> {
     return withKernelFileLock(this.file + '.lock', async () => {
       const record = await this.read();
+      if (record && expectedCreation !== undefined && record.creation !== expectedCreation)
+        throw Error('Cannot discard another Console creation');
       if (defer?.creation !== undefined && (record?.creation !== defer.creation ||
           !['discard-pending', 'discarded'].includes(record.phase)))
         throw Error('Pending Console cleanup does not match the original creation');
@@ -249,8 +313,15 @@ export class ReviewedConsoleAllocation {
       if (restored && record.phase === 'published') return undefined;
       if (!restored && !['allocated', 'allocating', 'discard-pending'].includes(record.phase))
         throw Error('Cannot discard a Console that entered publication');
+      // A crash during cancellation must never make this result eligible for
+      // publication again, even before the first Docker lookup returns.
+      if (record.createIssuedAt && !restored && record.phase !== 'discard-pending') {
+        record.phase = 'discard-pending';
+        await writePrivateRecord(this.file, record);
+      }
       try {
-        await preparedContainer(this.staged, { operation: 'discard', creation: record.creation, ...(record.id && { id: record.id }),
+        await preparedContainer(this.staged, { operation: 'discard', creation: record.creation,
+          ...(record.id ? { id: record.id } : record.acknowledgedId && { id: record.acknowledgedId, unobservedId: true as const }),
           recordId: async id => {
             if (record.id && record.id !== id) throw Error('Prepared Console identity changed during cleanup');
             record.id = id;

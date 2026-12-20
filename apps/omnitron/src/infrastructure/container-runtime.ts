@@ -755,9 +755,15 @@ export class ContainerAllocationRefused extends Error {}
  * the original create may still complete, and its nonce must stay reserved. */
 export class PreparedContainerNotObserved extends Error {}
 type RecordPreparedId = (id: string) => Promise<void>;
+export type PreparedCreateEvent = { kind: 'ack' | 'observed'; id: string } | { kind: 'timeout' | 'unknown' };
+interface PreparedCreateObservation {
+  issuedAt: number;
+  record(event: PreparedCreateEvent): Promise<void>;
+}
 export type PreparedContainerAction =
-  | { operation: 'allocate' | 'discover' | 'verify'; creation: string; id?: string }
-  | { operation: 'discard'; creation: string; id?: string; recordId: RecordPreparedId }
+  | { operation: 'allocate' | 'discover'; creation: string; id?: string; observation?: PreparedCreateObservation }
+  | { operation: 'verify'; creation: string; id: string }
+  | { operation: 'discard'; creation: string; id?: string; recordId: RecordPreparedId; unobservedId?: true }
   | { operation: 'discard'; creation: string; id: string; recordId?: RecordPreparedId }
   | { operation: 'publish'; creation: string; id: string; stagedName: string;
       configure: (running: boolean) => Promise<void>;
@@ -883,7 +889,15 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
   // A slow volume can publish the Created ID long after the client has timed
   // out. Extend observation only, never the create call or a serving outage.
   const preallocating = staged?.operation === 'allocate' || staged?.operation === 'discover';
-  const deadline = performance.now() + (preallocating ? 2 : 1) * LONG_REQUEST_TIMEOUT;
+  // The local Console CLI may have exited while Docker retained the request.
+  // Carry the elapsed wall time across invocations, then use the same monotonic
+  // deadline as an uninterrupted call for the remainder of this observation.
+  const observation = preallocating ? staged.observation : undefined;
+  const elapsed = observation ? Date.now() - observation.issuedAt : 0;
+  const budget = (preallocating ? 2 : 1) * LONG_REQUEST_TIMEOUT;
+  if (observation && (!Number.isSafeInteger(observation.issuedAt) || observation.issuedAt < 1 || elapsed < 0 || elapsed >= budget))
+    throw Error('The Console allocation observation window has expired');
+  const deadline = performance.now() + budget - elapsed;
   const remaining = (phase: string, id?: string, cause?: unknown) => {
     const ms = Math.ceil(deadline - performance.now());
     if (ms <= 0) throw Error(`Docker ${phase} is unconfirmed for ${config.name} (creation ${creation}${id ? ', id ' + id : ''})`, { cause });
@@ -921,6 +935,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
     if (staged && !containerResourcesMatch(config, actual)) throw Error('The native resource limits differ for the prepared container ' + raw.Id);
     if ((actual.status === 'created' || actual.status === 'running') && publication(raw.HostConfig?.PortBindings, raw.Id) !== 'published')
       throw Error('The configured Docker port bindings differ for ' + raw.Id);
+    if (observation && actual.status === 'created') await observation.record({ kind: 'observed', id: raw.Id });
     return { ...actual, id: raw.Id, publication: actual.status === 'running' ? publication(raw.NetworkSettings?.Ports, raw.Id) : 'unconfirmed' };
   };
   const sweepStaleEndpoint = async () => {
@@ -972,18 +987,26 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
 
   const allocate = async (): Promise<{ id: string; running: boolean }> => {
     let failure: unknown;
+    let acknowledged: string | undefined;
     try {
       // Keep time to inspect the committed effect even if the client never
       // receives its reply. Creation, startup and all observations share the deadline.
       const id = (await executeDocker(args, { timeout: Math.ceil(Math.min(LONG_REQUEST_TIMEOUT, remaining('create')) / 2) })).stdout.trim();
-      if (/^[a-f0-9]{64}$/.test(id)) return { id, running: false };
-      failure = Error('Docker create returned no immutable container ID');
+      if (/^[a-f0-9]{64}$/.test(id)) acknowledged = id;
+      else failure = Error('Docker create returned no immutable container ID');
     } catch (error) {
       if (staged?.operation === 'allocate' && definiteDockerFailure(error))
         throw new ContainerAllocationRefused('Docker refused allocation of ' + config.name + ': ' + (error as { stderr: string }).stderr.trim(), { cause: error });
       if (definiteDockerFailure(error) && !isStaleContainerState((error as Error).message)) throw error;
       failure = error;
     }
+    // A journal write failure is not a lost Docker reply. Never fall back to
+    // a mutable name after receiving an immutable creation ID.
+    if (acknowledged) {
+      await observation?.record({ kind: 'ack', id: acknowledged });
+      return { id: acknowledged, running: false };
+    }
+    await observation?.record({ kind: (failure as { code?: string })?.code === 'TIMEOUT_ERROR' ? 'timeout' : 'unknown' });
     const actual = await waitForState('create', undefined, failure, definiteDockerFailure(failure) ? 'refused' : 'lost');
     return { id: actual.id, running: actual.status === 'running' };
   };
@@ -1046,7 +1069,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
     }
     if (staged.operation === 'discard') {
       const state = await inspect(staged.id);
-      if (!state && !staged.id) throw new PreparedContainerNotObserved(
+      if (!state && (!staged.id || 'unobservedId' in staged && staged.unobservedId)) throw new PreparedContainerNotObserved(
         'Docker allocation is still unconfirmed for ' + config.name + ' (creation ' + creation + ')');
       if (!state) return '';
       if (state.status !== 'created') throw Error('Cannot discard a prepared container in state ' + state.status);

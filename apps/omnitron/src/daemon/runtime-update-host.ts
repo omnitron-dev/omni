@@ -698,12 +698,13 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         ...(preparedConsoleProtocol && web.publication && { consolePublication: web.publication }),
         stacks: targets, excluded: stacks.excluded, watches: watching, infrastructure };
     },
-    async prepareConsole(plan, direction) {
+    async prepareConsole(plan, direction, issue) {
       const selected = allocation(plan, direction);
       if (!selected || !plan.consolePublication) throw Error('The reviewed update has no Console allocation authority');
       const { port } = plan.consolePublication;
       const { generateNginxConfig } = await import('../webapp/webapp.service.js');
-      progress(direction === 'target' ? 'Allocating the stopped Console before backup admission. Serving applications are still running.'
+      progress(issue?.observeOnly ? 'Checking the previously issued Console creation before backup admission.'
+        : direction === 'target' ? 'Allocating the stopped Console before backup admission. Serving applications are still running.'
         : 'Allocating the retained Console before retiring the candidate.');
       const release = reviewedRuntimeConsole(plan, direction)!;
       const proof = release.artifact === reference.artifact && installed(release.artifact) === reference.directory && runtimeInspections.get(reference);
@@ -712,7 +713,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         Math.floor((performance.now() - started) / 1000) + 's). The serving processes have not been stopped.'), 60_000);
       try {
         await selected.prepare(generateNginxConfig('host.docker.internal', port + 1, port + 2),
-          proof ? { directory: reference.directory, assertUnchanged: proof.assertUnchanged } : undefined);
+          proof ? { directory: reference.directory, assertUnchanged: proof.assertUnchanged } : undefined, issue);
       } finally { clearInterval(timer); }
     },
     async retireConsole(plan, direction) {
@@ -735,9 +736,9 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       if (!await sameRetainedIntent(plan, configuration))
         throw Error('Retained next-start intent changed during backup admission');
     },
-    async releaseAdmission(plan, planDigest, requested, defer) {
+    async releaseAdmission(plan, planDigest, requested, defer, expectedCreation) {
       if (requested) await runtimeControl(service => service.runtimeRestartRelease({ planDigest }), plan.before.backendPid);
-      return allocation(plan, 'target')?.discard(false, requested ? undefined : defer);
+      return allocation(plan, 'target')?.discard(false, requested ? undefined : defer, expectedCreation);
     },
     async validateStop(previous, plan, rollbackPlan, verifyAllocation = true) {
       if (rollbackPlan?.consolePublication) {

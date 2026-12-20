@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { withInstancePolicy } from '../config/saved.js';
@@ -63,13 +63,15 @@ function assertGuardianReference(plan: RuntimeUpdatePlan, reference: NonNullable
 export interface RuntimeUpdateActions {
   prepare(reviewed?: RuntimeUpdatePlan): Promise<RuntimeUpdatePlan>;
   /** Allocate the selected Console before admission or retirement of the serving processes. */
-  prepareConsole(plan: RuntimeUpdatePlan, direction: 'target' | 'previous'): Promise<void>;
+  prepareConsole(plan: RuntimeUpdatePlan, direction: 'target' | 'previous',
+    issue?: { creation: string; observeOnly: boolean }): Promise<void>;
   /** After process retirement, release only the exact native predecessor for the selected Console. */
   retireConsole(plan: RuntimeUpdatePlan, direction: 'target' | 'previous'): Promise<void>;
   /** Quiesce only the reviewed backup attempts, then obtain the strict certificate. */
   admit(plan: RuntimeUpdatePlan, digest: string): Promise<void>;
   /** Release only this plan's admission; never stop or restore application processes. */
-  releaseAdmission(plan: RuntimeUpdatePlan, digest: string, requested: boolean, defer?: { creation?: string }): Promise<void | string>;
+  releaseAdmission(plan: RuntimeUpdatePlan, digest: string, requested: boolean, defer?: { creation?: string },
+    expectedCreation?: string): Promise<void | string>;
   validateStop(previous: RuntimeUpdateRetiringIdentity, plan?: RuntimeUpdatePlan, rollbackPlan?: RuntimeUpdatePlan, verifyAllocation?: boolean): Promise<void>;
   stop(previous: RuntimeUpdateRetiringIdentity): Promise<unknown>;
   /** Hold the checked inventory and journal writers until native retirement is issued. */
@@ -97,9 +99,9 @@ function assertPrepared(record: PreparedRuntimeUpdate): void {
 }
 
 /** No other path may release the update lock while the create outcome is unknown. */
-function preAdmissionOnly(receipt: RuntimeUpdateReceipt) {
+function preAdmissionOnly(receipt: RuntimeUpdateReceipt, allowReady = false) {
   return Boolean(receipt.plan.consolePublication && receipt.consoleAllocation?.target?.startedAt &&
-    !receipt.consoleAllocation.target.readyAt && !receipt.consoleAllocation.previous &&
+    (allowReady || !receipt.consoleAllocation.target.readyAt) && !receipt.consoleAllocation.previous &&
     receipt.admissionRequestedAt === undefined && !receipt.acceptance && !receipt.rollbackOwner && !receipt.restoreAttempted &&
     receipt.phaseEnteredAt?.draining && Object.keys(receipt.phaseEnteredAt).every(phase => phase === 'draining' || phase === 'aborted'));
 }
@@ -143,6 +145,14 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
   await fs.mkdir(directory, { mode: 0o700, recursive: true });
   return withKernelFileLock(path.join(directory, 'update.lock'), async () => {
     let record = await readRuntimeUpdateReceipt(directory);
+    // An interrupted CLI may only resume observing the target before any daemon
+    // admission, release or retirement. Recovery and aborted attempts stay terminal
+    // for this purpose, even when Docker eventually reports a matching creation.
+    const resumeAllocation = operation === 'apply' && record?.phase === 'draining' && record.digest === review &&
+      preAdmissionOnly(record, true) && !Object.hasOwn(record.phaseEnteredAt!, 'aborted') &&
+      record.error === undefined && record.recoveryError === undefined && !record.restoreGuardian &&
+      path.join(record.plan.instance, 'runtime/local-updates') === directory &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(record.consoleAllocation?.target?.creation ?? '');
     const save = async (phase: RuntimeUpdatePhase, details: Partial<RuntimeUpdateReceipt> = {}) => {
       if (!record) throw Error('No local update intent exists');
       const next = { ...record, ...details, phase, updatedAt: new Date().toISOString() };
@@ -167,13 +177,16 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     };
     const prepareConsole = async (plan: RuntimeUpdatePlan, direction: 'target' | 'previous') => {
       if (!plan.consolePublication || !record) return;
-      const timing = record.consoleAllocation?.[direction] ?? { startedAt: new Date().toISOString() };
+      const timing = record.consoleAllocation?.[direction] ?? { startedAt: new Date().toISOString(),
+        ...(direction === 'target' && { creation: randomUUID() }) };
       const allocating = { consoleAllocation: { ...record.consoleAllocation, [direction]: timing } };
       // An accepted candidate is still serving. Fence manual Console operations
       // before preparing its rollback, using a phase understood by old controllers.
       if (direction === 'previous' && record.phase === 'accepted') await withInstancePolicy(plan.instance, () => save('stopping-candidate', allocating));
       else await save(record.phase, allocating);
-      await actions.prepareConsole(plan, direction);
+      if (direction === 'target' && !timing.creation) throw Error('Missing Console creation identity');
+      await actions.prepareConsole(plan, direction, direction === 'target' && timing.creation
+        ? { creation: timing.creation, observeOnly: resumeAllocation } : undefined);
       if (!timing.readyAt) await save(record.phase, { consoleAllocation: {
         ...record.consoleAllocation, [direction]: { ...timing, readyAt: new Date().toISOString() },
       } });
@@ -183,7 +196,8 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       try {
         const defer = preAdmissionOnly(record) && operation === 'recover';
         const creation = await actions.releaseAdmission(record.plan, record.digest,
-          !record.plan.consolePublication || record.admissionRequestedAt !== undefined, defer ? {} : undefined);
+          !record.plan.consolePublication || record.admissionRequestedAt !== undefined, defer ? {} : undefined,
+          record.consoleAllocation?.target?.creation);
         if (creation && !defer) throw Error('Console cleanup cannot be deferred after admission');
         delete record.recoveryError;
         return await save('aborted', { ...(error && { error }), ...(creation && { consoleCleanup: { creation } }) });
@@ -280,7 +294,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       if (record.phase === 'rolled-back') { await actions.accept(record.plan, 'previous', true); return record; }
       return recover();
     }
-    if (record && !finished.has(record.phase)) throw Error('A local update is unfinished (' + record.phase + '). Inspect its status and recover its exact plan ' + record.digest);
+    if (record && !finished.has(record.phase) && !resumeAllocation) throw Error('A local update is unfinished (' + record.phase + '). Inspect its status and recover its exact plan ' + record.digest);
     if (operation === 'prepare') {
       if (record) await finishCleanup(record);
       for (const file of await fs.readdir(directory)) {
@@ -300,6 +314,8 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     if (operation === 'apply') {
       prepared = await readPreparedRuntimeUpdate(directory);
       if (prepared?.digest !== review) throw Error('The requested local update is not the prepared plan' + (prepared ? '. Current plan ' + prepared.digest : ''));
+      if (resumeAllocation && !isDeepStrictEqual(prepared?.plan, record?.plan))
+        throw Error('The interrupted Console review changed. Recover the original local update');
     }
     const observed = await actions.prepare(prepared?.plan);
     const preflightHealth: NonNullable<RuntimeUpdateReceipt['preflightHealth']> = [];
@@ -310,7 +326,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       for (;;) {
         const key = runtimeUpdatePlanDigest(plan);
         const prior = await readRuntimeUpdateReceipt(directory, key);
-        if (!prior?.consoleCleanup) break;
+        if (!prior?.consoleCleanup && !(prior?.phase === 'aborted' && prior.consoleAllocation?.target?.creation)) break;
         if (attempted.has(key)) throw Error('Cyclic Console allocation history');
         attempted.add(key);
         plan = { ...plan, retryAfter: key };
@@ -333,21 +349,29 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       return preview;
     }
     if (review !== digest) {
+      if (resumeAllocation) throw Error('Local update plan changed before Console admission. Recover the original local update');
       const changed = (Object.keys(plan) as Array<keyof RuntimeUpdatePlan>)
         .filter(key => !isDeepStrictEqual(prepared?.plan[key], plan[key]));
       await writePrivateRecord(path.join(directory, 'prepared.json'), { protocol: 1, digest, plan });
       throw Error('Local update plan changed (' + changed.join(', ') + '). No processes were stopped. Inspect the current plan ' + digest);
     }
-    if (record) await writePrivateRecord(path.join(directory, record.digest + '.json'), record);
-    const startedAt = new Date().toISOString();
-    record = { protocol: 1, digest, plan, phase: 'draining', updatedAt: startedAt, phaseEnteredAt: { draining: startedAt },
-      ...(preflightHealth.length > 0 && { preflightHealth }) };
-    // Prior operator mutations finish before this receipt excludes new ones. Release before calling the daemon.
-    await withInstancePolicy(plan.instance, () => save('draining'));
+    if (resumeAllocation) {
+      // A missing or contradictory observation cannot issue a create, discard
+      // anything or release the admission fence. Leave the original recovery path.
+      await prepareConsole(plan, 'target');
+    } else {
+      if (record) await writePrivateRecord(path.join(directory, record.digest + '.json'), record);
+      const startedAt = new Date().toISOString();
+      record = { protocol: 1, digest, plan, phase: 'draining', updatedAt: startedAt, phaseEnteredAt: { draining: startedAt },
+        ...(preflightHealth.length > 0 && { preflightHealth }) };
+      // Prior operator mutations finish before this receipt excludes new ones. Release before calling the daemon.
+      await withInstancePolicy(plan.instance, () => save('draining'));
+    }
     try {
       if (plan.consolePublication) {
-        await prepareConsole(plan, 'target');
-        await save('draining', { admissionRequestedAt: new Date().toISOString() });
+        if (!resumeAllocation) await prepareConsole(plan, 'target');
+        await save('draining', { admissionRequestedAt: new Date().toISOString(),
+          ...(resumeAllocation && { preflightHealth }) });
       }
       await actions.admit(plan, digest);
       await actions.validateStop(plan.before, plan);

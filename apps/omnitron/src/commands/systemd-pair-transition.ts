@@ -22,6 +22,24 @@ interface TransitionOptions {
 
 const plain = (value: string) => typeof value === 'string' && /^\/[a-zA-Z0-9._/-]+$/.test(value) && path.resolve(value) === value;
 
+// A worker's stderr is private, untrusted and never part of the control protocol.
+// Retain only a known source location for a failed operation. Never echo an
+// exception, command, argument, path or response from the service account.
+const methods = new Set(['bind', 'validate', 'attest', 'stop', 'stopped', 'cold', 'startOwner',
+  'startGuardian', 'unclaimed', 'retireEmpty', 'result', 'stdin']);
+const modules = new Set(['systemd-pair', 'systemd-pair-session', 'systemd-pair-transition', 'systemd-pair-worker',
+  'systemd-pair-driver', 'systemd-pair-plan', 'service-resident-pair', 'service-record', 'system-guardian-unit',
+  'system-guardian-cgroup', 'system-pair-update', 'system-pair-admission', 'system-pair-update-observation',
+  'system-pair-projects', 'runtime-update', 'runtime-update-host', 'runtime-observation', 'runtime-installation']);
+export function pairFailureSite(step: unknown, stack: string) {
+  const stage = typeof step === 'string' && methods.has(step) ? step : 'worker';
+  for (const line of stack.slice(0, 8192).split('\n')) {
+    const frame = /^ +at .*\/(?:commands|daemon)\/([a-z-]{1,48})\.(?:ts|js):([1-9]\d{0,5}):[1-9]\d{0,5}\)?$/.exec(line);
+    if (frame && modules.has(frame[1]!)) return stage + ' ' + frame[1] + ':' + frame[2];
+  }
+  return stage;
+}
+
 function trustedTool(file: string) {
   if (!plain(file) || fs.realpathSync(file) !== file) throw Error('Use an independently installed native operator');
   for (let item = file; item !== '/'; item = path.dirname(item)) {
@@ -55,13 +73,19 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
   const cli = trustedTool(fileURLToPath(new URL('../cli/omnitron.js', import.meta.url)));
   const child = spawn('/usr/bin/systemd-run', ['--system', '--no-ask-password', '--quiet', '--pipe', '--wait', '--collect',
     '--uid=' + task.uid, '--gid=' + task.gid, ...properties, '--', node, cli, 'service', 'system-transition-worker'],
-  { env: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, stdio: ['pipe', 'pipe', 'ignore'] });
+  { env: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let diagnostic = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => {
+    if (diagnostic.length < 8192) diagnostic += chunk.slice(0, 8192 - diagnostic.length);
+  });
+  child.stderr.on('error', () => { diagnostic = ''; });
   const closed = new Promise<number | null>(resolve => {
     child.once('error', () => resolve(null));
     child.once('close', code => resolve(code));
   });
-  let failure: unknown;
-  child.stdin.on('error', error => { failure ??= error; });
+  let failure: string | undefined;
+  child.stdin.on('error', () => { failure ??= 'stdin'; });
   try {
     child.stdin.write(JSON.stringify(task) + '\n');
     let expected = 1;
@@ -73,7 +97,7 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
         child.stdin.write(JSON.stringify({ sequence, result }) + '\n');
       } catch (error) {
         // The instance coordinator must still be able to recover its exact partial publication.
-        failure ??= error;
+        failure ??= pairFailureSite(request?.method, error instanceof Error ? error.stack ?? '' : '');
         child.stdin.write(JSON.stringify({ sequence, failed: true }) + '\n');
       }
       if (request.method === 'result') child.stdin.end();
@@ -86,8 +110,8 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
   const code = await closed;
   const result = session.result();
   if (code !== 0 || !result || (failure && result.phase !== 'rolled-back' && result.phase !== 'aborted')) {
-    if (failure) throw Error('System transition lost a native confirmation. Inspect the reviewed instance and operator receipts');
-    throw Error('System transition did not complete. Inspect the current instance receipt before recovery');
+    if (failure) throw Error('System transition lost a native confirmation (' + failure + '). Inspect the reviewed instance and operator receipts');
+    throw Error('System transition did not complete (' + pairFailureSite(null, diagnostic) + '). Inspect the current instance receipt before recovery');
   }
   return result;
 }

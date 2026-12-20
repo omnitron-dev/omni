@@ -6,13 +6,24 @@ import * as native from '../../src/commands/systemd-pair-driver.js';
 import { checkActiveReceipt, recordPairEffect, transitionSession } from '../../src/commands/systemd-pair-session.js';
 import { parsePairPlan } from '../../src/commands/systemd-pair-plan.js';
 import { pairFrames, type PairTask } from '../../src/commands/systemd-pair-worker.js';
-import { workerProperties } from '../../src/commands/systemd-pair-transition.js';
+import { pairFailureSite, workerProperties } from '../../src/commands/systemd-pair-transition.js';
 import { renderSystemdUnit } from '../../src/commands/service-units.js';
 import { systemPairPlanFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
 
 const site = { account: 'resident', home: '/srv/fixture', state: '/var/lib/fixture' };
 const token = '7'.repeat(64);
 afterEach(() => { vi.restoreAllMocks(); });
+
+it('reports only a known method and the first allowlisted source location', () => {
+  const trace = 'Error: private input\n    at native (file:///private/dist/commands/systemd-pair.js:127:4)\n' +
+    '    at file:///private/dist/commands/systemd-pair-session.js:222:14';
+  expect(pairFailureSite('bind', trace)).toBe('bind systemd-pair:127');
+  expect(pairFailureSite('private request', trace)).toBe('worker systemd-pair:127');
+  expect(pairFailureSite(null, '    at file:///private/daemon/system-pair-admission.ts:37:1')).toBe('worker system-pair-admission:37');
+  for (const line of ['    at /private/commands/private.js:7:1', '    at /private/commands/systemd-pair.js:2:3 private',
+    'Error: private/commands/systemd-pair.js:2:3', 'x'.repeat(8192) + '\n' + trace])
+    expect(pairFailureSite(undefined, line)).toBe('worker');
+});
 
 function fixture(project = false) {
   const { raw, real } = project ? systemPairProjectFixture() : systemPairPlanFixture();

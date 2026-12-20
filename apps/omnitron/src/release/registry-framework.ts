@@ -14,6 +14,7 @@ import { parseFrameworkSource, type FrameworkSource } from '../shared/framework-
 import { checkoutFrameworkSource, defaultFrameworkSource, frameworkRepositoryLocation, type FrameworkStep } from './framework-source.js';
 import { sourcePublication } from './source.js';
 import { withRegistryArchive, type RegistryTransportOptions } from './registry-transport.js';
+import type { RegistryBundle } from './registry-bundle.js';
 import { resolveInstalledDependency } from './package-resolution.js';
 
 const CORE = '@omnitron-dev/omnitron';
@@ -152,7 +153,11 @@ function limitedBytes(maximum: number, digest?: ReturnType<typeof createHash>) {
 
 /** Hash the compressed archive as received. Stream its contents without
  * extracting paths to disk or executing package lifecycle scripts. */
-async function registryArchive(pkg: RegistryPackage, options: RegistryTransportOptions): Promise<PackageEvidence> {
+async function registryArchive(pkg: RegistryPackage, options: RegistryFrameworkOptions): Promise<PackageEvidence> {
+  if (options.bundle) {
+    options.signal?.throwIfAborted();
+    return inspectFrameworkArchive(pkg, await options.bundle.archive(pkg), options.signal);
+  }
   return withRegistryArchive(pkg, options, (input, signal) => inspectFrameworkArchive(pkg, input, signal));
 }
 
@@ -283,6 +288,7 @@ async function verifyTree(root: string, files: Map<string, FileEvidence>): Promi
 }
 
 export interface RegistryFrameworkOptions extends RegistryTransportOptions {
+  readonly bundle?: RegistryBundle;
   readonly requestedCommit?: string;
   readonly frameworkSource?: FrameworkSource;
   readonly sourceBase: string;

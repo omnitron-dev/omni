@@ -29,6 +29,7 @@ import { releaseTestScope, releaseWorkspaceDirectory } from './workspace-source.
 import { readPackageGates, runPackageGates } from './package-gates.js';
 import { must, runStep, uncertainBuildStep } from './build-step.js';
 import { resolveRegistryFramework } from './registry-framework.js';
+import { readRegistryBundle, selectRegistryBundle, type RegistryBundle, type RegistryBundleOptions } from './registry-bundle.js';
 import { reproduceVendoredFramework, requireFrameworkCommit, vendoredFrameworkSource } from './vendored-framework.js';
 import { checkoutFrameworkSource, projectFrameworkSource, assertFrameworkInput } from './framework-source.js';
 import type { FrameworkSource } from '../shared/framework-source.js';
@@ -46,7 +47,7 @@ const acceptedFrameworkReproductions = new Set<string>();
 // build request, a project file or a previous writable build directory.
 const issuerReceipt = process.env['OMNITRON_ISSUER_SDK_RECEIPT'];
 
-export interface ReleaseBuildOptions {
+export interface ReleaseBuildOptions extends RegistryBundleOptions {
   /** The project commit to build; default: the project checkout's HEAD. */
   projectCommit?: string;
   /** Linked checkout revision, registry constraint or full upstream commit to reproduce vendored framework archives. */
@@ -143,6 +144,7 @@ export interface BuildOutcome {
   readonly root: string;
   readonly manifestPath: string;
   readonly manifestSha256: string;
+  readonly registryBundleSha256?: string;
   readonly declarationsSha256?: string;
   readonly manifest: ReleaseManifest;
   readonly durationMs: number;
@@ -236,7 +238,7 @@ async function buildStaticsFor(
   config: { stacks?: Record<string, unknown>; infrastructure?: unknown },
   releaseRoot: string,
   logFile: string,
-  ctx: { env: NodeJS.ProcessEnv; signal?: AbortSignal | undefined },
+  ctx: { env: NodeJS.ProcessEnv; signal?: AbortSignal | undefined; bundle?: RegistryBundle },
 ): Promise<StaticsRecord | null> {
   const stackConfig = config.stacks?.[stack] as { infrastructure?: unknown } | undefined;
   if (!stackConfig) throw new Error(`There is no stack '${stack}' at this commit`);
@@ -257,7 +259,7 @@ async function buildStaticsFor(
       cwd: path.dirname(abs),
       logFile,
       timeoutMs: 30 * MINUTE,
-      env: { ...ctx.env, ...(gateway?.staticEnv ?? {}) },
+      env: { ...ctx.env, ...(gateway?.staticEnv ?? {}), ...ctx.bundle?.env },
       ...(ctx.signal ? { signal: ctx.signal } : {}),
     }),
     logFile,
@@ -397,6 +399,8 @@ async function buildRelease(
   where: { root?: string; tmp?: string },
 ): Promise<BuildOutcome> {
   const started = Date.now();
+  const bundleSelection = selectRegistryBundle(options);
+  let bundle: RegistryBundle | undefined;
   validateTestSelection(options);
   if (options.captureFor !== undefined && (!options.forStack || options.skipGates || options.captureFor === 'local' ||
       typeof options.captureFor !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(options.captureFor)))
@@ -460,6 +464,8 @@ async function buildRelease(
   const lockPath = path.posix.join(workspace, 'pnpm-lock.yaml');
   const graph = readReleaseGraph(await git(['show', `${projectSha}:${lockPath}`], repositoryPath));
   const layout = readFrameworkLayout(graph);
+  if (bundleSelection && layout.kind !== 'registry')
+    throw Error('--registry-bundle requires a registry lockfile, incompatible with linked or vendored framework packages');
   const workspaceManifest = JSON.parse(await git(['show', `${projectSha}:${path.posix.join(workspace, 'package.json')}`], repositoryPath));
   assertFrameworkInput(workspaceManifest, layout.kind);
   const mode = options.tests;
@@ -500,9 +506,17 @@ async function buildRelease(
       { cwd: where.tmp, logFile: preflightLog, timeoutMs: 10 * MINUTE }), preflightLog);
     await must('project checkout', step('git', ['checkout', '--quiet', '--detach', projectSha],
       { cwd: pristineProject, logFile: preflightLog, timeoutMs: 10 * MINUTE }), preflightLog);
+    const checkoutDir = path.join(pristineProject, workspace);
+    if (bundleSelection) {
+      say('checking the offline registry bundle against the committed workspace', 2);
+      bundle = await readRegistryBundle(bundleSelection, { checkout: checkoutDir, workspace, projectCommit: projectSha,
+        packageManager: workspaceManifest.packageManager, packages: layout.packages });
+      Object.assign(env, bundle.env);
+      await bundle.checkPnpm(env, preflightLog, signal);
+    }
     say(`verifying ${layout.packages.length} framework archives against the project lockfile`, 2);
     registry = await resolveRegistryFramework(layout.packages, {
-      checkout: path.join(pristineProject, workspace), env, scratch: path.join(where.tmp, 'registry'), sourceBase: workspacePath,
+      checkout: checkoutDir, env, scratch: path.join(where.tmp, 'registry'), sourceBase: workspacePath, ...(bundle && { bundle }),
       ...(options.omniCommit !== undefined && { requestedCommit: options.omniCommit }), ...(selectedSource && { frameworkSource: selectedSource }),
       ...(signal && { signal }), sourcePhase: announceFramework,
       run: async (command, args, cwd, toolEnv) => must('framework source verification', runStep(command, args,
@@ -621,7 +635,8 @@ async function buildRelease(
   stillWanted();
   say(`installing ${projectName}`, 35);
   const projectInstallLog = path.join(logs, 'install-project.log');
-  await must('project install', step('pnpm', ['install', '--frozen-lockfile'], { cwd: plan.projectDir, logFile: projectInstallLog, timeoutMs: 30 * MINUTE }), projectInstallLog);
+  await must('project install', step('pnpm', bundle?.installArgs ?? ['install', '--frozen-lockfile'],
+    { cwd: plan.projectDir, logFile: projectInstallLog, timeoutMs: 30 * MINUTE }), projectInstallLog);
   if (omniDir) {
     const links = linkedOutside(plan.projectDir, omniDir, graph.importers);
     if (links.checked === 0) throw new Error(`The install linked no @omnitron-dev package at all — nothing was built against omni. ${projectInstallLog}`);
@@ -782,6 +797,7 @@ async function buildRelease(
     const passed = gates.filter(g => g.status === 'passed').length;
     say(`release ${manifest.id} — ${passed} of ${gates.length} gates passed, ${manifest.artifacts.length} artifact(s)`, 100, { gates });
     return { id: manifest.id, root: releaseRoot, manifestPath, manifest, manifestSha256, ...(declarationsSha256 && { declarationsSha256 }),
+      ...(bundle && { registryBundleSha256: bundle.sha256 }),
       durationMs: Date.now() - started };
   };
 
@@ -818,7 +834,8 @@ async function buildRelease(
   let statics: StaticsRecord | null = null;
   if (options.forStack) {
     say(`building the static bundle for ${options.forStack}`, 92, { gates });
-    statics = await buildStaticsFor(options.forStack, configDirectory, config, releaseRoot, path.join(logs, 'statics.log'), ctx);
+    statics = await buildStaticsFor(options.forStack, configDirectory, config, releaseRoot, path.join(logs, 'statics.log'),
+      { ...ctx, ...(bundle && { bundle }) });
     say(
       statics
         ? `static bundle: ${statics.files} files, ${(statics.bytes / 1024 / 1024).toFixed(1)} MB`

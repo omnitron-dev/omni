@@ -1356,6 +1356,8 @@ release
   .option('--run-id <uuid>', 'Stable Pipeline request identity for an issuer build')
   .option('--project-commit <sha>', "The project commit to build (default: the project checkout's HEAD)")
   .option('--omni-commit <sha>', 'SDK revision for linked checkouts. Full upstream Git commit required for vendored archives and optional for registry packages')
+  .option('--registry-bundle <absolute-dir>', 'Install from a prepared offline registry bundle on this foreground issuer')
+  .option('--registry-bundle-sha256 <digest>', 'Expected SHA-256 of the exact bundle.json bytes')
   .option('--framework-repository <repository>', 'Override the committed SDK source repository for this build')
   .option('--framework-ref <ref>', 'Require a full refs/heads/... or refs/tags/... in the selected SDK repository')
   .option('--keep-source', 'Keep the clones after a successful build')
@@ -1367,11 +1369,14 @@ release
     async (
       projectName: string,
       options: { captureFor?: string; previewTests?: boolean; testScope?: string; detach?: boolean; publish?: boolean; journal?: boolean; issuer?: string; runId?: string; projectCommit?: string; omniCommit?: string; frameworkRepository?: string; frameworkRef?: string; keepSource?: boolean; skipGates?: boolean; for?: string;
+        registryBundle?: string; registryBundleSha256?: string;
         tests?: 'all' | 'affected' | 'none'; testBase?: string },
     ) => {
       const { releaseBuildCommand, issuerBuildTests } = await import('../commands/release.js');
       const { parseFrameworkSource } = await import('../shared/framework-source.js');
       const { detach, frameworkRepository, frameworkRef, issuer, runId, previewTests, ...buildOptions } = options;
+      const { selectRegistryBundle } = await import('../release/registry-bundle.js');
+      selectRegistryBundle(options, detach);
       if (options.captureFor !== undefined && (previewTests || !options.for || detach || options.publish || options.skipGates))
         throw Error('--capture-for requires a foreground or issuer build with --for and required checks');
       if (options.testScope !== undefined && (issuer || !options.journal)) throw Error('Only the issuer can consume --test-scope with --journal');

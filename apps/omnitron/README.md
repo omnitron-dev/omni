@@ -438,6 +438,28 @@ The producer checks each committed Git blob against the lockfile’s SHA-512, bu
 
 For repeated releases, use a running builder through Console or `omnitron release build … --detach`. It remembers up to 64 successful SDK reproductions. A subsequent application commit can reuse one when the upstream commit and tree, archive integrities, build environment, Node executable and ABI, pnpm, Git and target platform match. Every build still checks the selected upstream ref, rereads the committed archives and verifies the installed package files. Restarting the builder starts a fresh set of proofs.
 
+### Build on a Linux x64 issuer without registry access
+
+For a registry-based project, prepare the inputs on the controller with the managed reader. Use the reviewed checkout at the project commit. Set `WORKSPACE` to its Git-relative pnpm workspace directory or `.` for the repository root. Choose a new private output directory outside both checkouts.
+
+```sh
+pnpm exec xec registry-bundle --project "$REPOSITORY" --workspace "$WORKSPACE" \
+  --revision "$PROJECT_COMMIT" --framework-commit "$SDK_COMMIT" \
+  --managed-registry --output "$OUTPUT"
+```
+
+Transfer the returned `directory` to a private writable location on the issuer. Preserve the producer's `sha256` separately for the build. It covers the exact bytes of `bundle.json`. Use the pnpm 12 version pinned by the committed `packageManager` and a fresh copy of the store and cache for each build.
+
+```sh
+omnitron release build "$PROJECT" --for "$STACK" --json --journal \
+  --project-commit "$PROJECT_COMMIT" --omni-commit "$SDK_COMMIT" \
+  --registry-bundle "$ABSOLUTE_DIRECTORY" --registry-bundle-sha256 "$BUNDLE_SHA256"
+```
+
+The issuer checks the receipt, both revisions, workspace, lockfile, platform, pnpm and complete framework inventory. It verifies the archives against the lockfile and their packed source commits, installs with `pnpm install --offline --frozen-lockfile` and verifies installed files as usual. Missing inputs fail the build without a registry retry. Source publication checks, Git ref requirements and project gates still apply. The final JSON receipt includes `registryBundleSha256`.
+
+This mode requires foreground execution with the committed framework settings. It rejects linked and vendored inputs, `--issuer`, `--detach`, `--publish`, `--preview-tests`, `--skip-gates` and framework source overrides.
+
 ## After a local Docker restart
 
 If the same preserved containers are healthy again but a backend handoff reports

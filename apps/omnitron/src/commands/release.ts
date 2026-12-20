@@ -29,6 +29,7 @@ import { createDaemonClient, LONG_REQUEST_TIMEOUT } from '../daemon/daemon-clien
 import { describeAbsence } from './daemon-required.js';
 import { emitError, emitJson, isJsonMode } from './output.js';
 import { runReleaseBuild, type ReleaseBuildOptions } from '../release/build-run.js';
+import { selectRegistryBundle } from '../release/registry-bundle.js';
 import { selectedTestBase, validateTestSelection } from '../release/test-selection.js';
 import type { ReleaseArtifact, ReleaseManifest } from '../release/manifest.js';
 import {
@@ -286,6 +287,7 @@ export async function previewTestsCommand(projectName: string, options: ReleaseB
 }
 
 export async function releaseBuildCommand(projectName: string, options: ReleaseBuildOptions & { publish?: boolean; journal?: boolean } = {}, detach = false): Promise<void> {
+  selectRegistryBundle(options, detach);
   const tests = await pinnedBuildTests(projectName, options.forStack, options);
   if (options.journal && (!isJsonMode() || detach || options.publish || !options.forStack || options.skipGates))
     throw Error('--journal requires a foreground --json build with a stack and mandatory gates');
@@ -364,6 +366,7 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
     if (options.journal) {
       emitJson({ protocol: 1, project: projectName, stack: options.forStack, releaseId: m.id,
         projectCommit: m.project.commit, omniCommit: m.omni.commit, manifestSha256: outcome.manifestSha256, checks,
+        ...(outcome.registryBundleSha256 && { registryBundleSha256: outcome.registryBundleSha256 }),
         ...(outcome.declarationsSha256 && { captureFor: options.captureFor, declarationsSha256: outcome.declarationsSha256 }),
         ...(m.testPlan && { testPlan: m.testPlan }), ...(options.testScope && { testScope: options.testScope }) });
       return;
@@ -389,6 +392,7 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
     log.info(`  manifest: ${outcome.manifestPath}`);
     if (outcome.declarationsSha256)
       log.info(`  declarations for ${options.captureFor}: .remote-sources/${outcome.declarationsSha256}.json`);
+    if (outcome.registryBundleSha256) log.info('  registry bundle SHA-256: ' + outcome.registryBundleSha256);
   } catch (err) {
     const message = `Release build failed after ${elapsed(Date.now() - started)}. ${(err as Error).message}`;
     if (isJsonMode()) emitError(message, { project: projectName });

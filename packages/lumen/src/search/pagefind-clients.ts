@@ -6,28 +6,69 @@ import type { SegmentAsset } from './pagefind-segments.js';
 // Adapt the two generated clients before SRI is calculated. Never modify the
 // host's fetch, the installed dependency, document fragments or the WASM.
 function shardFetch(hasSegments: boolean): string {
-  const match = hasSegments
-    ? String.raw`const segmentFile = /lumen-segments\.ja(?:-[a-z0-9]+)*\.[a-f0-9]{16}\.json$/.test(url);if (!segmentFile && !/\.pf_(?:index|filter|fragment)$/.test(url)) return fetch(url);`
-    : String.raw`if (!/\.pf_(?:index|filter|fragment)$/.test(url)) return fetch(url);`;
+  // Read the entire transfer in the same queue slot. fetch() resolves at the
+  // headers, before a truncated body can reject. Pagefind consumes only bytes
+  // or JSON from successful responses and decompresses them outside the retry.
   return String.raw`
 async lumenFetchShard(url) {
-  ${match}
-  let delay = 120;
-  try {
-    const response = await fetch(url${hasSegments ? ', segmentFile ? {cache:"no-cache"} : undefined' : ''});
-    if (![408, 429, 500, 502, 503, 504].includes(response.status)) return response;
-    const header = response.headers.get("Retry-After")?.trim();
-    if (header) {
-      const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
-      if (!Number.isFinite(ms) || ms > 1000) return response;
-      delay = Math.max(0, ms);
+  const segmentFile = ${hasSegments ? String.raw`/lumen-segments\.ja(?:-[a-z0-9]+)*\.[a-f0-9]{16}\.json$/.test(url)` : 'false'};
+  if (!segmentFile && !/\.pf_(?:index|filter|fragment|meta)$|\/wasm\.[^/?]+\.pagefind$|\/pagefind-entry\.json(?:\?.*)?$/.test(url)) return fetch(url);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const options = {signal:controller.signal};
+    if (attempt) options.cache = "reload";
+    else if (segmentFile) options.cache = "no-cache";
+    let delay = 120, idle, reader;
+    const stop = () => {
+      controller.abort();
+      reader?.cancel().catch(() => {});
+    };
+    const progress = () => {
+      clearTimeout(idle);
+      idle = setTimeout(stop, 15000);
+    };
+    const deadline = setTimeout(stop, 90000);
+    try {
+      progress();
+      const response = await fetch(url, options);
+      if (response.ok) {
+        if (!response.body || response.status === 206) {
+          response.body?.cancel().catch(() => {});
+          throw Error("LUMEN_INDEX_INCOMPLETE");
+        }
+        reader = response.body.getReader();
+        const chunks = [];
+        progress();
+        for (;;) {
+          const {value, done} = await reader.read();
+          if (controller.signal.aborted) throw Error("LUMEN_INDEX_TIMEOUT");
+          if (done) {
+            if (!chunks.length) throw Error("LUMEN_INDEX_INCOMPLETE");
+            return new Response(new Blob(chunks));
+          }
+          if (value.length) {
+            chunks.push(value);
+            progress();
+          }
+        }
+      }
+      response.body?.cancel().catch(() => {});
+      if (attempt || ![408, 429, 500, 502, 503, 504].includes(response.status)) return response;
+      const header = response.headers.get("Retry-After")?.trim();
+      if (header) {
+        const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+        if (!Number.isFinite(ms) || ms > 1000) return response;
+        delay = Math.max(0, ms);
+      }
+    } catch (error) {
+      if (attempt || (!controller.signal.aborted && !(error instanceof TypeError))) throw error;
+    } finally {
+      clearTimeout(idle);
+      clearTimeout(deadline);
+      reader?.releaseLock();
     }
-    response.body?.cancel().catch(() => {});
-  } catch (error) {
-    if (!(error instanceof TypeError)) throw error;
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
   }
-  if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-  return fetch(url, { cache: "reload" });
 }
 `;
 }
@@ -138,6 +179,52 @@ function adaptClient(
   }
   const start = 'async performFetch(queued){try{const response=await ';
   edit(start + 'fetch(queued.input);', shardFetch(segments.length > 0) + start + 'this.lumenFetchShard(queued.input);');
+  // Pagefind starts initialization in the constructor without awaiting it.
+  // Keep the first failure observable even if it precedes the first query.
+  // Concurrent callers share the same failure. Only a later query can restart
+  // the failed primary, without replacing the Worker or the exported module.
+  const options = bundle ? 'options2' : 'options';
+  const background = 'this.init(' + options + '?.language)';
+  edit(background + ';', background + '.catch(()=>{});');
+  const boot = 'this.primary.init(overrideLanguage?overrideLanguage:this.primaryLanguage,{load_wasm:true})';
+  edit('await ' + boot + ';', 'this.primary.lumenBoot=()=>' + boot + ';' +
+    'await (this.primary.lumenPending=this.primary.lumenBoot());');
+  edit('async getPtr(){while(this.raw_ptr===null){', `async getPtr(){
+    if(this.raw_ptr===null && this.lumenBoot){
+      const pending = this.lumenPending ??= this.lumenBoot();
+      try { await pending; }
+      catch (error) {
+        if (this.lumenPending === pending) this.lumenPending = null;
+        throw error;
+      }
+    }
+    while(this.raw_ptr===null){`);
+  // Merges are visible to concurrent searches in registration order. If
+  // either index fails, release those waiters and remove only this merge.
+  edit('this.instances.push(newInstance);while(this.primary.wasm===null){await asyncSleep(50);}',
+    'this.instances.push(newInstance);try{await this.primary.getPtr();');
+  edit('await newInstance.options(remainingOptions);}',
+    'await newInstance.options(remainingOptions);}catch(error){newInstance.initError=error;' +
+    'this.instances=this.instances.filter(instance=>instance!==newInstance);throw error;}}');
+  // Do not let a previous attempt overwrite the retry, or initialize WASM
+  // with empty metadata. Retain completed downloads for this same index.
+  edit('async init(language,opts){try{await this.loadEntry();',
+    'async init(language,opts){try{this.initError=null;if(!this.languages)await this.loadEntry();');
+  edit('let resources=[this.loadMeta(index.hash)];if(opts.load_wasm===true){',
+    'let resources=this.searchMeta?[]:[this.loadMeta(index.hash)];if(opts.load_wasm===true&&!this.wasm){');
+  const pointer = 'this.raw_ptr=this.backend.init_pagefind(new Uint8Array(this.searchMeta));';
+  edit('await Promise.all(resources);' + pointer,
+    'for(const result of await Promise.allSettled(resources))if(result.status==="rejected")throw result.reason;' +
+    'try{' + pointer + 'if(!this.raw_ptr)throw Error("LUMEN_INDEX_INVALID");}' +
+    'catch(error){this.searchMeta=null;this.raw_ptr=null;throw error;}');
+  // Reject unsigned or empty decoded assets before handing bytes to WASM.
+  const signature = 'this.decoder.decode(data.slice(0,12))';
+  edit('if(' + signature + '==="pagefind_dcd"){return data.slice(12);}',
+    'if(' + signature + '==="pagefind_dcd"){if(data.length===12)throw Error("LUMEN_INDEX_INVALID");return data.slice(12);}');
+  edit('if(' + signature + '!=="pagefind_dcd"){console.error(`Decompressing ${file} appears to have failed: Missing signature`);return data;}',
+    'if(data.length<=12||' + signature + '!=="pagefind_dcd")throw Error("LUMEN_INDEX_INVALID");');
+  const metadataFailure = 'catch(e){console.error(`Failed to load the meta index:\n${e?.toString()}`);';
+  edit(metadataFailure + '}}async loadWasm', metadataFailure + 'throw e;}}async loadWasm');
   if (segments.length) {
     const directory = Object.fromEntries(segments.map(({ language, path, digest, index }) =>
       [language, { path, digest, index }]));
@@ -159,7 +246,6 @@ function adaptClient(
   }
   // A speculative preload must not cause an unhandled rejection while the
   // debounce timer is pending, or give the same request another retry budget.
-  const options = bundle ? 'options2' : 'options';
   const preload = 'this.preload(term,' + options + ')';
   const wait = 'await asyncSleep(debounceTimeoutMs);if(thisSearchID!==this.searchID){return null;}';
   edit(preload + ';' + wait, 'const ready=' + preload + '.then(()=>true,()=>false);' + wait +

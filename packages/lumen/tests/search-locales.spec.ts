@@ -59,7 +59,8 @@ describe('Pagefind language indexes', () => {
           postMessage: (data: unknown) => this.receive({ data: structuredClone(data) }),
         };
         runInNewContext(new TextDecoder().decode(files['pagefind/pagefind-worker.js'] as Uint8Array), {
-          self, fetch: workerFetch, location, URL, TextEncoder, TextDecoder, setTimeout,
+          self, fetch: workerFetch, location, URL, TextEncoder, TextDecoder, setTimeout, clearTimeout,
+          AbortController, Blob, Response,
         });
       }
       addEventListener(event: string, callback: Listener) {

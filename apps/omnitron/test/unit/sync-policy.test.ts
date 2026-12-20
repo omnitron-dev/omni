@@ -10,6 +10,7 @@
 import { describe, it, expect } from 'vitest';
 
 import {
+  commitBoundMetrics,
   deliveredIds,
   nextConfirmedPull,
   sweepMadeProgress,
@@ -19,6 +20,22 @@ import {
 
 describe('source-limited replication', () => {
   const metrics = Array.from({ length: 1_000 }, () => ({ category: 'metrics' }));
+  it('isolates transaction completion from slow setup, writes, and unmeasured work', () => {
+    const fast = { statementsMs: 500, finishMs: 5_000 };
+    expect(commitBoundMetrics(metrics, 5_500, fast)).toBe(true);
+    expect(commitBoundMetrics(metrics.concat(metrics), 5_500, fast)).toBe(true);
+    expect(commitBoundMetrics(metrics, 5_500, undefined)).toBe(false);
+    expect(commitBoundMetrics(metrics, 5_500, { ...fast, finishMs: 3_999 })).toBe(false);
+    expect(commitBoundMetrics(metrics, 10_001, fast)).toBe(false);
+    expect(commitBoundMetrics(metrics, 8_000, { ...fast, statementsMs: 3_000 })).toBe(false);
+    expect(commitBoundMetrics(metrics, 5_500, fast, 6_000)).toBe(false);
+    expect(commitBoundMetrics(metrics, 100, fast)).toBe(false);
+    expect(commitBoundMetrics(metrics.slice(1), 5_500, fast)).toBe(false);
+    expect(commitBoundMetrics(metrics.map(m => ({ ...m, value: 'x'.repeat(2100) })), 5_500, fast)).toBe(false);
+    for (const category of ['alerts', 'logs', 'unknown']) {
+      expect(commitBoundMetrics([{ category }, ...metrics.slice(1)], 5_500, fast)).toBe(false);
+    }
+  });
   it('keeps a proven page when two slow sides briefly trade places', () => {
     const page = metrics.concat(metrics);
     expect(nextConfirmedPull(2_000, page, 20_000, 21_000, true)).toBe(2_000);

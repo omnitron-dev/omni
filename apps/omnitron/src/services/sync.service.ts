@@ -36,6 +36,7 @@ import {
   LEDGER_INTERVAL_MS,
   LEDGER_BACKLOG_INTERVAL_MS,
   type IngestOutcome,
+  type MetricTransaction,
 } from './sync-policy.js';
 import { planRetention, type RetentionPlan } from './log-retention.js';
 import { RetentionPages } from './retention-pages.js';
@@ -83,6 +84,8 @@ type IngestPage = IngestOutcome & { fresh: ClaimReceipt[] };
  * delivered, which is how the "zero data loss" guarantee was losing data.
  */
 export interface IngestBatchResult {
+  /** Local feedback only. Never read from the peer or included in its receipt. */
+  metricTransaction?: MetricTransaction;
   /** This entire attempt was cancelled. Retry from the source on a later sweep. */
   cancelled?: true;
   /** Durable payload receipts; omitted by older peers. */
@@ -839,7 +842,7 @@ export class SyncService {
       throw new Error(`Checksum mismatch for batch ${batch.batchId}. Expected ${expectedChecksum}, got ${batch.checksum}. Batch rejected.`);
     }
 
-    const { outcome, causes, cancelled } = await this.ingest(batch.nodeId, batch.entries);
+    const { outcome, causes, cancelled, metricTransaction } = await this.ingest(batch.nodeId, batch.entries);
 
     if (outcome.failed.length > 0) {
       this.logger.warn(
@@ -897,6 +900,7 @@ export class SyncService {
     const duplicateIds = outcome.duplicates.filter(id => !discarded.has(id));
     return {
       ...(cancelled && { cancelled }),
+      ...(metricTransaction && { metricTransaction }),
       receiptVersion: 1,
       committedIds: [...committed],
       // Kept as a number for the existing RPC contract; the id lists are
@@ -918,11 +922,11 @@ export class SyncService {
   private async ingest(
     nodeId: string,
     entries: SyncBatch['entries'],
-  ): Promise<{ outcome: IngestPage; causes: Map<string, number>; cancelled?: true }> {
+  ): Promise<{ outcome: IngestPage; causes: Map<string, number>; cancelled?: true; metricTransaction?: MetricTransaction }> {
     const outcome: IngestPage = { accepted: [], duplicates: [], failed: [], discarded: [], fresh: [] };
     try {
-      await this.ingestPart(nodeId, entries, outcome);
-      return { outcome, causes: new Map() };
+      const metricTransaction = await this.ingestPart(nodeId, entries, outcome);
+      return { outcome, causes: new Map(), ...(metricTransaction && { metricTransaction }) };
     } catch (error) {
       const cancelled = !!error && typeof error === 'object' && 'code' in error && error.code === '57014';
       return {
@@ -936,10 +940,11 @@ export class SyncService {
   /** Split only a confirmed payload refusal. One bad entry costs logarithmically
    * many transactions. Claims, connection errors and ambiguous commits never
    * authorize another attempt within this pull. */
-  private async ingestPart(nodeId: string, entries: SyncBatch['entries'], outcome: IngestPage): Promise<void> {
+  private async ingestPart(nodeId: string, entries: SyncBatch['entries'], outcome: IngestPage): Promise<MetricTransaction | undefined> {
     const taken: SyncBatch['entries'] = [], duplicates: string[] = [];
     let staged: ClaimReceipt[] = [];
     let refusal: object | undefined;
+    let metricTransaction: MetricTransaction | undefined;
     try {
       const ingest = async (trx: Transaction<OmnitronDatabase>) => {
         staged = await this.claimAll(trx, nodeId, entries);
@@ -959,7 +964,16 @@ export class SyncService {
         }
       };
       if (this.metricsStorage && entries.some(entry => entry.category === 'metrics')) {
-        await this.metricsStorage.withReceiptTransaction(this.db, ingest);
+        let started = 0, written = 0;
+        await this.metricsStorage.withReceiptTransaction(this.db, async trx => {
+          started = performance.now();
+          await ingest(trx);
+          written = performance.now();
+        });
+        const finished = performance.now();
+        if (taken.length === entries.length && entries.every(row => row.category === 'metrics')) {
+          metricTransaction = { statementsMs: written - started, finishMs: finished - written };
+        }
       } else {
         await this.db.transaction().execute(ingest);
       }
@@ -967,17 +981,18 @@ export class SyncService {
       if (!refusal || error !== refusal || !entries.length) throw error;
       if (entries.length === 1) {
         await this.recordDiscard(nodeId, entries[0]!, outcome, error);
-        return;
+        return undefined;
       }
       const middle = Math.floor(entries.length / 2);
       await this.ingestPart(nodeId, entries.slice(0, middle), outcome);
       await this.ingestPart(nodeId, entries.slice(middle), outcome);
-      return;
+      return undefined;
     }
     outcome.fresh.push(...staged);
     outcome.accepted.push(...taken.map(entry => entry.id));
     outcome.duplicates.push(...duplicates);
     this.recordMetrics(nodeId, taken);
+    return metricTransaction;
   }
 
   /**

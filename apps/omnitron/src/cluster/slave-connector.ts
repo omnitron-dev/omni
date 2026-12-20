@@ -32,7 +32,7 @@ import { checkTicket } from '../services/alert-drill.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
 import { DeliveryWindow } from './delivery-window.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
-import { CONTROLLER_PAGE_ROWS, DEFAULT_HEARTBEAT_MS, deliveredIds, nextConfirmedPull, sweepMadeProgress } from '../services/sync-policy.js';
+import { commitBoundMetrics, CONTROLLER_PAGE_ROWS, DEFAULT_HEARTBEAT_MS, deliveredIds, nextConfirmedPull, sweepMadeProgress } from '../services/sync-policy.js';
 import { receiptGroups } from '../services/replication-evidence.js';
 import { assertMeshCredentialEndpoint, directLink, stableNodeUuid, type MeshDialer, type MeshLink } from './mesh-link.js';
 
@@ -1013,7 +1013,9 @@ export class SlaveConnector {
       const syncProxy = await peer.queryInterface('OmnitronSync');
       let offered = 0;
       let totalPulled = 0;
-      const timing = { readMs: 0, ingestMs: 0, ackMs: 0, pages: 0, largestPage: 0 };
+      const timing = { readMs: 0, ingestMs: 0, ackMs: 0, pages: 0, largestPage: 0,
+        freshMetricPages: 0, metricStatementsMs: 0, metricFinishMs: 0 };
+      let commitBoundPages = 0;
       const seen = new Set<string>();
 
       // The master labels the data with the id IT knows this node by.
@@ -1027,7 +1029,10 @@ export class SlaveConnector {
       // Pull in batches until slave buffer is empty
       while (conn.peer === peer && conn.status === 'connected' && conn.drillPeer !== peer) {
         await this.ensureCredential(conn, peer);
-        const targetRows = conn.nextPullRows ?? CONTROLLER_PAGE_ROWS;
+        const baseline = conn.nextPullRows ?? CONTROLLER_PAGE_ROWS;
+        // The extra allowance belongs to this sweep only. It cannot outlive
+        // a lost reply, a reconnect, SQL backoff or an empty outbox.
+        const targetRows = commitBoundPages >= 2 && baseline === CONTROLLER_PAGE_ROWS ? 2 * baseline : baseline;
         const limit = Math.min(targetRows, 10_000 - offered);
         const readStarted = performance.now();
         const drained = await syncProxy.drainBuffer({ limit, storageAlertVersion: 1, criticalAlertVersion: 1 });
@@ -1090,9 +1095,18 @@ export class SlaveConnector {
         totalPulled += ack.released;
         conn.lastPullAt = Date.now();
         if (outcome.failed.length) throw new Error(`Replication stalled: ${outcome.failed.length} entries still pending`);
+        const transaction = result.metricTransaction;
+        if (transaction) {
+          timing.freshMetricPages++;
+          timing.metricStatementsMs += Math.round(transaction.statementsMs);
+          timing.metricFinishMs += Math.round(transaction.finishMs);
+        }
+        const fresh = groups.committed.length === limit && outcome.accepted.length === limit;
+        commitBoundPages = limit === targetRows && ids.length === limit && fresh &&
+          commitBoundMetrics(batch.entries, ingestMs, transaction, this.heartbeatInterval) ? commitBoundPages + 1 : 0;
         // A replay can recover the baseline, but cannot demonstrate extra
         // throughput. Only a fresh, fully committed page can do that.
-        if (limit === targetRows && ids.length === limit) {
+        if (targetRows === baseline && limit === targetRows && ids.length === limit) {
           conn.nextPullRows = nextConfirmedPull(limit, batch.entries, readMs + ackMs, ingestMs,
             groups.committed.length === limit && (limit < CONTROLLER_PAGE_ROWS || outcome.accepted.length === limit),
             this.heartbeatInterval);

@@ -42,6 +42,32 @@ export const DEFAULT_HEARTBEAT_MS = 15_000;
 const MAX_PULL_ROWS = 4_000;
 const TARGET_PULL_BYTES = 4 * 1024 * 1024;
 
+/** Elapsed times measured by the controller on one fresh metrics transaction.
+ * Finishing includes COMMIT and driver bookkeeping. It is not a disk timer. */
+export interface MetricTransaction {
+  statementsMs: number;
+  finishMs: number;
+}
+
+/** Compare two consecutive full pages within one sweep. A slow connection
+ * checkout, slow INSERT, replay or split transaction cannot establish that
+ * sharing the cost of a commit across more rows will help. */
+export function commitBoundMetrics(
+  entries: readonly { category: string }[], ingestMs: number,
+  transaction: MetricTransaction | undefined, heartbeatMs = DEFAULT_HEARTBEAT_MS,
+): boolean {
+  if (!transaction || (entries.length !== CONTROLLER_PAGE_ROWS && entries.length !== 2 * CONTROLLER_PAGE_ROWS) ||
+      entries.some(row => row.category !== 'metrics')) return false;
+  const { statementsMs, finishMs } = transaction;
+  const scale = 2 * CONTROLLER_PAGE_ROWS / entries.length;
+  // The sweep rounds the total to milliseconds. Project only the variable
+  // cost and leave room for a full completion in the same heartbeat.
+  return statementsMs >= 0 && finishMs >= 4_000 && finishMs * 2 >= ingestMs &&
+    statementsMs + finishMs <= ingestMs + 0.5 &&
+    statementsMs * scale < heartbeatMs / 4 && ingestMs + statementsMs * (scale - 1) < heartbeatMs &&
+    Buffer.byteLength(JSON.stringify(entries)) * scale <= TARGET_PULL_BYTES;
+}
+
 /** Called only for a full page of committed entries after the source ack. */
 export function nextConfirmedPull(
   limit: number,

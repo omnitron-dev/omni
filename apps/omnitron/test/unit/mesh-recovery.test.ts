@@ -397,6 +397,50 @@ describe('mesh recovery and resource ownership', () => {
     expect(released).toBe(10_000);
   });
 
+  it('shares expensive commits only after two fresh receipts and never carries that allowance across sweeps', async () => {
+    const c = connector();
+    const offered: number[] = [], released: string[] = [];
+    let replay = false, loseAck = false, cancel = false;
+    const drainBuffer = async ({ limit }: { limit: number }) => {
+      offered.push(limit);
+      return { entries: Array.from({ length: limit }, (_, n) => ({ id: String(released.length + n), category: 'metrics' })) };
+    };
+    const ackDrained = async ({ ids, receipt }: { ids: string[]; receipt: { committedIds: string[] } }) => {
+      expect(receipt.committedIds).toEqual(ids);
+      if (loseAck && ids.length === 2_000) throw new Error('lost ack');
+      released.push(...ids);
+      return { released: ids.length };
+    };
+    const remote = { queryInterface: async () => ({ drainBuffer, ackDrained }) };
+    (c as any).syncService = { receiveBatch: async ({ entries }: { entries: { id: string }[] }) => {
+      const ids = entries.map(row => row.id);
+      if (cancel && ids.length === 2_000) return { cancelled: true };
+      await vi.advanceTimersByTimeAsync(5_500);
+      const duplicates = replay && offered.length === 2;
+      return { acceptedIds: duplicates ? [] : ids, duplicateIds: duplicates ? ids : [], committedIds: ids,
+        receiptVersion: 1, metricTransaction: { statementsMs: 500, finishMs: 5_000 } };
+    } };
+    const conn = { config, authenticated: true, peer: remote, status: 'connected',
+      link: { via: 'ssh-tunnel', url: 'tcp://127.0.0.1:1', token: 'worker-service', expiresAt: Date.now() + 300_000 } };
+    const pull = () => (c as any).pullSyncData('test.invalid:9700', conn);
+    await pull();
+    expect(offered).toEqual([1000, 1000, 2000, 2000, 2000, 2000]);
+    expect(released).toEqual(Array.from({ length: 10_000 }, (_, n) => String(n)));
+    offered.length = 0;
+    replay = loseAck = true;
+    await pull();
+    expect(offered).toEqual([1000, 1000, 1000, 1000, 2000]);
+    expect(released).toHaveLength(14_000);
+    expect(conn).toMatchObject({ nextPullRows: 1000, lastPullError: 'lost ack' });
+    offered.length = 0;
+    replay = loseAck = false;
+    cancel = true;
+    await pull();
+    expect(offered).toEqual([1000, 1000, 2000]);
+    expect(released).toHaveLength(16_000);
+    expect(conn).toMatchObject({ nextPullRows: 1000, lastPullError: expect.stringContaining('57014') });
+  });
+
   it('backs off a cancelled transaction on the next sweep and recovers only on confirmed delivery', async () => {
     const c = connector();
     const pending = Array.from({ length: 1_500 }, (_, n) => ({ id: String(n) }));

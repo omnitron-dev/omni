@@ -33,11 +33,12 @@
  * rejection during a payload write permits isolation and a discard receipt.
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Kysely, SqliteDialect } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { PostgresMetricsStorage, SQLiteMetricsStorage } from '@omnitron-dev/titan-metrics';
 
 import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
@@ -68,6 +69,130 @@ function receiver(queries?: { sql: string; parameters: readonly unknown[] }[]) {
   const service = new SyncService(db, logger, 'master-1', 'master');
   return { database, db, logger, service };
 }
+
+function metricPage(count: number, mixed = false): SyncBatch {
+  const batch = makeBatch(count);
+  for (const [i, entry] of batch.entries.entries()) {
+    if (mixed) entry.id = `mixed-${entry.id}`;
+    if (mixed && i === 0) continue;
+    entry.category = 'metrics';
+    entry.payload = { name: 'cpu', value: i, labels: { app: 'api' } };
+  }
+  batch.checksum = createHash('sha256').update(JSON.stringify(batch.entries)).digest('hex');
+  return batch;
+}
+
+// Run real payload and ledger writes on the same in-memory connection. Only
+// the PostgreSQL transaction wrapper and elapsed times are simulated.
+async function metricReceiver() {
+  const fixture = receiver();
+  const { db, service } = fixture;
+  const sqlite = new SQLiteMetricsStorage(db);
+  await sqlite.initialize();
+  const storage = new PostgresMetricsStorage(db);
+  const beforeCommit = vi.fn(async () => {});
+  const afterCommit = vi.fn(async () => {});
+  const record = vi.fn();
+  let now = 100;
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const transaction = vi.spyOn(storage, 'withReceiptTransaction').mockImplementation(async (connection, operation) => {
+    now += 17_000; // waiting for the pool
+    await connection.transaction().execute(async trx => {
+      await operation(trx);
+      await beforeCommit();
+      now += 5_000;
+    });
+    now += 200; // waiting for the commit reply
+    await afterCommit();
+  });
+  const write = vi.spyOn(storage, 'writeInTransaction').mockImplementation(async (trx, samples) => {
+    await sqlite.writeInTransaction(trx, samples);
+    now += 450;
+  });
+  service.setMetricsStorage(storage);
+  service.setMetricsRegistry({ record });
+  return { ...fixture, transaction, write, record, beforeCommit, afterCommit };
+}
+
+describe('metric transaction timing', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('waits for the commit reply and excludes pool acquisition from a fresh page', async () => {
+    const { db, database, service, beforeCommit, record } = await metricReceiver();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    beforeCommit.mockImplementationOnce(async () => { entered(); await gate; });
+    try {
+      const pending = service.receiveBatch(metricPage(2));
+      await expect(Promise.race([waiting.then(() => 'waiting'), pending.then(() => 'ack')])).resolves.toBe('waiting');
+      expect(database.inTransaction).toBe(true);
+      expect(record).not.toHaveBeenCalled();
+      release();
+      expect(await pending).toMatchObject({
+        committedIds: ['1', '2'], metricTransaction: { statementsMs: 450, finishMs: 5_200 },
+      });
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(database.inTransaction).toBe(false);
+    } finally { release(); await db.destroy(); }
+  });
+
+  it('omits timing on a mixed page, a partial replay and a complete replay', async () => {
+    const { db, service } = await metricReceiver();
+    try {
+      const mixed = await service.receiveBatch(metricPage(2, true));
+      expect(mixed.committedIds).toEqual(['mixed-1', 'mixed-2']);
+      expect(mixed).not.toHaveProperty('metricTransaction');
+      expect(await service.receiveBatch(metricPage(2))).toMatchObject({ committedIds: ['1', '2'] });
+      const partial = await service.receiveBatch(metricPage(3));
+      expect(partial).toMatchObject({ acceptedIds: ['3'], duplicateIds: ['1', '2'] });
+      expect(partial).not.toHaveProperty('metricTransaction');
+      const replay = await service.receiveBatch(metricPage(3));
+      expect(replay.duplicateIds).toEqual(['1', '2', '3']);
+      expect(replay).not.toHaveProperty('metricTransaction');
+    } finally { await db.destroy(); }
+  });
+
+  it('does not combine timings of isolated subpages even if every row ultimately commits', async () => {
+    const { db, service, transaction, write } = await metricReceiver();
+    try {
+      write.mockRejectedValueOnce(Object.assign(Error('payload refusal'), { code: '22023' }));
+      const result = await service.receiveBatch(metricPage(2));
+      expect(transaction).toHaveBeenCalledTimes(3);
+      expect(result).toMatchObject({ committedIds: ['1', '2'], failedIds: [], discardedIds: [] });
+      expect(result).not.toHaveProperty('metricTransaction');
+    } finally { await db.destroy(); }
+  });
+
+  it.each(['cancel', 'commit', 'lost reply'])('never publishes an early receipt or timing on %s', async failure => {
+    const { db, database, service, write, afterCommit, record, transaction } = await metricReceiver();
+    try {
+      if (failure === 'cancel') write.mockRejectedValueOnce(Object.assign(Error('cancelled'), { code: '57014' }));
+      if (failure === 'commit') {
+        database.exec(`CREATE TABLE parent (id INTEGER PRIMARY KEY);
+          CREATE TABLE deferred_check (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+          CREATE TRIGGER reject_commit AFTER INSERT ON metrics_samples BEGIN INSERT INTO deferred_check VALUES (1); END;`);
+      }
+      if (failure === 'lost reply') afterCommit.mockRejectedValueOnce(Error('commit reply lost'));
+      const page = metricPage(2);
+      const result = await service.receiveBatch(page);
+      expect(result).toMatchObject({ committedIds: [], acceptedIds: [], failedIds: ['1', '2'], discardedIds: [] });
+      expect(result).not.toHaveProperty('metricTransaction');
+      if (failure === 'cancel') expect(result.cancelled).toBe(true);
+      expect(record).not.toHaveBeenCalled();
+      expect(transaction).toHaveBeenCalledTimes(1);
+      const kept = failure === 'lost reply' ? 2 : 0;
+      expect(database.prepare('SELECT count(*) FROM metrics_samples').pluck().get()).toBe(kept);
+      expect(database.prepare('SELECT count(*) FROM sync_ingested').pluck().get()).toBe(kept);
+      if (kept) {
+        const replay = await service.receiveBatch(page);
+        expect(replay).toMatchObject({ committedIds: ['1', '2'], duplicateIds: ['1', '2'] });
+        expect(replay).not.toHaveProperty('metricTransaction');
+      }
+    } finally { await db.destroy(); }
+  });
+});
 
 describe('sync ingestion failures', () => {
   it('uses committed insert results for fresh IDs and looks up only the conflicts', async () => {

@@ -1180,6 +1180,8 @@ The committed rate counts durable receipts. Evictions, rejected entries and unve
 
 For completed pulls, compare `readMs`, `ingestMs` and `ackMs` in `Sync data pulled from slave`. Count cancelled pages separately. A PostgreSQL cancellation (`57014`) leaves the page pending and reduces the next request. If ingestion still occupies a heartbeat and takes longer than the source round trips, the controller keeps the reduced size. It can increase again when a full page is confirmed and the pressure subsides.
 
+For pages consisting entirely of new metrics, compare `metricStatementsMs` and `metricFinishMs` across `freshMetricPages`. The first measures the ledger and payload work after connection checkout. The second includes commit and the driver response. Two consecutive full pages with fast statements and slow completion can share that cost by requesting 2,000 rows within the same pull. The controller still waits for the transaction and the source acknowledgement, respects the projected 4 MiB page budget and offers at most 10,000 rows per pull. A replay, cancellation or lost reply clears this temporary allowance.
+
 The controller uses new receipt rows only after their payload transaction commits. A replay reads the existing receipts for conflicting IDs. If any are missing, the source keeps the page. The local sample queue excludes those incoming pages, so check `writing` and each node's delivery counters as well.
 
 ### Critical alerts from mesh nodes

@@ -75,6 +75,14 @@ for (const [name, source] of Object.entries({ operator, a, b, c })) {
   if (name === 'operator') operatorHash = sourceManifest.sha256;
 }
 assert.match(operatorHash, /^[0-9a-f]{64}$/);
+// The sealed Node executable is deliberately owner-only. A separately
+// installed byte-identical executable can serve both sides of systemd-run
+// without changing an executable bit in any of the four sealed trees.
+const sharedNode = base + '/node';
+await root('/usr/bin/install', '-m', '0755', builds.operator + '/node', sharedNode);
+await root('/usr/bin/cmp', '--', builds.operator + '/node', sharedNode);
+const node = await fs.lstat(sharedNode);
+assert(node.isFile() && node.uid === 0 && (node.mode & 0o7777) === 0o755);
 const started = new Date().toISOString();
 mark('install-source-pair-and-handoff');
 const site = await setupTransitionSite(builds);
@@ -95,7 +103,7 @@ try {
     const reply = await $.execute({
       command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
       args: ['-n', '--', '/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
-        builds.operator + '/node', builds.operator + '/packages/0/dist/cli/omnitron.js', '--json',
+        sharedNode, builds.operator + '/packages/0/dist/cli/omnitron.js', '--json',
         'service', 'system-transition', operation, '--account', site.account, '--instance', site.instance,
         '--state', site.state, '--revision', String(revision), '--plan', file, '--host-review', hostReview,
         ...(review ? ['--review', review] : [])],

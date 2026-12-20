@@ -72,7 +72,8 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes) {
     if (result.exitCode !== 0) {
       const offset = argv[2] === '--json' ? 3 : 2;
       const operation = argv[0]?.endsWith('/node') ? argv.slice(offset, offset + 2).join(' ') : argv[0];
-      throw Error('Transition fixture failed at ' + operation + ' (exit ' + result.exitCode + ')');
+      const reason = (result.stderr + ' ' + result.stdout).match(/Permission denied|ENOENT|EADDRINUSE|EACCES|ERR_MODULE_NOT_FOUND|unknown option|Missing required|timed out|not found/i);
+      throw Error('Transition fixture failed at ' + operation + ' (exit ' + result.exitCode + ', ' + (reason?.[0] ?? 'no classified error') + ')');
     }
     return result.stdout;
   }
@@ -84,7 +85,7 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes) {
     await user('/usr/bin/install', '-m', '0600', '/dev/null', file);
     await invoke(true, ['/usr/bin/tee', file], JSON.stringify(value));
   };
-  const cli = (root: string, ...args: string[]) => user(root + '/node', dist(root) + '/cli/omnitron.js', ...args);
+  const cli = (root: string, ...args: string[]) => user(root === operator ? base + '/node' : root + '/node', dist(root) + '/cli/omnitron.js', ...args);
   const run = async (args: string[]) => {
     if (args.length === 4 && args[0] === 'project' && args[1] === 'add' &&
         /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(args[2]!) && path.isAbsolute(args[3]!)) {
@@ -146,6 +147,7 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes) {
     await user('/usr/bin/chmod', '0700', home);
     await user('/usr/bin/mkdir', '-m', '0700', instance, execution);
     await user('/usr/bin/docker', 'ps', '--all', '--quiet');
+    assert.equal((await user(base + '/node', '--version')).trim(), process.version);
     await privateJson(instance + '/config.json', { role: 'slave', host: '127.0.0.1', port: ports.ports[0],
       httpPort: ports.httpPort, executionHost: { enabled: true, directory: execution } });
 

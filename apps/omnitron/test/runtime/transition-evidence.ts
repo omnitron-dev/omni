@@ -59,10 +59,11 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
     assert.equal(host.apps.length, 2);
     assert.equal(host.stacks.length, 2);
     const installed = await site.run(['backend', 'installation']) as {
-      activation: unknown; selection: { current: string; revision: number };
+      activation: unknown; selection: { current: string; bootstrap: string; revision: number };
     };
     assert.equal(installed.activation, null);
     assert.equal(installed.selection.current, onTarget ? c.runtime : b.runtime);
+    assert.equal(installed.selection.bootstrap, b.runtime, 'The installed launcher must stay bound to the initial backend');
     assert(Number.isSafeInteger(installed.selection.revision) && installed.selection.revision > 0);
     return { host, revision: installed.selection.revision };
   };

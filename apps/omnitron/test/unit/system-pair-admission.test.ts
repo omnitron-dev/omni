@@ -11,6 +11,13 @@ let home: string;
 beforeEach(async () => { home = await fs.mkdtemp(path.join(os.tmpdir(), 'system-pair-admission-')); });
 afterEach(async () => { await fs.rm(home, { recursive: true, force: true }); });
 
+it.each(['entries', 'launches'] as const)('refuses owner-bound %s before claiming the batch', async which => {
+  const { plan, control, configuration, admission } = fixture(home);
+  configuration.stacks[1]![which][0]!.releaseRoot = path.join(home, '.installed', 'previous-owner');
+  await expect(admission.review(plan)).rejects.toThrow('requires a retained launch');
+  expect(control.runtimeRestartPrepare).not.toHaveBeenCalled();
+});
+
 it.each([1, 2, 4])('holds one private admission for all %i reviewed stacks', async count => {
   const { plan, control, configuration, admission, scopes, journal } = fixture(home, count);
   const reviewed = await admission.review(plan);

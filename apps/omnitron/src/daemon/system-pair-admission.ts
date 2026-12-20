@@ -80,6 +80,12 @@ function bindConfiguration(plan: RuntimeUpdatePlan, configuration: RuntimeRestar
     const definition = projects.get(captured.project)?.config.stacks?.[captured.stack];
     const review = captured.review;
     const project = immutable.get(key);
+    // Frozen local launches bind .installed paths and the saved start review
+    // to the owner package. An ordinary cold start cannot rebind those paths.
+    // Never discover this after stopping the old owner or block its recovery.
+    if (!afterRestart && plan.before.owner !== plan.target.artifact && !plan.configuration &&
+        [...captured.entries, ...captured.launches].some(entry => entry.releaseRoot || entry.releaseFrom))
+      throw new RuntimeObservationConflict('Changing the owner of an installed release requires a retained launch and a qualified return to the selected backend');
     if (project && (captured.selection !== null || !isDeepStrictEqual(review.selection, { workingTree: true }) ||
         stackDefinitionFingerprint(captured.definition) !== project.definitionSha256 ||
         !isDeepStrictEqual(stack.apps.map(app => app.name).sort(), captured.entries.map(entry => entry.name).sort()) ||

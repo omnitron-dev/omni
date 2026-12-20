@@ -755,6 +755,13 @@ install that operator. Qualify the installed command in an isolated systemd
 environment for the actual three artifacts before scheduling an interruption.
 The command is for cold maintenance. It interrupts all included applications.
 
+The ordinary cold-start protocol cannot move a frozen installation whose
+launch paths depend on the execution owner's package. Preparation refuses
+such a batch before restart admission, including stacks with imported
+releases. Changing those paths requires retained launch configuration and
+a separate, qualified return to the selected backend. Successful project
+rehearsals alone do not qualify this case.
+
 Use the Xec host readiness workflow for a completed backend handoff and one
 staged successor on the same host. Save and independently recheck its schema 3
 plan, including the stack evidence for all three releases. Keep the original

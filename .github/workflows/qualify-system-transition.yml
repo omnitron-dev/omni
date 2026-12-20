@@ -1,0 +1,99 @@
+name: Qualify an isolated system service transition
+run-name: System transition · ${{ inputs.operator }} · ${{ inputs.qualification }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operator:
+        description: Reviewed full Git commit of the separate system operator
+        required: true
+        type: string
+      qualification:
+        description: Unique UUID for this rehearsal
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  systemd:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      OPERATOR: ${{ inputs.operator }}
+      QUALIFICATION: ${{ inputs.qualification }}
+      TARGET_NODE: '24.10.0'
+      TZ: UTC
+      TURBO_TELEMETRY_DISABLED: '1'
+      TURBO_FORCE: 'true'
+      TURBO_CONCURRENCY: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the operator and three retained releases to main
+        run: |
+          set -euo pipefail
+          [[ "$OPERATOR" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$QUALIFICATION" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(ps -o comm= -p 1)" = systemd
+          test "$(id -u)" -ne 0
+          test "$(sudo -n id -u)" = 0
+          git merge-base --is-ancestor "$OPERATOR" HEAD
+          git cat-file -e "$OPERATOR:apps/omnitron/src/commands/systemd-pair-transition.ts"
+          git cat-file -e HEAD:apps/omnitron/test/runtime/system-transition.ts
+          for key in A B C; do
+            case "$key" in A) index=0 ;; B) index=1 ;; C) index=2 ;; esac
+            rev="$(jq -er ".[$index].commit" .xec/host-update/system-transition-builds.json)"
+            [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+            git merge-base --is-ancestor "$rev" "$OPERATOR"
+            echo "$key=$RUNNER_TEMP/omnitron-handoff-$rev" >> "$GITHUB_ENV"
+          done
+          echo "OPERATOR_ROOT=$RUNNER_TEMP/omnitron-handoff-$OPERATOR" >> "$GITHUB_ENV"
+          git worktree add --detach "$RUNNER_TEMP/operator-source" "$OPERATOR"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.TARGET_NODE }}
+          package-manager-cache: false
+      - name: Install frozen harness and operator dependencies
+        env:
+          OMNITRON_REGISTRY_READ_PASSWORD: ${{ secrets.OMNITRON_REGISTRY_READ_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node .github/registry.js
+          cd "$RUNNER_TEMP/operator-source"
+          node "$GITHUB_WORKSPACE/.github/registry.js"
+      - name: Check input bindings and failure cases
+        run: node --test .xec/host-update/system-transition.test.mjs
+      - name: Build the operator from the exact independent revision
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/operator-source"
+          test "$(git rev-parse HEAD)" = "$OPERATOR"
+          test "$(node -p 'process.versions.node')" = "$TARGET_NODE"
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          pnpm run build
+          node apps/omnitron/scripts/freeze-backend.mjs apps/omnitron "$OPERATOR_ROOT"
+          jq -e --arg rev "$OPERATOR" '.commit == $rev and .dirty == false' "$OPERATOR_ROOT/packages/0/dist/BUILD.json"
+      - name: Restore and verify all three exact native builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pnpm exec xec run .xec/qualify-system-transition.mjs restore
+      - name: Exercise the installed operator and return to the mixed service pair
+        run: |
+          pnpm exec xec run apps/omnitron/test/runtime/system-transition.ts \
+            "$A" "$B" "$C" "$OPERATOR_ROOT" "$RUNNER_TEMP/system-transition.json"
+      - name: Recheck native trees and the transition result
+        run: pnpm exec xec run .xec/qualify-system-transition.mjs verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: system-transition-${{ inputs.qualification }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/system-transition-proof.json
+          if-no-files-found: error
+          retention-days: 14

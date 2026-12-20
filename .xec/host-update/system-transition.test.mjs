@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { checkRoundTrip, restoreBuild, reviewInputs } from './system-transition.js';
+
+const builds = JSON.parse(await fs.readFile(new URL('./system-transition-builds.json', import.meta.url), 'utf8'));
+const operator = '1'.repeat(40);
+
+test('qualify the exact mixed chain with an independent operator', () => {
+  reviewInputs(builds, operator, '24.10.0');
+  assert.throws(() => reviewInputs(builds, builds[2].commit, '24.10.0'), /separate operator/);
+  for (const change of [{ previous: builds[0].previous }, { arch: 'arm64' }, { platform: 'darwin' },
+    { runtime: builds[0].runtime }, { runId: builds[0].runId }, { archive: builds[2].archive },
+    { attempt: 0 }, { node: 'v22.23.4' }, { bytes: -1 }]) {
+    const mismatched = [builds[0], { ...builds[1], ...change }, builds[2]];
+    assert.throws(() => reviewInputs(mismatched, operator, '24.10.0'), /consecutive/);
+  }
+});
+
+test('the reviewed job attempt and all receipt fields are bound before extraction', async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'system-rehearsal-'));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const operatorRoot = path.join(temp, 'reader');
+  const [pin] = builds;
+  let attempt = pin.attempt, receipt = pin, downloaded = 0, extracted = 0;
+  const provider = {
+    async native(context, saved) {
+      assert.equal(context.observeOnly, true);
+      assert.equal(context.receiver.digest, pin.runtime);
+      assert.deepEqual(saved, { runId: pin.runId, workflowCommit: pin.commit });
+      return { id: pin.runId, commit: pin.commit, workflowCommit: pin.commit, attempt };
+    },
+    async downloadNative(_context, _evidence, dir) {
+      downloaded++;
+      await fs.writeFile(path.join(dir, 'NATIVE.json'), JSON.stringify(receipt));
+    },
+  };
+  const run = () => restoreBuild(pin, operator, operatorRoot, temp, provider, async options => {
+    assert.equal(options.localRuntime, operatorRoot);
+    assert.equal(options.readerCommit, operator);
+    await fs.mkdir(options.directory);
+    await options.download(options.directory);
+    extracted++;
+    const runtime = path.join(options.directory, 'runtime');
+    await fs.mkdir(runtime);
+    return runtime;
+  });
+  attempt++;
+  await assert.rejects(run(), /attempt changed/);
+  assert.equal(downloaded, 0);
+  attempt--;
+  receipt = { ...pin, archive: builds[1].archive };
+  await assert.rejects(run(), /NATIVE.json differs/);
+  assert.equal(extracted, 0);
+  receipt = pin;
+  await run();
+  assert.equal(extracted, 1);
+  const root = path.join(temp, 'omnitron-handoff-' + pin.commit);
+  assert.equal((await fs.stat(root)).isDirectory(), true);
+  assert.deepEqual(JSON.parse(await fs.readFile(root + '.json', 'utf8')), pin);
+});
+
+test('a partial, failed or substituted rehearsal cannot produce a round-trip proof', () => {
+  const hash = '2'.repeat(64);
+  const valid = { schema: 1, owner: builds[0].runtime, backend: builds[1].runtime, target: builds[2].runtime,
+    operator: hash, applied: true, restored: true };
+  checkRoundTrip(valid, builds, hash);
+  for (const change of [{ schema: 2 }, { applied: false }, { restored: false }, { owner: valid.backend },
+    { backend: valid.owner }, { target: valid.operator }, { operator: valid.target }])
+    assert.throws(() => checkRoundTrip({ ...valid, ...change }, builds, hash), /verified system transition/);
+});

@@ -3,13 +3,19 @@ import type { ArtifactInfo } from '../project/artifact-builder.js';
 import { assertResidentApplicationRuntime, type ApplicationRuntime } from '../services/host-upgrade.js';
 import { shellEscape } from '../shared/shell-escape.js';
 import { validOrigin, type ReleaseArtifactOrigin } from './installed-origin.js';
-import type { releaseArtifactOrigins } from './origin.js';
+import type { ReleaseLaunch } from './manifest.js';
+import { assertRequestOnlyLaunch, type releaseArtifactOrigins } from './origin.js';
 import type { readReleaseManifest } from './store.js';
 import { assertReleaseTarget } from './target-runtime.js';
 
-type CheckedArtifact = Pick<ArtifactInfo, 'app' | 'version' | 'size' | 'tarballSha256' | 'release'>;
-type Allocation = { artifact: CheckedArtifact; directory: string };
-type Member = { version: string; origin: ReleaseArtifactOrigin; directory?: string };
+type CheckedArtifact = Pick<ArtifactInfo, 'app' | 'version' | 'size' | 'tarballSha256' | 'release' | 'launch'>;
+type Allocation = { artifact: CheckedArtifact; directory: string; requestOnlyFor?: ReleaseLaunch };
+type Member = {
+  version: string;
+  origin: ReleaseArtifactOrigin;
+  directory?: string;
+  requestOnly?: { launch: ReleaseLaunch; requestOnlyLaunch: ReleaseLaunch };
+};
 type Request = { project?: string; members: Member[] };
 type Readers = { readReleaseManifest: typeof readReleaseManifest; releaseArtifactOrigins: typeof releaseArtifactOrigins; maxManifestBytes: number };
 type Stats = import('node:fs').BigIntStats;
@@ -81,15 +87,31 @@ async function inspectArchives(request: Request, store: string, destinations: st
   const manifest = readers.readReleaseManifest(first.releaseId, store);
   if (!manifest || !isDeepStrictEqual(manifest, JSON.parse(raw.toString('utf8'))) || !sameFile(manifestStat, await physicalFile(manifestFile)))
     throw Error('Canonical release metadata changed or was refused');
-  const origins = new Map(readers.releaseArtifactOrigins(manifest, first.manifestSha256).map(entry => [entry.app, entry.origin]));
+  const origins = new Map(readers.releaseArtifactOrigins(manifest, first.manifestSha256).map(entry => [entry.app, entry]));
   const seen = new Set<string>(), files: Archive[] = [], candidates: Candidate[] = [];
   const verifyManifest = async () => {
     if (!sameFile(manifestStat, await physicalFile(manifestFile))) throw Error('Canonical release manifest changed');
   };
-  for (const { version, origin, directory: target } of request.members) {
+  for (const { version, origin, directory: target, requestOnly } of request.members) {
     const app = origin.app;
-    if (!segment(app) || !segment(version, true) || seen.has(app) || !isDeepStrictEqual(origin, origins.get(app)) ||
-        manifest.artifacts.find(a => a.app === app)?.version !== version)
+    const mapped = origins.get(app);
+    const artifact = manifest.artifacts.find(a => a.app === app);
+    let expected = mapped?.origin;
+    if (requestOnly !== undefined) {
+      // The installed reader authenticates the ordinary origin. A second installation
+      // may change only the entry declared on this exact, locally produced archive.
+      const launch = artifact?.launch, requestOnlyLaunch = artifact?.requestOnlyLaunch;
+      if (!stage || !expected?.runtimeOrigin || mapped?.chain.length !== 0 || !artifact || artifact.origin !== undefined ||
+          !launch || !requestOnlyLaunch || !isDeepStrictEqual(requestOnly, { launch, requestOnlyLaunch }) ||
+          launch.mode !== 'bootstrap' || requestOnlyLaunch.mode !== 'bootstrap' ||
+          requestOnlyLaunch.file === launch.file || requestOnlyLaunch.closureSha256 !== launch.closureSha256 ||
+          (artifact.closureSha256 !== undefined && artifact.closureSha256 !== launch.closureSha256))
+        throw Error('Unverified request-only archive origin');
+      expected = { ...expected, runtimeOrigin: { ...expected.runtimeOrigin,
+        entry: { relativeFile: requestOnlyLaunch.file, mode: requestOnlyLaunch.mode } } };
+    }
+    if (!segment(app) || !segment(version, true) || seen.has(app) || !isDeepStrictEqual(origin, expected) ||
+        artifact?.version !== version)
       throw Error('Requested archive differs from the admitted consumer and producer origin');
     seen.add(app);
     const name = app + '-' + version + '.tar.gz', source = paths.join(archiveDir, name);
@@ -197,11 +219,19 @@ export function receiveCanonicalArchives(request: Request, store: string, destin
   return inspectArchives(request, store, destinations, readers, stageArchives);
 }
 
-function archiveMember(artifact: CheckedArtifact, directory?: string): Member {
+function archiveMember(artifact: CheckedArtifact, directory?: string, requestOnlyFor?: ReleaseLaunch): Member {
   const origin = artifact.release;
   if (!validOrigin(origin) || !origin.runtimeOrigin || origin.app !== artifact.app || origin.artifactBytes !== artifact.size ||
       origin.artifactSha256 !== artifact.tarballSha256) throw Error('Canonical archive transport requires the checked application origin');
-  return { version: artifact.version, origin, ...(directory !== undefined && { directory }) };
+  const member: Member = { version: artifact.version, origin, ...(directory !== undefined && { directory }) };
+  if (requestOnlyFor !== undefined) {
+    const requestOnlyLaunch = artifact.launch;
+    if (!requestOnlyLaunch || origin.runtimeOrigin.entry.relativeFile !== requestOnlyLaunch.file ||
+        origin.runtimeOrigin.entry.mode !== requestOnlyLaunch.mode) throw Error('Missing checked request-only archive entry');
+    member.requestOnly = { launch: requestOnlyFor, requestOnlyLaunch };
+    assertRequestOnlyLaunch({ app: artifact.app, ...member.requestOnly });
+  }
+  return member;
 }
 
 function command(request: Request, owner: ApplicationRuntime, controlPackage: string): string {
@@ -230,5 +260,6 @@ export function checkCanonicalArchivesCommand(artifacts: readonly CheckedArtifac
 
 /** Copy into already reserved application directories. The ordinary installer seals them afterwards. */
 export function stageCanonicalArchivesCommand(project: string, allocations: readonly Allocation[], owner: ApplicationRuntime, controlPackage: string): string {
-  return command({ project, members: allocations.map(({ artifact, directory }) => archiveMember(artifact, directory)) }, owner, controlPackage);
+  return command({ project, members: allocations.map(({ artifact, directory, requestOnlyFor }) =>
+    archiveMember(artifact, directory, requestOnlyFor)) }, owner, controlPackage);
 }

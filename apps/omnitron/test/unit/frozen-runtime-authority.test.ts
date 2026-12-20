@@ -48,7 +48,7 @@ describe('verified application execution authority', () => {
   function dualBootstrap(file: string) {
     const entry = { mode: 'bootstrap' as const, relativeFile: file };
     return { ...artifact, launch: { ...launch, mode: entry.mode, file }, release: {
-      ...release, runtimeOrigin: { ...release.runtimeOrigin, entry },
+      ...release, runtimeOrigin: { ...release.runtimeOrigin, producerApp: artifact.app, entry },
     } };
   }
   it('prepares two independently sealed entries without a second transfer or launch', async () => {
@@ -69,6 +69,48 @@ describe('verified application execution authority', () => {
     expect(service.scpTransfer).not.toHaveBeenCalled();
     install.mockResolvedValue({ status: 'success', directory: 'alias', migrationNode: runtime.executable });
     await expect(service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn())).rejects.toThrow(/separate/);
+  });
+  it('stages and seals each bootstrap with its own origin and sends the launch pair only for the listener', async () => {
+    const service = splitAccountFixture(true);
+    const app = dualBootstrap('dist/bootstrap.js');
+    const listener = dualBootstrap('dist/request-only.js');
+    const staged: unknown[] = [];
+    service.sshExecData.mockImplementation(async (_target: object, command: string) => {
+      const { request } = JSON.parse(/ '(\{[^']+\})'$/.exec(command)![1]!);
+      staged.push(request);
+      const file = request.members[0].directory + '/worker-1.0.0.tar.gz';
+      return JSON.stringify({ state: 'staged', files: [{ app: app.app, file, bytes: app.size, sha256: app.tarballSha256 }] });
+    });
+    const [sealed] = await service.preparePublishedApplications(recipient, bundle, scope,
+      [{ artifact: app, requestOnly: listener, nodeOptions: '' }], vi.fn());
+    expect(sealed.requestDirectory).not.toBe(sealed.directory);
+    const directory = artifactDirOnNode(scope.project, app.app, sealed.directory);
+    const requestDirectory = artifactDirOnNode(scope.project, app.app, sealed.requestDirectory);
+    expect(staged).toStrictEqual([
+      { project: scope.project, members: [{ version: app.version, origin: app.release, directory }] },
+      { project: scope.project, members: [{ version: listener.version, origin: listener.release, directory: requestDirectory,
+        requestOnly: { launch: app.launch, requestOnlyLaunch: listener.launch } }] },
+    ]);
+    const commands: string[] = service.sshExec.mock.calls.map(([, command]: [unknown, string]) => command);
+    const installs = commands.filter(command => command.includes('await writeInstalledReleaseReceipt('));
+    expect(installs).toHaveLength(2);
+    for (const [index, current] of [app, listener].entries()) {
+      expect(installs[index]).toContain('const root=' + JSON.stringify(index === 0 ? directory : requestDirectory));
+      expect(installs[index]).toContain('origin=' + JSON.stringify(current.release));
+      expect(installs[index]).toContain('verifyFrozenApplication(root,' + JSON.stringify(current.launch));
+    }
+    for (const effect of [service.scpTransfer, service.migrateNodeApps, service.registerNodeApps, service.signalRemoteDaemon,
+      service.verifyHealth, service.recordRunningArtifact, service.openGatewayPath]) expect(effect).not.toHaveBeenCalled();
+  });
+  it('denies a listener on imported bytes even when both entries have the same producer', async () => {
+    const service = splitAccountFixture(true);
+    const imported = (file: string) => {
+      const input = dualBootstrap(file);
+      return { ...input, release: { ...input.release, releaseId: 'import', manifestSha256: '1'.repeat(64) } };
+    };
+    const input = [{ artifact: imported('dist/bootstrap.js'), requestOnly: imported('dist/listener.js'), nodeOptions: '' }];
+    await expect(service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn())).rejects.toThrow(/same sealed artifact/);
+    expect(service.underLease).not.toHaveBeenCalled();
   });
   it('refuses an alternate origin, payload, closure or ordinary bootstrap before acquiring the lease', async () => {
     const service = splitAccountFixture(true);

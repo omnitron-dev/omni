@@ -19,6 +19,8 @@ import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { redactDiagnosticText } from '@omnitron-dev/titan/diagnostics';
 import { assertFrozenLaunch, installFrozenApplicationCommand } from '../release/frozen-installation.js';
 import { checkCanonicalArchivesCommand, stageCanonicalArchivesCommand } from '../release/canonical-archive.js';
+import type { ReleaseLaunch } from '../release/manifest.js';
+import { assertRequestOnlyLaunch } from '../release/origin.js';
 import { releaseOptionsForEnv } from '../release/target-runtime.js';
 import { installedReleaseCheckCommand, validOrigin } from '../release/runtime-provenance.js';
 import type { StaticAssetPublication, StaticAssetReceipt } from '../shared/dto/static-assets.js';
@@ -74,6 +76,7 @@ import { activateManagedTarget, managedApplicationCommand, managedHostCommand, o
 /** A node that could not be asked at all — the SSH call itself failed. */
 const UNREADABLE = -3;
 const serviceAccount = Symbol('verified deployment account');
+const requestOnlyFor = Symbol('paired application bootstrap');
 import { withNodeLeases, type LeaseCandidate, type LeaseRunner } from './node-deploy-lease.js';
 import { hostOperationBarrierCommand, type HostOperationAllowance } from './host-operation-barrier.js';
 import { migrationOutput } from './migration-output.js';
@@ -444,6 +447,7 @@ export class RemoteDeployer {
       force?: boolean;
       /** Effective settings from the same app definition used for registration. */
       launchEnv?: Readonly<Record<string, unknown>>;
+      [requestOnlyFor]?: ReleaseLaunch;
     },
   ): Promise<DeployResult> {
     const startTime = Date.now();
@@ -543,7 +547,10 @@ export class RemoteDeployer {
       const remoteFile = `${remotePath}/${artifact.app}-${artifact.version}.tar.gz`;
       if (target[serviceAccount] && inspected?.applicationRuntime) {
         this.emitProgress(nodeKey, artifact.app, 'transferring', 20, "Installing from the node's verified release store");
-        const command = stageCanonicalArchivesCommand(project, [{ artifact, directory: remotePath }], inspected.applicationRuntime, inspected.root);
+        const primary = options?.[requestOnlyFor];
+        const command = stageCanonicalArchivesCommand(project, [{
+          artifact, directory: remotePath, ...(primary && { requestOnlyFor: primary }),
+        }], inspected.applicationRuntime, inspected.root);
         const receipt = JSON.parse(await this.sshExecData(target, command, 240_000));
         const file = receipt.files?.[0];
         if (receipt.state !== 'staged' || receipt.files?.length !== 1 || file?.app !== artifact.app || file.file !== remoteFile ||
@@ -795,11 +802,14 @@ export class RemoteDeployer {
         if (!requestOnly || !requestOnly.release?.runtimeOrigin) throw Error('Incomplete request-only installation group');
         assertFrozenLaunch(requestOnly.launch, requestOnly.release);
         const { launch, release: origin, ...archive } = requestOnly;
-        if (launch.mode !== 'bootstrap' || artifact.launch.mode !== 'bootstrap' || launch.file === artifact.launch.file ||
+        if (origin.releaseId !== consumer.releaseId || origin.manifestSha256 !== consumer.manifestSha256 ||
+            origin.runtimeOrigin?.producerApp !== artifact.app ||
+            launch.mode !== 'bootstrap' || artifact.launch.mode !== 'bootstrap' || launch.file === artifact.launch.file ||
             launch.closureSha256 !== artifact.launch.closureSha256 ||
             !isDeepStrictEqual(artifact, { ...archive, launch: artifact.launch, release: { ...origin,
               runtimeOrigin: { ...origin.runtimeOrigin, entry: artifact.release?.runtimeOrigin?.entry } } }))
           throw Error('A request-only installation requires a distinct bootstrap from the same sealed artifact');
+        assertRequestOnlyLaunch({ ...artifact, requestOnlyLaunch: launch });
       }
       releaseOptionsForEnv({ NODE_OPTIONS: nodeOptions });
     }
@@ -809,10 +819,11 @@ export class RemoteDeployer {
       assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
       // A machine has one exclusive remote execution fence. Do not queue a
       // second writer behind an extraction that can outlive the guard wait.
-      const install = async (artifact: ArtifactInfo, nodeOptions: string) => {
+      const install = async (artifact: ArtifactInfo, nodeOptions: string, primary?: ReleaseLaunch) => {
         checkRegistration();
         const result = await this.deployToNode(target, artifact, scope.project, {
           startAfterInstall: false, launchEnv: { NODE_OPTIONS: nodeOptions },
+          ...(primary && { [requestOnlyFor]: primary }),
         });
         if (result.status !== 'success' || !result.directory || result.migrationNode !== owner.executable)
           throw Error('Passive installation failed for ' + artifact.app + ': ' + (result.error ?? 'missing installation proof'));
@@ -820,7 +831,7 @@ export class RemoteDeployer {
       };
       for (const { artifact, nodeOptions, requestOnly } of applications) {
         const directory = await install(artifact, nodeOptions);
-        const requestDirectory = requestOnly && await install(requestOnly, nodeOptions);
+        const requestDirectory = requestOnly && await install(requestOnly, nodeOptions, artifact.launch);
         if (requestDirectory === directory) throw Error('A passive bootstrap requires a separate installation');
         installed.push({ app: artifact.app, directory, ...(requestDirectory && { requestDirectory }) });
       }

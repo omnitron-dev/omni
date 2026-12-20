@@ -667,6 +667,13 @@ administrator holds the machine deployment lease under `/opt/omnitron/locks`
 and opens the declared route from the gateway. Application directories under
 `/opt/omnitron/projects` and `/opt/omnitron/artifacts` belong to the service.
 
+When a directly built application declares a request-only bootstrap, passive
+preparation installs the same archive in two private directories. The receiver
+checks both launch declarations against the pinned manifest and requires the
+same closure digest. Only the compiled entry may differ in the second origin.
+An imported application cannot inherit a producer's listener privileges.
+Preparation leaves both installations stopped and grants no worker authority.
+
 Automatic guardian replacement currently supports a Linux system instance only
 when its private state and running guardian belong to root. The coordinator
 checks the real and effective operator UID, the guardian's four kernel UID and

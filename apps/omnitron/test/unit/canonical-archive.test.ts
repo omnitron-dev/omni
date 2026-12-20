@@ -9,7 +9,7 @@ import { create } from 'tar';
 import { checkCanonicalArchivesCommand, receiveCanonicalArchives, stageCanonicalArchivesCommand } from '../../src/release/canonical-archive.js';
 import { loadRelease } from '../../src/release/load.js';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
-import { MAX_RELEASE_MANIFEST_BYTES, releaseArtifactOrigins } from '../../src/release/origin.js';
+import { MAX_RELEASE_MANIFEST_BYTES, releaseArtifactOrigins, requestOnlyArtifactOrigins } from '../../src/release/origin.js';
 import { readReleaseManifest } from '../../src/release/store.js';
 import type { ApplicationRuntime } from '../../src/services/host-upgrade.js';
 
@@ -71,6 +71,40 @@ it('stages a native-admitted consumer archive under its alias and leaves both ca
     expect(await fs.readFile(archive(archiveDir, app))).toEqual(raw);
   }
   await expect(stage()).rejects.toThrow('must be fresh');
+});
+
+it('resolves a direct listener only for its declared pair and stages the same archive in a separate directory', async () => {
+  const launch = { mode: 'bootstrap' as const, file: 'dist/main.js', closureSha256: 'c'.repeat(64) };
+  const requestOnlyLaunch = { ...launch, file: 'dist/listener.js' };
+  const pair = { launch, requestOnlyLaunch };
+  manifest = { ...manifest, artifacts: manifest.artifacts.map(a => a.app === 'direct' ? { ...a, ...pair } : a) };
+  const json = JSON.stringify(manifest);
+  await fs.writeFile(path.join(store, manifest.id, 'manifest.json'), json);
+  const [alias, direct] = releaseArtifactOrigins(manifest, hash(json));
+  const [passive] = requestOnlyArtifactOrigins(manifest, hash(json));
+  const directory = path.join(destinations, project, 'direct', 'listener');
+  await fs.mkdir(directory, { mode: 0o700 });
+  const member = { version, origin: passive!.origin, directory, requestOnly: pair };
+  const install = (item: Member) => receiveCanonicalArchives({ project, members: [item] }, store, destinations, readers);
+  await install({ version, origin: direct!.origin, directory: target('direct') });
+  await expect(install({ version, origin: passive!.origin, directory })).rejects.toThrow(/origin/);
+  await expect(receiveCanonicalArchives({ members: [{ version, origin: passive!.origin, requestOnly: pair }] }, store, destinations, readers))
+    .rejects.toThrow();
+  for (const bad of [
+    { ...member, version: '2' }, { ...member, origin: direct!.origin },
+    { ...member, origin: { ...passive!.origin, artifactSha256: 'e'.repeat(64) } },
+    { ...member, origin: alias!.origin, directory: target('alias') },
+    { ...member, requestOnly: { ...pair, launch: { ...launch, file: 'dist/other.js' } } },
+    { ...member, requestOnly: { ...pair, requestOnlyLaunch: { ...requestOnlyLaunch, closureSha256: 'd'.repeat(64) } } },
+    { ...member, requestOnly: { ...pair, requestOnlyLaunch: { ...requestOnlyLaunch, mode: 'script' as const } } },
+    { ...member, requestOnly: { ...pair, requestOnlyLaunch: { ...requestOnlyLaunch, file: 'dist/other.js' } } },
+  ]) await expect(install(bad)).rejects.toThrow(/origin|request-only/);
+  expect(await fs.readdir(directory)).toEqual([]);
+  expect(await fs.readdir(target('alias'))).toEqual([]);
+  expect((await install(member)).state).toBe('staged');
+  const copies = [archiveDir, target('direct'), directory].map(dir => archive(dir, 'direct'));
+  for (const file of copies) expect(await fs.readFile(file)).toEqual(raw);
+  expect(new Set((await Promise.all(copies.map(file => fs.stat(file)))).map(s => s.ino)).size).toBe(3);
 });
 
 it('separates inexpensive availability from verification of the selected bytes and cleans earlier staged files on refusal', async () => {

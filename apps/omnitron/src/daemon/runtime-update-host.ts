@@ -7,7 +7,7 @@ import { inspectRuntimeArtifact, verifyRuntimeArtifact } from '../shared/runtime
 import { readBuildStamp } from '../shared/build-stamp.js';
 import { reviewedRuntimeConsole } from '../shared/dto/runtime-update.js';
 import { consoleConfigIdentity, ReviewedConsoleAllocation } from '../webapp/console-allocation.js';
-import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
+import { BACKEND_ACTIVITY_COUNTERS, type BackendRuntimeStatus } from '../shared/dto/backend.js';
 import { assertReviewableBackendActivity, retainReviewedBackups } from '../shared/backup-admission.js';
 import { LAUNCHD_LABEL, OWNER_LAUNCHD_LABEL } from '../commands/service-units.js';
 import { localStackInventory } from '../project/local-stack-inventory.js';
@@ -155,6 +155,67 @@ export function assertLocalIdle(status: RuntimeUpdateStatusObservation) {
   if (execution.recovery?.status === 'pending')
     throw new RuntimeObservationPending('controller', execution.recovery.reason || 'Waiting for the current recovery certificate', status.pid);
   if (execution.recovery?.status !== 'ready') throw new RuntimeObservationUnconfirmed(execution.recovery?.reason || 'The current recovery certificate is unavailable');
+}
+
+type RestartProbeStatus = Pick<Awaited<ReturnType<BackendControlService['status']>>,
+  'pid' | 'instanceHome' | 'retired' | 'ticketId' | 'runtimeRestartProtocol' | 'runtimeRestartAdmissionProtocol'> &
+  { runtime: BackendRuntimeStatus };
+
+/** Only the two read-only ownership RPCs may be retried. The caller dispatches
+ * admission outside this deadline, once, after the observation has settled. */
+export function observeRestartProbe<T>(plan: RuntimeUpdatePlan, read: () => Promise<RestartProbeStatus>,
+  probe: () => Promise<T>, allowBackups: boolean, progress: (message: string) => void,
+  budget = LOCAL_PROBE_TIMEOUT_MS, interval = 500): Promise<T> {
+  const before = plan.before;
+  return observeRuntimeUntil(async observation => {
+    const status = await read().catch(error => {
+      throw new RuntimeObservationUnconfirmed('Cannot observe the reviewed controller', error);
+    });
+    observation.remaining();
+    const execution = status.runtime;
+    if (status.pid !== before.backendPid || status.instanceHome !== plan.instance ||
+        status.retired !== false || status.ticketId !== null || status.runtimeRestartProtocol !== 1 ||
+        status.runtimeRestartAdmissionProtocol !== 1 || execution?.mode !== 'resident' ||
+        execution.phase !== 'active' || execution.connection?.status !== 'connected' ||
+        execution.owner?.id !== before.ownerId || execution.owner.pid !== before.ownerPid ||
+        execution.supervision?.type !== 'independent' || execution.supervision.guardianPid !== before.guardianPid ||
+        !Number.isSafeInteger(execution.epoch) || before.processInventory && execution.epoch !== before.processInventory.epoch)
+      throw new RuntimeObservationConflict('Control or execution ownership changed before local restart');
+    assertReviewableBackendActivity(execution.blockers, BACKEND_ACTIVITY_COUNTERS);
+    const backups = execution.blockers.backupOperations!;
+    if (backups > 0 && !allowBackups) throw new RuntimeObservationConflict('Unexpected backup activity before restart');
+    if (execution.recovery?.status === 'pending' && !backups)
+      throw new RuntimeObservationPending('controller', 'Waiting for the reviewed ownership certificate', status.pid);
+    if (execution.recovery?.status !== 'ready' && !(backups > 0 && execution.recovery?.status === 'pending'))
+      throw new RuntimeObservationUnconfirmed('The reviewed ownership certificate is unavailable');
+    try {
+      return await probe();
+    } catch (error) {
+      // The private RPC preserves the error code and details across processes,
+      // but the remote class prototype and error message are not evidence.
+      const remote = error as { code?: unknown; details?: { stage?: unknown; pid?: unknown } } | undefined;
+      if (error instanceof Error && remote?.code === 'RUNTIME_OBSERVATION_PENDING' && remote.details?.stage === 'controller' &&
+          remote.details.pid === status.pid)
+        throw new RuntimeObservationPending('controller', 'Waiting for the reviewed ownership snapshot', status.pid);
+      if (error instanceof RuntimeObservationPending)
+        throw new RuntimeObservationUnconfirmed('Unexpected ownership observation', error);
+      throw error;
+    }
+  }, budget, 'Restart ownership did not settle', interval, progress);
+}
+
+/** A pending reply inside prepare can follow backup cancellation. Even a
+ * subsequently healthy controller cannot confirm that admission succeeded. */
+export async function admitRestartOnce(plan: RuntimeUpdatePlan, planDigest: string,
+  configuration: RuntimeRestartConfiguration, service: Pick<BackendControlService, 'runtimeRestartPrepare'> &
+    { status(): Promise<RestartProbeStatus> }, progress: (message: string) => void) {
+  if (runtimeUpdatePlanDigest(plan) !== planDigest || configuration.ownerId !== plan.before.ownerId)
+    throw new RuntimeObservationConflict('The admission request differs from the reviewed restart');
+  const request = await observeRestartProbe(plan, () => service.status(), async () => ({
+    planDigest, stacks: plan.stacks.map(stack => stack.runtimeScope),
+    configurationSha256: restartConfigurationDigest(configuration), backups: plan.backupOperations,
+  }), plan.backupOperations.length > 0, progress);
+  return service.runtimeRestartPrepare(request);
 }
 
 /** A ready ownership checkpoint permits inspection/recovery, not acceptance of
@@ -438,10 +499,14 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       return await body(control.service, status);
     } finally { await control.close(); }
   };
-  const retainedConfiguration = async (stacks: RuntimeUpdateStack[]): Promise<RuntimeRestartConfiguration> =>
-    runtimeControl(service => service.runtimeRestart({ stacks: stacks.map(stack => stack.runtimeScope) }));
-  const retainedReview = async (stacks: RuntimeUpdateStack[]): Promise<RuntimeRestartReview> =>
-    runtimeControl(service => service.runtimeRestartReview({ stacks: stacks.map(stack => stack.runtimeScope) }));
+  const retainedConfiguration = async (plan: RuntimeUpdatePlan): Promise<RuntimeRestartConfiguration> =>
+    runtimeControl(service => observeRestartProbe(plan, () => service.status(),
+      () => service.runtimeRestart({ stacks: plan.stacks.map(stack => stack.runtimeScope) }), false, progress), plan.before.backendPid);
+  const retainedReview = async (stacks: RuntimeUpdateStack[], plan?: RuntimeUpdatePlan): Promise<RuntimeRestartReview> =>
+    runtimeControl(service => {
+      const review = () => service.runtimeRestartReview({ stacks: stacks.map(stack => stack.runtimeScope) });
+      return plan ? observeRestartProbe(plan, () => service.status(), review, plan.backupOperations.length > 0, progress) : review();
+    }, plan?.before.backendPid);
   // The immutable old approval is held by the serving monitor, not by the
   // current Docker inspection. Fetch both through the incumbent's existing
   // private protocols, retaining only public digests and IDs in the plan.
@@ -758,13 +823,12 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       const web = await consoleState(undefined, Boolean(plan.consolePublication));
       if (web.artifact !== plan.before.console || web.commit !== plan.before.consoleCommit || !isDeepStrictEqual(web.publication, plan.consolePublication))
         throw Error('Console changed before runtime admission');
-      const reviewed = await retainedReview(plan.stacks);
+      const reviewed = await retainedReview(plan.stacks, plan);
       if (!await sameRetainedIntent(plan, reviewed.configuration)) throw Error('Retained next-start intent changed before backup admission');
       await recheckRenewals(plan, reviewed.configuration);
       await backupReview(reviewed.backups, plan.backupOperations);
-      const configuration = await runtimeControl(service => service.runtimeRestartPrepare({ planDigest,
-        stacks: plan.stacks.map(stack => stack.runtimeScope), configurationSha256: restartConfigurationDigest(reviewed.configuration),
-        backups: plan.backupOperations }), plan.before.backendPid);
+      const configuration = await runtimeControl(service =>
+        admitRestartOnce(plan, planDigest, reviewed.configuration, service, progress), plan.before.backendPid);
       if (!await sameRetainedIntent(plan, configuration))
         throw Error('Retained next-start intent changed during backup admission');
     },
@@ -797,7 +861,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
             throw Error('The incumbent Console changed before shutdown');
         }
         if (plan.configuration) {
-          const configuration = await retainedConfiguration(plan.stacks);
+          const configuration = await retainedConfiguration(plan);
           if (!await sameRetainedIntent(plan, configuration))
             throw Error('Retained next-start intent changed before shutdown');
           await recheckRenewals(plan, configuration);

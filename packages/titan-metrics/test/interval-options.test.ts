@@ -81,6 +81,38 @@ describe('MetricsService interval options', () => {
     await service.stop();
   });
 
+  it('backs off during index vacuum and keeps the prior error until a real page succeeds', async () => {
+    vi.useFakeTimers();
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>()
+      .mockRejectedValueOnce(new Error('retention failed'))
+      .mockResolvedValue({ removed: 0, batches: 0, more: true, deferred: 'index-vacuum' });
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false } },
+      { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup });
+    service.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(cleanup).toHaveBeenCalledTimes(2);
+    expect(service.getStorageStatus()).toMatchObject({
+      cleanupError: expect.stringContaining('retention failed'),
+      lastCleanup: { removed: 0, batches: 0, more: true, deferred: 'index-vacuum' },
+    });
+    for (const delay of [30_000, 60_000, 120_000, 240_000, 300_000]) {
+      const calls = cleanup.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(cleanup).toHaveBeenCalledTimes(calls);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(cleanup).toHaveBeenCalledTimes(calls + 1);
+    }
+    cleanup.mockResolvedValue({ removed: 1, batches: 1, more: true });
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(service.getStorageStatus().cleanupError).toBeNull();
+    expect(service.getStorageStatus().lastCleanup?.deferred).toBeUndefined();
+    const before = cleanup.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(cleanup).toHaveBeenCalledTimes(before + 1);
+    await service.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('starts PostgreSQL maintenance early and retries errors and backlog until drained', async () => {
     vi.useFakeTimers();
     const cleanup = vi.fn<IMetricsStorage['cleanup']>()

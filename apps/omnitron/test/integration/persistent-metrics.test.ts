@@ -162,6 +162,25 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     expect(await count('sync_ingested')).toBe(400);
   });
 
+  it('times out a blocked receipt claim before payload insertion and replays the same identities once', async () => {
+    const service = master(false);
+    service.setMetricsStorage(new PostgresMetricsStorage(own.db, { statementTimeoutMs: 300 }));
+    const pending = batch(12, 4);
+    await own.db.transaction().execute(async lock => {
+      await sql`LOCK TABLE sync_ingested IN SHARE MODE`.execute(lock);
+      const result = await service.receiveBatch(pending);
+      expect(result.cancelled).toBe(true);
+      expect(result.failedIds).toEqual(pending.entries.map(entry => entry.id));
+      expect(result.committedIds).toEqual([]);
+    });
+    expect(await count('metrics_samples')).toBe(0);
+    expect(await count('sync_ingested')).toBe(0);
+    expect((await service.receiveBatch(pending)).committedIds).toHaveLength(4);
+    expect((await service.receiveBatch(pending)).duplicates).toBe(4);
+    expect(await count('sync_ingested')).toBe(4);
+    expect(await count('metrics_samples')).toBe(4);
+  });
+
   it('keeps a cancelled replica page small across successful local flushes', async () => {
     const storage = new PostgresMetricsStorage(own.db, { batchSize: 200, statementTimeoutMs: 800 });
     const service = master(false);
@@ -353,6 +372,41 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
       expect(await storage.cleanup(86_400_000)).toEqual({ removed: 2, batches: 1, more: false });
       expect(await own.db.selectFrom('metrics_samples').select('id').execute()).toEqual([{ id: 'recent' }]);
       expect(pages.map(text => /"timestamp"\s*>=/.test(text))).toEqual([false, true, true, true, false]);
+    } finally { onExpiry = undefined; }
+  });
+
+  it('defers a page during index vacuum and resumes from the last committed boundary', async () => {
+    // Execute the real catalog query. Control only its boolean observation to
+    // reproduce a phase change between two transactions on a small test table.
+    let busy = true;
+    const probes = new WeakSet<object>();
+    const db = own.db.withPlugin({
+      transformQuery({ node: query, queryId }) {
+        if (query.kind === 'RawNode' && query.sqlFragments.join('').includes('pg_catalog.pg_stat_progress_vacuum'))
+          probes.add(queryId);
+        return query;
+      },
+      async transformResult({ result, queryId }) {
+        if (!probes.has(queryId)) return result;
+        expect(result.rows).toEqual([{ busy: expect.any(Boolean) }]);
+        return { ...result, rows: [{ busy }] };
+      },
+    });
+    const storage = new PostgresMetricsStorage(db);
+    await sql`INSERT INTO metrics_samples (id, timestamp, app, name, value, labels, series)
+      SELECT n::text, n, 'api', 'n', 1, '{}', 's' FROM generate_series(1, 1001) n`.execute(own.db);
+    const pages: string[] = [];
+    onExpiry = text => { pages.push(text); busy = true; };
+    try {
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 0, batches: 0, more: true, deferred: 'index-vacuum' });
+      expect(pages).toHaveLength(0);
+      busy = false;
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 1000, batches: 1, more: true, deferred: 'index-vacuum' });
+      expect(await count('metrics_samples')).toBe(1);
+      busy = false;
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 1, batches: 1, more: false });
+      expect(pages.map(text => /"timestamp"\s*>=/.test(text))).toEqual([false, true]);
+      expect(await count('metrics_samples')).toBe(0);
     } finally { onExpiry = undefined; }
   });
 

@@ -104,7 +104,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   private readonly senders = new Map<string, InsertPacing>();
   private readonly maxQueryPoints: number;
   private readonly maxQuerySeries: number;
-  private readonly statementTimeoutMs: number;
+  protected readonly statementTimeoutMs: number;
   private cleanupRows: number;
   private expiryWindow: ExpiryWindow | null = null;
   private writers = 0;
@@ -176,7 +176,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     await this.trackWrite(() => this.db.transaction().execute(trx => this.writePages(trx, prepared, this.local)));
   }
 
-  private async trackWrite(operation: () => Promise<void>): Promise<void> {
+  protected async trackWrite(operation: () => Promise<void>): Promise<void> {
     this.writers++;
     try { await operation(); } finally { this.writers--; }
   }
@@ -401,17 +401,30 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
       try {
         // Keep physical tuple IDs local to one statement. Both edges include
         // ties. Only advance an edge once its DELETE has committed.
-        const page = await this.withStatementTimeout(db => sql<{ n: number; edge: string | null }>`
-          WITH expired AS MATERIALIZED (
-            SELECT ctid FROM metrics_samples WHERE "timestamp" < ${range.cutoff} ${lower} ${upper}
-            ORDER BY "timestamp" ${direction} LIMIT ${limit} FOR UPDATE SKIP LOCKED
-          ), removed AS (
-            DELETE FROM metrics_samples AS sample USING expired
-            WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${range.cutoff}
-            RETURNING sample."timestamp"
-          )
-          SELECT count(*)::int AS n, ${boundary}::text AS edge FROM removed
-        `.execute(db));
+        const page = await this.withStatementTimeout(async db => {
+          // Check on each transaction, including the first page. An index
+          // vacuum can start between two committed pages of a long pass.
+          const maintenance = await sql<{ busy: boolean }>`
+            SELECT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_stat_progress_vacuum
+              WHERE datname = current_database() AND relid = pg_catalog.to_regclass('metrics_samples')
+                AND phase IN ('vacuuming indexes', 'cleaning up indexes')
+            ) AS busy
+          `.execute(db);
+          if (maintenance.rows[0]!.busy) return null;
+          return sql<{ n: number; edge: string | null }>`
+            WITH expired AS MATERIALIZED (
+              SELECT ctid FROM metrics_samples WHERE "timestamp" < ${range.cutoff} ${lower} ${upper}
+              ORDER BY "timestamp" ${direction} LIMIT ${limit} FOR UPDATE SKIP LOCKED
+            ), removed AS (
+              DELETE FROM metrics_samples AS sample USING expired
+              WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${range.cutoff}
+              RETURNING sample."timestamp"
+            )
+            SELECT count(*)::int AS n, ${boundary}::text AS edge FROM removed
+          `.execute(db);
+        });
+        if (!page) return { removed, batches, more: true, deferred: 'index-vacuum' };
         const { n, edge } = page.rows[0]!;
         batches++;
         removed += n;
@@ -462,6 +475,16 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
 
 export class PostgresMetricsStorage<DB extends MetricsDatabase = MetricsDatabase> extends SqlMetricsStorage<DB> {
   constructor(db: Kysely<DB>, options?: SqlMetricsStorageOptions) { super(db, 'postgres', options); }
+
+  /** Keep the receipt and payload in one write, including claim waits and COMMIT. */
+  async withReceiptTransaction(db: Kysely<DB>, operation: (trx: Transaction<DB>) => Promise<void>): Promise<void> {
+    const { sql } = await import('kysely');
+    await this.trackWrite(() => db.transaction().execute(async trx => {
+      await sql`SELECT set_config('statement_timeout', ${String(this.statementTimeoutMs)}, true),
+        set_config('synchronous_commit', 'on', true)`.execute(trx);
+      await operation(trx);
+    }));
+  }
 }
 
 export class SQLiteMetricsStorage<DB extends MetricsDatabase = MetricsDatabase> extends SqlMetricsStorage<DB> {

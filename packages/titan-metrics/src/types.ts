@@ -195,6 +195,8 @@ export interface MetricsCleanupResult {
   removed: number;
   batches: number;
   more: boolean;
+  /** PostgreSQL is maintaining this table's indexes. The traversal remains open. */
+  deferred?: 'index-vacuum';
 }
 
 /** Pluggable storage backend contract */

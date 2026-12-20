@@ -916,7 +916,7 @@ export class SyncService {
     const taken: SyncBatch['entries'] = [], duplicates: string[] = [];
     let refusal: object | undefined;
     try {
-      await this.db.transaction().execute(async trx => {
+      const ingest = async (trx: Transaction<OmnitronDatabase>) => {
         const claimed = await this.claimAll(trx, nodeId, entries);
         for (const entry of entries) {
           if (claimed.delete(entry.id)) taken.push(entry);
@@ -931,7 +931,12 @@ export class SyncService {
               classifyIngestFailure({ code: error.code }) === 'permanent') refusal = error;
           throw error;
         }
-      });
+      };
+      if (this.metricsStorage && entries.some(entry => entry.category === 'metrics')) {
+        await this.metricsStorage.withReceiptTransaction(this.db, ingest);
+      } else {
+        await this.db.transaction().execute(ingest);
+      }
     } catch (error) {
       if (!refusal || error !== refusal || !entries.length) throw error;
       if (entries.length === 1) {

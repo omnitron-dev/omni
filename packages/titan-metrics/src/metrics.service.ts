@@ -331,6 +331,12 @@ export class MetricsService implements IMetricsService {
     try {
       const result = await this.storage.cleanup(this.maxAgeMs);
       if (result) this.lastCleanup = { ...result, completedAt: new Date().toISOString(), maxAgeMs: this.maxAgeMs };
+      if (result?.deferred === 'index-vacuum') {
+        // A pause is not evidence that the last failed DELETE recovered.
+        this.scheduleRetention('backlog');
+        this.retentionRetryMs = Math.min(300_000, this.retentionRetryMs * 2);
+        return;
+      }
       this.cleanupError = null;
       this.retentionRetryMs = 30_000;
       this.scheduleRetention(result?.more ? 'backlog' : 'complete');

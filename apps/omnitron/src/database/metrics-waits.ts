@@ -33,5 +33,18 @@ export async function readMetricsWaits<DB>(db: Kysely<DB>) {
     FROM active GROUP BY state, wait_event_type, wait_event, holds_metrics_lock, blocked
     ORDER BY sessions DESC, state, wait_event_type, wait_event, holds_metrics_lock, blocked
   `.execute(db);
-  return { observedAt: new Date().toISOString(), table: table.rows[0]!, waits: waits.rows };
+  // A scan can finish long before index cleanup. Keep the phase and both
+  // heap counters distinct, and never expose worker identities or SQL text.
+  const vacuum = await sql<{
+    phase: string; total: string; scanned: string; vacuumed: string; indexPasses: string;
+    waitType: string | null; waitEvent: string | null;
+  }>`
+    SELECT v.phase, v.heap_blks_total::text AS total, v.heap_blks_scanned::text AS scanned,
+           v.heap_blks_vacuumed::text AS vacuumed, v.index_vacuum_count::text AS "indexPasses",
+           a.wait_event_type AS "waitType", a.wait_event AS "waitEvent"
+    FROM pg_catalog.pg_stat_progress_vacuum v
+    LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = v.pid AND a.datid = v.datid
+    WHERE v.datname = current_database() AND v.relid = pg_catalog.to_regclass('metrics_samples')
+  `.execute(db);
+  return { observedAt: new Date().toISOString(), table: table.rows[0]!, waits: waits.rows, vacuum: vacuum.rows };
 }

@@ -51,7 +51,7 @@ describe('mesh recovery and resource ownership', () => {
     const source = {
       getSyncStatus:first.getSyncStatus,
       drainBuffer:async () => { order.push('read'); return { entries:[{id:'seq'}] }; },
-      ackDrained:async () => { order.push('receipt'); },
+      ackDrained:async () => { order.push('receipt'); return { released: 1 }; },
       issueAlertDrill:async () => {
         order.push('drill');
         return { eventId:'13c11c0f-e4b1-4cfe-9593-199ee7ae374b', firedAt:new Date().toISOString(),
@@ -406,6 +406,7 @@ describe('mesh recovery and resource ownership', () => {
       if (loseAck) { loseAck = false; throw new Error('Lost confirmation'); }
       expect(receipt.committedIds).toEqual(ids);
       expect(pending.splice(0, ids.length).map(row => row.id)).toEqual(ids);
+      return { released: ids.length };
     });
     const drainBuffer = async ({ limit }: { limit: number }) => {
       offered.push(limit);
@@ -438,6 +439,28 @@ describe('mesh recovery and resource ownership', () => {
     expect(conn.lastPullError).toBeNull();
   });
 
+  it.each(['partial', 'missing', 'repeated', 'foreign', 'failed'] as const)(
+    'does not re-read or grow a reduced pull on a %s acknowledgement', async fault => {
+      const c = connector();
+      const ids = ['1', '2'];
+      const drainBuffer = vi.fn(async () => ({ entries: ids.map(id => ({ id, category: 'metrics' })) }));
+      const ackDrained = vi.fn(async () => fault === 'missing' ? undefined : { released: 1 });
+      const remote = { queryInterface: async () => ({ drainBuffer, ackDrained }) };
+      (c as any).syncService = { receiveBatch: async () => ({
+        acceptedIds: fault === 'repeated' ? ['1', '1'] : fault === 'failed' ? [] : ids,
+        receiptVersion: 1, committedIds: fault === 'foreign' ? ['2', '3'] : fault === 'failed' ? [] : ids,
+        failedIds: fault === 'failed' ? ids : [],
+      }) };
+      const conn = { config, nextPullRows: 2, authenticated: true, peer: remote, status: 'connected',
+        link: { via: 'ssh-tunnel', url: 'tcp://127.0.0.1:1', token: 'worker-service', expiresAt: Date.now() + 300_000 } };
+      await (c as any).pullSyncData('test.invalid:9700', conn);
+      expect(drainBuffer).toHaveBeenCalledTimes(1);
+      expect(ackDrained).toHaveBeenCalledTimes(fault === 'partial' || fault === 'missing' ? 1 : 0);
+      expect(conn).toMatchObject({ nextPullRows: 2, lastPullError: expect.any(String) });
+      expect(conn).not.toHaveProperty('lastPullAt');
+    }
+  );
+
   it('retains a stalled ingestion cause until a successful pull, without acknowledging rejected entries', async () => {
     const c = connector();
     const ackDrained = vi.fn();
@@ -448,6 +471,7 @@ describe('mesh recovery and resource ownership', () => {
     link: { via: 'ssh-tunnel', url: 'tcp://127.0.0.1:1', token: 'worker-service', expiresAt: Date.now() + 300_000 }, peer: remote, status: 'connected', lastPullError: null };
     await (c as any).pullSyncData('test.invalid:9700', conn);
     expect(conn.lastPullError).toContain('Replication stalled');
+    expect(drainBuffer).toHaveBeenCalledTimes(1);
     expect(ackDrained).not.toHaveBeenCalled();
     drainBuffer.mockResolvedValue({ entries: [] });
     await (c as any).pullSyncData('test.invalid:9700', conn);

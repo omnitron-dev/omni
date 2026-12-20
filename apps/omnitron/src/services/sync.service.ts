@@ -889,122 +889,63 @@ export class SyncService {
     };
   }
 
-  /**
-   * Take a batch: as one transaction, or — when the database refuses it as
-   * a whole — one entry at a time, which is what finds the entry it refused.
-   *
-   * Every batch used to take the second road. Each entry was claimed and
-   * ingested in a transaction of its own, so that one entry the database
-   * refuses costs that entry and not its thousand neighbours — and so every
-   * batch cost a thousand `BEGIN … COMMIT`s, on a master whose omnitron-pg
-   * runs `synchronous_commit = on`: a WAL flush per entry, a thousand per
-   * pull. While the machine was idle that was 800–1 100 entries a second
-   * against 38 produced on the test node. Under load a pull outlasted the
-   * 15 s heartbeat, and the next heartbeat started another over the same
-   * entries (see `pullSyncData`). Measured 2026-09-22: nine pulls of the
-   * same 7 918 entries finishing within 122 ms of each other.
-   *
-   * Isolate individual payloads only after the transaction actually began.
-   * A connection failure cannot identify a bad entry.
-   */
+  /** A transient failure leaves the whole page pending. A committed prefix
+   * of an isolated page is safe to offer again through the same ledger. */
   private async ingest(
     nodeId: string,
     entries: SyncBatch['entries'],
   ): Promise<{ outcome: IngestOutcome; causes: Map<string, number>; cancelled?: true }> {
     const outcome: IngestOutcome = { accepted: [], duplicates: [], failed: [], discarded: [] };
-    const taken: SyncBatch['entries'] = [];
-    let began = false;
     try {
-      await this.db.transaction().execute(async (trx) => {
-        began = true;
-        const claimed = await this.claimAll(trx, nodeId, entries);
-        // A repeated ID in the same transaction can only be claimed once.
-        for (const entry of entries) {
-          if (claimed.delete(entry.id)) {
-            outcome.accepted.push(entry.id);
-            taken.push(entry);
-          } else {
-            outcome.duplicates.push(entry.id);
-          }
-        }
-        await this.writeRows(trx, nodeId, taken);
-      });
-    } catch (err) {
-      const cause = describeError(err);
-      // PostgreSQL cancels a statement with 57014. Splitting a cancelled page
-      // into individual transactions amplifies load and overrides cancellation.
-      // The transaction may have claimed IDs before the rollback. None of
-      // those claims are receipts, including tentative duplicates.
-      const cancelled = !!err && typeof err === 'object' && 'code' in err && err.code === '57014';
-      if (!began || cancelled) {
-        return {
-          ...(cancelled && { cancelled: true }),
-          outcome: { accepted: [], duplicates: [], discarded: [], failed: entries.map(entry => entry.id) },
-          causes: new Map([[cause, entries.length]]),
-        };
-      }
-      this.logger.debug(
-        { nodeId, entries: entries.length, error: cause },
-        'Sync batch refused as a whole — ingesting it entry by entry',
-      );
-      return this.ingestEntryByEntry(nodeId, entries);
+      await this.ingestPart(nodeId, entries, outcome);
+      return { outcome, causes: new Map() };
+    } catch (error) {
+      const cancelled = !!error && typeof error === 'object' && 'code' in error && error.code === '57014';
+      return {
+        ...(cancelled && { cancelled: true }),
+        outcome: { accepted: [], duplicates: [], discarded: [], failed: entries.map(entry => entry.id) },
+        causes: new Map([[describeError(error), entries.length]]),
+      };
     }
-
-    this.recordMetrics(nodeId, taken);
-    return { outcome, causes: new Map() };
   }
 
-  /**
-   * One transaction per entry: the road for a batch the database refused.
-   *
-   * Slow on purpose. Each entry succeeds or fails on its own, so the one the
-   * database will never store is named, discarded and released, and a
-   * failure that may pass is left for the next pull — while everything else
-   * in the batch is taken.
-   */
-  private async ingestEntryByEntry(
-    nodeId: string,
-    entries: SyncBatch['entries'],
-  ): Promise<{ outcome: IngestOutcome; causes: Map<string, number> }> {
-    const outcome: IngestOutcome = { accepted: [], duplicates: [], failed: [], discarded: [] };
-    // Why entries were refused, and how many times each reason came up. A
-    // thousand entries failing on one dead database is ONE event; naming the
-    // reason per entry buried the cause under its own repetitions.
-    const causes = new Map<string, number>();
-
-    for (const entry of entries) {
-      try {
-        // Claim the entry, then ingest it, in one transaction. A failure
-        // rolls the claim back, so the entry is retried rather than recorded
-        // as taken; a conflicting claim means this batch repeats one already
-        // applied, which is what "idempotent" was always supposed to mean.
-        const result = await this.claimAndIngest(nodeId, entry);
-        if (result === 'duplicate') outcome.duplicates.push(entry.id);
-        else if (result === 'discarded') outcome.discarded.push(entry.id);
-        else {
-          outcome.accepted.push(entry.id);
-          this.recordMetrics(nodeId, [entry]);
+  /** Split only a confirmed payload refusal. One bad entry costs logarithmically
+   * many transactions. Claims, connection errors and ambiguous commits never
+   * authorize another attempt within this pull. */
+  private async ingestPart(nodeId: string, entries: SyncBatch['entries'], outcome: IngestOutcome): Promise<void> {
+    const taken: SyncBatch['entries'] = [], duplicates: string[] = [];
+    let refusal: object | undefined;
+    try {
+      await this.db.transaction().execute(async trx => {
+        const claimed = await this.claimAll(trx, nodeId, entries);
+        for (const entry of entries) {
+          if (claimed.delete(entry.id)) taken.push(entry);
+          else duplicates.push(entry.id);
         }
-      } catch (err) {
-        // Not marked delivered. The slave keeps it and offers it again —
-        // previously this warning was the only trace of an entry that had
-        // just been dropped on both sides.
-        outcome.failed.push(entry.id);
-        // `(err as Error).message` was the empty string for the commonest
-        // failure of all — an unreachable database arrives as an
-        // `AggregateError` whose reasons live in `.errors`. 76 659 records in
-        // one hour carried `error: ""`, while the cause was named in three
-        // lines of the file next to it.
-        const cause = describeError(err);
-        causes.set(cause, (causes.get(cause) ?? 0) + 1);
-        this.logger.debug(
-          { nodeId, entryId: entry.id, category: entry.category, error: cause },
-          'Failed to ingest sync entry — left unacknowledged for retry'
-        );
+        try {
+          await this.writeRows(trx, nodeId, taken);
+        } catch (error) {
+          // Only the structured code on the payload write can justify isolation.
+          // Do not infer a bad row from error text or from the transaction wrapper.
+          if (error && typeof error === 'object' && 'code' in error &&
+              classifyIngestFailure({ code: error.code }) === 'permanent') refusal = error;
+          throw error;
+        }
+      });
+    } catch (error) {
+      if (!refusal || error !== refusal || !entries.length) throw error;
+      if (entries.length === 1) {
+        await this.recordDiscard(nodeId, entries[0]!, outcome, error);
+        return;
       }
+      const middle = Math.floor(entries.length / 2);
+      await this.ingestPart(nodeId, entries.slice(0, middle), outcome);
+      await this.ingestPart(nodeId, entries.slice(middle), outcome);
+      return;
     }
-
-    return { outcome, causes };
+    outcome.accepted.push(...taken.map(entry => entry.id));
+    outcome.duplicates.push(...duplicates);
+    this.recordMetrics(nodeId, taken);
   }
 
   /**
@@ -1033,8 +974,7 @@ export class SyncService {
 
   /**
    * Store claimed entries in the tables the console reads, one statement per
-   * table (per `MAX_BOUND_PARAMETERS` rows). Both roads write through here,
-   * so an entry lands as the same row whichever one took it.
+   * table (per `MAX_BOUND_PARAMETERS` rows), including isolated sub-batches.
    */
   private async writeRows(db: Transaction<OmnitronDatabase>, nodeId: string, entries: SyncBatch['entries']): Promise<void> {
     const metrics: MetricSample[] = [];
@@ -1112,14 +1052,8 @@ export class SyncService {
     }
   }
 
-  /**
-   * Record the entry as taken and ingest it, atomically.
-   *
-   * Returns `'duplicate'` when the master already holds it — a retry after a
-   * lost acknowledgement, which is delivery, not failure. Throws when
-   * ingestion fails, leaving nothing recorded.
-   */
-  private receiptOutcome(category: SyncCategory): 'committed' | 'discarded' | 'unverified' {
+  /** New receipts classify every category. Only legacy rows can be unverified. */
+  private receiptOutcome(category: SyncCategory): 'committed' | 'discarded' {
     return ['metrics', 'logs', 'alerts', 'traces', 'events', 'state'].includes(category) ? 'committed' : 'discarded';
   }
 
@@ -1132,58 +1066,23 @@ export class SyncService {
     }
   }
 
-  private async claimAndIngest(
-    nodeId: string,
-    entry: { id: string; category: SyncCategory; payload: Record<string, unknown>; createdAt: string }
-  ): Promise<'accepted' | 'duplicate' | 'discarded'> {
-    try {
-      return await this.claimAndIngestOnce(nodeId, entry);
-    } catch (err) {
-      if (classifyIngestFailure(err) !== 'permanent') throw err;
-
-      // The database says this entry can never be stored. Leaving it
-      // unacknowledged would offer it again on every sweep, forever, with
-      // everything behind it in the buffer waiting — and the only symptom is
-      // one "Sync pull stalled" line per pull.
-      //
-      // The claim is made in its own transaction because the one above rolled
-      // back with the failure, taking the claim with it. Claiming it here is
-      // what stops it coming back.
-      const recorded = await this.db
-        .insertInto('sync_ingested')
-        .values({ nodeId, entryId: entry.id, outcome: 'discarded' })
-        .onConflict((oc) => oc.columns(['nodeId', 'entryId']).doNothing())
-        .returning('entryId').executeTakeFirst();
-      if (!recorded) return 'duplicate'; // The canonical receipt decides which outcome won.
-
-
-      // ERROR, with everything needed to find the entry: this is data that
-      // will never arrive, and the node has been told to forget it.
-      this.logger.error(
-        { nodeId, entryId: entry.id, category: entry.category, error: (err as Error).message },
-        'Sync entry rejected permanently — discarded so the buffer can drain',
-      );
-      return 'discarded';
+  /** The singleton payload failed and its transaction rolled back. Keep the
+   * rejection durable, respecting any earlier receipt for the same wire ID. */
+  private async recordDiscard(nodeId: string, entry: IngestEntry, outcome: IngestOutcome, error: unknown): Promise<void> {
+    const recorded = await this.db
+      .insertInto('sync_ingested')
+      .values({ nodeId, entryId: entry.id, outcome: 'discarded' })
+      .onConflict((oc) => oc.columns(['nodeId', 'entryId']).doNothing())
+      .returning('entryId').executeTakeFirst();
+    if (!recorded) {
+      outcome.duplicates.push(entry.id);
+      return;
     }
-  }
-
-  private async claimAndIngestOnce(
-    nodeId: string,
-    entry: { id: string; category: SyncCategory; payload: Record<string, unknown>; createdAt: string }
-  ): Promise<'accepted' | 'duplicate'> {
-    return this.db.transaction().execute(async (trx) => {
-      const claim = await trx
-        .insertInto('sync_ingested')
-        .values({ nodeId, entryId: entry.id, outcome: this.receiptOutcome(entry.category) })
-        .onConflict((oc) => oc.columns(['nodeId', 'entryId']).doNothing())
-        .returning('entryId')
-        .executeTakeFirst();
-
-      if (!claim) return 'duplicate';
-
-      await this.writeRows(trx, nodeId, [entry]);
-      return 'accepted';
-    });
+    outcome.discarded.push(entry.id);
+    this.logger.error(
+      { nodeId, entryId: entry.id, category: entry.category, error: describeError(error) },
+      'Sync entry rejected permanently — discarded so the buffer can drain',
+    );
   }
 
   // ===========================================================================

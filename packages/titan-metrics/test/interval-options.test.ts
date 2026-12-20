@@ -60,6 +60,27 @@ describe('MetricsService interval options', () => {
     await service.stop();
   });
 
+  it('paces repeated PostgreSQL cancellations and resets the retry after a committed page', async () => {
+    vi.useFakeTimers();
+    const timeout = Object.assign(new Error('cancelled'), { code: '57014' });
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>()
+      .mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout)
+      .mockResolvedValueOnce({ removed: 400, batches: 1, more: true })
+      .mockResolvedValue({ removed: 0, batches: 1, more: false });
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false } },
+      { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup });
+    service.start();
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(cleanup).toHaveBeenCalledTimes(2);
+    expect(service.getStorageStatus().cleanupError).toContain('cancelled');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cleanup).toHaveBeenCalledTimes(3);
+    expect(service.getStorageStatus().cleanupError).toBeNull();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(cleanup).toHaveBeenCalledTimes(4);
+    await service.stop();
+  });
+
   it('starts PostgreSQL maintenance early and retries errors and backlog until drained', async () => {
     vi.useFakeTimers();
     const cleanup = vi.fn<IMetricsStorage['cleanup']>()

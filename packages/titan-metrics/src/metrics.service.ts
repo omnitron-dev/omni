@@ -77,6 +77,7 @@ export class MetricsService implements IMetricsService {
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private flushing: Promise<void> | null = null;
   private cleaning: Promise<void> | null = null;
+  private retentionRetryMs = 30_000;
   private readonly durableWrites = new Set<Promise<MetricsWriteReceipt>>();
   private readonly capacity: number;
   private readonly capacityBytes: number;
@@ -254,7 +255,7 @@ export class MetricsService implements IMetricsService {
     const type = this.storage.capabilities?.type;
     if (!this.started || (type !== 'postgres' && type !== 'sqlite')) return;
     if (this.retentionWakeup) clearTimeout(this.retentionWakeup);
-    const retry = type === 'sqlite' && reason === 'backlog' ? 250 : 30_000;
+    const retry = type === 'sqlite' && reason === 'backlog' ? 250 : this.retentionRetryMs;
     const delay = reason === 'complete' ? this.cleanupIntervalMs : Math.min(this.cleanupIntervalMs, retry);
     this.retentionWakeup = setTimeout(() => {
       this.retentionWakeup = null;
@@ -331,9 +332,15 @@ export class MetricsService implements IMetricsService {
       const result = await this.storage.cleanup(this.maxAgeMs);
       if (result) this.lastCleanup = { ...result, completedAt: new Date().toISOString(), maxAgeMs: this.maxAgeMs };
       this.cleanupError = null;
+      this.retentionRetryMs = 30_000;
       this.scheduleRetention(result?.more ? 'backlog' : 'complete');
     } catch (error) {
       this.scheduleRetention('retry');
+      // During sustained disk pressure leave progressively more time for
+      // ingestion and vacuum. Keep the first retry fast and bounded by policy.
+      if (this.storage.capabilities?.type === 'postgres' && (error as { code?: string } | null)?.code === '57014') {
+        this.retentionRetryMs = Math.min(300_000, this.retentionRetryMs * 2);
+      }
       this.cleanupError = this.report(error, 'cleanup');
       throw error;
     }

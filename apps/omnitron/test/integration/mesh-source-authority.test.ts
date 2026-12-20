@@ -51,7 +51,11 @@ class OpenSync {
   }
 
   @Public({ auth: { allowAnonymous: true } })
-  ackDrained({ ids }: { ids: string[] }) { this.released.push(...ids); }
+  ackDrained({ ids }: { ids: string[] }) {
+    const pending = ids.filter(id => !this.released.includes(id));
+    this.released.push(...pending);
+    return { released: pending.length };
+  }
 }
 
 describe('controller authority on the TCP mesh', () => {

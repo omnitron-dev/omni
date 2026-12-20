@@ -49,9 +49,9 @@ export function nextConfirmedPull(
   ingestMs: number,
   fullyReleased: boolean,
 ): number {
-  // SQL cancellation recovery also counts durable retries after a lost reply.
+  if (!fullyReleased || entries.length !== limit || entries.some(entry => entry.category === 'alerts')) return limit;
+  // Recovery also counts a durable replay once the source confirms release.
   if (limit < CONTROLLER_PAGE_ROWS) return Math.min(CONTROLLER_PAGE_ROWS, limit + Math.ceil(limit / 4));
-  if (!fullyReleased || entries.some(entry => entry.category === 'alerts')) return limit;
   // Reading and acknowledging a page can each wait for a writer. If
   // controller and source alternate as the slow side, resetting to the
   // minimum on every crossing doubles the number of these waits. Only
@@ -102,8 +102,7 @@ export function deliveredIds(outcome: IngestOutcome): string[] {
  * rejecting comes back on the next fetch. Without this the sweep would
  * re-fetch and re-reject the same page forever.
  *
- * Returns true when the batch contains nothing the sweep has not already
- * seen — that is, when continuing cannot make progress.
+ * Returns true when the batch contains at least one previously unseen entry.
  */
 export function sweepMadeProgress(seen: Set<string>, batchIds: string[]): boolean {
   return batchIds.some((id) => !seen.has(id));

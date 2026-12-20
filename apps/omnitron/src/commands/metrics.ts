@@ -35,6 +35,10 @@ export async function metricsCommand(appName?: string, options: { localPostgresW
         if (!emitJson({ storage, postgres })) {
           log.info(`Metrics storage has ${storage.pendingSamples} samples queued and ${storage.writtenSamples} writes confirmed`);
           log.info(`PostgreSQL estimates ${postgres.table.live} live and ${postgres.table.dead} dead rows in metrics_samples`);
+          for (const worker of postgres.vacuum) {
+            const wait = [worker.waitType, worker.waitEvent].filter(Boolean).join(' / ') || 'no wait reported';
+            log.info(`VACUUM metrics_samples • ${worker.phase} • ${worker.scanned}/${worker.total} heap blocks scanned, ${worker.vacuumed} vacuumed • ${worker.indexPasses} index passes • ${wait}`);
+          }
           if (postgres.waits.length) table({
             width: 'auto',
             data: postgres.waits.map(group => ({

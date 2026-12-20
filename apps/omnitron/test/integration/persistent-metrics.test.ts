@@ -241,7 +241,10 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     const before = await count('metrics_samples');
     await own.db.transaction().execute(async transaction => {
       await sql`LOCK TABLE metrics_samples IN ROW SHARE MODE`.execute(transaction);
-      const { table, waits } = await readMetricsWaits(own.db);
+      const { table, waits, vacuum } = await readMetricsWaits(own.db);
+      expect(Array.isArray(vacuum)).toBe(true);
+      for (const worker of vacuum) expect(Object.keys(worker).sort()).toEqual(
+        ['indexPasses', 'phase', 'scanned', 'total', 'vacuumed', 'waitEvent', 'waitType']);
       expect(Object.keys(table).sort()).toEqual(['dead', 'deleted', 'inserted', 'live']);
       const holder = waits.find(group => group.holdsMetricsLock && group.state === 'idle in transaction');
       expect(holder?.sessions).toBeGreaterThan(0);
@@ -351,6 +354,64 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
       expect(await own.db.selectFrom('metrics_samples').select('id').execute()).toEqual([{ id: 'recent' }]);
       expect(pages.map(text => /"timestamp"\s*>=/.test(text))).toEqual([false, true, true, true, false]);
     } finally { onExpiry = undefined; }
+  });
+
+  it('yields to a pending writer and resumes after commit, including boundary ties', async () => {
+    const ready = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    const storage = new PostgresMetricsStorage(own.db, { afterWrite: async () => {
+      ready.resolve();
+      await done.promise;
+    } });
+    await sql`INSERT INTO metrics_samples (id, timestamp, app, name, value, labels, series)
+      SELECT n::text, 1 + n / 500, 'api', 'cpu', 1, '{}', 's' FROM generate_series(1, 1501) n`.execute(own.db);
+    const write = storage.write([{ id: 'live', name: 'cpu', value: 2, labels: {}, timestamp: Date.now() }]);
+    try {
+      await Promise.race([ready.promise, write]);
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 1000, batches: 1, more: true });
+    } finally { done.resolve(); await write; }
+    await storage.write([{ id: 'late', name: 'cpu', value: 1, labels: {}, timestamp: 1 }]);
+    const pages: string[] = [];
+    onExpiry = statement => { pages.push(statement); };
+    try {
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 501, batches: 1, more: true });
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 1, batches: 1, more: false });
+      expect(pages.map(text => /"timestamp"\s*>=/.test(text))).toEqual([true, false]);
+    } finally { onExpiry = undefined; }
+    expect(await own.db.selectFrom('metrics_samples').select('id').execute()).toEqual([{ id: 'live' }]);
+  });
+
+  it('keeps the committed bounds across cancellation and honors an extended retention policy', async () => {
+    const storage = new PostgresMetricsStorage(own.db);
+    const day = 86_400_000;
+    const now = Date.now();
+    await sql`INSERT INTO metrics_samples (id, timestamp, app, name, value, labels, series)
+      SELECT n::text, ${now - 2 * day}::bigint + n, 'api', 'cpu', 1, '{}', 's' FROM generate_series(1, 1800) n`.execute(own.db);
+    // Cancel the second page at COMMIT, after DELETE returned its edge.
+    await sql`CREATE FUNCTION cancel_page() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF OLD.id = '1200' THEN RAISE EXCEPTION 'injected cancellation' USING ERRCODE = '57014'; END IF;
+        RETURN OLD;
+      END $$`.execute(own.db);
+    await sql`CREATE CONSTRAINT TRIGGER cancel_page AFTER DELETE ON metrics_samples
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION cancel_page()`.execute(own.db);
+    try {
+      await expect(storage.cleanup(day)).rejects.toMatchObject({ code: '57014' });
+      expect(await count('metrics_samples')).toBe(800);
+      const pages: string[] = [];
+      onExpiry = statement => { pages.push(statement); };
+      await expect(storage.cleanup(day)).rejects.toMatchObject({ code: '57014' });
+      expect(pages[0]).toMatch(/"timestamp"\s*>=/);
+      expect(pages[0]).toMatch(/order by "timestamp" desc/i);
+      expect(await count('metrics_samples')).toBe(300);
+      expect(await storage.cleanup(3 * day)).toEqual({ removed: 0, batches: 1, more: false });
+      expect(await count('metrics_samples')).toBe(300);
+    } finally {
+      onExpiry = undefined;
+      await sql`DROP TRIGGER cancel_page ON metrics_samples`.execute(own.db);
+      await sql`DROP FUNCTION cancel_page()`.execute(own.db);
+    }
+    expect((await storage.cleanup(day))?.removed).toBe(300);
   });
 
   it('resumes bounded passes without deleting fresh samples or losing track of locked rows', async () => {

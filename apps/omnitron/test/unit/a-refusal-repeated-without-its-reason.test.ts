@@ -29,12 +29,8 @@
  * OrbStack was down, so the master's own database never came up, so the
  * transaction behind every entry failed. Three lines name it; 76 659 do not.
  *
- * Both halves are fixed here. A refusal names its cause, taken from the same
- * `describeError` that already unwraps empty `AggregateError`s elsewhere in
- * this repository. And the per-entry line drops to debug, because a thousand
- * identical refusals are one event: the batch line carries the count and the
- * distinct causes, so an outage reads as one line per batch instead of one
- * per entry.
+ * Report the reason once for an unavailable page. Only a deterministic
+ * rejection during a payload write permits isolation and a discard receipt.
  */
 
 import { describe, it, expect, vi } from 'vitest';
@@ -67,7 +63,7 @@ function receiver() {
       labels TEXT, traceId TEXT, spanId TEXT, metadata TEXT);
   `);
   const db = new Kysely<OmnitronDatabase>({ dialect: new SqliteDialect({ database }) });
-  const logger = { ...createNullLogger(), warn: vi.fn(), debug: vi.fn() };
+  const logger = { ...createNullLogger(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() };
   const service = new SyncService(db, logger, 'master-1', 'master');
   return { database, db, logger, service };
 }
@@ -127,27 +123,109 @@ describe('sync ingestion failures', () => {
     }
   });
 
-  it('isolates refused rows inside a transaction, with one warning and detail for each failed row', async () => {
+  it.each([
+    { size: 4, fault: unreachableDatabase() },
+    { size: 4, fault: Object.assign(Error('deadlock'), { code: '40P01' }) },
+    { size: 4_000, fault: Object.assign(Error('database unavailable'), { code: '08006' }) },
+    { size: 4_000, fault: Object.assign(Error('disk full'), { code: '53100' }) },
+    { size: 4, fault: Error('unexpected error: invalid input syntax from a distant service') },
+  ])('stops after a transient or unidentified write failure on $size rows %#', async ({ size, fault }) => {
     const { db, database, logger, service } = receiver();
     try {
-      database.function('defer_row', () => { throw unreachableDatabase(); });
-      database.exec(`CREATE TRIGGER refuse BEFORE INSERT ON logs WHEN NEW.message IN ('1', '3')
+      database.function('defer_row', () => { throw fault; });
+      database.exec(`CREATE TRIGGER refuse BEFORE INSERT ON logs WHEN NEW.message = '1'
         BEGIN SELECT defer_row(); END`);
-      const batch = makeBatch(4);
+      const batch = makeBatch(size);
+      const ids = batch.entries.map(entry => entry.id);
+      const transactions = vi.spyOn(db, 'transaction');
       const answer = await service.receiveBatch(batch);
-      expect(answer.acceptedIds).toEqual(['1', '3']);
-      expect(answer.failedIds).toEqual(['2', '4']);
-      expect(answer.discardedIds).toEqual([]);
+      expect(transactions).toHaveBeenCalledTimes(1);
+      expect(answer).toMatchObject({ failedIds: ids, committedIds: [], discardedIds: [], acceptedIds: [], duplicateIds: [] });
       expect(logger.warn).toHaveBeenCalledTimes(1);
-      expect(logger.debug.mock.calls.filter(([, msg]) => /ingest sync entry/i.test(String(msg)))).toHaveLength(2);
+      expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({
+        failed: size, causes: [expect.stringContaining('×' + size)],
+      }), expect.any(String));
+      expect(logger.error).not.toHaveBeenCalled();
+      expect(database.prepare('SELECT count(*) FROM sync_ingested').pluck().get()).toBe(0);
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(0);
       database.exec('DROP TRIGGER refuse');
-      const next = await service.receiveBatch(batch);
-      expect(next.duplicateIds).toEqual(['1', '3']);
-      expect(next.acceptedIds).toEqual(['2', '4']);
-      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(4);
-    } finally {
-      await db.destroy();
-    }
+      expect((await service.receiveBatch(batch)).acceptedIds).toEqual(ids);
+    } finally { await db.destroy(); }
+  });
+
+  it('isolates deterministic payload failures and retains both rejections on replay', async () => {
+    const { db, database, logger, service } = receiver();
+    try {
+      database.function('bad_row', () => { throw Object.assign(Error('invalid row'), { code: '22023' }); });
+      database.exec(`CREATE TRIGGER refuse BEFORE INSERT ON logs WHEN NEW.message IN ('1', '3')
+        BEGIN SELECT bad_row(); END`);
+      const batch = makeBatch(4);
+      expect(await service.receiveBatch(batch)).toMatchObject({
+        acceptedIds: ['1', '3'], failedIds: [], discardedIds: ['2', '4'], committedIds: ['1', '3'],
+      });
+      expect(logger.error).toHaveBeenCalledTimes(2);
+      expect(logger.warn).not.toHaveBeenCalled();
+      database.exec('DROP TRIGGER refuse');
+      expect(await service.receiveBatch(batch)).toMatchObject({
+        acceptedIds: [], duplicateIds: ['1', '3'], discardedIds: ['2', '4'], committedIds: ['1', '3'],
+      });
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(2);
+    } finally { await db.destroy(); }
+  });
+
+  it('isolates one malformed row in a full page without writing every neighbour separately', async () => {
+    const { db, database, service } = receiver();
+    try {
+      database.exec(`CREATE TRIGGER reject_row BEFORE INSERT ON logs WHEN NEW.message = '1999'
+        BEGIN SELECT RAISE(ABORT, 'malformed entry'); END`);
+      const transactions = vi.spyOn(db, 'transaction');
+      const answer = await service.receiveBatch(makeBatch(4_000));
+      expect(answer.discardedIds).toEqual(['2000']);
+      expect(answer.committedIds).toHaveLength(3_999);
+      expect(transactions.mock.calls.length).toBeLessThanOrEqual(1 + 2 * Math.ceil(Math.log2(4_000)));
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(3_999);
+    } finally { await db.destroy(); }
+  });
+
+  it('does not split or acknowledge after the commit reply is lost, even if the error resembles a row refusal', async () => {
+    const { db, database, service } = receiver();
+    try {
+      const batch = makeBatch(4), ids = batch.entries.map(entry => entry.id);
+      const tx = db.transaction(), execute = tx.execute.bind(tx);
+      vi.spyOn(tx, 'execute').mockImplementationOnce(async callback => {
+        await execute(callback);
+        throw Object.assign(Error('commit result unavailable'), { code: '23514' });
+      });
+      const transactions = vi.spyOn(db, 'transaction').mockReturnValueOnce(tx);
+      expect(await service.receiveBatch(batch)).toMatchObject({
+        failedIds: ids, acceptedIds: [], duplicateIds: [], discardedIds: [], committedIds: [],
+      });
+      expect(transactions).toHaveBeenCalledTimes(1);
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(ids.length);
+      expect(await service.receiveBatch(batch)).toMatchObject({ acceptedIds: [], duplicateIds: ids, committedIds: ids });
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(ids.length);
+    } finally { await db.destroy(); }
+  });
+
+  it('stops isolation on a transient failure and replays already committed subpages by ID', async () => {
+    const { db, database, service } = receiver();
+    try {
+      database.function('fail_row', (message: unknown) => {
+        throw Object.assign(Error('refused row'), { code: message === '2' ? '22023' : '40001' });
+      });
+      database.exec(`CREATE TRIGGER refuse BEFORE INSERT ON logs WHEN NEW.message IN ('2', '3')
+        BEGIN SELECT fail_row(NEW.message); END`);
+      const batch = makeBatch(4);
+      expect(await service.receiveBatch(batch)).toMatchObject({
+        failedIds: ['1', '2', '3', '4'], acceptedIds: [], duplicateIds: [], discardedIds: [], committedIds: [],
+      });
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(2);
+      database.exec('DROP TRIGGER refuse');
+      expect(await service.receiveBatch(batch)).toMatchObject({
+        acceptedIds: ['4'], duplicateIds: ['1', '2'], discardedIds: ['3'], committedIds: ['1', '2', '4'],
+      });
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(3);
+    } finally { await db.destroy(); }
   });
 
   it('records every ID of a clean batch without warnings', async () => {

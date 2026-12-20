@@ -91,6 +91,7 @@ function labelsOf(row: Pick<StoredPoint, 'labels'>): Record<string, string> {
 // after another writer changed it, even if the row count has cycled back.
 type InsertWindow = { readonly rows: number; readonly precaution?: true };
 type InsertPacing = { window: InsertWindow };
+type ExpiryWindow = { cutoff: number; lower: string | null; upper: string | null; reverse: boolean };
 
 /** No timers and no buffer: write completion is the database transaction boundary. */
 class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
@@ -105,6 +106,8 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   private readonly maxQuerySeries: number;
   private readonly statementTimeoutMs: number;
   private cleanupRows: number;
+  private expiryWindow: ExpiryWindow | null = null;
+  private writers = 0;
   private initializing: Promise<void> | null = null;
   private initialized = false;
   // Restrict queries to Titan's table even when the connection exposes an application schema.
@@ -170,19 +173,24 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     // Assign identities outside the transaction so internal chunking never changes them.
     const prepared = samples.map(prepareMetricSample);
     await this.initialize();
-    await this.db.transaction().execute(trx => this.writePages(trx, prepared, this.local));
+    await this.trackWrite(() => this.db.transaction().execute(trx => this.writePages(trx, prepared, this.local)));
+  }
+
+  private async trackWrite(operation: () => Promise<void>): Promise<void> {
+    this.writers++;
+    try { await operation(); } finally { this.writers--; }
   }
 
   /** The outer commit proves persistence. Use a trusted sender identity for pacing, never a sample label. */
   async writeInTransaction(
     trx: Transaction<MetricsDatabase> | Transaction<DB>, samples: MetricSample[], sender?: string,
   ): Promise<void> {
-    if (sender === undefined || this.dialect !== 'postgres') return this.writePages(trx, samples, this.joined);
+    if (sender === undefined || this.dialect !== 'postgres') return this.trackWrite(() => this.writePages(trx, samples, this.joined));
     const pacing = this.senders.get(sender) ?? { window: { rows: this.batchSize } };
     this.senders.delete(sender);
     this.senders.set(sender, pacing);
     if (this.senders.size > 256) this.senders.delete(this.senders.keys().next().value!);
-    return this.writePages(trx, samples, pacing);
+    return this.trackWrite(() => this.writePages(trx, samples, pacing));
   }
 
   private async writePages(
@@ -379,47 +387,58 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     const until = performance.now() + 10_000;
     let removed = 0;
     let batches = 0;
-    // Seek within this pass only. Include ties at the page boundary. A new
-    // pass starts at the oldest key to pick up backfills and released locks.
-    let lower: string | null = null;
+    // Bound this traversal even if new samples keep expiring. A longer
+    // retention period or a clock correction must take effect immediately.
+    let range: ExpiryWindow = this.expiryWindow && this.expiryWindow.cutoff <= cutoff
+      ? this.expiryWindow : { cutoff, lower: null, upper: null, reverse: false };
     do {
       const limit = this.cleanupRows;
       const started = performance.now();
-      const seek = lower === null ? sql`` : sql`AND "timestamp" >= ${lower}::bigint`;
+      const lower = range.lower === null ? sql`` : sql`AND "timestamp" >= ${range.lower}::bigint`;
+      const upper = range.upper === null ? sql`` : sql`AND "timestamp" <= ${range.upper}::bigint`;
+      const direction = range.reverse ? sql`DESC` : sql`ASC`;
+      const boundary = range.reverse ? sql`min("timestamp")` : sql`max("timestamp")`;
       try {
-        const page: { count: number; more: boolean; latest: string | null } = await this.withStatementTimeout(async db => {
-          // Keep physical tuple IDs inside the statement. Advance on the
-          // timestamps actually deleted, only after their transaction commits.
-          const deletion = await sql<{ n: number; latest: string | null }>`
-            WITH expired AS MATERIALIZED (
-              SELECT ctid FROM metrics_samples WHERE "timestamp" < ${cutoff} ${seek}
-              ORDER BY "timestamp" LIMIT ${limit} FOR UPDATE SKIP LOCKED
-            ), removed AS (
-              DELETE FROM metrics_samples AS sample USING expired
-              WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${cutoff}
-              RETURNING sample."timestamp"
-            )
-            SELECT count(*)::int AS n, max("timestamp")::text AS latest FROM removed
-          `.execute(db);
-          const { n: count, latest } = deletion.rows[0]!;
-          // Probe the entire expired range on short pages, including the
-          // prefix skipped by the seek and any rows locked by other writers.
-          const more = count === limit || Boolean(await db.selectFrom('metrics_samples')
-            .select('timestamp').where('timestamp', '<', cutoff).orderBy('timestamp').limit(1).executeTakeFirst());
-          return { count, more, latest };
-        });
+        // Keep physical tuple IDs local to one statement. Both edges include
+        // ties. Only advance an edge once its DELETE has committed.
+        const page = await this.withStatementTimeout(db => sql<{ n: number; edge: string | null }>`
+          WITH expired AS MATERIALIZED (
+            SELECT ctid FROM metrics_samples WHERE "timestamp" < ${range.cutoff} ${lower} ${upper}
+            ORDER BY "timestamp" ${direction} LIMIT ${limit} FOR UPDATE SKIP LOCKED
+          ), removed AS (
+            DELETE FROM metrics_samples AS sample USING expired
+            WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${range.cutoff}
+            RETURNING sample."timestamp"
+          )
+          SELECT count(*)::int AS n, ${boundary}::text AS edge FROM removed
+        `.execute(db));
+        const { n, edge } = page.rows[0]!;
         batches++;
-        removed += page.count;
-        if (page.count < limit) return { removed, batches, more: page.more };
-        lower = page.latest;
+        removed += n;
+        if (n < limit) {
+          // Revisit backfills and skipped locks on the next pass. Check the
+          // full, current horizon separately so a slow probe cannot undo work.
+          this.expiryWindow = null;
+          if (this.writers || performance.now() >= until) return { removed, batches, more: true };
+          const pending = await this.withStatementTimeout(db => db.selectFrom('metrics_samples')
+            .select('timestamp').where('timestamp', '<', cutoff).orderBy('timestamp', 'desc').limit(1).executeTakeFirst());
+          return { removed, batches, more: Boolean(pending) };
+        }
+        range = range.reverse ? { ...range, upper: edge } : { ...range, lower: edge };
+        this.expiryWindow = range;
         if (performance.now() - started < this.statementTimeoutMs / 4) {
           this.cleanupRows = Math.min(1_000, limit * 2);
         }
       } catch (error) {
-        if ((error as { code?: string } | null)?.code === '57014') this.cleanupRows = Math.max(1, Math.floor(limit / 2));
+        if ((error as { code?: string } | null)?.code === '57014') {
+          this.cleanupRows = Math.max(1, Math.floor(limit / 2));
+          // Shrinking LIMIT alone cannot get past a cold index prefix. Retry
+          // from the opposite edge, retaining only the committed boundaries.
+          if (this.expiryWindow !== null || batches === 0) this.expiryWindow = { ...range, reverse: !range.reverse };
+        }
         throw error;
       }
-    } while (batches < 32 && performance.now() < until);
+    } while (!this.writers && batches < 32 && performance.now() < until);
     return { removed, batches, more: true };
   }
 

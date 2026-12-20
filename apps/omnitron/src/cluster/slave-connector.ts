@@ -32,7 +32,8 @@ import { checkTicket } from '../services/alert-drill.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
 import { DeliveryWindow } from './delivery-window.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
-import { CONTROLLER_PAGE_ROWS, nextConfirmedPull, sweepMadeProgress } from '../services/sync-policy.js';
+import { CONTROLLER_PAGE_ROWS, deliveredIds, nextConfirmedPull, sweepMadeProgress } from '../services/sync-policy.js';
+import { receiptGroups } from '../services/replication-evidence.js';
 import { assertMeshCredentialEndpoint, directLink, stableNodeUuid, type MeshDialer, type MeshLink } from './mesh-link.js';
 
 // =============================================================================
@@ -1010,6 +1011,7 @@ export class SlaveConnector {
     try {
       await this.ensureCredential(conn, peer);
       const syncProxy = await peer.queryInterface('OmnitronSync');
+      let offered = 0;
       let totalPulled = 0;
       const timing = { readMs: 0, ingestMs: 0, ackMs: 0, pages: 0, largestPage: 0 };
       const seen = new Set<string>();
@@ -1026,7 +1028,7 @@ export class SlaveConnector {
       while (conn.peer === peer && conn.status === 'connected' && conn.drillPeer !== peer) {
         await this.ensureCredential(conn, peer);
         const targetRows = conn.nextPullRows ?? CONTROLLER_PAGE_ROWS;
-        const limit = Math.min(targetRows, 10_000 - totalPulled);
+        const limit = Math.min(targetRows, 10_000 - offered);
         const readStarted = performance.now();
         const drained = await syncProxy.drainBuffer({ limit, storageAlertVersion: 1, criticalAlertVersion: 1 });
         const readMs = Math.round(performance.now() - readStarted);
@@ -1037,7 +1039,10 @@ export class SlaveConnector {
         const batch = { ...drained, nodeId };
 
         // Ingest into master, then release on the slave — in that order.
-        const ids = batch.entries.map((entry: { id: string }) => entry.id);
+        const ids: string[] = batch.entries.map((entry: { id: string }) => entry.id);
+        const pending = new Set(ids);
+        if (ids.length > limit || pending.size !== ids.length) throw new Error('Invalid replication page size or repeated IDs');
+        offered += ids.length;
         if (!sweepMadeProgress(seen, ids)) {
           throw new Error(`Replication stalled: ${ids.length} oldest entries remain pending after ingestion; inspect master sync errors`);
         }
@@ -1057,40 +1062,42 @@ export class SlaveConnector {
           conn.nextPullRows = Math.max(1, Math.floor(ids.length / 2));
           throw new Error(`Replication stalled: PostgreSQL cancelled a page of ${ids.length} (57014). Next pull limit: ${conn.nextPullRows}`);
         }
-        // Discards are released too: the master has said it can never store
-        // them, so holding them parks the buffer behind an entry that will
-        // be refused identically forever. Each one was logged at ERROR.
-        const delivered = [
-          ...(result.acceptedIds ?? []),
-          ...(result.duplicateIds ?? []),
-          ...(result.discardedIds ?? []),
-        ];
-        if (conn.peer !== peer || conn.status !== 'connected') return;
-        if (delivered.length > 0) {
-          await this.ensureCredential(conn, peer);
-          const ackStarted = performance.now();
-          const ack = await syncProxy.ackDrained({ ids: delivered, ...(result.receiptVersion === 1 && { receipt: {
-            version: 1, committedIds: result.committedIds ?? [], discardedIds: result.discardedIds ?? [],
-          } }) });
-          const ackMs = Math.round(performance.now() - ackStarted);
-          timing.ackMs += ackMs;
-          timing.pages++;
-          timing.largestPage = Math.max(timing.largestPage, ids.length);
-          if (conn.peer === peer) {
-            // Grow only on a full, confirmed page after a successful source
-            // acknowledgement. A short priority page says nothing about capacity.
-            if (limit === targetRows && ids.length === limit && result.committedIds?.length === limit) {
-              conn.nextPullRows = nextConfirmedPull(limit, batch.entries, readMs + ackMs, ingestMs,
-                result.receiptVersion === 1 && result.acceptedIds?.length === limit && ack?.released === limit);
-            }
-            conn.lastPullAt = Date.now();
-            conn.lastPullError = null;
-          }
+        const outcome = {
+          accepted: result.acceptedIds ?? [], duplicates: result.duplicateIds ?? [],
+          discarded: result.discardedIds ?? [], failed: result.failedIds ?? [],
+        };
+        const delivered = deliveredIds(outcome);
+        if (!delivered.length) throw new Error(`Replication stalled: no durable outcome for ${ids.length} entries`);
+        // Validate against this page before sending any IDs to the source.
+        for (const id of [...delivered, ...outcome.failed]) {
+          if (!pending.delete(id)) throw new Error('Conflicting replication outcome or unknown entry ID');
         }
-        totalPulled += delivered.length;
-
-        // Safety: don't pull more than 10k entries in one sweep
-        if (totalPulled >= 10_000) break;
+        if (pending.size) throw new Error('Incomplete replication outcome');
+        const receipt = result.receiptVersion === 1 ? {
+          version: 1 as const, committedIds: result.committedIds ?? [], discardedIds: outcome.discarded,
+        } : undefined;
+        const groups = receiptGroups(delivered, receipt);
+        await this.ensureCredential(conn, peer);
+        if (conn.peer !== peer || conn.status !== 'connected') return;
+        const ackStarted = performance.now();
+        const ack = await syncProxy.ackDrained({ ids: delivered, ...(receipt && { receipt }) });
+        if (conn.peer !== peer || conn.status !== 'connected') return;
+        if (ack?.released !== delivered.length) throw new Error('Replication stalled: source did not confirm the entire release');
+        const ackMs = Math.round(performance.now() - ackStarted);
+        timing.ackMs += ackMs;
+        timing.pages++;
+        timing.largestPage = Math.max(timing.largestPage, ids.length);
+        totalPulled += ack.released;
+        conn.lastPullAt = Date.now();
+        if (outcome.failed.length) throw new Error(`Replication stalled: ${outcome.failed.length} entries still pending`);
+        // A replay can recover the baseline, but cannot demonstrate extra
+        // throughput. Only a fresh, fully committed page can do that.
+        if (limit === targetRows && ids.length === limit) {
+          conn.nextPullRows = nextConfirmedPull(limit, batch.entries, readMs + ackMs, ingestMs,
+            groups.committed.length === limit && (limit < CONTROLLER_PAGE_ROWS || outcome.accepted.length === limit));
+        }
+        conn.lastPullError = null;
+        if (offered >= 10_000) break;
       }
 
       if (conn.peer !== peer || conn.status !== 'connected') return;

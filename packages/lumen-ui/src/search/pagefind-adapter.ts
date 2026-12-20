@@ -93,6 +93,49 @@ async function phraseWindow(
   return [...chosen].sort((a, b) => a - b).map(index => results[index]);
 }
 
+function wordPhrase(text: string) {
+  const quoted = text.startsWith('"') && text.endsWith('"');
+  const value = quoted ? text.slice(1, -1).trim() : text;
+  if (cjk.test(value) || !/\s/u.test(value) || /[^\p{L}\p{M}\p{N}\s]/u.test(value)) return undefined;
+  return { value: value.normalize('NFC'), quoted, count: value.split(/\s+/u).length };
+}
+
+function foldPhrase(text: string, language?: string): string {
+  return text.toLocaleLowerCase(language ?? 'und').replace(/\s+/gu, ' ');
+}
+
+function containsWords(body: string, phrase: string): boolean {
+  for (let at = body.indexOf(phrase); at !== -1; at = body.indexOf(phrase, at + 1)) {
+    const end = at + phrase.length;
+    // Inspect up to two code units on each side to include astral letters.
+    if (!/[\p{L}\p{M}\p{N}_]$/u.test(body.slice(Math.max(0, at - 2), at)) &&
+        !/^[\p{L}\p{M}\p{N}_]/u.test(body.slice(end, end + 2))) return true;
+  }
+  return false;
+}
+
+// Phrase searches can return many equally ranked inflections. Use ordinary
+// relevance to choose among them, but only read hits from the original search.
+function intersectWindow(results: unknown[], other: unknown[], limit: number, quoted: boolean): unknown[] {
+  const byId = new Map<string, number>();
+  for (const [index, hit] of (quoted ? results : other).entries()) {
+    if (isRecord(hit) && typeof hit.id === 'string' && !byId.has(hit.id)) byId.set(hit.id, index);
+  }
+  // Keep the leading hits even if the other query drops a term.
+  const chosen = new Set<number>();
+  for (let i = 0; i < Math.min(2, limit - 1); i++) chosen.add(i);
+  for (const [index, hit] of (quoted ? other : results).entries()) {
+    if (!isRecord(hit) || typeof hit.id !== 'string') continue;
+    const position = byId.get(hit.id);
+    if (position === undefined) continue;
+    byId.delete(hit.id);
+    chosen.add(quoted ? position : index);
+    if (chosen.size === limit) break;
+  }
+  for (let i = 0; i < results.length && chosen.size < limit; i++) chosen.add(i);
+  return [...chosen].sort((a, b) => a - b).map(index => results[index]);
+}
+
 type TitleIndex = Map<string, PagefindSearchResult[]>;
 
 const cachedIndexes = new WeakMap<PagefindModule, Map<string, Promise<TitleIndex>>>();
@@ -278,9 +321,18 @@ export class PagefindAdapter {
         for (const part of this.segmenter.segment(unquoted)) if (part.isWordLike) words++;
         segmentCount = Math.max(2, words);
       }
-      const candidates = literal && results.length > maxResults
-        ? await phraseWindow(results, maxResults, segmentCount, async () => searchResults(await lookup('"' + literal + '"')))
-        : results.slice(0, maxResults);
+      const words = !found.size && !literal && maxResults > 1 ? wordPhrase(text) : undefined;
+      const target = words && foldPhrase(words.value, language);
+      let candidates = results.slice(0, maxResults);
+      if (results.length > maxResults) {
+        if (literal) {
+          candidates = await phraseWindow(results, maxResults, segmentCount, async () => searchResults(await lookup('"' + literal + '"')));
+        } else if (words && (words.quoted || results.some((row, i) => i >= maxResults && longestRun(row) >= words.count))) {
+          const other = await lookup(words.quoted ? words.value : '"' + words.value + '"');
+          if (generation !== this.generation) return [];
+          candidates = intersectWindow(results, searchResults(other), maxResults, words.quoted);
+        }
+      }
       if (generation !== this.generation) return [];
       const fragments = await Promise.all(candidates.map(async result => {
         if (generation !== this.generation) return undefined;
@@ -293,11 +345,11 @@ export class PagefindAdapter {
           (data.excerpt !== undefined && typeof data.excerpt !== 'string')) {
           throw new Error('Pagefind returned invalid result data');
         }
-        // Strip only Pagefind's segmentation markers. Preserve whitespace,
-        // punctuation and case, and never join titles to body text.
-        const raw = literal && typeof data.raw_content === 'string'
+        // Never join titles to body text. For CJK only strip segmentation
+        // markers, preserving whitespace, punctuation and case.
+        const raw = (literal || target) && typeof data.raw_content === 'string'
           ? data.raw_content.replace(/\u200b/gu, '').normalize('NFC') : undefined;
-        const exact = Boolean(literal && raw?.includes(literal));
+        const exact = Boolean(raw && (target ? containsWords(foldPhrase(raw, language), target) : literal && raw.includes(literal)));
         if (phrase && !exact) return undefined;
         const fragment = {
           id: typeof result.id === 'string' ? result.id : data.url,
@@ -316,7 +368,8 @@ export class PagefindAdapter {
         return { fragment, exact };
       }));
       if (generation !== this.generation) return [];
-      if (unquoted) fragments.sort((a, b) => (b?.exact ? 1 : 0) - (a?.exact ? 1 : 0));
+      const uniquePhrase = words && new Set(fragments.flatMap(hit => hit?.exact ? [resultKey(hit.fragment.url)] : [])).size === 1;
+      if (unquoted || uniquePhrase) fragments.sort((a, b) => (b?.exact ? 1 : 0) - (a?.exact ? 1 : 0));
       for (const hit of fragments) {
         if (!hit) continue;
         const { fragment } = hit;

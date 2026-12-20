@@ -22,6 +22,89 @@ function fragment(id: string, raw?: string) {
 
 beforeEach(() => { search.mockReset(); });
 
+it.each([false, true])('confirms one literal URL among inflections (quoted=%s)', async quoted => {
+  const text = 'Les cafés';
+  const results = [
+    fragment('stem', 'Le café'),
+    fragment('inside', 'Elles cafés, les cafésverts, 𐐀les cafés, les cafés_2'),
+    fragment('accent', 'Les cafes'),
+    fragment('match', '« LES\n  CAFE\u0301S »'),
+    fragment('unknown'),
+  ];
+  search.mockResolvedValueOnce({ results });
+  const hits = await new PagefindAdapter(url, 'fr').search(quoted ? '"' + text + '"' : text);
+  expect(hits.map(hit => hit.id)).toEqual(['match', 'stem', 'inside', 'accent', 'unknown']);
+  expect(search).toHaveBeenCalledOnce();
+});
+
+it('retains native order for multiple literal URLs and promotes duplicate evidence only once', async () => {
+  const text = 'bunte Blumen';
+  const a = fragment('a', 'bunten Blumen');
+  const b = fragment('b', text);
+  const c = fragment('c', 'Auch bunte Blumen.');
+  const adapter = new PagefindAdapter(url, 'de');
+  search.mockResolvedValueOnce({ results: [a, b, c] }).mockResolvedValueOnce({ results: [a, b, b] });
+  expect((await adapter.search(text)).map(hit => hit.id)).toEqual(['a', 'b', 'c']);
+  expect((await adapter.search(text)).map(hit => hit.id)).toEqual(['b', 'a']);
+});
+
+it.each([false, true])('chooses among crowded phrases using only original IDs (quoted=%s)', async quoted => {
+  const text = 'storing warm water';
+  const exact = '"' + text + '"';
+  const results = [
+    fragment('first', 'water stored warm'),
+    fragment('second', 'stored warm water'),
+    fragment('third', 'stores warm water'),
+    { ...fragment('late', text), words: [4, 5, 5, 6] },
+  ];
+  const metadata = [fragment('other'), fragment('late'), fragment('late'), fragment('second')];
+  search.mockResolvedValueOnce({ results }).mockResolvedValueOnce({ results: metadata });
+  const hits = await new PagefindAdapter(url, 'en').search(quoted ? exact : text, 3);
+  expect(hits.map(hit => hit.id)).toEqual(['late', 'first', 'second']);
+  const options = { filters: { language: 'en' } };
+  expect(search.mock.calls).toEqual(quoted ? [[exact, options], [text, options]] : [[text, options], [exact, options]]);
+  expect(results.map(hit => hit.data.mock.calls.length)).toEqual([1, 1, 0, 1]);
+  for (const hit of metadata) expect(hit.data).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('uses ordinary relevance to resolve tied inflections (quoted=%s)', async quoted => {
+  const results = ['a', 'b', 'c', 'd'].map(id => ({ ...fragment(id, 'shining stars'), words: [0, 1] }));
+  search.mockResolvedValueOnce({ results }).mockResolvedValueOnce({ results: [...results].reverse() });
+  const text = quoted ? '"shining star"' : 'shining star';
+  const hits = await new PagefindAdapter(url).search(text, 3);
+  expect(hits.map(hit => hit.id)).toEqual(quoted ? ['a', 'b', 'd'] : ['a', 'b', 'c']);
+});
+
+it('fills a quoted window from its original results when ordinary IDs are unrelated', async () => {
+  const results = ['a', 'b', 'c'].map(id => fragment(id));
+  search.mockResolvedValueOnce({ results }).mockResolvedValueOnce({ results: [fragment('elsewhere')] });
+  expect((await new PagefindAdapter(url).search('"morning rain"', 2)).map(hit => hit.id)).toEqual(['a', 'b']);
+  expect(results[2].data).not.toHaveBeenCalled();
+});
+
+it.each(['autumn maple leaves', 'maple "tree"', 'maple +tree', '"maple" "tree"'])(
+  'skips the extra lookup for incomplete runs or query syntax in %s', async text => {
+    const late = { ...fragment('late'), words: [3, 3, 4, 7] };
+    search.mockResolvedValueOnce({ results: [fragment('first'), fragment('second'), late] });
+    expect((await new PagefindAdapter(url).search(text, 2)).map(hit => hit.id)).toEqual(['first', 'second']);
+    expect(search).toHaveBeenCalledOnce();
+    expect(late.data).not.toHaveBeenCalled();
+  },
+);
+
+it('abandons an interrupted phrase lookup before data and propagates an invalid response', async () => {
+  const adapter = new PagefindAdapter(url);
+  const results = ['a', 'b', 'c'].map(id => ({ ...fragment(id), words: [0, 1] }));
+  search.mockResolvedValueOnce({ results }).mockImplementationOnce(async () => {
+    adapter.cancelPending();
+    return { results };
+  });
+  expect(await adapter.search('зимний лес', 2)).toEqual([]);
+  search.mockResolvedValueOnce({ results }).mockResolvedValueOnce({});
+  await expect(adapter.search('зимний лес', 2)).rejects.toThrow('Local search failed');
+  for (const hit of results) expect(hit.data).not.toHaveBeenCalled();
+});
+
 it('resolves competing runs with filtered IDs before reading one window of original fragments', async () => {
   const text = '東京 大阪';
   const results = Array.from({ length: 8 }, (_, i) => ({

@@ -12,11 +12,22 @@ const client: NetronSearchClient = { search: async query => {
 
 function SearchFixture() {
   const [open, setOpen] = useState(false);
+  const trigger = React.useRef<HTMLButtonElement>(null);
+  React.useEffect(() => {
+    const openSearch = (event: KeyboardEvent) => {
+      if (event.key === 'k' && event.ctrlKey) {
+        event.preventDefault();
+        setOpen(true);
+      }
+    };
+    document.addEventListener('keydown', openSearch);
+    return () => document.removeEventListener('keydown', openSearch);
+  }, []);
   const locale = new URLSearchParams(location.search).get('locale') ?? 'en';
   return <PrismProvider mode={matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'}>
-    <Button onClick={() => setOpen(true)}>Search documentation</Button>
+    <Button ref={trigger} onClick={() => setOpen(true)}>Search documentation</Button>
     <LumenSearchDialog open={open} onClose={() => setOpen(false)} defaultTab="semantic" rpcClient={client}
-      locale={locale} pagefindLanguage="en" />
+      locale={locale} pagefindLanguage="en" returnFocusRef={trigger} />
     <p id="guide">Documentation</p>
   </PrismProvider>;
 }

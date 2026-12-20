@@ -67,6 +67,12 @@ The documentation catalog pairs rendered examples with their checked-in TypeScri
 
 `CursorPagination` in `@omnitron-dev/prism/components/table` provides controlled first, previous and next actions for opaque server cursors. The application supplies available actions, pending state, localized labels and observed item counts. Keyboard focus survives a pending request and the final page. Applications can use the same control for page replacement or appending results.
 
+## Navigation and focus
+
+The `Menu` component accepts `aria-label` or `aria-labelledby` for the menu list. A temporary `Drawer` can receive a `returnFocusRef` to its trigger and a `fallbackFocusRef` to a visible alternative if a layout change hides or removes that trigger. Focus returns after the exit transition without scrolling the page.
+
+For server-rendered links, import `useDocSidebarScroll` from `@omnitron-dev/prism/components/doc-layout`. Call `useDocSidebarScroll(rootRef, { title, firstItem, activeId })` with a ref to the inner navigation, a stable first item ID and the active document ID. Mark the current link with `aria-current="page"` and place the navigation inside its scrolling region. Set `enabled: false` to suspend restoration.
+
 ## Rich text fields
 
 `@omnitron-dev/prism/components/editor` uses `value` as the current HTML or stringified TipTap JSON document. A changed external value replaces the document, including clearing it. Echo the value returned by `onChange` to retain the current selection and undo history. External replacements do not emit `onChange`. Changing `editable` updates the live editor, so an inherited read-only field can become editable without remounting it.

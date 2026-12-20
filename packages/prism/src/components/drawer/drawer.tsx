@@ -8,7 +8,8 @@
  * @module components/drawer
  */
 
-import type { ReactNode } from 'react';
+import type { ReactNode, RefObject } from 'react';
+import { useOverlayFocusReturn } from '../../core/hooks/use-overlay-focus-return.js';
 import MuiDrawer from '@mui/material/Drawer';
 import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
@@ -48,6 +49,10 @@ export interface DrawerProps {
   children?: ReactNode;
   /** On close handler */
   onClose?: () => void;
+  /** Explicit opener for temporary drawers on platforms that do not focus a tapped button. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Visible alternative when a responsive layout removes or hides the opener. */
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
   /** Variant: permanent, persistent, or temporary */
   variant?: 'permanent' | 'persistent' | 'temporary';
   /** Props for the Paper component */
@@ -95,29 +100,42 @@ export function Drawer({
   footer,
   children,
   onClose,
+  returnFocusRef,
+  fallbackFocusRef,
   variant = 'temporary',
   PaperProps,
   sx,
 }: DrawerProps): ReactNode {
   const isHorizontal = anchor === 'left' || anchor === 'right';
   const drawerSize = isHorizontal ? { width } : { height };
+  const temporary = variant === 'temporary';
+  const onExited = useOverlayFocusReturn(temporary && !!open, { returnFocusRef, fallbackFocusRef, waitForExit: true });
 
   return (
     <MuiDrawer
       open={open}
       anchor={anchor}
       variant={variant}
-      onClose={onClose}
+      onClose={open ? onClose : undefined}
+      ModalProps={temporary ? {
+        disableRestoreFocus: true,
+        // MUI releases the trap before Slide finishes. Never tab into the
+        // still aria-hidden page in between, or activate a departing control.
+        onKeyDownCapture: open ? undefined : (event) => {
+          if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ') event.preventDefault();
+        },
+      } : undefined}
       transitionDuration={{ enter: 300, exit: 250 }}
       sx={sx}
       slotProps={{
         backdrop: { sx: { backdropFilter: 'blur(2px)' } },
-
+        transition: temporary ? { onExited } : undefined,
         paper: {
           sx: {
             ...drawerSize,
             display: 'flex',
             flexDirection: 'column',
+            pointerEvents: temporary && !open ? 'none' : undefined,
           },
           ...PaperProps,
         }
@@ -156,6 +174,7 @@ export function Drawer({
         sx={{
           flex: 1,
           overflow: 'auto',
+          overscrollBehavior: 'contain',
           p: 2,
         }}
       >

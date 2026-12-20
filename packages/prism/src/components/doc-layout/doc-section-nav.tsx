@@ -19,6 +19,8 @@ export interface DocSectionNavProps {
   ariaLabel?: string;
   /** Leave undefined to follow ScrollSpy; null explicitly clears the selection. */
   activeId?: string | null;
+  /** Opt-in stable heading key shared by a server and client rendering host. */
+  focusKeyAttribute?: `data-${string}`;
   className?: string;
 }
 
@@ -26,7 +28,7 @@ export interface DocSectionNavProps {
  * Right-side table of contents connected to ScrollSpy.
  * Native document anchors with a current-section indicator.
  */
-export function DocSectionNav({ headings, title = 'On this page', ariaLabel, activeId, className }: DocSectionNavProps) {
+export function DocSectionNav({ headings, title = 'On this page', ariaLabel, activeId, focusKeyAttribute, className }: DocSectionNavProps) {
   const { activeId: observedId } = useScrollSpy();
   const current = activeId === undefined ? observedId : activeId;
 
@@ -66,6 +68,7 @@ export function DocSectionNav({ headings, title = 'On this page', ariaLabel, act
             <Box key={heading.id} component="li" sx={{ m: 0, p: 0 }}>
               <Link
                 href={`#${encodeURIComponent(heading.id)}`}
+                {...(focusKeyAttribute?.startsWith('data-') && { [focusKeyAttribute]: heading.id })}
                 aria-current={isActive ? 'location' : undefined}
                 underline="none"
                 sx={(theme) => ({

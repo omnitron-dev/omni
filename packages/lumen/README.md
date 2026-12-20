@@ -57,6 +57,8 @@ Set `trailingSlash: true` for directory output (`docs/api/index.html`). Both loc
 
 Under a deployment prefix such as `/manual/`, pass `pagefindUrl="/manual/pagefind/pagefind.js"` to a custom `LumenSearchDialog`. Pagefind resolves results relative to that deployed index. The public URLs returned by `buildSearchIndex` include the configured prefix and follow the page's trailing-slash policy.
 
+Deploy the whole `pagefind/` directory together. For Japanese, a build with Japanese ICU support compares the published fragments with `Intl.Segmenter` and emits `lumen-segments.ja.<hash>.json` when it finds unambiguous differences. Both generated clients load the table on demand and verify its digest and the index it belongs to. Serve the site over HTTPS or localhost for browser integrity checks. Rebuild the clients and data together when the content or build runtime changes.
+
 ## Build and publication
 
 Lumen renders up to four documents at once. Set `renderConcurrency` in the site configuration to a positive integer to fit the available memory and I/O. A document's 30-second render deadline starts when it gets a slot. Between pages the renderer yields to Node's event loop so suspended pages can receive module reads and timers can fire. A failed page cancels active siblings and leaves queued documents unstarted. Routes and manifest entries retain corpus order across different completion times.

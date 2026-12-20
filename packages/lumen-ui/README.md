@@ -88,6 +88,12 @@ A client-side preview render error stays inside the preview through Prism's shar
 
 Component source and built Markdown fences share `--lumen-code-font-size`, which defaults to `0.875rem`. Set that token on a common ancestor to change their code size together.
 
+## Keeping interactions intact during activation
+
+Use the same unique `data-lumen-focus` value on the server control and its interactive counterpart. Put `data-lumen-scroll` on each matching scroll container to transfer both offsets. A focusable table container can carry both keys. Keys are local to one island and each attribute has its own namespace. `DocSectionNav` uses the heading ID for its native links.
+
+The shell lets native pointer and keyboard activation finish before replacing the preview. If the focused control has no unambiguous, focusable counterpart, its preview remains usable until focus leaves. The shell does not simulate clicks or copy input values. Keep already interactive content outside an island when the client does not need to replace it.
+
 ## Runtime boundaries
 
 Islands mount through portals into static hosts, preserving the shell's context. They do not create independent React roots or hydrate arbitrary third-party HTML. Use one manager per document, unique island IDs and host-owned component registrations. Activation supports `load`, `visible`, `interaction` and `idle`. The server content stays visible while a lazy component waits. Its live portal replaces that content in the same React commit; a suspended island does not block its neighbours. Ordinary counter, chart and menu updates do not trigger a full document scan.
@@ -122,6 +128,8 @@ import { LumenSearchDialog } from '@omnitron-dev/lumen-ui/search'
   debounceMs={90}
 />
 ```
+
+Closing the dialog restores focus without scrolling the document. Pass `returnFocusRef` pointing at a visible search button to give keyboard users a fallback when the element that opened search has been removed or scrolled out of view. A visible original control retains priority.
 
 The dialog and `LumenSearchDialogContent` use the surrounding Lumen locale or the HTML language when `locale` is omitted. English, Russian, Ukrainian, German, Spanish, French, Japanese and Chinese include translated labels, navigation, errors and counts. Pass `messages` as a partial `LumenSearchMessages` object to customize text. The `resultCount(number)` and `noResults(query)` callbacks return plain text.
 

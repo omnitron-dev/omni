@@ -2,7 +2,7 @@
 
 import { ChevronDownIcon, ChevronRightIcon } from '../../icons/controls.js';
 
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import List from '@mui/material/List';
@@ -83,15 +83,32 @@ function revealCurrentRow(root: HTMLElement, owner: HTMLElement, savedPosition?:
   if (Number.isFinite(nearest)) owner.scrollTop += nearest < 0 ? Math.floor(nearest) : Math.ceil(nearest);
 }
 
-export function DocSidebar({ items, activeId, onItemClick, title, compact = false }: DocSidebarProps) {
-  const rootRef = useRef<HTMLDivElement>(null);
+export interface DocSidebarScrollOptions {
+  title?: string;
+  firstItem?: string;
+  activeId?: string;
+  enabled?: boolean;
+}
+
+/** Restore a documentation rail without replacing its native links or disclosures.
+ * The ref owns the current-page links; its nearest scrollable navigation landmark
+ * owns the scroll position. An open drawer is always a separate reading surface.
+ */
+export function useDocSidebarScroll(rootRef: RefObject<HTMLElement | null>, options: DocSidebarScrollOptions) {
+  useSidebarScroll(rootRef, options);
+}
+
+function useSidebarScroll(
+  rootRef: RefObject<HTMLElement | null>,
+  { title, firstItem, activeId, enabled = true }: DocSidebarScrollOptions,
+  compact = false,
+  hasActivePage = true
+) {
   const restoredOwner = useRef<HTMLElement | null>(null);
   const scheduleReveal = useRef<(() => void) | undefined>(undefined);
   const [hasScrollOwner, setHasScrollOwner] = useState(false);
-  const firstItem = items[0]?.id;
-  const hasActivePage = activeId !== undefined && containsPage(items, activeId);
   useIsoLayoutEffect(() => {
-    const root = rootRef.current;
+    const root = enabled ? rootRef.current : null;
     const landmark = root && scrollableNavigation(root);
     setHasScrollOwner(!!landmark);
     if (!root || !landmark) return undefined;
@@ -107,6 +124,9 @@ export function DocSidebar({ items, activeId, onItemClick, title, compact = fals
       let savedPosition: number | undefined;
       if (restoredOwner.current !== owner) {
         restoredOwner.current = owner;
+        // The static rail may be usable long before the module loads. A
+        // reader's position or keyboard focus wins over stored history.
+        if (owner.scrollTop !== 0 || root.contains(root.ownerDocument.activeElement)) return;
         try {
           const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
           const key = navigation?.type === 'reload' || navigation?.type === 'back_forward' ? pageKey : scope;
@@ -148,9 +168,15 @@ export function DocSidebar({ items, activeId, onItemClick, title, compact = fals
       window.removeEventListener('pagehide', save);
       scheduleReveal.current = undefined;
     };
-  }, [activeId, compact, firstItem, hasActivePage, title]);
+  }, [activeId, compact, enabled, firstItem, hasActivePage, rootRef, title]);
 
-  const revealAfterExpansion = hasScrollOwner ? () => scheduleReveal.current?.() : undefined;
+  return hasScrollOwner ? () => scheduleReveal.current?.() : undefined;
+}
+
+export function DocSidebar({ items, activeId, onItemClick, title, compact = false }: DocSidebarProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const hasActivePage = activeId !== undefined && containsPage(items, activeId);
+  const revealAfterExpansion = useSidebarScroll(rootRef, { activeId, title, firstItem: items[0]?.id }, compact, hasActivePage);
   const compactIndex = () => {
     const leaves = (nodes: DocSidebarItem[], path: string[] = []): { item: DocSidebarItem; path: string }[] =>
       nodes.flatMap((item) => [

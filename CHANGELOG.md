@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Prism exposes `useDocSidebarScroll` for static navigation, accessible names for menus and a visible fallback for drawer focus. Lumen islands support explicit keys for focus and scroll position.
+- Verified applications can register rollback compatibility facts at startup. The execution owner checks every process against the live application generation. Missing evidence from older processes prevents automatic handoff.
+- An administrator can review a refused installation and authorize a single new attempt against the same completed Files transfer. The retry preserves the original receipt and does not activate the release.
+
+### Changed
+
+- Japanese search uses a small, verified rule table derived from the indexed text when the browser and Pagefind split words differently. Rebuild and deploy the complete search directory to use it.
+- Lumen ranks CJK and mixed-language phrases by consecutive Pagefind positions before fetching fragments. It checks the original text for contiguous matches and preserves the result limit, exact title priority and strict quoted search.
+- Local runtime verification now uses the workspace operation deadline and supports cancellation during verification.
+
+### Fixed
+
+- Search and drawers restore focus without moving the page. Lumen lets an active press finish on the server-rendered control before replacing it. ScrollSpy ignores unrelated dialog and nested scrolling events.
+- Lumen retries transient failures of individual and grouped Pagefind fragments once. Both browser modes preserve successful fragment reads and report persistent failures in the search dialog. Rebuild the site to update both generated clients.
+- Passive installation checks the regular and request-only entry points against their respective verified archive contents.
+- Gateway publication validates the bound routing configuration and reserves time for draining connections and restoring the previous route.
+
 ## [0.4.28] - 2026-12-20
 
 ### Fixed

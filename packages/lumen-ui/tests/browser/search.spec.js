@@ -2,6 +2,49 @@ import { expect } from '@playwright/test';
 import { createBrowserTest } from './browser-fixture.js';
 
 const test = createBrowserTest('search.html', { source: true });
+for (const width of [1360, 360]) {
+  test(`returning focus keeps the reading position at ${width}px`, async ({ page, url }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(url);
+    const trigger = page.getByRole('button', { name: 'Search documentation', exact: true });
+    await expect(trigger).toBeVisible();
+    await page.addStyleTag({ content: `
+      html { scroll-padding-top: 86px }
+      #root { min-height: 5000px }
+      #root > button { position: sticky; top: 12px }
+      #guide { position: absolute; top: 2100px }
+    ` });
+    await page.locator('#guide').evaluate(el => { el.tabIndex = 0; });
+    const guide = page.locator('#guide');
+    const field = page.getByRole('searchbox');
+    const close = async (expected, top) => {
+      await expect(field).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(expected).toBeFocused();
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+      expect(await page.evaluate(() => window.scrollY)).toBe(top);
+    };
+    const at = top => page.evaluate(y => window.scrollTo({ top: y, behavior: 'instant' }), top);
+    await at(1800);
+    // Locator clicks can center the button before dispatching the event.
+    const bounds = await trigger.boundingBox();
+    await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await close(trigger, 1800);
+    await guide.focus();
+    await page.keyboard.press('Control+k');
+    await close(guide, 1800);
+    await at(3200);
+    await page.keyboard.press('Control+k');
+    await close(trigger, 3200);
+    await guide.focus();
+    await page.keyboard.press('Control+k');
+    await expect(field).toBeFocused();
+    await guide.evaluate(el => el.remove());
+    const top = await page.evaluate(() => window.scrollY);
+    await close(trigger, top);
+  });
+}
+
 for (const viewport of [{ width: 1440, height: 1000 }, { width: 360, height: 740 }, { width: 640, height: 320 }]) {
   test(`search keeps its geometry through loading, results, empty and failed queries (${viewport.width}×${viewport.height})`, async ({ page, url }, info) => {
     await page.setViewportSize(viewport);

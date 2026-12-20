@@ -108,6 +108,9 @@ export interface MenuItemDef {
  * Props for Menu component.
  */
 export interface MenuProps {
+  /** Accessible name for the menu list, distinct from the trigger's label. */
+  'aria-label'?: string;
+  'aria-labelledby'?: string;
   /** Menu items */
   items: MenuItemDef[];
   /** Anchor element */
@@ -152,6 +155,8 @@ export interface MenuProps {
  * ```
  */
 export function Menu({
+  'aria-label': label,
+  'aria-labelledby': labelledBy,
   items,
   anchorEl,
   open,
@@ -176,6 +181,7 @@ export function Menu({
       anchorOrigin={anchorOrigin}
       transformOrigin={transformOrigin}
       slotProps={{
+        list: { 'aria-label': label, 'aria-labelledby': labelledBy },
         paper: {
           sx: { minWidth },
         },
@@ -315,6 +321,7 @@ export function ContextMenu({ items, children, ...menuProps }: ContextMenuProps)
         anchorReference="anchorPosition"
         anchorPosition={contextMenu !== null ? { top: contextMenu.mouseY, left: contextMenu.mouseX } : undefined}
         slotProps={{
+          list: { 'aria-label': menuProps['aria-label'], 'aria-labelledby': menuProps['aria-labelledby'] },
           paper: {
             sx: { minWidth: menuProps.minWidth ?? 180 },
           },

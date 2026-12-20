@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Portal handoff</title>
+  <style>
+    nav { height: 70px; width: 185px; overflow: auto; }
+    nav > div { width: 650px; height: 210px; }
+  </style>
+</head>
+<body>
+  <!--ssr-islands-->
+  <button id="outside">Outside</button>
+  <div id="root"></div>
+  <script type="module" src="./portal-handoff.tsx"></script>
+</body>
+</html>

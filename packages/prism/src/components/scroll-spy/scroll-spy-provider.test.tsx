@@ -61,6 +61,37 @@ describe('ScrollSpyProvider lifecycle', () => {
     await frame(); expect(host.textContent).toBe('first');
   });
 
+  it('retains a clamped destination while using a dialog or independent scroll area', async () => {
+    const rail = document.createElement('main');
+    Object.defineProperties(rail, { clientHeight: { value: 400 }, scrollHeight: { value: 1000 } });
+    rail.scrollTop = 600;
+    rail.append(heading('near', 120), heading('last', 240));
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const nested = document.createElement('nav');
+    nested.style.overflowY = 'auto';
+    Object.defineProperty(nested, 'scrollHeight', { value: 700 });
+    rail.append(dialog, nested);
+    document.body.append(rail);
+    history.replaceState(null, '', '#near');
+    try {
+      await act(async () => root.render(<ScrollSpyProvider root={rail} headingIds={['near', 'last']}><Current /></ScrollSpyProvider>));
+      await frame();
+      expect(host.textContent).toBe('near');
+      dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      dialog.dispatchEvent(new Event('touchmove', { bubbles: true }));
+      nested.dispatchEvent(new Event('wheel', { bubbles: true }));
+      rail.dispatchEvent(new Event('touchstart', { bubbles: true }));
+      await frame();
+      expect(host.textContent).toBe('near');
+      rail.dispatchEvent(new Event('wheel', { bubbles: true }));
+      await frame();
+      expect(host.textContent).toBe('last');
+    } finally {
+      history.replaceState(null, '', location.pathname);
+    }
+  });
+
   it('disconnects observers, listeners and the queued frame on unmount', async () => {
     const removedWindow = vi.spyOn(window, 'removeEventListener');
     const removedDocument = vi.spyOn(document, 'removeEventListener');
@@ -78,7 +109,7 @@ describe('ScrollSpyProvider lifecycle', () => {
     expect(disconnect).toHaveBeenCalled();
     expect(scheduled).toBeDefined();
     expect(cancelled).toHaveBeenCalledWith(scheduled);
-    for (const name of ['scroll', 'resize', 'hashchange', 'popstate', 'wheel', 'touchstart']) {
+    for (const name of ['scroll', 'resize', 'hashchange', 'popstate', 'wheel', 'touchmove']) {
       expect(removedWindow.mock.calls.some(([type]) => type === name)).toBe(true);
     }
     for (const name of ['click', 'keydown']) expect(removedDocument.mock.calls.some(([type]) => type === name)).toBe(true);

@@ -11,6 +11,7 @@
 import type { ReactNode, MouseEvent, Dispatch, SetStateAction } from 'react';
 import { useState, useCallback } from 'react';
 import Popover from '@mui/material/Popover';
+import Box from '@mui/material/Box';
 import { styled, alpha } from '@mui/material/styles';
 import type { PopoverProps, PopoverOrigin } from '@mui/material/Popover';
 import type { SxProps, Theme, CSSObject } from '@mui/material/styles';
@@ -249,21 +250,22 @@ export function CustomPopover({
       transformOrigin={transformOrigin}
       slotProps={{
         ...slotProps,
-        paper: {
-          ...(typeof slotProps?.paper === 'object' ? slotProps.paper : {}),
-          sx: [
-            paperStyles as SxProps<Theme>,
-            {
-              overflow: 'inherit',
-              [`& .${listClasses.root}`]: { minWidth },
-              [`& .${menuItemClasses.root}`]: { gap: 2 },
-            },
-            ...(typeof slotProps?.paper === 'object' && slotProps.paper && 'sx' in slotProps.paper
-              ? Array.isArray(slotProps.paper.sx)
-                ? slotProps.paper.sx
-                : [slotProps.paper.sx]
-              : []),
-          ],
+        paper: (state) => {
+          const paper = typeof slotProps?.paper === 'function' ? slotProps.paper(state) : slotProps?.paper;
+          return {
+            ...paper,
+            sx: [
+              paperStyles,
+              {
+                // Leave the arrow outside the paper while the contents can
+                // shrink and scroll within MUI's viewport-based maxHeight.
+                display: 'flex', flexDirection: 'column', overflow: 'visible',
+                [`& .${listClasses.root}`]: { minWidth },
+                [`& .${menuItemClasses.root}`]: { gap: 2 },
+              },
+              ...(Array.isArray(paper?.sx) ? paper.sx : [paper?.sx]),
+            ],
+          };
         },
       }}
       {...other}
@@ -278,7 +280,9 @@ export function CustomPopover({
           sx={arrow?.sx}
         />
       )}
-      {children}
+      <Box sx={{ minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain', borderRadius: 'inherit' }}>
+        {children}
+      </Box>
     </Popover>
   );
 }

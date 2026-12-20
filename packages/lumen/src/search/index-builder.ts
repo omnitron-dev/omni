@@ -6,6 +6,7 @@ import { canonicalRoutePath, corpusDocumentRoute } from '../corpus/routes.js';
 import { extractAstPlainText, projectCorpus, type CorpusProjectionOptions } from '../corpus/projection.js';
 import type { LumenConfig } from '../config/schema.js';
 import { pagefindClients } from './pagefind-clients.js';
+import { pagefindSegmentAssets } from './pagefind-segments.js';
 import { tokenizeMultilingual } from './tokenizer.js';
 
 // Inline markup must not introduce spaces into a title (especially in CJK).
@@ -151,7 +152,13 @@ export async function buildSearchIndex(
       files[path] = content;
       manifestEntries[path] = path;
     }
-    const clients = pagefindClients(result.files);
+    const segments = pagefindSegmentAssets(result.files);
+    const clients = pagefindClients(result.files, segments);
+    for (const asset of segments) {
+      const path = 'pagefind/' + asset.path;
+      files[path] = asset.content;
+      manifestEntries[path] = path;
+    }
     for (const file of result.files) {
       const path = `pagefind/${file.path}`;
       files[path] = file.path === 'pagefind.js'

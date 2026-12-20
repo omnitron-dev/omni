@@ -69,6 +69,7 @@ export { usePrevious } from './hooks/use-previous.js';
 // Hooks - Events & DOM
 export { useEventListener } from './hooks/use-event-listener.js';
 export { useClickOutside } from './hooks/use-click-outside.js';
+export { useOverlayFocusReturn, type OverlayFocusReturnOptions } from './hooks/use-overlay-focus-return.js';
 
 // Hooks - Timers
 export { useInterval } from './hooks/use-interval.js';

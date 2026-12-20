@@ -138,13 +138,29 @@ export function ScrollSpyProvider({
       try { navigation = { id: decodeURIComponent(url.hash.slice(1)) }; } catch { navigation = null; }
       schedule();
     };
-    const manualScroll = () => { navigation = null; schedule(); };
+    // Scroll intent inside a modal or an independently scrolling rail does
+    // not release a clamped article anchor. A real scroll of the article
+    // still releases it through the measured change in position above.
+    const manualScroll = (event: Event) => {
+      if (!navigation || event.defaultPrevented) return;
+      if (event.target instanceof view.Element) {
+        const target = event.target;
+        if (target.closest('dialog, [aria-modal="true"], [role="dialog"], [role="menu"], [role="listbox"], input, textarea, select, [contenteditable]')) return;
+        if (event instanceof view.KeyboardEvent && event.key === ' ' && target.closest('button, [role="button"], summary')) return;
+        for (let node: Element | null = target; node && node !== scroller && node !== doc.body; node = node.parentElement) {
+          if (node.scrollHeight > node.clientHeight && /^(auto|scroll|overlay)$/.test(view.getComputedStyle(node).overflowY)) return;
+        }
+      }
+      navigation = null;
+      schedule();
+    };
     const key = (event: KeyboardEvent) => {
-      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) manualScroll();
+      if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) manualScroll(event);
     };
     scrollTarget.addEventListener('scroll', schedule, { passive: true });
     scrollTarget.addEventListener('wheel', manualScroll, { passive: true });
-    scrollTarget.addEventListener('touchstart', manualScroll, { passive: true });
+    scrollTarget.addEventListener('touchmove', manualScroll, { passive: true });
     view.addEventListener('resize', schedule);
     view.addEventListener('hashchange', hashChanged);
     view.addEventListener('popstate', hashChanged);
@@ -159,7 +175,7 @@ export function ScrollSpyProvider({
       mutations.disconnect();
       scrollTarget.removeEventListener('scroll', schedule);
       scrollTarget.removeEventListener('wheel', manualScroll);
-      scrollTarget.removeEventListener('touchstart', manualScroll);
+      scrollTarget.removeEventListener('touchmove', manualScroll);
       view.removeEventListener('resize', schedule);
       view.removeEventListener('hashchange', hashChanged);
       view.removeEventListener('popstate', hashChanged);

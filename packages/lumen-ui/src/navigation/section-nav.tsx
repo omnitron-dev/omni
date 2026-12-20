@@ -23,5 +23,8 @@ export function DocSectionNav(props: DocSectionNavProps): React.JSX.Element {
   const ids = useMemo(() => props.headings?.map(heading => heading.id) ?? [], [props.headings]);
   const headings = useMemo(() => props.headings?.map(({ id, title, level }) => ({ id, text: title, level })) ?? [], [props.headings]);
   return React.createElement(ScrollSpyProvider, { headingIds: ids, offset: props.offset, children: null },
-    React.createElement(PrismSectionNav, { headings, title: null, activeId: props.activeId, className: props.className, ariaLabel: props.ariaLabel }));
+    React.createElement(PrismSectionNav, {
+      headings, title: null, activeId: props.activeId, className: props.className,
+      ariaLabel: props.ariaLabel, focusKeyAttribute: 'data-lumen-focus',
+    }));
 }

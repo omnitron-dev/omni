@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useId } from 'react';
+import { useOverlayFocusReturn } from '@omnitron-dev/prism/core';
 import { Alert, Box, Dialog, DialogContent, IconButton, List, ListItem, ListItemButton, ListItemText, Stack, Tab, Tabs, TextField, Typography } from '@omnitron-dev/prism/ui';
 import { CloseIcon } from '@omnitron-dev/prism/icons';
 import { Scrollbar } from '@omnitron-dev/prism/components';
@@ -12,6 +13,8 @@ export interface LumenSearchDialogProps {
   open?: boolean;
   /** Callback invoked to close the dialog */
   onClose?: () => void;
+  /** Visible fallback when the original focus has gone away or is outside the viewport. */
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
   /** UI language. Defaults to the surrounding Lumen shell or the page language. */
   locale?: string;
   messages?: Partial<LumenSearchMessages>;
@@ -243,7 +246,7 @@ export function LumenSearchDialogContent({
   maxResults = 10,
   debounceMs = 100,
   onSelectResult,
-}: Omit<LumenSearchDialogProps, 'open' | 'className'>): React.JSX.Element {
+}: Omit<LumenSearchDialogProps, 'open' | 'className' | 'returnFocusRef'>): React.JSX.Element {
   const language = useSearchLocale(locale);
   const text = useMemo(() => getLumenSearchMessages(language, messages), [language, messages]);
   const indexLanguage = pagefindLanguage ?? language;
@@ -390,6 +393,7 @@ export function LumenSearchDialogContent({
 export function LumenSearchDialog({
   open = false,
   onClose,
+  returnFocusRef,
   initialQuery = '',
   defaultTab = 'local',
   pagefindUrl = '/pagefind/pagefind.js',
@@ -403,9 +407,10 @@ export function LumenSearchDialog({
   className,
 }: LumenSearchDialogProps): React.JSX.Element | null {
   const language = useSearchLocale(locale);
+  useOverlayFocusReturn(open, { fallbackFocusRef: returnFocusRef });
   if (!open) return null;
 
-  return <Dialog open onClose={onClose} maxWidth="sm" fullWidth className={className}
+  return <Dialog open disableRestoreFocus onClose={onClose} maxWidth="sm" fullWidth className={className}
     slotProps={{
       container: { sx: { alignItems: 'flex-start' } },
       paper: {

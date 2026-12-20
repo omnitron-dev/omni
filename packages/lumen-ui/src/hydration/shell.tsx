@@ -6,6 +6,7 @@ import { parseIslandProps, parseHydrationTrigger } from '@omnitron-dev/lumen-ast
 import { LumenContext, getIslandComponent, type LumenContextValue, type IslandComponent, type IslandRegistry } from './context.js';
 import { setupTrigger, type HydrationTrigger } from './triggers.js';
 import { DocumentTabs } from './document-tabs.js';
+import { ISLAND_SELECTOR, IslandGestures, replacePreview } from './portal-handoff.js';
 
 export interface LumenShellProps {
   children?: ReactNode;
@@ -34,8 +35,6 @@ interface DiscoveredIsland {
   rawTrigger: string | null;
   element: HTMLElement;
 }
-
-const ISLAND_SELECTOR = '.lumen-portal-island, [data-lumen-island], [data-widget]';
 
 let globalElementInstanceCounter = 0;
 const elementInstanceKeys = new WeakMap<HTMLElement, string>();
@@ -89,58 +88,40 @@ function discoverIsland(element: HTMLElement, previous?: DiscoveredIsland): Disc
   }
 }
 
-/** Disclosure keys belong to one island; ambiguous keys and nested scopes never match. */
-function disclosuresByKey(host: HTMLElement, roots: readonly Node[]): Map<string, HTMLDetailsElement | null> {
-  const result = new Map<string, HTMLDetailsElement | null>();
-  const selector = 'details[data-lumen-disclosure]';
-  for (const root of roots) {
-    if (root.nodeType !== 1) continue;
-    const element = root as Element;
-    const candidates = [
-      ...(element.matches(selector) ? [element as HTMLDetailsElement] : []),
-      ...element.querySelectorAll<HTMLDetailsElement>(selector),
-    ];
-    for (const disclosure of candidates) {
-      const key = disclosure.getAttribute('data-lumen-disclosure');
-      if (!key || disclosure.closest(ISLAND_SELECTOR) !== host) continue;
-      result.set(key, result.has(key) ? null : disclosure);
-    }
-  }
-  return result;
-}
-
-/** Replace server content only in the commit that inserts its live counterpart. */
-function IslandPortal({ host, children }: { host: HTMLElement; children: ReactNode }) {
+/** Mount the portal only when the preview can yield its active interaction. */
+function IslandPortal({ host, gestures, children }: { host: HTMLElement; gestures: IslandGestures; children: ReactNode }) {
   const fallback = useRef<Node[] | null>(null);
   if (fallback.current === null) fallback.current = Array.from(host.childNodes);
+  const [waiting, setWaiting] = useState<'press' | 'focus' | null>(() => gestures.active(host) ? 'press' : null);
   useLayoutEffect(() => {
-    // A suspended or abandoned render must leave the server document intact.
-    // React has committed the portal children before this layout effect runs,
-    // so removal cannot expose a blank frame or touch React-owned live nodes.
     const previous = (fallback.current ?? []).filter(node => node.parentNode === host);
-    const previousSet = new Set(previous);
-    const live = Array.from(host.childNodes).filter(node => !previousSet.has(node));
-    const current = disclosuresByKey(host, live);
-    const focused = host.ownerDocument.activeElement;
-    let nextFocus: HTMLElement | undefined;
-    for (const [key, disclosure] of disclosuresByKey(host, previous)) {
-      const replacement = current.get(key);
-      if (!disclosure || !replacement) continue;
-      replacement.open = disclosure.open;
-      const summary = [...disclosure.children].find(child => child.tagName === 'SUMMARY');
-      if (focused === summary) {
-        nextFocus = [...replacement.children].find(child => child.tagName === 'SUMMARY') as HTMLElement | undefined;
-      }
+    if (waiting) {
+      // If there is no matching visible control (e.g. a closed mobile
+      // drawer), keep the original menu usable until focus leaves it.
+      let disposed = false;
+      const retry = () => {
+        if (disposed || gestures.active(host)) return;
+        if (waiting === 'focus' && previous.some(node => node.contains(host.ownerDocument.activeElement))) return;
+        setWaiting(null);
+      };
+      const moved = () => queueMicrotask(retry);
+      const unsubscribe = gestures.afterRelease(retry);
+      host.addEventListener('focusout', moved);
+      retry();
+      return () => {
+        disposed = true;
+        unsubscribe();
+        host.removeEventListener('focusout', moved);
+      };
     }
-    for (const node of previous) host.removeChild(node);
-    // Read focus at commit, not at discovery: the reader may have left while
-    // code loaded. Also respect another control focused during DOM removal.
-    if (nextFocus && host.ownerDocument.activeElement === host.ownerDocument.body) {
-      nextFocus.focus({ preventScroll: true });
-    }
-    fallback.current = []; // Release detached server trees after the atomic swap.
-  }, [host]);
-  return createPortal(children, host);
+    // Recheck at commit. A lazy render may have started before the press.
+    // Abort the speculative mount before paint, leaving all SSR nodes intact.
+    if (previous.length && gestures.active(host)) setWaiting('press');
+    else if (previous.length && !replacePreview(host, previous)) setWaiting('focus');
+    else fallback.current = [];
+    return undefined;
+  }, [host, gestures, waiting]);
+  return waiting ? null : createPortal(children, host);
 }
 
 export function PortalIslandManager({
@@ -150,6 +131,7 @@ export function PortalIslandManager({
   pendingHydrateIdsRef,
 }: PortalIslandManagerProps): React.JSX.Element | null {
   const [, setRenderVersion] = useState(0);
+  const [gestures] = useState(() => new IslandGestures());
   const [discovered, setDiscovered] = useState<DiscoveredIsland[]>([]);
 
   // Element-identity keyed lifecycle refs (prevents stale string-ID collisions across DOM replacements)
@@ -166,6 +148,7 @@ export function PortalIslandManager({
     }
 
     const cleanups = cleanupsRef.current;
+    const stopGestures = gestures.listen(document);
     const activeElements = activeElementsRef.current;
 
     const notifyActiveIds = () => {
@@ -345,11 +328,12 @@ export function PortalIslandManager({
         hydrateHandlerRef.current = null;
       }
       mutationObserver?.disconnect();
+      stopGestures();
       cleanups.forEach((cleanup) => cleanup());
       cleanups.clear();
       activeElements.clear();
     };
-  }, [hydrateHandlerRef, pendingHydrateIdsRef]);
+  }, [hydrateHandlerRef, pendingHydrateIdsRef, gestures]);
 
   if (typeof window === 'undefined' || discovered.length === 0) {
     return null;
@@ -359,7 +343,7 @@ export function PortalIslandManager({
 
   for (const item of discovered) {
     if (item.element.isConnected && item.metadataError) {
-      portals.push(<IslandPortal key={item.instanceKey} host={item.element}>
+      portals.push(<IslandPortal key={item.instanceKey} host={item.element} gestures={gestures}>
         <p className="lumen-island-error" role="alert">Unable to load this component: invalid island metadata.</p>
       </IslandPortal>);
       continue;
@@ -369,11 +353,11 @@ export function PortalIslandManager({
       if (Component) {
         portals.push(
           <ErrorBoundary key={item.instanceKey} resetKeys={[Component, item.islandId, item.rawProps]}
-            fallback={({ error }) => <IslandPortal host={item.element}>
+            fallback={({ error }) => <IslandPortal host={item.element} gestures={gestures}>
               <p className="lumen-island-error" role="alert">{item.componentName} could not render. {error.message}</p>
             </IslandPortal>}>
             <Suspense fallback={null}>
-              <IslandPortal host={item.element}>{React.createElement(Component, item.props)}</IslandPortal>
+              <IslandPortal host={item.element} gestures={gestures}>{React.createElement(Component, item.props)}</IslandPortal>
             </Suspense>
           </ErrorBoundary>
         );

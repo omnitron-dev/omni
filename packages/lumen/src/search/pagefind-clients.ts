@@ -1,15 +1,20 @@
 import { computeContentHash } from '../manifest/hashing.js';
+import type { SegmentAsset } from './pagefind-segments.js';
 
 // Pagefind 1.6.0 drops index and filter errors at the end of cachedLoad.
 // Its public API then cannot distinguish missing shards from a valid result.
 // Adapt the two generated clients before SRI is calculated. Never modify the
 // host's fetch, the installed dependency, document fragments or the WASM.
-const shardFetch = String.raw`
+function shardFetch(hasSegments: boolean): string {
+  const match = hasSegments
+    ? String.raw`const segmentFile = /lumen-segments\.ja(?:-[a-z0-9]+)*\.[a-f0-9]{16}\.json$/.test(url);if (!segmentFile && !/\.pf_(?:index|filter|fragment)$/.test(url)) return fetch(url);`
+    : String.raw`if (!/\.pf_(?:index|filter|fragment)$/.test(url)) return fetch(url);`;
+  return String.raw`
 async lumenFetchShard(url) {
-  if (!/\.pf_(?:index|filter|fragment)$/.test(url)) return fetch(url);
+  ${match}
   let delay = 120;
   try {
-    const response = await fetch(url);
+    const response = await fetch(url${hasSegments ? ', segmentFile ? {cache:"no-cache"} : undefined' : ''});
     if (![408, 429, 500, 502, 503, 504].includes(response.status)) return response;
     const header = response.headers.get("Retry-After")?.trim();
     if (header) {
@@ -25,8 +30,75 @@ async lumenFetchShard(url) {
   return fetch(url, { cache: "reload" });
 }
 `;
+}
 
-function adaptClient(input: string, workerTag?: string): string {
+// The descriptor is baked into each generated client, before its worker
+// cache key and manifest are computed. A stale runtime must not combine
+// rules from one release with a different Pagefind entry or merged index.
+const segmentMethods = String.raw`
+async lumenReadSegments(asset, url, entry, language) {
+  const sha256 = async bytes => {
+    const hash = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  };
+  if (await sha256(entry) !== asset.index) throw Error("LUMEN_INDEX_MISMATCH");
+  const response = await this.throttledFetch(url);
+  if (!response.ok) throw Error("LUMEN_INDEX_UNAVAILABLE");
+  const bytes = await response.arrayBuffer();
+  if (await sha256(bytes) !== asset.digest) throw Error("LUMEN_INDEX_MISMATCH");
+  const data = JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(bytes));
+  if (data.schema !== 1 || data.language !== language || data.index !== asset.index ||
+      !Array.isArray(data.rules)) throw Error("LUMEN_INDEX_MISMATCH");
+  const words = new Map();
+  let limit = 0;
+  for (const rule of data.rules) {
+    const parts = rule.split("|");
+    const key = parts.join("");
+    if (parts.includes("") || words.has(key)) throw Error("LUMEN_INDEX_MISMATCH");
+    words.set(key, parts);
+    limit = Math.max(limit, key.length);
+  }
+  return { words, limit };
+}
+async lumenWords(segmenter, term, language) {
+  const locale = this.lumenLanguage;
+  const asset = (__LUMEN_SEGMENTS__)[locale];
+  if (!this.primary || !asset || !/^ja(?:-|$)/i.test(language) ||
+      !/[\p{Unified_Ideograph}\u3041-\u309f\u30a0-\u30ff]/u.test(term)) return segmenter.segment(term);
+
+  const url = this.basePath + asset.path;
+  const entry = this.lumenEntry;
+  let load = this.lumenTable;
+  if (!load || load.url !== url || load.entry !== entry) {
+    load = { url, entry, promise: this.lumenReadSegments(asset, url, entry, locale) };
+    this.lumenTable = load;
+    load.promise.catch(() => {
+      if (this.lumenTable === load) this.lumenTable = null;
+    });
+  }
+  const {words, limit} = await load.promise;
+  const tokens = Array.from(segmenter.segment(term.normalize("NFC")));
+  const result = [];
+  for (let i = 0; i < tokens.length;) {
+    let key = "", match, end = i + 1;
+    for (let j = i; j < tokens.length; j++) {
+      key += tokens[j].segment;
+      if (key.length > limit) break;
+      const parts = words.get(key);
+      if (parts) {
+        match = parts;
+        end = j + 1;
+      }
+    }
+    if (match) for (const segment of match) result.push({segment});
+    else result.push(tokens[i]);
+    i = end;
+  }
+  return result;
+}
+`;
+
+function adaptClient(input: string, segments: readonly SegmentAsset[], workerTag?: string): string {
   let script = input;
   // Check each exact call site once. A version change or an unrecognised
   // runtime must fail the build to prevent partial search.
@@ -48,7 +120,19 @@ function adaptClient(input: string, workerTag?: string): string {
     requireOnce('this.throttledFetch(`${this.basePath}fragment/${' + key + '}.pf_fragment`)');
   }
   const start = 'async performFetch(queued){try{const response=await ';
-  edit(start + 'fetch(queued.input);', shardFetch + start + 'this.lumenFetchShard(queued.input);');
+  edit(start + 'fetch(queued.input);', shardFetch(segments.length > 0) + start + 'this.lumenFetchShard(queued.input);');
+  if (segments.length) {
+    const directory = Object.fromEntries(segments.map(({ language, path, digest, index }) =>
+      [language, { path, digest, index }]));
+    edit('async lumenFetchShard(url) {',
+      segmentMethods.replace('__LUMEN_SEGMENTS__', JSON.stringify(directory)) + 'async lumenFetchShard(url) {');
+    edit('let entry_json=await entry_response.json();',
+      'this.lumenEntry=await entry_response.arrayBuffer();let entry_json=JSON.parse(new TextDecoder().decode(this.lumenEntry));');
+    edit('let index=this.findIndex(language);',
+      'let index=this.findIndex(language);this.lumenLanguage=Object.keys(this.languages).find(key=>this.languages[key]===index);');
+    edit('for(const{segment:word}of wordSegmenter.segment(term))',
+      'for(const{segment:word}of await this.lumenWords(wordSegmenter,term,trueLanguage))');
+  }
   for (const kind of ['index', 'filter']) {
     const [method, cache] = kind === 'index' ? ['loadChunk', 'loaded_chunks'] : ['loadFilterChunk', 'loaded_filters'];
     const url = '`${this.basePath}' + kind + '/${hash}.pf_' + kind + '`';
@@ -69,13 +153,15 @@ function adaptClient(input: string, workerTag?: string): string {
   return script;
 }
 
-export function pagefindClients(files: readonly { path: string; content: Uint8Array }[]) {
+export function pagefindClients(
+  files: readonly { path: string; content: Uint8Array }[], segments: readonly SegmentAsset[] = [],
+) {
   function read(path: string) {
     const matches = files.filter(file => file.path === path);
     if (matches.length !== 1) throw Error('Expected one Pagefind runtime at ' + path);
     return new TextDecoder('utf-8', { fatal: true }).decode(matches[0]!.content);
   }
-  const worker = adaptClient(read('pagefind-worker.js'));
-  const main = adaptClient(read('pagefind.js'), computeContentHash(worker, 16));
+  const worker = adaptClient(read('pagefind-worker.js'), segments);
+  const main = adaptClient(read('pagefind.js'), segments, computeContentHash(worker, 16));
   return { worker, main };
 }

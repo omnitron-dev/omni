@@ -10,7 +10,7 @@ type Runtimes = { a: string; b: string; c: string; operator: string };
 const dist = (root: string) => path.join(root, 'packages/0/dist');
 const units = { owner: 'omnitron-owner.service', backend: 'omnitron-daemon.service' } as const;
 const unitDirectory = '/etc/systemd/system';
-const base = '/opt/omnitron-transition';
+const base = '/var/lib/omnitron-transition';
 const digest = /^[a-f0-9]{64}$/;
 
 async function checkSource(root: string) {

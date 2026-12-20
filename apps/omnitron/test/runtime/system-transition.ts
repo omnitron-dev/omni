@@ -27,7 +27,21 @@ const tmp = env['RUNNER_TEMP'];
 assert(tmp && path.isAbsolute(tmp) && await fs.realpath(tmp) === tmp);
 assert.equal(outfile, path.join(tmp, 'system-transition.json'));
 assert(!await fs.pathExists(outfile));
-const base = '/opt/omnitron-transition';
+const base = '/var/lib/omnitron-transition';
+// Hosted images may grant the runner group write access to tool directories.
+// Check the whole path before installation and both entry points afterwards.
+// Never chmod a shared directory to make the operator pass admission.
+async function checkAdministratorPath(file: string, directory = false) {
+  assert.equal(await fs.realpath(file), file);
+  for (let part = file; ; part = path.dirname(part)) {
+    const stat = await fs.lstat(part);
+    assert(stat.uid === 0 && !(stat.mode & 0o022) &&
+      (part === file && !directory ? stat.isFile() : stat.isDirectory()),
+    'Unsafe transition fixture path ' + part);
+    if (part === '/') return;
+  }
+}
+await checkAdministratorPath(path.dirname(base), true);
 const root = (...argv: string[]) => $.execute({ command: '/usr/bin/sudo', args: ['-n', '--', ...argv],
   shell: false, timeout: 240_000, adapter: 'local' });
 const builds = { a: base + '/a', b: base + '/b', c: base + '/c', operator: base + '/operator' };
@@ -83,6 +97,8 @@ await root('/usr/bin/install', '-m', '0755', builds.operator + '/node', sharedNo
 await root('/usr/bin/cmp', '--', builds.operator + '/node', sharedNode);
 const node = await fs.lstat(sharedNode);
 assert(node.isFile() && node.uid === 0 && (node.mode & 0o7777) === 0o755);
+await checkAdministratorPath(sharedNode);
+await checkAdministratorPath(builds.operator + '/packages/0/dist/cli/omnitron.js');
 const started = new Date().toISOString();
 mark('install-source-pair-and-handoff');
 const site = await setupTransitionSite(builds);

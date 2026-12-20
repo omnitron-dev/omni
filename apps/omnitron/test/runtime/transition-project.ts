@@ -13,7 +13,7 @@ import type { SystemPairProject } from '../../src/shared/dto/runtime-update.js';
 type Site = { account: string; instance: string; state: string; run(args: string[]): Promise<any> };
 type Builds = { a: string; b: string; c: string; operator: string };
 type Binding = Omit<SystemPairProject, 'definitionSha256'>;
-const root = '/opt/omnitron-transition/fixture';
+const root = '/var/lib/omnitron-transition/fixture';
 const projects = ['transition-alpha', 'transition-beta'];
 const encode = (value: unknown) => JSON.stringify(value) + '\n';
 const hash = (bytes: string) => createHash('sha256').update(bytes).digest('hex');

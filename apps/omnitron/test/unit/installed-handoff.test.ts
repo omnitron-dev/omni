@@ -14,6 +14,7 @@ import { applyInstalledHandoff, inspectInstalledHandoff, reviewInstalledHandoff,
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import { installedEntryRevision } from '../../src/orchestrator/installed-execution.js';
 import type { StandbyPermit } from '../../src/orchestrator/standby-topology.js';
+import { inspectEnrolledSlot, recordInstalledSlot } from '../../src/project/installed-slot.js';
 import { handoffDeployment, InstalledReleaseHandoff, type HandoffRequest } from '../../src/project/release-handoff.js';
 import type { InstalledReleaseReceipt } from '../../src/release/installed-origin.js';
 import { RELEASE_RECEIPT, releaseTreeDigest } from '../../src/release/runtime-provenance.js';
@@ -147,8 +148,87 @@ async function fixture() {
     const { generation, apps } = source.slot === 'a' ? b : a;
     return { ...scope, operationId: randomUUID(), source, target: generation, apps, offset: 10000, expiresAt: Date.now() + 60_000 };
   };
-  return { root, host, admissions, retired, request, pids, current, handles };
+  return { root, host, admissions, retired, request, pids, current, handles, plans, db };
 }
+
+it('inspects an enrolled pair by its durable assignment through promotion and a fresh return', async () => {
+  const { host, request, plans, db, retired, admissions } = await fixture();
+  const first = await request();
+  const before = await inspectInstalledHandoff(scope, host);
+  const definition = '1'.repeat(64);
+  const policy = {
+    nodeId: 'host', owner: first.source.owner, inventory: first.source.inventory,
+    slots: {
+      a: { ...first.source, apps: [], identity: { release: 'release-a', manifestSha256: first.source.manifestSha256, prepared: '2'.repeat(64) } },
+      b: { ...first.target, apps: [], identity: { release: 'release-b', manifestSha256: first.target.manifestSha256, prepared: '3'.repeat(64) } },
+    },
+  };
+  const initial = vi.fn(async () => {
+    const current = await inspectInstalledHandoff(scope, host);
+    if (current.id !== before.id) throw Error('Initial listeners changed');
+    return current;
+  });
+  const inspect = () => inspectEnrolledSlot(scope, definition, policy, host, initial);
+  expect(await inspect()).toEqual(before);
+  const transfer = async (input: InstalledHandoffInput) => {
+    const { id, inventory } = await inspect();
+    const pair: HandoffRequest = {
+      ...scope, definition, nodeId: policy.nodeId, route: id, membership: inventory,
+      source: policy.slots[input.source.slot].identity, target: policy.slots[input.target.slot].identity,
+      statics: { source: input.source.tree, target: input.target.tree },
+      retention: { mode: 'applications-only', continuity: 'interrupted', sourcePlacement: '4'.repeat(64),
+        owner: policy.owner, inventory: policy.inventory, infrastructure: '5'.repeat(64),
+        forward: '6'.repeat(64), rollback: '7'.repeat(64) },
+    };
+    const receiver = new InstalledReleaseHandoff(pair, input, host);
+    const ticket = await receiver.review(pair);
+    const run = { request: pair, ticket, review: handoffDeployment(pair, ticket).digest };
+    const result = await receiver.execute(run);
+    return () => recordInstalledSlot(host.store, run, result);
+  };
+
+  const promote = await transfer(first);
+  await expect(inspect()).rejects.toThrow('Initial listeners changed');
+  const active = promote();
+  await db.dispose();
+  initial.mockClear();
+  expect((await inspect()).plan).toEqual(active.plan);
+  await expect(inspectEnrolledSlot(scope, '9'.repeat(64), policy, host, initial)).rejects.toThrow(/admission/);
+  await expect(inspectEnrolledSlot(scope, definition, { ...policy, nodeId: 'elsewhere' }, host, initial)).rejects.toThrow(/admission/);
+  const wrongTree = { ...policy.slots.a, tree: '8'.repeat(64) };
+  await expect(inspectEnrolledSlot(scope, definition, { ...policy, slots: { ...policy.slots, a: wrongTree } }, host, initial))
+    .rejects.toThrow(/assignment/);
+  plans['deployed']!.revision++;
+  await expect(inspect()).rejects.toThrow(/retired predecessor/);
+  plans['deployed']!.revision--;
+  const prior = host.execution.inspectStackExecution;
+  let changed = false;
+  host.execution.inspectStackExecution = async target => {
+    const plan = await prior(target);
+    if (!changed) {
+      changed = true;
+      db.kvDeleteSync('release:installed-slot:sample/public');
+    }
+    return plan;
+  };
+  await expect(inspect()).rejects.toThrow(/changed during inspection/);
+  host.execution.inspectStackExecution = prior;
+  promote();
+  const restore = await transfer(await request());
+  await expect(inspect()).rejects.toThrow(/assignment/);
+  const returned = restore();
+  const after = await inspect();
+  expect(after.plan).toEqual(returned.plan);
+  expect(after.id).not.toBe(before.id);
+  expect(after.plan.stack).toBe('deployed');
+  expect(after.plan.apps).not.toEqual(before.plan.apps);
+  const slot = db.kvGetSync<{ execution: { ticket: { request: string } } }>('release:installed-slot:sample/public');
+  db.kvDeleteSync('release:handoff:receiver:sample/public:' + slot!.execution.ticket.request);
+  await expect(inspect()).rejects.toThrow(/admission/);
+  expect(initial).not.toHaveBeenCalled();
+  expect(retired.size).toBe(2);
+  expect(admissions).toHaveLength(4);
+});
 
 it('reopens only the admitted handoff after losing the reply, even when the promoted service is degraded', async () => {
   const { host, root, admissions, request, retired } = await fixture();

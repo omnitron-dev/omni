@@ -68,7 +68,7 @@ import type { DeploymentRecoveryInput, PlacementProvisionIntent, RecoveryRelease
 import { handoffDeployment, retainedGatewayPair, verifyHandoffReceipt, type InstalledReleaseHandoff, type HandoffExecution,
   type HandoffRequest, type HandoffTicket } from '../project/release-handoff.js';
 import type { InstalledHandoffReceipt } from '../infrastructure/installed-handoff.js';
-import { effectiveStopDefinition, recordInstalledSlot } from '../project/installed-slot.js';
+import { effectiveStopDefinition, inspectEnrolledSlot, recordInstalledSlot } from '../project/installed-slot.js';
 import { oppositeInstalledStack, type InstalledStack } from '../shared/dto/stack-execution.js';
 import type { PipelineService } from './pipeline.service.js';
 import { loadIssuedRecoverySources, recoveryQualificationInputs } from '../project/recovery-sources.js';
@@ -879,8 +879,10 @@ export class ProjectService extends EventEmitter {
         throw Error('Initial gateway adoption must be confirmed before preparing listeners');
       return observed;
     };
+    const host = { gateway, execution: this.orchestrator, store: this.daemonStateStore };
     const { id, generation, inventory, plan } = this.requiresManagedPair && policy?.initial?.listeners
-      ? await inspectFirst() : await inspectInstalledHandoff(scope, { gateway, execution: this.orchestrator });
+      ? await inspectEnrolledSlot(scope, binding.fingerprint, policy, host, inspectFirst)
+      : await inspectInstalledHandoff(scope, host);
     this.assertHandoffIdle(scope);
     if (!isDeepStrictEqual(binding, await this.stopDefinition({ project, stack, applications: true }, true)))
       throw Error('The installed allocation changed during inspection');

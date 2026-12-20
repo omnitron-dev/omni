@@ -176,6 +176,13 @@ both directions and a compatible installed bootstrap. A recipient without
 a native installation adapter refuses overlap. A retained assignment still
 governs stop requests after a backend restart.
 
+An initial listener review applies only to the original process generations.
+After delegation the recipient verifies its durable assignment against the
+original admission, both installed releases, the selected route, the running
+generation and the retired predecessor. A return to the original ports also
+requires a fresh assignment. A missing or changed admission for a recorded
+slot blocks confirmation, even when the gateway responds.
+
 Both transition modes persist the reviewed pair before submission. Resume
 with the same mode. After confirmation Xec requires three matching healthy
 observations at least five seconds apart. A repeated unhealthy application

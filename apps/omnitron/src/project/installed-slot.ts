@@ -1,13 +1,14 @@
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
-import { GatewayHandoff } from '../infrastructure/gateway-handoff.js';
-import type { InstalledHandoffReceipt } from '../infrastructure/installed-handoff.js';
+import type { ManagedHandoff } from '../config/managed-handoff.js';
+import { GatewayHandoff, gatewaySelection, type GatewaySelection } from '../infrastructure/gateway-handoff.js';
+import { inspectInstalledHandoff, type InstalledHandoffHost, type InstalledHandoffReceipt } from '../infrastructure/installed-handoff.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
 import { GATEWAY_STATIC_ROOT } from '../services/static-carry-forward.js';
 import { oppositeInstalledStack, stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import type { NodeStackStopRequest, NodeStopDefinition } from './node-stack-stop.js';
-import { verifyHandoffReceipt, type HandoffExecution } from './release-handoff.js';
+import { installedHandoffAdmission, verifyHandoffReceipt, type HandoffExecution } from './release-handoff.js';
 import { topologyRevision } from './topology-plan.js';
 
 interface InstalledSlot {
@@ -58,6 +59,48 @@ interface SlotHost {
   execution: Pick<OrchestratorControl, 'inspectStackExecution'>;
   gatewayRoot?: string;
   requireRoute?: boolean;
+}
+
+type SlotObservation = GatewaySelection & Pick<Awaited<ReturnType<typeof inspectInstalledHandoff>>, 'inventory' | 'plan'>;
+
+/** Enrollment describes the original processes only. Once work has moved,
+ * follow the recipient's durable assignment through both directions. A live
+ * link without the matching assignment cannot authorize that change. */
+export async function inspectEnrolledSlot(scope: StackExecutionScope, definition: string,
+  policy: Pick<ManagedHandoff, 'nodeId' | 'owner' | 'inventory' | 'slots'>,
+  host: Pick<InstalledHandoffHost, 'store' | 'gateway' | 'gatewayRoot' | 'execution'>,
+  initial: () => Promise<SlotObservation>): Promise<SlotObservation> {
+  const read = () => host.store.kvGetSync<InstalledSlot>(slotKey(scope), { strict: true });
+  const saved = read();
+  if (saved === null) {
+    const observed = await initial();
+    if (read() !== null) throw Error('Installed assignment changed during enrollment');
+    return observed;
+  }
+
+  verifySlot(saved, scope);
+  const { execution: { request, ticket }, receipt } = saved;
+  const admission = installedHandoffAdmission(request, host.store);
+  if (!admission || !isDeepStrictEqual(ticket, admission.ticket) || request.definition !== definition ||
+      request.nodeId !== policy.nodeId || request.retention.owner !== policy.owner ||
+      request.retention.inventory !== policy.inventory || gatewaySelection(scope, admission.source).id !== receipt.from)
+    throw Error('The installed assignment differs from its admission');
+  const live = await inspectInstalledHandoff(scope, host);
+  const { listeners: _listeners, ...route } = live.generation;
+  const target = policy.slots[route.slot];
+  const source = policy.slots[route.slot === 'a' ? 'b' : 'a'];
+  const prior = admission.verified.plan;
+  if (!isDeepStrictEqual(request.source, source.identity) || !isDeepStrictEqual(request.target, target.identity) ||
+      admission.source.slot === route.slot || admission.source.tree !== source.tree || admission.source.build !== source.build ||
+      admission.source.owner !== policy.owner || admission.source.inventory !== policy.inventory ||
+      route.owner !== policy.owner || route.inventory !== policy.inventory || route.tree !== target.tree ||
+      route.build !== target.build || route.manifestSha256 !== target.identity.manifestSha256 ||
+      topologyRevision(route) !== ticket.nextRoute || live.id !== receipt.to || !isDeepStrictEqual(live.plan, receipt.plan) ||
+      prior.phase !== 'running' || prior.revision < 0 || !Number.isSafeInteger(prior.revision + 1) ||
+      !isDeepStrictEqual(live.destination, { ...prior, phase: 'stopped', revision: prior.revision + 1 }) ||
+      !isDeepStrictEqual(saved, read()) || !isDeepStrictEqual(admission, installedHandoffAdmission(request, host.store)))
+    throw Error('The installed assignment or its retired predecessor changed during inspection');
+  return live;
 }
 
 /** Resolve stop authority only on the recipient, after its unique managedOrigin

@@ -4,6 +4,8 @@ import { parseDocumentSync } from '@omnitron-dev/lumen-ast';
 import { CorpusGraph } from '../src/corpus/graph.js';
 import { defineLumenConfig } from '../src/config/define.js';
 import { buildSearchIndex } from '../src/search/index-builder.js';
+import { computeContentHash } from '../src/manifest/hashing.js';
+import { pagefindClients } from '../src/search/pagefind-clients.js';
 import { buildStaticSite } from '../src/ssg/ssg-engine.js';
 import { generateRouteMirrors } from '../src/ai/route-mirrors.js';
 
@@ -18,6 +20,27 @@ function corpus(locales: Array<string | undefined>): CorpusGraph {
 }
 
 describe('Pagefind language indexes', () => {
+  it('binds the generated module to the adapted worker bytes', async () => {
+    const { files } = await buildSearchIndex(corpus(['ja']));
+    const worker = files['pagefind/pagefind-worker.js']!;
+    const main = files['pagefind/pagefind.js']!;
+    expect(main).toContain('pagefind-worker.js?v=' + computeContentHash(worker, 16));
+    for (const script of [main, worker]) {
+      const text = typeof script === 'string' ? script : new TextDecoder().decode(script);
+      expect(text).toContain('LUMEN_INDEX_UNAVAILABLE');
+      expect(text).toContain('this.lumenFetchShard(queued.input)');
+    }
+  });
+
+  it('refuses an incomplete or changed runtime before publication', () => {
+    const file = (path: string, source: string) => ({ path, content: new TextEncoder().encode(source) });
+    const changed = file('pagefind-worker.js', 'pagefind_version="1.6.0"');
+    expect(() => pagefindClients([])).toThrow('Expected one');
+    expect(() => pagefindClients([changed, changed])).toThrow('Expected one');
+    expect(() => pagefindClients([changed])).toThrow('Unexpected Pagefind shard loader');
+    expect(() => pagefindClients([file('pagefind-worker.js', 'pagefind_version="2.0.0"')])).toThrow('Unsupported');
+  });
+
   it('keeps document languages separate and applies the default only to unlabelled documents', async () => {
     const config = defineLumenConfig({ title: 'Guide', locales: ['en', 'fr'], defaultLocale: 'en' });
     const result = await buildSearchIndex(corpus(['en', 'FR', undefined]), config);

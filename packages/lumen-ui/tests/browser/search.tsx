@@ -12,9 +12,11 @@ const client: NetronSearchClient = { search: async query => {
 
 function SearchFixture() {
   const [open, setOpen] = useState(false);
+  const locale = new URLSearchParams(location.search).get('locale') ?? 'en';
   return <PrismProvider mode={matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'}>
     <Button onClick={() => setOpen(true)}>Search documentation</Button>
-    <LumenSearchDialog open={open} onClose={() => setOpen(false)} defaultTab="semantic" rpcClient={client} />
+    <LumenSearchDialog open={open} onClose={() => setOpen(false)} defaultTab="semantic" rpcClient={client}
+      locale={locale} pagefindLanguage="en" />
     <p id="guide">Documentation</p>
   </PrismProvider>;
 }

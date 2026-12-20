@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Lumen retries a transient Pagefind index or filter failure once in both browser modes. An unavailable shard now produces a localized error. Retrying the search can recover in the same dialog. Rebuild the site to update both generated clients.
+- When an exact CJK phrase yields no hits, Lumen checks a bounded set of candidate fragments for the contiguous phrase. This recovers matches when the browser and index disagree on word boundaries.
+- Managed gateway enrollment checks the serving owner, listener installations and fresh rollback evidence. Missing evidence blocks the transition.
+
 ## [0.4.27] - 2026-12-19
 
 ### Added

@@ -16,6 +16,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function searchResults(response: unknown): unknown[] {
+  if (!isRecord(response) || !Array.isArray(response.results)) {
+    throw new Error('Pagefind returned an invalid search response');
+  }
+  return response.results;
+}
+
+function quotedCjkPhrase(query: string): string | undefined {
+  const phrase = /^"([^"]+)"$/u.exec(query.trim())?.[1];
+  if (phrase && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(phrase)) {
+    return phrase.normalize('NFC');
+  }
+  return undefined;
+}
+
 type TitleIndex = Map<string, PagefindSearchResult[]>;
 
 const cachedIndexes = new WeakMap<PagefindModule, Map<string, Promise<TitleIndex>>>();
@@ -160,14 +175,13 @@ export class PagefindAdapter {
         language = new Intl.Locale(language).language;
         if (!Object.hasOwn(directory, language)) return [];
       }
+      const lookup = (text: string) => language ? api.search(text, { filters: { language } }) : api.search(text);
       const [response, titles] = await Promise.all([
-        language ? api.search(query, { filters: { language } }) : api.search(query),
+        lookup(query),
         language && directory ? loadTitles(api, this.pagefindPath, language) : undefined,
       ]);
       if (generation !== this.generation) return [];
-      if (!isRecord(response) || !Array.isArray(response.results)) {
-        throw new Error('Pagefind returned an invalid search response');
-      }
+      let results = searchResults(response);
       // Promote exact titles even for words omitted by the full-text tokenizer.
       // A full title-only window needs no fragment reads.
       const found = new Map<string, PagefindSearchResult>();
@@ -177,17 +191,31 @@ export class PagefindAdapter {
           if (found.size === maxResults) return [...found.values()];
         }
       }
+      // Browser and index tokenizers can disagree on CJK word boundaries.
+      // Only an empty exact search warrants one broader candidate window.
+      const phrase = !found.size && !results.length ? quotedCjkPhrase(query) : undefined;
+      if (phrase) {
+        const candidates = await lookup(phrase);
+        if (generation !== this.generation) return [];
+        results = searchResults(candidates);
+      }
       // Pagefind discloses URLs only in data(). Fetch at most the original
       // window in parallel to avoid a second round-trip after deduplication.
-      const fragments = await Promise.all(response.results.slice(0, maxResults).map(async (result: unknown) => {
+      const fragments = await Promise.all(results.slice(0, maxResults).map(async result => {
+        if (generation !== this.generation) return undefined;
         if (!isRecord(result) || typeof result.data !== 'function') {
           throw new Error('Pagefind returned an invalid search result');
         }
         const data: unknown = await result.data();
+        if (generation !== this.generation) return undefined;
         if (!isRecord(data) || typeof data.url !== 'string' ||
           (data.excerpt !== undefined && typeof data.excerpt !== 'string')) {
           throw new Error('Pagefind returned invalid result data');
         }
+        // Strip only Pagefind's segmentation markers. Preserve whitespace,
+        // punctuation and case, and never join titles to body text.
+        if (phrase && (typeof data.raw_content !== 'string' ||
+          !data.raw_content.replace(/\u200b/gu, '').normalize('NFC').includes(phrase))) return undefined;
         return {
           id: typeof result.id === 'string' ? result.id : data.url,
           url: data.url,
@@ -199,6 +227,7 @@ export class PagefindAdapter {
       if (generation !== this.generation) return [];
       const prefix = evidencePrefix(query);
       for (const fragment of fragments) {
+        if (!fragment) continue;
         if (prefix && !supportsWord(prefix, fragment.title, fragment.excerpt)) continue;
         const key = resultKey(fragment.url);
         const match = found.get(key);

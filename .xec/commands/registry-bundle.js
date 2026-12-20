@@ -8,6 +8,8 @@ export function command(program) {
     .requiredOption('--workspace <directory>', 'Relative pnpm workspace root')
     .requiredOption('--framework-commit <sha>', 'Published SDK commit expected by release build')
     .requiredOption('--output <directory>', 'New private output directory, outside the checkout')
+    .option('--reuse-directory <directory>', 'Prior private registry bundle for an ancestor of this revision, offline only')
+    .option('--reuse-sha256 <digest>', 'Independently retained SHA-256 of the prior bundle.json')
     .option('--bootstrap', 'Prepare the framework workspace itself for a native toolchain build')
     .option('--pnpm-directory <directory>', 'Trusted directory containing the exact controller pnpm binary')
     .requiredOption('--managed-registry', 'Use the controller reader exclusively in the acquisition stage')

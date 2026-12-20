@@ -10,6 +10,7 @@ import { getExecutionSignal } from '@xec-sh/core';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { authenticatedRegistryCommand, controllerSession, projectRegistry } from '../release-registry.js';
 import { gitFor } from './stack.js';
+import { reviewBundleReuse, archivePath } from './registry-reuse.js';
 
 const platform = path.resolve(import.meta.dirname, '../..');
 const yaml = createRequire(new URL('../../apps/omnitron/package.json', import.meta.url))('yaml');
@@ -115,16 +116,14 @@ async function fixedArchive(pin, file, token, signal) {
 
 // This process never executes project code. Authenticated subprocesses run only
 // in a private staging area. Publish the data after the reader scope has ended.
-async function acquire(input, stage, data, signal, { session, run, download, bin }) {
+async function acquire(input, stage, data, signal, { session, run, download, bin, reuse }) {
   const store = path.join(data, 'store'), cache = path.join(data, 'cache');
   const options = { signal, timeoutMs: 30 * 60_000, envMode: 'replace', env: {
     PATH: bin ? bin + path.delimiter + process.env.PATH : process.env.PATH, HOME: stage, XDG_CACHE_HOME: cache, PNPM_CONFIG_CACHE_DIR: path.join(cache, 'pnpm'),
     PNPM_CONFIG_REGISTRY: projectRegistry, NPM_CONFIG_REGISTRY: projectRegistry,
     PNPM_HOME: path.join(stage, '.pnpm'),
+    ...(reuse && { COREPACK_ENABLE_NETWORK: '0', PNPM_CONFIG_OFFLINE: 'true' }),
   } };
-  await mkdir(cache);
-  await mkdir(store);
-  await mkdir(path.join(data, 'archives'));
   await writeFile(path.join(stage, 'package.json'), JSON.stringify(input.manifest));
   await writeFile(path.join(stage, 'pnpm-lock.yaml'), yaml.stringify(input.graph));
   await writeFile(path.join(stage, 'pnpm-workspace.yaml'), yaml.stringify({
@@ -133,16 +132,23 @@ async function acquire(input, stage, data, signal, { session, run, download, bin
       .filter(id => id.startsWith('@')).map(id => id.split('/')[0]))] } },
   }));
   assert.equal(await run(stage, 'pnpm', ['--version'], options), input.pnpm, 'Install the pinned pnpm on the controller first');
-  const token = await session(platform, projectRegistry, 'reader');
-  assert.ok(token, 'No managed registry reader');
-  const read = authenticatedRegistryCommand(token, run);
-  for (const pin of [input.native, ...input.archives]) {
-    signal?.throwIfAborted();
-    const file = pin === input.native ? 'pnpm.tgz'
-      : path.join('archives', Buffer.from(pin.integrity.slice(7), 'base64').toString('hex') + '.tgz');
-    await download(pin, path.join(data, file), token, signal);
+  let read = run;
+  if (reuse) {
+    await reuse.copy(data, signal);
+  } else {
+    await mkdir(cache);
+    await mkdir(store);
+    await mkdir(path.join(data, 'archives'));
+    const token = await session(platform, projectRegistry, 'reader');
+    assert.ok(token, 'No managed registry reader');
+    read = authenticatedRegistryCommand(token, run);
+    for (const pin of [input.native, ...input.archives]) {
+      signal?.throwIfAborted();
+      await download(pin, path.join(data, archivePath(input, pin)), token, signal);
+    }
   }
   const install = extra => read(stage, 'pnpm', ['install', '--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile',
+    ...(reuse ? ['--offline', '--verify-store-integrity'] : []),
     '--os', 'linux', '--cpu', 'x64', '--libc', 'glibc', '--store-dir', store, '--registry', projectRegistry, ...extra], options);
   try {
     if (input.unneeded.length) {
@@ -196,24 +202,32 @@ export async function prepareRegistryBundle(values,
     assert.ok(parent !== root && !parent.startsWith(root + path.sep), 'Keep artifacts outside source trees');
   const signal = getExecutionSignal();
   signal?.throwIfAborted();
+  const manifest = { protocol: values.bootstrap ? 'toolchain-1' : 1, projectCommit: revision, workspace, lockSha256: sum(lock), frameworkCommit,
+    platform: 'linux', arch: 'x64', pnpm: input.pnpm, archives: input.archives };
+  const reuse = await reviewBundleReuse(values, { git, project, platform, output, input, manifest });
   await mkdir(output, { mode: 0o700 });
   let committedData = false;
   try {
     const stage = await mkdtemp(path.join(output, 'prepare-'));
     const data = path.join(output, 'pending');
-    await mkdir(data);
-    await acquire(input, stage, data, signal, { session, run, download, bin });
+    await mkdir(data, { mode: 0o700 });
+    await acquire(input, stage, data, signal, { session, run, download, bin, reuse });
     await rm(stage, { recursive: true, force: true });
     signal?.throwIfAborted();
+    if (reuse) {
+      for (const file of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', ...input.local.map(pin => pin.file)])
+        await read(file);
+      await reuse.recheck(data);
+      signal?.throwIfAborted();
+    }
     assert.equal(await git('rev-parse', 'HEAD'), revision, 'Checkout moved during acquisition');
-    const manifest = { protocol: values.bootstrap ? 'toolchain-1' : 1, projectCommit: revision, workspace, lockSha256: sum(lock), frameworkCommit,
-      platform: 'linux', arch: 'x64', pnpm: input.pnpm, archives: input.archives };
     const body = JSON.stringify(manifest) + '\n';
     await writeFile(path.join(data, 'bundle.json'), body, { flag: 'wx' });
     const directory = path.join(output, 'bundle');
     await rename(data, directory);
     committedData = true;
-    return { directory, sha256: sum(body), packages: Object.keys(input.graph.packages).length, archives: input.archives.length };
+    return { directory, sha256: sum(body), packages: Object.keys(input.graph.packages).length, archives: input.archives.length,
+      ...(reuse && { reusedFrom: reuse.source }) };
   } finally {
     if (!committedData) await rm(output, { recursive: true, force: true });
   }

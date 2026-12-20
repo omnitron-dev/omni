@@ -138,6 +138,176 @@ test('pnpm failure closes the temporary reader file and redacts child output', a
   await assert.rejects(fs.stat(values.output), { code: 'ENOENT' });
 });
 
+async function reuseFixture(t) {
+  const { values, adapter } = await fixture(t);
+  const prior = await prepareRegistryBundle(values, adapter);
+  const root = await fs.realpath(prior.directory);
+  await fs.writeFile(path.join(root, 'store', 'mark'), 'original');
+  const git = (...args) => releaseCommand(values.project, 'git', args);
+  const change = async (file, content) => {
+    const target = path.join(values.project, file);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, content);
+    await git('add', file);
+    await git('-c', 'user.email=tests@example.invalid', '-c', 'user.name=Test', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'candidate');
+    return git('rev-parse', 'HEAD');
+  };
+  const next = { ...values, revision: await change('demo/index.ts', 'export const value = 1;'),
+    output: values.output + '-next', reuseDirectory: root, reuseSha256: prior.sha256 };
+  const reject = () => assert.fail('No registry access allowed during offline reuse');
+  const offline = { session: reject, download: reject, run: async (cwd, cmd, args, options) => {
+    assert.equal(cmd, 'pnpm');
+    assert.equal(options.envMode, 'replace');
+    assert.equal(options.env.NPM_CONFIG_USERCONFIG, undefined);
+    assert.equal(options.env.COREPACK_ENABLE_NETWORK, '0');
+    if (args[0] === '--version') return version;
+    for (const flag of ['--offline', '--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile', '--verify-store-integrity'])
+      assert.ok(args.includes(flag));
+    const store = args[args.indexOf('--store-dir') + 1];
+    assert.equal(store, path.join(next.output, 'pending/store'));
+    assert.equal(await fs.readFile(path.join(store, 'mark'), 'utf8'), 'original');
+    await fs.writeFile(path.join(store, 'mark'), 'changed');
+  } };
+  return { prior, root, values, next, offline, change };
+}
+
+test('offline reuse binds a new receipt to unchanged inputs without modifying the old store or requesting a reader', async t => {
+  const { values, prior, root, next, offline } = await reuseFixture(t);
+  const receipt = dir => fs.readFile(path.join(dir, 'bundle.json'));
+  const previous = await receipt(root);
+  const result = await prepareRegistryBundle(next, offline);
+  assert.deepEqual(result.reusedFrom, { projectCommit: values.revision, sha256: prior.sha256 });
+  assert.notEqual(result.sha256, prior.sha256);
+  const bytes = await receipt(result.directory);
+  assert.equal(result.sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.deepEqual(JSON.parse(bytes), { ...JSON.parse(previous), projectCommit: next.revision });
+  assert.deepEqual(await receipt(root), previous);
+  assert.equal(await fs.readFile(path.join(root, 'store/mark'), 'utf8'), 'original');
+  assert.equal(await fs.readFile(path.join(result.directory, 'store/mark'), 'utf8'), 'changed');
+});
+
+test('pnpm staging links, local clone caches and prior policy decisions stay behind on reuse', async t => {
+  const { next, root, offline } = await reuseFixture(t);
+  const stale = ['store/v11/projects/old', 'store/v11/dir-clone-cache/old', 'cache/pnpm/lockfile-verified.jsonl'];
+  for (const file of [...stale, 'store/v11/files/12/blob', 'cache/pnpm/v12/metadata'])
+    await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true });
+  const oldProject = path.join(root, stale[0]);
+  await fs.symlink(path.join(root, '../deleted-stage'), oldProject);
+  for (const file of [...stale.slice(1), 'store/v11/files/12/blob', 'cache/pnpm/v12/metadata'])
+    await fs.writeFile(path.join(root, file), 'data');
+  const { directory } = await prepareRegistryBundle(next, offline);
+  for (const file of stale)
+    await assert.rejects(fs.lstat(path.join(directory, file)), { code: 'ENOENT' });
+  for (const file of ['store/v11/files/12/blob', 'cache/pnpm/v12/metadata'])
+    assert.equal(await fs.readFile(path.join(directory, file), 'utf8'), 'data');
+  assert.equal((await fs.lstat(oldProject)).isSymbolicLink(), true);
+});
+
+test('reuse rejects a missing pin, mismatched SDK, stale tool, wrong target and altered receipt', async t => {
+  const { root, next, offline } = await reuseFixture(t);
+  for (const fields of [{ reuseSha256: undefined }, { reuseDirectory: undefined }, { reuseSha256: '0'.repeat(64) },
+    { frameworkCommit: 'a'.repeat(40) }, { output: path.join(root, 'nested') }])
+    await assert.rejects(prepareRegistryBundle({ ...next, ...fields }, offline));
+  await assert.rejects(prepareRegistryBundle(next, { ...offline, run: async () => '12.20.0' }), /pinned pnpm/);
+  const file = path.join(root, 'bundle.json');
+  const parsed = JSON.parse(await fs.readFile(file));
+  for (const fields of [{ arch: 'arm64' }, { platform: 'darwin' }, { workspace: '.' }, { pnpm: '12.22.0' },
+    { archives: [] }, { protocol: 'toolchain-1' }]) {
+    const changed = JSON.stringify({ ...parsed, ...fields });
+    await fs.writeFile(file, changed);
+    await assert.rejects(prepareRegistryBundle({ ...next, reuseSha256: createHash('sha256').update(changed).digest('hex') },
+      offline), /Prior bundle inputs differ/);
+  }
+  await assert.rejects(fs.stat(next.output), { code: 'ENOENT' });
+});
+
+test('reuse rejects changed workspace policy, hooks, patches or nested manifests even with the original lock', async t => {
+  const { next, change, offline } = await reuseFixture(t);
+  for (const [file, content] of [['demo/pnpm-workspace.yaml', 'packages: [".", "lib"]\n'],
+    ['demo/.pnpmfile.cjs', 'export default {};'], ['demo/.npmrc', 'offline=true'],
+    ['demo/patches/lib.patch', 'changed'], ['demo/lib/package.json', '{}']]) {
+    const pathToFile = path.join(next.project, file);
+    const previous = await fs.readFile(pathToFile).catch(() => null);
+    const revision = await change(file, content);
+    await assert.rejects(prepareRegistryBundle({ ...next, revision }, offline), /Dependency inputs changed/);
+    if (previous) await change(file, previous);
+    else {
+      const git = (...args) => releaseCommand(next.project, 'git', args);
+      await git('rm', '--', file);
+      await git('-c', 'user.email=tests@example.invalid', '-c', 'user.name=Test', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'restore');
+    }
+  }
+  await assert.rejects(fs.stat(next.output), { code: 'ENOENT' });
+});
+
+test('reuse rejects uncommitted resolver inputs before and during the offline pass', async t => {
+  const { next, offline } = await reuseFixture(t);
+  const policy = path.join(next.project, 'demo/.npmrc');
+  const original = await fs.readFile(policy);
+  await fs.appendFile(policy, 'offline=true\n');
+  await assert.rejects(prepareRegistryBundle(next, offline), /changed in checkout/);
+  await fs.writeFile(policy, original);
+  const run = async (...args) => {
+    const answer = await offline.run(...args);
+    if (args[2][0] === 'install') await fs.writeFile(path.join(next.project, '.pnpmfile.cjs'), 'throw Error()');
+    return answer;
+  };
+  await assert.rejects(prepareRegistryBundle(next, { ...offline, run }), /changed in checkout/);
+  await assert.rejects(fs.stat(next.output), { code: 'ENOENT' });
+});
+
+test('reuse requires the previous commit in the target history and a private physical source', async t => {
+  const { next, root, values, change, offline } = await reuseFixture(t);
+  await fs.chmod(root, 0o755);
+  await assert.rejects(prepareRegistryBundle(next, offline), /private registry bundle/);
+  await fs.chmod(root, 0o700);
+  await fs.symlink(root, root + '-link');
+  await assert.rejects(prepareRegistryBundle({ ...next, reuseDirectory: root + '-link' }, offline), /physical prior bundle/);
+  const git = (...args) => releaseCommand(values.project, 'git', args);
+  await git('checkout', '-q', '--orphan', 'different');
+  const revision = await change('demo/index.ts', 'export const value = 3;');
+  let started = false;
+  await assert.rejects(prepareRegistryBundle({ ...next, revision }, { ...offline,
+    run: async () => { started = true; return version; } }));
+  assert.equal(started, false);
+  await assert.rejects(fs.stat(next.output), { code: 'ENOENT' });
+});
+
+test('offline reuse checks both archive sets and fails closed when the store is incomplete or linked', async t => {
+  const { root, next, offline } = await reuseFixture(t);
+  const sdk = path.join(root, 'archives', (await fs.readdir(path.join(root, 'archives')))[0]);
+  await fs.writeFile(sdk + '.extra', 'unexpected');
+  await assert.rejects(prepareRegistryBundle(next, offline), /Unexpected SDK archive inventory/);
+  await fs.unlink(sdk + '.extra');
+  for (const file of [sdk, path.join(root, 'pnpm.tgz')]) {
+    const bytes = await fs.readFile(file);
+    await fs.writeFile(file, 'wrong');
+    await assert.rejects(prepareRegistryBundle(next, offline), /archive differs/);
+    await fs.writeFile(file, bytes);
+  }
+  const run = async (...args) => {
+    if (args[2][0] === '--version') return version;
+    throw Object.assign(Error('private data'), { stderr: 'ERR_PNPM_NO_OFFLINE_TARBALL' });
+  };
+  await assert.rejects(prepareRegistryBundle(next, { ...offline, run }), { message: 'Registry prefetch failed (ERR_PNPM_NO_OFFLINE_TARBALL)' });
+  await fs.symlink(sdk, path.join(root, 'store/bad'));
+  await assert.rejects(prepareRegistryBundle(next, offline), /Unexpected link/);
+  await assert.rejects(fs.stat(next.output), { code: 'ENOENT' });
+});
+
+test('reuse rechecks both the published bytes and the committed calculation inputs after offline install', async t => {
+  const { next, offline } = await reuseFixture(t);
+  for (const file of [path.join(next.output, 'pending/pnpm.tgz'), path.join(next.project, 'demo/pnpm-workspace.yaml')]) {
+    const run = async (...args) => {
+      const answer = await offline.run(...args);
+      if (args[2][0] === 'install') await fs.appendFile(file, '\n');
+      return answer;
+    };
+    await assert.rejects(prepareRegistryBundle(next, { ...offline, run }), /archive differs|Changed input/);
+    await assert.rejects(fs.stat(next.output), { code: 'ENOENT' });
+  }
+});
+
 test('bootstrap uses its own protocol and only local framework sources', async t => {
   const docs = documents();
   delete docs[1].packages[framework];

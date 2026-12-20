@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.28] - 2026-12-20
+
 ### Fixed
 
 - Lumen retries a transient Pagefind index or filter failure once in both browser modes. An unavailable shard now produces a localized error. Retrying the search can recover in the same dialog. Rebuild the site to update both generated clients.

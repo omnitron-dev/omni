@@ -12,7 +12,7 @@ import { validRequestOnlyEntry } from '../release/origin.js';
 import { assertResidentApplicationRuntime } from '../services/host-upgrade.js';
 import { artifactDirOnNode } from '../services/remote-deployer.service.js';
 import { admitInstalledApp } from './native-release-handoff.js';
-import { resolveManagedHandoff, type ManagedHandoff } from './managed-handoff.js';
+import { requireInitialOperationCoverage, resolveManagedHandoff, type ManagedHandoff } from './managed-handoff.js';
 import { stackDefinitionFingerprint } from './node-stack-stop.js';
 import type { HandoffRequest } from './release-handoff.js';
 import { topologyRevision } from './topology-plan.js';
@@ -50,6 +50,7 @@ export function requestInstallations({ request, policy, generation }: Binding, c
       cwd, releaseRoot: cwd, bootstrap: join(cwd, requestOnly.file) };
     return { candidate: { ...item, entry }, requestOnly };
   });
+  requireInitialOperationCoverage(pair.project, policy);
   return { pair, initial, apps };
 }
 

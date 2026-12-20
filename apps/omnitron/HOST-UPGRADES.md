@@ -177,6 +177,11 @@ a native installation adapter refuses overlap. A retained assignment still
 governs stop requests after a backend restart.
 
 An initial listener review applies only to the original process generations.
+Before gateway adoption and again before preparing request-only processes,
+the recipient compares both operation lists for every pinned HTTP process
+by application and process name. The sets must match in both directions.
+Each release retains its own order for the readiness response. Matching
+lists alone cannot establish exclusive worker ownership or safe retries.
 After delegation the recipient verifies its durable assignment against the
 original admission, both installed releases, the selected route, the running
 generation and the retired predecessor. A return to the original ports also

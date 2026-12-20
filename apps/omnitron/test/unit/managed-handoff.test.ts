@@ -74,6 +74,7 @@ it('only selects an independent request-only installation with a pinned former g
   const { a, b } = policy.slots;
   policy.initial = {
     operationId: '7416bd63-b8be-48b9-aaaf-18d99616a872', expiresAt: 1000, route: request.route,
+    listeners: [{ app: 'sample/deployed/api', process: 'http', pid: 23, transport: 'http', port: 4200, host: '127.0.0.1' }],
     source: { project: 'sample', stack: 'deployed', revision: 3, phase: 'running',
       apps: [{ name: 'sample/deployed/api', generation: 'active' }] },
   };
@@ -85,6 +86,10 @@ it('only selects an independent request-only installation with a pinned former g
   const item = b.apps[0]!;
   item.requestOnly = { file: 'dist/requests.js', directory: 'sealed-requests', adapterSha256: 'd'.repeat(64),
     profile: { portOffset: 10000, processes: [{ name: 'http', module: './api.js', instances: 1, provides: [], tasks: [] }] } };
+  a.apps[0]!.operations = { http: ['catalog.read', 'orders.submit'] };
+  item.operations = { http: ['catalog.read'] };
+  expect(open).toThrow(/operation coverage/);
+  item.operations = { http: ['orders.submit', 'catalog.read'] };
   const first = open();
   const proof = managedInstallationDigest(b);
   expect(installationDigest(b.identity, [{ app: 'api', directory: item.directory, requestDirectory: 'sealed-requests' }]))

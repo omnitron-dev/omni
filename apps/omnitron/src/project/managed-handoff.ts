@@ -36,6 +36,31 @@ export function managedInstallationDigest(review: SlotReview) {
   })));
 }
 
+const operation = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,126}$/;
+
+/** The initial bridge retains the incumbent's listener mapping even during
+ * rollback. A smaller readiness declaration must not silently drop a probe.
+ * Keep each release's own probe order for the exact wire response. */
+export function requireInitialOperationCoverage(project: string, policy: ManagedHandoff) {
+  const { a, b } = policy.slots;
+  const pins = policy.initial?.listeners;
+  const valid = (ops: readonly string[] | undefined): ops is readonly string[] =>
+    Array.isArray(ops) && ops.length > 0 && ops.length <= 128 && new Set(ops).size === ops.length &&
+    Array.from(ops).every(op => typeof op === 'string' && operation.test(op));
+  for (const app of a.apps) {
+    const target = b.apps.find(item => item.name === app.name);
+    const listeners = new Set(pins?.filter(pin => pin.app === project + '/deployed/' + app.name &&
+      pin.transport === 'http').map(pin => pin.process));
+    const before = app.operations, after = target?.operations;
+    if (!listeners.size || !before || !after || Object.keys(before).length !== listeners.size ||
+        Object.keys(after).length !== listeners.size || [...listeners].some(name => {
+          if (!Object.hasOwn(before, name) || !Object.hasOwn(after, name)) return true;
+          const prev = before[name], next = after[name];
+          return !valid(prev) || !valid(next) || prev.length !== next.length || prev.some(op => !next.includes(op));
+        })) throw Error('Incomplete initial listener operation coverage');
+  }
+}
+
 type LocalHost = Pick<InstalledHandoffHost, 'config' | 'execution' | 'cwd' | 'store' | 'admit'>;
 const component = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
 

@@ -88,6 +88,33 @@ function fixture() {
 }
 
 describe('first gateway enrollment', () => {
+  it.each([
+    ['source', ['catalog.read', 'orders.submit'], ['catalog.read']],
+    ['return', ['catalog.read'], ['catalog.read', 'orders.submit']],
+    ['replacement', ['catalog.read', 'orders.submit'], ['catalog.read', 'orders.cancel']],
+    ['duplicate', ['catalog.read', 'orders.submit'], ['catalog.read', 'catalog.read']],
+    ['empty', [], []],
+    ['malformed', ['catalog read'], ['catalog read']],
+  ] as const)('refuses incomplete %s coverage before adopting any route', async (_, before, after) => {
+    const { policy, host, adopt, confirm } = fixture();
+    policy.slots.a.apps[0]!.operations = { http: before };
+    policy.slots.b.apps[0]!.operations = { http: after };
+    await expect(adoptInitialRoute(scope, policy, host, '0'.repeat(64))).rejects.toThrow(/operation coverage/);
+    expect(adopt).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('requires the operation review on the actual pinned process in both releases', () => {
+    const { policy, selection } = fixture();
+    policy.slots.a.apps[0]!.operations = { http: ['catalog.read', 'orders.submit'] };
+    const candidate = ['orders.submit', 'catalog.read'];
+    policy.slots.b.apps[0]!.operations = { http: candidate };
+    expect(incumbentRoute(scope, policy)).toEqual(selection);
+    expect(candidate).toEqual(['orders.submit', 'catalog.read']);
+    for (const slot of Object.values(policy.slots)) slot.apps[0]!.operations = { other: candidate };
+    expect(() => incumbentRoute(scope, policy)).toThrow(/operation coverage/);
+  });
+
   it('requires both the sealed entry and live owner for a snapshot that projects only HTTP', async () => {
     const { policy, host, handle, http } = fixture();
     const root = import.meta.dirname;

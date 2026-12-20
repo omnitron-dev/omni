@@ -7,7 +7,7 @@ import { initialInventory, verifySourcePorts } from '../infrastructure/installed
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
 import { assertResidentApplicationRuntime } from '../services/host-upgrade.js';
 import { stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
-import { managedInstallationDigest } from './managed-handoff.js';
+import { managedInstallationDigest, requireInitialOperationCoverage } from './managed-handoff.js';
 import { initialWebSockets } from './initial-websocket.js';
 import { stackDefinitionFingerprint } from './node-stack-stop.js';
 import { topologyRevision } from './topology-plan.js';
@@ -44,6 +44,7 @@ export function incumbentRoute(scope: StackExecutionScope, policy: ManagedHandof
         const key = scope.project + '/deployed/' + name;
         return !members.get(key) || !initial.listeners!.some(pin => pin.app === key && pin.transport === 'http');
       })) throw Error('Incomplete incumbent application review');
+  requireInitialOperationCoverage(scope.project, policy);
   const listeners = Object.fromEntries(Object.entries(sockets.ports).map(([role, port]) => {
     const binding = ports.get(port);
     const id = binding && members.get(binding.app);

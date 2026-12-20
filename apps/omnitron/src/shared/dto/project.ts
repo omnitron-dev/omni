@@ -380,6 +380,9 @@ export interface PreparedRemoteReleaseSource {
 /** Controller observation of one prepare request. Only a successful admission creates a prepared source. */
 export interface RemoteReleasePreparationAttempt extends RuntimeStackScope {
   attemptId: string;
+  predecessorAttemptId?: string;
+  installationReview?: string;
+  retryableInstallation?: true;
   release: string;
   nodeId: string;
   manifestSha256: string;
@@ -394,6 +397,15 @@ export interface RemoteReleasePreparationAttempt extends RuntimeStackScope {
     gates: Array<Pick<import('../../release/manifest.js').GateOutcome, 'name' | 'status' | 'durationMs'>>;
     logs: string[];
   };
+}
+
+export interface RetryPublishedApplicationsRequest extends RuntimeStackScope {
+  release: string;
+  input: RemoteReleaseSourceInput;
+  fileTransferId: string;
+  predecessorAttemptId: string;
+  commit: string;
+  review: string;
 }
 
 export type RemoteReleasePreparationResult = PreparedRemoteReleaseSource & { publication?: { attemptId: string; fileTransferId: string } };

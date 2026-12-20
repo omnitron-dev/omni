@@ -496,6 +496,15 @@ export class ProjectRpcService {
     return this.projectService.prepareRemoteReleaseSource(scope.project, scope.stack, data.release, data.input, data.fileTransferId);
   }
 
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async retryPublishedApplications(data: import('../shared/dto/project.js').RetryPublishedApplicationsRequest) {
+    checkRecoveryOptions(data);
+    if (Object.keys(data).some(key => !['project', 'stack', 'release', 'input', 'fileTransferId', 'predecessorAttemptId', 'commit', 'review'].includes(key)))
+      throw Error('Unexpected installation retry option');
+    const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });
+    return this.projectService.retryPublishedApplications({ ...data, ...scope });
+  }
+
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async listRemoteReleasePreparations(data: import('../shared/dto/project.js').RuntimeStackScope) {
     const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });

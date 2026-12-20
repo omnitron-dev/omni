@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -412,6 +412,84 @@ describe('prepared source of one registered remote release', () => {
     expect(row).toMatchObject({ state: 'refused', producer: { gates: [{ name: 'build' }] } });
     expect(row).not.toHaveProperty('fileTransferId'); expect(f.owner).not.toHaveBeenCalled();
     expect([...f.records.keys()].some(key => key.startsWith('release:remote-source:'))).toBe(false);
+  });
+
+  it('readmits an old paired installation refusal once through the same Files publication and serving placement', async () => {
+    const f = fixture(), scope = { project: 'sample', stack: 'test' };
+    const release = 'paired-installation', sourceRoot = path.join(root, 'paired-source');
+    git(root, 'clone', '-q', '--no-local', source, sourceRoot);
+    const config = path.join(sourceRoot, 'omnitron.config.mjs');
+    fs.writeFileSync(config, fs.readFileSync(config, 'utf8').replace("bootstrap:'apps/main", "requestOnlyEntry:'dist/requests.js',bootstrap:'apps/main"));
+    git(sourceRoot, 'commit', '-qam', 'paired entry');
+    const commit = git(sourceRoot, 'rev-parse', 'HEAD');
+    const base = (await loadRelease(id, store)).manifest;
+    const manifest = { ...base, id: release, project: { ...base.project, commit }, artifacts: base.artifacts.map(a => ({
+      ...a, requestOnlyLaunch: { ...a.launch, file: 'dist/requests.js' },
+    })) };
+    fs.cpSync(path.join(store, id, 'artifacts'), path.join(store, release, 'artifacts'), { recursive: true });
+    const raw = JSON.stringify(manifest);
+    fs.writeFileSync(path.join(store, release, 'manifest.json'), raw);
+    const { declarationsSha256 } = await captureRemoteSource(scope.project, scope.stack, release, sourceRoot, store);
+    const input = { ...f.input, sourceRoot, manifestSha256: sha(raw), declarationsSha256 };
+    const db = new DaemonStateStore({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never, path.join(root, 'paired-files.db'));
+    const [{ FileNode }, { FilesRpcService }, { runWithAuth }, { meshManagementIdentity }] = await Promise.all([
+      import('../../src/files/file-node.js'), import('../../src/files/files.rpc-service.js'), import('../../src/services/auth-context.js'),
+      import('../../src/cluster/mesh-link.js'),
+    ]);
+    const dir = path.join(root, 'paired-output'); fs.mkdirSync(dir);
+    const from = new FileNode([{ id: 'store', label: 'Source', path: store }], db, path.join(root, 'paired-src-cache'));
+    const to = new FileNode([{ id: 'store', label: 'Target', path: dir }], db, path.join(root, 'paired-dst-cache'));
+    const admin = { userId: 'tester', roles: ['admin'], permissions: [], metadata: { sessionId: 'session' } };
+    const files = new FilesRpcService(from, async (_, actor, req) => to.invoke(actor, req),
+      { validateSession: async () => ({ id: 'tester', role: 'admin' }) } as never, { record: async () => {} }, db);
+    try {
+      const src = { nodeId: 'local', rootId: 'store', path: release };
+      const { version } = await runWithAuth(admin, () => files.stat(src));
+      const transfer = await runWithAuth(admin, () => files.copy({ sources: [{ ...src, version }],
+        destination: { nodeId, rootId: 'store', path: '' }, archive: { format: 'tar', output: 'directory', name: release } }));
+      await vi.waitFor(async () => expect(await runWithAuth(admin, () => files.transfers())).toMatchObject([
+        { id: transfer.id, state: 'completed', publication: 'complete' },
+      ]), { timeout: 10_000 });
+      const managementIdentity = meshManagementIdentity(nodeId, await f.credentials(candidateNode.host, candidateNode.port, nodeId));
+      f.service.setReleaseRecipientResolver(() => ({ ...f.recipient(), managementIdentity }));
+      const selected = { nodeId, release: id, manifestSha256: manifestSha };
+      const placement = { activated: true, selected, receipt: { digest: sha('prior') },
+        confirmation: { id, nodeId, manifestSha256: manifestSha, apps: [{ name: 'main', pid: 123, generation: randomUUID() }] } };
+      const prepare = vi.fn().mockRejectedValueOnce(Error('installation refused')).mockResolvedValue([
+        { app: 'main', directory: 'first', requestDirectory: 'second' },
+      ]);
+      Object.assign(f.service, { daemonStateStore: db, placement: () => structuredClone(placement),
+        startsInFlight: new Set(), stopsInFlight: new Set(), nodeStackStop: { assertMutable: vi.fn() },
+        secrets: { get: vi.fn().mockResolvedValue(sentinel) },
+        deployer: { inspectInstalledBundle: async () => ({ ...await f.owner(), managed: {
+          applicationAccount: { uid: 1111, gid: 1111, instanceHome: '/home/service' },
+        } }), checkRecipientApplicationArchives: vi.fn(), preparePublishedApplications: prepare } });
+      await expect(f.service.prepareRemoteReleaseSource(scope.project, scope.stack, release, input, transfer.id)).rejects.toThrow(/installation refused/);
+      const [failed] = await f.service.listRemoteReleasePreparations(scope);
+      const request = { ...scope, release, input, fileTransferId: transfer.id, predecessorAttemptId: failed!.attemptId, commit, review: sha('review') };
+      await expect(f.service.retryPublishedApplications(request)).rejects.toThrow(/unique refused/);
+      // Reproduce the previous controller's on-disk schema in this private SQLite fixture.
+      const [key] = await db.kvKeys('release:prepare-attempt:');
+      db.initSync().prepare("UPDATE state_kv SET value=json_set(json_remove(value, '$.protocol'), '$.controller', ?) WHERE key=?")
+        .run(randomUUID(), key!);
+      const before = db.kvGetSync(key!);
+      await expect(f.service.retryPublishedApplications({ ...request, commit: 'f'.repeat(40) })).rejects.toThrow(/legacy installation/);
+      await expect(f.service.retryPublishedApplications({ ...request, review: '' })).rejects.toThrow(/reviewed/);
+      expect(prepare).toHaveBeenCalledTimes(1);
+      const pending = f.service.retryPublishedApplications(request);
+      await expect(f.service.retryPublishedApplications(request)).rejects.toThrow(/in progress|unique refused/);
+      const receipt = await pending;
+      expect(receipt.publication?.fileTransferId).toBe(transfer.id);
+      expect(prepare.mock.lastCall?.[3]).toMatchObject([{ requestOnly: { launch: { file: 'dist/requests.js' } } }]);
+      await expect(f.service.retryPublishedApplications(request)).rejects.toThrow(/unique refused/);
+      await expect(f.service.prepareRemoteReleaseSource(scope.project, scope.stack, release, input, transfer.id)).rejects.toThrow(/already issued/);
+      expect(db.kvGetSync(key!)).toEqual(before);
+      expect(await f.service.listRemoteReleasePreparations(scope)).toMatchObject([
+        { state: 'prepared', predecessorAttemptId: request.predecessorAttemptId, installationReview: request.review }, failed,
+      ]);
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(f.service.activeReleasePreparationCount).toBe(0);
+    } finally { await files.dispose(); await from.dispose(); await to.dispose(); await db.dispose(); }
   });
 
   it('binds a completed Files publication and commits the prepared digest together with its grant', async () => {
@@ -1666,7 +1744,7 @@ describe('prepared source of one registered remote release', () => {
   });
 
   it('requires administrator authority for controller paths and permits an operator to recheck only an approved digest', () => {
-    for (const name of ['prepareRemoteReleaseSource', 'listRemoteReleasePreparations', 'readRemoteReleasePreparationLog', 'checkRemoteReleaseSource', 'reviewPreparedHostBindings',
+    for (const name of ['prepareRemoteReleaseSource', 'retryPublishedApplications', 'listRemoteReleasePreparations', 'readRemoteReleasePreparationLog', 'checkRemoteReleaseSource', 'reviewPreparedHostBindings',
       'preflightRemotePlacement', 'reviewRemotePlacement', 'selectRemotePlacement', 'deployReviewedRelease', 'confirmServingRelease', 'inspectFirstWrite', 'prepareRehearsal', 'rehearseMigrations']) {
       const rule = Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, ProjectRpcService.prototype, name);
       for (const role of ['viewer', 'operator', 'admin'])

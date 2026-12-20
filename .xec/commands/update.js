@@ -270,6 +270,10 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
       .conflicts(['watch', 'transition', 'dryRun']))
     .addOption(program.createOption('--retry-preflight <run/digest>', 'Queue one isolated attempt after a journal disconnect during source verification, before publisher dispatch')
       .conflicts(['watch', 'transition', 'dryRun', 'retryCapacity']))
+    .addOption(program.createOption('--review-installation <attempt>', 'Record an origin refusal from the serving controller before replacing it')
+      .conflicts(['watch', 'transition', 'dryRun', 'retryCapacity', 'retryPreflight']))
+    .addOption(program.createOption('--retry-installation <digest>', 'Prepare the same Files publication once after a reviewed origin refusal')
+      .conflicts(['watch', 'transition', 'dryRun', 'retryCapacity', 'retryPreflight', 'reviewInstallation']))
     .option('--watch', 'Follow new commits and continue interrupted work until cancelled')
     .action((file, values) => stackAuto(path.resolve(file), values));
   update.command('stack <profile> <release>').description('Review a published stack replacement or continue its exact reviewed operation')

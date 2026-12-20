@@ -10,7 +10,7 @@ import { saveEvidence } from '../evidence.js';
 import { gitFor, stackProfile, verifiedPreparation } from './stack.js';
 import { issueCandidate, renewIssuer, validateIssuer } from './stack-issuer.js';
 import { handoff, pinnedSource, requireServing, reviewSwitch } from './stack-handoff.js';
-import { deliver } from './deliver.js';
+import { deliver, inspectRefusedDelivery } from './deliver.js';
 
 const sha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 const hash = input => createHash('sha256').update(JSON.stringify(input)).digest('hex');
@@ -106,6 +106,54 @@ export async function currentManifest(policy, projects, info, commit) {
   return result(receipt, requireServing(info, receipt, profile), 'current');
 }
 
+const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+// The old controller only retained the precise installation error until
+// restart. Preserve its classification under the branch lock, never the
+// connection details. The recipient and issuer are checked again on use.
+export async function installationEvidence({ profile, builder, destination }, services, state, incumbent, running, attemptId, recorded) {
+  const { issued, runId, pipelineId, revision, commit, pin } = state;
+  if (!uuid(attemptId) || !uuid(runId) || !uuid(pipelineId) || !digest(revision) || !sha(commit) || !digest(pin) ||
+      state.target !== undefined || !issued || issued.buildRun !== runId || issued.commit !== commit ||
+      issued.sdk !== builder.sdk || issued.role !== 'candidate' || !digest(issued.manifestSha256) ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/.test(issued.release) || issued.release.includes('..') ||
+      !digest(incumbent.digest) || !running.confirmed)
+    throw Error('Expected the original issued candidate and serving generation');
+  const { project, stack, nodeId } = profile;
+  const { release, manifestSha256 } = issued;
+  const failed = await inspectRefusedDelivery(profile, issued, destination, services, attemptId);
+  const { fileTransferId, startedAt, finishedAt } = failed;
+  const manifest = await readFile(join(issued.storeRoot, release, 'manifest.json'));
+  if (createHash('sha256').update(manifest).digest('hex') !== manifestSha256) throw Error('Published manifest changed');
+  const doc = JSON.parse(manifest);
+  if (doc.id !== release || doc.project?.commit !== commit || doc.omni?.commit !== builder.sdk ||
+      !doc.artifacts?.length || doc.artifacts.length !== issued.apps ||
+      !doc.artifacts.every(a => a.launch?.file && a.requestOnlyLaunch?.file && a.launch.file !== a.requestOnlyLaunch.file &&
+        digest(a.sha256) && digest(a.closureSha256))) throw Error('Expected paired application origins');
+  let refusal;
+  if (recorded === undefined) {
+    const rows = (await services.projects.getDeployProgress({ project, stack })).filter(row => row.operationId === attemptId);
+    const [row] = rows;
+    if (rows.length !== 1 || row.project !== project || row.stack !== stack || row.releaseId !== release ||
+        row.manifestSha256 !== manifestSha256 || row.status !== 'failed' || row.progress !== 0 ||
+        typeof row.message !== 'string' || !/^ssh [^\s]+: Requested archive differs from the admitted consumer and producer origin$/.test(row.message))
+      throw Error('The controller did not confirm a unique published archive origin refusal');
+    refusal = { app: row.app, at: row.at, category: 'archive-origin-mismatch' };
+  } else {
+    if (failed.retryableInstallation !== true) throw Error('The controller has not admitted an installation successor');
+    refusal = recorded.refusal;
+  }
+  if (refusal?.category !== 'archive-origin-mismatch' || typeof refusal.at !== 'string' ||
+      !Number.isFinite(Date.parse(refusal.at)) || new Date(refusal.at).toISOString() !== refusal.at ||
+      refusal.at < startedAt || refusal.at > finishedAt || doc.artifacts.filter(a => a.app === refusal.app).length !== 1)
+    throw Error('The origin refusal is outside the recorded installation');
+  const apps = running.apps.map(({ name, generation, pid }) => ({ name, generation, pid }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return { protocol: 1, project, stack, nodeId, pin, commit, release, manifestSha256, runId, pipelineId, revision,
+    checkpoint: hash(state), serving: incumbent.digest, apps, attemptId, fileTransferId, startedAt, finishedAt, refusal };
+}
+
 // Keep build evidence per source pin. Only one handoff can own a placement,
 // even if the local branch advances while the controller is restarting.
 export async function updateBranch(policy, services, options = {}) {
@@ -115,6 +163,12 @@ export async function updateBranch(policy, services, options = {}) {
   const { dryRun, until, transition, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
   if (until !== undefined && !['build', 'prepare'].includes(until)) throw Error('Expected build or prepare');
   const recovering = options.retryCapacity !== undefined || options.retryPreflight !== undefined;
+  const reviewing = options.reviewInstallation !== undefined;
+  const installation = reviewing || options.retryInstallation !== undefined;
+  if (installation && (until !== 'prepare' || options.watch || dryRun || recovering || transition !== undefined ||
+      (reviewing && (!uuid(options.reviewInstallation) || options.retryInstallation !== undefined)) ||
+      (!reviewing && !digest(options.retryInstallation))))
+    throw Error('Installation review and retry require a single explicit request with --until prepare');
   if (recovering && (until !== 'prepare' || dryRun || options.retryCapacity !== undefined && options.retryPreflight !== undefined))
     throw Error('Issuer recovery requires exactly one request and --until prepare');
   if (transition !== undefined && (until || !['preserve', 'seamless'].includes(transition)))
@@ -175,6 +229,26 @@ export async function updateBranch(policy, services, options = {}) {
       const state = await read(file) ?? { pin, commit };
       if (state.pin !== pin || state.commit !== commit) throw Error('Wrong issuer checkpoint');
       const save = async fields => { Object.assign(state, fields); await saveEvidence(file, state); };
+      let retry;
+      if (installation) {
+        const path = file + '.installation-review';
+        const prior = await read(path);
+        if (prior !== undefined) await privateFile(path);
+        if (!reviewing && (!prior || hash(prior) !== options.retryInstallation))
+          throw Error('Expected the original installation review digest');
+        const attemptId = reviewing ? options.reviewInstallation : prior.attemptId;
+        const evidence = await installationEvidence(policy, services, state, incumbent, running, attemptId, reviewing ? undefined : prior);
+        if (prior !== undefined && !isDeepStrictEqual(prior, evidence)) throw Error('Installation review changed');
+        if (await head() !== commit || !isDeepStrictEqual(await read(file), state) ||
+            !isDeepStrictEqual(requireServing(await projects.getStack(scope), incumbent, profile), running))
+          throw Error('The source or serving generation changed during review');
+        signal?.throwIfAborted();
+        if (reviewing) {
+          if (!prior) await saveEvidence(path, evidence);
+          return { ...scope, nodeId, commit, release: evidence.release, attemptId, state: 'installation-reviewed', digest: hash(evidence) };
+        }
+        retry = { retryInstallation: attemptId, installationReview: options.retryInstallation };
+      }
       if (recovering) {
         const [runId, proof, ...other] = (options.retryPreflight ?? options.retryCapacity).split('/');
         if (!runId || !proof || other.length) throw Error('Expected the failed run ID and its recovery digest or capacity step');
@@ -219,7 +293,7 @@ export async function updateBranch(policy, services, options = {}) {
           if (await stale()) return;
           if (!state.target) {
             const publication = await stage(profile, state.issued, destination, {
-              projects, files, resume: true, onVerified: receipt => { next = receipt; },
+              projects, files, resume: true, ...retry, onVerified: receipt => { next = receipt; },
             }, progress);
             await save({ target: { release: state.issued.release, prepared: publication.digest } });
           }
@@ -291,6 +365,7 @@ export async function stackAuto(file, values) {
         const response = await updateBranch(policy, { projects, pipelines, files }, {
           watch: values.watch, dryRun: values.dryRun, until: values.until, transition: values.transition,
           retryCapacity: values.retryCapacity, retryPreflight: values.retryPreflight, progress,
+          reviewInstallation: values.reviewInstallation, retryInstallation: values.retryInstallation,
         });
         console.log(JSON.stringify(response));
         last = response.commit;
@@ -298,7 +373,7 @@ export async function stackAuto(file, values) {
       } catch (error) {
         signal?.throwIfAborted();
         const transient = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|connection (closed|lost)|mesh disconnected/i.test(error.message);
-        if (transient && failures < 3) {
+        if (transient && failures < 3 && values.retryInstallation === undefined) {
           progress({ phase: 'reconnect', commit, attempt: ++failures });
         } else {
           if (!values.watch) throw error;

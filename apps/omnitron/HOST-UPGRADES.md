@@ -108,6 +108,25 @@ the same checkpoints, rechecks the serving and staged releases and asks for
 fresh admission before activation. A different policy or commit gets its own
 build. Step completion events report elapsed milliseconds on standard error.
 
+For a terminal archive origin refusal from a controller that only understood
+the ordinary launch, retain the original publication. Capture the exact failed
+operation while that controller still has its progress record. After installing
+the controller that verifies both entries, submit its review digest once.
+
+```sh
+pnpm exec xec update stack-auto /private/operator/policy.json --until prepare --review-installation "$ATTEMPT"
+pnpm exec xec update stack-auto /private/operator/policy.json --until prepare --retry-installation "$DIGEST"
+```
+
+Both commands require the same policy, issuer checkpoint, application
+generations, declarations and Files transfers. The first records evidence in
+the private policy directory and omits the connection endpoint. The second
+reserves a single successor in the controller journal. It never starts an
+application or repeats the build or copy. After a disconnect, use the ordinary
+`--until prepare` command to observe the linked attempt. A missing result,
+an interrupted attempt or conflicting evidence blocks recovery. A watcher
+cannot initiate this retry.
+
 Use `--transition preserve` for an application-only replacement when the
 controller can independently verify both releases against the same owner,
 containers, configuration, static files and schema. It stops applications.

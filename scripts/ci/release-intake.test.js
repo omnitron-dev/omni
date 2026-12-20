@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { collect, inspectStore, producerReceipt, verifyMembers } from '../../.xec/release/intake.js';
-import { deliver } from '../../.xec/release/deliver.js';
+import { deliver, inspectRefusedDelivery } from '../../.xec/release/deliver.js';
 import { sdkReproduction } from '../../apps/omnitron/data/operations/sdk-reproduction.js';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -140,7 +140,7 @@ async function delivery(t) {
     },
     checkRemoteReleaseSource: async () => ({ protocol: 1, ...scope, ...issued, digest: input.revision }),
   };
-  return { rows, attempts, files, projects, run: (path = target, resume = false, notify) => deliver(scope, issued, path, { projects, files, resume }, notify) };
+  return { rows, attempts, files, projects, issued, run: (path = target, resume = false, notify) => deliver(scope, issued, path, { projects, files, resume }, notify) };
 }
 
 test('the intake reports unpacked bytes while the wire counter is already full', async t => {
@@ -214,6 +214,192 @@ test('a lost install reply observes the bound pending operation without a second
   assert.equal(attempts.length, 1);
   assert.equal((await run()).attemptId, 'attempt');
   assert.equal(attempts.length, 1);
+});
+
+async function refusedInstallation(t) {
+  const { projects, files, rows, issued, attempts, run } = await delivery(t);
+  const content = JSON.stringify({ commit: issued.commit, release: issued.release, manifestSha256: issued.manifestSha256 });
+  Object.assign(issued, { role: 'candidate', sdk: input.sdk, buildRun: randomUUID(), apps: 1, statics: 0, declarationsSha256: hash(content) });
+  const calls = [], copy = files.copy;
+  files.readText = async () => ({ content });
+  files.copy = async request => {
+    try { await copy(request); } finally { rows.at(-1).id = randomUUID(); }
+  };
+  const failed = { ...scope, release: issued.release, attemptId: randomUUID(), manifestSha256: issued.manifestSha256,
+    startedAt: '2026-01-02T12:00:00.000Z', finishedAt: '2026-01-02T12:00:12.000Z', state: 'refused',
+    reason: 'The published applications could not be prepared on their registered recipient',
+    producer: { gates: [{ name: 'types', status: 'passed' }] } };
+  let original;
+  projects.prepareRemoteReleaseSource = async request => {
+    original = request;
+    failed.fileTransferId = request.fileTransferId;
+    attempts.push(failed);
+    throw Error('refused');
+  };
+  await assert.rejects(run(), /refused/);
+  const file = issued.storeRoot + '.delivery-' + hash(JSON.stringify({ ...scope, release: issued.release }));
+  const review = { retryInstallation: failed.attemptId, installationReview: hash('review') };
+  const next = { ...failed, state: 'prepared', preparedDigest: input.revision, predecessorAttemptId: failed.attemptId,
+    installationReview: review.installationReview, attemptId: randomUUID(), startedAt: '2026-01-02T12:01:00.000Z',
+    finishedAt: '2026-01-02T12:02:00.000Z' };
+  delete next.reason;
+  const recover = (options = review) => deliver(scope, issued, target, { projects, files, resume: true, ...options });
+  for (const name of ['copy', 'controlTransfer']) files[name] = async () => { calls.push(name); throw Error(name); };
+  projects.prepareRemoteReleaseSource = async () => { calls.push('prepare'); throw Error('duplicate preparation'); };
+  projects.retryPublishedApplications = async request => {
+    calls.push(request);
+    const intent = JSON.parse(await readFile(file + '.prepared.retry', 'utf8'));
+    if (intent.predecessor.attemptId !== failed.attemptId || intent.review !== review.installationReview)
+      throw Error('missing intent');
+    attempts.unshift(next);
+    throw Error('acknowledgement lost');
+  };
+  const inspect = (id = failed.attemptId) => inspectRefusedDelivery(scope, issued, target, { projects, files }, id);
+  return { failed, next, calls, rows, attempts, projects, issued, file, review, recover, original, inspect };
+}
+
+test('inspection reads the original refusal from an older controller without creating or updating evidence', async t => {
+  const { file, failed, calls, inspect, attempts, recover } = await refusedInstallation(t);
+  const directory = dirname(file);
+  const snapshot = async () => Promise.all((await readdir(directory)).sort().map(async name => {
+    const info = await stat(join(directory, name), { bigint: true });
+    return [name, info.ino, info.size, info.mtimeNs];
+  }));
+  const before = await snapshot();
+  assert.deepEqual(await inspect(), failed);
+  await assert.rejects(inspect(randomUUID()), /not found/);
+  await assert.rejects(inspect('bad'), /installation ID/);
+  attempts[0] = { ...failed, producer: undefined };
+  await assert.rejects(inspect(), /does not match/);
+  attempts[0] = failed;
+  assert.deepEqual(await snapshot(), before);
+  assert.deepEqual(calls, []);
+  failed.retryableInstallation = true;
+  await recover();
+  await assert.rejects(inspect(), /already recorded/);
+  assert.equal(calls.length, 1);
+});
+
+test('the first observed installation successor stays pinned if the prepared source read disconnects', async t => {
+  const { failed, next, attempts, projects, calls, recover } = await refusedInstallation(t);
+  failed.retryableInstallation = true;
+  const check = projects.checkRemoteReleaseSource;
+  projects.checkRemoteReleaseSource = async () => { throw Error('disconnected'); };
+  await assert.rejects(recover(), /disconnected/);
+  projects.checkRemoteReleaseSource = check;
+  attempts[0] = { ...next, attemptId: randomUUID() };
+  await assert.rejects(recover({}), /retry in Deployments/);
+  attempts[0] = next;
+  assert.equal((await recover({})).digest, next.preparedDigest);
+  assert.equal(calls.length, 1);
+});
+
+test('a reviewed installation retry preserves the refusal and recovers a lost reply by observing the unique pair', async t => {
+  const { failed, next, calls, rows, issued, file, review, recover, original } = await refusedInstallation(t);
+  const journal = file + '.prepared';
+  const saved = JSON.parse(await readFile(journal, 'utf8'));
+  await writeFile(journal, JSON.stringify({ ...saved, attemptId: failed.attemptId }));
+  const before = await readFile(journal, 'utf8'), time = (await stat(journal)).mtimeMs;
+  await assert.rejects(recover(), /not authorized/);
+  failed.retryableInstallation = true;
+  await assert.rejects(recover({}), /refused/);
+  assert.deepEqual(calls, []);
+  const publication = await recover();
+  assert.equal(publication.attemptId, next.attemptId);
+  assert.equal(publication.digest, next.preparedDigest);
+  assert.equal(publication.fileTransferId, rows[1].id);
+  delete failed.retryableInstallation;
+  assert.deepEqual(await recover({}), publication);
+  assert.deepEqual(await recover(), publication);
+  assert.equal(await readFile(journal, 'utf8'), before);
+  assert.equal((await stat(journal)).mtimeMs, time);
+  assert.deepEqual(calls, [{ ...original, predecessorAttemptId: failed.attemptId, commit: issued.commit, review: review.installationReview }]);
+  const retry = JSON.parse(await readFile(journal + '.retry', 'utf8'));
+  assert.equal(retry.predecessor.finishedAt, failed.finishedAt);
+  assert.equal(retry.attemptId, next.attemptId);
+  assert.equal(retry.digest, publication.digest);
+});
+
+test('a missing acknowledgement never reissues an installation, even after a controller restart', async t => {
+  const { failed, next, projects, calls, attempts, recover } = await refusedInstallation(t);
+  failed.retryableInstallation = true;
+  projects.retryPublishedApplications = async () => { calls.push('retry'); throw Error('lost'); };
+  await assert.rejects(recover(), /retry in Deployments/);
+  await assert.rejects(recover(), /retry in Deployments/);
+  await assert.rejects(recover({}), /retry in Deployments/);
+  attempts.push(next);
+  let checking = true;
+  projects.listRemoteReleasePreparations = async () => {
+    if (!checking) return attempts;
+    checking = false;
+    return [failed, { ...next, state: 'checking', finishedAt: undefined, preparedDigest: undefined, producer: undefined }];
+  };
+  assert.equal((await recover({})).attemptId, next.attemptId);
+  assert.deepEqual(calls, ['retry']);
+});
+
+test('a retry never copies or prepares again if an original journal or Files proof is missing', async t => {
+  for (const suffix of ['.declaration', '.archive', '.prepared']) {
+    const { file, calls, failed, recover, inspect } = await refusedInstallation(t);
+    failed.retryableInstallation = true;
+    await rm(file + suffix);
+    await assert.rejects(inspect());
+    await assert.rejects(recover());
+    assert.deepEqual(calls, []);
+  }
+  const { failed, recover, rows, calls } = await refusedInstallation(t);
+  failed.retryableInstallation = true;
+  rows[1].state = 'interrupted';
+  await assert.rejects(recover(), /completed Files/);
+  rows[1].state = 'completed';
+  rows[1].publication = 'partial';
+  await assert.rejects(recover(), /Incomplete Files/);
+  assert.deepEqual(calls, []);
+});
+
+test('installation recovery rejects a different review target, issuer, unsuccessful gates and ambiguous controller history', async t => {
+  const { failed, next, calls, issued, attempts, review, recover, file } = await refusedInstallation(t);
+  failed.retryableInstallation = true;
+  for (const wrong of [{ retryInstallation: true }, { retryInstallation: randomUUID() },
+    { installationReview: undefined }, { installationReview: 'bad' }])
+    await assert.rejects(recover({ ...review, ...wrong }));
+  const original = { ...failed };
+  for (const bad of [{ reason: 'another failure' }, { state: 'interrupted' }, { finishedAt: undefined },
+    { startedAt: 'invalid' }, { finishedAt: '2025-01-01T00:00:00.000Z' }, { predecessorAttemptId: randomUUID() },
+    { manifestSha256: hash('wrong') }, { preparedDigest: input.revision }, { producer: undefined },
+    { producer: { gates: [{ name: 'types', status: 'failed' }] } }]) {
+    attempts[0] = { ...original, ...bad };
+    await assert.rejects(recover());
+  }
+  attempts[0] = failed;
+  attempts.push(next);
+  await assert.rejects(recover(), /Ambiguous/);
+  attempts.pop();
+  const commit = issued.commit;
+  issued.commit = 'f'.repeat(40);
+  await assert.rejects(recover(), /captured release/);
+  issued.commit = commit;
+  const journal = file + '.prepared';
+  await writeFile(journal, JSON.stringify({ ...JSON.parse(await readFile(journal, 'utf8')), attemptId: randomUUID() }));
+  await assert.rejects(recover(), /does not match/);
+  assert.deepEqual(calls, []);
+});
+
+test('installation recovery rejects an unlinked, replaced, refused or extra successor without issuing another request', async t => {
+  const { failed, next, attempts, calls, recover } = await refusedInstallation(t);
+  failed.retryableInstallation = true;
+  await recover();
+  for (const change of [{ attemptId: randomUUID() }, { attemptId: failed.attemptId }, { predecessorAttemptId: randomUUID() },
+    { installationReview: hash('other') }, { fileTransferId: randomUUID() }, { manifestSha256: hash('other') },
+    { startedAt: failed.startedAt }, { finishedAt: undefined }, { state: 'refused', retryableInstallation: true },
+    { producer: { gates: [{ name: 'other', status: 'passed' }] } }]) {
+    attempts[0] = { ...next, ...change };
+    await assert.rejects(recover());
+  }
+  attempts[0] = next;
+  attempts.push({ ...next, attemptId: randomUUID() });
+  await assert.rejects(recover({}));
+  assert.equal(calls.length, 1);
 });
 
 test('a different route, wrong content, changed version or partial archive blocks preparation', async t => {

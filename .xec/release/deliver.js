@@ -16,7 +16,7 @@ const read = file => readFile(file, 'utf8').then(JSON.parse, e => {
 
 // A copy can outlive the requesting connection. Record intent before the RPC,
 // then bind to one exact source generation and publication. Never submit twice.
-async function transfer(files, request, journal, notify, signal, resume) {
+async function transfer(files, request, journal, notify, signal, resume, observeOnly) {
   const identity = hash(JSON.stringify(request));
   const saved = await read(journal);
   if (saved && saved.identity !== identity) throw Error('Files transfer inputs changed');
@@ -29,6 +29,8 @@ async function transfer(files, request, journal, notify, signal, resume) {
   };
   let id = saved?.id;
   let row = await observe();
+  if (observeOnly && (!uuid(id) || row?.state !== 'completed' || row.id !== id))
+    throw Error('Installation retry requires both original completed Files transfers');
   if (!row && !saved) {
     await saveEvidence(journal, { identity });
     signal?.throwIfAborted();
@@ -87,21 +89,88 @@ async function transfer(files, request, journal, notify, signal, resume) {
   }
 }
 
-async function prepare(projects, scope, issued, nodeId, fileTransferId, journal, onVerified) {
+const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+const timestamp = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) &&
+  new Date(value).toISOString() === value;
+const installationRefusal = 'The published applications could not be prepared on their registered recipient';
+
+// A refusal is only evidence for the same issuer, sealed publication and
+// completed controller attempt. The controller separately authorizes a retry.
+function predecessorProof(failed, issued, declaration, original) {
+  const { attemptId, startedAt, finishedAt, producer, fileTransferId } = failed;
+  const gates = producer?.gates;
+  if (!original || original.digest !== undefined || (original.attemptId !== undefined && original.attemptId !== attemptId) ||
+      (original.fileTransferId !== undefined && original.fileTransferId !== fileTransferId) ||
+      failed.state !== 'refused' || failed.reason !== installationRefusal || failed.preparedDigest !== undefined ||
+      failed.predecessorAttemptId !== undefined || failed.installationReview !== undefined || failed.manifestSha256 !== issued.manifestSha256 ||
+      !uuid(attemptId) || !uuid(fileTransferId) || !timestamp(startedAt) || !timestamp(finishedAt) || finishedAt < startedAt ||
+      issued.role !== 'candidate' || !uuid(issued.buildRun) || !/^[a-f0-9]{40}$/.test(issued.commit) ||
+      !/^[a-f0-9]{40}$/.test(issued.sdk) || !digest(issued.manifestSha256) || !digest(issued.declarationsSha256) ||
+      !Number.isSafeInteger(issued.apps) || issued.apps < 1 || !Number.isSafeInteger(issued.statics) || issued.statics < 0 ||
+      !Array.isArray(gates) || !gates.length || gates.length !== issued.gates ||
+      !gates.every(gate => gate.status === 'passed' && typeof gate.name === 'string' && /^[a-zA-Z0-9:_-]+$/.test(gate.name)) ||
+      new Set(gates.map(gate => gate.name)).size !== gates.length)
+    throw Error('The refused installation does not match this delivery');
+  const capture = JSON.parse(declaration);
+  if (capture.release !== issued.release || capture.commit !== issued.commit || capture.manifestSha256 !== issued.manifestSha256)
+    throw Error('The refused installation differs from the captured release');
+  return { attemptId, startedAt, finishedAt, fileTransferId, issuer: hash(JSON.stringify(issued)), gates };
+}
+
+async function prepare(services, scope, issued, nodeId, fileTransferId, { journal, declaration, recheck, original, intent, inspect }) {
+  const { projects, onVerified, retryInstallation, installationReview } = services;
   const { release, commit, storeRoot, sourceRoot, manifestSha256, declarationsSha256 } = issued;
   const input = { ...scope, release, fileTransferId, input: { storeRoot, sourceRoot, nodeId, manifestSha256, declarationsSha256 } };
   const identity = hash(JSON.stringify(input));
-  const saved = await read(journal);
-  if (saved && saved.identity !== identity) throw Error('Release preparation inputs changed');
+  const retryJournal = journal + '.retry';
+  let retry = intent;
+  if ((original !== undefined && original?.identity !== identity) ||
+      (retry !== undefined && (!original || retry?.identity !== identity || !timestamp(retry.requestedAt) ||
+        !uuid(retry.predecessor?.attemptId) || !digest(retry.review) ||
+        (retryInstallation !== undefined && (retryInstallation !== retry.predecessor.attemptId || installationReview !== retry.review)))))
+    throw Error('Release preparation inputs changed');
   const find = async () => {
+    const linked = retry?.predecessor.attemptId ?? retryInstallation ?? inspect;
     const attempts = (await projects.listRemoteReleasePreparations(scope)).filter(a =>
-      a.project === scope.project && a.stack === scope.stack && a.nodeId === nodeId &&
-      a.release === release && a.fileTransferId === fileTransferId);
-    if (attempts.length > 1) throw Error('Ambiguous release preparation');
-    return attempts[0];
+      a.fileTransferId === fileTransferId || (linked && (a.attemptId === linked || a.predecessorAttemptId === linked)));
+    if (attempts.some(a => a.fileTransferId !== fileTransferId || a.project !== scope.project ||
+        a.stack !== scope.stack || a.nodeId !== nodeId || a.release !== release))
+      throw Error('The release publication belongs to another recipient');
+    if (!retry) {
+      if (attempts.length > 1 || attempts[0]?.predecessorAttemptId !== undefined || attempts[0]?.installationReview !== undefined)
+        throw Error('Ambiguous release preparation');
+      return attempts[0];
+    }
+    const previous = attempts.find(a => a.attemptId === linked);
+    const next = attempts.find(a => a.predecessorAttemptId === linked);
+    if (!previous || !isDeepStrictEqual(predecessorProof(previous, issued, declaration, original), retry.predecessor) ||
+        attempts.length !== 2 || !next || !uuid(next.attemptId) || next.attemptId === previous.attemptId ||
+        next.manifestSha256 !== manifestSha256 || next.installationReview !== retry.review ||
+        !timestamp(next.startedAt) || next.startedAt < previous.finishedAt ||
+        (retry.attemptId !== undefined && (retry.attemptId !== next.attemptId || retry.startedAt !== next.startedAt)) ||
+        (retry.digest !== undefined && (next.state !== 'prepared' || retry.digest !== next.preparedDigest)) ||
+        (next.state === 'checking' && (next.finishedAt !== undefined || next.preparedDigest !== undefined)) ||
+        (next.state === 'prepared' && (!timestamp(next.finishedAt) || next.finishedAt < next.startedAt ||
+          !isDeepStrictEqual(next.producer?.gates, retry.predecessor.gates))))
+      throw Error('Inspect the original installation retry in Deployments before resuming');
+    // Pin the first observed successor before requesting the signed-off
+    // digest, even when preparation finished before the first observation.
+    if (!retry.attemptId) {
+      retry = { ...retry, attemptId: next.attemptId, startedAt: next.startedAt };
+      await saveEvidence(retryJournal, retry);
+    }
+    return next;
   };
   let attempt = await find();
-  if (!attempt && !saved) {
+  if (inspect !== undefined) {
+    if (attempt?.attemptId !== inspect) throw Error('The original release preparation was not found');
+    predecessorProof(attempt, issued, declaration, original);
+    await recheck();
+    if (!isDeepStrictEqual(original, await read(journal)) || await read(retryJournal) !== undefined)
+      throw Error('The installation journal changed during review');
+    return attempt;
+  }
+  if (!attempt && !original) {
     await saveEvidence(journal, { identity });
     try { await projects.prepareRemoteReleaseSource(input); }
     catch (error) {
@@ -110,6 +179,28 @@ async function prepare(projects, scope, issued, nodeId, fileTransferId, journal,
     }
     attempt ??= await find();
   }
+  // Keep the original journal intact. Once intent is durable, even a lost
+  // acknowledgement or a restart can only observe this single successor.
+  if (!retry && retryInstallation !== undefined) {
+    if (attempt?.attemptId !== retryInstallation || attempt.retryableInstallation !== true)
+      throw Error('The controller has not authorized this installation retry');
+    const predecessor = predecessorProof(attempt, issued, declaration, original);
+    await recheck();
+    getExecutionSignal()?.throwIfAborted();
+    retry = { identity, predecessor, review: installationReview, requestedAt: new Date().toISOString() };
+    await saveEvidence(retryJournal, retry);
+    getExecutionSignal()?.throwIfAborted();
+    try {
+      await projects.retryPublishedApplications({ ...input, predecessorAttemptId: predecessor.attemptId, commit, review: installationReview });
+    }
+    catch {
+      // The operation can outlive this connection. Only the linked pair is authoritative.
+      getExecutionSignal()?.throwIfAborted();
+    }
+    attempt = await find();
+  }
+  const saved = retry ?? original;
+  const record = value => saveEvidence(retry ? retryJournal : journal, retry ? { ...retry, ...value } : value);
   // The original RPC may have disconnected while the recipient was still
   // expanding the release. Observe that exact attempt, never reissue it.
   if (attempt?.state === 'checking') {
@@ -118,7 +209,7 @@ async function prepare(projects, scope, issued, nodeId, fileTransferId, journal,
     const attemptId = attempt.attemptId;
     if (!attemptId || attempt.manifestSha256 !== manifestSha256 || (saved?.attemptId && saved.attemptId !== attemptId))
       throw Error('The pending release preparation does not match this delivery');
-    if (!saved?.attemptId) await saveEvidence(journal, { identity, attemptId });
+    if (!saved?.attemptId) await record({ identity, attemptId });
     do {
       await delay(2000, undefined, { signal });
       attempt = await find();
@@ -137,8 +228,9 @@ async function prepare(projects, scope, issued, nodeId, fileTransferId, journal,
       receipt.manifestSha256 !== manifestSha256 || receipt.declarationsSha256 !== declarationsSha256 || receipt.nodeId !== nodeId)
     throw Error('Controller receipt differs from the accepted issuer run');
   const publication = { identity, digest: receipt.digest, attemptId: attempt.attemptId, fileTransferId };
-  if (saved?.digest && !isDeepStrictEqual(publication, saved)) throw Error('Controller changed the prepared release');
-  await saveEvidence(journal, publication);
+  if (saved?.digest && !isDeepStrictEqual(retry ? { ...retry, ...publication } : publication, saved))
+    throw Error('Controller changed the prepared release');
+  if (!saved?.digest) await record(publication);
   onVerified?.(receipt);
   return publication;
 }
@@ -172,7 +264,18 @@ export async function deliveryRecipient(current, profile, release) {
   return { nodeId, review: op.review, stop: stop.id, node: target.node, release: selected.id, manifest: selected.manifestSha256 };
 }
 
-export async function deliver(profile, issued, destination, services, notify = () => {}) {
+// Review can run on the previous controller. It neither acquires a new file
+// lock nor creates evidence, and conveys no permission to install.
+export async function inspectRefusedDelivery(profile, issued, destination, { projects, files }, attemptId) {
+  if (!uuid(attemptId)) throw Error('Expected the original refused installation ID');
+  return delivery(profile, issued, destination, { projects, files }, () => {}, attemptId);
+}
+
+export function deliver(profile, issued, destination, services, notify = () => {}) {
+  return delivery(profile, issued, destination, services, notify);
+}
+
+async function delivery(profile, issued, destination, services, notify, inspectAttemptId) {
   const { project, stack, nodeId } = profile;
   const { release, declarationsSha256 } = issued;
   if (typeof destination !== 'string' || !/^(?:[\w.-]+\/)*\.omnitron\/releases$/.test(destination) ||
@@ -182,7 +285,15 @@ export async function deliver(profile, issued, destination, services, notify = (
   const signal = getExecutionSignal();
   const key = hash(JSON.stringify({ ...scope, nodeId, release }));
   const journal = issued.storeRoot + '.delivery-' + key;
-  return withKernelFileLock(journal + '.lock', async () => {
+  const execute = async () => {
+    const [original, intent] = await Promise.all([read(journal + '.prepared'), read(journal + '.prepared.retry')]);
+    const requested = services.retryInstallation !== undefined || services.installationReview !== undefined;
+    const observeOnly = inspectAttemptId !== undefined || requested || intent !== undefined;
+    if (inspectAttemptId !== undefined && intent !== undefined) throw Error('Installation retry already recorded');
+    if (requested && (!uuid(services.retryInstallation) || !digest(services.installationReview)))
+      throw Error('Expected a reviewed installation refusal');
+    if (observeOnly && !digest(original?.identity))
+      throw Error('Installation retry requires the original preparation journal');
     const inspect = async () => deliveryRecipient(await projects.getStack(scope), profile, release);
     const recipient = await inspect();
     const recheck = async () => {
@@ -194,7 +305,7 @@ export async function deliver(profile, issued, destination, services, notify = (
       if (!digest(version)) throw Error('Files did not confirm the source version');
       const request = { sources: [{ ...source, version }], destination: ref(nodeId, target),
         ...(archive && { archive: { format: 'tar', output: 'directory', name: release } }) };
-      return transfer(files, request, journal + (archive ? '.archive' : '.declaration'), notify, signal, services.resume);
+      return transfer(files, request, journal + (archive ? '.archive' : '.declaration'), notify, signal, services.resume, observeOnly);
     };
     const declaration = '.remote-sources/' + declarationsSha256 + '.json';
     await copy(declaration, destination + '/.remote-sources', false);
@@ -204,6 +315,9 @@ export async function deliver(profile, issued, destination, services, notify = (
     const id = await copy(release, destination, true);
     signal?.throwIfAborted();
     await recheck();
-    return prepare(projects, scope, issued, nodeId, id, journal + '.prepared', services.onVerified);
-  });
+    return prepare(services, scope, issued, nodeId, id, {
+      journal: journal + '.prepared', declaration: remote.content, recheck, original, intent, inspect: inspectAttemptId,
+    });
+  };
+  return inspectAttemptId === undefined ? withKernelFileLock(journal + '.lock', execute) : execute();
 }

@@ -13,7 +13,7 @@ import { readSavedDaemonConfig } from '../config/saved.js';
 import { observeStackHealth, type HealthAnswers } from '../project/stack-health.js';
 import { LocalReleaseSelection } from '../project/local-release-selection.js';
 import { StackMigrations, migrationReviewDigest, type PreparedStackMigrations } from '../project/stack-migrations.js';
-import { beginPreparation, listPreparations, preparationLog } from '../project/release-preparation.js';
+import { beginPreparation, installationRefusal, listPreparations, preparationLog } from '../project/release-preparation.js';
 import type { PreparedRemoteReleaseSource, RemoteReleaseSourceInput, StackMigrationReview, StackMigrationRequest, ProjectStarterNeeds } from '../shared/dto/project.js';
 import { planLocalMigrations, executeMigrationPlan, inspectMigrationDependencies } from './migration-execution.js';
 import { inspectMigrationSdk } from '../../bin/sdk.js';
@@ -3443,12 +3443,14 @@ export class ProjectService extends EventEmitter {
   }
 
   private preparingReleases = 0;
+  private retryingInstallation = false;
 
   /** Covers the interval after Files finishes, including the wait for the remote owner. */
   get activeReleasePreparationCount(): number { return this.preparingReleases ?? 0; }
 
   @RecoveryMutation()
   async prepareRemoteReleaseSource(project: string, stack: string, release: string, input: RemoteReleaseSourceInput, fileTransferId?: string): Promise<import('../shared/dto/project.js').RemoteReleasePreparationResult> {
+    if (this.retryingInstallation) throw Error('An installation retry is in progress');
     this.preparingReleases = this.activeReleasePreparationCount + 1;
     try {
       return await this.prepareRegisteredRelease(project, stack, release, input, fileTransferId);
@@ -3457,8 +3459,58 @@ export class ProjectService extends EventEmitter {
     }
   }
 
+  /** Only a completed, rejected installation can receive a single successor.
+   * The review names the administrator's evidence. The controller establishes
+   * eligibility independently using its own Files and preparation journals. */
+  @RecoveryMutation()
+  async retryPublishedApplications(request: import('../shared/dto/project.js').RetryPublishedApplicationsRequest) {
+    const { project, stack, release, input, fileTransferId, predecessorAttemptId, commit, review } = request;
+    const scope = { project, stack };
+    const uuid = (value: string) => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+    if (!uuid(fileTransferId) || !uuid(predecessorAttemptId) || typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) ||
+        typeof review !== 'string' || !/^[a-f0-9]{64}$/.test(review) || !input ||
+        Object.keys(input).some(key => !['storeRoot', 'sourceRoot', 'nodeId', 'manifestSha256', 'declarationsSha256'].includes(key)))
+      throw Error('Expected an exact reviewed installation refusal');
+    if (this.activeReleasePreparationCount) throw Error('Release preparation is in progress');
+    this.retryingInstallation = true;
+    this.preparingReleases = 1;
+    try {
+      const placement = this.placement(project, stack);
+      const selected = placement?.selected, confirmation = placement?.confirmation;
+      if (!placement?.activated || !selected || !confirmation || selected.nodeId !== input.nodeId ||
+          confirmation.nodeId !== selected.nodeId || confirmation.id !== selected.release ||
+          confirmation.manifestSha256 !== selected.manifestSha256 || !confirmation.apps.length ||
+          selected.release === release || selected.manifestSha256 === input.manifestSha256)
+        throw Error('A distinct confirmed serving placement is required for an installation retry');
+      const check = () => {
+        this.migrations.assertIdle(scope);
+        this.nodeStackStop.assertMutable(scope);
+        const current = this.placement(project, stack);
+        if (this.ownershipFrozen || this.resumingInstalled || this.reconcilingStacks || this.nodeStackStop.busy ||
+            this.startsInFlight.size || this.stopsInFlight.size || this.rereading?.size ||
+            !current?.activated || !isDeepStrictEqual(current.selected, selected) ||
+            current.receipt.digest !== placement.receipt.digest || !isDeepStrictEqual(current.confirmation?.apps, confirmation.apps))
+          throw Error('The serving placement changed during installation review');
+      };
+      check();
+      const attempts = (await this.listRemoteReleasePreparations(scope)).filter(row =>
+        row.fileTransferId === fileTransferId || row.attemptId === predecessorAttemptId || row.predecessorAttemptId === predecessorAttemptId);
+      const [prior] = attempts;
+      if (attempts.length !== 1 || !prior?.retryableInstallation || prior.attemptId !== predecessorAttemptId ||
+          prior.fileTransferId !== fileTransferId || prior.release !== release || prior.nodeId !== input.nodeId ||
+          prior.manifestSha256 !== input.manifestSha256 || prior.state !== 'refused' || prior.reason !== installationRefusal)
+        throw Error('No unique refused installation for this publication');
+      return await this.prepareRegisteredRelease(project, stack, release, input, fileTransferId,
+        { predecessorAttemptId, fileTransferId, commit, review, check });
+    } finally {
+      this.preparingReleases = 0;
+      this.retryingInstallation = false;
+    }
+  }
+
   private async prepareRegisteredRelease(
     project: string, stack: string, release: string, input: RemoteReleaseSourceInput, fileTransferId?: string,
+    retry?: { predecessorAttemptId: string; fileTransferId: string; commit: string; review: string; check: () => void },
   ): Promise<import('../shared/dto/project.js').RemoteReleasePreparationResult> {
     // Reject malformed scope before looking up a filesystem input.
     remoteReleaseSourceKey(project, stack, input?.manifestSha256);
@@ -3469,7 +3521,11 @@ export class ProjectService extends EventEmitter {
     if (!target) throw Error('Registered recipient proof unavailable');
     const { verifiedReleasePublication } = await import('../files/files.rpc-service.js');
     const scope = { project, stack }, identity = { ...scope, release, nodeId: input.nodeId, manifestSha256: input.manifestSha256 };
-    const attempt = beginPreparation(this.daemonStateStore, identity, registration, target.pin);
+    retry?.check();
+    const claim = retry && { predecessorAttemptId: retry.predecessorAttemptId, commit: retry.commit, review: retry.review,
+      fileTransferId: retry.fileTransferId, storeRoot: input.storeRoot,
+      files: verifiedReleasePublication(this.daemonStateStore, retry.fileTransferId, input.nodeId, target.registeredAt, release, input.manifestSha256) };
+    const attempt = beginPreparation(this.daemonStateStore, identity, registration, target.pin, claim, fileTransferId);
     let reason = 'The producer source, declarations or manifest could not be verified';
     try {
       const inspected = await this.inspectRemoteReleaseSource(project, stack, release, input, undefined, opened => {
@@ -3485,8 +3541,9 @@ export class ProjectService extends EventEmitter {
       // Only an administrator's completed Files publication can write an
       // installation. Reopening a source or reviewing a deployment stays read-only.
       if (fileTransferId !== undefined) {
-        reason = 'The published applications could not be prepared on their registered recipient';
-        await this.installPublishedApplications(inspected, attempt.attemptId);
+        if (retry && inspected.receipt.commit !== retry.commit) throw Error('Installation source revision changed');
+        reason = installationRefusal;
+        await this.installPublishedApplications(inspected, attempt.attemptId, retry?.check);
       }
       reason = 'The verified source could not be retained under its registration';
       if (!this.preparationCurrent(scope)(registration, input.nodeId, target.pin)) throw Error('Registered release preparation target changed');
@@ -3502,10 +3559,12 @@ export class ProjectService extends EventEmitter {
 
   private async installPublishedApplications(
     source: Awaited<ReturnType<ProjectService['inspectRemoteReleaseSource']>>, operationId: string,
+    checkRetry?: () => void,
   ): Promise<void> {
     const { receipt, opened, admitted, target, record } = source;
     const { project, stack, nodeId, release, manifestSha256 } = receipt;
     const checkRegistration = () => {
+      checkRetry?.();
       if (!this.preparationCurrent({ project, stack })(record.registration, nodeId, target.pin) ||
           !isDeepStrictEqual(this.releaseRecipient?.(nodeId), target))
         throw Error('Registered release preparation target changed');
@@ -3519,7 +3578,10 @@ export class ProjectService extends EventEmitter {
     const bundle = await this.deployer.inspectInstalledBundle(admin);
     // Other recipients use the original transport during deployment. Never
     // copy or expand an archive as the SSH login in the preparation phase.
-    if (!bundle.managed?.applicationAccount) return;
+    if (!bundle.managed?.applicationAccount) {
+      if (checkRetry) throw Error('Installation retry requires the registered application account');
+      return;
+    }
     const { meshManagementIdentity } = await import('../cluster/mesh-link.js');
     if (meshManagementIdentity(nodeId, { host: admin.host, port: admin.sshPort ?? 22,
       username: admin.username ?? 'root', expectedHostFingerprint: target.fingerprint }) !== target.managementIdentity)
@@ -3545,6 +3607,10 @@ export class ProjectService extends EventEmitter {
       return { artifact, nodeOptions: releaseOptionsForEnv({ ...configured.env, ...env[artifact.app] }),
         ...(listener && { requestOnly: { ...artifact, release: listener.origin, launch: listener.artifact.requestOnlyLaunch } }) };
     });
+    if (checkRetry && (!applications.length || applications.length !== admitted.manifest.artifacts.length ||
+        applications.some(item => !item.requestOnly)))
+      throw Error('Installation retry requires paired origins for every published application');
+    checkRegistration();
     const sealed = await this.deployer.preparePublishedApplications(admin, bundle, { project, stack, operationId,
       releaseId: release, manifestSha256 }, applications, checkRegistration);
     await opened.verifyTree();

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
-import { updateBranch, waitForAutomationInputs } from '../../.xec/release/stack-auto.js';
+import { installationEvidence, updateBranch, waitForAutomationInputs } from '../../.xec/release/stack-auto.js';
 import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
 import { bindIssuer, buildRun, capacitySuccessor, issuerTemplate, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
 
@@ -119,6 +119,134 @@ test('build and prepare checkpoints never activate and the ordinary update reuse
   assert.deepEqual(issued, [second.commit]);
   assert.deepEqual(copied, [second.release]);
   assert.equal(starts.length, 1);
+});
+
+async function refusedPublication(t) {
+  const { policy, projects, first, second, starts } = await fixture(t);
+  const { directory } = policy, { release, commit } = second;
+  const storeRoot = join(directory, 'qualified-' + release);
+  const manifest = JSON.stringify({ id: release, project: { commit }, omni: { commit: sdk },
+    artifacts: [{ app, sha256: hash('app'), closureSha256: hash('closure'), launch: { file: 'dist/app.js' },
+      requestOnlyLaunch: { file: 'dist/requests.js' } }] });
+  const manifestPath = join(storeRoot, release, 'manifest.json');
+  await mkdir(join(storeRoot, release), { recursive: true });
+  await writeFile(manifestPath, manifest);
+  const manifestSha256 = hash(manifest);
+  const declaration = JSON.stringify({ release, commit, manifestSha256 });
+  Object.assign(second, { manifestSha256, declarationsSha256: hash(declaration) });
+  const runId = randomUUID(), attemptId = randomUUID(), transfers = [], calls = [];
+  const attempt = { ...scope, release, manifestSha256, attemptId, state: 'refused',
+    startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:08.000Z',
+    reason: 'The published applications could not be prepared on their registered recipient',
+    producer: { gates: [{ name: 'typecheck', status: 'passed' }] } };
+  const progress = { project: scope.project, stack: scope.stack, releaseId: release, manifestSha256,
+    app, operationId: attemptId, status: 'failed', progress: 0, at: '2026-01-01T00:00:04.000Z',
+    message: 'ssh service@receiver.invalid: Requested archive differs from the admitted consumer and producer origin' };
+  const files = {
+    stat: async () => ({ version: hash('source') }),
+    transfers: async () => transfers,
+    copy: async request => {
+      const row = { id: randomUUID(), state: 'completed', source: request.sources, destination: request.destination,
+        archive: request.archive, totalFiles: 1, completedFiles: 1, bytes: 42, totalBytes: 42, publication: 'complete' };
+      transfers.push(row);
+      return row;
+    },
+    readText: async () => ({ content: declaration }),
+  };
+  const attempts = (await projects.listRemoteReleasePreparations()).filter(r => r.release === first.release);
+  projects.listRemoteReleasePreparations = async () => attempts;
+  projects.getDeployProgress = async () => [progress];
+  projects.prepareRemoteReleaseSource = async request => {
+    calls.push('prepare');
+    attempts.push(Object.assign(attempt, { fileTransferId: request.fileTransferId }));
+    throw Error('refused');
+  };
+  projects.retryPublishedApplications = async request => {
+    calls.push(request);
+    attempts.push({ ...attempt, predecessorAttemptId: attemptId, attemptId: randomUUID(), installationReview: request.review,
+      state: 'prepared', preparedDigest: second.digest, startedAt: '2026-01-01T00:01:00.000Z',
+      finishedAt: '2026-01-01T00:02:00.000Z', reason: undefined, retryableInstallation: undefined });
+    throw Error('reply lost');
+  };
+  const services = { projects, files };
+  const run = extra => updateBranch(policy, services, { until: 'prepare', ...extra });
+  await assert.rejects(run({ issue: async (_profile, _builder, _pipelines, _state, save) => {
+    await save({ runId, pipelineId: randomUUID(), revision: hash('pipeline') });
+    return { release, commit, manifestSha256, declarationsSha256: second.declarationsSha256, sourceRoot: policy.profile.repository,
+      role: 'candidate', sdk, buildRun: runId, storeRoot, gates: 1, apps: 1, statics: 0 };
+  } }), /refused/);
+  const file = join(directory, (await readdir(directory)).find(name => name.endsWith('.issuer.json')));
+  const state = JSON.parse(await readFile(file, 'utf8'));
+  const info = await projects.getStack();
+  const inspect = () => installationEvidence(policy, services, state, first, { confirmed: true, apps: info.apps }, attemptId);
+  return { run, inspect, projects, progress, info, file, attempt, second, calls, starts, transfers, manifestPath, state };
+}
+
+test('installation review binds a specific refusal without recording connection details or granting a second retry', async t => {
+  const { run, projects, file, attempt, second, starts, transfers, calls } = await refusedPublication(t);
+  const review = { reviewInstallation: attempt.attemptId };
+  const result = await run(review);
+  assert.equal(result.state, 'installation-reviewed');
+  const contents = await readFile(file + '.installation-review', 'utf8');
+  assert.doesNotMatch(contents + JSON.stringify(result), /receiver\.invalid|service@|ssh |Requested archive/);
+  const evidence = JSON.parse(contents);
+  assert.deepEqual(evidence.refusal, { category: 'archive-origin-mismatch', app, at: '2026-01-01T00:00:04.000Z' });
+  assert.equal(hash(JSON.stringify(evidence)), result.digest);
+  assert.deepEqual(await run(review), result);
+  const retry = { retryInstallation: result.digest };
+  await assert.rejects(run({ retryInstallation: hash('foreign') }), /review digest/);
+  await assert.rejects(run(retry), /not admitted/);
+  projects.getDeployProgress = async () => assert.fail('the previous controller is no longer available');
+  attempt.retryableInstallation = true;
+  assert.deepEqual(calls, ['prepare']);
+  const response = await run(retry);
+  assert.equal(response.state, 'prepared');
+  assert.equal(response.prepared, second.digest);
+  await assert.rejects(run(retry));
+  assert.deepEqual(await run({ watch: true }), response);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].predecessorAttemptId, attempt.attemptId);
+  assert.equal(calls[1].fileTransferId, transfers[1].id);
+  assert.equal(calls[1].commit, second.commit);
+  assert.equal(calls[1].review, result.digest);
+  assert.equal(transfers.length, 2);
+  assert.equal(await readFile(file + '.installation-review', 'utf8'), contents);
+  assert.deepEqual(starts, []);
+});
+
+test('only one exact origin mismatch within the refused attempt can be reviewed', async t => {
+  const { inspect, projects, progress, calls, starts, manifestPath } = await refusedPublication(t);
+  for (const rows of [[], [progress, progress], ...[
+    { operationId: randomUUID() }, { project: 'other' }, { stack: 'other' }, { releaseId: 'other' },
+    { manifestSha256: hash('other') }, { status: 'success' }, { progress: 1 }, { app: 'other' },
+    { at: '2026-01-01T00:00:09.000Z' }, { at: '2025-12-31T23:59:59.000Z' }, { at: 'invalid' },
+    { message: 'ssh example.invalid: timeout' }, { message: progress.message + ' (unverified)' },
+  ].map(change => [{ ...progress, ...change }])]) {
+    projects.getDeployProgress = async () => rows;
+    await assert.rejects(inspect(), /refusal/);
+  }
+  projects.getDeployProgress = async () => [progress];
+  await writeFile(manifestPath, '{}');
+  await assert.rejects(inspect(), /manifest changed/);
+  assert.deepEqual(calls, ['prepare']);
+  assert.deepEqual(starts, []);
+});
+
+test('a changed issuer checkpoint or serving generation cancels installation recovery before mutation', async t => {
+  const { run, info, file, state, attempt, calls, starts } = await refusedPublication(t);
+  const review = { reviewInstallation: attempt.attemptId };
+  const { digest } = await run(review);
+  attempt.retryableInstallation = true;
+  const retry = { retryInstallation: digest };
+  for (const incompatible of [{ watch: true }, { dryRun: true }, { until: 'build' }, { until: undefined }, review])
+    await assert.rejects(run({ ...retry, ...incompatible }), /single explicit/);
+  await writeFile(file, JSON.stringify({ ...state, revision: hash('new revision') }));
+  await assert.rejects(run(retry), /review changed/);
+  await writeFile(file, JSON.stringify(state));
+  info.apps[0].generation = info.launchConfirmation.apps[0].generation = 'new-generation';
+  await assert.rejects(run(retry), /review changed/);
+  assert.deepEqual(calls, ['prepare']);
+  assert.deepEqual(starts, []);
 });
 
 test('preparation follows the newest tip and a changed recipient blocks the later switch', async t => {

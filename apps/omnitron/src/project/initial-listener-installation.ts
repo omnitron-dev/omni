@@ -6,7 +6,7 @@ import { ensureStandbySockets, verifySelectedSockets } from '../infrastructure/g
 import { initialInventory, verifySourcePorts } from '../infrastructure/installed-handoff.js';
 import { verifyGatewayWebSocket } from '../infrastructure/gateway-websocket.js';
 import { initialWebSockets } from './initial-websocket.js';
-import { startInitialListeners, verifyInitialListeners, type InitialListeners, type InitialListenerHost,
+import { initialPairDigest, observeInitialListeners, startInitialListeners, verifyInitialListeners, type InitialListeners, type InitialListenerHost,
   type InitialReceipt } from '../orchestrator/initial-handoff.js';
 import { validRequestOnlyEntry } from '../release/origin.js';
 import { assertResidentApplicationRuntime } from '../services/host-upgrade.js';
@@ -64,11 +64,10 @@ export async function initialListenerInput(binding: Binding, host: InitialListen
     const { installed, entry, operations } = await admitInstalledApp(candidate, pair, host, 'requests');
     const normal = pair.apps[verified.length]!;
     const active = await admitInstalledApp(normal, pair, host, 'applications');
-    if (!isDeepStrictEqual(active.installed.consumer, installed.consumer) ||
-        active.installed.manifestSha256 !== installed.manifestSha256 ||
-        active.installed.releaseId !== installed.releaseId || active.installed.artifactSha256 !== installed.artifactSha256)
-      throw Error('The request-only and ordinary installations have different origins');
-    verified.push({ installed, entry, operations, adapterSha256: requestOnly.adapterSha256, requestOnly: requestOnly.profile });
+    const ordinary = { entry: active.entry, installed: active.installed };
+    const seals = await initialPairDigest(ordinary.entry, entry);
+    verified.push({ installed, entry, ordinary, seals, operations, adapterSha256: requestOnly.adapterSha256,
+      requestOnly: requestOnly.profile });
   }
   return { operationId: initial.operationId, expiresAt: initial.expiresAt, source: initial.source,
     sourceManifest: pair.source.manifestSha256, stack: pair.stack, owner, apps: verified };
@@ -127,7 +126,7 @@ export async function prepareInitialGroup(binding: Binding, host: InitialListene
   const webSockets = initialWebSockets(host.execution);
   const recheck = async () => {
     await confirm();
-    await verifyInitialListeners(input, host, receipt);
+    await observeInitialListeners(input, host, receipt);
     const declared = await webSockets(receipt.plan, target.manifestSha256, pins);
     const members = initialInventory(host, receipt.plan, target.manifestSha256, pins, declared);
     verifySourcePorts({ source: target, offset: policy.sockets.offset, sockets: policy.sockets }, members);
@@ -139,5 +138,7 @@ export async function prepareInitialGroup(binding: Binding, host: InitialListene
   const declared = await webSockets(receipt.plan, target.manifestSha256, pins);
   for (const [port, path] of declared) await verifyGatewayWebSocket(port, path);
   if (declared.size) await verifySelectedSockets(scope, roles, policy.sockets, 'b', recheck, undefined, pins);
+  await verifyInitialListeners(input, host, receipt);
+  await confirm();
   return { target, receipt };
 }

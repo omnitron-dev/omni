@@ -16,7 +16,7 @@ import { targetRuntime } from '../../src/release/target-runtime.js';
 import { CLOSURE_FILE } from '../../src/release/application-closure.js';
 import { linkFixtureDependencies } from '../helpers/installed-dependencies.js';
 import { installedEntryRevision } from '../../src/orchestrator/installed-execution.js';
-import { startInitialListeners, verifyInitialListeners, type InitialListeners } from '../../src/orchestrator/initial-handoff.js';
+import { initialPairDigest, startInitialListeners, verifyInitialListeners, type InitialListeners } from '../../src/orchestrator/initial-handoff.js';
 
 const root = await vi.hoisted(async () => {
   const io = await import('node:fs/promises');
@@ -80,9 +80,11 @@ async function fixture(passive: boolean, base: number, offset: number) {
     class Fixture {}
     Module({})(Fixture);
     export default Fixture;`;
-  await fs.writeFile(path.join(directory, 'http.js'), record + module + "record('listener');");
-  await fs.writeFile(path.join(directory, 'worker.js'), record + module + "record('worker');");
-  await fs.writeFile(path.join(directory, 'bootstrap.js'), `${record}
+  const dist = path.join(directory, 'dist');
+  await fs.mkdir(dist);
+  await fs.writeFile(path.join(dist, 'http.js'), record + module + "record('listener');");
+  await fs.writeFile(path.join(dist, 'worker.js'), record + module + "record('worker');");
+  const definition = `${record}
     import { createToken } from '@omnitron-dev/titan/nexus';
     import { defineRequestOnly } from '@omnitron-dev/omnitron';
     let runtime;
@@ -101,11 +103,14 @@ async function fixture(passive: boolean, base: number, offset: number) {
             runtime.portOffset === ${offset} && Object.isFrozen(runtime.standby))) ? ['catalog.read'] : [],
         }) }] },
       { name: 'job', module: './worker.js' },
-    ] };
-    export default ${passive ? `defineRequestOnly(definition, {
+    ] };`;
+  await fs.writeFile(path.join(dist, 'bootstrap.js'), definition + 'export default definition;');
+  if (passive) await fs.writeFile(path.join(dist, 'requests.js'), definition + `
+    export default defineRequestOnly(definition, {
       portOffset: ${offset}, processes: [{ name: 'http', module: './http.js', instances: 1,
         provides: [], tasks: [{ label: 'refresh', order: 'scheduler' }] }],
-    })` : 'definition'};`);
+    });`);
+  const bootstrap = passive ? 'dist/requests.js' : 'dist/bootstrap.js';
   const target = await targetRuntime();
   const consumer = { app: 'api', manifestSha256: (passive ? '1' : '2').repeat(64), releaseId: id };
   const closure = { protocol: 1, runtime: target, nodeOptions: '',
@@ -117,11 +122,11 @@ async function fixture(passive: boolean, base: number, offset: number) {
     frameworkContentUnchanged: true, artifactPayloadUnchanged: true,
     origin: { ...consumer, artifactBytes: 120, artifactSha256: (passive ? '3' : '4').repeat(64),
       frameworkCommit: 'a'.repeat(40), runtimeOrigin: { projectCommit: consumer.manifestSha256.slice(0, 40),
-        producerApp: 'api', consumer, entry: { relativeFile: 'bootstrap.js', mode: 'bootstrap' } } },
+        producerApp: 'api', consumer, entry: { relativeFile: bootstrap, mode: 'bootstrap' } } },
   };
   await fs.writeFile(path.join(directory, RELEASE_RECEIPT), JSON.stringify(receipt), { mode: 0o600 });
   const entry = { name: 'sample/' + (passive ? 'requests' : 'deployed') + '/api',
-    bootstrap: 'bootstrap.js', cwd: directory, releaseRoot: directory,
+    bootstrap, cwd: directory, releaseRoot: directory,
     env: { OMNITRON_STACK: 'production', NODE_OPTIONS: '', NODE_PATH: '' } };
   return { entry, consumer, receipt };
 }
@@ -132,6 +137,15 @@ it('serves a second installed HTTP listener through startApp without starting a 
   const base = ports[0]!, second = ports[1]!;
   const a = await fixture(false, base, second - base);
   const b = await fixture(true, base, second - base);
+  const ordinaryRoot = path.join(root, 'ordinary');
+  await fs.cp(b.entry.cwd, ordinaryRoot, { recursive: true });
+  const ordinaryEntry = { ...b.entry, name: 'sample/deployed-b/api', bootstrap: 'dist/bootstrap.js',
+    cwd: ordinaryRoot, releaseRoot: ordinaryRoot };
+  const ordinaryReceipt = structuredClone(b.receipt);
+  ordinaryReceipt.root = ordinaryRoot;
+  ordinaryReceipt.origin.runtimeOrigin!.entry.relativeFile = ordinaryEntry.bootstrap;
+  const receiptFile = path.join(ordinaryRoot, RELEASE_RECEIPT);
+  await fs.writeFile(receiptFile, JSON.stringify(ordinaryReceipt));
   const config = defineEcosystem({ apps: [a.entry, b.entry] });
   const logger = createNullLogger();
   const pm = new ProcessManager(logger, { isolation: 'child', testing: { useMockSpawner: false } });
@@ -162,6 +176,12 @@ it('serves a second installed HTTP listener through startApp without starting a 
       source: await owner.inspectStackExecution({ project: 'sample', stack: 'deployed' }),
       stack: 'production', owner: runtime, sourceManifest: a.consumer.manifestSha256, operationId: randomUUID(),
       expiresAt: Date.now() + 60000, apps: [{
+        ordinary: { entry: ordinaryEntry, installed: {
+          entrySha256: installedEntryRevision(ordinaryEntry, config, root), treeSha256: ordinaryReceipt.treeSha256,
+          releaseId: b.consumer.releaseId, manifestSha256: b.consumer.manifestSha256,
+          artifactSha256: ordinaryReceipt.origin.artifactSha256, consumer: b.consumer,
+        } },
+        seals: await initialPairDigest(ordinaryEntry, b.entry),
         entry: b.entry, requestOnly: { portOffset: second - base, processes: [{ name: 'http', module: './http.js',
           instances: 1, provides: [], tasks: [{ label: 'refresh', order: 'scheduler' }] }] },
         adapterSha256: createHash('sha256').update(await fs.readFile(adapter)).digest('hex'),
@@ -173,6 +193,21 @@ it('serves a second installed HTTP listener through startApp without starting a 
     };
     const launch = owner.startApp.bind(owner);
     const start = vi.spyOn(owner, 'startApp');
+    const normalFile = path.join(ordinaryRoot, ordinaryEntry.bootstrap);
+    const original = await fs.readFile(normalFile);
+    await fs.appendFile(normalFile, '\n// drift');
+    await expect(startInitialListeners(input, host)).rejects.toThrow('installed entry changed');
+    await fs.writeFile(normalFile, original);
+    const wrongOrigin = structuredClone(ordinaryReceipt);
+    wrongOrigin.origin.runtimeOrigin!.projectCommit = 'b'.repeat(40);
+    await fs.writeFile(receiptFile, JSON.stringify(wrongOrigin));
+    await expect(startInitialListeners(input, host)).rejects.toThrow('different origins');
+    await fs.writeFile(receiptFile, JSON.stringify(ordinaryReceipt));
+    const aliased = structuredClone(input);
+    aliased.apps[0]!.ordinary.entry.cwd = b.entry.cwd;
+    aliased.apps[0]!.ordinary.entry.releaseRoot = b.entry.cwd;
+    await expect(startInitialListeners(aliased, host)).rejects.toThrow('must be separate');
+    expect(start).not.toHaveBeenCalled();
     const unknown = structuredClone(input);
     delete unknown.owner.execution!.lifetime;
     await expect(startInitialListeners(unknown, host)).rejects.toThrow('native initial listener owner proof');
@@ -202,10 +237,36 @@ it('serves a second installed HTTP listener through startApp without starting a 
     await expect(startInitialListeners(wrong, host)).rejects.toThrow('SDK adapter');
     expect(start).not.toHaveBeenCalled();
     await expect(startInitialListeners(input, host)).rejects.toThrow('lost after fork');
+    await fs.appendFile(normalFile, '\n// drift after lost reply');
+    await expect(startInitialListeners(input, host)).rejects.toThrow('installed entry changed');
+    expect(start).toHaveBeenCalledTimes(1);
+    await fs.writeFile(normalFile, original);
+    // Re-resolving both installations can produce a matching pair that was
+    // never admitted for this particular submission.
+    const passiveFile = path.join(b.entry.cwd, RELEASE_RECEIPT);
+    const replaced = structuredClone(b.receipt);
+    replaced.origin.runtimeOrigin!.projectCommit = wrongOrigin.origin.runtimeOrigin!.projectCommit;
+    await fs.writeFile(receiptFile, JSON.stringify(wrongOrigin));
+    await fs.writeFile(passiveFile, JSON.stringify(replaced));
+    await expect(startInitialListeners(input, host)).rejects.toThrow('receipts changed');
+    const refreshed = structuredClone(input);
+    refreshed.apps[0]!.seals = await initialPairDigest(ordinaryEntry, b.entry);
+    await expect(startInitialListeners(refreshed, host)).rejects.toThrow('Conflicting');
+    expect(start).toHaveBeenCalledTimes(1);
+    await fs.writeFile(receiptFile, JSON.stringify(ordinaryReceipt));
+    await fs.writeFile(passiveFile, JSON.stringify(b.receipt));
     await expect(startInitialListeners({ ...input, operationId: randomUUID() }, host)).rejects.toThrow('Conflicting');
     const receipt = await startInitialListeners(input, host);
     expect(receipt.listeners).toHaveLength(1);
     expect(await startInitialListeners(input, host)).toEqual(receipt);
+    await verifyInitialListeners(input, host, receipt);
+    await fs.appendFile(normalFile, '\n// drift after confirmation');
+    await expect(verifyInitialListeners(input, host, receipt)).rejects.toThrow('installed entry changed');
+    await expect(startInitialListeners(input, host)).rejects.toThrow('installed entry changed');
+    await fs.writeFile(normalFile, original);
+    await fs.writeFile(receiptFile, JSON.stringify({ ...ordinaryReceipt, ownerPackage: root }));
+    await expect(verifyInitialListeners(input, host, receipt)).rejects.toThrow('receipts changed');
+    await fs.writeFile(receiptFile, JSON.stringify(ordinaryReceipt));
     await verifyInitialListeners(input, host, receipt);
     expect(start).toHaveBeenCalledTimes(1);
     const changed = structuredClone(receipt);

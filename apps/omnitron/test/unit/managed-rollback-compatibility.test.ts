@@ -44,6 +44,9 @@ function fixture(label = 'api', offset = 0) {
   const names = [app];
   const lookup = (id: string) => workers.find(w => w.id === id);
   const execution = {
+    getExecutionCapabilities: () => ({ rollbackFacts: 1 }),
+    refreshObservation: async () => {},
+    inspectRollbackFacts: vi.fn(async ({ challenge }: { challenge: string }) => challenge),
     getExecutionOwnerPid: () => 300, listHandleNames: () => names,
     getHandle: (name: string) => name === app ? handle : null,
     getApp: (name: string) => name === app ? info : null,
@@ -77,20 +80,42 @@ function fixture(label = 'api', offset = 0) {
 }
 
 describe('receiver-local rollback review', () => {
-  it('commits only the opaque binding and repeats a complete inventory including pool members', () => {
+  it('commits only the opaque binding and repeats a complete inventory including pool members', async () => {
     const f = fixture();
     expect(f.proof).toEqual({ protocol: 1, digest: expect.stringMatching(/^[a-f0-9]{64}$/) });
-    f.confirm();
-    expect(f.grant.inspect).toHaveBeenCalledTimes(2);
+    await f.confirm();
+    expect(f.grant.inspect).toHaveBeenCalledTimes(3);
+    expect(f.expected.execution.inspectRollbackFacts).toHaveBeenCalledWith({
+      app: f.live.name, generation: f.live.generation, manifestSha256: source,
+      challenge: expect.any(String), requiredFacts: f.rule.requiredFacts,
+      workers: f.workers.map(({ id, pid }) => ({ id, pid })),
+    });
     expect(f.review()).toEqual(f.proof);
   });
 
-  it('refuses missing proof, unverified local sources and a fabricated claim', () => {
+  it('requires the resident owner, a fresh answer and a stable inventory', async () => {
+    const f = fixture();
+    const owner = f.expected.execution;
+    const inspect = vi.mocked(owner.inspectRollbackFacts);
+    owner.getExecutionCapabilities = () => ({});
+    await expect(f.confirm()).rejects.toThrow(fail);
+    expect(inspect).not.toHaveBeenCalled();
+    owner.getExecutionCapabilities = () => ({ rollbackFacts: 1 });
+    await f.confirm();
+    inspect.mockResolvedValueOnce(inspect.mock.calls[0]![0].challenge);
+    await expect(f.confirm()).rejects.toThrow(fail);
+    inspect.mockRejectedValueOnce(Error('sensitive provider error'));
+    await expect(f.confirm()).rejects.toThrow('Managed rollback compatibility is unconfirmed');
+    owner.refreshObservation = async () => { f.workers[1]!.startTime++; };
+    await expect(f.confirm()).rejects.toThrow(fail);
+  });
+
+  it('refuses missing proof, unverified local sources and a fabricated claim', async () => {
     const { proof, expected } = fixture();
-    expect(() => requireManagedRollbackCompatibility(undefined, expected)).toThrow(fail);
-    expect(() => requireManagedRollbackCompatibility(proof, { ...expected, execution: undefined })).toThrow(fail);
-    expect(() => requireManagedRollbackCompatibility(proof, { ...expected, observe: managedRollbackObserver() })).toThrow(fail);
-    expect(() => requireManagedRollbackCompatibility({ ...proof, digest: h('f') }, expected)).toThrow(fail);
+    await expect(requireManagedRollbackCompatibility(undefined, expected)).rejects.toThrow(fail);
+    await expect(requireManagedRollbackCompatibility(proof, { ...expected, execution: undefined })).rejects.toThrow(fail);
+    await expect(requireManagedRollbackCompatibility(proof, { ...expected, observe: managedRollbackObserver() })).rejects.toThrow(fail);
+    await expect(requireManagedRollbackCompatibility({ ...proof, digest: h('f') }, expected)).rejects.toThrow(fail);
   });
 
   it.each(['APP_STORE', 'app_Store__OPTION', 'App_Store.child', 'APP_STORE.', 'APP_STORE__', 'APP_STORE__X.y'])(
@@ -130,7 +155,7 @@ describe('receiver-local rollback review', () => {
     expect(() => reviewManagedRollbackCompatibility({ ...f.expected, observe: managedRollbackObserver(f.grant) })).toThrow(fail);
   });
 
-  it('compares both returns to the pinned launch even when policy facts still pass', () => {
+  it('compares both returns to the pinned launch even when policy facts still pass', async () => {
     const f = fixture();
     f.launches.rollback.environment.revision = h('b');
     expect(f.review).toThrow(fail);
@@ -139,7 +164,7 @@ describe('receiver-local rollback review', () => {
     expect(f.review).toThrow(fail);
     f.launches.requests.entrySha256 = h('0');
     f.launches.target.environment.revision = h('e');
-    expect(f.confirm).toThrow(fail);
+    await expect(f.confirm()).rejects.toThrow(fail);
   });
 
   it.each(['owner', 'route', 'sourceManifest', 'targetManifest', 'operationId', 'nodeId', 'stack', 'project'] as const)(
@@ -149,7 +174,7 @@ describe('receiver-local rollback review', () => {
       expect(f.review).toThrow(fail);
     });
 
-  it('checks expiry again after the local reader returns', () => {
+  it('checks expiry again after the local reader returns', async () => {
     const f = fixture();
     const now = vi.spyOn(Date, 'now');
     try {
@@ -158,7 +183,7 @@ describe('receiver-local rollback review', () => {
         return { ...f.observation, challenge, observedAt: Date.now() };
       });
       expect(f.review).toThrow(fail);
-      expect(f.confirm).toThrow(fail);
+      await expect(f.confirm()).rejects.toThrow(fail);
     } finally { now.mockRestore(); }
   });
 
@@ -175,15 +200,15 @@ describe('receiver-local rollback review', () => {
     expect(f.review).toThrow(fail);
   });
 
-  it('pins effective key sets and layer paths independently of the supplied revisions', () => {
+  it('pins effective key sets and layer paths independently of the supplied revisions', async () => {
     const f = fixture();
     f.live.processes[0]!.environment.keys.reverse();
-    f.confirm();
+    await f.confirm();
     f.live.processes[0]!.environment.keys.push('OTHER');
-    expect(f.confirm).toThrow(fail);
+    await expect(f.confirm()).rejects.toThrow(fail);
     f.live.processes[0]!.environment.keys.pop();
     f.launches.target.files['config/default.json'].paths.push('other');
-    expect(f.confirm).toThrow(fail);
+    await expect(f.confirm()).rejects.toThrow(fail);
     f.launches.rollback.environment.keys.push('OTHER');
     expect(f.review).toThrow(fail);
   });
@@ -206,7 +231,7 @@ describe('receiver-local rollback review', () => {
     }
   });
 
-  it('matches all applications and rejects a process assigned to a different one', () => {
+  it('matches all applications and rejects a process assigned to a different one', async () => {
     const a = fixture(), b = fixture('other', 10);
     const scope = a.grant.scope;
     for (const side of ['a', 'b'] as const) a.expected.slots[side].apps.push(...b.expected.slots[side].apps);
@@ -224,7 +249,7 @@ describe('receiver-local rollback review', () => {
     const input = { ...a.expected, ...scope, execution, observe: managedRollbackObserver(a.grant) };
     const review = () => reviewManagedRollbackCompatibility(input);
     const proof = review();
-    requireManagedRollbackCompatibility(proof, input);
+    await requireManagedRollbackCompatibility(proof, input);
     b.rule.forbiddenSettings = [];
     expect(() => reviewManagedRollbackCompatibility({ ...input, observe: managedRollbackObserver(a.grant) })).toThrow(fail);
     b.rule.forbiddenSettings = ['service.incompatible'];
@@ -237,12 +262,12 @@ describe('receiver-local rollback review', () => {
     expect(review).toThrow(fail);
   });
 
-  it('checks both release inventories against the installed pair and the incumbent release', () => {
+  it('checks both release inventories against the installed pair and the incumbent release', async () => {
     for (const side of ['a', 'b'] as const) {
       const f = fixture();
       const slot = f.expected.slots[side];
       slot.apps[0]!.directory += '-edited';
-      expect(f.confirm).toThrow(fail);
+      await expect(f.confirm()).rejects.toThrow(fail);
       slot.apps[0]!.artifactSha256 = h('c');
       expect(f.review).toThrow(fail);
       slot.apps.pop();
@@ -297,7 +322,7 @@ describe('receiver-local rollback review', () => {
     expect(missing.review).toThrow(fail);
   });
 
-  it('refuses PID reuse, cross-app ownership, duplicate IDs and replacement during inspection', () => {
+  it('refuses PID reuse, cross-app ownership, duplicate IDs and replacement during inspection', async () => {
     const f = fixture();
     f.workers[2]!.startTime++;
     expect(f.review).toThrow(fail);
@@ -313,6 +338,6 @@ describe('receiver-local rollback review', () => {
       moved.info.generation = 'new';
       return { ...moved.observation, challenge, observedAt: Date.now() };
     });
-    expect(moved.confirm).toThrow(fail);
+    await expect(moved.confirm()).rejects.toThrow(fail);
   });
 });

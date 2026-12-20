@@ -80,6 +80,8 @@ import type {
 import { AppHandle } from './app-handle.js';
 import { listenerPorts, standbyName, standbyScope, standbyTopology, verifyStandbyServices, type StandbyPermit } from './standby-topology.js';
 import { captureMembers, StandbyWorkers, startStandbyWorkers, type WorkerActivation } from './standby-workers.js';
+import { verifyRollbackWorkers } from './rollback-workers.js';
+import { validRollbackQuery, type RollbackInspection } from '../runtime/rollback.js';
 import { verifyLaunchRelease } from '../release/runtime-provenance.js';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
 import { parsePsLine, parsePsBatch } from './ps-metrics.js';
@@ -1506,6 +1508,40 @@ export class OrchestratorService extends EventEmitter {
   private readonly executionOperations = new Map<string, { id: string; fingerprint: string; promise: Promise<unknown> }>();
 
   getExecutionCapabilities() { return OWNER_CAPABILITIES; }
+
+  /** Only the resident owner can resolve the actual PM channels. An observation
+   * cannot grant a task, change a binding, or read application configuration. */
+  async inspectRollbackFacts(request: RollbackInspection): Promise<string> {
+    try {
+      const input = structuredClone(request);
+      if (!validRollbackQuery(input) || typeof input.app !== 'string' ||
+          !/^[\w.-]+\/deployed\/[\w.-]+$/.test(input.app)) throw Error();
+      const handle = this.handles.get(input.app);
+      const launch = handle && this.installedLaunches.get(handle);
+      if (!handle || !launch || !handle.entry.bootstrap || !handle.entry.releaseRoot) throw Error();
+      const fence = this.releaseObservationFence(handle);
+      const revision = handle.releaseRevision;
+      const { workers } = this.releaseMembership(handle, true);
+      const membership = captureMembers(workers);
+      const confirm = () => {
+        fence();
+        if (this.installedLaunches.get(handle) !== launch || handle.releaseRevision !== revision ||
+            handle.name !== input.app || handle.generation !== input.generation || handle.status !== 'online' ||
+            handle.release.state !== 'confirmed' || handle.release.basis !== 'verified-launch' ||
+            handle.release.launchId !== input.generation || handle.release.consumer?.app !== effectiveAppName(input.app) ||
+            handle.release.consumer.manifestSha256 !== input.manifestSha256)
+          throw Error();
+        requireInstalledBinding(handle.release, installedEntryRevision(handle.entry, launch.config, this.cwd), launch.binding);
+        membership(this.releaseMembership(handle, true).workers);
+      };
+      confirm();
+      await verifyRollbackWorkers(input, workers, confirm);
+      confirm();
+      return input.challenge;
+    } catch {
+      throw Error('Unconfirmed rollback facts');
+    }
+  }
 
   private executionBusy(name: string): boolean {
     return [...this.executionOperations.keys()].some(key => name === key || name.startsWith(`${key}/`));

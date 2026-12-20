@@ -17,6 +17,12 @@ export interface RuntimeStandby {
   readonly defer: (label: string, start: () => void | Promise<void>, order?: 'service' | 'scheduler') => void;
 }
 
+/** A bootstrap can register local, read-only predicates during initialization.
+ * Their values never become part of a serialized installed origin. */
+export interface RuntimeRollback {
+  readonly register: (name: string, inspect: () => boolean) => void;
+}
+
 export type InstalledRuntimeContext =
   | Readonly<{
       state: 'verified';
@@ -32,6 +38,7 @@ export type InstalledRuntimeContext =
        * Remains fixed after activation and grants no authority to start tasks. */
       portOffset?: number;
       standby?: RuntimeStandby;
+      rollback?: RuntimeRollback;
     }>
   | Readonly<{
       state: 'unavailable';

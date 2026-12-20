@@ -415,6 +415,8 @@ export class ExecutionClient {
   }
 
   private async read(method: ExecutionRead, args: unknown[]): Promise<unknown> {
+    if (method === 'inspectRollbackFacts')
+      assertExecutionCapabilities(this.view().capabilities, { rollbackFacts: 1 }, 'Rollback observation');
     if (method === 'inspectSourceWatch') this.requireSourceWatchControl();
     if (method === 'inspectExecution') this.requireExecutionScopes();
     if (method === 'inspectInstalledStack') {

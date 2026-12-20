@@ -828,7 +828,7 @@ export class ProjectService extends EventEmitter {
           !isDeepStrictEqual(initial.source, current) ||
           !isDeepStrictEqual(binding, await this.stopDefinition({ ...scope, applications: true }, true)))
         throw Error('Initial gateway registration changed');
-      requireManagedRollbackCompatibility(initial.rollback, {
+      await requireManagedRollbackCompatibility(initial.rollback, {
         project: scope.project, stack: scope.stack, owner: policy.owner, nodeId: policy.nodeId,
         sourceManifest: slots.a.identity.manifestSha256, targetManifest: slots.b.identity.manifestSha256,
         operationId: initial.operationId, route: initial.route, source: initial.source,

@@ -22,7 +22,8 @@ import type { WatchedApplication } from '../shared/dto/services.js';
 // backend authenticates end users with Omnitron RBAC before entering it.
 const OWNER_ROLES = ['execution-controller'];
 
-export const EXECUTION_READS = ['inspectExecution', 'inspectInstalledStack', 'inspectStackExecution', 'inspectSourceWatch', 'getDependencyGraph', 'getMetrics', 'getHealth', 'getLogs', 'explainPortConflict'] as const;
+export const EXECUTION_READS = ['inspectExecution', 'inspectInstalledStack', 'inspectStackExecution', 'inspectRollbackFacts',
+  'inspectSourceWatch', 'getDependencyGraph', 'getMetrics', 'getHealth', 'getLogs', 'explainPortConflict'] as const;
 export const EXECUTION_MUTATIONS = [
   'startInstalledStandby', 'retireInstalledPredecessor',
   'reconcileStoppedStack', 'stopExecution', 'enableExecution', 'openInstalledStack', 'resumeInstalledApp', 'stopStackExecution', 'enableStackExecution', 'startAll', 'startApp', 'stopApp', 'stopAll', 'redefineApp', 'restartApp', 'startKnownApp',

@@ -30,6 +30,7 @@ import type { AppHealthAnswer, IAppDefinition, IProcessEntry } from '../config/t
 import type { IProcessTraffic } from '@omnitron-dev/titan-pm';
 import { pathToFileURL } from 'node:url';
 import { RUNTIME_CONTEXT, verifyInstalledRuntime, importRuntimeModule, type InstalledRuntimeContext } from '../runtime/context.js';
+import { RollbackFacts, type RollbackProbe } from '../runtime/rollback.js';
 import { queryTopologyService } from './topology-query.js';
 
 /**
@@ -332,6 +333,7 @@ class BootstrapProcess {
   private app: Application | null = null;
   private port: number | null = null;
   #standby?: StandbyActivation;
+  #rollback?: RollbackFacts;
   #initialized = false;
   #closing = false;
 
@@ -492,11 +494,14 @@ class BootstrapProcess {
     );
     // Routing applies to every process, including read-only providers and
     // workers imported at activation. Keep both local fields out of receipts.
-    const runtimeContext: InstalledRuntimeContext = standby && identity.state === 'verified'
+    const rollback = identity.state === 'verified' && identity.entry.mode === 'bootstrap'
+      ? new RollbackFacts(identity.consumer.app, identity.consumer.manifestSha256) : undefined;
+    const runtimeContext: InstalledRuntimeContext = (standby || rollback) && identity.state === 'verified'
       ? Object.freeze(Object.defineProperties({ ...identity }, {
         // The owner has already seen the shifted ports in a request-only
         // definition. Only internal clients still need its offset.
-        portOffset: { value: options.passive?.offset ?? resolvedPortOffset },
+        ...(standby && { portOffset: { value: options.passive?.offset ?? resolvedPortOffset } }),
+        ...(rollback && { rollback: { value: rollback.context } }),
         ...(options.passive && { standby: { value: options.passive.context } }),
         ...(this.#standby && { standby: { value: this.#standby.context } }),
       })) : identity;
@@ -649,6 +654,15 @@ class BootstrapProcess {
       await hooks.afterStart(this.app);
       reportStage('hook:afterStart:done');
     }
+    if (rollback && !this.#closing) {
+      rollback.ready();
+      this.#rollback = rollback;
+    }
+  }
+
+  async __inspectRollback(input: RollbackProbe) {
+    if (!this.#rollback || this.#closing || !this.app) throw Error('Unconfirmed rollback facts');
+    return this.#rollback.inspect(input);
   }
 
   /**

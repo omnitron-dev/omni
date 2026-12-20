@@ -6,10 +6,12 @@ import type { ManagedRollbackCompatibility } from '../config/managed-rollback-co
 import type { IEcosystemConfig } from '../config/types.js';
 import { installedEntryRevision } from '../orchestrator/installed-execution.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
+import type { RollbackInspection } from '../runtime/rollback.js';
 import { topologyRevision } from '../project/topology-plan.js';
 import { stackExecutionKey, type StackExecutionPlan } from '../shared/dto/stack-execution.js';
 
 type Execution = Pick<OrchestratorControl, 'getExecutionOwnerPid' | 'getApp' | 'getHandle' |
+  'inspectRollbackFacts' | 'getExecutionCapabilities' | 'refreshObservation' |
   'getChildProcessInfo' | 'getWorkerHandle' | 'listHandleNames'>;
 interface Scope {
   project: string;
@@ -220,7 +222,7 @@ function inventory(execution: Execution, scope: Scope, ownerPid: number, config:
 
 /** Seal only identities and opaque revisions. Every use repeats the local
  * observation against both sides of the owner inventory. */
-export function reviewManagedRollbackCompatibility(expected: ManagedRollbackExpectation): ManagedRollbackCompatibility {
+function inspectCompatibility(expected: ManagedRollbackExpectation) {
   try {
     const { execution, observe, config, cwd, slots, ...scope } = expected;
     stackExecutionKey(scope);
@@ -251,6 +253,7 @@ export function reviewManagedRollbackCompatibility(expected: ManagedRollbackExpe
     for (const slot of [slots.a, slots.b]) sameNames(names, slot.apps.map(app => prefix + app.name));
     check(applications.every(rule => rule.forbiddenEnvironment.length && rule.forbiddenSettings.length) &&
       applications.some(rule => rule.requiredFacts.length));
+    const probes: RollbackInspection[] = [];
     const verified = current.map(app => {
       const rule = applications.find(s => s.name === app.name)!;
       const live = observation.applications.find(s => s.name === app.name)!;
@@ -280,18 +283,47 @@ export function reviewManagedRollbackCompatibility(expected: ManagedRollbackExpe
           app.keys.every(key => witness.environment.keys.includes(key)));
         return [child, environment(witness.environment, rule)];
       });
+      if (rule.requiredFacts.length) probes.push({
+        app: app.name, generation: app.generation, manifestSha256: scope.sourceManifest,
+        challenge: randomUUID(), requiredFacts: [...rule.requiredFacts],
+        workers: app.children.map(({ id, pid }) => ({ id, pid })),
+      });
       return { rule, generation: app.generation, before, after, passive, restore, processes };
     });
     check(isDeepStrictEqual(current, inventory(execution, scope, ownerPid, config, cwd)) && Date.now() < scope.expiresAt);
-    return { protocol: 1, digest: topologyRevision(['omnitron/managed-rollback/v1', scope, ownerPid, slots, verified]) };
+    const proof: ManagedRollbackCompatibility = { protocol: 1,
+      digest: topologyRevision(['omnitron/managed-rollback/v1', scope, ownerPid, slots, verified]) };
+    return { proof, probes };
   } catch {
     // Never transport errors from credential or configuration providers.
     throw failure();
   }
 }
 
-export function requireManagedRollbackCompatibility(proof: ManagedRollbackCompatibility | undefined,
-  expected: ManagedRollbackExpectation): void {
-  if (!proof || proof.protocol !== 1 || !digest(proof.digest) ||
-      !isDeepStrictEqual(proof, reviewManagedRollbackCompatibility(expected))) throw failure();
+export function reviewManagedRollbackCompatibility(expected: ManagedRollbackExpectation): ManagedRollbackCompatibility {
+  return inspectCompatibility(expected).proof;
+}
+
+/** A matching projection alone cannot prove an application actually loaded
+ * the reviewed mode. Consult each live process through its owner and repeat
+ * the full inspection after the asynchronous boundary. */
+export async function requireManagedRollbackCompatibility(proof: ManagedRollbackCompatibility | undefined,
+  expected: ManagedRollbackExpectation): Promise<void> {
+  try {
+    const { execution } = expected;
+    check(proof && proof.protocol === 1 && digest(proof.digest) && execution &&
+      execution.getExecutionCapabilities()['rollbackFacts'] === 1 && execution.refreshObservation);
+    const reviewed = inspectCompatibility(expected);
+    check(reviewed.probes.length > 0 && isDeepStrictEqual(proof, reviewed.proof));
+    await Promise.all(reviewed.probes.map(async probe => {
+      const challenge = probe.challenge;
+      check(await execution.inspectRollbackFacts(probe) === challenge);
+    }));
+    await execution.refreshObservation();
+    check(execution.getExecutionCapabilities()['rollbackFacts'] === 1 &&
+      isDeepStrictEqual(reviewed.proof, proof) &&
+      isDeepStrictEqual(reviewed.proof, reviewManagedRollbackCompatibility(expected)));
+  } catch {
+    throw failure();
+  }
 }

@@ -86,6 +86,7 @@ async function release(which: 'old' | 'next', port: number) {
         hooks: { afterStart(app) {
           runtime = app.container.resolve(createToken('omnitron.runtime-context'));
           if ('standby' in runtime || !Object.isFrozen(runtime)) throw Error('Unexpected activation control');
+          runtime.rollback.register('catalog.available', () => existsSync(catalog));
           manifestSha256 = runtime.consumer.manifestSha256;
         } },
         customRoutes: [
@@ -104,6 +105,7 @@ async function release(which: 'old' | 'next', port: number) {
         afterStart(app) {
           const runtime = app.container.resolve(createToken('omnitron.runtime-context'));
           if (runtime.state !== 'verified') throw Error('Missing installed proof');
+          runtime.rollback.register('catalog.available', () => existsSync(catalog));
           const start = () => record('active');
           if (runtime.standby) runtime.standby.defer('consume', start);
           else start();
@@ -166,6 +168,19 @@ it('moves the sole worker A → B → fresh A → fresh B, including a lost ackn
       state: 'confirmed', manifestSha256: old.manifestSha256,
     });
     await health(base);
+    const workers = ['http', 'worker'].map(child => {
+      const id = source.supervisor?.getChildProcessId(source.name + '/' + child);
+      const pid = id && owner.getWorkerHandle(id)?.pid;
+      if (!id || !pid) throw Error('Missing fixture worker');
+      return { id, pid };
+    });
+    const inspection = { app: source.name, generation: source.generation, workers,
+      challenge: randomUUID(), manifestSha256: old.manifestSha256, requiredFacts: ['catalog.available'] };
+    await expect(owner.inspectRollbackFacts(inspection)).resolves.toBe(inspection.challenge);
+    for (const mismatch of [{ generation: randomUUID() }, { workers: workers.slice(1) },
+      { manifestSha256: next.manifestSha256 }, { requiredFacts: ['unknown'] }]) {
+      await expect(owner.inspectRollbackFacts({ ...inspection, ...mismatch })).rejects.toThrow('Unconfirmed rollback facts');
+    }
     const before = await log();
     expect(before).toEqual([expect.stringMatching(/^old import \d+$/), expect.stringMatching(/^old active \d+$/)]);
     const oldPid = Number(before[1]!.split(' ').at(-1));

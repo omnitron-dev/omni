@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import fs from 'node:fs/promises';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -15,6 +15,7 @@ import {
 import { assertInstalledRuntimeModule, importRuntimeModule } from '../../src/runtime/context.js';
 import { BuildService } from '../../src/orchestrator/build-service.js';
 import BootstrapProcess from '../../src/orchestrator/bootstrap-process.js';
+import { verifyRollbackWorkers } from '../../src/orchestrator/rollback-workers.js';
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import type { StandbyPermit } from '../../src/orchestrator/standby-topology.js';
 import { linkFixtureDependencies } from '../helpers/installed-dependencies.js';
@@ -126,6 +127,9 @@ async function standbyFixture(provider: boolean, register = true) {
           if (!Object.isFrozen(value) || !Object.isFrozen(value.standby) || value.standby.active ||
               value.portOffset !== 100 || Object.hasOwn(JSON.parse(JSON.stringify(value)), 'portOffset') ||
               Object.hasOwn(JSON.parse(JSON.stringify(value)), 'standby')) throw Error('Invalid runtime context');
+          if (!value.rollback || !Object.isFrozen(value.rollback) ||
+              Object.hasOwn(JSON.parse(JSON.stringify(value)), 'rollback')) throw Error('Invalid rollback registrar');
+          value.rollback.register('service.read-only.v1', () => true);
           record('started');
           if (${register}) value.standby.defer('run', () => record('activated'));
         }
@@ -188,7 +192,7 @@ it('activates once through the actual supervised child RPC and rejects the fork 
     outfile: runtime, bundle: true, packages: 'external', platform: 'node', format: 'esm', target: 'node22',
   });
   const pm = new ProcessManager(createNullLogger(), { isolation: 'child', testing: { useMockSpawner: false } });
-  const handle = new AppHandle({ name: 'probe/deployed-b/alias', bootstrap: deps.bootstrapPath }, 'bootstrap');
+  const handle = new AppHandle({ name: 'probe/deployed/alias', bootstrap: deps.bootstrapPath }, 'bootstrap');
   const name = handle.name + '/' + deps.processName;
   try {
     handle.supervisor = pm.createSupervisor({
@@ -199,7 +203,13 @@ it('activates once through the actual supervised child RPC and rejects the fork 
     });
     await handle.supervisor.start();
     const proxy = handle.supervisor.getChildProxy(name);
-    expect(pm.getWorkerHandle(proxy.__processId)?.pid).not.toBe(process.pid);
+    const worker = pm.getWorkerHandle(proxy.__processId);
+    if (!worker?.pid || worker.pid === process.pid) throw Error('Expected a real process');
+    const facts = { app: handle.name, generation: handle.generation, manifestSha256: 'e'.repeat(64),
+      workers: [{ id: worker.id, pid: worker.pid }], requiredFacts: ['service.read-only.v1'] };
+    const inspect = () => verifyRollbackWorkers({ ...facts, challenge: randomUUID() },
+      [{ id: worker.id, worker }], () => {});
+    await expect(inspect()).rejects.toThrow('Unconfirmed rollback facts');
     expect(await proxy.checkHealth()).toMatchObject({ status: 'degraded', checks: [{ name: 'standby', message: 'ready' }] });
     await expect(proxy.__activateStandby(deps.__standby.capabilitySha256)).rejects.toThrow();
     await expect(proxy.init(deps)).rejects.toThrow();
@@ -207,6 +217,7 @@ it('activates once through the actual supervised child RPC and rejects the fork 
     const answer = { state: 'active', process: 'jobs' };
     expect(await proxy.__activateStandby(capability)).toEqual(answer);
     expect(await proxy.__activateStandby(capability)).toEqual(answer);
+    await inspect();
     expect(await proxy.checkHealth()).toEqual({ status: 'healthy' });
     expect(await calls()).toBe('hook import started activated ');
   } finally {

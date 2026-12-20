@@ -55,6 +55,32 @@ producer in `origin` and the selected release in `origin.consumer`. Changing or
 losing the selection invalidates the review even if the process still runs the
 same bytes. The check never dispatches another CI workflow.
 
+## Review a completed backend handoff
+
+When a single-node Fleet stage has already succeeded and the original owner
+and guardian still serve both stacks, use the same baseline, target and Fleet
+ID with the explicit system scope. For example, inspect the inventory first.
+
+```sh
+pnpm exec xec host-update "$VERSION" --node "$NODE" --scope system --after-backend \
+  --baseline "$BASELINE" --runtime "$RUNTIME" --rollout "$ROLLOUT" --dry-run
+```
+
+For a saved review or recheck, repeat this flag and list every stack. The
+ordinary staged review still requires three roles from the original build.
+The completed handoff review checks the owner and guardian against that build
+and the backend against the published candidate. The original Linux CI
+transition and both retained archives must still match. Both observations
+must agree on the completed Fleet receipt, role versions, PIDs, epoch and all
+application generations.
+
+Schema 2 records expected runtime hashes in `plan.pair`. If Fleet switched the
+backend from A to B, the recovery target is owner A, guardian A and backend B.
+Fleet status and build stamps cannot prove the current selection revision,
+the installed unit definitions or recovery after a failed start. The review
+leaves `selectionVerified`, `recoveryVerified` and `activationAuthorized` false.
+Keep both releases and leave both stacks running while these checks are open.
+
 ## Scope of the result
 
 The digest covers the canonical JSON plan. `activationAuthorized` is always

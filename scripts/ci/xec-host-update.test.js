@@ -55,10 +55,10 @@ async function fixture(t) {
       processes: [{ name: 'pool', type: 'worker', status: 'online', pid: 14, instances: 2, declaredInstances: 2, restarts: null }] }] };
   const stage = { id, stage: true, state: 'planned', commit, targets: [{ nodeId, name: target, state: 'ready', ownerId, ownerPid: 12,
     backupOperations: [], previous: baseline.runtime, candidate: candidate.runtime }] };
-  const samples = [];
+  const samples = [], fleetSamples = [];
   const run = async (_root, tool, args) => {
     if (tool === 'omnitron') {
-      if (args.join(' ') === '--json fleet rollout status ' + id) return JSON.stringify({ ok: true, data: stage });
+      if (args.join(' ') === '--json fleet rollout status ' + id) return JSON.stringify({ ok: true, data: fleetSamples.shift() ?? stage });
       assert.deepEqual(args, ['--json', 'remote', 'status', target]);
       return JSON.stringify({ ok: true, data: samples.shift() ?? status });
     }
@@ -88,8 +88,88 @@ async function fixture(t) {
       path.join(baseline.dir, 'NATIVE.json'), '--runtime', path.join(candidate.dir, 'runtime'), '--rollout', id, ...args], { from: 'user' });
     return report;
   };
-  return { invoke, status, stage, handoff, baseline, samples, receipts: path.join(root, '.release-artifacts/host-update') };
+  return { invoke, status, stage, handoff, baseline, candidate, samples, fleetSamples, receipts: path.join(root, '.release-artifacts/host-update') };
 }
+
+async function mixedFixture(t) {
+  const f = await fixture(t);
+  const { status, stage, candidate } = f;
+  Object.assign(stage, { state: 'succeeded', reason: null, createdAt: '2026-01-01T02:00:00Z', updatedAt: '2026-01-01T02:03:00Z' });
+  Object.assign(stage.targets[0], { state: 'succeeded', reason: null });
+  const { owner, guardian } = status.roles;
+  const stamp = role => ({ commit: role.commit, dirty: role.dirty });
+  Object.assign(status.execution, { ownerVersion: owner.version, ownerBuild: stamp(owner) });
+  Object.assign(status.execution.supervision, { guardianVersion: guardian.version, guardianBuild: stamp(guardian) });
+  status.version = version;
+  status.roles.backend = { pid: status.pid, version, commit: candidate.commit, dirty: false };
+  status.build = stamp(status.roles.backend);
+  status.apps.push({ name: 'other/dev/api', critical: true, generation: randomUUID(), mode: 'classic', instances: 1,
+    status: 'online', restarts: 0, pid: 15, release: { state: 'unreported' } });
+  status.appsTotal = status.appsOnline = 2;
+  return f;
+}
+
+const mixed = ['--after-backend', '--stack', 'sample/prod', '--stack', 'other/dev'];
+test('system review binds the original pair and the already selected backend without authorizing activation', async t => {
+  const { invoke, stage, status, baseline, candidate, receipts } = await mixedFixture(t);
+  await assert.rejects(invoke('system', '--dry-run'), /baseline for backend/);
+  await assert.rejects(invoke('user', ...mixed), /system scope/);
+  await assert.rejects(invoke('system', '--after-backend', '--stack', 'sample/prod', '--save'), /Unlisted: other/);
+  const dry = await invoke('system', ...mixed);
+  assert.equal(dry.mode, 'dry-run');
+  assert.deepEqual(dry.plan.host.stacks, ['other/dev', 'sample/prod']);
+  assert.deepEqual(dry.unreported, ['other/dev/api', 'sample/prod/worker']);
+  assert.equal(dry.plan.activationAuthorized, false);
+  assert.equal(dry.plan.schema, 2);
+  assert.deepEqual(dry.plan.host.versions, { owner: '1.2.2', guardian: '1.2.2', backend: version });
+  const a = baseline.runtime, b = candidate.runtime;
+  assert.deepEqual(dry.plan.pair, {
+    fleet: { id: stage.id, createdAt: stage.createdAt, updatedAt: stage.updatedAt },
+    restore: { owner: a, guardian: a, backend: b }, target: { owner: b, guardian: b, backend: b },
+    selectionVerified: false, recoveryVerified: false,
+  });
+  await assert.rejects(fs.access(receipts), { code: 'ENOENT' });
+  const saved = await invoke('system', ...mixed, '--save');
+  assert.equal(saved.digest, dry.digest);
+  const verify = () => invoke('system', ...mixed, '--check', saved.digest);
+  assert.equal((await verify()).mode, 'rechecked');
+  status.apps[1].generation = randomUUID();
+  await assert.rejects(verify(), /plan changed/);
+});
+
+test('a finished backend rollout cannot substitute for a staged rollout or hide a changed supervisor', async t => {
+  const { invoke, stage, status, baseline, candidate, samples, fleetSamples, receipts } = await mixedFixture(t);
+  const target = stage.targets[0];
+  const attempt = () => invoke('system', ...mixed, '--save');
+  const { execution, roles } = status;
+  for (const [object, key, value, reason] of [
+    [stage, 'stage', false, /successful Fleet/], [stage, 'state', 'planned', /successful Fleet/],
+    [stage, 'state', 'uncertain', /successful Fleet/], [stage, 'commit', baseline.commit, /successful Fleet/],
+    [stage, 'targets', [target, target], /successful Fleet/], [stage, 'updatedAt', null, /completed Fleet/],
+    [target, 'state', 'ready', /execution owner/], [target, 'state', 'rolled-back', /execution owner/],
+    [target, 'supersession', {}, /execution owner/], [target, 'ownerPid', 900, /execution owner/],
+    [target, 'backupOperations', [{}], /pending backup/], [target, 'reason', 'unknown', /completed Fleet/],
+    [target, 'previous', 'd'.repeat(64), /runtime hashes/], [target, 'candidate', 'e'.repeat(64), /runtime hashes/],
+    [status.build, 'commit', baseline.commit, /published candidate/], [status.build, 'dirty', true, /published candidate/],
+    [roles.owner, 'commit', candidate.commit, /baseline for owner/], [roles.guardian, 'version', version, /baseline for guardian/],
+    [roles.backend, 'commit', baseline.commit, /baseline for backend/],
+    [execution.ownerBuild, 'dirty', true, /Independent owner/], [execution, 'ownerVersion', version, /Independent owner/],
+    [execution.supervision.guardianBuild, 'commit', candidate.commit, /Independent owner/],
+    [execution.ownerRuntime, 'node', 'v99.0.0', /Independent owner/],
+  ]) {
+    const old = object[key];
+    object[key] = value;
+    await assert.rejects(attempt(), reason);
+    object[key] = old;
+  }
+  const changed = structuredClone(status);
+  changed.pid = changed.roles.backend.pid = 99;
+  samples.push(status, changed);
+  await assert.rejects(attempt(), /changed during qualification/);
+  fleetSamples.push(stage, { ...stage, updatedAt: '2026-01-01T02:04:00Z' });
+  await assert.rejects(attempt(), /changed during qualification/);
+  await assert.rejects(fs.access(receipts), { code: 'ENOENT' });
+});
 
 const stack = ['--stack', 'sample/prod'];
 for (const scope of ['system', 'user']) test('host plan for ' + scope + ' is repeatable and read only', async t => {

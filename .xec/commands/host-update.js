@@ -9,6 +9,7 @@ export function command(program, options = {}) {
     .requiredOption('--baseline <file>', 'NATIVE.json from the current Linux installation')
     .requiredOption('--runtime <directory>', 'Retained candidate from xec update qualify')
     .requiredOption('--rollout <id>', 'Single-recipient stage from xec update plan')
+    .option('--after-backend', 'Review a completed Fleet handoff with the original system owner and guardian')
     .option('--managed-registry', 'Use the controller reader for private publication verification')
     .option('--stack <project/stack>', 'Expected receiver stack, repeat for every running stack', (value, list) => [...list, value], [])
     .addOption(program.createOption('--dry-run', 'Inspect the scope and print JSON without saving (default)').conflicts(['save', 'check']))

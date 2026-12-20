@@ -6,6 +6,7 @@ import { getExecutionSignal } from '@xec-sh/core';
 import { releaseCommand, releaseTag } from '@xec-sh/ops/release';
 import { readCommandResult } from '../../apps/omnitron/src/shared/command-result.ts';
 import { receiverQualification } from '../commands/update.js';
+import { baselineInput } from '../native-baseline.js';
 import { saveEvidence } from '../evidence.js';
 import { controllerEnvironment } from '../controller-cli.js';
 import { githubQualification } from '../github-qualification.mjs';
@@ -61,10 +62,38 @@ async function verifyQualification(root, run, context, baseline, candidate, rece
   return { workflowCommit: qualified.workflowCommit, sourceRun: ci.id, sourceAttempt: ci.attempt };
 }
 
+// Only a completed backend handoff is eligible for this inventory. Keep the
+// original A -> B CI binding even though the daemon now reports build B.
+function completedHandoff(status, stage, host, baseline, candidate) {
+  const { ownerRuntime, ownerBuild, ownerVersion, supervision } = status.execution;
+  if (ownerRuntime?.platform !== baseline.platform || ownerRuntime.arch !== baseline.arch ||
+      ownerRuntime.node !== baseline.node || ownerBuild?.commit !== baseline.commit || ownerBuild.dirty !== false ||
+      ownerVersion !== host.versions.owner || supervision.guardianBuild?.commit !== baseline.commit ||
+      supervision.guardianBuild.dirty !== false || supervision.guardianVersion !== host.versions.guardian)
+    throw Error('Independent owner and guardian stamps must match the retained Linux receiver');
+  const previousQualification = [baseline.runId, baseline.previous, baseline.runtime].join(':');
+  const node = baseline.node.slice(1);
+  baselineInput({ PREVIOUS: baseline.commit, CANDIDATE: candidate.commit, TARGET_NODE: node, PREVIOUS_QUALIFICATION: previousQualification });
+  const context = { commit: candidate.commit, previous: baseline.commit, node, previousQualification, name: 'Native handoff' };
+  const a = baseline.runtime, b = candidate.runtime;
+  // These are the expected hashes from Fleet and the rehashed CI archives.
+  // Public role stamps alone cannot attest the native selection or unit files.
+  const pair = {
+    fleet: { id: stage.id, createdAt: stage.createdAt, updatedAt: stage.updatedAt },
+    restore: { owner: a, guardian: a, backend: b },
+    target: { owner: b, guardian: b, backend: b },
+    selectionVerified: false,
+    recoveryVerified: false,
+  };
+  return { host, context, pair };
+}
+
 export async function hostPlan(version, values, options = {}) {
   releaseTag(version);
   const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand, signal = getExecutionSignal();
   const { node, scope, rollout, check, stack = [] } = values;
+  const afterBackend = values.afterBackend === true;
+  if (afterBackend && scope !== 'system') throw Error('The completed backend review requires system scope');
   if (!component(node) || !['user', 'system'].includes(scope) || !uuid(rollout) ||
       (check !== undefined && !digest(check))) throw Error('Expected a registered Linux node, systemd scope and exact Fleet rollout ID');
   if (new Set(stack).size !== stack.length || stack.some(item => item.split('/').length !== 2 || !item.split('/').every(component)))
@@ -84,12 +113,14 @@ export async function hostPlan(version, values, options = {}) {
   const observe = async () => {
     const stage = await call(['fleet', 'rollout', 'status', rollout]);
     const status = await call(['remote', 'status', node]);
-    const host = inventory(status, node, baseline.commit);
-    verifyStage(stage, rollout, host, baseline, candidate);
+    const host = inventory(status, node, baseline.commit, afterBackend ? { version, commit: candidate.commit } : undefined);
+    verifyStage(stage, rollout, host, baseline, candidate, afterBackend);
+    if (afterBackend) return completedHandoff(status, stage, host, baseline, candidate);
     const context = receiverQualification(status, baseline, candidate);
     return { host, context };
   };
-  const { host, context } = await observe();
+  const observed = await observe();
+  const { host, context, pair } = observed;
   const unlisted = host.stacks.filter(name => !stack.includes(name));
   const absent = stack.filter(name => !host.stacks.includes(name)).sort();
   if ((unlisted.length || absent.length) && (values.save || check))
@@ -98,17 +129,19 @@ export async function hostPlan(version, values, options = {}) {
   if (candidate.commit !== publication.commit) throw Error('Staged runtime differs from the published release');
   const qualification = await verifyQualification(root, run,
     { ...context, publication, observeOnly: true, signal }, baseline, candidate, receiverDir, targetDir);
-  if (!isDeepStrictEqual(await observe(), { host, context }))
+  if (!isDeepStrictEqual(await observe(), observed))
     throw Error('Receiver roles, epoch or application inventory changed during qualification');
-  const plan = { schema: 1, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: scope,
-    rollout, publication, qualification, baseline, candidate, host };
+  const plan = { schema: pair ? 2 : 1, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: scope,
+    rollout, publication, qualification, baseline, candidate, host, ...(pair && { pair }) };
   const hash = planDigest(plan);
   if (check && (hash !== check || !isDeepStrictEqual(plan, saved))) throw Error('Host plan changed. Review a new dry run.');
   signal?.throwIfAborted();
   if (values.save) await saveEvidence(receipt(hash), plan);
   return { digest: hash, mode: check ? 'rechecked' : values.save ? 'saved' : 'dry-run', plan, unlisted, absent,
     unreported: host.apps.filter(app => app.origin.state === 'unreported').map(app => app.name),
-    remaining: ['Verify native systemd scope, both service definitions and rollback bindings',
+    remaining: [...(pair ? ['Confirm the current and prior native selections, revision and sealed runtime of each process',
+      'Rehearse restoring the original owner and guardian with the updated backend'] : []),
+      'Verify native systemd scope, both service definitions and rollback bindings',
       'Review the complete owner stop inventory, backups, infrastructure and recovery of each stack',
       'Approve a maintenance window before any interruption'] };
 }

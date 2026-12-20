@@ -53,7 +53,7 @@ function application(app) {
 }
 
 /** Public status is a PID sample. Multi-worker pools still need an owner stop review. */
-export function inventory(status, node, previous) {
+export function inventory(status, node, previous, servingBackend) {
   if (!status) throw Error('No registered receiver status');
   const { execution, roles, nodeId, target } = status;
   if (!uuid(nodeId) || !component(target) || (node !== nodeId && node !== target) ||
@@ -73,12 +73,20 @@ export function inventory(status, node, previous) {
       roles?.guardian?.pid !== supervision.guardianPid)
     throw Error('The three serving PIDs disagree with native supervision');
   const pids = {};
+  const versions = {};
   for (const name of ['backend', 'owner', 'guardian']) {
     const role = roles[name];
-    if (!positive(role?.pid) || role.version !== version || role.commit !== previous || role.dirty !== false)
+    const expected = name === 'backend' && servingBackend ? servingBackend.commit : previous;
+    const expectedVersion = servingBackend && name !== 'backend' ? roles.owner?.version : version;
+    if (!positive(role?.pid) || !semver.valid(expectedVersion) || role.version !== expectedVersion ||
+        role.commit !== expected || role.dirty !== false)
       throw Error('Expected a clean baseline for ' + name);
     pids[name] = role.pid;
+    versions[name] = role.version;
   }
+  if (servingBackend && (version !== servingBackend.version || status.build?.commit !== servingBackend.commit ||
+      status.build.dirty !== false || servingBackend.commit === previous))
+    throw Error('Running backend differs from the published candidate');
   if (!Array.isArray(status.apps) || status.appsTotal !== status.apps.length || status.appsOnline !== status.appsTotal)
     throw Error('Every application must be accounted for and online before preparing the host plan');
   const apps = status.apps.map(application).sort(byName);
@@ -86,19 +94,26 @@ export function inventory(status, node, previous) {
   unique(apps.map(app => app.generation), 'generation');
   unique([...Object.values(pids), ...apps.flatMap(app => [...new Set([app.pid, ...app.children.map(p => p.pid)].filter(Boolean))])], 'PID');
   const stacks = [...new Set(apps.map(app => app.name.slice(0, app.name.lastIndexOf('/'))))].sort();
-  return { nodeId, target, ownerId: owner.id, epoch: execution.epoch, version, pids, stacks, apps };
+  return { nodeId, target, ownerId: owner.id, epoch: execution.epoch, version, pids, stacks, apps,
+    ...(servingBackend && { versions }) };
 }
 
-export function verifyStage(rollout, id, host, previous, candidate) {
-  if (rollout?.id !== id || rollout.stage !== true || rollout.state !== 'planned' ||
+export function verifyStage(rollout, id, host, previous, candidate, afterBackend = false) {
+  if (rollout?.id !== id || rollout.stage !== true || rollout.state !== (afterBackend ? 'succeeded' : 'planned') ||
       rollout.commit !== candidate.commit || !Array.isArray(rollout.targets) || rollout.targets.length !== 1)
-    throw Error('Select one planned, staged Fleet rollout for this exact release');
+    throw Error(afterBackend ? 'Select one successful Fleet rollout for this exact release' :
+      'Select one planned, staged Fleet rollout for this exact release');
   const [target] = rollout.targets;
-  if (!target || target.nodeId !== host.nodeId || target.name !== host.target || target.state !== 'ready' ||
+  if (!target || target.nodeId !== host.nodeId || target.name !== host.target ||
+      target.state !== (afterBackend ? 'succeeded' : 'ready') || target.supersession !== undefined ||
       target.ownerId !== host.ownerId || target.ownerPid !== host.pids.owner)
     throw Error('Fleet did not confirm this receiver and execution owner');
   if (target.previous !== previous.runtime || target.candidate !== candidate.runtime || target.candidate === target.previous)
     throw Error('Fleet runtime hashes differ from the retained baseline or qualified candidate');
   if (!Array.isArray(target.backupOperations) || target.backupOperations.length)
     throw Error('An idle Fleet plan with no pending backup cancellation is required');
+  if (afterBackend && (rollout.reason !== null || target.reason !== null ||
+      !Number.isFinite(Date.parse(rollout.updatedAt)) || !Number.isFinite(Date.parse(rollout.createdAt)) ||
+      Date.parse(rollout.updatedAt) < Date.parse(rollout.createdAt)))
+    throw Error('Expected a completed Fleet receipt without an unresolved operation');
 }

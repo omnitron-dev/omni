@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.30] - 2026-12-20
+
 ### Added
 
 - On macOS, `local-sync --reserve-console` can prepare one stopped Console while applications continue to run. Review a fresh plan that binds the reserved container before applying it.

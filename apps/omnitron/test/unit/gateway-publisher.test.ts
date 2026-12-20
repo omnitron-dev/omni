@@ -50,7 +50,7 @@ async function fixture() {
   const before = gatewaySelection(scope, a), after = gatewaySelection(scope, b);
   const admission = '9'.repeat(64);
   const grant: GatewayPublication = { protocol: 1, ...scope, source: a, operation: 'adopt', binding, admission,
-    expiresAt: Date.now() + 30000 };
+    expiresAt: Date.now() + 150000 };
   const adoption = { operation: 'adopt' as const, source: before.id, admission };
   const publication = { operation: 'switch' as const, source: before.id, target: after.id };
   const witness = vi.fn<GatewayWitness>(async () => {});
@@ -73,7 +73,7 @@ it('publishes under a scoped private Netron command and rechecks the existing st
     await expect(attestPublication(client.service, scope, adoption, witness, async () => {})).resolves.toEqual(before);
     expect(await finished).toEqual(before);
     expect(await readlink(current)).toBe('live-shop-public/portal');
-    expect(witness).toHaveBeenCalledTimes(1);
+    expect(witness.mock.calls).toEqual([[before, 'serving'], [before, 'attached']]);
   } finally { await client.close(); }
 });
 
@@ -88,6 +88,72 @@ it('refuses a stale grant, a swapped socket and a non-live entrypoint before cha
   expect(await gateway.hasSelectionState()).toBe(false);
 });
 
+it('requires the container to see the mounted links after adoption and reconciles only the incumbent', async () => {
+  const { gateway, grant, adoption, witness, before, b } = await fixture();
+  const stages: string[] = [];
+  const attach = (visible: boolean) => attestPublication(new GatewayPublisher(gateway, grant), scope, adoption, witness,
+    async (_grant, selection, stage) => {
+      stages.push(stage);
+      if (stage === 'attached') {
+        expect(selection).toEqual(before);
+        expect(await gateway.selected()).toEqual(before);
+        if (!visible) throw Error('stale gateway mount');
+      }
+    });
+  await expect(attach(false)).rejects.toThrow('stale gateway mount');
+  expect(await gateway.selected()).toEqual(before);
+  await expect(gateway.adopt({ ...b, slot: 'a' }, witness)).rejects.toThrow('adoption');
+  await expect(attach(true)).resolves.toEqual(before);
+  expect(stages).toEqual(['adopt', 'adopt', 'attached', 'adopt', 'adopt', 'attached']);
+});
+
+it.each(['missing', 'expiring'] as const)('refuses a %s drain review before touching the selector', async mode => {
+  const { gateway, grant, a, b, before, publication, witness } = await fixture();
+  await gateway.adopt(a, witness);
+  delete grant.admission;
+  if (mode === 'expiring') grant.expiresAt = Date.now() + 65_000;
+  const publisher = new GatewayPublisher(gateway, { ...grant, operation: 'switch', target: b });
+  const drain = vi.fn(async () => {});
+  await expect(attestPublication(publisher, scope, publication, witness, async () => {},
+    mode === 'missing' ? undefined : drain)).rejects.toThrow(/drain/);
+  expect(drain).not.toHaveBeenCalled();
+  expect(await gateway.selected()).toEqual(before);
+});
+
+it.each(['accepted', 'busy', 'lost readiness', 'render changed'])(
+  'checks the new route on both sides of draining before accepting a Fleet switch, %s', async mode => {
+    const { gateway, grant, a, b, before, after, publication, witness } = await fixture();
+    await gateway.adopt(a, witness);
+    delete grant.admission;
+    const approved: GatewayPublication = { ...grant, operation: 'switch', target: b };
+    const publisher = new GatewayPublisher(gateway, approved);
+    const log: string[] = [];
+    const result = attestPublication(publisher, scope, publication, async (selection, phase) => {
+      log.push(phase + '-' + selection.generation.slot);
+      if (mode === 'lost readiness' && selection.id === after.id && log.includes('drain'))
+        throw Error('target readiness lost');
+    }, async (_grant, selection, stage) => {
+      if (stage === 'selected' && selection.id === after.id && log.includes('drain') && mode === 'render changed')
+        throw Error('target render changed');
+    }, async (review, from, to) => {
+      expect(review).toEqual(approved);
+      expect(from).toEqual(before);
+      expect(to).toEqual(after);
+      expect(await gateway.selected()).toEqual(to);
+      log.push('drain');
+      if (mode === 'busy') throw Error('busy streaming connection');
+    });
+    if (mode === 'accepted') {
+      await expect(result).resolves.toEqual(after);
+      expect(log).toEqual(['serving-a', 'standby-b', 'serving-b', 'drain', 'serving-b']);
+      expect(await gateway.selected()).toEqual(after);
+    } else {
+      await expect(result).rejects.toThrow(/busy streaming|target readiness|target render/);
+      expect(log.slice(-2)).toEqual(['return-a', 'serving-a']);
+      expect(await gateway.selected()).toEqual(before);
+    }
+  });
+
 it('returns an unconfirmed switch under the same lock and will not repeat it', async () => {
   const { gateway, a, b, witness, grant, publication, before } = await fixture();
   await gateway.adopt(a, witness);
@@ -96,9 +162,11 @@ it('returns an unconfirmed switch under the same lock and will not repeat it', a
   const broken: GatewayWitness = async (slot, phase) => {
     if (slot.generation.slot === 'b' && phase === 'serving') throw Error('listener unavailable');
   };
-  await expect(attestPublication(publish(), scope, publication, broken, async () => {})).rejects.toThrow('listener unavailable');
+  const drain = vi.fn(async () => {});
+  await expect(attestPublication(publish(), scope, publication, broken, async () => {}, drain)).rejects.toThrow('listener unavailable');
   expect(await gateway.selected()).toEqual(before);
-  await expect(attestPublication(publish(), scope, publication, witness, async () => {})).rejects.toThrow('already rolled back');
+  await expect(attestPublication(publish(), scope, publication, witness, async () => {}, drain)).rejects.toThrow('already rolled back');
+  expect(drain).not.toHaveBeenCalled();
 });
 
 it('recovers an interrupted publication only when the reviewed journal has exactly the same endpoints', async () => {
@@ -109,7 +177,7 @@ it('recovers an interrupted publication only when the reviewed journal has exact
   };
   delete grant.admission;
   await expect(attestPublication(new GatewayPublisher(gateway, { ...grant, operation: 'switch', target: b }),
-    scope, publication, broken, async () => {})).rejects.toThrow('connection lost');
+    scope, publication, broken, async () => {}, async () => {})).rejects.toThrow('connection lost');
   const rejoin = (target: GatewayGeneration) => attestPublication(
     new GatewayPublisher(new GatewayHandoff(root, scope), { ...grant, operation: 'recover', target }),
     scope, { operation: 'recover' }, witness, async () => {});
@@ -235,7 +303,7 @@ it.each(['accepted', 'lost reply', 'lost proof', 'replaced policy'] as const)(
     expect(rpc.mock.calls.map(([method]) => method)).toEqual([
       'reviewNodeInitialRoute', 'adoptNodeInitialRoute', 'inspectNodeHandoff']);
     expect(sshExec).toHaveBeenCalledOnce();
-    expect(witness).toHaveBeenCalledOnce();
+    expect(witness.mock.calls).toEqual([[selection, 'serving'], [selection, 'attached']]);
   });
 
 it('restricts the same-build return to the exact request group and checks it on each witness', async () => {
@@ -271,21 +339,26 @@ it('validates read-only mounts, restart inputs, rendered listeners and active li
   const frontend = ['root ' + current + ';', 'location = /generation.json { return 404; }',
     'location ~ "^/[^/]+[.]sock(?:/|$)" { return 404; }',
     'location ~ "^/(?:current|live|routes)-shop-public(?:/|$)" { return 404; }'].join('\n');
-  const nginx = ['api', 'stream'].map(role => 'server unix:' + live + '/' + role + '.sock;\nkeepalive_requests 1;').join('\n');
+  const layout = ['upstream backend { server ${UPSTREAM_API_ENDPOINT}; ${UPSTREAM_REQUEST_LIMIT} }',
+    'upstream events { server ${UPSTREAM_STREAM_ENDPOINT}; ${UPSTREAM_REQUEST_LIMIT} }',
+    'server { proxy_next_upstream off; }'].join('\n');
+  const nginx = layout.replace('${UPSTREAM_API_ENDPOINT}', 'unix:' + live + '/api.sock')
+    .replace('${UPSTREAM_STREAM_ENDPOINT}', 'unix:' + live + '/stream.sock')
+    .replaceAll('${UPSTREAM_REQUEST_LIMIT}', 'keepalive_requests 1;');
   const active = ['live-shop-public/portal', 'routes-shop-public/' + before.id];
   const host: GatewayRenderHost = {
     inspect: async () => ({ id: binding.container, name: '/shop-public-gateway', healthy: 'healthy', started: binding.startedAt,
       path: '/bin/sh', args: ['/docker-entrypoint.sh'], mounts, environment }),
     read: async path => {
       if (path === '/docker-entrypoint.sh') return script;
-      if (path === '/etc/nginx/templates/nginx.conf') return template;
+      if (path === '/etc/nginx/templates/nginx.conf') return layout;
       if (path.endsWith('portal-frontend.conf')) return frontend;
       if (path.endsWith('portal-upstream.conf')) return 'disable_symlinks on from=$document_root;\nautoindex off;';
-      return nginx + '\nproxy_next_upstream off;';
+      return nginx;
     },
     links: async () => active,
   };
-  const check = (view = host) => verifyGatewayRender(scope, binding, before, 'selected', view);
+  const check = (view = host) => verifyGatewayRender(scope, { ...binding, templateSha256: sum(layout) }, before, 'selected', view);
   await check();
   await expect(check({ ...host, links: async () => ['live-shop-public/portal', 'routes-shop-public/other'] })).rejects.toThrow('not visible');
   await expect(check({ ...host, read: async path => path === '/docker-entrypoint.sh' ? 'legacy' : host.read(path) })).rejects.toThrow('cannot retain');

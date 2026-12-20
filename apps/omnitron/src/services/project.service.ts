@@ -816,7 +816,7 @@ export class ProjectService extends EventEmitter {
         binding.runtime?.project !== scope.project || binding.runtime.stack !== 'deployed')
       throw Error('No verified initial gateway policy is installed');
     const { GatewayHandoff } = await import('../infrastructure/gateway-handoff.js');
-    const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope);
+    const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope, policy);
     const { initial, slots } = policy;
     const { managedRollbackObserver, requireManagedRollbackCompatibility } = await import('./managed-rollback-compatibility.js');
     const observe = managedRollbackObserver(this.rollbackGrant?.(scope));
@@ -911,7 +911,7 @@ export class ProjectService extends EventEmitter {
     try {
       const { GatewayHandoff } = await import('../infrastructure/gateway-handoff.js');
       const { prepareInitialGroup } = await import('../project/initial-listener-installation.js');
-      const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope);
+      const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope, policy);
       const current = await gateway.selected();
       const { reviewInitialRoute } = await import('../project/initial-route.js');
       const initial = await this.initialRouteHost(scope, true);

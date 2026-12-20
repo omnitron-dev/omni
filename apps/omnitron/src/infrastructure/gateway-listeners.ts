@@ -223,6 +223,8 @@ export async function verifySelectedSockets(scope: string, roles: readonly strin
   await confirm();
 }
 
+export const gatewayDrainTimeoutMs = 60_000;
+
 /** Called after publication while the previous generation is still serving
  * its accepted HTTP requests and WebSockets. Never close a socket to force
  * progress. A rejection here leaves the gateway exchange reversible. */
@@ -247,7 +249,7 @@ export async function drainGatewaySockets(scope: string, roles: readonly string[
       await new Promise<void>(resolve => setTimeout(resolve, 500));
     }
   };
-  try { await withControlDeadline(drain(), 60_000, 'Gateway requests did not drain before the deadline'); }
+  try { await withControlDeadline(drain(), gatewayDrainTimeoutMs, 'Gateway requests did not drain before the deadline'); }
   finally { controller.abort(); }
 }
 

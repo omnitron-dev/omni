@@ -451,7 +451,7 @@ it('recovers one selector without exposing a different project or mixed slot', a
   await symlink(a.build, join(root, current));
   await expect(gateway.preservationId(join(root, a.build), a.tree)).rejects.toThrow(/selector/);
   expect(await gateway.adopt(a, check)).toEqual(before);
-  expect(check).toHaveBeenCalledOnce();
+  expect(check.mock.calls).toEqual([[before, 'serving'], [before, 'attached']]);
 });
 
 it('binds the review to the listener generation even when the public files do not change', async () => {

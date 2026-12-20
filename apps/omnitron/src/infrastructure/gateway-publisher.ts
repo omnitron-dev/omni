@@ -14,6 +14,7 @@ import { ADMIN_ROLES } from '../shared/roles.js';
 import { GATEWAY_STATIC_ROOT } from '../services/static-carry-forward.js';
 import { GatewayHandoff, gatewaySelection, type GatewaySelection, type GatewayGeneration, type GatewayWitness } from './gateway-handoff.js';
 import { verifyGatewayRender, type GatewayRenderBinding } from './gateway-render.js';
+import { gatewayDrainTimeoutMs } from './gateway-listeners.js';
 
 type Scope = { project: string; stack: string };
 type Operation = 'adopt' | 'switch' | 'moveRequests' | 'recover';
@@ -225,39 +226,76 @@ export async function listenForPublication(socket: string, uid: number, publishe
   } finally { await netron.stop(); }
 }
 
-type RuntimeWitness = (grant: GatewayPublication, selection: GatewaySelection, stage: 'adopt' | 'before' | 'selected') => Promise<void>;
+type RuntimeWitness = (grant: GatewayPublication, selection: GatewaySelection,
+  stage: Parameters<typeof verifyGatewayRender>[3]) => Promise<void>;
+
+/** A receiver-local observation under the publisher's selector lock. */
+export type PublicationDrain = (grant: Readonly<GatewayPublication>, from: GatewaySelection,
+  to: GatewaySelection) => Promise<void>;
 
 export async function attestPublication(channel: GatewayPublisher, scope: Scope, request: Request, witness: GatewayWitness,
-  render: RuntimeWitness) {
+  render: RuntimeWitness, drain?: PublicationDrain) {
   const { grant, digest } = await channel.review();
   const { initial, next } = reviewGatewayPublication(grant, digest);
   if (scope.project !== grant.project || scope.stack !== grant.stack || request.operation !== grant.operation ||
       (request.operation === 'adopt' && request.admission !== grant.admission) ||
       ('source' in request && initial.id !== request.source) || ('target' in request && next?.id !== request.target))
     throw Error('Administrative Fleet operation does not match the recipient');
-  try { await render(grant, initial, grant.operation === 'adopt' ? 'adopt' : 'before'); }
+  const moving = grant.operation === 'switch' || grant.operation === 'moveRequests';
+  const checkBudget = () => {
+    // Leave time for a fresh witness on the original route after a stuck
+    // WebSocket. Expiration never authorizes an unwitnessed return.
+    if (grant.expiresAt - Date.now() < gatewayDrainTimeoutMs + 30_000)
+      throw Error('Insufficient Fleet time for gateway drain and return');
+  };
+  try {
+    if (moving) {
+      if (!drain) throw Error('Missing local gateway drain review');
+      checkBudget();
+    }
+    await render(grant, initial, grant.operation === 'adopt' ? 'adopt' : 'before');
+  }
   catch (error) { await channel.refuse(digest).catch(() => undefined); throw error; }
   let answer = await channel.start(digest);
   let refused: unknown;
+  let attached = false;
+  let drained = false;
   while ('nonce' in answer) {
     let ok = false;
     try {
       if (Date.now() >= grant.expiresAt || (!isDeepStrictEqual(answer.selection, initial) && !isDeepStrictEqual(answer.selection, next)))
         throw Error('The Fleet witness is not bound to this gateway');
-      await render(grant, answer.selection, grant.operation === 'adopt' ? 'adopt' : answer.phase === 'serving' ? 'selected' : 'before');
+      if (answer.phase === 'attached' && grant.operation !== 'adopt') throw Error('Unexpected gateway attachment');
+      const stage = grant.operation === 'adopt' ? (answer.phase === 'attached' ? 'attached' : 'adopt') :
+        answer.phase === 'serving' ? 'selected' : 'before';
+      await render(grant, answer.selection, stage);
       await witness(answer.selection, answer.phase);
+      if (stage === 'attached') attached = true;
+      if (moving && next && answer.selection.id === next.id) {
+        checkBudget();
+        if (answer.phase === 'serving') {
+          // A rejection before this acknowledgement restores the incumbent
+          // under the original selector lock. Neither side is stopped here.
+          await drain!(grant, initial, next);
+          await render(grant, next, 'selected');
+          await witness(next, 'serving');
+          drained = true;
+        }
+      }
       ok = true;
     } catch (error) { refused ??= error; }
     answer = await channel.attest({ nonce: answer.nonce, ok });
   }
   await channel.received(digest);
   if ('error' in answer) throw refused ?? Error(answer.error);
-  if (refused || !isDeepStrictEqual(answer.result, request.operation === 'adopt' || request.operation === 'recover' ? initial : next))
+  if (refused || (request.operation === 'adopt' && !attached) || (moving && !drained) ||
+      !isDeepStrictEqual(answer.result, request.operation === 'adopt' || request.operation === 'recover' ? initial : next))
     throw Error('Unconfirmed Fleet gateway publication');
   return answer.result;
 }
 
-export async function requestGatewayPublication(scope: Scope, request: Request, witness: GatewayWitness): Promise<GatewaySelection> {
+export async function requestGatewayPublication(scope: Scope, request: Request, witness: GatewayWitness,
+  drain?: PublicationDrain): Promise<GatewaySelection> {
   const socket = socketFor(scope);
   // The node lease and authenticated project RPC are acquired concurrently.
   // Never issue a second RPC once the first one could have started.
@@ -272,6 +310,6 @@ export async function requestGatewayPublication(scope: Scope, request: Request, 
   const channel = await privateControlClient<GatewayPublisher>(socket, serviceName, leaseMs);
   try {
     return await attestPublication(channel.service, scope, request, witness,
-      (grant, selection, stage) => verifyGatewayRender(scope, grant.binding, selection, stage));
+      (grant, selection, stage) => verifyGatewayRender(scope, grant.binding, selection, stage), drain);
   } finally { await channel.close(); }
 }

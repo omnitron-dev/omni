@@ -7,8 +7,9 @@ import { GATEWAY_STATIC_ROOT, gatewayStaticLinkName } from '../services/static-c
 import { releaseTreeDigest } from '../release/runtime-provenance.js';
 import { withControlDeadline } from '../daemon/private-control-client.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
+import type { ManagedHandoff } from '../config/managed-handoff.js';
 import type { StackExecutionStop, StackExecutionPlan } from '../shared/dto/stack-execution.js';
-import { ensureStandbySockets, verifyExistingSockets, verifyGatewayPorts, type GatewaySocketBinding } from './gateway-listeners.js';
+import { drainGatewaySockets, ensureStandbySockets, verifyExistingSockets, verifyGatewayPorts, type GatewaySocketBinding } from './gateway-listeners.js';
 
 type Scope = { project: string; stack: string };
 type Slot = 'a' | 'b';
@@ -54,7 +55,7 @@ export interface InstalledGatewayTransfer {
   admit: () => Promise<void>;
   drain: (prior: Readonly<Selection>) => Promise<void>;
 }
-type Phase = 'standby' | 'serving' | 'return';
+type Phase = 'standby' | 'serving' | 'return' | 'attached';
 /** Must verify the live owner, the listener bindings in the gateway namespace and
  * the exclusive worker assignment. A successful socket connect alone cannot grant this. */
 export type GatewayWitness = (selection: Readonly<Selection>, phase: Phase) => Promise<void>;
@@ -184,7 +185,8 @@ export class GatewayHandoff {
   private readonly current: string;
   private readonly live: string;
   private readonly routes: string;
-  constructor(private readonly root: string, scope: Scope) {
+  private readonly traffic?: Pick<ManagedHandoff, 'sockets' | 'initial'>;
+  constructor(private readonly root: string, scope: Scope, policy?: ManagedHandoff) {
     const { project, stack } = scope;
     if (!scopeName.test(project) || !scopeName.test(stack) || project.length + stack.length > 221)
       throw Error('Invalid gateway scope');
@@ -193,6 +195,7 @@ export class GatewayHandoff {
     this.current = gatewayStaticLinkName(project, stack);
     this.live = 'live-' + project + '-' + stack;
     this.routes = 'routes-' + project + '-' + stack;
+    if (policy) this.traffic = structuredClone({ sockets: policy.sockets, ...(policy.initial && { initial: policy.initial }) });
   }
 
   assertRoot(root: string) {
@@ -217,7 +220,25 @@ export class GatewayHandoff {
     await regularDirectory(this.root);
     if ((await lstat(this.root)).uid !== 0) return undefined;
     const { requestGatewayPublication } = await import('./gateway-publisher.js');
-    return requestGatewayPublication;
+    // Only the node's allocation supplies ports and process pins. The
+    // administrator's link grant cannot supply an alternate observation.
+    const traffic = this.traffic;
+    const drain: import('./gateway-publisher.js').PublicationDrain | undefined = traffic && (async (grant, from, to) => {
+      const { sockets, initial } = traffic;
+      if (sockets.container !== grant.binding.container || sockets.volume !== grant.binding.volume)
+        throw Error('Gateway socket allocation differs from the reviewed gateway');
+      const pins = initial?.route === from.id ? initial.listeners : undefined;
+      if (initial?.route === from.id && (!pins?.length || from.generation.slot !== 'a'))
+        throw Error('Missing original gateway listener inventory');
+      const confirm = async () => {
+        if (!isDeepStrictEqual(await this.selected(), to)) throw Error('Gateway changed during request drain');
+      };
+      await drainGatewaySockets(this.live.slice('live-'.length), Object.keys(from.generation.listeners),
+        sockets, from.generation.slot, confirm, undefined, pins);
+      await confirm();
+    });
+    return (scope: Scope, request: Parameters<typeof requestGatewayPublication>[1], witness: GatewayWitness) =>
+      requestGatewayPublication(scope, request, witness, drain);
   }
 
   private links({ slot, build, listeners }: GatewayGeneration) {
@@ -349,7 +370,13 @@ export class GatewayHandoff {
       await this.inspect(active.id);
       if (!existing) await this.publish(this.live, this.routes + '/' + active.id);
       if (link === active.generation.build) await this.publish(this.current, this.live + '/portal');
-      return this.selected();
+      // Reading back the host symlinks alone cannot prove the gateway sees
+      // the mounted namespace. Keep the same lock across both observations.
+      const attached = await this.selected();
+      if (attached.id !== active.id) throw Error('Gateway adoption lost its selector');
+      await witness(attached, 'attached');
+      if ((await this.selected()).id !== active.id) throw Error('Gateway changed during attachment');
+      return attached;
     });
   }
 

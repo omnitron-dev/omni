@@ -143,7 +143,7 @@ export async function managedReleaseHandoff(request: HandoffRequest, ticket: Han
   const pair = structuredClone(request);
   const review = structuredClone(policy);
   const resolved = resolveManagedHandoff(pair, review, local.config);
-  const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, pair);
+  const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, pair, review);
   const witness = managedWitness(pair, review, local);
   return nativeReleaseHandoff(pair, {
     ...local, gateway, witness,

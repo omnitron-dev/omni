@@ -1,0 +1,134 @@
+import '@xec-sh/cli/globals';
+import assert from 'node:assert/strict';
+import { tsImport } from 'tsx/esm/api';
+import type { Native } from './transition-evidence.js';
+
+// Xec reads TS entry files before a workspace build. Resolve NodeNext .js
+// source imports in the fixture only, never in the four native runtimes.
+const source = (name: string) => tsImport(name, import.meta.url);
+const { verifyRuntimeArtifact } = await source('../../src/shared/runtime-artifact.ts') as typeof import('../../src/shared/runtime-artifact.js');
+const { parsePairPlan } = await source('../../src/commands/systemd-pair-plan.ts') as typeof import('../../src/commands/systemd-pair-plan.js');
+const { observeTransitionSite, assertChangedSite } = await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
+const { setupTransitionSite } = await source('./transition-site.ts') as typeof import('./transition-site.js');
+const { installTransitionProjects, verifyTransitionProjects } = await source('./transition-project.ts') as typeof import('./transition-project.js');
+
+// This job installs the real unit names. Refuse developer machines, shared
+// runners, existing service directories and any root invocation.
+const env = process.env;
+assert(process.platform === 'linux' && process.arch === 'x64' && process.getuid?.() &&
+  env['CI'] === 'true' && env['GITHUB_ACTIONS'] === 'true' && env['RUNNER_ENVIRONMENT'] === 'github-hosted' &&
+  env['GITHUB_REPOSITORY'] === 'omnitron-dev/omni' && env['GITHUB_REF'] === 'refs/heads/main' &&
+  env['GITHUB_WORKFLOW'] === 'Qualify an isolated system service transition',
+'Use an isolated GitHub-hosted Linux system transition job');
+assert.equal((await fs.readFile('/proc/1/comm', 'utf8')).trim(), 'systemd');
+const [a, b, c, operator, outfile] = args;
+assert(a && b && c && operator && outfile && args.length === 5);
+const tmp = env['RUNNER_TEMP'];
+assert(tmp && path.isAbsolute(tmp) && await fs.realpath(tmp) === tmp);
+assert.equal(outfile, path.join(tmp, 'system-transition.json'));
+assert(!await fs.pathExists(outfile));
+const base = '/opt/omnitron-transition';
+const root = (...argv: string[]) => $.execute({ command: '/usr/bin/sudo', args: ['-n', '--', ...argv],
+  shell: false, timeout: 240_000, adapter: 'local' });
+const builds = { a: base + '/a', b: base + '/b', c: base + '/c', operator: base + '/operator' };
+const pins: Native[] = await fs.readJson(path.join(process.cwd(), '.xec/host-update/system-transition-builds.json'));
+const [owner, backend, target] = pins;
+assert(owner && backend && target && pins.length === 3);
+for (const [index, directory] of [a, b, c].entries()) {
+  const pin = pins[index]!;
+  assert.equal(directory, path.join(tmp, 'omnitron-handoff-' + pin.commit));
+  assert.deepEqual(await fs.readJson(directory + '.json'), pin);
+}
+const operatorCommit = env['OPERATOR'];
+assert(operatorCommit && /^[a-f0-9]{40}$/.test(operatorCommit));
+assert.equal(operator, path.join(tmp, 'omnitron-handoff-' + operatorCommit));
+assert.equal(new Set([a, b, c, operator]).size, 4);
+for (const item of [base, '/run/omnitron-system-pair', '/var/lib/omnitron-system-pair',
+  '/etc/systemd/system/omnitron-owner.service', '/etc/systemd/system/omnitron-daemon.service']) {
+  await assert.rejects(fs.lstat(item), { code: 'ENOENT' });
+}
+
+const mark = (stage: string) => console.log(JSON.stringify({ stage, at: new Date().toISOString() }));
+mark('install-verified-runtimes');
+await root('/usr/bin/mkdir', '-m', '0755', base);
+let operatorHash = '';
+for (const [name, source] of Object.entries({ operator, a, b, c })) {
+  const destination = builds[name as keyof typeof builds];
+  const pin = name === 'operator' ? null : pins.find(value => source.endsWith(value.commit));
+  const sourceManifest = await verifyRuntimeArtifact(source, pin?.runtime);
+  assert.equal(sourceManifest.nodeVersion, process.version);
+  const stamp = await fs.readJson(path.join(source, 'packages/0/dist/BUILD.json'));
+  assert.equal(stamp.dirty, false);
+  assert.equal(stamp.commit, pin ? pin.commit : operatorCommit);
+  await root('/usr/bin/cp', '-a', '--no-preserve=ownership', '--', source, destination);
+  // Expose only executable directories and readable files to the dedicated
+  // account. Leave executable bits of files unchanged for the native seal.
+  await root('/usr/bin/find', destination, '-type', 'd', '-exec', '/usr/bin/chmod', '0755', '{}', '+');
+  await root('/usr/bin/find', destination, '-type', 'f', '-exec', '/usr/bin/chmod', 'a+r,go-w', '{}', '+');
+  // The native verifier checks every entry against its own UID. Audit the
+  // installed copy as its owner with the independent, sealed CLI.
+  const verified = JSON.parse((await root('/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+    builds.operator + '/node', builds.operator + '/packages/0/dist/cli/omnitron.js', '--json',
+    'runtime', 'verify', destination)).stdout);
+  assert.equal(verified.ok, true);
+  assert.deepEqual(verified.data, sourceManifest);
+  if (name === 'operator') operatorHash = sourceManifest.sha256;
+}
+assert.match(operatorHash, /^[0-9a-f]{64}$/);
+const started = new Date().toISOString();
+mark('install-source-pair-and-handoff');
+const site = await setupTransitionSite(builds);
+try {
+  mark('start-two-independent-projects');
+  const projects = await installTransitionProjects(site, builds);
+  mark('review-six-stack-previews');
+  const observer = observeTransitionSite(site, owner, backend, target);
+  const { plan, revision, host, hostReview } = await observer.plan(projects, started);
+  const evidence = parsePairPlan(plan, hostReview);
+  assert.equal(evidence.stacks.length, 2);
+  const source = path.join(tmp, 'isolated-system-plan.json');
+  const file = path.join(base, 'plan.json');
+  await fs.writeFile(source, JSON.stringify(plan), { flag: 'wx', mode: 0o600 });
+  await root('/usr/bin/install', '-m', '0600', source, file);
+  const invoke = async (operation: string, phase: string, review?: string) => {
+    mark(operation);
+    const reply = await $.execute({
+      command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
+      args: ['-n', '--', '/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+        builds.operator + '/node', builds.operator + '/packages/0/dist/cli/omnitron.js', '--json',
+        'service', 'system-transition', operation, '--account', site.account, '--instance', site.instance,
+        '--state', site.state, '--revision', String(revision), '--plan', file, '--host-review', hostReview,
+        ...(review ? ['--review', review] : [])],
+    });
+    if (reply.exitCode !== 0) throw Error(operation + ' failed on the isolated host: ' +
+      (reply.stdout || reply.stderr).slice(-1024));
+    const { ok, data } = JSON.parse(reply.stdout);
+    assert.equal(ok, true);
+    assert.equal(data.phase, phase);
+    assert.equal(data.hostReview, hostReview);
+    assert.match(data.review, /^[a-f0-9]{64}$/);
+    if (review) assert.equal(data.review, review);
+    assert.deepEqual([...data.stacks].sort(), host.stacks);
+    assert.equal(data.applications, host.apps.length);
+    return data.review as string;
+  };
+  const review = await invoke('prepare', 'prepared');
+  assert.deepEqual(await observer.read(false), { host, revision }, 'Preparation must leave the live site intact');
+  await invoke('apply', 'accepted', review);
+  const applied = await observer.read(true);
+  assert.equal(applied.revision, revision + 1);
+  assertChangedSite(host, applied.host);
+  await verifyTransitionProjects(site);
+  await invoke('recover', 'rolled-back', review);
+  const restored = await observer.read(false);
+  assert.equal(restored.revision, revision + 2);
+  assertChangedSite(host, restored.host);
+  assertChangedSite(applied.host, restored.host);
+  await verifyTransitionProjects(site);
+  await fs.writeFile(outfile, JSON.stringify({ schema: 1, operator: operatorHash, owner: owner.runtime, backend: backend.runtime,
+    target: target.runtime, applied: true, restored: true, hostReview, review, stacks: host.stacks.length,
+    applications: host.apps.length, revisions: [revision, applied.revision, restored.revision] }), { mode: 0o600, flag: 'wx' });
+  mark('verified-return');
+} finally {
+  await site.close();
+}

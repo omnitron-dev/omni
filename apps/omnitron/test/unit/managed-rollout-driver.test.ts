@@ -1,4 +1,8 @@
+import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { runInNewContext } from 'node:vm';
+import { DomainError } from '@omnitron-dev/titan/errors';
+import { serializer } from '@omnitron-dev/titan/netron';
 import { describe, expect, it, vi } from 'vitest';
 import { commandFailure } from '../../src/execution/command-failure.js';
 import { kernelStageFailure, stageCatalogRuntime } from '../../src/services/kernel-distribution.js';
@@ -267,6 +271,157 @@ describe('fenced resident kernel transitions', () => {
     await activateManagedTarget(dispatch, plan);
     set({ priorSelection: 'e'.repeat(64) });
     await expect(reconcileManagedTarget(dispatch, plan)).rejects.toThrow(/cannot be attributed/);
+  });
+});
+
+describe('native restoration before the candidate was selected', () => {
+  it('retains only distinct ticket digests from the Netron restoration response', () => {
+    const { source } = managedKernelInvocation({ operation: 'switch', expected: plan, from: previous, to: candidate,
+      revision: plan.selectionRevision, pid: plan.backendPid });
+    const wire = source.slice(source.indexOf('function restorationReply('), source.indexOf('const checked = new Map();'));
+    const project: (error: unknown, directory: string, to: string) => unknown =
+      runInNewContext(wire + '\nrestorationReply', { Error, path, createHash });
+    const directory = '/instance/private';
+    const first = 'handoff-126564f3-f731-4ce7-89d4-07912278aaf2.json';
+    const second = 'handoff-9e516b58-69b7-45c7-809b-41bfdaff2eca.json';
+    const details = { outcome: 'restored', checkpoint: path.join(directory, first), recoveryCheckpoint: path.join(directory, second),
+      failures: [{ phase: 'candidate', message: 'private diagnostic' }] };
+    const response = (changes = {}, domainCode = 'BACKEND_REPLACEMENT_FAILED') =>
+      serializer.decode(serializer.encode(new DomainError({ domainCode, message: 'private diagnostic', details: { ...details, ...changes } })));
+    expect(project(response(), directory, candidate)).toEqual({
+      protocol: 1, candidate, ticketSha256: createHash('sha256').update(first).digest('hex'),
+      recoveryTicketSha256: createHash('sha256').update(second).digest('hex'),
+    });
+    for (const failure of [new Error('The previous backend was restored.'), { ...details }, response({}, 'UNRELATED'),
+      response({ outcome: 'unconfirmed' }), response({ failures: [{ phase: 'restore' }] }),
+      response({ failures: [...details.failures, { phase: 'stop-candidate' }] }),
+      response({ checkpoint: path.join('/other', first) }), response({ checkpoint: directory + '/other/../' + first }),
+      response({ recoveryCheckpoint: details.checkpoint }), response({ recoveryCheckpoint: null })])
+      expect(project(failure, directory, candidate)).toBeNull();
+  });
+
+  const originalGrant = '7e175771-a318-4d0a-99f9-05f1d75fe822';
+  const restoredGrant = 'ac8d6688-65cf-4629-97d4-364c9a32369e';
+  const owner = { id: 'ac40cf10-84d1-4e30-826a-d37869b9919d', pid: plan.ownerPid };
+  const originalEpoch = 41;
+  const root = '/instance/runtime/releases/' + previous;
+  const target = { platform: 'linux', arch: 'x64', node: 'v22.23.4', abi: '127', executableSha256: '1'.repeat(64), libc: '2.39' };
+  const prior = '2'.repeat(64);
+
+  function observe(pid: number, controllerId: string, epoch: number, priorSelection: string | null): ManagedHostEvidence {
+    const backend = { pid, controller: { controllerId, epoch, ownerId: owner.id } };
+    const source = '0'.repeat(40);
+    return {
+      current: previous, priorSelection, selectionRevision: plan.selectionRevision + Number(pid !== plan.backendPid),
+      guardian: { pid: 82, artifact: previous }, ownerId: owner.id, ownerPid: owner.pid, backendPid: pid,
+      appsDigest: plan.appsDigest, unhealthy: [],
+      admission: { backend, configuration: structuredClone(plan.admission.configuration), backups: [] },
+      bundle: {
+        root: root + '/packages/0', version: '1.0.0', commit: source,
+        managed: { platform: target.platform, arch: target.arch, nodeVersion: target.node, backendPid: pid,
+          backendArtifact: previous, ownerArtifact: previous, ownerId: owner.id, ownerPid: owner.pid },
+        applicationRuntime: residentApplicationRuntime(root + '/packages/0', root + '/node', source, target, owner,
+          epoch, '5cc2c997-a774-49c8-9858-6872ebdcf079:473922'),
+      },
+    };
+  }
+
+  async function restoration(epochDelta = 1, priorSelection: string | null = prior) {
+    const before = observe(plan.backendPid, originalGrant, originalEpoch, priorSelection);
+    const reviewed = await planManagedRollout(async () => ({ ...structuredClone(before), qualified: candidate,
+      admission: { ...structuredClone(before.admission), targetRuntimeHash: candidate } }), commit);
+    // The switch response describes the source. Only subsequent observations can attest the new grant.
+    const switched: ManagedHostEvidence = { ...structuredClone(before), restoration: {
+      protocol: 1, candidate, ticketSha256: '3'.repeat(64), recoveryTicketSha256: '4'.repeat(64),
+    } };
+    const first = observe(211, restoredGrant, originalEpoch + epochDelta, priorSelection);
+    const second = structuredClone(first);
+    const run = vi.fn<(request: ManagedHostRequest) => Promise<ManagedHostEvidence | null>>()
+      .mockResolvedValue(null).mockResolvedValueOnce(before).mockResolvedValueOnce(switched)
+      .mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    return { reviewed, switched, first, second, run };
+  }
+
+  it.each([1, 2])('requires a single switch and two fresh confirmations of the restored grant at epoch +%i', async delta => {
+    const { run, reviewed } = await restoration(delta, delta === 1 ? null : prior);
+    const intent = vi.fn();
+    await expect(activateManagedTarget(run, reviewed, intent)).rejects.toMatchObject({ outcome: 'rolled-back' });
+    expect(intent).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls).toEqual([
+      [{ operation: 'observe' }],
+      [{ operation: 'switch', expected: reviewed, from: previous, to: candidate, revision: plan.selectionRevision, pid: plan.backendPid }],
+      [{ operation: 'observe' }], [{ operation: 'observe' }],
+    ]);
+  });
+
+  it.each<[string, (response: ManagedHostEvidence) => void]>([
+    ['missing proof', r => { delete r.restoration; }],
+    ['unknown proof protocol', r => { Object.assign(r.restoration!, { protocol: 2 }); }],
+    ['different candidate', r => { r.restoration!.candidate = previous; }],
+    ['same ticket twice', r => { r.restoration!.recoveryTicketSha256 = r.restoration!.ticketSha256; }],
+    ['short ticket digest', r => { r.restoration!.ticketSha256 = '1'.repeat(63); }],
+    ['noncanonical recovery digest', r => { r.restoration!.recoveryTicketSha256 = 'A'.repeat(64); }],
+    ['changed source revision', r => { r.selectionRevision++; }],
+    ['changed source selection', r => { r.priorSelection = candidate; }],
+    ['changed source grant', r => { r.admission.backend.controller.controllerId = restoredGrant; }],
+    ['changed source inventory', r => { r.appsDigest = '7'.repeat(64); }],
+  ])('leaves an unproven switch uncertain without retrying it (%s)', async (_name, change) => {
+    const { run, reviewed, switched } = await restoration();
+    change(switched);
+    await expect(activateManagedTarget(run, reviewed)).rejects.toMatchObject({ outcome: 'uncertain' });
+    expect(run.mock.calls.filter(([request]) => request.operation === 'switch')).toHaveLength(1);
+  });
+
+  it.each<[string, (report: ManagedHostEvidence) => void]>([
+    ['current selection', r => { r.current = '7'.repeat(64); }],
+    ['prior selection', r => { r.priorSelection = candidate; }],
+    ['revision', r => { r.selectionRevision++; }],
+    ['reused backend PID', r => { r.backendPid = r.admission.backend.pid = r.bundle.managed!.backendPid = plan.backendPid; }],
+    ['admission PID', r => { r.admission.backend.pid++; }],
+    ['reused grant', r => { r.admission.backend.controller.controllerId = originalGrant; }],
+    ['malformed grant', r => { r.admission.backend.controller.controllerId = 'unknown'; }],
+    ['unchanged epoch', r => { r.admission.backend.controller.epoch = r.bundle.applicationRuntime!.execution!.epoch = originalEpoch; }],
+    ['skipped epochs', r => { r.admission.backend.controller.epoch = r.bundle.applicationRuntime!.execution!.epoch = originalEpoch + 3; }],
+    ['grant owner', r => { r.admission.backend.controller.ownerId = restoredGrant; }],
+    ['guardian PID', r => { r.guardian!.pid++; }],
+    ['guardian artifact', r => { r.guardian!.artifact = candidate; }],
+    ['owner PID', r => { r.ownerPid++; }],
+    ['owner ID', r => { r.ownerId = restoredGrant; }],
+    ['application inventory', r => { r.appsDigest = '7'.repeat(64); }],
+    ['configuration', r => { r.admission.configuration.sha256 = '7'.repeat(64); }],
+    ['registry', r => { r.admission.configuration.registryDigest = '7'.repeat(64); }],
+    ['managed backend PID', r => { r.bundle.managed!.backendPid++; }],
+    ['managed backend artifact', r => { r.bundle.managed!.backendArtifact = candidate; }],
+    ['managed owner artifact', r => { r.bundle.managed!.ownerArtifact = candidate; }],
+    ['managed owner PID', r => { r.bundle.managed!.ownerPid++; }],
+    ['managed owner ID', r => { r.bundle.managed!.ownerId = restoredGrant; }],
+    ['resident epoch', r => { r.bundle.applicationRuntime!.execution!.epoch++; }],
+    ['resident lifetime', r => { r.bundle.applicationRuntime!.execution!.lifetime += '0'; }],
+    ['readiness', r => { r.unhealthy = ['test/main']; }],
+    ['new backup', r => { r.admission.backups.push({ protocol: 1, id: 'backup', revision: 1, kind: 'backup', state: 'running',
+      resources: [], inputDigest: '8'.repeat(64), createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }); }],
+  ])('refuses two consistent observations with the wrong %s', async (_name, change) => {
+    const { run, reviewed, first, second } = await restoration();
+    change(first);
+    change(second);
+    await expect(activateManagedTarget(run, reviewed)).rejects.toMatchObject({ outcome: 'uncertain' });
+    expect(run.mock.calls.filter(([request]) => request.operation === 'switch')).toHaveLength(1);
+  });
+
+  it('requires the same restored grant twice even when both epochs are independently admissible', async () => {
+    const { run, reviewed, second } = await restoration();
+    second.admission.backend.controller.epoch++;
+    second.bundle.applicationRuntime!.execution!.epoch++;
+    await expect(activateManagedTarget(run, reviewed)).rejects.toMatchObject({ outcome: 'uncertain' });
+    expect(run.mock.calls.map(([request]) => request.operation)).toEqual(['observe', 'switch', 'observe', 'observe']);
+  });
+
+  it('does not infer restoration from the old artifact at revision +1 on reconcile or a later activation', async () => {
+    const { first, reviewed } = await restoration();
+    const run = vi.fn(async (_request: ManagedHostRequest) => structuredClone(first));
+    await expect(reconcileManagedTarget(run, reviewed)).rejects.toThrow(/attributed/);
+    await expect(activateManagedTarget(run, reviewed)).rejects.toThrow(/attributed/);
+    expect(run.mock.calls).toEqual([[{ operation: 'observe' }], [{ operation: 'observe' }]]);
   });
 });
 

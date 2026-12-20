@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
 const [home, bootstrap, guardian, request] = process.argv.slice(1);
 const wanted = JSON.parse(request);
 const dir = path.join(home, 'runtime'),
@@ -49,6 +50,25 @@ function openLegacyReader() {
   };
 }
 const hash = /^[0-9a-f]{64}$/;
+
+// This is a reply to the single fenced upgrade RPC. Never infer a restoration
+// from its diagnostic text, publish checkpoint paths or open either file.
+function restorationReply(error, directory, candidate) {
+  const details = error?.details;
+  if (!(error instanceof Error) || error.code !== 500 || error.domainCode !== 'BACKEND_REPLACEMENT_FAILED' ||
+      details?.domainCode !== error.domainCode || details.outcome !== 'restored' ||
+      !Array.isArray(details.failures) || details.failures.length !== 1 || details.failures[0]?.phase !== 'candidate')
+    return null;
+  const ticket = file => {
+    if (typeof file !== 'string' || file !== path.join(directory, path.basename(file)) ||
+        !/^handoff-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.json$/.test(path.basename(file)))
+      return null;
+    return createHash('sha256').update(path.basename(file)).digest('hex');
+  };
+  const ticketSha256 = ticket(details.checkpoint), recoveryTicketSha256 = ticket(details.recoveryCheckpoint);
+  if (!ticketSha256 || !recoveryTicketSha256 || ticketSha256 === recoveryTicketSha256) return null;
+  return { protocol: 1, candidate, ticketSha256, recoveryTicketSha256 };
+}
 const checked = new Map();
 async function readArtifact(root, digest) {
   if (wanted.operation !== 'inspect') {
@@ -340,6 +360,12 @@ try {
           appsDigest: expected.appsDigest,
           admission: reviewedAdmission,
         });
+      } catch (error) {
+        const receipt = from === expected.previous && restorationReply(error, config.directory, to);
+        if (!receipt && error?.domainCode === 'BACKEND_REPLACEMENT_FAILED')
+          throw Error('The managed replacement did not confirm a forward restoration');
+        if (!receipt) throw error;
+        evidence.restoration = receipt;
       } finally {
         await supervisor.close();
       }

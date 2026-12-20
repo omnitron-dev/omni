@@ -335,6 +335,14 @@ change has its own runtime update plan.
 Use `omnitron --json remote status NODE` before and after activation to compare the
 backend build, execution owner and guardian PID. The response includes the route used.
 
+If the candidate fails before selection, the supervisor may restart the original
+backend and advance the selection revision once. Fleet confirms this rollback
+only during the original dispatch. It requires the supervisor's restoration
+reply and two matching observations of the original installation, the new
+controller grant, healthy applications and the same resident owner. A single
+revision advance after a lost reply leaves the outcome uncertain. Inspect the
+existing operation before issuing another update.
+
 `fleet upgrade --dry-run <node>` lists transport eligibility using the controller's
 registered inventory, including when the controller runs from an installed runtime.
 An explicit source-version comparison requires a build workspace.

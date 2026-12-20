@@ -77,6 +77,8 @@ export class ManagedRolloutFailure extends Error {
 }
 
 export interface ManagedHostEvidence {
+  /** Present only on the direct response to upgradeIfCurrent, never on observe. */
+  restoration?: { protocol: 1; candidate: string; ticketSha256: string; recoveryTicketSha256: string };
   identity?: ExecutionIdentityEvidence;
   guardian?: { pid: number; artifact: string };
   bundle: InstalledBundle;
@@ -319,6 +321,54 @@ export async function reconcileManagedTarget(run: ManagedCall, plan: ManagedRoll
   return state;
 }
 
+// A failed candidate can leave the *same* selection with one revision advance.
+// That shape alone is ambiguous. Only the synchronous supervisor response plus
+// a fresh, stable grant within this dispatch may confirm the early return.
+async function confirmEarlyReturn(run: ManagedCall, plan: ManagedRolloutObservation, before: ManagedHostEvidence,
+  reply: ManagedHostEvidence): Promise<void> {
+  const proof = reply.restoration;
+  const hash = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+  if (proof?.protocol !== 1 || proof.candidate !== plan.candidate ||
+      !hash(proof.ticketSha256) || !hash(proof.recoveryTicketSha256) || proof.ticketSha256 === proof.recoveryTicketSha256 ||
+      before.restoration !== undefined || observedState(reply, plan) !== 'unchanged' || !isDeepStrictEqual(reply.unhealthy, []) ||
+      !isDeepStrictEqual(before.guardian, reply.guardian) || !isDeepStrictEqual(before.bundle, reply.bundle) ||
+      !isDeepStrictEqual(before.admission, reply.admission) || before.priorSelection !== reply.priorSelection)
+    throw Error('No matching supervisor confirmation for the attempted replacement');
+  const restored = await run({ operation: 'observe' });
+  if (!restored || restored.restoration !== undefined || restored.current !== plan.previous ||
+      restored.selectionRevision !== plan.selectionRevision + 1 || restored.priorSelection !== before.priorSelection ||
+      restored.ownerId !== plan.ownerId || restored.ownerPid !== plan.ownerPid ||
+      restored.appsDigest !== plan.appsDigest || restored.backendPid === plan.backendPid || !isDeepStrictEqual(restored.unhealthy, []) ||
+      !before.guardian || !Number.isSafeInteger(before.guardian.pid) || before.guardian.pid < 1 || !hash(before.guardian.artifact) ||
+      new Set([before.guardian.pid, plan.ownerPid, plan.backendPid, restored.backendPid]).size !== 4 ||
+      !isDeepStrictEqual(restored.guardian, before.guardian))
+    throw Error('The native selection or running applications do not confirm restoration');
+
+  assertBackendHandoffAdmission(before.admission);
+  assertBackendHandoffAdmission(restored.admission);
+  const previous = before.admission.backend.controller, next = restored.admission.backend.controller;
+  if (!isDeepStrictEqual(before.admission.backend, plan.admission.backend) ||
+      !isDeepStrictEqual(before.admission.configuration, plan.admission.configuration) ||
+      !isDeepStrictEqual(restored.admission.configuration, plan.admission.configuration) ||
+      restored.admission.backups.length || restored.admission.backend.pid !== restored.backendPid ||
+      next.ownerId !== plan.ownerId || next.controllerId === previous.controllerId ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(next.controllerId) ||
+      ![1, 2].includes(next.epoch - previous.epoch))
+    throw Error('The previous controller configuration and fresh grant are unconfirmed');
+
+  const { managed, applicationRuntime } = before.bundle;
+  assertResidentApplicationRuntime(applicationRuntime);
+  const execution = applicationRuntime.execution!;
+  if (!managed || managed.platform !== 'linux' || managed.backendArtifact !== plan.previous || managed.backendPid !== plan.backendPid ||
+      managed.ownerId !== plan.ownerId || managed.ownerPid !== plan.ownerPid || !hash(managed.ownerArtifact) ||
+      !execution.lifetime || execution.ownerId !== plan.ownerId || execution.pid !== plan.ownerPid || execution.epoch !== previous.epoch ||
+      !isDeepStrictEqual(restored.bundle, { ...before.bundle, managed: { ...managed, backendPid: restored.backendPid },
+        applicationRuntime: { ...applicationRuntime, execution: { ...execution, epoch: next.epoch } } }))
+    throw Error('The restored backend or resident owner differs from the original installation');
+  if (!isDeepStrictEqual(restored, await run({ operation: 'observe' })))
+    throw Error('The restored controller changed during verification');
+}
+
 export async function activateManagedTarget(run: ManagedCall, plan: ManagedRolloutObservation, beforeDispatch?: () => Promise<void>): Promise<void> {
   const before = await run({ operation: 'observe' });
   const starting = observedState(before, plan);
@@ -331,10 +381,14 @@ export async function activateManagedTarget(run: ManagedCall, plan: ManagedRollo
   // Qualifying, taking the host lease and observing its owner do not switch a runtime.
   // Commit the controller's dispatch intent only at the boundary of the first native switch.
   await beforeDispatch?.();
+  let early: ManagedHostEvidence;
   try {
-    await run({ operation: 'switch', expected, from: plan.previous, to: plan.candidate, revision: plan.selectionRevision, pid: plan.backendPid });
-    if (await reconcileManagedTarget(run, plan) !== 'candidate') throw Error('Candidate handoff was not confirmed');
-    return;
+    const reply = await run({ operation: 'switch', expected, from: plan.previous, to: plan.candidate, revision: plan.selectionRevision, pid: plan.backendPid });
+    if (reply?.restoration === undefined) {
+      if (await reconcileManagedTarget(run, plan) !== 'candidate') throw Error('Candidate handoff was not confirmed');
+      return;
+    }
+    early = reply;
   } catch (failure) {
     let result: 'unchanged' | 'rolled-back';
     try {
@@ -351,4 +405,10 @@ export async function activateManagedTarget(run: ManagedCall, plan: ManagedRollo
     }
     throw new ManagedRolloutFailure('Kernel handoff failed (' + result + '): ' + (failure as Error).message, result, { cause: failure });
   }
+  try {
+    await confirmEarlyReturn(run, plan, before!, early);
+  } catch (cause) {
+    throw new ManagedRolloutFailure('Early restoration requires reconciliation', 'uncertain', { cause });
+  }
+  throw new ManagedRolloutFailure('Candidate failed before selection. The previous backend was restored and verified.', 'rolled-back');
 }

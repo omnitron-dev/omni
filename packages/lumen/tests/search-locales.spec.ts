@@ -32,6 +32,41 @@ describe('Pagefind language indexes', () => {
     }
   });
 
+  it('keeps individual and grouped fragment retries inside the shared fetch queue', async () => {
+    const pagefind = await import('pagefind');
+    const { index } = await pagefind.createIndex({ maxFragments: 1 });
+    try {
+      if (!index) throw Error('Missing Pagefind index');
+      for (const url of ['/one', '/two']) {
+        const { errors } = await index.addHTMLFile({
+          url, content: `<html lang="en"><body>Find this page ${url}</body></html>`,
+        });
+        expect(errors).toEqual([]);
+      }
+      const { files, errors } = await index.getFiles();
+      expect(errors).toEqual([]);
+      expect(files.filter(file => file.path.endsWith('.pf_fragment'))).toHaveLength(1);
+      const { worker, main } = pagefindClients(files);
+      for (const client of [main, worker]) expect(client).toContain('index|filter|fragment');
+
+      // A future loader bypassing the queue must be rejected before shipping.
+      for (const path of ['pagefind.js', 'pagefind-worker.js']) {
+        for (const key of ['hash', 'groupHash']) {
+          const changed = files.map(file => {
+            if (file.path !== path) return file;
+            const source = new TextDecoder().decode(file.content);
+            const call = 'this.throttledFetch(`${this.basePath}fragment/${' + key + '}.pf_fragment`)';
+            return { path, content: new TextEncoder().encode(source.replace(call, 'fetch(url)')) };
+          });
+          expect(() => pagefindClients(changed)).toThrow('Unexpected Pagefind shard loader');
+        }
+      }
+    } finally {
+      await index?.deleteIndex();
+      await pagefind.close();
+    }
+  });
+
   it('refuses an incomplete or changed runtime before publication', () => {
     const file = (path: string, source: string) => ({ path, content: new TextEncoder().encode(source) });
     const changed = file('pagefind-worker.js', 'pagefind_version="1.6.0"');

@@ -6,7 +6,7 @@ import { computeContentHash } from '../manifest/hashing.js';
 // host's fetch, the installed dependency, document fragments or the WASM.
 const shardFetch = String.raw`
 async lumenFetchShard(url) {
-  if (!/\.pf_(?:index|filter)$/.test(url)) return fetch(url);
+  if (!/\.pf_(?:index|filter|fragment)$/.test(url)) return fetch(url);
   let delay = 120;
   try {
     const response = await fetch(url);
@@ -30,13 +30,22 @@ function adaptClient(input: string, workerTag?: string): string {
   let script = input;
   // Check each exact call site once. A version change or an unrecognised
   // runtime must fail the build to prevent partial search.
-  function edit(anchor: string, replacement: string) {
+  function requireOnce(anchor: string) {
     const position = script.indexOf(anchor);
     if (position < 0 || script.lastIndexOf(anchor) !== position) throw Error('Unexpected Pagefind shard loader');
+    return position;
+  }
+  function edit(anchor: string, replacement: string) {
+    const position = requireOnce(anchor);
     script = script.slice(0, position) + replacement + script.slice(position + anchor.length);
   }
   if (!script.includes('pagefind_version="1.6.0"') || script.includes('lumenFetchShard')) {
     throw Error('Unsupported Pagefind runtime');
+  }
+  // One retry per physical request, even for a group shared by multiple hits.
+  // Both fragment caches already discard a rejected load.
+  for (const key of ['hash', 'groupHash']) {
+    requireOnce('this.throttledFetch(`${this.basePath}fragment/${' + key + '}.pf_fragment`)');
   }
   const start = 'async performFetch(queued){try{const response=await ';
   edit(start + 'fetch(queued.input);', shardFetch + start + 'this.lumenFetchShard(queued.input);');

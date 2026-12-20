@@ -22,6 +22,100 @@ function fragment(id: string, raw?: string) {
 
 beforeEach(() => { search.mockReset(); });
 
+it('ranks a continuous mixed phrase beyond the first window using one filtered search', async () => {
+  const text = 'Alpha 旅の記録';
+  const rows = [
+    { ...fragment('native', 'Alpha の旅'), words: [2] },
+    { ...fragment('also-native', 'Alpha 旅\u200bの記録'), words: [5, 10] },
+    { ...fragment('repeated', text), words: [1, 1, 1, 1] },
+    { ...fragment('unsorted', text), words: [2, 3, 4, 5, 1] },
+    { ...fragment('different-space', 'Alpha旅の記録'), words: [3, 4, 5, 6, 7] },
+    { ...fragment('match', '本のAlpha 旅の記\u200b録から'), words: [1, 2, 2, 3, 20] },
+    { ...fragment('tie', text), words: [7, 8, 9] },
+  ];
+  search.mockResolvedValueOnce({ results: rows });
+  const hits = await new PagefindAdapter(url, 'ja').search(text, 4);
+  expect(hits.map(hit => hit.id)).toEqual(['also-native', 'match', 'native', 'different-space']);
+  expect(search.mock.calls).toEqual([[text, { filters: { language: 'ja' } }]]);
+  expect(rows.map(row => row.data.mock.calls.length)).toEqual([1, 1, 0, 0, 1, 1, 0]);
+  expect(hits[0]).not.toHaveProperty('exact');
+});
+
+it('promotes only literal matches after NFC normalization and keeps other matches in order', async () => {
+  const results = [
+    fragment('title-only'),
+    fragment('space', '雨上がりの 公園'),
+    fragment('before', '雨上か\u3099り\u200bの公園です'),
+    fragment('after', phrase),
+  ];
+  search.mockResolvedValueOnce({ results });
+  const hits = await new PagefindAdapter(url, false).search(phrase);
+  expect(hits.map(hit => hit.id)).toEqual(['before', 'after', 'title-only', 'space']);
+  expect(search.mock.calls).toEqual([[phrase]]);
+});
+
+it('allows a single Chinese result from anywhere without loading the other fragments', async () => {
+  const text = '清晨公园散步';
+  const results = Array.from({ length: 30 }, (_, index) => ({
+    ...fragment(String(index), index === 20 ? '清晨公\u200b园散步' : '公园散步'),
+    words: index === 20 ? [0, 1, 2] : [1, 3],
+  }));
+  search.mockResolvedValueOnce({ results });
+  const hits = await new PagefindAdapter(url, 'zh').search(text, 1);
+  expect(hits.map(hit => hit.id)).toEqual(['20']);
+  expect(results.filter(row => row.data.mock.calls.length)).toEqual([results[20]]);
+  expect(search.mock.calls).toEqual([[text, { filters: { language: 'zh' } }]]);
+});
+
+it.each(['湖畔散步zqx9098zzz', '駅の時刻表zqx9098zzz'])(
+  'requires evidence for long tokens touching CJK text in %s', async text => {
+    const row = fragment('unrelated', 'z だけ');
+    search.mockResolvedValueOnce({ results: [row] });
+    expect(await new PagefindAdapter(url).search(text)).toEqual([]);
+    expect(search).toHaveBeenCalledOnce();
+  },
+);
+
+it('retains accents and stems outside the highlighted part of mixed text', async () => {
+  const results = [
+    fragment('match', '公園の RÉFÉRENCE と читатель'),
+    fragment('unrelated', '公園の référence'),
+  ];
+  search.mockResolvedValueOnce({ results });
+  const hits = await new PagefindAdapter(url).search('公園 referen читателя');
+  expect(hits.map(hit => hit.id)).toEqual(['match']);
+});
+
+it.each(['city park', '公園 "雨"', '"公園" 雨', '"公園"'])(
+  'keeps native ranking for %s', async text => {
+    const late = { ...fragment('outside', text), words: [1, 2, 3] };
+    search.mockResolvedValueOnce({ results: [fragment('leading'), late] });
+    const hits = await new PagefindAdapter(url).search(text, 1);
+    expect(hits.map(hit => hit.id)).toEqual(['leading']);
+    expect(late.data).not.toHaveBeenCalled();
+  },
+);
+
+it('honors cancellation before loading a promoted fragment and on completion', async () => {
+  const adapter = new PagefindAdapter(url, 'ja');
+  const chosen = { ...fragment('chosen', phrase), words: [1, 2, 3] };
+  const results = [fragment('skipped'), chosen];
+  search.mockImplementationOnce(async () => {
+    adapter.cancelPending();
+    return { results };
+  }).mockResolvedValueOnce({ results });
+  expect(await adapter.search(phrase, 1)).toEqual([]);
+  expect(chosen.data).not.toHaveBeenCalled();
+  const load = chosen.data.getMockImplementation()!;
+  chosen.data.mockImplementationOnce(async () => {
+    adapter.cancelPending();
+    return load();
+  });
+  expect(await adapter.search(phrase, 1)).toEqual([]);
+  expect(chosen.data).toHaveBeenCalledOnce();
+  expect(results[0].data).not.toHaveBeenCalled();
+});
+
 it('recovers a contiguous quoted phrase across different token boundaries in one bounded window', async () => {
   const results = [
     fragment('words', '雨上がりの静かな公園'),
@@ -38,6 +132,33 @@ it('recovers a contiguous quoted phrase across different token boundaries in one
   expect(search.mock.calls).toEqual([[quoted, options], [phrase, options]]);
   expect(hits.map(hit => hit.id)).toEqual(['match']);
   expect(results.map(row => row.data.mock.calls.length)).toEqual([1, 1, 1, 1, 1, 1, 0]);
+});
+
+it.each([
+  ['continuous', '雨\u200b上がりの公園', ['31']],
+  ['separated', '雨上がりの\u200b 公園', []],
+] as const)('checks the literal text of distant candidates for a quoted phrase (%s)', async (_kind, raw, expected) => {
+  const rows = Array.from({ length: 36 }, (_, index) => ({
+    ...fragment(String(index), index === 31 ? raw : '雨上がりの静かな公園'),
+    words: index === 24 ? [2, 3, 4, 5] : index === 31 ? [4, 5, 6] : [1, 10],
+  }));
+  search.mockResolvedValueOnce({ results: [] }).mockResolvedValueOnce({ results: rows });
+  const hits = await new PagefindAdapter(url, 'ja').search(quoted, 4);
+  const options = { filters: { language: 'ja' } };
+  expect(search.mock.calls).toEqual([[quoted, options], [phrase, options]]);
+  expect(hits.map(hit => hit.id)).toEqual(expected);
+  expect(rows.map(row => row.data.mock.calls.length)).toEqual(
+    rows.map((_, index) => [0, 1, 24, 31].includes(index) ? 1 : 0),
+  );
+});
+
+it('preserves a nonempty exact search even when a later candidate has more adjacent positions', async () => {
+  const later = { ...fragment('later', phrase), words: [1, 2, 3] };
+  search.mockResolvedValueOnce({ results: [fragment('first'), later] });
+  const hits = await new PagefindAdapter(url, 'ja').search(quoted, 1);
+  expect(hits.map(hit => hit.id)).toEqual(['first']);
+  expect(search).toHaveBeenCalledOnce();
+  expect(later.data).not.toHaveBeenCalled();
 });
 
 it('keeps exact matches in their original order without requiring raw text', async () => {

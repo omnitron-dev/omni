@@ -23,12 +23,46 @@ function searchResults(response: unknown): unknown[] {
   return response.results;
 }
 
+const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
 function quotedCjkPhrase(query: string): string | undefined {
   const phrase = /^"([^"]+)"$/u.exec(query.trim())?.[1];
-  if (phrase && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(phrase)) {
-    return phrase.normalize('NFC');
+  return phrase && cjk.test(phrase) ? phrase.normalize('NFC') : undefined;
+}
+
+// Pagefind provides ordered token positions before data() fetches a fragment.
+// Consecutive hits are a hint only. Repeated positions count once.
+function longestRun(result: unknown): number {
+  if (!isRecord(result) || !Array.isArray(result.words)) return 0;
+  let previous = -1, run = 0, best = 0;
+  for (const position of result.words) {
+    if (!Number.isSafeInteger(position) || position < 0 || position < previous) return 0;
+    if (position === previous) continue;
+    run = position === previous + 1 ? run + 1 : 1;
+    best = Math.max(best, run);
+    previous = position;
   }
-  return undefined;
+  return best < 2 ? 0 : best;
+}
+
+// Retain only a bounded window. Ties and the order within the chosen set
+// follow Pagefind, until the fragment text confirms a literal match.
+function phraseWindow(results: unknown[], limit: number): unknown[] {
+  if (results.length <= limit) return results;
+  // Protect the leading native hits when tokenization splits a phrase
+  // differently in the query and the page. Leave at least one slot to rank.
+  const reserved = Math.min(2, limit - 1);
+  const selected: { index: number; run: number }[] = [];
+  for (let index = reserved; index < results.length; index++) {
+    const run = longestRun(results[index]);
+    let at = selected.length;
+    while (at > 0 && selected[at - 1].run < run) at--;
+    if (at === limit - reserved) continue;
+    if (selected.length === limit - reserved) selected.pop();
+    selected.splice(at, 0, { index, run });
+  }
+  selected.sort((a, b) => a.index - b.index);
+  return results.slice(0, reserved).concat(selected.map(({ index }) => results[index]));
 }
 
 type TitleIndex = Map<string, PagefindSearchResult[]>;
@@ -42,13 +76,16 @@ function normalizedTitle(text: string, locale: string): string {
 const foldWord = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
 
 // Pagefind can fall back to an indexed prefix of the query, down to a single
-// letter. For one long word require at least its first half in a highlighted
-// token or the title. Leave other scripts, phrases and unmarked excerpts alone.
-function evidencePrefix(query: string): string | undefined {
-  const word = foldWord(query.trim());
-  if (!/^[\p{Script=Latin}\p{Script=Cyrillic}\p{Nd}]{6,}$/u.test(word)) return undefined;
-  const points = Array.from(word);
-  return points.slice(0, Math.floor(points.length / 2)).join('');
+// letter. Check long words even when they touch CJK text. Keep stems and
+// completions by requiring only the first half of each such word.
+function evidencePrefixes(query: string, mixed: boolean): string[] {
+  const text = foldWord(query.trim());
+  const words = text.match(/[\p{Script=Latin}\p{Script=Cyrillic}\p{Nd}]{6,}/gu);
+  if (!words || (!mixed && words[0] !== text)) return [];
+  return words.map(word => {
+    const points = Array.from(word);
+    return points.slice(0, Math.floor(points.length / 2)).join('');
+  });
 }
 
 function supportsWord(prefix: string, title: string, excerpt: string): boolean {
@@ -199,9 +236,14 @@ export class PagefindAdapter {
         if (generation !== this.generation) return [];
         results = searchResults(candidates);
       }
-      // Pagefind discloses URLs only in data(). Fetch at most the original
-      // window in parallel to avoid a second round-trip after deduplication.
-      const fragments = await Promise.all(results.slice(0, maxResults).map(async result => {
+      const text = query.trim();
+      const unquoted = !text.includes('"') && cjk.test(text) && /^.{2}/su.test(text)
+        ? text.normalize('NFC') : undefined;
+      const literal = phrase ?? unquoted;
+      const prefixes = evidencePrefixes(query, Boolean(unquoted));
+      // Pagefind discloses URLs only in data(). Fetch one window in parallel.
+      const candidates = literal ? phraseWindow(results, maxResults) : results.slice(0, maxResults);
+      const fragments = await Promise.all(candidates.map(async result => {
         if (generation !== this.generation) return undefined;
         if (!isRecord(result) || typeof result.data !== 'function') {
           throw new Error('Pagefind returned an invalid search result');
@@ -214,21 +256,31 @@ export class PagefindAdapter {
         }
         // Strip only Pagefind's segmentation markers. Preserve whitespace,
         // punctuation and case, and never join titles to body text.
-        if (phrase && (typeof data.raw_content !== 'string' ||
-          !data.raw_content.replace(/\u200b/gu, '').normalize('NFC').includes(phrase))) return undefined;
-        return {
+        const raw = literal && typeof data.raw_content === 'string'
+          ? data.raw_content.replace(/\u200b/gu, '').normalize('NFC') : undefined;
+        const exact = Boolean(literal && raw?.includes(literal));
+        if (phrase && !exact) return undefined;
+        const fragment = {
           id: typeof result.id === 'string' ? result.id : data.url,
           url: data.url,
           title: isRecord(data.meta) && typeof data.meta.title === 'string' ? data.meta.title : data.url,
           excerpt: typeof data.excerpt === 'string' ? data.excerpt : '',
           score: typeof result.score === 'number' && Number.isFinite(result.score) ? result.score : undefined,
         };
+        if (!exact && prefixes.length) {
+          // Mixed-script tokens may occur far outside the highlighted excerpt.
+          const body = raw === undefined ? undefined : foldWord(raw);
+          if (!prefixes.every(prefix => body === undefined
+            ? supportsWord(prefix, fragment.title, fragment.excerpt)
+            : body.includes(prefix) || foldWord(fragment.title).includes(prefix))) return undefined;
+        }
+        return { fragment, exact };
       }));
       if (generation !== this.generation) return [];
-      const prefix = evidencePrefix(query);
-      for (const fragment of fragments) {
-        if (!fragment) continue;
-        if (prefix && !supportsWord(prefix, fragment.title, fragment.excerpt)) continue;
+      if (unquoted) fragments.sort((a, b) => (b?.exact ? 1 : 0) - (a?.exact ? 1 : 0));
+      for (const hit of fragments) {
+        if (!hit) continue;
+        const { fragment } = hit;
         const key = resultKey(fragment.url);
         const match = found.get(key);
         if (!match && found.size < maxResults) found.set(key, fragment);

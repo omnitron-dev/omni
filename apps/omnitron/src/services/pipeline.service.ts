@@ -8,8 +8,10 @@ import { inspectPhysicalRestore, preparePhysicalRehearsal, runPhysicalMigrationT
 import type { MigrationRehearsalPlan, MigrationRehearsalResult, RehearsalCopyPlan, RehearsalCopyReceipt } from '../shared/dto/first-write.js';
 import { pipelineWorkspaceQueries, pinnedPipelineDefinition } from './pipeline-workspace.js';
 import { deploymentConfirmed, registeredDeploymentTarget, validDeploymentScope } from '../shared/deployment-target.js';
-import { pipelineNodeDigest, buildJournalReceipt, buildWorkflowActivity, deploymentBuildArgs, deploymentBuildInput,
+import { pipelineNodeDigest, buildJournalReceipt, buildWorkflowActivity, deploymentBuildInput,
   observeBuildIssuer, readActivity } from './deployment-build-pipeline.js';
+import { managedBuildIssuer } from './managed-build-issuer.js';
+import { isDeepStrictEqual } from 'node:util';
 import { RecoveryMutation } from '../daemon/recovery-state.js';
 /** Durable control-plane state over Xec's execution, graph and cancellation contracts. */
 import { randomUUID, createHash } from 'node:crypto';
@@ -102,7 +104,8 @@ interface PipelineCompletion {
 type Nodes = Pick<NodeManagerService, 'getNode' | 'nodeToSshTarget'>;
 interface DeploymentBinding { operation: Awaited<ReturnType<ProjectService['resolvePipelineDeployment']>>; run(): Promise<void> }
 type ReleaseOperation = Awaited<ReturnType<ProjectService['resolvePipelineRelease']>>;
-type PipelineProjects = Pick<ProjectService, 'resolvePipelineRelease'> & Partial<Pick<ProjectService, 'resolvePipelineDeployment' | 'inspectPipelineDeployment' | 'projectConfigurations'>>;
+type PipelineProjects = Pick<ProjectService, 'resolvePipelineRelease'> & Partial<Pick<ProjectService,
+  'resolvePipelineDeployment' | 'inspectPipelineDeployment' | 'inspectPipelineIssuer' | 'projectConfigurations'>>;
 interface ReleaseCommand {
   name: string;
   operation: ReleaseOperation;
@@ -371,6 +374,25 @@ export class PipelineService {
     });
   }
 
+  private async inspectIssuer(nodeId: string, expected?: PipelineAdmission) {
+    const nodes = this.nodes;
+    const issuer = nodes?.getNode(nodeId);
+    if (!nodes || issuer?.id !== nodeId || issuer.isLocal) throw Error('Build issuer is not registered on this controller');
+    if (!this.projects?.inspectPipelineIssuer) throw Error('Build issuer inspection is unavailable');
+    const ssh = await nodes.nodeToSshTarget(issuer);
+    const endpoint = pipelineNodeDigest(issuer, ssh);
+    const port = issuer.daemonPort ?? 9700;
+    const changed = 'Build issuer changed since the Pipeline admission. Review a new run.';
+    if (expected && (expected.buildIssuer !== endpoint || !expected.buildRuntime || !expected.review.issuerArtifact)) throw Error(changed);
+    pipelineAdmissionCheck.getStore()?.();
+    const runtime = managedBuildIssuer(await this.projects.inspectPipelineIssuer(nodeId, port, ssh), port);
+    const current = nodes.getNode(nodeId);
+    if (current?.id !== nodeId || (current.daemonPort ?? 9700) !== port ||
+        pipelineNodeDigest(current, await nodes.nodeToSshTarget(current)) !== endpoint ||
+        (expected && (expected.buildRuntime !== runtime.digest || expected.review.issuerArtifact !== runtime.artifact))) throw Error(changed);
+    return { endpoint, runtime, ssh };
+  }
+
   /** Durable intent and the ready-to-start record are one database insertion.
    * An awaiting review consumes no worker slot and survives daemon recovery. */
   @RecoveryMutation()
@@ -407,10 +429,11 @@ export class PipelineService {
       } else {
         const build = deploymentBuildInput(singleStep);
         if (build) {
-          const issuer = this.nodes?.getNode(build.nodeId);
-          if (!issuer) throw Error('Build issuer is not registered on this controller');
-          admission.buildIssuer = pipelineNodeDigest(issuer, await this.nodes!.nodeToSshTarget(issuer));
-          admission.review.digest = createHash('sha256').update(JSON.stringify([admission.review.digest, admission.buildIssuer])).digest('hex');
+          const { endpoint, runtime } = await this.inspectIssuer(build.nodeId);
+          admission.buildIssuer = endpoint;
+          admission.buildRuntime = runtime.digest;
+          admission.review.issuerArtifact = runtime.artifact;
+          admission.review.digest = createHash('sha256').update(JSON.stringify([admission.review.digest, endpoint, runtime.digest])).digest('hex');
           admission.activity = build;
         }
       }
@@ -607,14 +630,20 @@ export class PipelineService {
         }
         const env = stepEnvironment(step, params);
         let target: SSHAdapterOptions | undefined;
-        if (step.nodeId && step.nodeId !== 'local') {
+        let issuerCommand: Command | undefined;
+        const build = definition.steps.length === 1 && !Object.keys(params).length ? deploymentBuildInput(step) : undefined;
+        if (build || admission.activity?.kind === 'build') {
+          if (!build || !isDeepStrictEqual(build, admission.activity))
+            throw Error('Release build requires the admitted native issuer command');
+          const { runtime, ssh } = await this.inspectIssuer(build.nodeId, admission);
+          target = { type: 'ssh', ...sshConfig(ssh) };
+          issuerCommand = runtime.command(build);
+        } else if (step.nodeId && step.nodeId !== 'local') {
           const node = this.nodes?.getNode(step.nodeId);
           if (!node || node.isLocal) throw new Error(`Unknown remote node: ${step.nodeId}`);
           const ssh = await this.nodes!.nodeToSshTarget(node);
           if (deploymentKey && (node.id !== step.nodeId || admission.deploymentRecipient !== pipelineNodeDigest(node, ssh)))
             throw Error('Deployment recipient changed since the Pipeline admission');
-          if (admission.activity?.kind === 'build' && admission.buildIssuer !== pipelineNodeDigest(node, ssh))
-            throw Error('Build issuer changed since the Pipeline admission');
           if (qualification) await requireRecoveryQaEndpoint(step, node, ssh, qualification.spec.nodeId, this.nodes!);
           target = { type: 'ssh', ...sshConfig(ssh) };
         }
@@ -622,9 +651,8 @@ export class PipelineService {
         if (qualification) {
           if (!target || Object.keys(params).length) throw Error('Recovery qualification requires the fixed remote QA admission');
           command = { command: qualification.command, args: qualification.args, shell: false, adapter: 'ssh', adapterOptions: target };
-        } else if (admission.activity?.kind === 'build') {
-          if (!target || !deploymentBuildInput(step)) throw Error('Release build requires the admitted native issuer command');
-          command = { command: 'omnitron', args: deploymentBuildArgs(admission.activity), shell: false, adapter: 'ssh', adapterOptions: target };
+        } else if (issuerCommand && target) {
+          command = { ...issuerCommand, adapter: 'ssh', adapterOptions: target };
         } else if (step.kind === 'release') {
           if (!this.projects || !this.assertLifecycle) throw new Error('Release pipeline admission is unavailable on this daemon');
           const operation = await this.projects.resolvePipelineRelease(step.target, {

@@ -8408,6 +8408,12 @@ export class ProjectService extends EventEmitter {
     return observePipelineDeployment(evidence, info);
   }
 
+  /** Use exactly the endpoint already authenticated by Pipeline. Never look up an issuer by host name. */
+  async inspectPipelineIssuer(registrationId: string, daemonPort: number, ssh: SSHTarget) {
+    if (!ssh.expectedHostFingerprint) throw Error('Build issuer requires a pinned SSH endpoint');
+    return this.deployer.inspectInstalledBundle(withNodeCredentials({ host: ssh.host, registrationId, daemonPort }, ssh));
+  }
+
   /** Read-only admission for an operation in an already selected, prepared release.
    * The returned fence repeats admission before each Xec attempt; it cannot install,
    * select a release, run setup, or silently adopt a different owner/registration. */

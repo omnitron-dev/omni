@@ -306,6 +306,12 @@ can write the same graph for `pipeline check`, `pipeline save` and `pipeline run
 
 Open **Projects → the project → Deployments**, then choose the stack. The build's phases appear under **Build** while it runs.
 The issuer and controller must support the journal option. The Pipeline runs the foreground builder once on the reviewed issuer.
+For a native issuer, Pipeline verifies the serving managed Linux installation through Fleet at review and again before dispatch.
+It uses the Node executable and CLI from the serving backend artifact, with that instance's home and service account.
+The SSH login's default CLI and the project and framework revisions being built do not select this executable.
+If the registration, SSH identity, serving artifact, process or owner generation changes, review a new run.
+Runs reviewed before the installation was pinned also require new approval. A workflow with its own loopback
+issuer check uses the separate workflow contract described below.
 The final receipt identifies the exact manifest. The preparation, recovery check and launch can then refer to the same release.
 A standalone foreground build becomes visible when its verified manifest and logs reach the controller.
 

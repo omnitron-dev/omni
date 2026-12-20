@@ -90,6 +90,8 @@ export interface PipelineRunReview {
   /** Derived from sealed release targets, never supplied as an authority claim. */
   projects: string[];
   parameterNames: string[];
+  /** SHA-256 of the serving backend whose installed CLI will run a native issuer build. */
+  issuerArtifact?: string;
 }
 
 export interface PreparePipelineRun {

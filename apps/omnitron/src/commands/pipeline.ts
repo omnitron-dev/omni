@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { log } from '@xec-sh/kit';
 import { readFile } from 'node:fs/promises';
-import type { IOmnitronPipelinesService } from '../shared/dto/services.js';
+import { LONG_REQUEST_TIMEOUT, type IOmnitronPipelinesService } from '../shared/dto/services.js';
 import type { Pipeline, PipelineCatalogPage, PipelineDef, PipelineRun, PipelineSummary } from '../shared/dto/pipelines.js';
 import { emitJson, emitError } from './output.js';
 import { pipelineShellReceipt } from '../../data/operations/pipeline-shell-receipt.js';
@@ -210,8 +210,9 @@ export async function pipelineRunCommand(id: string | PipelineDef, options: { pa
         ...(params !== undefined ? { params } : {}),
       };
       const finish = (service: IOmnitronPipelinesService, prepared: PipelineRun) => {
-        if (typeof id !== 'string' && (prepared.activity?.kind !== 'build' || prepared.id !== runId))
-          throw Error('The controller did not confirm the native issuer and build journal. Update it before starting the run');
+        if ((typeof id !== 'string' || prepared.activity?.kind === 'build') &&
+            (prepared.activity?.kind !== 'build' || prepared.id !== runId || !/^[a-f0-9]{64}$/.test(prepared.review?.issuerArtifact ?? '')))
+          throw Error('The controller did not confirm the native issuer installation and build journal. Update it before starting the run');
         return options.prepare ? prepared : service.startRun({ runId, expectedDigest: prepared.review!.digest, params });
       };
       let prepared: PipelineRun;
@@ -220,10 +221,10 @@ export async function pipelineRunCommand(id: string | PipelineDef, options: { pa
       } catch (error) {
         if (!await unacknowledged(error)) throw error;
         // The server matches the original actor, revision and private parameters before returning its receipt.
-        return withPipelines(async reconnected => finish(reconnected, await reconnected.prepareRun(request)));
+        return withPipelines(async reconnected => finish(reconnected, await reconnected.prepareRun(request)), LONG_REQUEST_TIMEOUT);
       }
       return finish(svc, prepared);
-    });
+    }, LONG_REQUEST_TIMEOUT);
     if (['failed', 'interrupted', 'cancelled'].includes(run.status)) process.exitCode = 1;
     if (!emitJson(run)) log.success(`Pipeline run ${run.id}: ${run.status}${run.review ? ` · review ${run.review.digest}` : ''}`);
   } catch (err) {
@@ -348,7 +349,7 @@ export async function pipelineCancelCommand(runId: string): Promise<void> {
 export async function pipelineStartCommand(runId: string, options: { expectedDigest: string; paramsFile?: string }, resume = false): Promise<void> {
   try {
     const params = options.paramsFile ? JSON.parse(await readFile(options.paramsFile, 'utf8')) : undefined;
-    const run = await withPipelines(svc => svc[resume ? 'resumeRun' : 'startRun']({ runId, expectedDigest: options.expectedDigest, params }));
+    const run = await withPipelines(svc => svc[resume ? 'resumeRun' : 'startRun']({ runId, expectedDigest: options.expectedDigest, params }), LONG_REQUEST_TIMEOUT);
     if (!emitJson(run)) log.info(`Run ${run.id}: ${run.status}`);
     if (['failed', 'interrupted', 'cancelled'].includes(run.status)) process.exitCode = 1;
   } catch (error) {

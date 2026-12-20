@@ -93,10 +93,13 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
     service.getPipeline.mockResolvedValue(graph);
     service.createPipeline.mockRejectedValueOnce(Object.assign(Error('reply lost'), { code: 'ECONNRESET' }));
     const prepared = { id: runId, status: 'awaiting-review', review: { digest: 'd'.repeat(64) } };
-    service.prepareRun.mockResolvedValueOnce({ ...prepared, activity: { kind: 'build', ...scope } }).mockResolvedValueOnce(prepared);
+    const native = { ...prepared, activity: { kind: 'build', ...scope } };
+    service.prepareRun.mockResolvedValueOnce({ ...native, review: { ...native.review, issuerArtifact: '9'.repeat(64) } })
+      .mockResolvedValueOnce(native).mockResolvedValueOnce(prepared);
     service.startRun.mockResolvedValue({ ...prepared, status: 'running' });
     expect(JSON.parse((await capture(() => pipelineRunCommand(definition, { runId }))).out).data.id).toBe(runId);
     expect(service.startRun).toHaveBeenCalledWith({ runId, expectedDigest: prepared.review.digest, params: undefined });
+    expect((await capture(() => pipelineRunCommand(definition, { runId }))).err).toContain('native issuer installation');
     expect((await capture(() => pipelineRunCommand(definition, { runId }))).err).toContain('did not confirm the native issuer');
     expect(service.createPipeline).toHaveBeenCalledTimes(1);
     expect(service.startRun).toHaveBeenCalledTimes(1);

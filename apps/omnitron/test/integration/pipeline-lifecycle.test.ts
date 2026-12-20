@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { largePipelineCatalog } from '../fixtures/pipeline-database.js';
+import { managedIssuerBundle } from '../fixtures/managed-issuer.js';
 import { testExecution } from '../fixtures/execution.js';
 import { TEST_POSTGRES_URL } from '@omnitron-dev/testing/env';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -126,6 +127,7 @@ describe.skipIf(!postgres.ok)('durable Xec automation lifecycle', () => {
     const endpoint = { host: 'build.invalid', port: 22, username: 'builder', expectedHostFingerprint: 'SHA256:' + 'A'.repeat(43) };
     service.configure({ getNode: () => ({ id: 'build-node', host: endpoint.host, sshPort: 22, sshUser: 'builder', createdAt: '2026-01-01' }) as never,
       nodeToSshTarget: async () => endpoint }, undefined, { assertLifecycle() {}, projects: { projectConfigurations: () => [],
+      inspectPipelineIssuer: async () => managedIssuerBundle(),
       resolvePipelineRelease: async () => { throw Error('No recipient execution during inspection'); } } });
     const scope = { project: 'trial', stack: 'edge' };
     const build = deploymentBuildDefinition({ ...scope, projectCommit: 'a'.repeat(40), omniCommit: 'b'.repeat(40), nodeId: 'build-node' });

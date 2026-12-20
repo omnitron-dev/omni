@@ -17,6 +17,7 @@ export interface PipelineAdmission {
   definition?: string;
   activity?: DeploymentPipelineActivity;
   buildIssuer?: string;
+  buildRuntime?: string;
   deploymentRecipient?: string;
   resumedFrom?: string;
 }
@@ -72,11 +73,13 @@ export function readAdmission(stored: unknown): PipelineAdmission | undefined {
   return { protocol: 1, ...(typeof data['approvedBy'] === 'string' ? { approvedBy: data['approvedBy'] } : {}),
     ...(activity && { activity }),
     ...(hex(data['buildIssuer']) && { buildIssuer: data['buildIssuer'] }),
+    ...(hex(data['buildRuntime']) && { buildRuntime: data['buildRuntime'] }),
     ...(hex(data['deploymentRecipient']) && { deploymentRecipient: data['deploymentRecipient'] }),
     ...(typeof data['definition'] === 'string' ? { definition: data['definition'] } : {}),
     ...(typeof data['resumedFrom'] === 'string' ? { resumedFrom: data['resumedFrom'] } : {}),
     parameterKey: data['parameterKey'], parameterCommitment: data['parameterCommitment'],
     review: { protocol: 1, digest: data['review']['digest'], definitionRevision: data['review']['definitionRevision'],
+      ...(hex(data['review']['issuerArtifact']) && { issuerArtifact: data['review']['issuerArtifact'] }),
       projects: data['review']['projects'], parameterNames: data['review']['parameterNames'] } };
 }
 

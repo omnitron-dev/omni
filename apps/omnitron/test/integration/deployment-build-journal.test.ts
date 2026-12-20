@@ -4,8 +4,9 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { SSHClient } from '@xec-sh/ssh';
 import type { ExecutionService, SSHTarget } from '../../src/execution/execution.service.js';
 import { PipelineService } from '../../src/services/pipeline.service.js';
-import { bindBuildIssuer, deploymentBuildDefinition } from '../../src/services/deployment-build-pipeline.js';
+import { bindBuildIssuer, deploymentBuildArgs, deploymentBuildDefinition } from '../../src/services/deployment-build-pipeline.js';
 import { checkPipelineDefinition } from '../../src/services/pipeline-definition.js';
+import { managedIssuerBundle } from '../fixtures/managed-issuer.js';
 import { createPipelineTestDatabase } from '../fixtures/pipeline-database.js';
 import { preparationFromRun } from '../../src/shared/release-reading.js';
 
@@ -19,11 +20,13 @@ it.each([false, true])('reads a durable issuer build and joins only its own rece
   const execute = vi.fn(async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: output }), stderr: 'verified build phase\n', duration: 1 }));
   const executor = { execute } as unknown as ExecutionService;
   const nodes = { getNode: () => ({ id: 'issuer', host: 'issuer.invalid', sshUser: 'builder', sshPort: 22, isLocal: false, createdAt: '2026-01-01' }) as never,
-    nodeToSshTarget: async (): Promise<SSHTarget> => ({ host: 'issuer.invalid', username: 'builder', port: 22, expectedHostFingerprint: pin }) };
+    nodeToSshTarget: async (): Promise<SSHTarget> => ({ host: 'issuer.invalid', username: 'builder', port: 22, expectedHostFingerprint: pin,
+      password: 'fixture-private-credential' }) };
+  const inspectPipelineIssuer = vi.fn(async () => managedIssuerBundle());
   let pin = 'SHA256:' + 'A'.repeat(43);
   function open() {
     const service = new PipelineService(db, createNullLogger(), executor);
-    service.configure(nodes, undefined, { assertLifecycle() {}, projects: { projectConfigurations: () => [],
+    service.configure(nodes, undefined, { assertLifecycle() {}, projects: { inspectPipelineIssuer, projectConfigurations: () => [],
       resolvePipelineRelease: async () => { throw Error('No application execution'); } } });
     return service;
   }
@@ -33,13 +36,20 @@ it.each([false, true])('reads a durable issuer build and joins only its own rece
     const graph = await service.createPipeline(def);
     const prepare = () => service.prepareRun({ id: graph.id, expectedRevision: graph.revision, runId: randomUUID() }, 'admin');
     const prepared = await prepare();
+    expect(prepared.review?.issuerArtifact).toBe('1'.repeat(64));
+    expect(inspectPipelineIssuer).toHaveBeenCalledWith(source.nodeId, 9700, expect.objectContaining({ expectedHostFingerprint: pin }));
+    const row = await db.selectFrom('pipeline_runs').select('admission').where('id', '=', prepared.id).executeTakeFirstOrThrow();
+    expect(JSON.stringify(row.admission)).not.toContain('fixture-private-credential');
     expect((await service.listWorkspace({ project: source.project, stack: source.stack, activityOnly: true })).runs)
       .toMatchObject([{ id: prepared.id, status: 'awaiting-review', activity: { kind: 'build', ...source } }]);
     expect((await service.listWorkspace({ project: 'other', stack: source.stack, activityOnly: true })).runs).toHaveLength(0);
     expect((await service.listWorkspace({ project: source.project, stack: 'other', activityOnly: true })).runs).toHaveLength(0);
     await service.startRun({ runId: prepared.id, expectedDigest: prepared.review!.digest }, 'admin');
     await vi.waitFor(async () => expect((await service.getRunStatus(prepared.id))?.status).toBe('success'));
-    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ command: 'omnitron', shell: false, adapter: 'ssh' }));
+    const backend = '/home/builder/.omnitron/runtime/releases/' + '1'.repeat(64);
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ command: backend + '/node', shell: false, adapter: 'ssh',
+      args: [backend + '/packages/0/dist/cli/omnitron.js', ...deploymentBuildArgs(source)],
+      env: expect.objectContaining({ OMNITRON_HOME: '/home/builder/.omnitron' }) }));
     const observer = open();
     if (capture) {
       const reopened = await observer.getRunStatus(prepared.id);
@@ -59,9 +69,23 @@ it.each([false, true])('reads a durable issuer build and joins only its own rece
     await service.startRun({ runId: changedSource.id, expectedDigest: changedSource.review!.digest }, 'admin');
     await vi.waitFor(async () => expect((await service.getRunStatus(changedSource.id))?.status).toBe('failed'));
     expect((await service.getRunStatus(changedSource.id))?.activity).not.toHaveProperty('releaseId');
+    const changedRuntime = await prepare();
+    inspectPipelineIssuer.mockResolvedValueOnce(managedIssuerBundle('4'.repeat(64)));
+    await expect(service.startRun({ runId: changedRuntime.id, expectedDigest: changedRuntime.review!.digest }, 'admin')).rejects.toThrow('issuer changed');
+    const oldReview = await prepare();
+    const old = await db.selectFrom('pipeline_runs').select('admission').where('id', '=', oldReview.id).executeTakeFirstOrThrow();
+    const record = JSON.parse(String(old.admission));
+    expect(record.buildRuntime).toMatch(/^[0-9a-f]{64}$/);
+    delete record.buildRuntime;
+    await db.updateTable('pipeline_runs').set({ admission: JSON.stringify(record) }).where('id', '=', oldReview.id).execute();
+    inspectPipelineIssuer.mockClear();
+    await expect(service.startRun({ runId: oldReview.id, expectedDigest: oldReview.review!.digest }, 'admin')).rejects.toThrow('issuer changed');
+    expect(inspectPipelineIssuer).not.toHaveBeenCalled();
     const changedIssuer = await prepare();
+    inspectPipelineIssuer.mockClear();
     pin = 'SHA256:' + 'B'.repeat(43);
     await expect(service.startRun({ runId: changedIssuer.id, expectedDigest: changedIssuer.review!.digest }, 'admin')).rejects.toThrow('issuer changed');
+    expect(inspectPipelineIssuer).not.toHaveBeenCalled();
     expect(execute).toHaveBeenCalledTimes(2);
     expect((await service.listWorkspace({ project: source.project, stack: source.stack, activityOnly: true, limit: 1,
       activityRunId: prepared.id })).runs.map(row => row.id)).toEqual([prepared.id]);

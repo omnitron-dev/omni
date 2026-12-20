@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { LumenConfig } from '../config/schema.js';
+import { hydrateStyles } from './hydrate-styles.js';
 
 /** Context providers and their consumers must share the project's installed instance. */
 export function consumerContextPackages(rootDir: string): string[] {
@@ -31,11 +32,30 @@ export async function buildClientAssets(
   const scripts: string[] = [];
   const styles: string[] = [];
   const { build } = await import('vite');
+  const entry = config.clientEntry
+    ? resolve(rootDir, config.clientEntry)
+    : fileURLToPath(new URL(`./default-client${extname(import.meta.url)}`, import.meta.url));
+  const bootstrap = 'virtual:lumen-client';
+  const stylesModule = 'virtual:lumen-emotion';
   const result = await build({
     configFile: false,
     root: rootDir,
     publicDir: config.publicDir ? resolve(rootDir, config.publicDir) : false,
     base: config.baseUrl,
+    plugins: config.externalSsrStyles ? [{
+      name: 'lumen:emotion-ssr',
+      resolveId(id) {
+        if (id === bootstrap || id === stylesModule) return '\0' + id;
+        return undefined;
+      },
+      load(id) {
+        if (id === '\0' + bootstrap) {
+          return `import "${stylesModule}"; import ${JSON.stringify(entry)};`;
+        }
+        if (id === '\0' + stylesModule) return hydrateStyles;
+        return undefined;
+      },
+    }] : [],
     // A custom client owns shared provider contexts, including those consumed
     // by linked SDK packages. Optional providers remain optional for the site.
     resolve: config.clientEntry ? { dedupe: consumerContextPackages(rootDir) } : undefined,
@@ -50,9 +70,7 @@ export async function buildClientAssets(
         onwarn(warning, warn) {
           if (warning.code !== 'MODULE_LEVEL_DIRECTIVE') warn(warning);
         },
-        input: config.clientEntry
-          ? resolve(rootDir, config.clientEntry)
-          : fileURLToPath(new URL(`./default-client${extname(import.meta.url)}`, import.meta.url)),
+        input: config.externalSsrStyles ? bootstrap : entry,
         output: {
           entryFileNames: 'assets/client.[hash].js',
           chunkFileNames: 'assets/[name].[hash].js',

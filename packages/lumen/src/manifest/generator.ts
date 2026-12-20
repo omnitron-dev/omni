@@ -22,10 +22,20 @@ export function generateAssetManifest(
       prev[key] = val;
     }
   }
-  return {
-    ...prev,
-    ...currentAssets,
-  };
+  // Page renderers discover shared CSS concurrently. Neither completion
+  // order nor the host's locale should change the published JSON bytes.
+  const assets = { ...prev, ...currentAssets };
+  return Object.fromEntries(Object.keys(assets).sort().map(key => {
+    const entry = assets[key]!;
+    if (typeof entry === 'string') return [key, entry];
+    const { path, hash, sizeBytes, sri } = entry;
+    return [key, {
+      path,
+      ...(hash === undefined ? {} : { hash }),
+      ...(sizeBytes === undefined ? {} : { sizeBytes }),
+      ...(sri === undefined ? {} : { sri }),
+    }];
+  }));
 }
 
 export function carryPreviousBuildForward(

@@ -228,6 +228,16 @@ describe('@omnitron-dev/lumen', () => {
   });
 
   describe('Asset Manifest', () => {
+    it('serializes a generation identically across discovery and field orders', () => {
+      const left = { path: 'assets/é.css', sizeBytes: 14, hash: 'a', sri: 'b' };
+      const right = { hash: 'a', sri: 'b', path: left.path, sizeBytes: 14 };
+      const a = generateAssetManifest({ 'é.css': left, 'z.js': 'z.js' });
+      const b = generateAssetManifest({ 'z.js': 'z.js', 'é.css': right });
+      expect(Object.keys(a)).toEqual(['z.js', 'é.css']);
+      expect(a['é.css']).toEqual(left);
+      expect(JSON.stringify(a, null, 2)).toEqual(JSON.stringify(b, null, 2));
+    });
+
     it('generates asset manifests and carries previous builds forward', () => {
       const current = { 'app.js': 'assets/app.new.js', 'styles.css': 'assets/styles.hash.css' };
       const manifest = generateAssetManifest(current);

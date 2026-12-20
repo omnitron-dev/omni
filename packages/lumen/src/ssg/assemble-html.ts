@@ -12,6 +12,7 @@ export function escapeHtml(str: string): string {
 
 export interface HtmlPageOptions {
   title: string;
+  ogType?: 'website' | 'article';
   description?: string;
   lang?: string;
   theme?: 'light' | 'dark' | string;
@@ -22,6 +23,23 @@ export interface HtmlPageOptions {
   shellWrapped?: boolean;
   emotionCache?: EmotionCache;
   writeStyle?: ExternalStyleWriter;
+}
+
+function withOpenGraphType(head: string, type: 'website' | 'article'): string {
+  // Keep the first explicit declaration, including metadata hoisted by React.
+  // Ignore comments, raw text and quoted attributes that contain markup examples.
+  let declared = false;
+  if (/og:type/i.test(head)) {
+    const tags = /<!--[\s\S]*?-->|<(script|style|title|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>|<meta\s(?:[^"'>]|"[^"]*"|'[^']*')*>/gi;
+    const property = /^<meta(?:[^"'>]|"[^"]*"|'[^']*')*?\sproperty\s*=\s*(?:"og:type"|'og:type'|og:type(?=[\s/>]))/i;
+    head = head.replace(tags, tag => {
+      if (!property.test(tag)) return tag;
+      if (declared) return '';
+      declared = true;
+      return tag;
+    });
+  }
+  return declared ? head : `\n    <meta property="og:type" content="${escapeHtml(type)}" />${head}`;
 }
 
 export function buildHtmlPage(options: HtmlPageOptions): string {
@@ -47,8 +65,7 @@ export function buildHtmlPage(options: HtmlPageOptions): string {
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${escapedTitle}</title>${metaDesc}
-    <meta property="og:title" content="${escapedTitle}" />${ogDesc}
-    <meta property="og:type" content="article" />${extraHeadTags}
+    <meta property="og:title" content="${escapedTitle}" />${ogDesc}${withOpenGraphType(extraHeadTags, options.ogType ?? 'article')}
   </head>
   <body data-theme="${escapeHtml(theme)}">
     ${bodyContent}${bodyScriptTags}

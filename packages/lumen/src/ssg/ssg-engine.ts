@@ -4,6 +4,7 @@ import { createPrismSsrThemeScope } from '@omnitron-dev/prism/core';
 import { pLimit } from '@omnitron-dev/common';
 import { resolveExampleSources } from '../corpus/examples.js';
 import { buildClientAssets } from './client-build.js';
+import { hydrateStyles } from './hydrate-styles.js';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
@@ -156,6 +157,15 @@ export async function buildStaticSite(
       }
     };
     walk(root);
+  }
+
+  // An already built entry cannot take an extra dependency. A preceding
+  // module runs before the consumer's imports without rewriting its bytes.
+  if (config.externalSsrStyles && options?.clientAssets && client.scripts?.length) {
+    const path = `assets/lumen-emotion.${computeContentHash(hydrateStyles, 20)}.js`;
+    if (assets.has(path) && assets.get(path) !== hydrateStyles) throw new Error(`Conflicting style client: ${path}`);
+    assets.set(path, hydrateStyles);
+    client.scripts = [path, ...client.scripts];
   }
 
   // The same resolved links are used by HTML and Markdown mirrors. Source-relative

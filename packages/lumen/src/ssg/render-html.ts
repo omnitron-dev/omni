@@ -141,8 +141,15 @@ export async function renderDocumentHtml(ast: LumenDocumentAst, options?: Render
   const head = documentHtml.slice(start + '<head>'.length, boundary);
   const renderedShellHtml = documentHtml.slice(boundary + separator.length, end);
 
+  // A standalone document may use the shell's default path without being a homepage.
+  const path = options?.currentPath;
+  const home = effectiveAst.frontmatter?.['layout'] === 'home'
+    || path === '/' || path === `/${locale}` || path === `/${locale}/`;
+  const ogType = effectiveAst.frontmatter?.['ogType'];
+
   return buildHtmlPage({
     title: String(effectiveAst.frontmatter?.title ?? 'Documentation'),
+    ogType: ogType === 'website' || ogType === 'article' ? ogType : home ? 'website' : 'article',
     description: effectiveAst.frontmatter?.description ? String(effectiveAst.frontmatter.description) : undefined,
     lang: locale,
     theme,

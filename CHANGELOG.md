@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Lumen keeps external SSR styles active as Emotion moves them. The client reuses loaded rules before hydrating a page, including on hosts that disable CSS caching.
+- Lumen identifies home pages as websites in Open Graph cards, respects explicit page types and emits a single type declaration.
+- Equal asset inventories produce byte-identical JSON manifests regardless of render completion order.
+
 ## [0.4.29] - 2026-12-20
 
 ### Added

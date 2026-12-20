@@ -41,7 +41,8 @@ function canExternalize(chunk: StyleChunk): boolean {
 /**
  * Adjacent classes in the same cache can share a sheet. Global instances
  * must remain independent so Emotion can replace or unmount each one.
- * An import stays in its original style element across cache hydration.
+ * Only these generated, same-origin imports may be materialized before
+ * Emotion moves the nodes. Other style elements belong to the application.
  */
 function writeCriticalStyles(chunks: StyleChunk[], write: ExternalStyleWriter): string {
   const preloads = new Set<string>();
@@ -67,7 +68,7 @@ function writeCriticalStyles(chunks: StyleChunk[], write: ExternalStyleWriter): 
     if (!/^\/(?!\/)[^\s"'<>\\]+$/.test(href)) throw new Error('Invalid external style URL');
     const ids = group.flatMap(part => part.ids).join(' ');
     preloads.add('<link rel="preload" as="style" href="' + href.replaceAll('&', '&amp;') + '" />');
-    tags.push('<style data-emotion="' + chunk.key + ' ' + ids + '">@import url("' + href + '");</style>');
+    tags.push('<style data-lumen-ssr data-emotion="' + chunk.key + ' ' + ids + '">@import url("' + href + '");</style>');
   }
   return [...preloads, ...tags].join('');
 }

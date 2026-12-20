@@ -130,6 +130,7 @@ it('shares adjacent classes without moving Global, scoped or relative styles', (
   });
   expect([...emitted.keys()]).toEqual([sheet, sheet + '\n' + other]);
   expect(result.styleTag.match(/rel="preload"/g)).toHaveLength(2);
+  expect(result.styleTag.match(/<style data-lumen-ssr data-emotion=/g)).toHaveLength(3);
   expect(result.styleTag.match(/@import url\("[^"]+"\);/g)).toEqual([
     '@import url("/static/0.css");', '@import url("/static/1.css");', '@import url("/static/0.css");',
   ]);

@@ -561,7 +561,7 @@ export function containerObservation(info: NativeContainerObservation, name: str
 }
 
 /** Native inspection by name or immutable ID. Only a precise Docker absence reply establishes absence. */
-async function inspectDockerContainer(ref: string, mounts: boolean, id?: string, timeout?: number) {
+async function inspectDockerContainer(ref: string, mounts: boolean, id?: string, timeout?: number, strictAbsence = false) {
   try {
     const result = await executeDocker(['container', 'inspect', '--format', creationInspectFormat(mounts), '--', ref], {
       ...(timeout !== undefined && { timeout }), redactOutput: false,
@@ -574,6 +574,10 @@ async function inspectDockerContainer(ref: string, mounts: boolean, id?: string,
     return { ...raw, Id: raw.Id };
   } catch (error) {
     const stderr = (error as { stderr?: string })?.stderr;
+    if (strictAbsence) {
+      const stdout = (error as { stdout?: unknown })?.stdout;
+      if (stdout !== undefined && (typeof stdout !== 'string' || !['', '[]'].includes(stdout.trim()))) throw error;
+    }
     if (definiteDockerFailure(error) && /^(?:Error(?: response from daemon)?:\s*)?no such (?:object|container):\s*(.+)$/i.exec(stderr!.trim())?.[1] === ref)
       return null;
     throw error;
@@ -585,6 +589,20 @@ export async function reviewedContainerState(ref: string, timeout?: number) {
   const raw = await inspectDockerContainer(ref, true, byId ? ref : undefined, timeout);
   if (raw && !byId && raw.Name !== '/' + ref) throw Error('Docker did not confirm the reviewed container name');
   return raw ? containerObservation(raw, ref, true) : null;
+}
+
+/** Read only. Neither the managed inventory nor running containers alone can
+ * exclude a renamed, stopped creation. Keep its nonce fenced for later sweeps. */
+export async function retiredContainerCreationAbsent(incumbentId: string, stagedName: string, creation: string): Promise<boolean> {
+  if (!/^[a-f0-9]{64}$/.test(incumbentId) || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(stagedName) ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(creation)) return false;
+  const absent = async () => !(await inspectDockerContainer(incumbentId, false, incumbentId, 5000, true)) &&
+    !(await inspectDockerContainer(stagedName, false, undefined, 5000, true));
+  if (!await absent()) return false;
+  const result = await executeDocker(['container', 'ls', '--all', '--no-trunc', '--filter',
+    'label=omnitron.creation=' + creation, '--format', '{{.ID}}'], { timeout: 5000 });
+  if (!result.ok || result.exitCode !== 0 || result.signal || result.aborted || result.stderr !== '' || result.stdout !== '') return false;
+  return absent();
 }
 
 /** The caller records intent before this single request and reconciles its immutable ID after any unknown reply. */

@@ -865,6 +865,13 @@ has yet to report the outcome, repeat the discard command once the original
 container becomes visible. Cleanup verifies the stopped instance and its
 creation identity. It cannot remove the serving Console.
 
+Legacy pre-admission cancellations remain revoked and eligible for cleanup.
+An archived request without issuance evidence can coexist with a different
+release only after the old publication is gone. Omnitron checks the previous
+container ID, the recorded name and the creation label. Missing or conflicting
+observations block the reservation. A late container remains tied to its
+original cleanup record and can never satisfy the new review.
+
 For a qualified development batch, `pnpm exec xec update local-auto` performs
 the same preparation, review, activation and final receipt check in one run.
 Set `OMNITRON_DEV_CACHE` to a private mounted build directory first. Use

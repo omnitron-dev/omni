@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { withInstancePolicy } from '../config/saved.js';
 import { readPrivateRecord, writePrivateRecord } from './execution-journal.js';
-import { RUNTIME_UPDATE_TERMINAL_PHASES } from '../shared/dto/runtime-update.js';
+import { reviewedRuntimeConsole, RUNTIME_UPDATE_TERMINAL_PHASES } from '../shared/dto/runtime-update.js';
 import { RuntimeObservationUnconfirmed } from './runtime-observation.js';
 import { ConsoleReservation, type ConsoleReservationHost, type ConsoleReservationResult } from './console-reservation.js';
 export type { ConsoleReservationResult } from './console-reservation.js';
@@ -64,6 +64,7 @@ function assertGuardianReference(plan: RuntimeUpdatePlan, reference: NonNullable
 
 export interface RuntimeUpdateActions {
   readonly consoleReservation?: ConsoleReservationHost;
+  retiredConsoleAbsent?(prior: RuntimeUpdatePlan, creation: string): Promise<boolean>;
   prepare(reviewed?: RuntimeUpdatePlan): Promise<RuntimeUpdatePlan>;
   /** Allocate the selected Console before admission or retirement of the serving processes. */
   prepareConsole(plan: RuntimeUpdatePlan, direction: 'target' | 'previous',
@@ -217,6 +218,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
         throw Error('Runtime admission release is unconfirmed; inspect and recover this plan: ' + recoveryError, { cause });
       }
     };
+    const retired = new Map<string, RuntimeUpdatePlan>();
     // Sweep only verified pre-admission tombstones. Never try create or start
     // here. A delayed stopped container remains bound to the original nonce.
     const finishCleanup = async (prior: RuntimeUpdateReceipt) => {
@@ -227,7 +229,16 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       const pending = await actions.releaseAdmission(prior.plan, prior.digest, false, { creation: cleanup.creation });
       if (pending) {
         if (pending !== cleanup.creation) throw Error('Deferred Console cleanup identity changed');
-        if (operation === 'reserve') throw Error('A previous Console creation still awaits cleanup');
+        if (operation === 'reserve') {
+          // A withdrawn archive can still produce a late stopped container.
+          // Keep its cleanup live. Only pre-issuance-format archives from a
+          // different publication can be isolated from the reviewed request.
+          if (!record || prior.digest === record.digest || prior.phase !== 'aborted' ||
+              !preAdmissionOnly(prior) || prior.consoleAllocation?.target?.creation !== undefined ||
+              prior.plan.consoleReservation !== undefined || retired.has(pending))
+            throw Error('A previous Console creation still awaits cleanup');
+          retired.set(pending, prior.plan);
+        }
         return;
       }
       const consoleCleanup = { ...cleanup, completedAt: new Date().toISOString() };
@@ -324,7 +335,18 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     if (operation === 'reserve' || operation === 'discard') {
       if (!actions.consoleReservation) throw Error('This host cannot reserve a stopped Console');
       if (operation === 'discard') return reservations.discard(actions.consoleReservation, pending);
-      return reservations.reserve(actions.consoleReservation, await actions.prepare(), pending);
+      const plan = await actions.prepare();
+      for (const [creation, prior] of retired) {
+        const previous = reviewedRuntimeConsole(prior, 'previous');
+        const incumbent = reviewedRuntimeConsole(plan, 'previous');
+        if (!previous || !incumbent || !plan.consolePublication ||
+            prior.instance !== plan.instance || prior.consolePublication?.containerId === plan.consolePublication.containerId ||
+            [plan.target, incumbent].some(current => [prior.target, previous].some(old =>
+              current.artifact === old.artifact || current.commit === old.commit)) ||
+            await actions.retiredConsoleAbsent?.(prior, creation) !== true)
+          throw Error('A previous Console creation still awaits cleanup');
+      }
+      return reservations.reserve(actions.consoleReservation, plan, pending, new Set(retired.keys()));
     }
     if (record?.phase === 'accepted' && review === record.digest) {
       await actions.accept(record.plan, 'target', true);

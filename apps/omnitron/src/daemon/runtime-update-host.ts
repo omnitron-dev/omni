@@ -643,6 +643,10 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     await allocation(plan, 'target')?.discard(true);
   };
   return {
+    async retiredConsoleAbsent(prior, creation) {
+      if (prior.instance !== home) throw Error('Archived Console belongs to another instance');
+      return await allocation(prior, 'target')?.retiredCreationAbsent(creation) === true;
+    },
     consoleReservation: {
       async reserve(request, observeOnly) {
         if (request.target.artifact !== reference.artifact || request.target.commit !== reference.commit)

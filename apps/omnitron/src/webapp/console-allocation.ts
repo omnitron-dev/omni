@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { RuntimeObservationConflict, RuntimeObservationUnconfirmed } from '../daemon/runtime-observation.js';
 import { readPrivateRecord, writePrivateRecord } from '../daemon/execution-journal.js';
-import { ContainerAllocationRefused, PreparedContainerNotObserved, containerSpecHash, ensureImage, preparedContainer,
+import { ContainerAllocationRefused, PreparedContainerNotObserved, containerSpecHash, ensureImage, preparedContainer, retiredContainerCreationAbsent,
   reviewedContainerState, requestReviewedContainerRemoval, type PreparedCreateEvent } from '../infrastructure/container-runtime.js';
 import { resolveOmnitronNginx } from '../infrastructure/service-resolver.js';
 import { CONSOLE_INSTANCE_LABEL, assertConsoleOwnership, consoleContainerName, inspectInstalledConsole } from './console-container.js';
@@ -427,6 +427,33 @@ export class ReviewedConsoleAllocation {
         await new Promise(resolve => setTimeout(resolve, 250));
       }
       if (await this.predecessor()) throw Error('The canonical Console changed during retirement');
+    });
+  }
+
+  /** A historical pre-admission cancellation remains fenced indefinitely.
+   * This observation can permit a distinct reserve, never complete cleanup,
+   * recycle the original nonce or authorize an ordinary allocation. */
+  async retiredCreationAbsent(creation: string): Promise<boolean> {
+    return withKernelFileLock(this.file + '.lock', async () => {
+      try {
+        if (this.direction !== 'target' || this.release.artifact !== this.target.artifact ||
+            this.release.commit !== this.target.commit || typeof creation !== 'string') return false;
+        const record = await this.read();
+        if (!record || record.phase !== 'discard-pending' || record.creation !== creation ||
+            record.sourceHash !== this.publication.configuration.sha256) return false;
+        // Positive identification of the old schema. Unknown fields, even a
+        // partial acknowledgment or a later protocol extension, fail closed.
+        const { generateNginxConfig } = await import('./webapp.service.js');
+        const { port } = this.publication;
+        if (!isDeepStrictEqual(record, { protocol: 1, digest: this.digest, direction: this.direction,
+          artifact: this.target.artifact, commit: this.target.commit, specHash: containerSpecHash(this.spec), creation,
+          originalConfig: record.originalConfig, sourceHash: this.publication.configuration.sha256,
+          desiredHash: hash(generateNginxConfig('host.docker.internal', port + 1, port + 2)), phase: 'discard-pending' })) return false;
+        return await retiredContainerCreationAbsent(this.publication.containerId, this.staged.name, creation) &&
+          isDeepStrictEqual(await this.read(), record);
+      } catch {
+        return false;
+      }
     });
   }
 

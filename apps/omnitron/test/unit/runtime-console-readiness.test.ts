@@ -82,6 +82,100 @@ async function reserveFixture() {
   return { plan, actions, directory, reserve, discard, request, prepare, apply, id };
 }
 
+async function retiredFixture(count: number) {
+  const fixture = await reserveFixture();
+  const { directory, actions, plan } = fixture;
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const now = new Date().toISOString();
+  const receipts = new Map<string, { archive: string; contents: string; plan: RuntimeUpdatePlan }>();
+  async function write(planToWrite: RuntimeUpdatePlan, current: boolean, sequence: number, issued = false, nonce?: string) {
+    const digest = runtimeUpdatePlanDigest(planToWrite);
+    const creation = nonce ?? '12345678-1234-4321-8888-' + String(sequence).padStart(12, '0');
+    const archive = path.join(directory, current ? 'current.json' : digest + '.json');
+    const contents = JSON.stringify({ protocol: 1, plan: planToWrite, digest, phase: 'aborted', updatedAt: now,
+      phaseEnteredAt: { draining: now, aborted: now },
+      consoleAllocation: { target: { startedAt: now, ...(issued && { creation }) } },
+      ...(!current && { consoleCleanup: { creation } }) });
+    await fs.writeFile(archive, contents, { mode: 0o600 });
+    if (!current) receipts.set(creation, { archive, contents, plan: planToWrite });
+  }
+  await write({ ...plan, target: { commit: '4'.repeat(40), artifact: '4'.repeat(64) } }, true, 0);
+  const old = structuredClone(plan);
+  old.before.console = '5'.repeat(64);
+  old.before.consoleCommit = '5'.repeat(40);
+  old.consolePublication!.containerId = '6'.repeat(64);
+  old.target = { commit: '7'.repeat(40), artifact: '7'.repeat(64) };
+  for (let i = 1; i <= count; i++) await write({ ...old, before: { ...old.before, revision: i } }, false, i);
+  const observed = vi.fn(async (prior: RuntimeUpdatePlan, nonce: string) => {
+    expect(prior).toEqual(receipts.get(nonce)?.plan);
+    return true;
+  });
+  actions.retiredConsoleAbsent = observed;
+  const visible = new Set<string>();
+  vi.mocked(actions.releaseAdmission).mockImplementation(async (prior, digest, requested, defer) => {
+    expect(requested).toBe(false);
+    expect(digest).toBe(runtimeUpdatePlanDigest(prior));
+    const creation = defer!.creation!;
+    expect(prior).toEqual(receipts.get(creation)?.plan);
+    return visible.has(creation) ? undefined : creation;
+  });
+  return { ...fixture, receipts, write, old, observed, visible };
+}
+
+it.each([1, 2])('retains %i revoked archives and cleans up each late arrival under its own identity', async count => {
+  const { request, prepare, actions, receipts, reserve, observed, visible, id } = await retiredFixture(count);
+  const held = await request('reserve');
+  expect(held.containerId).toBe(id);
+  expect(observed).toHaveBeenCalledTimes(count);
+  const issued = reserve.mock.calls[0]![0];
+  expect(receipts.has(issued.creation)).toBe(false);
+  const first = await prepare();
+  expect(first.plan.consoleReservation).toEqual({ creation: issued.creation, reservation: held.reservation, containerId: id });
+  for (const { archive, contents } of receipts.values()) expect(await fs.readFile(archive, 'utf8')).toBe(contents);
+  for (const [nonce, { archive }] of receipts) {
+    visible.add(nonce);
+    const later = await prepare();
+    expect(later.digest).toBe(first.digest);
+    expect(JSON.parse(await fs.readFile(archive, 'utf8')).consoleCleanup)
+      .toEqual({ creation: nonce, completedAt: expect.any(String) });
+  }
+  expect(reserve).toHaveBeenCalledTimes(1);
+  expect(actions.admit).not.toHaveBeenCalled();
+  expect(actions.stop).not.toHaveBeenCalled();
+});
+
+it('never hands an archived creation identity to the reservation host, even for observation', async () => {
+  const { request, receipts, reserve, old, write } = await retiredFixture(0);
+  await request('reserve');
+  const creation = reserve.mock.calls[0]![0].creation;
+  await write(old, false, 1, false, creation);
+  expect(receipts.has(creation)).toBe(true);
+  await expect(request('reserve')).rejects.toThrow('identity was revoked');
+  expect(reserve).toHaveBeenCalledTimes(1);
+});
+
+it.each(['current', 'issued', 'target', 'commit', 'incumbent', 'publication', 'uncertain', 'conflict', 'missing host', 'forged'] as const)
+  ('blocks an unresolved creation during reservation (%s)', async fault => {
+    const { request, receipts, actions, old, observed, reserve, plan, directory, write } = await retiredFixture(1);
+    const { archive } = [...receipts.values()][0]!;
+    switch (fault) {
+      case 'current': await fs.rename(archive, path.join(directory, 'current.json')); break;
+      case 'issued': await write(old, false, 1, true); break;
+      case 'target': plan.target.artifact = old.target.artifact; break;
+      case 'commit': plan.target.commit = old.target.commit; break;
+      case 'incumbent': plan.before.console = old.before.console; break;
+      case 'publication': plan.consolePublication!.containerId = old.consolePublication!.containerId; break;
+      case 'uncertain': observed.mockRejectedValueOnce(new Error('Docker unavailable')); break;
+      case 'conflict': observed.mockResolvedValueOnce(false); break;
+      case 'missing host': delete actions.retiredConsoleAbsent; break;
+      case 'forged': await fs.rename(archive, path.join(directory, 'f'.repeat(64) + '.json')); break;
+      default: throw Error('Unknown reservation fault');
+    }
+    await expect(request('reserve')).rejects.toThrow(/awaits cleanup|Docker unavailable|Invalid local update receipt/);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(actions.admit).not.toHaveBeenCalled();
+  });
+
 it('reserves without pausing applications, then binds exactly once to a new PID inventory', async () => {
   const { plan, actions, directory, reserve, request, prepare, apply, id } = await reserveFixture();
   const before = await prepare();

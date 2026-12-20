@@ -81,11 +81,13 @@ export class ConsoleReservation {
     return row;
   }
 
-  async reserve(host: ConsoleReservationHost, plan: RuntimeUpdatePlan, saved: Reservation | null): Promise<ConsoleReservationResult> {
+  async reserve(host: ConsoleReservationHost, plan: RuntimeUpdatePlan, saved: Reservation | null,
+    revoked: ReadonlySet<string> = new Set()): Promise<ConsoleReservationResult> {
     const expected = binding(plan);
     if (path.join(expected.instance, 'runtime/local-updates') !== this.directory)
       throw Error('The Console belongs to another local instance');
     const creation = saved?.creation ?? randomUUID();
+    if (revoked.has(creation)) throw Error('The Console creation identity was revoked');
     const reservation = identity(expected, creation);
     if (saved && (saved.phase === 'discarding' || saved.reservation !== reservation))
       throw Error('Resolve the outstanding Console reservation before allocating another');

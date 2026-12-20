@@ -61,6 +61,7 @@ let previous: RuntimeUpdateReference, target: RuntimeUpdateReference, configurat
 const configFile = path.join(home, 'webapp/nginx/nginx.conf');
 const retainedText = '# Legacy Console configuration\n';
 const targetText = () => generateNginxConfig('host.docker.internal', port + 1, port + 2);
+let onCreationList: ((nonce: string) => { stdout?: string; stderr?: string; exitCode?: number }) | undefined;
 let onInspect: (ref: string, timeout?: number) => void, beforeRemove: (id: string) => void, afterRemove: () => void, beforeRename: () => void, beforeCreate: () => Promise<void>, afterCreate: () => void, afterRename: () => void, beforeStart: () => void, afterStart: () => void, afterAdmission: () => void | Promise<void>;
 
 function native(id: string, name: string, status: string, labels: Record<string, string>, mounts: string[], binding: string) {
@@ -86,6 +87,13 @@ async function execute(args: string[], timeout?: number) {
   expect(args[0]).toBe('container');
   const ref = args.at(-1)!;
   switch (args[1]) {
+    case 'ls': {
+      const creation = fields(args, '--filter')[0]!.slice('label=omnitron.creation='.length);
+      expect(args).toEqual(['container', 'ls', '--all', '--no-trunc', '--filter',
+        'label=omnitron.creation=' + creation, '--format', '{{.ID}}']);
+      const matches = [...containers.values()].filter(item => item.Config.Labels['omnitron.creation'] === creation);
+      return { stdout: matches.map(item => item.Id).join('\n'), stderr: '', exitCode: 0, ok: true, ...onCreationList?.(creation) };
+    }
     case 'inspect': {
       const format = fields(args, '--format')[0];
       if (format?.includes('"Mounts":[')) {
@@ -211,6 +219,7 @@ beforeEach(async () => {
   const incumbent = consoleSpecification(home, dist(previous), port, address);
   canonical = incumbent.name;
   containers.clear(); events.length = 0; next = 0;
+  onCreationList = undefined;
   containers.set(originalId, native(originalId, canonical, 'running', { ...incumbent.labels, 'omnitron.spec-hash': containerSpecHash(incumbent) },
     incumbent.volumes.map(volume => volume.source + ':' + volume.target + ':ro'), address + ':' + port + ':80'));
   beforeCreate = async () => {};
@@ -951,4 +960,96 @@ it('after failing before the creation journal, a repeated reservation only obser
   await expect(reservations.discard(host.consoleReservation!, pending)).resolves.toMatchObject({ phase: 'discarded' });
   expect(events).toEqual([]);
   expect(await served()).toBe(previous.commit);
+});
+
+async function legacyCancellation() {
+  const { allocation, digest } = await reservation();
+  const selected = allocation('target');
+  let late: ReturnType<typeof native>, offset = 0;
+  const clock = performance.now.bind(performance);
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => clock() + offset);
+  afterCreate = () => {
+    late = [...containers.values()].find(item => item.State.Status === 'created')!;
+    containers.delete(late.Id);
+    offset += 1_210_000;
+    throw lost();
+  };
+  // A historical allocation without an issue record. Use the actual journal and
+  // deferred cancellation paths, including the original serving publication.
+  try { await expect(selected.prepare(targetText())).rejects.toThrow('unconfirmed'); }
+  finally { now.mockRestore(); afterCreate = () => {}; }
+  const creation = late!.Config.Labels['omnitron.creation']!;
+  expect(await selected.discard(false, {})).toBe(creation);
+  expect(await selected.discard(false, { creation })).toBe(creation);
+  const file = path.join(directory, digest + '-console-target.json');
+  return { selected, creation, late: late!, file, bytes: await fs.readFile(file, 'utf8') };
+}
+
+it('observes a retired creation without granting reuse or marking the tombstone complete', async () => {
+  const { selected, creation, late, file, bytes } = await legacyCancellation();
+  await expect(selected.retiredCreationAbsent(creation)).resolves.toBe(false);
+  inspect(originalId).State.Status = 'exited';
+  await expect(selected.retiredCreationAbsent(creation)).resolves.toBe(false);
+  containers.delete(originalId);
+  const refs: string[] = [];
+  onInspect = ref => refs.push(ref);
+  onCreationList = nonce => { refs.push(nonce); return {}; };
+  await expect(selected.retiredCreationAbsent(creation)).resolves.toBe(true);
+  expect(refs).toEqual([originalId, late.Name.slice(1), creation, originalId, late.Name.slice(1)]);
+  await expect(selected.prepare(targetText())).rejects.toThrow();
+  await expect(selected.retiredCreationAbsent(reserveCreation)).resolves.toBe(false);
+  expect(await fs.readFile(file, 'utf8')).toBe(bytes);
+  expect(events).toHaveLength(1);
+  containers.set(late.Id, late);
+  await expect(selected.retiredCreationAbsent(creation)).resolves.toBe(false);
+  await selected.discard(false, { creation });
+  expect(events.at(-1)).toBe('remove ' + late.Id);
+});
+
+it.each(['name', 'nonce', 'during-list', 'lookup-error', 'contradiction', 'list-error', 'truncated', 'warning'] as const)(
+  'blocks a new reservation on unresolved historical evidence: %s', async fault => {
+    const { selected, creation, late, file, bytes } = await legacyCancellation();
+    containers.delete(originalId);
+    if (fault === 'name') {
+      late.Config.Labels['omnitron.creation'] = reserveCreation;
+      containers.set(late.Id, late);
+    }
+    if (fault === 'nonce') {
+      late.Name = '/elsewhere';
+      late.Config.Labels = { 'omnitron.creation': creation };
+      late.State.Status = 'exited';
+      containers.set(late.Id, late);
+    }
+    if (fault === 'lookup-error') onInspect = () => { throw lost(); };
+    if (fault === 'contradiction') onInspect = ref => {
+      throw Object.assign(refused('No such container: ' + ref), { stdout: JSON.stringify([late]) });
+    };
+    onCreationList = () => {
+      if (fault === 'during-list') containers.set(late.Id, late);
+      if (fault === 'list-error') throw lost();
+      if (fault === 'truncated') return { stdout: 'incomplete' };
+      if (fault === 'warning') return { stderr: 'partial inventory' };
+      return {};
+    };
+    await expect(selected.retiredCreationAbsent(creation)).resolves.toBe(false);
+    expect(await fs.readFile(file, 'utf8')).toBe(bytes);
+    expect(events).toHaveLength(1);
+  });
+
+it('excludes new protocols, partial evidence, issued or observed IDs and drifted legacy bindings', async () => {
+  const { selected, creation, late, file, bytes } = await legacyCancellation();
+  containers.delete(originalId);
+  let checks = 0;
+  onInspect = () => { ++checks; };
+  const other = '2'.repeat(64);
+  for (const change of [{ phase: 'allocating' }, { phase: 'discarded' }, { protocol: 2 }, { id: late.Id },
+    { acknowledgedId: late.Id }, { createIssuedAt: Date.now() }, { firstObservedAt: Date.now() },
+    { reserve: {} }, { claimedFrom: other }, { futureEvidence: null }, { sourceHash: other }, { desiredHash: other },
+    { specHash: other }, { artifact: other }, { commit: '2'.repeat(40) }, { digest: other }, { direction: 'previous' }]) {
+    const record = { ...JSON.parse(bytes), ...change };
+    await journal.writePrivateRecord(file, record);
+    await expect(selected.retiredCreationAbsent(creation)).resolves.toBe(false);
+    expect(await journal.readPrivateRecord(file)).toEqual(record);
+  }
+  expect(checks).toBe(0);
 });

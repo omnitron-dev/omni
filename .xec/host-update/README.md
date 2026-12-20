@@ -108,6 +108,56 @@ They cannot prove that the installed supervisor can select and restore the
 mixed roles. The command never requests a stop, acquires a backup window or
 sets an activation flag.
 
+## Review a new stage over a completed handoff
+
+If Fleet has already moved the backend from A to B while the owner and
+guardian still run A, a new B to C stage needs both Fleet records. Use the
+retained owner receipt A and the successful A to B rollout alongside the
+serving backend receipt B and the planned B to C rollout.
+
+```sh
+pnpm exec xec host-update "$VERSION_C" --node "$NODE" --scope system \
+  --owner-baseline "$RECEIPT_A" --backend-rollout "$COMPLETED_AB" \
+  --baseline "$RECEIPT_B" --runtime "$RUNTIME_C" --rollout "$STAGED_BC" \
+  --managed-registry --dry-run
+```
+
+The first review can discover the affected stacks. Before saving or
+rechecking, supply one `--stack` per stack and one `--stack-review` per
+stack and distinct runtime A, B and C. Collect all previews after staging C
+using the read-only command above. The infrastructure and application
+generations must agree across all three. Schema 3 binds the published
+backend and target, both qualification attempts, all three runtime trees
+and archives, and both Fleet receipts to the same owner, epoch and PIDs.
+The recovery set is A/A/B and the proposed set is C/C/C.
+
+Some locally registered projects have a separate archive acceptance instead
+of per-process release stamps. For each such stack, supply one set of
+`--project-review FILE --project-acceptance FILE --project-archive FILE`,
+in the same order. Only entire stacks with unreported launch origins qualify.
+The review is a schema 1 operator observation with the registered node ID,
+stack, check time, ordered application names, generations and PIDs, exact
+registration path, resolved registration directory, delivery root, definition
+and stack digests, delivery schema 2, revision, artifact, delivery and
+manifest digests. Verify the physical paths and installed hashes on the
+receiver. The resolved registration must remain within the delivery root.
+
+Xec checks the original web acceptance against the receiver, revision,
+artifact and successful origin and edge checks. It reads only the
+`release.json` member from the accepted archive and compares its original
+bytes with the installed digest. The plan includes the hash of the raw
+acceptance. The installed service independently checks the local deployment
+and its process inventory. Individual origins remain unreported.
+
+For a separately dispatched B to C run obtained with `xec update fetch`,
+add `--handoff-intent UUID` from that dispatch. With no local request, Xec
+requires the exact published workflow revision, pinned run and attempt,
+successful systemd restore step and matching receiver input and output
+from its GitHub job. Missing logs, skipped steps, mismatched requests or
+ambiguous evidence stop the review. Xec keeps the job ID and intent and
+does not write a new qualification request or copy raw logs into the plan.
+The completed A to B transition still needs its original request.
+
 ## Scope of the result
 
 The digest covers the canonical JSON plan. `activationAuthorized` is always

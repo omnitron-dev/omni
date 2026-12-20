@@ -25,9 +25,10 @@ function retainedResources(infrastructure) {
 // generation and container IDs used to compute it. Supply them independently
 // from the live role inventory and the runtime's retained-resource preview.
 export async function compareStackReviews(host, pair, reports) {
-  const runtimes = [pair.restore.owner, pair.target.owner];
+  const runtimes = [...new Set([pair.restore.owner, pair.restore.backend, pair.target.owner])];
   if (!host.stacks.length || reports.length !== host.stacks.length * runtimes.length)
-    throw Error('Supply both runtime previews for every running stack');
+    throw Error(pair.stage ? 'Supply three runtime previews for every running stack' :
+      'Supply both runtime previews for every running stack');
   const { tsImport } = await import('tsx/esm/api');
   const { stackStopReview } = await tsImport('../../apps/omnitron/src/project/stack-stop-review.ts', import.meta.url);
   const stacks = new Map(), intents = new Map(), seen = new Set();
@@ -40,7 +41,7 @@ export async function compareStackReviews(host, pair, reports) {
     if (!component(project) || !component(stack) || !host.stacks.includes(key) || !runtimes.includes(target) ||
         seen.has(key + '/' + target) || input?.ok === false || report.keepInfrastructure !== true ||
         !digest(report.digest) || !Array.isArray(targets) || targets.length !== 1 ||
-        typeof checkedAt !== 'string' || !(Date.parse(checkedAt) >= Date.parse(pair.fleet.updatedAt)) ||
+        typeof checkedAt !== 'string' || !(Date.parse(checkedAt) >= Date.parse((pair.stage ?? pair.fleet).updatedAt)) ||
         !Number.isSafeInteger(minutes) || minutes < 1 || minutes > 60 || (windowMinutes ?? minutes) !== minutes)
       throw Error('Missing, outdated or conflicting stack review');
     seen.add(key + '/' + target);
@@ -72,7 +73,8 @@ export async function compareStackReviews(host, pair, reports) {
     if (replay.digest !== report.digest || !isDeepStrictEqual(replay.targets, targets) ||
         stacks.has(key) && stacks.get(key).digest !== report.digest)
       throw Error('Stack review differs from the running generations, definition or retained resources');
-    stacks.set(key, { stack: key, revision, digest: report.digest });
+    stacks.set(key, { stack: key, revision, digest: report.digest,
+      ...(pair.stage && { definitionSha256: item.definitionSha256 }) });
   }
   return { windowMinutes, resources, runtimes: runtimes.map(runtime => ({ runtime, intent: intents.get(runtime) })),
     stacks: host.stacks.map(stack => stacks.get(stack)) };

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -27,7 +28,7 @@ async function native(root, commit, previous, runId) {
   return { commit, previous, dir, runtime: sha256, runId };
 }
 
-async function fixture(t) {
+async function fixture(t, intercept) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'host-update-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const baseline = await native(root, 'a'.repeat(40), 'b'.repeat(40), 20);
@@ -57,6 +58,8 @@ async function fixture(t) {
     backupOperations: [], previous: baseline.runtime, candidate: candidate.runtime }] };
   const samples = [], fleetSamples = [];
   const run = async (_root, tool, args) => {
+    const response = intercept?.(tool, args);
+    if (response !== undefined) return response;
     if (tool === 'omnitron') {
       if (args.join(' ') === '--json fleet rollout status ' + id) return JSON.stringify({ ok: true, data: fleetSamples.shift() ?? stage });
       assert.deepEqual(args, ['--json', 'remote', 'status', target]);
@@ -88,8 +91,184 @@ async function fixture(t) {
       path.join(baseline.dir, 'NATIVE.json'), '--runtime', path.join(candidate.dir, 'runtime'), '--rollout', id, ...args], { from: 'user' });
     return report;
   };
-  return { invoke, status, stage, handoff, baseline, candidate, samples, fleetSamples, receipts: path.join(root, '.release-artifacts/host-update') };
+  return { root, intent, invoke, status, stage, handoff, baseline, candidate, samples, fleetSamples,
+    receipts: path.join(root, '.release-artifacts/host-update') };
 }
+
+async function chainFixture(t, separate = false) {
+  const name = '@omnitron-dev/omnitron', integrity = 'sha512-' + Buffer.alloc(64).toString('base64');
+  const earlier = '1.2.2', backendIntent = randomUUID(), history = [];
+  const f = await fixture(t, (tool, args) => {
+    const [verb, route] = args;
+    if (tool === 'omnitron' && args.join(' ') === '--json fleet rollout status ' + fleet.id)
+      return JSON.stringify({ ok: true, data: history.shift() ?? fleet });
+    if (tool === 'npm' && route === name + '@' + earlier)
+      return JSON.stringify({ name, version: earlier, gitHead: baseline.commit, dist: { integrity } });
+    if (tool !== 'gh') return;
+    if (verb === 'release' && args[2] === 'v' + earlier) return JSON.stringify({ tagName: 'v' + earlier,
+      isDraft: false, isPrerelease: false, publishedAt: '2026-01-01',
+      body: publicationMarker({ commit: baseline.commit, version: earlier, artifacts: [{ name, version: earlier, integrity }] }) });
+    if (route.endsWith(encodeURIComponent('refs/tags/v' + earlier))) return baseline.commit;
+    if (route.includes('head_sha=' + baseline.commit)) return JSON.stringify({ workflow_runs: [ci] });
+    if (route.endsWith('/runs/' + ci.id)) return JSON.stringify(ci);
+    if (route.endsWith('/runs/' + baseline.runId)) return JSON.stringify(handoff);
+    if (route.endsWith('/runs/' + candidate.runId + '/attempts/1/jobs?per_page=100'))
+      return JSON.stringify({ total_count: 1, jobs: [job] });
+    if (route.endsWith('/jobs/' + job.id + '/logs')) {
+      assert.deepEqual(args.slice(2), ['--allow-escape-sequences']);
+      return log.join('\r\n');
+    }
+  });
+  const { root, baseline, candidate, status, stage, intent } = f;
+  const owner = await native(root, baseline.previous, 'd'.repeat(40), 18);
+  const request = (from, to) => path.join(root, ['handoff', to.commit, from.commit, from.runtime, node].join('-') + '.json');
+  await write(request(owner, baseline), { workflowCommit: baseline.commit, intent: backendIntent, runId: baseline.runId,
+    baseline: [owner.runId, owner.previous, owner.runtime].join(':') });
+  if (separate) await fs.unlink(request(baseline, candidate));
+  const ci = { ...f.handoff, id: 19, event: 'push', path: '.github/workflows/ci.yml', head_sha: baseline.commit };
+  const handoff = { ...f.handoff, id: baseline.runId, head_sha: baseline.commit,
+    display_title: 'Handoff ' + owner.commit + ' → ' + baseline.commit + ' · Node ' + node + ' · ' + backendIntent };
+  const job = { id: 44, name: 'systemd', status: 'completed', conclusion: 'success', head_sha: candidate.commit,
+    run_id: candidate.runId, run_attempt: 1, steps: [{ name: 'Verify the exact deployed receiver from its prior qualification',
+      status: 'completed', conclusion: 'success' }] };
+  const log = ['2026-01-02T00:00:00.000Z ##[group]Run pnpm exec xec restore-receiver',
+    '  PREVIOUS_QUALIFICATION: ' + [baseline.runId, baseline.previous, baseline.runtime].join(':'),
+    'Verified receiver ' + baseline.commit + ' ' + baseline.runtime + ' https://github.com/' + policy.repository +
+      '/actions/runs/' + baseline.runId, 'unrelated private log line'];
+  for (const role of [status.roles.owner, status.roles.guardian])
+    Object.assign(role, { version: '1.2.1', commit: owner.commit });
+  const stamp = { commit: owner.commit, dirty: false };
+  Object.assign(status.execution, { ownerVersion: '1.2.1', ownerBuild: stamp });
+  Object.assign(status.execution.supervision, { guardianVersion: '1.2.1', guardianBuild: stamp });
+  Object.assign(stage, { reason: null, createdAt: '2026-01-01T03:00:00Z', updatedAt: '2026-01-01T03:03:00Z' });
+  stage.targets[0].reason = null;
+  const fleet = { ...stage, id: randomUUID(), state: 'succeeded', commit: baseline.commit,
+    createdAt: '2026-01-01T02:00:00Z', updatedAt: '2026-01-01T02:03:00Z',
+    targets: [{ ...stage.targets[0], state: 'succeeded', previous: owner.runtime, candidate: baseline.runtime }] };
+  const args = ['--stack', 'sample/prod', '--owner-baseline', path.join(owner.dir, 'NATIVE.json'),
+    '--backend-rollout', fleet.id, ...(separate ? ['--handoff-intent', intent] : [])];
+  return { ...f, args, owner, fleet, history, job, log, request };
+}
+
+async function projectInputs(root, status, stage, preview) {
+  const sha = data => createHash('sha256').update(data).digest('hex');
+  const revision = '7'.repeat(40);
+  const manifest = Buffer.from(JSON.stringify({ revision, files: { 'app.js': sha('app') } }) + '\n');
+  await fs.writeFile(path.join(root, 'release.json'), manifest);
+  const archive = path.join(root, 'app.tgz');
+  execFileSync('tar', ['-czf', archive, '-C', root, 'release.json']);
+  const artifact = sha(await fs.readFile(archive));
+  const directory = '/srv/app/releases/' + revision + '-' + artifact.slice(0, 12);
+  const registeredDirectory = directory + '/config';
+  const report = { schema: 1, nodeId: status.nodeId, stack: 'sample/prod', path: '/srv/app/current/config',
+    directory, registeredDirectory, deliverySchema: 2, revision, artifact, manifestSha256: sha(manifest),
+    deliverySha256: sha('delivery'), checkedAt: preview.checkedAt, definitionSha256: preview.targets[0].definitionSha256,
+    stackDigest: preview.digest, apps: status.apps.map(({ name, generation, pid }) => ({ name, generation, pid })) };
+  const receipt = { node: status.target, at: stage.createdAt, artifact, website: revision,
+    omnitron: 'b'.repeat(40), operator: 'c'.repeat(40), originHTTPS: 'passed', cloudflareHTTPS: 'passed' };
+  const file = path.join(root, 'project.json'), accepted = path.join(root, 'acceptance.json');
+  await write(file, report);
+  await write(accepted, receipt);
+  return { args: ['--project-review', file, '--project-acceptance', accepted, '--project-archive', archive],
+    file, report, receipt, accepted, archive };
+}
+
+test('three retained releases bind the original pair, serving backend and next stage to one passive plan', async t => {
+  const { args, invoke, fleet, stage, owner, baseline, candidate, history, fleetSamples, status, samples } = await chainFixture(t);
+  await assert.rejects(invoke('system', ...args, '--save'), /three runtime previews/);
+  const { inputs, reports } = await stackInputs(status, owner, [owner.runtime, baseline.runtime, candidate.runtime]);
+  const flags = inputs.flatMap(file => ['--stack-review', file]);
+  await assert.rejects(invoke('system', ...args, ...flags.slice(2)), /three runtime previews/);
+  await write(inputs[1], { ...reports[1], checkedAt: fleet.updatedAt });
+  await assert.rejects(invoke('system', ...args, ...flags), /outdated/);
+  await write(inputs[1], reports[1]);
+  await assert.rejects(invoke('system', ...args, ...flags, '--save'), /whole-stack project/);
+  const project = await projectInputs(owner.dir, status, stage, reports[0]);
+  args.unshift(...project.args);
+  args.unshift(...flags);
+  const { digest, plan } = await invoke('system', ...args, '--save');
+  assert.equal(plan.schema, 3);
+  assert.equal(plan.activationAuthorized, false);
+  assert.equal(plan.pair.selectionVerified, false);
+  assert.equal(plan.pair.recoveryVerified, false);
+  assert.equal(plan.backendPublication.commit, baseline.commit);
+  assert.equal(plan.backendQualification.sourceRun, 19);
+  assert.equal(plan.ownerBaseline.commit, owner.commit);
+  assert.equal(plan.pair.fleet.id, fleet.id);
+  assert.equal(plan.pair.stage.id, stage.id);
+  assert.deepEqual(plan.pair.stackReviews.runtimes.map(r => r.runtime), [owner.runtime, baseline.runtime, candidate.runtime]);
+  assert.equal(plan.pair.projects[0].registeredDirectory, project.report.registeredDirectory);
+  assert.equal(plan.pair.projects[0].definitionSha256, plan.pair.stackReviews.stacks[0].definitionSha256);
+  assert.equal(plan.host.apps[0].origin.state, 'unreported');
+  assert.equal(plan.pair.projects[0].acceptanceSha256,
+    createHash('sha256').update(await fs.readFile(project.accepted)).digest('hex'));
+  assert.deepEqual(plan.pair.restore, { owner: owner.runtime, guardian: owner.runtime, backend: baseline.runtime });
+  assert.deepEqual(plan.pair.target, { owner: candidate.runtime, guardian: candidate.runtime, backend: candidate.runtime });
+  const check = () => invoke('system', ...args, '--check', digest);
+  assert.equal((await check()).mode, 'rechecked');
+  for (const [change, reason] of [
+    [{ nodeId: randomUUID() }, /observation/], [{ apps: [] }, /observation/],
+    [{ checkedAt: stage.createdAt }, /observation/],
+    [{ definitionSha256: '3'.repeat(64) }, /observation/],
+    [{ registeredDirectory: project.report.directory + '-other/config' }, /registration/],
+    [{ manifestSha256: '1'.repeat(64) }, /manifest differs/],
+    [{ deliverySha256: '9'.repeat(64) }, /plan changed/],
+  ]) {
+    await write(project.file, { ...project.report, ...change });
+    await assert.rejects(check(), reason);
+  }
+  await write(project.file, project.report);
+  await write(project.accepted, { ...project.receipt, node: 'linux-2' });
+  await assert.rejects(check(), /acceptance does not identify/);
+  await write(project.accepted, project.receipt);
+  const original = await fs.readFile(project.archive);
+  await fs.appendFile(project.archive, 'changed');
+  await assert.rejects(check(), /archive differs/);
+  await fs.writeFile(project.archive, original);
+  for (const [queue, value] of [[history, fleet], [fleetSamples, stage]]) {
+    queue.push(value, { ...value, updatedAt: value.updatedAt.replace('03:00Z', '04:00Z') });
+    await assert.rejects(check(), /inventory changed/);
+  }
+  const drift = structuredClone(status);
+  drift.execution.epoch++;
+  samples.push(status, drift);
+  await assert.rejects(check(), /inventory changed/);
+  await assert.rejects(invoke('user', ...args), /staged system/);
+  await assert.rejects(invoke('system', ...args, '--after-backend'), /staged system/);
+  await assert.rejects(invoke('system', ...args.slice(0, -2)), /staged system/);
+  await assert.rejects(invoke('system', ...args.slice(0, -1), stage.id), /staged system/);
+  await assert.rejects(invoke('system', ...args, '--handoff-intent', randomUUID()), /intent differs/);
+  await assert.rejects(invoke('system', ...args, '--stack-review', inputs[0]), /three runtime previews/);
+  stage.createdAt = fleet.createdAt;
+  await assert.rejects(check(), /idle stage/);
+  fleet.targets[0].previous = baseline.runtime;
+  await assert.rejects(check(), /hashes differ/);
+});
+
+test('independent dispatch needs the successful restore job, exact input, output and intent, never a synthetic receipt', async t => {
+  const { args, invoke, job, log, baseline, candidate, request } = await chainFixture(t, true);
+  const run = () => invoke('system', ...args);
+  await assert.rejects(invoke('system', ...args.slice(0, -2)), /Missing handoff/);
+  const result = await run();
+  assert.equal(result.plan.qualification.verifiedJob, job.id);
+  assert.equal(JSON.stringify(result).includes('private log line'), false);
+  await assert.rejects(fs.stat(request(baseline, candidate)), { code: 'ENOENT' });
+  await assert.rejects(invoke('system', ...args.slice(0, -1), randomUUID()), /input identity/);
+  job.run_attempt++;
+  await assert.rejects(run(), /unique successful/);
+  job.run_attempt--;
+  job.steps[0].conclusion = 'skipped';
+  await assert.rejects(run(), /unique successful/);
+  job.steps[0].conclusion = 'success';
+  log.push(log[2]);
+  await assert.rejects(run(), /ambiguous/);
+  log.pop();
+  log.push(log[1].replace(baseline.runtime, candidate.runtime));
+  await assert.rejects(run(), /different receiver qualification/);
+  log.pop();
+  log[2] = log[2].replace(baseline.runtime, candidate.runtime);
+  await assert.rejects(run(), /different receiver/);
+});
 
 async function mixedFixture(t) {
   const f = await fixture(t);
@@ -110,10 +289,9 @@ async function mixedFixture(t) {
 }
 
 const mixed = ['--after-backend', '--stack', 'sample/prod', '--stack', 'other/dev'];
-test('replays both runtime previews against all serving generations without authorizing a stop', async t => {
+async function stackInputs(status, baseline, runtimes) {
   const { tsImport } = await import('tsx/esm/api');
   const { stackStopReview } = await tsImport('../../apps/omnitron/src/project/stack-stop-review.ts', import.meta.url);
-  const { invoke, status, baseline, candidate } = await mixedFixture(t);
   const redis = { name: 'sample-cache', id: '3'.repeat(64) };
   const database = '4'.repeat(64);
   const reports = [];
@@ -125,15 +303,21 @@ test('replays both runtime previews against all serving generations without auth
       ...scope, protocol: 1, definition: '5'.repeat(64), applications: true, keepInfrastructure: true, containers,
       execution: { ...scope, revision: 12, phase: 'running', apps: [{ name: app.name, generation: app.generation }] },
     } }], true);
-    for (const target of [baseline.runtime, candidate.runtime]) {
+    for (const target of runtimes) {
       reports.push({ ...review, checkedAt: '2026-01-02T00:00:00.000Z', privateValue: 'omit from plan',
         backupWindow: { minutes: 15, target, infrastructure: { schemaScope: 'node', digest: target,
           database, containers: [redis] } } });
     }
   }
   const inputs = reports.map((_, i) => path.join(baseline.dir, 'stack-preview-' + i + '.json'));
-  const args = inputs.flatMap(file => ['--stack-review', file]);
   for (const [i, file] of inputs.entries()) await write(file, reports[i]);
+  return { inputs, reports, redis, database };
+}
+
+test('replays both runtime previews against all serving generations without authorizing a stop', async t => {
+  const { invoke, status, baseline, candidate } = await mixedFixture(t);
+  const { inputs, reports, redis, database } = await stackInputs(status, baseline, [baseline.runtime, candidate.runtime]);
+  const args = inputs.flatMap(file => ['--stack-review', file]);
   await assert.rejects(invoke('system', ...args), /require --after-backend/);
   await assert.rejects(invoke('system', ...mixed, ...args.slice(2)), /both runtime previews/);
   const saved = await invoke('system', ...mixed, ...args, '--save');

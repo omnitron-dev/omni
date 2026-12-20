@@ -62,6 +62,7 @@ function sameIdentity(reviewed: RuntimeUpdateIdentity, current: RuntimeUpdateIde
   const roles = ['owner', 'ownerCommit', 'guardian', 'backend', 'backendCommit', 'scope', 'revision', 'ownerId',
     'ownerLifetime', 'ownerPid', 'guardianPid', 'backendPid'] as const;
   if (roles.some(field => reviewed[field] !== current[field]) || !isDeepStrictEqual(reviewed.processInventory, current.processInventory) ||
+      !isDeepStrictEqual(reviewed.ownerCompiler, current.ownerCompiler) ||
       !isDeepStrictEqual(reviewed.retiredPids, current.retiredPids)) throw new RuntimeObservationConflict('The system pair or its inventory changed');
 }
 
@@ -148,6 +149,12 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     const config = await readManagedRuntime(home);
     if (!config || config.scope !== 'system') throw Error('Lost system pair supervision');
     assertRetiringOwnerExited(retiring, readProcessLifetime(retiring.ownerPid));
+    if (retiring.ownerCompiler) {
+      const { pid, lifetime } = retiring.ownerCompiler;
+      const compiler = readProcessLifetime(pid);
+      if (compiler.state !== 'dead' && (compiler.state !== 'alive' || compareProcessLifetimes(lifetime, compiler.identity) !== 'different'))
+        throw new RuntimeObservationUnconfirmed('The reviewed loader service has not verifiably exited');
+    }
     if (unclaimed) {
       assertRetiringOwnerExited({ ownerPid: unclaimed.pid, ownerLifetime: unclaimed.lifetime }, readProcessLifetime(unclaimed.pid));
       await assertCleanManagedShutdown(config, unclaimed, [retiring.ownerPid, ...retiring.retiredPids]);

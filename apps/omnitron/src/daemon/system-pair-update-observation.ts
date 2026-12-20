@@ -6,6 +6,7 @@ import { OMNITRON_HOME } from '../config/defaults.js';
 import { readSavedDaemonConfig } from '../config/saved.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../commands/service-units.js';
 import { localStackInventory } from '../project/local-stack-inventory.js';
+import { observePairCompiler } from './system-pair-compiler.js';
 import { stackStopReview } from '../project/stack-stop-review.js';
 import { EXECUTION_INVENTORY } from '../orchestrator/execution-contract.js';
 import { readBuildStamp } from '../shared/build-stamp.js';
@@ -87,11 +88,13 @@ export async function observeSystemPair(home: string, status: RuntimeUpdateStatu
       if (!Array.isArray(snapshot.watchedApps) || snapshot.watchedApps.length) throw Error('Source watches cannot be transferred by this system pair');
       return snapshot;
     }, status, guardianPid, 'verify');
+    const ownerCompiler = await observePairCompiler(home, config.owner.artifact, owner.pid, processes.retiredPids);
     return {
       backend: selected.current, owner: config.owner.artifact, guardian: config.backend.artifact,
       backendCommit: status.build.commit, ownerCommit: execution.ownerBuild.commit,
       scope: config.scope, ownerId: owner.id, ownerPid: owner.pid, ownerLifetime: life.identity, guardianPid,
       backendPid: status.pid, revision: selected.revision, ...processes,
+      ...(ownerCompiler && { ownerCompiler }),
     } satisfies RuntimeUpdateIdentity;
   } finally { await client.close(); }
 }
@@ -175,6 +178,8 @@ export function assertSystemPairStop(stack: RuntimeUpdateStack, definitionSha256
  * applications need at least one distinct worker beyond the known parent PIDs. */
 export function assertSystemPairMembers(current: RuntimeUpdateIdentity, stacks: RuntimeUpdateStack[]) {
   const workers = new Set(current.retiredPids);
+  if (current.ownerCompiler && (workers.has(current.ownerCompiler.pid) || current.ownerPid === current.ownerCompiler.pid))
+    throw new RuntimeObservationConflict('An owner compiler cannot account for a supervised application or service');
   if (!current.processInventory || !sha.test(current.processInventory.digest) || workers.size !== current.retiredPids.length ||
       current.retiredPids.some(pid => !Number.isSafeInteger(pid) || pid < 1) || workers.has(current.ownerPid) ||
       !workers.delete(current.backendPid) || !workers.delete(current.guardianPid))

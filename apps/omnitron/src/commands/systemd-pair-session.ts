@@ -182,7 +182,9 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
             !retiredPids.includes(backendPid) || guardianPid === backendPid)
           throw Error('Incomplete service attestation');
         const inspect = driver.attest;
-        return observeServiceFence([ownerPid, ...retiredPids], () => inspect(request.current)).then(() => true);
+        const pids = [ownerPid, ...retiredPids];
+        if (request.current.ownerCompiler) pids.push(request.current.ownerCompiler.pid);
+        return observeServiceFence(pids, () => inspect(request.current)).then(() => true);
       }
       case 'stop': {
         const rollback = request.current.owner === original.to.owner;

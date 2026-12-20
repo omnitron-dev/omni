@@ -5,6 +5,7 @@ import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { guardianControlGroup, guardianGroupIdentity, checkGuardianStopFence, verifyStoppedServiceGroup } from '../daemon/system-guardian-cgroup.js';
 import type { RuntimeUpdateIdentity } from '../shared/dto/runtime-update.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from './service-units.js';
+import { attestPairCompiler } from './systemd-pair-compiler.js';
 import type { ResidentPairReview } from './service-resident-pair.js';
 import { inspectSystemPair, systemPairHost, type SystemPairRequest } from './systemd-pair.js';
 
@@ -15,7 +16,7 @@ export type NativePairSite = Pick<SystemPairRequest, 'account' | 'home' | 'state
 export type PairHost = typeof systemPairHost;
 type Seen = ReturnType<typeof inspectSystemPair>;
 
-function kernelFence(os: PairHost, current: RuntimeUpdateIdentity, onlyOwner = false) {
+function kernelFence(os: PairHost, current: RuntimeUpdateIdentity, onlyOwner: boolean, home: string) {
   const { ownerPid, ownerLifetime, guardianPid, backendPid, retiredPids } = current;
   const owner = guardianControlGroup(names.owner, ownerPid, os.facts('owner'));
   const group = onlyOwner ? null : guardianControlGroup(names.backend, guardianPid, os.facts('backend'));
@@ -26,8 +27,17 @@ function kernelFence(os: PairHost, current: RuntimeUpdateIdentity, onlyOwner = f
       ![...retiredPids, ownerPid].every(pid => Number.isSafeInteger(pid) && pid > 0) ||
       new Set([...retiredPids, ownerPid]).size !== retiredPids.length + 1)
     throw Error('The system pair owner lifetime or process set changed');
+  const members = [ownerPid, ...workers];
+  const compiler = current.ownerCompiler;
+  if (compiler !== undefined) {
+    if (!compiler || !Number.isSafeInteger(compiler.pid) || compiler.pid < 1 || compiler.pid === ownerPid || retiredPids.includes(compiler.pid))
+      throw Error('The owner compiler must be distinct from all application and supervision processes');
+    attestPairCompiler(home, ownerPid, current.owner, owner, compiler);
+    members.push(compiler.pid);
+  }
+  const identity = guardianGroupIdentity(path.join('/sys/fs/cgroup', owner), members);
   return {
-    owner: { group: owner, identity: guardianGroupIdentity(path.join('/sys/fs/cgroup', owner), [ownerPid, ...workers]) },
+    owner: { group: owner, identity, ...(compiler && { compiler }) },
     backend: group ? checkGuardianStopFence(group, guardianPid, backendPid) : null,
   };
 }
@@ -99,7 +109,7 @@ export function pairDriver(site: NativePairSite, resident: ResidentPairReview, t
     requireExact(seen, direction);
     if (seen.jobs[0]!.pid !== current.ownerPid || seen.jobs[1]!.pid !== current.guardianPid)
       throw Error('Resident process identity changed');
-    return fence(os, current);
+    return fence(os, current, false, site.home);
   };
   return {
     attest,
@@ -123,7 +133,7 @@ export function pairDriver(site: NativePairSite, resident: ResidentPairReview, t
           verifyDead('backend', before);
           const remaining = inspect(direction);
           requireExact(remaining, direction);
-          if (remaining.jobs[0]!.pid !== current.ownerPid || !isDeepStrictEqual(before.owner, fence(os, current, true).owner))
+          if (remaining.jobs[0]!.pid !== current.ownerPid || !isDeepStrictEqual(before.owner, fence(os, current, true, site.home).owner))
             throw Error('The surviving owner changed before shutdown');
         }, () => os.stop(role), () => verifyDead(role, before));
       }

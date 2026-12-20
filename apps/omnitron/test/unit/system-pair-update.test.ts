@@ -16,6 +16,7 @@ import { fixture, sha } from './system-pair-fixture.js';
 
 const live = vi.hoisted(() => ({
   control: vi.fn(), pair: vi.fn(), registry: vi.fn(), verify: vi.fn(), clean: vi.fn(), console: vi.fn(),
+  lifetime: vi.fn<(pid: number) => { state: string; identity?: string }>(() => ({ state: 'dead' })),
 }));
 vi.mock('../../src/daemon/system-pair-update-observation.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/daemon/system-pair-update-observation.js')>(),
@@ -29,7 +30,7 @@ vi.mock('../../src/daemon/managed-runtime.js', () => ({ readManagedRuntime: asyn
 vi.mock('../../src/shared/runtime-artifact.js', () => ({ verifyRuntimeArtifact: live.verify }));
 vi.mock('@omnitron-dev/common/process-identity', async importOriginal => ({
   ...await importOriginal<typeof import('@omnitron-dev/common/process-identity')>(),
-  readProcessLifetime: () => ({ state: 'dead' }),
+  readProcessLifetime: live.lifetime,
 }));
 
 let home: string;
@@ -137,6 +138,51 @@ function system() {
   return { ...state, options, registry, behavior, hold, trace, bindProject, prepare: () => runSystemPairUpdate(options),
     receipt: () => readRuntimeUpdateReceipt(directory), execute };
 }
+
+it.each(['changed', 'missing', 'reused'])('refuses a %s compiler before any service retirement', async fault => {
+  const host = system();
+  const original = { pid: 989, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
+    lifetime: '01234567-0000-0000-0000-000000000001:2244' };
+  host.live.ownerCompiler = original;
+  const review = await host.prepare();
+  expect(review.plan.before.ownerCompiler).toEqual(original);
+  expect(review.plan.before.retiredPids).not.toContain(original.pid);
+  if (fault === 'missing') delete host.live.ownerCompiler;
+  else host.live.ownerCompiler = fault === 'changed' ? { ...original, sha256: sha('7') }
+    : { ...original, lifetime: '01234567-0000-0000-0000-000000000001:2245' };
+  await expect(host.execute('apply', review.digest)).rejects.toThrow(/plan changed/);
+  expect(host.trace).toEqual([]);
+});
+
+it.each(['alive', 'unknown', 'recycled', 'dead'])('checks the retired compiler before starting a replacement (%s)', async state => {
+  const host = system();
+  const original = { pid: 989, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
+    lifetime: '01234567-0000-0000-0000-000000000001:2244' };
+  host.live.ownerCompiler = original;
+  const review = await host.prepare();
+  live.lifetime.mockImplementation((pid: number) => {
+    if (pid !== original.pid || state === 'dead') return { state: 'dead' };
+    if (state === 'unknown') return { state: 'unknown' };
+    return { state: 'alive', identity: state === 'alive' ? original.lifetime : original.lifetime + '1' };
+  });
+  if (state === 'dead' || state === 'recycled') {
+    await expect(host.execute('apply', review.digest)).resolves.toMatchObject({ phase: 'accepted' });
+    expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
+  } else {
+    await expect(host.execute('apply', review.digest)).rejects.toThrow(/loader service/);
+    expect(await host.receipt()).toMatchObject({ phase: 'recovery-required' });
+    expect(host.trace).toEqual(['stop incumbent']);
+  }
+  expect(live.lifetime).toHaveBeenCalledWith(original.pid);
+});
+
+it('does not account for a missing application with the loader PID', async () => {
+  const host = system();
+  host.live.ownerCompiler = { pid: 31, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
+    lifetime: '01234567-0000-0000-0000-000000000001:2244' };
+  await expect(host.prepare()).rejects.toThrow('compiler');
+  expect(host.trace).toEqual([]);
+});
 
 it('captures two enabled stacks, applies once and restores the original mixed pair with the original controller', async () => {
   const host = system();

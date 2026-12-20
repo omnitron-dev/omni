@@ -7,6 +7,22 @@ import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+it('binds one distinct compiler to the reviewed owner boot without extending the application set', () => {
+  const { raw, real } = fixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  const boot = randomUUID();
+  real.before.ownerLifetime = boot + ':120';
+  const valid = { pid: 981, lifetime: boot + ':123', packageIndex: 12, version: '1.2.3', sha256: hash('compiler') };
+  real.before.ownerCompiler = valid;
+  assertPairPlan(binding, real);
+  for (const drift of [{ pid: real.before.ownerPid }, ...real.before.retiredPids.map(pid => ({ pid })),
+    { pid: -1 }, { lifetime: boot + ':119' }, { lifetime: randomUUID() + ':123' }, { packageIndex: 0 },
+    { version: 'arbitrary' }, { sha256: '' }, { unreviewed: true }]) {
+    real.before.ownerCompiler = { ...valid, ...drift };
+    expect(() => assertPairPlan(binding, real)).toThrow('compiler');
+  }
+});
+
 it('binds both qualified Fleets, consumer release, sampled workers and all retained containers', () => {
   const { raw, real } = fixture();
   const binding = parsePairPlan(raw, hash(raw));

@@ -13,6 +13,11 @@ const name = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/);
 const version = z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/);
 const positive = z.int().positive();
 const count = z.int().nonnegative();
+const compiler = z.strictObject({
+  pid: positive, packageIndex: positive, sha256: sha,
+  version: z.string().regex(/^\d{1,9}\.\d{1,9}\.\d{1,9}$/),
+  lifetime: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d{1,20}$/),
+});
 const scope = z.string().refine(value => value.split('/').length === 2 && value.split('/').every(part => name.safeParse(part).success));
 const build = z.strictObject({
   schema: z.literal(1), commit, previous: commit, platform: z.literal('linux'), arch: name,
@@ -196,6 +201,14 @@ export function assertPairPlan(binding: PairPlan, plan: RuntimeUpdatePlan): void
     before.ownerCommit === binding.ownerCommit && before.backendCommit === binding.backendCommit &&
     target.artifact === request.target && target.commit === binding.targetCommit, 'native role, epoch or build mismatch');
   const retiring = new Set(before.retiredPids);
+  if (before.ownerCompiler !== undefined) {
+    const item = compiler.safeParse(before.ownerCompiler);
+    requirePlan(item.success && !retiring.has(item.data.pid) && item.data.pid !== before.ownerPid &&
+      item.data.lifetime.slice(0, 37) === before.ownerLifetime.slice(0, 37) &&
+      /^\d{1,20}$/.test(before.ownerLifetime.slice(37)) &&
+      BigInt(item.data.lifetime.slice(37)) >= BigInt(before.ownerLifetime.slice(37)),
+    'invalid or overlapping owner compiler evidence');
+  }
   requirePlan(retiring.size === before.retiredPids.length && !retiring.has(before.ownerPid) &&
     before.retiredPids.every(pid => positive.safeParse(pid).success) &&
     retiring.size === binding.pids.length + binding.additionalWorkers && binding.pids.every(pid => retiring.has(pid)),

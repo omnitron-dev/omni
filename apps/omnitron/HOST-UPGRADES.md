@@ -766,6 +766,14 @@ install that operator. Qualify the installed command in an isolated systemd
 environment for the actual three artifacts before scheduling an interruption.
 The command is for cold maintenance. It interrupts all included applications.
 
+The owner may keep a single compiler service alive for its TypeScript loader.
+The review identifies it separately from application processes. The service
+account verifies the sealed owner package graph, executable, exact arguments
+and process lifetimes. The administrator verifies the same image from the
+owner's mount namespace, the direct parent, account and service cgroup.
+Any other unclaimed process blocks the transition. The operator checks that
+the original compiler exited with its owner before starting a replacement.
+
 The ordinary cold-start protocol cannot move a frozen installation whose
 launch paths depend on the execution owner's package. Preparation refuses
 such a batch before restart admission, including stacks with imported

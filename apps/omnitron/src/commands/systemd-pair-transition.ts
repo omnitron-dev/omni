@@ -30,7 +30,8 @@ const methods = new Set(['bind', 'validate', 'attest', 'stop', 'stopped', 'cold'
 const modules = new Set(['systemd-pair', 'systemd-pair-session', 'systemd-pair-transition', 'systemd-pair-worker',
   'systemd-pair-driver', 'systemd-pair-plan', 'service-resident-pair', 'service-record', 'system-guardian-unit',
   'system-guardian-cgroup', 'system-pair-update', 'system-pair-admission', 'system-pair-update-observation',
-  'system-pair-projects', 'runtime-update', 'runtime-update-host', 'runtime-observation', 'runtime-installation']);
+  'system-pair-projects', 'systemd-pair-compiler', 'system-pair-compiler', 'runtime-update', 'runtime-update-host',
+  'runtime-observation', 'runtime-installation']);
 export function pairFailureSite(step: unknown, stack: string) {
   const stage = typeof step === 'string' && methods.has(step) ? step : 'worker';
   for (const line of stack.slice(0, 8192).split('\n')) {

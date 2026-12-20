@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.29] - 2026-12-20
+
 ### Added
 
 - Prism exposes `useDocSidebarScroll` for static navigation, accessible names for menus and a visible fallback for drawer focus. Lumen islands support explicit keys for focus and scroll position.

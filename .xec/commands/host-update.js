@@ -10,6 +10,7 @@ export function command(program, options = {}) {
     .requiredOption('--runtime <directory>', 'Retained candidate from xec update qualify')
     .requiredOption('--rollout <id>', 'Single-recipient stage from xec update plan')
     .option('--after-backend', 'Review a completed Fleet handoff with the original system owner and guardian')
+    .option('--stack-review <file>', 'Local JSON from a retained stack dry run, once per stack and runtime', (file, list) => [...list, file], [])
     .option('--managed-registry', 'Use the controller reader for private publication verification')
     .option('--stack <project/stack>', 'Expected receiver stack, repeat for every running stack', (value, list) => [...list, value], [])
     .addOption(program.createOption('--dry-run', 'Inspect the scope and print JSON without saving (default)').conflicts(['save', 'check']))

@@ -110,6 +110,64 @@ async function mixedFixture(t) {
 }
 
 const mixed = ['--after-backend', '--stack', 'sample/prod', '--stack', 'other/dev'];
+test('replays both runtime previews against all serving generations without authorizing a stop', async t => {
+  const { tsImport } = await import('tsx/esm/api');
+  const { stackStopReview } = await tsImport('../../apps/omnitron/src/project/stack-stop-review.ts', import.meta.url);
+  const { invoke, status, baseline, candidate } = await mixedFixture(t);
+  const redis = { name: 'sample-cache', id: '3'.repeat(64) };
+  const database = '4'.repeat(64);
+  const reports = [];
+  for (const app of status.apps) {
+    const [project, stack] = app.name.split('/');
+    const scope = { project, stack };
+    const containers = project === 'sample' ? [redis] : [];
+    const review = stackStopReview(scope, [{ node: 'local', inventory: {
+      ...scope, protocol: 1, definition: '5'.repeat(64), applications: true, keepInfrastructure: true, containers,
+      execution: { ...scope, revision: 12, phase: 'running', apps: [{ name: app.name, generation: app.generation }] },
+    } }], true);
+    for (const target of [baseline.runtime, candidate.runtime]) {
+      reports.push({ ...review, checkedAt: '2026-01-02T00:00:00.000Z', privateValue: 'omit from plan',
+        backupWindow: { minutes: 15, target, infrastructure: { schemaScope: 'node', digest: target,
+          database, containers: [redis] } } });
+    }
+  }
+  const inputs = reports.map((_, i) => path.join(baseline.dir, 'stack-preview-' + i + '.json'));
+  const args = inputs.flatMap(file => ['--stack-review', file]);
+  for (const [i, file] of inputs.entries()) await write(file, reports[i]);
+  await assert.rejects(invoke('system', ...args), /require --after-backend/);
+  await assert.rejects(invoke('system', ...mixed, ...args.slice(2)), /both runtime previews/);
+  const saved = await invoke('system', ...mixed, ...args, '--save');
+  const { pair } = saved.plan;
+  assert.equal(saved.plan.activationAuthorized, false);
+  assert.equal(pair.recoveryVerified, false);
+  assert.equal(pair.selectionVerified, false);
+  assert.deepEqual(pair.stackReviews.resources, { schemaScope: 'node', containers: [redis], database });
+  assert.deepEqual(pair.stackReviews.stacks.map(item => item.stack), ['other/dev', 'sample/prod']);
+  assert.equal(JSON.stringify(saved).includes('omit from plan'), false);
+  const check = () => invoke('system', ...mixed, ...args, '--check', saved.digest);
+  assert.equal((await check()).mode, 'rechecked');
+  for (const [change, reason] of [
+    [r => { r.digest = null; }, /conflicting/],
+    [r => { r.backupWindow.target = candidate.runtime; }, /conflicting/],
+    [r => { r.checkedAt = '2025-01-01T00:00:00Z'; }, /outdated/],
+    [r => { r.targets[0].reason = 'unknown'; }, /complete local/],
+    [r => { r.targets[0].node = 'unbound'; }, /complete local/],
+    [r => { r.targets[0].applications = []; }, /running generations/],
+    [r => { r.targets[0].runtime.phase = 'stopped'; }, /running generations/],
+    [r => { r.backupWindow.infrastructure.database = null; }, /infrastructure differs/],
+    [r => { r.backupWindow.infrastructure.containers[0].id = 'a'.repeat(64); }, /running generations/],
+    [r => { r.backupWindow.infrastructure.containers.push(redis); }, /Ambiguous retained/],
+  ]) {
+    const changed = structuredClone(reports[0]);
+    change(changed);
+    await write(inputs[0], changed);
+    await assert.rejects(check(), reason);
+  }
+  await write(inputs[0], reports[0]);
+  status.apps[0].generation = randomUUID();
+  await assert.rejects(check(), /running generations/);
+});
+
 test('system review binds the original pair and the already selected backend without authorizing activation', async t => {
   const { invoke, stage, status, baseline, candidate, receipts } = await mixedFixture(t);
   await assert.rejects(invoke('system', '--dry-run'), /baseline for backend/);

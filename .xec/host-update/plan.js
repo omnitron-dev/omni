@@ -14,6 +14,7 @@ import { retainNativeRuntime } from '../native-delivery.mjs';
 import policy from '../release-policy.mjs';
 import { publishedPlatform } from '../release/published.js';
 import { component, digest, inventory, uuid, verifyStage } from './inventory.js';
+import { compareStackReviews } from './stack-reviews.js';
 
 const positive = number => Number.isSafeInteger(number) && number > 0;
 const planDigest = plan => createHash('sha256').update(JSON.stringify(plan)).digest('hex');
@@ -93,6 +94,8 @@ export async function hostPlan(version, values, options = {}) {
   const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand, signal = getExecutionSignal();
   const { node, scope, rollout, check, stack = [] } = values;
   const afterBackend = values.afterBackend === true;
+  const reviews = values.stackReview ?? [];
+  if (reviews.length && !afterBackend) throw Error('Stack reviews require --after-backend');
   if (afterBackend && scope !== 'system') throw Error('The completed backend review requires system scope');
   if (!component(node) || !['user', 'system'].includes(scope) || !uuid(rollout) ||
       (check !== undefined && !digest(check))) throw Error('Expected a registered Linux node, systemd scope and exact Fleet rollout ID');
@@ -115,7 +118,18 @@ export async function hostPlan(version, values, options = {}) {
     const status = await call(['remote', 'status', node]);
     const host = inventory(status, node, baseline.commit, afterBackend ? { version, commit: candidate.commit } : undefined);
     verifyStage(stage, rollout, host, baseline, candidate, afterBackend);
-    if (afterBackend) return completedHandoff(status, stage, host, baseline, candidate);
+    if (afterBackend) {
+      const observed = completedHandoff(status, stage, host, baseline, candidate);
+      if (reviews.length) {
+        const reports = [];
+        for (const file of reviews) {
+          signal?.throwIfAborted();
+          reports.push(await evidence(path.resolve(root, file)));
+        }
+        observed.pair.stackReviews = await compareStackReviews(host, observed.pair, reports);
+      }
+      return observed;
+    }
     const context = receiverQualification(status, baseline, candidate);
     return { host, context };
   };

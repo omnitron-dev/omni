@@ -81,6 +81,33 @@ the installed unit definitions or recovery after a failed start. The review
 leaves `selectionVerified`, `recoveryVerified` and `activationAuthorized` false.
 Keep both releases and leave both stacks running while these checks are open.
 
+## Compare both retained previews for every local stack
+
+For an additional offline check after a backend handoff, obtain the JSON
+output of the following read-only command from the active receiver instance
+once per local stack and per retained runtime. Use the original owner runtime
+and the running backend runtime in turn.
+
+```sh
+omnitron --json stack stop "$PROJECT" "$STACK" --keep-infrastructure --for-runtime "$RUNTIME_SHA256" --dry-run
+```
+
+Pass the resulting local files to the existing `--after-backend` review
+with one `--stack-review FILE` per report. Include every file again on
+`--check`. Two stacks require four reports. The files must describe the
+same completed Fleet handoff, backup window length, database and containers.
+The comparison uses the local, unmanaged stack format. A remote allocation
+or cluster audience requires a different review.
+
+Xec recomputes each application-only stop digest with the serving application
+generations and container IDs from the retained-resource preview. It checks
+both runtimes against the same stack definition and revision, then repeats
+the comparison after verifying the release. `plan.pair.stackReviews` records
+the normalized comparison. The local files are operator-supplied observations.
+They cannot prove that the installed supervisor can select and restore the
+mixed roles. The command never requests a stop, acquires a backup window or
+sets an activation flag.
+
 ## Scope of the result
 
 The digest covers the canonical JSON plan. `activationAuthorized` is always

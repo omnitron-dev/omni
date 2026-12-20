@@ -42,12 +42,17 @@ export async function resolveLocalRuntime(base, revision, instance = OMNITRON_HO
 }
 
 /** The trusted checkout verifies bytes before any cached interpreter runs. */
-export async function verifyLocalRuntime(root, directory, run) {
-  return JSON.parse(await run(root, process.execPath, [
+export async function verifyLocalRuntime(root, directory, run, signal = getExecutionSignal()) {
+  // A full digest and the second metadata walk traverse the same external
+  // volume as the build. No service has been stopped at this point.
+  signal?.throwIfAborted();
+  const result = await run(root, process.execPath, [
     '--conditions=omnitron-source', '--import=tsx/esm', '--input-type=module', '--eval',
     "import { verifyRuntimeArtifact } from '@omnitron-dev/omnitron/runtime-artifact'; process.stdout.write(JSON.stringify(await verifyRuntimeArtifact(process.argv[1])));",
     directory,
-  ], { timeoutMs: 120_000 }));
+  ], { timeoutMs: workspaceOperationMs, ...(signal && { signal }) });
+  signal?.throwIfAborted();
+  return JSON.parse(result);
 }
 
 async function checkProducer(directory, manifest, revision, expectedDigest) {
@@ -128,8 +133,13 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
   const base = await physicalCache(developmentCacheDirectory(cache), true);
   const destination = cacheEntry(base, revision);
   const dist = path.join(destination, 'packages/0/dist');
-  const verify = async (directory, digest) =>
-    checkProducer(directory, await verifyLocalRuntime(root, directory, run), revision, digest);
+  const signal = getExecutionSignal() ?? new AbortController().signal;
+  const verify = async (directory, digest) => {
+    const manifest = await verifyLocalRuntime(root, directory, run, signal);
+    const artifact = await checkProducer(directory, manifest, revision, digest);
+    signal.throwIfAborted();
+    return artifact;
+  };
   let job, candidate, failure, prepared;
   const prepare = () => withKernelFileLock(destination + '.lock', async () => {
     const saved = await resolveLocalRuntime(base, revision, instance);
@@ -186,6 +196,7 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       if ((await command('git', ['status', '--porcelain'])).trim()) throw Error('Local build changed its source checkout');
       progress('Sealing native runtime');
       await phase('seal', process.execPath, ['apps/omnitron/scripts/freeze-backend.mjs', 'apps/omnitron', output]);
+      progress('Verifying sealed local runtime');
       const artifact = await verify(output);
       requireBuildSpace(base, 'publish', await localBuildSpace(base, 'publish'));
       signal.throwIfAborted();
@@ -219,7 +230,6 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
     }, progress, { run, signal });
   });
 
-  const signal = getExecutionSignal() ?? new AbortController().signal;
   try { candidate = await prepare(); }
   catch (error) { failure = error; }
   if (deferCleanup) {

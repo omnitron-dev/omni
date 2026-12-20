@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { localCleanup, scheduleLocalCleanup } from '../../.xec/local-runtime-cleanup.js';
+import { localCleanup, scheduleLocalCleanup, workspaceOperationMs } from '../../.xec/local-runtime-cleanup.js';
 import { existsSync } from 'node:fs';
 import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime } from '../../.xec/local-runtime.js';
 import { within } from '@xec-sh/core';
@@ -381,7 +381,11 @@ async function finalizationFixture(t, hooks = {}) {
     if (executable === process.execPath && args[0] === '--input-type=module' && args[2]?.includes('assertStandaloneNodeConfiguration')) {
       await hooks.producer?.();
     }
-    if (args[0] === '--conditions=omnitron-source') return JSON.stringify(await verifyRuntimeArtifact(args.at(-1)));
+    if (args[0] === '--conditions=omnitron-source') {
+      const manifest = await verifyRuntimeArtifact(args.at(-1));
+      await hooks.verified?.(options, args.at(-1));
+      return JSON.stringify(manifest);
+    }
     if (args[0]?.endsWith('/freeze-backend.mjs')) {
       const directory = args[2];
       await fs.mkdir(directory, { mode: 0o700, recursive: true });
@@ -399,6 +403,38 @@ async function finalizationFixture(t, hooks = {}) {
 }
 
 const finalizationOptions = { skip: !['linux', 'darwin'].includes(process.platform), timeout: 10_000 };
+test('full local verification uses the workspace deadline and cancellation fences cached and fresh runtimes', finalizationOptions, async t => {
+  const controller = new AbortController();
+  const cached = new AbortController();
+  let output, builds = 0;
+  const { cache, directory, run } = await finalizationFixture(t, {
+    build() { builds++; },
+    verified({ timeoutMs, signal }, target) {
+      assert.equal(timeoutMs, workspaceOperationMs);
+      assert.ok(signal instanceof AbortSignal);
+      if (signal === cached.signal) cached.abort(Error('cancelled cached verification'));
+      if (signal === controller.signal) {
+        output = target;
+        // Even if the child returns a valid receipt, cancellation wins.
+        controller.abort(Error('cancelled during verification'));
+      }
+    },
+  });
+  const prepare = () => withLocalRuntime(process.cwd(), cache, run, () => {}, async () => assert.fail('unexpected install'), defer);
+  await assert.rejects(within({ signal: controller.signal }, prepare), /cancelled during verification/);
+  assert.ok(output);
+  await assert.rejects(fs.stat(directory), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
+  await localCleanup(cache, { run });
+  await assert.rejects(fs.stat(output), { code: 'ENOENT' });
+  const stage = () => withLocalRuntime(process.cwd(), cache, run, () => {}, async () => 'prepared', defer);
+  assert.equal(await stage(), 'prepared');
+  await assert.rejects(within({ signal: cached.signal }, prepare), /cancelled cached verification/);
+  await verifyRuntimeArtifact(directory);
+  assert.equal(await stage(), 'prepared');
+  assert.equal(builds, 2);
+});
+
 test('a prepared installation replaces the private build copy and remains a verified native reader', finalizationOptions, async t => {
   const commit = 'c'.repeat(40);
   let builds = 0, prepares = 0;

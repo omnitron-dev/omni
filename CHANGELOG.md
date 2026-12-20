@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- On macOS, `local-sync --reserve-console` can prepare one stopped Console while applications continue to run. Review a fresh plan that binds the reserved container before applying it.
+- Foreground release builds can use a verified registry bundle on an isolated build host. Xec checks the locked inputs before transferring the dependencies.
+- Host update reviews can compare both retained stack previews after a completed backend upgrade. A successful review does not authorize a service interruption.
+
+### Changed
+
+- Lumen preloads static client dependencies and starts Pagefind initialization alongside the first committed input. Search metadata uses a cache key tied to the index.
+- Search promotes verified whole-word phrases and improves Japanese and Chinese results in crowded result sets. Both search modes keep the configured limit on fragment reads.
+- Titan limits PostgreSQL retention work during index vacuuming. Replication acknowledges confirmed progress when a batch completes only in part.
+
 ### Fixed
 
+- Pagefind retries interrupted downloads once, including failures after HTTP headers arrive. An unsuccessful initialization can recover on the next search. Rebuild and deploy the complete search directory to update both clients.
+- The release pipeline uses the verified CLI of the serving installation on managed build hosts.
+- Fleet verifies early backend recovery against the original dispatch. Local updates wait for the reviewed ownership checkpoint without repeating a restart request.
 - Lumen keeps external SSR styles active as Emotion moves them. The client reuses loaded rules before hydrating a page, including on hosts that disable CSS caching.
 - Lumen identifies home pages as websites in Open Graph cards, respects explicit page types and emits a single type declaration.
 - Equal asset inventories produce byte-identical JSON manifests regardless of render completion order.

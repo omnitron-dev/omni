@@ -156,6 +156,16 @@ runtimeUpdate.command('prepare <runtime>').description('Install the candidate an
     const { runtimeUpdateCommand } = await import('../commands/runtime-update.js');
     await runtimeUpdateCommand('prepare', directory);
   });
+for (const [operation, description] of [
+  ['reserve', 'Preallocate the candidate Console without stopping services'],
+  ['discard', 'Release the unused Console reservation recorded by this instance'],
+] as const) {
+  runtimeUpdate.command(`${operation} <directory>`).description(description).allowExcessArguments(false)
+    .structuredAction(async (directory: string) => {
+      const { runtimeUpdateCommand } = await import('../commands/runtime-update.js');
+      await runtimeUpdateCommand(operation, directory);
+    });
+}
 runtimeUpdate.command('apply <digest>').description('Apply the unchanged reviewed plan once')
   .structuredAction(async (digest: string) => {
     const { runtimeUpdateCommand } = await import('../commands/runtime-update.js');

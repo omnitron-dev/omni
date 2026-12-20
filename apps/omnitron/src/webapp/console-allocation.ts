@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { RuntimeObservationConflict, RuntimeObservationUnconfirmed } from '../daemon/runtime-observation.js';
 import { readPrivateRecord, writePrivateRecord } from '../daemon/execution-journal.js';
@@ -60,6 +61,9 @@ interface Allocation {
   originalConfig: string;
   sourceHash: string;
   desiredHash: string;
+  /** Only a private reservation can issue a claim. A normal allocation can never be promoted into one. */
+  reserve?: { publication: ConsolePublication; claimedBy?: string; canceledBy?: string };
+  claimedFrom?: string;
   /** Times in epoch milliseconds. A Docker acknowledgement pins the ID but
    * does not establish that its native configuration has been observed. */
   createIssuedAt?: number;
@@ -115,7 +119,23 @@ export class ReviewedConsoleAllocation {
         !['allocating', 'refused', 'allocated', 'renaming', 'starting', 'published', 'discard-pending', 'discarded'].includes(record.phase) ||
         (record.id !== undefined || !['allocating', 'refused', 'discard-pending', 'discarded'].includes(record.phase)) && !/^[a-f0-9]{64}$/.test(record.id ?? '')))
       throw Error('Prepared Console receipt differs from its reviewed allocation');
-    if (record) checkCreation(record);
+    if (record) {
+      checkCreation(record);
+      const { reserve, claimedFrom } = record;
+      if (reserve !== undefined || claimedFrom !== undefined) {
+        if (this.direction !== 'target' || !record.createIssuedAt || this.release.artifact !== this.target.artifact ||
+            this.release.commit !== this.target.commit || record.sourceHash !== this.publication.configuration.sha256 ||
+            (claimedFrom !== undefined && (reserve !== undefined || !record.firstObservedAt || claimedFrom === this.digest ||
+              !/^[a-f0-9]{64}$/.test(claimedFrom))) ||
+            (reserve !== undefined && (!isDeepStrictEqual(reserve?.publication, this.publication) ||
+              !['allocating', 'allocated', 'refused', 'discard-pending', 'discarded'].includes(record.phase) ||
+              [reserve.claimedBy, reserve.canceledBy].some(value => value !== undefined &&
+                (!record.firstObservedAt || value === this.digest || !/^[a-f0-9]{64}$/.test(value))) ||
+              reserve.canceledBy && (reserve.claimedBy && reserve.claimedBy !== reserve.canceledBy ||
+                !['discard-pending', 'discarded'].includes(record.phase)))))
+          throw Error('Invalid Console reservation evidence');
+      }
+    }
     return record;
   }
 
@@ -150,19 +170,36 @@ export class ReviewedConsoleAllocation {
 
   async prepare(rendered: string, verified?: { directory: string; assertUnchanged: () => Promise<void> },
     issue?: { creation: string; observeOnly: boolean }): Promise<void> {
-    await withKernelFileLock(this.file + '.lock', async () => {
-      await verified?.assertUnchanged();
-      const { inspection } = await inspectInstalledConsole(this.home, this.release,
-        verified && path.join(verified.directory, 'packages/0/webapp/dist'));
-      const previous = this.direction === 'previous' ? await this.forwardAllocation().read() : null;
-      if (this.direction === 'previous' && (previous?.digest !== this.digest || previous.direction !== 'target' ||
-          typeof previous.originalConfig !== 'string' || hash(previous.originalConfig) !== this.publication.configuration.sha256))
-        throw Error('Cannot establish the retained Console configuration');
-      const source = await withConfig(this.home, false, async (_, identity, contents) => {
-        this.checkConfig(identity, [this.publication.configuration.sha256, ...(previous ? [previous.desiredHash] : [])]);
-        return { originalConfig: previous?.originalConfig ?? contents, sourceHash: identity.sha256, desiredHash: hash(previous?.originalConfig ?? rendered) };
-      });
+    await this.prepareAllocation(rendered, false, verified, issue);
+  }
+
+  /** A reservation holds the target bytes and original publication, never authority to start. */
+  async prepareReserve(rendered: string, creation: string, observeOnly: boolean): Promise<string> {
+    if (typeof observeOnly !== 'boolean') throw Error('Invalid Console reservation action');
+    return this.prepareAllocation(rendered, true, undefined, { creation, observeOnly });
+  }
+
+  private async checkIncumbent() {
+    if (this.direction !== 'target' || this.target.commit !== this.release.commit || this.target.artifact !== this.release.artifact)
+      throw Error('Only a target Console can be reserved');
+    const state = await reviewedContainerState(this.spec.name, 5000);
+    const bindings = state?.portBindings?.['80/tcp'];
+    const config = state?.mounts?.find(mount => mount.target === '/etc/nginx/nginx.conf');
+    if (!state || state.status !== 'running' || state.health !== 'healthy' ||
+        assertConsoleOwnership(state, this.home) !== this.publication.containerId ||
+        bindings?.length !== 1 || bindings[0]!.port !== this.publication.port || bindings[0]!.address !== this.publication.address ||
+        !config?.readOnly || config.source !== path.join(this.home, 'webapp/nginx/nginx.conf'))
+      throw Error('The incumbent Console changed during reservation');
+    this.checkConfig(await consoleConfigIdentity(this.home), [this.publication.configuration.sha256]);
+  }
+
+  private async prepareAllocation(rendered: string, reserve: boolean,
+    verified?: { directory: string; assertUnchanged: () => Promise<void> },
+    issue?: { creation: string; observeOnly: boolean }): Promise<string> {
+    return withKernelFileLock(this.file + '.lock', async () => {
       let record = await this.read();
+      if (record && (reserve !== Boolean(record.reserve) || record.reserve?.claimedBy || record.reserve?.canceledBy))
+        throw Error('Console reservation cannot be reused');
       if (issue && (this.direction !== 'target' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(issue.creation)))
         throw Error('Invalid Console creation identity');
       if (issue?.observeOnly && (!record || record.creation !== issue.creation ||
@@ -170,6 +207,19 @@ export class ReviewedConsoleAllocation {
         throw Error('No matching pending Console creation to observe');
       if (record?.createIssuedAt && !issue?.observeOnly)
         throw Error('The reviewed Console creation has already been issued');
+      if (reserve || record?.claimedFrom) await this.checkIncumbent();
+      await verified?.assertUnchanged();
+      const { inspection } = await inspectInstalledConsole(this.home, this.release,
+        verified && path.join(verified.directory, 'packages/0/webapp/dist'));
+      const previous = this.direction === 'previous' ? await this.forwardAllocation().read() : null;
+      if (this.direction === 'previous' && (previous?.digest !== this.digest || previous.direction !== 'target' || previous.reserve ||
+          typeof previous.originalConfig !== 'string' || hash(previous.originalConfig) !== this.publication.configuration.sha256))
+        throw Error('Cannot establish the retained Console configuration');
+      const source = await withConfig(this.home, false, async (_, identity, contents) => {
+        this.checkConfig(identity, [this.publication.configuration.sha256, ...(previous ? [previous.desiredHash] : [])]);
+        return { originalConfig: previous?.originalConfig ?? contents, sourceHash: identity.sha256, desiredHash: hash(previous?.originalConfig ?? rendered) };
+      });
+      let id: string;
       if (record && !['refused', 'discarded'].includes(record.phase)) {
         if (record.phase !== 'allocating' && record.phase !== 'allocated') throw Error('Prepared Console already entered publication');
         if (record.sourceHash !== source.sourceHash || record.desiredHash !== source.desiredHash) throw Error('The reviewed Console configuration changed');
@@ -177,18 +227,28 @@ export class ReviewedConsoleAllocation {
         const observation = issue ? this.observation(record) : undefined;
         const known = record.id ?? record.acknowledgedId;
         if (observation && !known && !record.outcomeUnknownAt) await observation.record({ kind: 'unknown' });
-        const id = await preparedContainer(this.staged, record.id && !observation
-          ? { operation: 'verify', creation: record.creation, id: record.id }
-          : { operation: 'discover', creation: record.creation, ...(known && { id: known }), ...(observation && { observation }) });
+        if (record.claimedFrom) {
+          const reserved = await this.reservation(record.claimedFrom).read();
+          if (reserved?.reserve?.claimedBy !== this.digest || reserved.phase !== 'allocated' ||
+              !isDeepStrictEqual(record, this.transferred(reserved)))
+            throw Error('The Console claim differs from the reserved allocation');
+        }
+        id = await preparedContainer(this.staged, reserve || record.claimedFrom
+          ? { operation: 'observe', creation: record.creation, ...(known && { id: known }) }
+          : record.id && !observation
+            ? { operation: 'verify', creation: record.creation, id: record.id }
+            : { operation: 'discover', creation: record.creation, ...(known && { id: known }), ...(observation && { observation }) });
+        if (reserve) await observation?.record({ kind: 'observed', id });
         await writePrivateRecord(this.file, { ...record, id, phase: 'allocated' });
       } else {
         if (issue?.observeOnly) throw Error('Cannot issue a new container while observing a Console creation');
         await ensureImage(this.spec.image);
         record = { protocol: 1, digest: this.digest, direction: this.direction, ...this.release, specHash: containerSpecHash(this.spec),
-          ...source, creation: issue?.creation ?? randomUUID(), phase: 'allocating', ...(issue && { createIssuedAt: Date.now() }) };
+          ...source, creation: issue?.creation ?? randomUUID(), phase: 'allocating', ...(issue && { createIssuedAt: Date.now() }),
+          ...(reserve && { reserve: { publication: this.publication } }) };
         await writePrivateRecord(this.file, record);
         try {
-          const id = await preparedContainer(this.staged, { operation: 'allocate', creation: record.creation,
+          id = await preparedContainer(this.staged, { operation: 'allocate', creation: record.creation,
             ...(issue && { observation: this.observation(record) }) });
           await writePrivateRecord(this.file, { ...record, id, phase: 'allocated' });
         } catch (error) {
@@ -199,12 +259,84 @@ export class ReviewedConsoleAllocation {
       await inspection?.assertUnchanged();
       await verified?.assertUnchanged();
       this.checkConfig(await consoleConfigIdentity(this.home), [source.sourceHash]);
+      if (reserve || record.claimedFrom) await this.checkIncumbent();
+      return id;
     });
+  }
+
+  private reservation(digest: string) {
+    if (this.direction !== 'target' || digest === this.digest) throw Error('Invalid Console reservation destination');
+    return new ReviewedConsoleAllocation(this.home, digest, 'target', this.release, this.publication, this.target);
+  }
+
+  private transferred(source: Allocation): Allocation {
+    const record = { ...source, digest: this.digest, claimedFrom: source.digest };
+    delete record.reserve;
+    return record;
+  }
+
+  /** Bind only the original stopped ID. The old and new controllers can both
+   * use the normal plan-scoped name after this journaled, start-free rename. */
+  async claimReserve(reservationDigest: string, creation: string, id: string, rendered: string): Promise<void> {
+    await this.transfer(reservationDigest, creation, id, { action: 'claim', rendered });
+  }
+
+  /** Also handles cancellation after the plan was recorded but before the claim or its reply. */
+  async discardClaim(reservationDigest: string, creation: string, id: string): Promise<void> {
+    await this.transfer(reservationDigest, creation, id, { action: 'discard' });
+  }
+
+  private async transfer(reservationDigest: string, creation: string, id: string,
+    request: { action: 'claim'; rendered: string } | { action: 'discard' }) {
+    const source = this.reservation(reservationDigest);
+    const [first, second] = [source.file, this.file].sort();
+    await withKernelFileLock(first + '.lock', () => withKernelFileLock(second + '.lock', async () => {
+      const saved = await source.read(), current = await this.read();
+      const reserve = saved?.reserve;
+      if (!saved || !reserve || !saved.firstObservedAt || !saved.id || saved.id !== id || saved.creation !== creation ||
+          reserve.claimedBy && reserve.claimedBy !== this.digest || reserve.canceledBy && reserve.canceledBy !== this.digest ||
+          saved.phase !== 'allocated' && !reserve.canceledBy ||
+          current && (!isDeepStrictEqual(current, { ...this.transferred(saved), phase: current.phase }) ||
+            !['allocated', 'discard-pending', 'discarded'].includes(current.phase)))
+        throw Error('The Console reservation does not belong to this allocation');
+      const transferred = this.transferred(saved);
+      if (request.action === 'claim') {
+        if (saved.phase !== 'allocated' || current && (current.phase !== 'allocated' || !reserve.claimedBy) ||
+            hash(request.rendered) !== saved.desiredHash)
+          throw Error('Cannot claim a canceled or changed Console reservation');
+        const { inspection } = await inspectInstalledConsole(this.home, this.release);
+        await this.checkIncumbent();
+        await preparedContainer(this.staged, { operation: 'claim', creation, id, stagedName: source.staged.name,
+          issued: reserve.claimedBy === this.digest,
+          record: () => writePrivateRecord(source.file, { ...saved, reserve: { ...reserve, claimedBy: this.digest } }) });
+        await inspection?.assertUnchanged();
+        await this.checkIncumbent();
+        if (!current) await writePrivateRecord(this.file, transferred);
+        return;
+      }
+
+      // Revoke both sides before the first native lookup. If the CLI stops between
+      // writes the first tombstone still prevents a subsequent claim.
+      if (current?.phase === 'discarded' && saved.phase === 'discarded') return;
+      const canceled = { ...saved, reserve: { ...reserve, canceledBy: this.digest } };
+      // Revoke the current authority first. Before rename it is the reservation,
+      // once the target receipt exists only that receipt can publish.
+      if (current?.phase === 'allocated') await writePrivateRecord(this.file, { ...transferred, phase: 'discard-pending' });
+      if (saved.phase === 'allocated') await writePrivateRecord(source.file, { ...canceled, phase: 'discard-pending' });
+      if (!current) await writePrivateRecord(this.file, { ...transferred, phase: 'discard-pending' });
+      const native = await reviewedContainerState(id);
+      if (native) {
+        const staged = reserve.claimedBy && native.name === this.staged.name ? this.staged : source.staged;
+        await preparedContainer(staged, { operation: 'discard', creation, id });
+      }
+      await writePrivateRecord(source.file, { ...canceled, phase: 'discarded' });
+      await writePrivateRecord(this.file, { ...transferred, phase: 'discarded' });
+    }));
   }
 
   async verify(): Promise<void> {
     const record = await this.read();
-    if (record?.phase !== 'allocated' || !record.id) throw Error('The reviewed Console has no confirmed preallocation');
+    if (record?.phase !== 'allocated' || !record.id || record.reserve) throw Error('The reviewed Console has no confirmed preallocation');
     await preparedContainer(this.staged, { operation: 'verify', id: record.id, creation: record.creation });
     this.checkConfig(await consoleConfigIdentity(this.home), [record.sourceHash]);
   }
@@ -223,7 +355,7 @@ export class ReviewedConsoleAllocation {
    * cannot grant authority over another generation, even when the instance labels and mounts are identical. */
   async predecessor(): Promise<string | null> {
     const record = await this.read();
-    if (!record?.id || !['allocated', 'renaming', 'starting', 'published'].includes(record.phase))
+    if (!record?.id || record.reserve || !['allocated', 'renaming', 'starting', 'published'].includes(record.phase))
       throw Error('The reviewed Console has no confirmed allocation for handoff');
     const canonical = await reviewedContainerState(this.spec.name);
     const occupant = canonical && assertConsoleOwnership(canonical, this.home);
@@ -234,7 +366,7 @@ export class ReviewedConsoleAllocation {
     let predecessor = original?.containerId ?? null;
     if (this.direction === 'previous') {
       const forward = this.forwardAllocation(), candidate = await forward.read();
-      if (!candidate?.id) throw Error('Cannot verify the forward Console allocation during restoration');
+      if (!candidate?.id || candidate.reserve) throw Error('Cannot verify the forward Console allocation during restoration');
       if (original && candidate.phase !== 'allocated')
         throw Error('The original Console is present after the forward allocation entered publication');
       const native = await reviewedContainerState(candidate.id);
@@ -303,6 +435,7 @@ export class ReviewedConsoleAllocation {
   async discard(restored = false, defer?: { creation?: string }, expectedCreation?: string): Promise<string | undefined> {
     return withKernelFileLock(this.file + '.lock', async () => {
       const record = await this.read();
+      if (record?.reserve?.claimedBy || record?.reserve?.canceledBy) throw Error('A bound reservation requires its reviewed plan for cleanup');
       if (record && expectedCreation !== undefined && record.creation !== expectedCreation)
         throw Error('Cannot discard another Console creation');
       if (defer?.creation !== undefined && (record?.creation !== defer.creation ||
@@ -348,7 +481,7 @@ export class ReviewedConsoleAllocation {
   async publish(current: ResolvedContainer, rendered: string): Promise<string> {
     return withKernelFileLock(this.file + '.lock', async () => {
       const record = await this.read();
-      if (!record?.id || !['allocated', 'renaming', 'starting', 'published'].includes(record.phase) ||
+      if (!record?.id || record.reserve || !['allocated', 'renaming', 'starting', 'published'].includes(record.phase) ||
           current.name !== this.spec.name || containerSpecHash(current) !== record.specHash)
         throw Error('The prepared Console differs from the serving publication policy');
       const desired = this.direction === 'previous' ? record.originalConfig : rendered;

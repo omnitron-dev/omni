@@ -837,6 +837,34 @@ pnpm exec xec update local-sync --review <plan-sha256>
 pnpm exec xec update local-sync --status
 ```
 
+When Docker takes longer to create a container than the local worker pool
+keeps its PIDs, reserve the stopped Console before reviewing the processes.
+From the primary clean main checkout, run these commands in order.
+
+```sh
+pnpm exec xec update local-sync --reserve-console
+pnpm exec xec update local-sync
+pnpm exec xec update local-sync --review <fresh-plan-sha256>
+pnpm exec xec update local-sync --status
+```
+
+Reservation keeps the incumbent Console and applications running. It records
+the creation nonce before issuing one Docker request. If that request times
+out, repeat `--reserve-console` on the same revision to observe the original
+request. An inconclusive observation blocks preparation. Once the stopped
+container is verified, the next review binds its immutable ID, nonce, target
+build and incumbent publication to a fresh process inventory. Applying the
+reviewed digest checks the stopped container again before admission. A
+changed process inventory requires a fresh review. A completed or aborted
+plan consumes its reservation. Recovery of an interrupted plan still uses
+its recorded digest. Rollback retains its independent Console allocation.
+
+Use `pnpm exec xec update local-sync --discard-console` to abandon an
+unassigned reservation. This revokes the claim before cleanup. If Docker
+has yet to report the outcome, repeat the discard command once the original
+container becomes visible. Cleanup verifies the stopped instance and its
+creation identity. It cannot remove the serving Console.
+
 For a qualified development batch, `pnpm exec xec update local-auto` performs
 the same preparation, review, activation and final receipt check in one run.
 Set `OMNITRON_DEV_CACHE` to a private mounted build directory first. Use

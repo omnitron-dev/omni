@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import { verifyRuntimeArtifact } from '../shared/runtime-artifact.js';
-import { readPreparedRuntimeUpdate, readRuntimeUpdateReceipt, runRuntimeUpdate } from '../daemon/runtime-update.js';
+import { readPreparedRuntimeUpdate, readRuntimeUpdateReceipt, runRuntimeUpdate, type ConsoleReservationResult } from '../daemon/runtime-update.js';
 import { reviewRuntimeInfrastructure, runtimeUpdateActions, verifyRuntimeUpdateTarget } from '../daemon/runtime-update-host.js';
 import { emitError, emitInfo, emitJson, emitStep, isJsonMode } from './output.js';
 import { readCommandResult } from '../shared/command-result.js';
@@ -74,8 +74,15 @@ async function readJournal(digest?: string): Promise<Pick<RuntimeUpdateStatus, '
 async function inspect(digest?: string): Promise<RuntimeUpdateStatus> {
   const journal = await readJournal(digest);
   const selected = digest ? journal.receipt ?? journal.prepared : journal.prepared ?? journal.receipt;
-  const runtime = selected ? await verifyRuntimeUpdateTarget(path.join(OMNITRON_HOME, 'runtime', 'releases', selected.plan.target.artifact), selected.plan.target.artifact) : null;
-  if (runtime && runtime.commit !== selected!.plan.target.commit) throw Error('Installed runtime revision differs from the reviewed plan');
+  if (!selected) return { ...journal, runtime: null };
+  const { target } = selected.plan;
+  if (typeof target?.artifact !== 'string' || !/^[a-f0-9]{64}$/.test(target.artifact))
+    throw Error('Invalid installed runtime artifact in the reviewed plan');
+  const installed = path.join(OMNITRON_HOME, 'runtime', 'releases', target.artifact);
+  const runtime = await verifyRuntimeUpdateTarget(installed, target.artifact);
+  if (runtime.commit !== target.commit) throw Error('Installed runtime revision differs from the reviewed plan');
+  if (Object.hasOwn(selected.plan, 'consoleReservation') && (!selected.plan.consoleReservation || runtime.directory !== installed))
+    throw Error('The reserved Console requires its exact installed candidate');
   return { ...journal, runtime };
 }
 
@@ -100,29 +107,45 @@ export async function runtimeUpdateStatusCommand(digest?: string, journalOnly = 
 }
 
 /** Host authority stays in the verified candidate's local CLI and its private instance journal. */
-export async function runtimeUpdateCommand(operation: 'prepare' | 'apply' | 'recover' | 'reconcile', value: string): Promise<void> {
+export async function runtimeUpdateCommand(operation: 'prepare' | 'reserve' | 'discard' | 'apply' | 'recover' | 'reconcile', value: string): Promise<void> {
   try {
-    let runtime = operation === 'prepare' ? await verifyRuntimeUpdateTarget(path.resolve(value)) : (await inspect(value)).runtime;
-    if (operation === 'recover' || operation === 'reconcile') {
+    const reservation = operation === 'reserve' || operation === 'discard';
+    const fromDirectory = operation === 'prepare' || reservation;
+    const status = fromDirectory ? undefined : await inspect(value);
+    let runtime = status ? status.runtime : await verifyRuntimeUpdateTarget(path.resolve(value));
+    const recovery = operation === 'recover' || operation === 'reconcile';
+    if (recovery && !status?.receipt) throw Error('Recovery requires a matching local update receipt');
+    if (recovery && !status?.receipt?.plan.consoleReservation) {
       // A verified installed CLI can repair an older interrupted transaction.
-      // Its receipt still pins every role and effect; do not delegate recovery
-      // back to the old interpreter whose defect may have caused the failure.
+      // A reserved Console instead needs the candidate's allocation protocol,
+      // even if this CLI belongs to a different verified installation.
       const ownRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
       if (runtime?.directory !== ownRoot && path.dirname(ownRoot) === path.join(OMNITRON_HOME, 'runtime', 'releases'))
         runtime = await verifyRuntimeUpdateTarget(ownRoot, path.basename(ownRoot));
     }
     if (!runtime) throw Error('No verified candidate is available for this local update');
     const progress = process.env[UPDATE_PROGRESS_ENV] === '1' ? writeRuntimeProgress : emitStep;
-    let result: PreparedRuntimeUpdate | RuntimeUpdateReceipt;
+    let result: PreparedRuntimeUpdate | RuntimeUpdateReceipt | ConsoleReservationResult;
     if (!(await runsTarget(runtime))) {
       // A complete transition includes its possible restoration. Its caller must outlive both bounded phases.
-      result = await callRuntime(runtime, ['runtime', 'update', operation, operation === 'prepare' ? runtime.directory : value],
+      result = await callRuntime(runtime, ['runtime', 'update', operation, fromDirectory ? runtime.directory : value],
         60 * 60_000, undefined, withRuntimeUpdateProgress(releaseCommand, progress));
     } else {
       const call: RuntimeUpdateCall = (args, options) => callRuntime(runtime, args, options?.timeoutMs, options?.signal);
       const actions = await runtimeUpdateActions({ runtime, instance: OMNITRON_HOME, call,
         run: releaseCommand, progress });
-      result = await runRuntimeUpdate({ actions, directory, operation, ...(operation !== 'prepare' && { digest: value }), progress });
+      result = reservation
+        ? await runRuntimeUpdate({ actions, directory, operation, progress })
+        : await runRuntimeUpdate({ actions, directory, operation, ...(operation !== 'prepare' && { digest: value }), progress });
+    }
+    if (reservation) {
+      const hash = (candidate: unknown) => typeof candidate === 'string' && /^[a-f0-9]{64}$/.test(candidate);
+      if (!result || !('reservation' in result) || result.protocol !== 1 || !hash(result.reservation) ||
+          result.phase !== (operation === 'reserve' ? 'reserved' : 'discarded') ||
+          !hash(result.target?.artifact) || typeof result.target.commit !== 'string' || !/^[a-f0-9]{40}$/.test(result.target.commit) ||
+          (operation === 'reserve' && (result.target.artifact !== runtime.artifact || result.target.commit !== runtime.commit)) ||
+          ((operation === 'reserve' || result.containerId !== undefined) && !hash(result.containerId)))
+        throw Error('Invalid Console reservation receipt for this operation');
     }
     if (!emitJson(result)) {
       emitInfo(JSON.stringify(result, null, 2));

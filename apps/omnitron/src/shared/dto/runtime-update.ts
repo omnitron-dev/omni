@@ -177,6 +177,8 @@ export interface RuntimeUpdatePlan {
   stackAdmissionProtocol?: 1;
   /** Native incumbent and binding reviewed before allocating its successor. Absent on older plans. */
   consolePublication?: { containerId: string; address: string; port: number; configuration: RuntimeConsoleConfigIdentity };
+  /** Stopped candidate observed before this plan was captured. Bound by the plan digest. */
+  consoleReservation?: { reservation: string; creation: string; containerId: string };
   /** Private effective definitions; never contains environment values in the public plan. */
   configuration?: { sha256: string; basis: 'retained-next-start' };
   /** Only these reviewed, locally owned attempts may be cancelled before shutdown. */

@@ -51,6 +51,8 @@ test('update help and validation are owned by the registered native command tree
     error => error.code === 'commander.helpDisplayed' && error.exitCode === 0);
   assert.match(output.join(''), /Usage:.*update local-sync/);
   assert.match(output.join(''), /--review <sha256>/);
+  assert.match(output.join(''), /--reserve-console/);
+  assert.match(output.join(''), /--discard-console/);
   let calls = 0;
   await assert.rejects(runUpdate(['fetch', 'a'.repeat(40), '--previous', 'b'.repeat(40), '--node-version', '22.23.4', '--run', '1/other'],
     { run() { calls++; } }), /workflow|run ID/);
@@ -63,13 +65,40 @@ test('update help and validation are owned by the registered native command tree
   assert.equal(calls, 0);
 });
 
-test('local status and recovery use the public CLI without a build or private instance reads', async () => {
-  const digest = 'e'.repeat(64);
-  const calls = [];
-  const status = { prepared: null, receipt: { digest, phase: 'recovery-required' }, runtime: { artifact: 'a'.repeat(64) } };
+test('Console reservations cannot request another action, a different CLI or a dry run', async () => {
+  const options = { run: () => assert.fail('Invalid Console options must fail before effects') };
+  const parserFailure = error => error.code?.startsWith('commander.');
+  for (const flag of ['--reserve-console', '--discard-console']) {
+    for (const other of [['--status'], ['--review', 'b'.repeat(64)], ['--reconcile'], ['--rollback'],
+      ['--apply'], ['--cli', 'another-cli'], ['--dry-run'], ['/another/candidate']]) {
+      await assert.rejects(runUpdate(['local-sync', flag, ...other], options), parserFailure);
+    }
+    await assert.rejects(runUpdate(['local-auto', '--dry-run', flag], options), parserFailure);
+  }
+  await assert.rejects(runUpdate(['local-sync', '--discard-console', '--reserve-console'], options), parserFailure);
+  const program = new Command().exitOverride().option('--dry-run');
+  registerUpdate(program, options);
+  await assert.rejects(program.parseAsync(['--dry-run', 'update', 'local-sync', '--reserve-console'], { from: 'user' }), /dry run cannot/);
+});
+
+function legacyRecovery() {
+  const plan = { protocol: 1, target: { artifact: 'a'.repeat(64), commit: 'c'.repeat(40) } };
+  const digest = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+  return { digest, plan, phase: 'recovery-required' };
+}
+
+test('legacy recovery retains the selected public CLI after inspecting the exact journal without a build', async () => {
+  const receipt = legacyRecovery(), { digest } = receipt;
+  const calls = [], journals = [];
+  const status = { prepared: null, receipt, runtime: receipt.plan.target };
   const options = { progress() {}, run: async (_root, command, args) => {
-    assert.equal(command, '/operator/omnitron');
-    calls.push(args);
+    if (command === process.execPath) {
+      assert.equal(args[0], '--conditions=omnitron-source');
+      journals.push(args.slice(-6));
+    } else {
+      assert.equal(command, '/operator/omnitron');
+      calls.push(args);
+    }
     return JSON.stringify({ ok: true, data: status });
   } };
   assert.deepEqual(await runUpdate(['local-sync', '--status', '--cli', '/operator/omnitron'], options), status);
@@ -79,6 +108,7 @@ test('local status and recovery use the public CLI without a build or private in
     ['--json', 'runtime', 'update', 'status'], ['--json', 'runtime', 'update', 'recover', digest],
     ['--json', 'runtime', 'update', 'reconcile', digest],
   ]);
+  assert.deepEqual(journals, Array(2).fill(['--json', 'runtime', 'update', 'status', digest, '--journal']));
   await assert.rejects(runUpdate(['local-sync', '--status', '--review', digest], options), /cannot be used with option/);
   await assert.rejects(runUpdate(['local-apply', '--review', digest], options), /unknown option/);
   await assert.rejects(runUpdate(['local-sync', '--reconcile', '--rollback', '--review', digest], options), /cannot be used with option/);
@@ -87,12 +117,14 @@ test('local status and recovery use the public CLI without a build or private in
 });
 
 test('local recovery streams native progress before completion and preserves a structured refusal', async () => {
+  const receipt = legacyRecovery();
   const progress = [];
   const chunks = ['{"event":"runtime.update.progress","message":"checking', ' ownership"}\n',
     '{"event":"runtime.update.progress","message":"restoring"}\n'];
   const reason = 'controller ownership changed';
   const terminal = JSON.stringify({ ok: false, code: 'RUNTIME_OBSERVATION_CONFLICT', error: reason });
-  const run = async (_root, exe, _args, options) => {
+  const run = async (_root, exe, args, options) => {
+    if (args.includes('--journal')) return JSON.stringify({ ok: true, data: { receipt } });
     assert.equal(options.env.OMNITRON_UPDATE_PROGRESS, '1');
     const output = (stream, text) => options.onEvent({ type: 'command-output', executable: exe, at: 0, stream, text });
     // A successful JSON reply may contain a field that happens to look like a progress frame.
@@ -101,9 +133,84 @@ test('local recovery streams native progress before completion and preserves a s
     assert.deepEqual(progress, ['checking ownership', 'restoring']);
     throw new ReleaseCommandError(exe, 1, '', chunks.join('') + terminal + '\n');
   };
-  await assert.rejects(runUpdate(['local-sync', '--review', 'e'.repeat(64), '--rollback', '--cli', '/operator/omnitron'],
+  await assert.rejects(runUpdate(['local-sync', '--review', receipt.digest, '--rollback', '--cli', '/operator/omnitron'],
     { run, onProgress: message => progress.push(message) }), error => error.message === reason);
   assert.deepEqual(progress, ['checking ownership', 'restoring']);
+});
+
+function reservedRecovery() {
+  const target = { artifact: 'b'.repeat(64), commit: 'c'.repeat(40) };
+  const instance = '/private/instance with spaces';
+  const directory = path.join(instance, 'runtime/releases', target.artifact);
+  const runtime = { ...target, directory, node: path.join(directory, 'node'), cli: path.join(directory, 'packages/0/dist/cli/omnitron.js') };
+  const consoleReservation = { reservation: '5'.repeat(64), creation: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', containerId: '6'.repeat(64) };
+  const plan = { protocol: 1, instance, target, consoleReservation };
+  const digest = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+  // Admission and target allocation need not have happened before the interruption.
+  const receipt = { protocol: 1, digest, plan, phase: 'draining' };
+  const state = { journal: { receipt }, status: structuredClone({ receipt, runtime }), calls: [], reads: [] };
+  const run = async (_root, exe, args) => {
+    if (exe === process.execPath) {
+      assert.deepEqual(args.slice(0, 3), ['--conditions=omnitron-source', '--import=tsx/esm',
+        path.join(process.cwd(), 'apps/omnitron/src/cli/omnitron.ts')]);
+      assert.deepEqual(args.slice(3, 8), ['--json', 'runtime', 'update', 'status', digest]);
+      const journal = args[8] === '--journal';
+      state.reads.push(journal ? 'journal' : 'verified');
+      if (!journal && state.refusal) throw state.refusal;
+      return JSON.stringify({ ok: true, data: journal ? state.journal : state.status });
+    }
+    assert.equal(exe, runtime.node, 'only the installed candidate may run, without Git, a cache or the global CLI');
+    assert.equal(args[0], runtime.cli);
+    state.calls.push(args.slice(1));
+    return JSON.stringify({ ok: true, data: { ...receipt, phase: args[4] === 'recover' ? 'aborted' : 'accepted', ...state.reply } });
+  };
+  const act = (flag, ...extra) => runUpdate(['local-sync', '--review', digest, flag, ...extra], { run });
+  return { state, digest, act };
+}
+
+test('reserved Console recovery and reconciliation use only the reviewed candidate, independent of the checkout and CLI', async () => {
+  for (const [flag, action, phase] of [['--rollback', 'recover', 'aborted'], ['--reconcile', 'reconcile', 'accepted']]) {
+    for (const options of [[], ['--cli', '/old/omnitron']]) {
+      const { state, digest, act } = reservedRecovery();
+      if (flag === '--reconcile') state.journal.receipt.phase = state.status.receipt.phase = 'verifying';
+      assert.equal((await act(flag, ...options)).phase, phase);
+      assert.deepEqual(state.reads, ['journal', 'verified']);
+      assert.deepEqual(state.calls, [['--json', 'runtime', 'update', action, digest]]);
+    }
+  }
+});
+
+test('reserved Console recovery fails closed on an absent receipt, changed reservation or unverified installation', async () => {
+  for (const change of [
+    s => { s.journal.prepared = s.journal.receipt; s.journal.receipt = null; },
+    s => { s.journal.receipt.digest = '1'.repeat(64); },
+    s => { delete s.journal.receipt.plan.consoleReservation; },
+    s => { s.status.prepared = s.status.receipt; s.status.receipt = null; },
+    s => { s.status.receipt.digest = '2'.repeat(64); },
+    s => { delete s.status.receipt.plan.consoleReservation; },
+    s => { s.status.receipt.plan.consoleReservation.containerId = 'a'.repeat(64); },
+    s => { s.status.runtime = null; },
+    s => { s.status.runtime.artifact = 'a'.repeat(64); },
+    s => { s.status.runtime.commit = 'a'.repeat(40); },
+    s => { s.status.runtime.directory = '/other/release'; },
+    s => { s.status.runtime.node = '/other/node'; },
+    s => { s.status.runtime.cli = '/other/cli'; },
+    s => { s.refusal = Error('Cannot verify installation'); },
+  ]) {
+    const { state, act } = reservedRecovery();
+    change(state);
+    await assert.rejects(act('--rollback', '--cli', '/old/omnitron'), /matching local update receipt|verified installation|reviewed installation|Cannot verify/);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test('reserved Console recovery requires confirmation of the reviewed plan without a second dispatch', async () => {
+  for (const reply of [{ digest: 'b'.repeat(64) }, { plan: {} }, { phase: 'accepted' }]) {
+    const { state, act } = reservedRecovery();
+    state.reply = reply;
+    await assert.rejects(act('--rollback'), /did not confirm/);
+    assert.equal(state.calls.length, 1);
+  }
 });
 
 test('Xec stages a reviewed candidate through Omnitron without activating or using SSH', async t => {
@@ -560,6 +667,95 @@ function simulateSpace(t, bytes) {
     return { blocks: 16n * BigInt(GiB), bsize: 1n, bavail: BigInt(bytes(directory)) };
   });
 }
+
+async function consoleFixture(t) {
+  simulateSpace(t, () => 8 * GiB);
+  const commit = 'd'.repeat(40);
+  const state = { branch: 'main', gitDir: path.join(process.cwd(), '.git'), dirty: false, commit, calls: [], builds: 0 };
+  const fixture = await finalizationFixture(t, {
+    commit, build() { state.builds++; },
+    verified() { state.afterVerification?.(); },
+    async native(command) {
+      state.calls.push(command);
+      const { sha256 } = await verifyRuntimeArtifact(fixture.directory);
+      const receipt = { protocol: 1, reservation: 'f'.repeat(64), target: { commit, artifact: sha256 },
+        ...(command[2] === 'reserve' ? { phase: 'reserved', containerId: '1'.repeat(64) } : { phase: 'discarded' }) };
+      return state.replace ? state.replace(receipt) : receipt;
+    },
+  });
+  const options = { ...fixtureOptions(fixture), async run(root, executable, args, settings) {
+    if (executable === 'git') {
+      if (args[0] === 'branch') return state.branch;
+      if (args[1] === '--absolute-git-dir') return state.gitDir;
+      if (args[0] === 'rev-parse') return state.commit;
+      if (args[0] === 'status' && root === process.cwd() && state.dirty) return ' M source.js';
+    }
+    if (args.includes('--json')) {
+      assert.equal(executable, path.join(fixture.directory, 'node'));
+      assert.equal(args[0], path.join(fixture.directory, 'packages/0/dist/cli/omnitron.js'));
+    }
+    return fixture.run(root, executable, args, settings);
+  } };
+  const act = name => runUpdate(['local-sync', '--cache-dir', fixture.cache, '--' + name + '-console'], options);
+  return { state, act, directory: fixture.directory };
+}
+
+test('Console reserve and discard use the sealed candidate directory once each without preparing or applying a plan', finalizationOptions, async t => {
+  const { state, act, directory } = await consoleFixture(t);
+  const reserved = await act('reserve');
+  const target = { commit: state.commit, artifact: (await verifyRuntimeArtifact(directory)).sha256 };
+  assert.deepEqual(reserved, { protocol: 1, phase: 'reserved', reservation: 'f'.repeat(64), target, containerId: '1'.repeat(64) });
+  assert.deepEqual(await act('discard'), { protocol: 1, phase: 'discarded', reservation: reserved.reservation, target });
+  assert.deepEqual(state.calls, [['runtime', 'update', 'reserve', directory], ['runtime', 'update', 'discard', directory]]);
+  assert.equal(state.builds, 1);
+  await fs.appendFile(path.join(directory, 'packages/0/webapp/dist/BUILD.json'), ' ');
+  await assert.rejects(act('discard'), /changed after sealing/);
+  assert.equal(state.calls.length, 2);
+});
+
+test('Console reservations require a clean primary main at entry and again before executing the candidate', finalizationOptions, async t => {
+  const { state, act } = await consoleFixture(t);
+  const original = { branch: state.branch, gitDir: state.gitDir, dirty: state.dirty, commit: state.commit };
+  for (const change of [{ branch: 'topic' }, { gitDir: '/other/.git' }, { dirty: true }]) {
+    Object.assign(state, original, change);
+    await assert.rejects(act('reserve'), /primary main|Commit the local changes/);
+  }
+  assert.equal(state.builds, 0);
+  for (const change of [{ branch: '' }, { gitDir: '/other/.git' }, { dirty: true }, { commit: 'a'.repeat(40) }]) {
+    Object.assign(state, original);
+    state.afterVerification = () => Object.assign(state, change);
+    await assert.rejects(act('discard'), /primary main|changed after runtime preparation/);
+  }
+  assert.deepEqual(state.calls, []);
+});
+
+test('Console reservation rejects a mismatched or malformed receipt without retrying', finalizationOptions, async t => {
+  const { state, act } = await consoleFixture(t);
+  for (const replace of [
+    () => ({ digest: 'a'.repeat(64) }), result => ({ ...result, protocol: 2 }),
+    result => ({ ...result, phase: 'discarded' }), result => ({ ...result, reservation: '1' }),
+    result => ({ ...result, target: { ...result.target, artifact: 'a'.repeat(64) } }),
+    result => ({ ...result, target: { ...result.target, commit: 'a'.repeat(40) } }),
+    result => ({ ...result, containerId: undefined }), result => ({ ...result, containerId: '1' }),
+  ]) {
+    state.replace = replace;
+    const before = state.calls.length;
+    await assert.rejects(act('reserve'), /reservation receipt/);
+    assert.equal(state.calls.length, before + 1);
+  }
+  await assert.rejects(act('discard'), /reservation receipt/);
+});
+
+test('Console discard can release a valid older reservation once main has advanced', finalizationOptions, async t => {
+  const { state, act } = await consoleFixture(t);
+  const target = { commit: 'a'.repeat(40), artifact: '2'.repeat(64) };
+  state.replace = receipt => ({ ...receipt, target, containerId: '3'.repeat(64) });
+  assert.deepEqual((await act('discard')).target, target);
+  for (const invalid of [{ ...target, commit: 'unverified' }, { ...target, artifact: 'invalid' }]) {
+    state.replace = receipt => ({ ...receipt, target: invalid });
+    await assert.rejects(act('discard'), /reservation receipt/);
+  }
+});
 
 async function buildCacheFixture(t) {
   const fixture = await finalizationFixture(t);

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Pipeline } from '@xec-sh/ops/pipeline';
 import { fs, path, UserError } from '@xec-sh/ops';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
@@ -57,6 +57,12 @@ async function runUpdate(operation, target, values, options) {
     throw new UserError('--review requires the exact 64-character SHA-256 digest');
   const root = options.root ?? process.cwd();
   const run = options.run ?? releaseCommand;
+  const consoleAction = values.reserveConsole ? 'reserve' : values.discardConsole ? 'discard' : undefined;
+  const requirePrimary = async () => {
+    if ((await run(root, 'git', ['branch', '--show-current'])).trim() !== 'main' ||
+        (await run(root, 'git', ['rev-parse', '--absolute-git-dir'])).trim() !== path.join(root, '.git'))
+      throw new UserError('Console reservations require the primary main checkout');
+  };
   const output = options.progress ?? console.log;
   const progress = options.onProgress ?? options.progress ?? console.error;
   const published = version => (options.published ?? publishedPlatform)(root, version, {
@@ -65,6 +71,7 @@ async function runUpdate(operation, target, values, options) {
   if (values.cacheDir && (!local || target)) throw Error('--cache-dir applies only when building the current local revision');
   const inspection = operation === 'local-sync' && (values.status || values.rollback || values.reconcile);
   if (local && values.cli && !inspection) throw new UserError('Local updates require the candidate and its own CLI');
+  if (consoleAction) await requirePrimary();
   if (operation === 'local-sync' && target) throw new UserError('local-sync finalizes the current clean checkout');
   if ((values.rollback || values.reconcile) && values.cacheDir) throw new UserError('Recovery uses the reviewed installed runtime; inspect local-sync --status');
   const cache = values.cacheDir ?? process.env.OMNITRON_DEV_CACHE;
@@ -130,10 +137,25 @@ async function runUpdate(operation, target, values, options) {
     if (operation === 'local-stage') return call(['backend', 'install', runtime]);
     if (operation === 'local-sync') {
       if (!inspection) {
+        if (consoleAction) await requirePrimary();
         const stamp = await fs.readJson(path.join(candidate, 'BUILD.json'));
         const revision = (await run(root, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
         if (stamp.commit !== revision || stamp.dirty !== false || (await run(root, 'git', ['status', '--porcelain'])).trim())
           throw new UserError('The development checkout changed after runtime preparation. Commit the batch and prepare it again');
+        if (consoleAction) {
+          const { sha256 } = await fs.readJson(path.join(runtime, 'RUNTIME.json'));
+          const result = await call(['runtime', 'update', consoleAction, runtime]);
+          const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+          const reserve = consoleAction === 'reserve';
+          // Discard follows the journal's stopped allocation even after main advances.
+          if (result?.protocol !== 1 || result.phase !== (reserve ? 'reserved' : 'discarded') ||
+              !hash(result.reservation) || !hash(result.target?.artifact) ||
+              typeof result.target.commit !== 'string' || !/^[a-f0-9]{40}$/.test(result.target.commit) ||
+              (reserve && (result.target.artifact !== sha256 || result.target.commit !== revision)) ||
+              ((reserve || result.containerId !== undefined) && !hash(result.containerId)))
+            throw new UserError('Invalid Console reservation receipt for this operation');
+          return result;
+        }
       }
       const action = values.status ? ['status'] : values.rollback ? ['recover', values.review] : values.reconcile ? ['reconcile', values.review] :
         values.review ? ['apply', values.review] : ['prepare', runtime];
@@ -214,20 +236,42 @@ async function runUpdate(operation, target, values, options) {
     return result;
   };
   let result;
-  if (operation === 'local-sync' && values.review && !inspection) {
-    // The native status command verifies the seal and both build stamps before returning the installed path.
-    // Resolve through trusted source, even if the operator's global CLI or build cache is out of date.
-    const status = await invoke(process.execPath, ['--conditions=omnitron-source', '--import=tsx/esm',
-      path.join(root, 'apps/omnitron/src/cli/omnitron.ts')], ['runtime', 'update', 'status', values.review]);
-    const plan = [status?.receipt, status?.prepared].find(record => record?.digest === values.review)?.plan;
-    const runtime = status?.runtime;
-    if (!plan?.target || !runtime?.directory || !path.isAbsolute(runtime.directory) ||
-        plan.target.commit !== runtime.commit || plan.target.artifact !== runtime.artifact)
-      throw new UserError('The reviewed update has no matching verified installation');
-    result = await execute(path.join(runtime.directory, 'packages/0/dist'));
+  if (operation === 'local-sync' && values.review) {
+    // An older installed CLI can recover legacy reviews, but cannot account for
+    // a reserved container that has not reached the target allocation journal.
+    // Use the trusted reader even when --cli points at that older installation.
+    const read = journal => invoke(process.execPath, ['--conditions=omnitron-source', '--import=tsx/esm',
+      path.join(root, 'apps/omnitron/src/cli/omnitron.ts')], ['runtime', 'update', 'status', values.review, ...(journal ? ['--journal'] : [])]);
+    const reviewed = inspection ? (await read(true))?.receipt : undefined;
+    if (inspection && (reviewed?.digest !== values.review || !reviewed.plan?.target ||
+        createHash('sha256').update(JSON.stringify(reviewed.plan)).digest('hex') !== values.review))
+      throw new UserError('Recovery requires a matching local update receipt');
+    if (inspection && !Object.hasOwn(reviewed.plan, 'consoleReservation')) {
+      result = await execute(null);
+    } else {
+      // Full inspection verifies the installed bytes and both build stamps.
+      // Recovery is independent of the current Git revision and build cache.
+      const status = await read(false);
+      const records = inspection ? [status?.receipt] : [status?.receipt, status?.prepared];
+      const plan = records.find(record => record?.digest === values.review)?.plan;
+      const runtime = status?.runtime;
+      if (!plan?.target || !runtime?.directory || !path.isAbsolute(runtime.directory) ||
+          plan.target.commit !== runtime.commit || plan.target.artifact !== runtime.artifact)
+        throw new UserError('The reviewed update has no matching verified installation');
+      if (inspection && (JSON.stringify(plan) !== JSON.stringify(reviewed.plan) || !plan.consoleReservation ||
+          typeof plan.instance !== 'string' || !path.isAbsolute(plan.instance) ||
+          !/^[a-f0-9]{64}$/.test(plan.target.artifact) || !/^[a-f0-9]{40}$/.test(plan.target.commit) ||
+          runtime.directory !== path.join(plan.instance, 'runtime/releases', plan.target.artifact) ||
+          runtime.node !== path.join(runtime.directory, 'node') || runtime.cli !== path.join(runtime.directory, 'packages/0/dist/cli/omnitron.js')))
+        throw new UserError('The reserved Console recovery does not match the reviewed installation');
+      result = await execute(path.join(runtime.directory, 'packages/0/dist'));
+      if (inspection && (result?.digest !== values.review || JSON.stringify(result.plan) !== JSON.stringify(plan) ||
+          !(values.reconcile ? ['accepted'] : ['aborted', 'rolled-back']).includes(result.phase)))
+        throw new UserError('The installed candidate did not confirm the reserved Console recovery');
+    }
   } else if (local && !inspection && !target) {
     result = await withLocalRuntime(root, cache && path.resolve(root, cache), run, progress, execute,
-      { deferCleanup: operation === 'local-sync' || operation === 'local-stage', prepareInWorkspace: operation === 'local-sync',
+      { deferCleanup: operation === 'local-sync' || operation === 'local-stage', prepareInWorkspace: operation === 'local-sync' && !consoleAction,
         schedule: options.scheduleCleanup });
   } else {
     result = await execute(local && !inspection ? path.resolve(root, target) : null);
@@ -336,11 +380,19 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     });
   operation('local-sync', 'Prepare or apply a reviewed local batch, including Console and selected stacks')
     .option('--cache-dir <directory>', 'Private retained build directory for the current local revision')
+    .addOption(program.createOption('--reserve-console', 'Preallocate the verified candidate Console without stopping services')
+      .conflicts(['discardConsole', 'cli', 'status', 'review', 'rollback', 'reconcile']))
+    .addOption(program.createOption('--discard-console', 'Release the unused Console reservation recorded by this instance')
+      .conflicts(['reserveConsole', 'cli', 'status', 'review', 'rollback', 'reconcile']))
     .option('--review <sha256>', 'Apply or recover exactly this reviewed local plan')
     .option('--rollback', 'Recover the reviewed local plan; requires --review')
     .addOption(program.createOption('--reconcile', 'Confirm an already serving candidate without restarting; requires --review').conflicts(['rollback', 'status', 'cacheDir']))
     .addOption(program.createOption('--status', 'Inspect local state without preparing a build')
       .conflicts(['review', 'rollback', 'reconcile', 'cacheDir']))
-    .action(values => runUpdate('local-sync', undefined, values, options));
+    .action((values, command) => {
+      if ((values.reserveConsole || values.discardConsole) && command.optsWithGlobals().dryRun)
+        throw new UserError('A dry run cannot reserve or discard a Console');
+      return runUpdate('local-sync', undefined, values, options);
+    });
   update.action(() => update.help());
 }

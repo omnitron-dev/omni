@@ -7,6 +7,8 @@ import { withInstancePolicy } from '../config/saved.js';
 import { readPrivateRecord, writePrivateRecord } from './execution-journal.js';
 import { RUNTIME_UPDATE_TERMINAL_PHASES } from '../shared/dto/runtime-update.js';
 import { RuntimeObservationUnconfirmed } from './runtime-observation.js';
+import { ConsoleReservation, type ConsoleReservationHost, type ConsoleReservationResult } from './console-reservation.js';
+export type { ConsoleReservationResult } from './console-reservation.js';
 import type {
   PreparedRuntimeUpdate, RuntimeUpdateAcceptance, RuntimeUpdateApplication, RuntimeUpdatePhase,
   RuntimeUpdatePlan, RuntimeUpdateReceipt, RuntimeUpdateReference, RuntimeUpdateRetiringIdentity,
@@ -61,6 +63,7 @@ function assertGuardianReference(plan: RuntimeUpdatePlan, reference: NonNullable
 }
 
 export interface RuntimeUpdateActions {
+  readonly consoleReservation?: ConsoleReservationHost;
   prepare(reviewed?: RuntimeUpdatePlan): Promise<RuntimeUpdatePlan>;
   /** Allocate the selected Console before admission or retirement of the serving processes. */
   prepareConsole(plan: RuntimeUpdatePlan, direction: 'target' | 'previous',
@@ -132,15 +135,22 @@ export async function readPreparedRuntimeUpdate(directory: string): Promise<Prep
   return prepared;
 }
 
-/** Persist intent before each native operation. Interrupted updates require explicit recovery. */
-export async function runRuntimeUpdate({ actions, directory, operation, digest: review, progress = () => {} }: {
+interface UpdateOptions {
   actions: RuntimeUpdateActions;
   directory: string;
-  operation: 'prepare' | 'apply' | 'recover' | 'reconcile';
   digest?: string;
   progress?: (phase: RuntimeUpdatePhase) => void;
-}): Promise<PreparedRuntimeUpdate | RuntimeUpdateReceipt> {
-  if (review !== undefined && !hash.test(review) || operation !== 'prepare' && !review || operation === 'prepare' && review)
+}
+type ReviewOperation = 'prepare' | 'apply' | 'recover' | 'reconcile';
+type ReservationOperation = 'reserve' | 'discard';
+
+/** Persist intent before each native operation. Interrupted updates require explicit recovery. */
+export function runRuntimeUpdate(options: UpdateOptions & { operation: ReservationOperation }): Promise<ConsoleReservationResult>;
+export function runRuntimeUpdate(options: UpdateOptions & { operation: ReviewOperation }): Promise<PreparedRuntimeUpdate | RuntimeUpdateReceipt>;
+export async function runRuntimeUpdate({ actions, directory, operation, digest: review, progress = () => {} }:
+  UpdateOptions & { operation: ReviewOperation | ReservationOperation }): Promise<PreparedRuntimeUpdate | RuntimeUpdateReceipt | ConsoleReservationResult> {
+  const reviewed = operation === 'apply' || operation === 'recover' || operation === 'reconcile';
+  if (reviewed ? !review || !hash.test(review) : review !== undefined || !['prepare', 'reserve', 'discard'].includes(operation))
     throw Error('Use the full SHA-256 of the local update plan with apply or recover');
   await fs.mkdir(directory, { mode: 0o700, recursive: true });
   return withKernelFileLock(path.join(directory, 'update.lock'), async () => {
@@ -178,7 +188,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     const prepareConsole = async (plan: RuntimeUpdatePlan, direction: 'target' | 'previous') => {
       if (!plan.consolePublication || !record) return;
       const timing = record.consoleAllocation?.[direction] ?? { startedAt: new Date().toISOString(),
-        ...(direction === 'target' && { creation: randomUUID() }) };
+        ...(direction === 'target' && { creation: plan.consoleReservation?.creation ?? randomUUID() }) };
       const allocating = { consoleAllocation: { ...record.consoleAllocation, [direction]: timing } };
       // An accepted candidate is still serving. Fence manual Console operations
       // before preparing its rollback, using a phase understood by old controllers.
@@ -217,6 +227,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       const pending = await actions.releaseAdmission(prior.plan, prior.digest, false, { creation: cleanup.creation });
       if (pending) {
         if (pending !== cleanup.creation) throw Error('Deferred Console cleanup identity changed');
+        if (operation === 'reserve') throw Error('A previous Console creation still awaits cleanup');
         return;
       }
       const consoleCleanup = { ...cleanup, completedAt: new Date().toISOString() };
@@ -295,7 +306,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       return recover();
     }
     if (record && !finished.has(record.phase) && !resumeAllocation) throw Error('A local update is unfinished (' + record.phase + '). Inspect its status and recover its exact plan ' + record.digest);
-    if (operation === 'prepare') {
+    if (operation === 'prepare' || operation === 'reserve') {
       if (record) await finishCleanup(record);
       for (const file of await fs.readdir(directory)) {
         if (!/^[a-f0-9]{64}\.json$/.test(file) || file === record?.digest + '.json') continue;
@@ -304,6 +315,16 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
         validateRuntimeUpdateReceipt(prior, file.slice(0, -5));
         await finishCleanup(prior);
       }
+    }
+    const reservations = new ConsoleReservation(directory);
+    const pending = await reservations.pending(record, async creation => {
+      if (!record || await actions.releaseAdmission(record.plan, record.digest, false, undefined, creation))
+        throw Error('Console reservation cleanup is unconfirmed');
+    });
+    if (operation === 'reserve' || operation === 'discard') {
+      if (!actions.consoleReservation) throw Error('This host cannot reserve a stopped Console');
+      if (operation === 'discard') return reservations.discard(actions.consoleReservation, pending);
+      return reservations.reserve(actions.consoleReservation, await actions.prepare(), pending);
     }
     if (record?.phase === 'accepted' && review === record.digest) {
       await actions.accept(record.plan, 'target', true);
@@ -319,7 +340,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     }
     const observed = await actions.prepare(prepared?.plan);
     const preflightHealth: NonNullable<RuntimeUpdateReceipt['preflightHealth']> = [];
-    let plan = prepared ? retainReviewedHealth(observed, prepared.plan, preflightHealth) : observed;
+    let plan = reservations.attach(prepared ? retainReviewedHealth(observed, prepared.plan, preflightHealth) : observed, pending);
     // A repeated review of unchanged inputs must never reuse a retired Docker name.
     if (plan.consolePublication) {
       const attempted = new Set<string>();

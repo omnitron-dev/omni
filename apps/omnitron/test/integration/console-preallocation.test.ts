@@ -116,10 +116,11 @@ async function execute(args: string[], timeout?: number) {
     }
     case 'rename': {
       const item = inspect(args.at(-2)!);
-      expect(args).toEqual(['container', 'rename', '--', item.Id, canonical]);
-      if ([...containers.values()].some(value => value.Name === '/' + canonical)) throw refused('Canonical name is in use');
+      expect(args).toEqual(['container', 'rename', '--', item.Id, ref]);
+      if (ref !== canonical) expect(ref).toMatch(new RegExp('^' + canonical + '-prepared-[a-f0-9]{64}-target$'));
+      if ([...containers.values()].some(value => value.Name === '/' + ref)) throw refused('Console name is in use');
       beforeRename();
-      item.Name = '/' + canonical;
+      item.Name = '/' + ref;
       events.push('rename ' + item.Id);
       afterRename();
       return { stdout: '' };
@@ -805,4 +806,149 @@ it.each(['rename', 'start'] as const)('can restore after Docker definitively ref
   await allocation('target').discard(true);
   expect([...containers.keys()]).toEqual([inspect(canonical).Id]);
   expect(events.filter(event => event.startsWith('start'))).toEqual(['start ' + inspect(canonical).Id]);
+});
+
+const reserveDigest = '5'.repeat(64), reserveCreation = 'bbc27df9-7d4a-468b-936c-26fe74d92d57';
+async function reservation() {
+  await fs.mkdir(directory, { mode: 0o700 });
+  const fixture = scenario();
+  const selected = (digest: string) =>
+    new ReviewedConsoleAllocation(home, digest, 'target', target, fixture.plan.consolePublication!, target);
+  const reserve = selected(reserveDigest);
+  const claim = (id: string) => selected(fixture.digest).claimReserve(reserveDigest, reserveCreation, id, targetText());
+  const cancel = (id: string) => selected(fixture.digest).discardClaim(reserveDigest, reserveCreation, id);
+  return { ...fixture, selected, reserve, claim, cancel, name: canonical + '-prepared-' + fixture.digest + '-target' };
+}
+
+it.each([2, 8])('observes a reservation %i hours after a lost create, binds it once and supports ordinary rollback', async hours => {
+  const { reserve, claim, allocation, name, ids, selected } = await reservation();
+  let late: ReturnType<typeof native>, offset = 0;
+  const clock = performance.now.bind(performance);
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => clock() + offset);
+  afterCreate = () => {
+    late = [...containers.values()].find(item => item.State.Status === 'created')!;
+    containers.delete(late.Id);
+    offset += 1_210_000;
+    throw lost();
+  };
+  try { await expect(reserve.prepareReserve(targetText(), reserveCreation, false)).rejects.toThrow('unconfirmed'); }
+  finally { now.mockRestore(); afterCreate = () => {}; }
+  const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + hours * 3600_000);
+  try {
+    const checks: number[] = [];
+    onInspect = (ref, timeout) => { if (ref === late.Name.slice(1)) checks.push(timeout!); };
+    await expect(reserve.prepareReserve(targetText(), reserveCreation, false)).rejects.toThrow('already been issued');
+    await expect(reserve.prepareReserve(targetText(), reserveCreation, true)).rejects.toThrow('not yet visible');
+    expect(checks).toHaveLength(1);
+    expect(checks[0]).toBeLessThanOrEqual(5000);
+    containers.set(late!.Id, late!);
+    const id = await selected(reserveDigest).prepareReserve(targetText(), reserveCreation, true);
+    expect(id).toBe(late!.Id);
+    await expect(reserve.releaseCanonical()).rejects.toThrow();
+    await claim(id);
+    expect(inspect(id).Name).toBe('/' + name);
+    await claim(id);
+    await expect(selected('9'.repeat(64)).claimReserve(reserveDigest, reserveCreation, id, targetText())).rejects.toThrow();
+    await expect(reserve.discard(false, undefined, reserveCreation)).rejects.toThrow();
+    await allocation('target').prepare(targetText(), undefined, { creation: reserveCreation, observeOnly: true });
+    await allocation('target').verify();
+    expect(await served()).toBe(previous.commit);
+    expect(pids()).toEqual(ids);
+    expect(events.map(event => event.split(' ')[0])).toEqual(['create', 'rename']);
+    await allocation('target').publish(consoleSpecification(home, dist(target), port, address), targetText());
+    expect(await served()).toBe(target.commit);
+    await allocation('previous').prepare(targetText());
+    await allocation('previous').publish(consoleSpecification(home, dist(previous), port, address), targetText());
+    expect(await served()).toBe(previous.commit);
+    expect(await fs.readFile(configFile, 'utf8')).toBe(retainedText);
+  } finally { later.mockRestore(); }
+});
+
+it('recovers a claim by immutable ID after losing both rename acknowledgement and observation', async () => {
+  const { reserve, claim, name, allocation } = await reservation();
+  const id = await reserve.prepareReserve(targetText(), reserveCreation, false);
+  afterRename = () => { onInspect = () => { throw lost(); }; throw lost(); };
+  await expect(claim(id)).rejects.toThrow();
+  onInspect = () => {};
+  expect(inspect(id).Name).toBe('/' + name);
+  await claim(id);
+  await allocation('target').verify();
+  expect(events.filter(event => event.startsWith('rename'))).toEqual(['rename ' + id]);
+  expect(await served()).toBe(previous.commit);
+});
+
+it.each(['before', 'unanswered', 'renamed', 'confirmed'] as const)('cancels only the reserved ID at %s transfer', async phase => {
+  const { reserve, claim, cancel, allocation, selected } = await reservation();
+  const id = await reserve.prepareReserve(targetText(), reserveCreation, false);
+  if (phase === 'unanswered') {
+    let calls = 0;
+    beforeRename = () => { ++calls; throw lost(); };
+    await expect(claim(id)).rejects.toThrow('unconfirmed');
+    await expect(claim(id)).rejects.toThrow('unconfirmed');
+    expect(calls).toBe(1);
+  } else if (phase === 'renamed') {
+    afterRename = () => { onInspect = () => { throw lost(); }; throw lost(); };
+    await expect(claim(id)).rejects.toThrow();
+    onInspect = () => {};
+  } else if (phase === 'confirmed') await claim(id);
+  await cancel(id);
+  await cancel(id);
+  await expect(claim(id)).rejects.toThrow();
+  await expect(selected('9'.repeat(64)).claimReserve(reserveDigest, reserveCreation, id, targetText())).rejects.toThrow();
+  await expect(reserve.prepareReserve(targetText(), reserveCreation, true)).rejects.toThrow();
+  await expect(allocation('target').prepare(targetText(), undefined, { creation: reserveCreation, observeOnly: true })).rejects.toThrow();
+  expect(events.filter(event => event.startsWith('remove'))).toEqual(['remove ' + id]);
+  expect([...containers.keys()]).toEqual([originalId]);
+  expect(await served()).toBe(previous.commit);
+});
+
+it.each(['spec', 'mount', 'id', 'name', 'creation', 'incumbent', 'config', 'render', 'running', 'canceled'] as const)(
+  'does not adopt a reservation with a changed %s', async fault => {
+    const { reserve, allocation, name } = await reservation();
+    const id = await reserve.prepareReserve(targetText(), reserveCreation, false);
+    const staged = inspect(id);
+    if (fault === 'spec') staged.Config.Labels['omnitron.spec-hash'] = 'd'.repeat(64);
+    if (fault === 'mount') staged.Mounts[0]!.RW = true;
+    if (fault === 'name') staged.Name = '/' + name;
+    if (fault === 'incumbent') inspect(originalId).State.Status = 'exited';
+    if (fault === 'config') { await fs.rename(configFile, configFile + '.old'); await fs.writeFile(configFile, retainedText); }
+    if (fault === 'running') staged.State.Status = 'running';
+    if (fault === 'canceled') await reserve.discard(false, undefined, reserveCreation);
+    const nonce = fault === 'creation' ? '4' + reserveCreation.slice(1) : reserveCreation;
+    await expect(allocation('target').claimReserve(reserveDigest, nonce, fault === 'id' ? originalId : id,
+      fault === 'render' ? targetText() + '# changed' : targetText())).rejects.toThrow();
+    expect(events.map(event => event.split(' ')[0])).toEqual(fault === 'canceled' ? ['create', 'remove'] : ['create']);
+    expect(inspect(canonical).Id).toBe(originalId);
+  });
+
+it('fences cancellation on an unexpected native name and retries cleanup without new publication authority', async () => {
+  const { reserve, cancel, claim, name } = await reservation();
+  const id = await reserve.prepareReserve(targetText(), reserveCreation, false);
+  const staged = inspect(id), original = staged.Name;
+  staged.Name = '/' + name;
+  await expect(cancel(id)).rejects.toThrow('another creation');
+  expect(containers.has(id)).toBe(true);
+  staged.Name = original;
+  await expect(claim(id)).rejects.toThrow();
+  await cancel(id);
+  expect([...containers.keys()]).toEqual([originalId]);
+});
+
+it('after failing before the creation journal, a repeated reservation only observes and never issues create', async () => {
+  const { ConsoleReservation } = await import('../../src/daemon/console-reservation.js');
+  const { plan } = await reservation();
+  const reservations = new ConsoleReservation(directory);
+  const persist = journal.writePrivateRecord, fault = Error('Creation journal unavailable');
+  const writes = vi.spyOn(journal, 'writePrivateRecord').mockImplementation(async (name, data) => {
+    if (name.endsWith('-console-target.json')) throw fault;
+    await persist(name, data);
+  });
+  try { await expect(reservations.reserve(host.consoleReservation!, plan, null)).rejects.toThrow(fault.message); }
+  finally { writes.mockRestore(); }
+  const pending = await reservations.pending(null);
+  expect(pending).toMatchObject({ phase: 'allocating' });
+  await expect(reservations.reserve(host.consoleReservation!, plan, pending)).rejects.toThrow('No matching pending Console creation');
+  await expect(reservations.discard(host.consoleReservation!, pending)).resolves.toMatchObject({ phase: 'discarded' });
+  expect(events).toEqual([]);
+  expect(await served()).toBe(previous.commit);
 });

@@ -762,6 +762,8 @@ interface PreparedCreateObservation {
 }
 export type PreparedContainerAction =
   | { operation: 'allocate' | 'discover'; creation: string; id?: string; observation?: PreparedCreateObservation }
+  | { operation: 'observe'; creation: string; id?: string }
+  | { operation: 'claim'; creation: string; id: string; stagedName: string; issued: boolean; record: () => Promise<void> }
   | { operation: 'verify'; creation: string; id: string }
   | { operation: 'discard'; creation: string; id?: string; recordId: RecordPreparedId; unobservedId?: true }
   | { operation: 'discard'; creation: string; id: string; recordId?: RecordPreparedId }
@@ -774,6 +776,8 @@ export async function preparedContainer(config: ResolvedContainer, action: Prepa
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(action.creation) ||
       action.id !== undefined && !/^[a-f0-9]{64}$/.test(action.id) ||
       action.operation === 'discard' && (!action.id || action.recordId !== undefined) && typeof action.recordId !== 'function' ||
+      action.operation === 'claim' && (!action.id || typeof action.record !== 'function' || typeof action.issued !== 'boolean' ||
+        !action.stagedName || action.stagedName === config.name) ||
       action.operation === 'verify' && !action.id) throw Error('Invalid prepared Docker allocation identity');
   return provisionContainer(config, { fullId: true, pull: 'never' }, action);
 }
@@ -894,7 +898,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
   // deadline as an uninterrupted call for the remainder of this observation.
   const observation = preallocating ? staged.observation : undefined;
   const elapsed = observation ? Date.now() - observation.issuedAt : 0;
-  const budget = (preallocating ? 2 : 1) * LONG_REQUEST_TIMEOUT;
+  const budget = staged?.operation === 'observe' ? 5000 : (preallocating ? 2 : 1) * LONG_REQUEST_TIMEOUT;
   if (observation && (!Number.isSafeInteger(observation.issuedAt) || observation.issuedAt < 1 || elapsed < 0 || elapsed >= budget))
     throw Error('The Console allocation observation window has expired');
   const deadline = performance.now() + budget - elapsed;
@@ -918,7 +922,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
     const ref = id ?? config.name;
     const raw = await inspectDockerContainer(ref, Boolean(staged), id, remaining('inspection', id));
     if (!raw) return null;
-    if ((raw.Name !== '/' + config.name && !(staged?.operation === 'publish' && raw.Name === '/' + staged.stagedName)) ||
+    if ((raw.Name !== '/' + config.name && !((staged?.operation === 'publish' || staged?.operation === 'claim') && raw.Name === '/' + staged.stagedName)) ||
         raw.Config?.Labels?.['omnitron.creation'] !== creation)
       throw Error(`Container '${config.name}' belongs to another creation`);
     const actual = containerObservation(raw, ref, true);
@@ -1012,6 +1016,30 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
   };
 
   if (staged) {
+    if (staged.operation === 'observe') {
+      // Revisit a suspended reservation once. No create, polling or renewed observation window.
+      const state = await inspect(staged.id);
+      if (!state) throw new PreparedContainerNotObserved('Docker reservation is not yet visible for ' + config.name);
+      if (state.status !== 'created') throw Error('Docker reservation is not in Created state for ' + config.name);
+      return state.id;
+    }
+    if (staged.operation === 'claim') {
+      // The final reviewed name is needed by both the new and the retained runtime.
+      // A lost reply permits only readback of the original ID, never a second rename.
+      const { id } = staged;
+      let state = await inspect(id);
+      if (!staged.issued) {
+        if (state?.name !== staged.stagedName || state.status !== 'created')
+          throw Error('The reserved Docker container changed before its claim');
+        await staged.record();
+        try { await executeDocker(['container', 'rename', '--', id, config.name], { timeout: Math.ceil(remaining('rename', id) / 2) }); }
+        catch (error) { if (definiteDockerFailure(error)) throw error; }
+        state = await inspect(id);
+      }
+      if (state?.name !== config.name || state.status !== 'created')
+        throw Error('Docker reservation rename is unconfirmed for ' + id);
+      return state.id;
+    }
     if (staged.operation === 'publish') {
       const id = staged.id;
       let state = await inspect(id);

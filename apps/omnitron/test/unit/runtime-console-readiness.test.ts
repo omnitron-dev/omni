@@ -6,6 +6,7 @@ import { assertRuntimeConsoleStartup } from '../../src/daemon/runtime-update-hos
 import { RuntimeObservationPending, RuntimeObservationUnconfirmed, observeRuntimeUntil } from '../../src/daemon/runtime-observation.js';
 import { readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
 import type { RuntimeUpdateActions } from '../../src/daemon/runtime-update.js';
+import type { ConsoleReservationRequest } from '../../src/daemon/console-reservation.js';
 import type { RuntimeUpdatePlan, RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtime-update.js';
 import type { BackendRuntimeStatus } from '../../src/shared/dto/backend.js';
 
@@ -52,6 +53,114 @@ it('allows an older status to proceed to the mandatory independent native Consol
   const plan = planFor(), status = statusFor(plan, 'target', 'ready');
   delete status.execution!.consoleStartup;
   expect(() => assertRuntimeConsoleStartup(status, plan, 'target')).not.toThrow();
+});
+
+async function reserveFixture() {
+  const instance = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'console-reservation-')));
+  homes.push(instance);
+  const directory = path.join(instance, 'runtime/local-updates');
+  const plan = planFor(instance);
+  plan.consolePublication = { containerId: '1'.repeat(64), port: 9800, address: '127.0.0.1',
+    configuration: { device: '4', inode: '8', sha256: '2'.repeat(64) } };
+  const id = '3'.repeat(64);
+  const reserve = vi.fn(async (_request: ConsoleReservationRequest, _observe: boolean) => id);
+  const discard = vi.fn(async () => {});
+  const actions: RuntimeUpdateActions = {
+    prepare: vi.fn(async () => structuredClone(plan)),
+    consoleReservation: { reserve, discard },
+    admit: vi.fn(async () => {}), releaseAdmission: vi.fn(async () => {}), prepareConsole: vi.fn(async () => {}),
+    retireConsole: vi.fn(async () => {}), validateStop: vi.fn(async () => {}), stop: vi.fn(async () => {}),
+    start: vi.fn(async () => {}), assertStopped: vi.fn(async () => {}), canRestore: vi.fn(async () => false),
+    withRollbackAdmission: async (_, _owner, stop) => stop(), validateRestore: vi.fn(async () => {}),
+    captureForRollback: vi.fn(async () => plan.before),
+    accept: vi.fn(async () => ({ backend: plan.target.artifact, owner: plan.target.artifact, guardian: plan.target.artifact,
+      ownerId: 'target', console: plan.target, stacks: [], watches: [] })),
+  };
+  const request = (operation: 'reserve' | 'discard') => runRuntimeUpdate({ actions, directory, operation });
+  const prepare = () => runRuntimeUpdate({ actions, directory, operation: 'prepare' });
+  const apply = (digest: string) => runRuntimeUpdate({ actions, directory, operation: 'apply', digest });
+  return { plan, actions, directory, reserve, discard, request, prepare, apply, id };
+}
+
+it('reserves without pausing applications, then binds exactly once to a new PID inventory', async () => {
+  const { plan, actions, directory, reserve, request, prepare, apply, id } = await reserveFixture();
+  const before = await prepare();
+  const reserved = await request('reserve');
+  expect(await readRuntimeUpdateReceipt(directory)).toBeNull();
+  expect(reserved).toMatchObject({ phase: 'reserved', containerId: id });
+  expect(actions.admit).not.toHaveBeenCalled();
+  expect(actions.prepareConsole).not.toHaveBeenCalled();
+  expect(actions.stop).not.toHaveBeenCalled();
+  await expect(apply(before.digest)).rejects.toThrow(/plan changed/);
+  const next = await prepare();
+  plan.before.retiredPids = [501];
+  await expect(apply(next.digest)).rejects.toThrow(/plan changed/);
+  const fresh = await prepare();
+  expect(fresh.digest).not.toBe(next.digest);
+  const creation = reserve.mock.calls[0]![0].creation;
+  expect(fresh.plan.consoleReservation).toEqual({ creation, containerId: id, reservation: reserved.reservation });
+  expect(actions.stop).not.toHaveBeenCalled();
+  await expect(apply(fresh.digest)).resolves.toMatchObject({ phase: 'accepted' });
+  await expect(apply(fresh.digest)).resolves.toMatchObject({ phase: 'accepted' });
+  expect(actions.prepareConsole).toHaveBeenCalledExactlyOnceWith(fresh.plan, 'target', { creation, observeOnly: false });
+  expect(actions.stop).toHaveBeenCalledTimes(1);
+  expect(reserve).toHaveBeenCalledTimes(1);
+  await expect(request('discard')).rejects.toThrow(/No unassigned/);
+});
+
+it('only observes an uncertain creation and refuses a second ID or a changed incumbent', async () => {
+  const { plan, actions, reserve, request, prepare, id } = await reserveFixture();
+  reserve.mockRejectedValueOnce(new Error('lost Docker response'));
+  await expect(request('reserve')).rejects.toThrow('lost Docker response');
+  await expect(prepare()).rejects.toThrow(/pending Console/);
+  const reserved = await request('reserve');
+  expect(reserved.containerId).toBe(id);
+  expect(reserve.mock.calls[1]).toEqual([reserve.mock.calls[0]![0], true]);
+  reserve.mockResolvedValueOnce('4'.repeat(64));
+  await expect(request('reserve')).rejects.toThrow(/identity changed/);
+  plan.consolePublication!.containerId = '5'.repeat(64);
+  await expect(request('reserve')).rejects.toThrow(/outstanding/);
+  await expect(prepare()).rejects.toThrow(/pending Console/);
+  expect(actions.admit).not.toHaveBeenCalled();
+  expect(actions.stop).not.toHaveBeenCalled();
+});
+
+it('keeps a failed discard fenced, even after a checkout change', async () => {
+  const { plan, actions, request, prepare, apply, discard, reserve } = await reserveFixture();
+  const reserved = await request('reserve');
+  const approved = await prepare();
+  discard.mockRejectedValueOnce(new Error('unconfirmed removal'));
+  plan.target.commit = 'f'.repeat(40);
+  await expect(request('discard')).rejects.toThrow(/unconfirmed/);
+  await expect(request('reserve')).rejects.toThrow(/outstanding/);
+  await expect(apply(approved.digest)).rejects.toThrow(/pending Console/);
+  await expect(request('discard')).resolves.toMatchObject({ ...reserved, phase: 'discarded' });
+  await expect(apply(approved.digest)).rejects.toThrow(/plan changed/);
+  expect((await request('reserve')).reservation).not.toBe(reserved.reservation);
+  expect(reserve).toHaveBeenCalledTimes(2);
+  expect(actions.stop).not.toHaveBeenCalled();
+});
+
+it('cannot reuse a reservation from an aborted plan', async () => {
+  const { actions, reserve, request, prepare, apply, directory } = await reserveFixture();
+  const held = await request('reserve');
+  const reviewed = await prepare();
+  vi.mocked(actions.prepareConsole).mockRejectedValueOnce(new Error('interrupted claim'));
+  await expect(apply(reviewed.digest)).rejects.toThrow(/interrupted claim/);
+  expect(await readRuntimeUpdateReceipt(directory)).toMatchObject({ phase: 'aborted' });
+  expect(actions.releaseAdmission).toHaveBeenCalledWith(reviewed.plan, reviewed.digest, false, undefined,
+    reserve.mock.calls[0]![0].creation);
+  // A legacy recovery can record "aborted" after checking only the
+  // destination journal. An unresolved source must still fence creation.
+  vi.mocked(actions.releaseAdmission).mockRejectedValueOnce(new Error('unresolved source'));
+  await expect(request('reserve')).rejects.toThrow('unresolved source');
+  expect(reserve).toHaveBeenCalledTimes(1);
+  const next = await prepare();
+  expect(actions.releaseAdmission).toHaveBeenCalledTimes(3);
+  expect(next.plan.consoleReservation).toBeUndefined();
+  expect((await request('reserve')).reservation).not.toBe(held.reservation);
+  expect(actions.admit).not.toHaveBeenCalled();
+  expect(actions.stop).not.toHaveBeenCalled();
 });
 
 it('keeps an uncertain candidate available and restores only through an explicit exact-digest recovery', async () => {

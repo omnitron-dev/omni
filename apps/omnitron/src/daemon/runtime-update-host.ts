@@ -37,6 +37,7 @@ import type { ManagedRuntime } from './managed-runtime.js';
 import type { RuntimeSelection } from './runtime-installation.js';
 import type { StackStartReview, SelectedRelease } from '../shared/dto/project.js';
 import type { RuntimeUpdateActions, RuntimeUpdateRestoration } from './runtime-update.js';
+import type { ConsoleReservationRequest } from './console-reservation.js';
 import type { RuntimeRestartConfiguration, RuntimeRestartReview, RuntimeUpdateIdentity, RuntimeUpdateRetiringIdentity, RuntimeUpdateInfrastructure, RuntimeUpdatePlan, RuntimeUpdateProjectObservation, RuntimeUpdateStack, RuntimeUpdateStackObservation, RuntimeUpdateStatusObservation, RuntimeUpdateSelection, ReviewedRuntimeUpdateStack, VerifiedRuntimeReference } from '../shared/dto/runtime-update.js';
 
 export type RuntimeUpdateCall = <T>(argv: readonly string[], options?: { timeoutMs?: number; signal?: AbortSignal }) => Promise<T>;
@@ -363,6 +364,10 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     return release && plan.consolePublication
       ? new ReviewedConsoleAllocation(home, runtimeUpdatePlanDigest(plan), direction, release, plan.consolePublication, plan.target) : null;
   };
+  const reservedConsole = (request: ConsoleReservationRequest) => {
+    if (request.instance !== home) throw Error('Console reservation belongs to another instance');
+    return new ReviewedConsoleAllocation(home, request.reservation, 'target', request.target, request.publication, request.target);
+  };
   const installationState = async (observation?: RuntimeObservation) => {
     const state = await observeCall<{ directory: string; selection: RuntimeSelection | null; activation: unknown }>(['backend', 'installation'], observation);
     if (state.directory !== installation || (!state.selection || !hash.test(state.selection.current)) || state.activation) throw Error('Local native installation is unsettled or belongs to another instance');
@@ -638,6 +643,23 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     await allocation(plan, 'target')?.discard(true);
   };
   return {
+    consoleReservation: {
+      async reserve(request, observeOnly) {
+        if (request.target.artifact !== reference.artifact || request.target.commit !== reference.commit)
+          throw Error('The installed Console differs from its reservation');
+        const { generateNginxConfig } = await import('../webapp/webapp.service.js');
+        const { port } = request.publication;
+        const web = await consoleState(undefined, true);
+        if (web.artifact !== request.previous.artifact || web.commit !== request.previous.commit ||
+            !isDeepStrictEqual(web.publication, request.publication)) throw Error('The incumbent Console changed before reservation');
+        progress(observeOnly ? 'Checking the existing stopped Console.' : 'Reserving a stopped Console before local update review.');
+        return reservedConsole(request).prepareReserve(generateNginxConfig('host.docker.internal', port + 1, port + 2),
+          request.creation, observeOnly);
+      },
+      async discard(request) {
+        await reservedConsole(request).discard(false, undefined, request.creation);
+      },
+    },
     async prepare(reviewed?: RuntimeUpdatePlan): Promise<RuntimeUpdatePlan> {
       assertLocalUpdatePlatform();
       await inspectedRuntime(reference);
@@ -712,8 +734,14 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       const timer = setInterval(() => progress('Waiting for Docker to confirm the prepared Console (' +
         Math.floor((performance.now() - started) / 1000) + 's). The serving processes have not been stopped.'), 60_000);
       try {
-        await selected.prepare(generateNginxConfig('host.docker.internal', port + 1, port + 2),
-          proof ? { directory: reference.directory, assertUnchanged: proof.assertUnchanged } : undefined, issue);
+        const rendered = generateNginxConfig('host.docker.internal', port + 1, port + 2);
+        const reserved = direction === 'target' && plan.consoleReservation;
+        if (reserved) {
+          if (issue?.creation !== reserved.creation) throw Error('The Console reservation nonce changed');
+          await selected.claimReserve(reserved.reservation, reserved.creation, reserved.containerId, rendered);
+        }
+        await selected.prepare(rendered, proof ? { directory: reference.directory, assertUnchanged: proof.assertUnchanged } : undefined,
+          reserved ? { creation: reserved.creation, observeOnly: true } : issue);
       } finally { clearInterval(timer); }
     },
     async retireConsole(plan, direction) {
@@ -738,6 +766,13 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     },
     async releaseAdmission(plan, planDigest, requested, defer, expectedCreation) {
       if (requested) await runtimeControl(service => service.runtimeRestartRelease({ planDigest }), plan.before.backendPid);
+      if (plan.consoleReservation) {
+        const selected = allocation(plan, 'target');
+        const { reservation, creation, containerId } = plan.consoleReservation;
+        if (!selected || expectedCreation !== undefined && expectedCreation !== creation)
+          throw Error('Cannot verify the reserved Console during admission release');
+        return selected.discardClaim(reservation, creation, containerId);
+      }
       return allocation(plan, 'target')?.discard(false, requested ? undefined : defer, expectedCreation);
     },
     async validateStop(previous, plan, rollbackPlan, verifyAllocation = true) {

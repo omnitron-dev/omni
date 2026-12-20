@@ -1,0 +1,343 @@
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { compareProcessLifetimes, readProcessLifetime } from '@omnitron-dev/common/process-identity';
+import { verifyRuntimeArtifact } from '../shared/runtime-artifact.js';
+import type { StackStartReview, StackStopReview } from '../shared/dto/project.js';
+import type {
+  PreparedRuntimeUpdate, RuntimeUpdateAcceptance, RuntimeUpdateIdentity, RuntimeUpdateInfrastructure, RuntimeUpdatePlan,
+  RuntimeUpdateReceipt, RuntimeUpdateRetiringIdentity, RuntimeUpdateStack, RuntimeUpdateStatusObservation, SystemPairProject,
+} from '../shared/dto/runtime-update.js';
+import { assertBackendMigrationsCompatible } from './backend-candidate.js';
+import { sourceControllerJournalCheck } from './controller-journal-compatibility.js';
+import { readManagedRuntime } from './managed-runtime.js';
+import { assertCleanManagedShutdown } from './owner-reconciliation.js';
+import { RuntimeObservationConflict, RuntimeObservationPending, RuntimeObservationUnconfirmed,
+  observeRuntimeUntil, observeStartingController, withRuntimeObservation, type RuntimeObservation } from './runtime-observation.js';
+import { readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest, type RuntimeUpdateActions } from './runtime-update.js';
+import { assertRetiringOwnerExited, assertRollbackStackScope, reviewRuntimeInfrastructure,
+  withServingRollbackAdmission, type RuntimeUpdateCall } from './runtime-update-host.js';
+import { createSystemPairAdmission } from './system-pair-admission.js';
+import { checkPairProjects } from './system-pair-projects.js';
+import { assertNoSystemPairConsole, assertSystemPairStop, assertSystemPairAccount, assertSystemPairMembers,
+  bindSystemPairProjects, observeSystemPair, reviewSystemPairStack, systemPairInventory,
+  systemPairCommit, withSystemPairControl } from './system-pair-update-observation.js';
+
+type Direction = 'target' | 'previous';
+type UnclaimedOwner = { pid: number; lifetime: string };
+
+/** All native work stays with the independent operator. The service account has no systemctl mutation authority. */
+export interface SystemPairOperator {
+  attest(current: RuntimeUpdateIdentity): Promise<void>;
+  stop(current: RuntimeUpdateIdentity): Promise<void>;
+  stopped(current: RuntimeUpdateIdentity): Promise<boolean>;
+  /** Only a natively proven, solitary target owner whose guardian was never started. */
+  retireUnclaimed?(current: RuntimeUpdateIdentity): Promise<UnclaimedOwner | null>;
+  start(plan: RuntimeUpdatePlan, direction: Direction): Promise<void>;
+  validateRestore(plan: RuntimeUpdatePlan): Promise<void>;
+}
+
+export interface SystemPairUpdateOptions {
+  operation: 'prepare' | 'apply' | 'recover' | 'reconcile';
+  digest?: string;
+  instance: string;
+  target: string;
+  hostReview: string;
+  residentReview: string;
+  nativeReview: string;
+  projects?: SystemPairProject[];
+  stackReviews: Array<{ stack: string; revision: number; digest: string; definitionSha256: string }>;
+  call: RuntimeUpdateCall;
+  native: SystemPairOperator;
+}
+
+const sha = /^[a-f0-9]{64}$/;
+const noConsole = async (): Promise<never> => { throw Error('Console allocation is not available to the system pair'); };
+
+function serving(current: RuntimeUpdateRetiringIdentity): RuntimeUpdateIdentity {
+  if (current.backendPid === null) throw Error('A native process without a confirmed controller cannot be retired');
+  return current;
+}
+
+function sameIdentity(reviewed: RuntimeUpdateIdentity, current: RuntimeUpdateIdentity) {
+  const roles = ['owner', 'ownerCommit', 'guardian', 'backend', 'backendCommit', 'scope', 'revision', 'ownerId',
+    'ownerLifetime', 'ownerPid', 'guardianPid', 'backendPid'] as const;
+  if (roles.some(field => reviewed[field] !== current[field]) || !isDeepStrictEqual(reviewed.processInventory, current.processInventory) ||
+      !isDeepStrictEqual(reviewed.retiredPids, current.retiredPids)) throw new RuntimeObservationConflict('The system pair or its inventory changed');
+}
+
+function requireReplacement(plan: RuntimeUpdatePlan, current: RuntimeUpdateIdentity, direction: Direction) {
+  const target = direction === 'target';
+  const { before } = plan;
+  if (current.scope !== 'system' || current.ownerId === before.ownerId || current.ownerLifetime === before.ownerLifetime ||
+      current.owner !== (target ? plan.target.artifact : before.owner) || current.guardian !== (target ? plan.target.artifact : before.guardian) ||
+      current.backend !== (target ? plan.target.artifact : before.backend) ||
+      current.ownerCommit !== (target ? plan.target.commit : before.ownerCommit) ||
+      current.backendCommit !== (target ? plan.target.commit : before.backendCommit) ||
+      current.revision < before.revision || current.revision === before.revision && current.backend !== before.backend)
+    throw new RuntimeObservationConflict('Serving roles do not match the reviewed replacement');
+}
+
+/** The published controllers interpret plan.configuration as "use the target backend even for rollback".
+ * Linux therefore requires the same saved preserve review on both controllers, without launch renewal.
+ * Only hashes of the live restart intent travel with the system pair plan. */
+function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
+  const { instance: home, target, hostReview, nativeReview, residentReview, native, call } = options;
+  const releases = path.join(home, 'runtime/releases');
+  const projects = options.projects && structuredClone(options.projects);
+  const stops = new Map(options.stackReviews.map(review => [review.stack, { ...review }]));
+  if (!stops.size || stops.size !== options.stackReviews.length || options.stackReviews.some(review =>
+    !sha.test(review.definitionSha256) || !sha.test(review.digest) || !Number.isSafeInteger(review.revision) || review.revision < 0))
+    throw Error('Each affected stack requires a separate immutable stop review');
+  const projectFor = (stack: RuntimeUpdateStack) => projects?.find(item => item.stack === stack.project + '/' + stack.stack);
+  const observeStacks = async (status: RuntimeUpdateStatusObservation, invoke: RuntimeUpdateCall) => {
+    const inventory = await systemPairInventory(status, invoke);
+    if (inventory.targets.length !== stops.size) throw Error('Different number of system pair stack reviews and local targets');
+    return { targets: bindSystemPairProjects(inventory.targets, projects), excluded: inventory.excluded };
+  };
+  const bind = (plan: RuntimeUpdatePlan) => {
+    const binding = plan.systemPair;
+    if (plan.instance !== home || plan.before.scope !== 'system' || plan.target.artifact !== target ||
+        binding?.hostReview !== hostReview || binding.nativeReview !== nativeReview || binding.residentReview !== residentReview ||
+        !sha.test(binding.restartSha256) || !sha.test(binding.intentSha256) || !sha.test(plan.before.backend) ||
+        plan.configuration || plan.consolePublication || plan.consoleReservation || plan.before.console || plan.before.consoleCommit ||
+        plan.watches.length || plan.backupOperations.length || plan.stackAdmissionProtocol !== 1 ||
+        !isDeepStrictEqual(binding.projects, projects) || !plan.stacks.length ||
+        plan.stacks.some(stack => stack.preservationRenewal || stack.selection.kind !== (projectFor(stack) ? 'working-tree' : 'release')))
+      throw Error('The receipt does not authorize this system pair operation');
+  };
+  const read = async (invoke: RuntimeUpdateCall = call) => {
+    const status = await observeStartingController(() => invoke<RuntimeUpdateStatusObservation>(['status']));
+    const current = await observeSystemPair(home, status, invoke);
+    await native.attest(current);
+    return { current, status };
+  };
+  const reviewStack = async (stack: RuntimeUpdateStack, infrastructure: RuntimeUpdateInfrastructure,
+    invoke: RuntimeUpdateCall, initial: boolean) => {
+    const project = projectFor(stack);
+    const source = stops.get(stack.project + '/' + stack.stack);
+    if (!source || project && source.definitionSha256 !== project.definitionSha256)
+      throw new RuntimeObservationConflict('The system pair has no stop review for this stack definition');
+    const stop = await invoke<StackStopReview>(['stack', 'stop', stack.project, stack.stack, '--keep-infrastructure', '--dry-run']);
+    assertSystemPairStop(stack, source.definitionSha256, infrastructure, stop);
+    if (initial && (stop.digest !== source.digest || stop.targets[0]?.runtime?.revision !== source.revision))
+      throw new RuntimeObservationConflict('The application stop review changed since host qualification');
+    const launch = await invoke<StackStartReview>(['stack', 'start', stack.project, stack.stack, '--infrastructure', 'preserve', '--dry-run']);
+    return reviewSystemPairStack(stack, launch, infrastructure, project);
+  };
+  const cold = async (artifact: string, selected: string, invoke: RuntimeUpdateCall) => {
+    const preview = await reviewRuntimeInfrastructure(artifact, invoke, { requireLive: true });
+    if (preview.current !== selected || preview.infrastructure.coldStackAdmissionProtocol !== 1 ||
+        preview.infrastructure.runtimeRestartProtocol !== 1 ||
+        new Set(preview.infrastructure.containers.map(item => item.name)).size !== preview.infrastructure.containers.length)
+      throw Error('Incomplete or ambiguous cold start review');
+    return preview.infrastructure;
+  };
+  const verifyReturn = async (plan: RuntimeUpdatePlan) => {
+    bind(plan);
+    await checkPairProjects(plan);
+    await sourceControllerJournalCheck(home, plan.before.backend)();
+    await sourceControllerJournalCheck(home, target)();
+    await native.validateRestore(plan);
+  };
+  const stopped = async (previous: RuntimeUpdateRetiringIdentity, unclaimed: UnclaimedOwner | null = null) => {
+    const retiring = serving(previous);
+    if (!await native.stopped(retiring)) {
+      if (unclaimed) throw new RuntimeObservationUnconfirmed('The unclaimed owner has no confirmed native shutdown');
+      return false;
+    }
+    const config = await readManagedRuntime(home);
+    if (!config || config.scope !== 'system') throw Error('Lost system pair supervision');
+    assertRetiringOwnerExited(retiring, readProcessLifetime(retiring.ownerPid));
+    if (unclaimed) {
+      assertRetiringOwnerExited({ ownerPid: unclaimed.pid, ownerLifetime: unclaimed.lifetime }, readProcessLifetime(unclaimed.pid));
+      await assertCleanManagedShutdown(config, unclaimed, [retiring.ownerPid, ...retiring.retiredPids]);
+    } else await assertCleanManagedShutdown(config, { pid: retiring.ownerPid, lifetime: retiring.ownerLifetime }, retiring.retiredPids);
+    return true;
+  };
+  const accept = async (plan: RuntimeUpdatePlan, direction: Direction, observation: RuntimeObservation): Promise<RuntimeUpdateAcceptance> => {
+    bind(plan);
+    const invoke: RuntimeUpdateCall = args => call(args, { timeoutMs: observation.remaining(), signal: observation.signal });
+    const { current, status } = await read(invoke);
+    requireReplacement(plan, current, direction);
+    const inventory = await observeStacks(status, invoke);
+    if (!isDeepStrictEqual(inventory.excluded, plan.excluded)) throw new RuntimeObservationConflict('Excluded stack membership changed');
+    assertRollbackStackScope(plan, inventory);
+    assertSystemPairMembers(current, inventory.targets);
+    const stacks: RuntimeUpdateAcceptance['stacks'] = [];
+    for (const prior of plan.stacks) {
+      const stack = inventory.targets.find(value => value.project === prior.project && value.stack === prior.stack);
+      if (!stack || stack.infrastructureMode !== prior.infrastructureMode || stack.infrastructureReview !== prior.infrastructureReview)
+        throw new RuntimeObservationConflict('Preservation policy changed during system pair update');
+      if (stack.status === 'error' || stack.apps.some(app => app.status === 'crashed' || app.status === 'errored'))
+        throw new RuntimeObservationConflict('A reviewed application failed on startup');
+      if (stack.status !== 'running' || prior.apps.some(app => {
+        const now = stack.apps.find(value => value.handleKey === app.handleKey);
+        return !now || now.status !== 'online' || !now.generation || now.generation === app.generation || now.health !== 'healthy';
+      })) throw new RuntimeObservationPending('applications', 'Waiting for healthy replacement generations');
+      if ((await reviewStack(stack, plan.infrastructure, invoke, false)).startReview !== prior.startReview)
+        throw new RuntimeObservationConflict('Release declarations or infrastructure changed on startup');
+      stacks.push({ project: stack.project, stack: stack.stack, selection: stack.selection,
+        apps: stack.apps.map(({ handleKey, generation, health, release }) => ({ handleKey, generation, health, release })) });
+    }
+    await assertNoSystemPairConsole(home);
+    if (!isDeepStrictEqual(await cold(current.backend, current.backend, invoke), plan.infrastructure))
+      throw new RuntimeObservationConflict('Retained infrastructure changed during replacement');
+    await withSystemPairControl(home, current.backendPid, control =>
+      createSystemPairAdmission(control).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current));
+    await checkPairProjects(plan);
+    sameIdentity(current, (await read(invoke)).current);
+    return { backend: current.backend, owner: current.owner, guardian: current.guardian, ownerId: current.ownerId,
+      console: { artifact: null, commit: null }, stacks, watches: [] };
+  };
+
+  return {
+    async prepare() {
+      await assertNoSystemPairConsole(home);
+      const { current: before, status } = await read();
+      const inventory = await observeStacks(status, call);
+      assertSystemPairMembers(before, inventory.targets);
+      if (!inventory.targets.length || before.owner !== before.guardian || before.owner === target)
+        throw Error('A distinct replacement of an active registered system pair is required');
+      for (const artifact of new Set([target, before.owner, before.backend])) {
+        const manifest = await verifyRuntimeArtifact(path.join(releases, artifact), artifact);
+        if (manifest.platform !== 'linux' || manifest.arch !== process.arch) throw Error('The runtime does not match this Linux host');
+      }
+      const infrastructure = await cold(target, before.backend, call);
+      if (!isDeepStrictEqual(infrastructure, await cold(before.backend, before.backend, call)))
+        throw Error('Forward and reverse cold infrastructure differ');
+      await assertBackendMigrationsCompatible(path.join(releases, target, 'packages/0/dist'),
+        path.join(releases, before.backend, 'packages/0/dist'), infrastructure.schemaScope);
+      const stacks: RuntimeUpdatePlan['stacks'] = [];
+      for (const stack of inventory.targets) stacks.push(await reviewStack(stack, infrastructure, call, true));
+      const plan = await withSystemPairControl(home, before.backendPid, control => createSystemPairAdmission(control).review({
+        protocol: 1, stackAdmissionProtocol: 1, backupOperations: [], instance: home,
+        systemPair: { hostReview, nativeReview, residentReview, restartSha256: '', intentSha256: '', ...(projects && { projects }) },
+        before: { ...before, console: null, consoleCommit: null }, target: { artifact: target, commit: systemPairCommit(home, target) },
+        stacks, infrastructure, excluded: inventory.excluded, watches: [],
+      }));
+      await verifyReturn(plan);
+      const after = await read();
+      sameIdentity(before, after.current);
+      if (!isDeepStrictEqual(inventory, await observeStacks(after.status, call))) throw Error('Stack inventory changed during review');
+      return plan;
+    },
+    prepareConsole: noConsole,
+    retireConsole: noConsole,
+    async admit(plan, digest) {
+      bind(plan);
+      await withSystemPairControl(home, plan.before.backendPid, async control => {
+        const batch = createSystemPairAdmission(control);
+        await batch.admit(plan, digest);
+        await batch.validateStop(plan, digest);
+      });
+    },
+    async releaseAdmission(plan, digest, requested) {
+      bind(plan);
+      await withSystemPairControl(home, plan.before.backendPid, control =>
+        createSystemPairAdmission(control).releaseAdmission(plan, digest, requested));
+    },
+    async validateStop(previous, forward, rollback) {
+      const plan = forward ?? rollback;
+      if (!plan || (forward && rollback)) throw Error('A single system pair direction is required');
+      bind(plan);
+      const { current, status } = await read();
+      sameIdentity(serving(previous), current);
+      if (rollback) requireReplacement(plan, current, 'target');
+      else sameIdentity(plan.before, current);
+      const observed = await observeStacks(status, call);
+      if (!isDeepStrictEqual(observed.excluded, plan.excluded)) throw Error('Excluded stack membership changed before stop');
+      assertRollbackStackScope(plan, observed);
+      assertSystemPairMembers(current, observed.targets);
+      if (forward) {
+        for (const [index, stack] of observed.targets.entries()) {
+          if (!isDeepStrictEqual(await reviewStack(stack, plan.infrastructure, call, true), plan.stacks[index]))
+            throw Error('The release or current generation changed before retirement');
+        }
+      }
+      await assertNoSystemPairConsole(home);
+      for (const id of new Set([plan.before.backend, target])) {
+        if (!isDeepStrictEqual(await cold(id, current.backend, call), plan.infrastructure))
+          throw Error('Infrastructure changed while preparing to retire the system pair');
+      }
+      await verifyReturn(plan);
+      sameIdentity(current, (await read()).current);
+    },
+    async isPreviousServing(this: RuntimeUpdateActions, plan) {
+      try {
+        await this.validateStop(plan.before, plan);
+        const reviewed = await withSystemPairControl(home, plan.before.backendPid, control => createSystemPairAdmission(control).review(plan));
+        return runtimeUpdatePlanDigest(reviewed) === runtimeUpdatePlanDigest(plan);
+      } catch { return false; }
+    },
+    stop: previous => native.stop(serving(previous)),
+    async assertStopped(previous) {
+      if (!await stopped(previous)) throw new RuntimeObservationUnconfirmed('System services have not completed a clean shutdown');
+    },
+    async canRestore(previous) {
+      if (!native.retireUnclaimed) return stopped(previous);
+      const receipt = await readRuntimeUpdateReceipt(path.join(home, 'runtime/local-updates'));
+      if (!receipt || receipt.digest !== options.digest) throw Error('The current system pair receipt changed during recovery');
+      bind(receipt.plan);
+      const phase = receipt.phaseEnteredAt;
+      // Starting is persisted only after assertion of the original clean boundary.
+      // A verified, serving or retiring candidate must take the regular admission path.
+      if (!['starting', 'failed', 'recovery-required'].includes(receipt.phase) || !phase?.stopping || !phase.starting ||
+          phase.verifying || phase.accepted || phase['stopping-candidate'] || phase.restoring ||
+          receipt.acceptance || receipt.rollbackOwner || receipt.restoreAttempted || !isDeepStrictEqual(previous, receipt.plan.before))
+        return stopped(previous);
+      const prior = receipt.plan.before;
+      assertRetiringOwnerExited(prior, readProcessLifetime(prior.ownerPid));
+      const owner = await native.retireUnclaimed(prior);
+      if (owner === null) return stopped(prior);
+      if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid < 1 || owner.pid === prior.ownerPid ||
+          prior.retiredPids.includes(owner.pid) || typeof owner.lifetime !== 'string' ||
+          owner.lifetime.slice(0, 36) !== prior.ownerLifetime.slice(0, 36) ||
+          compareProcessLifetimes(prior.ownerLifetime, owner.lifetime) !== 'different' ||
+          BigInt(owner.lifetime.slice(37)) <= BigInt(prior.ownerLifetime.slice(37)))
+        throw new RuntimeObservationUnconfirmed('Invalid native identity for an unclaimed startup owner');
+      return stopped(prior, owner);
+    },
+    validateRestore: verifyReturn,
+    async captureForRollback(plan) {
+      bind(plan);
+      const { current } = await read();
+      requireReplacement(plan, current, 'target');
+      return current;
+    },
+    async withRollbackAdmission(plan, live, stop) {
+      bind(plan);
+      const current = serving(live);
+      requireReplacement(plan, current, 'target');
+      return withSystemPairControl(home, current.backendPid, async control =>
+        withServingRollbackAdmission(control, (await control.status()).runtimeRollbackAdmissionProtocol,
+          runtimeUpdatePlanDigest(plan), stop));
+    },
+    async start(destination, plan) {
+      bind(plan);
+      await checkPairProjects(plan);
+      if (destination !== plan.target && destination !== plan.before) throw Error('Unreviewed system pair destination');
+      await native.start(plan, destination === plan.target ? 'target' : 'previous');
+    },
+    async accept(plan, direction, inspectOnly) {
+      const verify = async (observation: RuntimeObservation) => {
+        try { return await accept(plan, direction, observation); }
+        catch (error) {
+          if (error instanceof RuntimeObservationConflict || error instanceof RuntimeObservationPending ||
+              error instanceof RuntimeObservationUnconfirmed) throw error;
+          throw new RuntimeObservationUnconfirmed('Unconfirmed system pair observation', error);
+        }
+      };
+      const observe = inspectOnly ? withRuntimeObservation : observeRuntimeUntil;
+      return observe(verify, 15 * 60_000, 'System pair acceptance remains unconfirmed');
+    },
+  };
+}
+
+export async function runSystemPairUpdate(options: SystemPairUpdateOptions): Promise<PreparedRuntimeUpdate | RuntimeUpdateReceipt> {
+  const { instance, operation, digest } = options;
+  await assertSystemPairAccount(instance);
+  if (![options.hostReview, options.nativeReview, options.residentReview, options.target].every(id => typeof id === 'string' && sha.test(id)))
+    throw Error('Use the reviewed Linux service account, instance, target and three full review digests');
+  return runRuntimeUpdate({ operation, directory: path.join(instance, 'runtime/local-updates'),
+    ...(digest !== undefined && { digest }), actions: actionsFor(options) });
+}

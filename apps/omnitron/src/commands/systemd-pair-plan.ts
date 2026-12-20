@@ -1,0 +1,235 @@
+import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
+
+import type { RuntimeUpdatePlan, SystemPairProject } from '../shared/dto/runtime-update.js';
+import { validReleaseConsumer } from '../shared/release-consumer.js';
+
+const sha = z.string().regex(/^[a-f0-9]{64}$/);
+const commit = z.string().regex(/^[a-f0-9]{40}$/);
+const id = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+const name = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/);
+const version = z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/);
+const positive = z.int().positive();
+const count = z.int().nonnegative();
+const scope = z.string().refine(value => value.split('/').length === 2 && value.split('/').every(part => name.safeParse(part).success));
+const build = z.strictObject({
+  schema: z.literal(1), commit, previous: commit, platform: z.literal('linux'), arch: name,
+  node: z.string().regex(/^v\d+\.\d+\.\d+$/), runtime: sha, runId: positive, attempt: positive, archive: sha, bytes: positive,
+});
+const publication = z.strictObject({
+  version, commit, sources: z.array(z.enum(['registry', 'github'])).length(2).refine(items => new Set(items).size === 2),
+  packages: positive.max(512), sha256: sha,
+});
+const qualification = z.strictObject({
+  workflowCommit: commit, sourceRun: positive, sourceAttempt: positive, intent: id.optional(), verifiedJob: positive.optional(),
+});
+const stamp = z.string().refine(value => Number.isFinite(Date.parse(value)));
+const fleet = z.strictObject({ id, createdAt: stamp, updatedAt: stamp });
+const roles = z.strictObject({ owner: sha, guardian: sha, backend: sha });
+const absolute = z.string().refine(value => value !== '/' && posix.isAbsolute(value) &&
+  posix.resolve(value) === value && !value.includes('\0') && !value.includes('\n') && !value.includes('\r'));
+const project = z.strictObject({
+  stack: scope, path: absolute, directory: absolute, registeredDirectory: absolute, artifact: sha, manifestSha256: sha,
+  deliverySha256: sha, definitionSha256: sha, acceptanceSha256: sha,
+});
+const application = z.strictObject({
+  name: z.string(), generation: id, pid: positive.nullable(), instances: positive, critical: z.boolean(),
+  mode: z.enum(['classic', 'bootstrap']), restarts: count,
+  children: z.array(z.strictObject({
+    name, type: name, pid: positive, instances: positive, restarts: count.nullable(), sampled: z.boolean(),
+  })),
+  origin: z.discriminatedUnion('state', [
+    z.strictObject({
+      state: z.literal('confirmed'), releaseId: name, manifestSha256: sha, artifactSha256: sha, treeSha256: sha,
+      consumer: z.strictObject({ app: name, releaseId: z.string(), manifestSha256: sha }).optional(),
+    }),
+    z.strictObject({ state: z.literal('unreported') }),
+  ]),
+});
+const resourceSchema = z.strictObject({
+  schemaScope: z.enum(['node', 'enrolled-node', 'all']), database: sha.nullable(),
+  containers: z.array(z.strictObject({ name, id: sha })),
+});
+const schema = z.strictObject({
+  schema: z.literal(3), kind: z.literal('linux-host-readiness'), requestedScope: z.literal('system'),
+  activationAuthorized: z.literal(false), rollout: id,
+  ownerBaseline: build, baseline: build, candidate: build, backendPublication: publication, publication,
+  backendQualification: qualification, qualification,
+  host: z.strictObject({
+    nodeId: id, target: name, ownerId: id, epoch: positive, version,
+    pids: z.strictObject({ backend: positive, owner: positive, guardian: positive }),
+    versions: z.strictObject({ backend: version, owner: version, guardian: version }),
+    stacks: z.array(scope).min(1).max(1000), apps: z.array(application).min(1),
+  }),
+  pair: z.strictObject({
+    fleet, stage: fleet, restore: roles, target: roles, selectionVerified: z.literal(false), recoveryVerified: z.literal(false),
+    projects: z.array(project).min(1).max(1000).optional(),
+    stackReviews: z.strictObject({
+      windowMinutes: positive.max(60), resources: resourceSchema,
+      runtimes: z.array(z.strictObject({ runtime: sha, intent: sha })).length(3),
+      stacks: z.array(z.strictObject({ stack: scope, revision: count, digest: sha, definitionSha256: sha })).min(1),
+    }),
+  }),
+});
+
+interface PairApplication {
+  handleKey: string;
+  pid: number | null;
+  generation: string;
+  release: { id: string; manifestSha256: string } | null;
+}
+
+export interface PairPlan {
+  request: { owner: string; guardian: string; backend: string; target: string };
+  hostReview: string;
+  nodeId: string;
+  ownerId: string;
+  ownerPid: number;
+  backendPid: number;
+  guardianPid: number;
+  epoch: number;
+  ownerCommit: string;
+  backendCommit: string;
+  targetCommit: string;
+  apps: PairApplication[];
+  pids: number[];
+  additionalWorkers: number;
+  stacks: string[];
+  stackReviews: Array<{ stack: string; revision: number; digest: string; definitionSha256: string }>;
+  projects?: SystemPairProject[];
+  resources: z.infer<typeof resourceSchema>;
+  infrastructureDigest: string;
+}
+
+function requirePlan(valid: unknown, detail: string): asserts valid {
+  if (!valid) throw Error('Invalid system pair plan: ' + detail);
+}
+const unique = (items: unknown[]) => new Set(items).size === items.length;
+const stackOf = (app: string) => app.slice(0, app.lastIndexOf('/'));
+
+/** Consume only the hash-bound plan itself, never summary fields from its Xec envelope. */
+export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
+  const json = JSON.stringify(plan);
+  requirePlan(sha.safeParse(hostReview).success && json && createHash('sha256').update(json).digest('hex') === hostReview,
+    'host review digest changed');
+  const parsed = schema.safeParse(JSON.parse(json));
+  requirePlan(parsed.success, 'expected a complete schema 3 assessment and exact application origins');
+  const { ownerBaseline: a, baseline: b, candidate: c, pair, host, rollout, publication: current, backendPublication: previous,
+    qualification: ci, backendQualification: prior } = parsed.data;
+  const builds = [a, b, c];
+  requirePlan(builds.every(item => item.commit !== item.previous && item.node === a.node && item.arch === a.arch) &&
+    b.previous === a.commit && c.previous === b.commit && unique(builds.map(item => item.commit)) &&
+    unique(builds.map(item => item.runtime)) && unique(builds.map(item => item.runId)) &&
+    unique(builds.map(item => item.archive)) && current.commit === c.commit && previous.commit === b.commit &&
+    host.version === previous.version && host.versions.backend === host.version && host.versions.owner === host.versions.guardian &&
+    prior.sourceRun !== ci.sourceRun && (!ci.verifiedJob || ci.intent), 'broken build or publication chain');
+  const { stage, fleet: completed, restore, target, stackReviews } = pair;
+  requirePlan(rollout === stage.id && completed.id !== stage.id &&
+    Date.parse(completed.createdAt) <= Date.parse(completed.updatedAt) &&
+    Date.parse(completed.updatedAt) <= Date.parse(stage.createdAt) && Date.parse(stage.createdAt) <= Date.parse(stage.updatedAt) &&
+    restore.owner === a.runtime && restore.guardian === a.runtime && restore.backend === b.runtime &&
+    Object.values(target).every(value => value === c.runtime), 'inconsistent Fleet transitions or role bindings');
+  const { containers, database } = stackReviews.resources;
+  requirePlan(unique(containers.map(item => item.name)) && unique([database, ...containers.map(item => item.id)]) &&
+    isDeepStrictEqual(stackReviews.runtimes.map(item => item.runtime), builds.map(item => item.runtime)) &&
+    stackReviews.runtimes[1]!.intent === stackReviews.runtimes[2]!.intent, 'inconsistent retained infrastructure');
+  requirePlan(isDeepStrictEqual(stackReviews.stacks.map(item => item.stack), host.stacks) &&
+    unique(stackReviews.stacks.map(item => item.digest)) &&
+    isDeepStrictEqual([...new Set(host.apps.map(app => stackOf(app.name)))].sort(), host.stacks) &&
+    unique(host.apps.map(app => app.name)) && unique(host.apps.map(app => app.generation)), 'incomplete stack or generation inventory');
+
+  const definitions = new Map(stackReviews.stacks.map(item => [item.stack, item.definitionSha256]));
+  const projects = new Set<string>();
+  for (const entry of pair.projects ?? []) {
+    requirePlan(!projects.has(entry.stack) && definitions.get(entry.stack) === entry.definitionSha256 &&
+      (entry.registeredDirectory === entry.directory || entry.registeredDirectory.startsWith(entry.directory + '/')),
+      'independent project does not match a unique reviewed stack definition');
+    projects.add(entry.stack);
+  }
+  const pids = [host.pids.guardian, host.pids.backend];
+  let additionalWorkers = 0;
+  const apps = host.apps.map(app => {
+    const { origin, children } = app;
+    const suffix = app.name.slice(app.name.lastIndexOf('/') + 1);
+    // A project receipt covers the entire stack. Never use it to replace
+    // missing evidence for just one member of an otherwise selected release.
+    requirePlan(projects.has(stackOf(app.name)) === (origin.state === 'unreported'), 'unbound or mixed application origins');
+    requirePlan(name.safeParse(suffix).success &&
+      (origin.state !== 'confirmed' || !origin.consumer || validReleaseConsumer(origin.consumer, app.name)) &&
+      ((app.mode !== 'bootstrap' && app.pid !== null) || children.length) && unique(children.map(row => row.name)) &&
+      unique(children.map(row => row.pid)) && children.every(row =>
+        row.sampled === (row.instances > 1) && (row.restarts !== null || row.sampled)), 'invalid application or worker identity');
+    // A bootstrap may publish the same PID as one of its children. A sampled
+    // pool exposes only one member here. Its full inventory is checked locally.
+    pids.push(...new Set([...(app.pid === null ? [] : [app.pid]), ...children.map(row => row.pid)]));
+    additionalWorkers += children.reduce((total, row) => total + row.instances - 1, 0);
+    const release = origin.state === 'confirmed' ? origin.consumer ?? origin : null;
+    return { handleKey: app.name, pid: app.pid, generation: app.generation,
+      release: release && { id: release.releaseId, manifestSha256: release.manifestSha256 } };
+  });
+  requirePlan(unique([...pids, host.pids.owner]), 'overlapping PID identities');
+  return {
+    request: { ...restore, target: c.runtime }, hostReview, nodeId: host.nodeId, ownerId: host.ownerId, epoch: host.epoch,
+    ownerPid: host.pids.owner, guardianPid: host.pids.guardian, backendPid: host.pids.backend,
+    ownerCommit: a.commit, backendCommit: b.commit, targetCommit: c.commit, stackReviews: stackReviews.stacks,
+    ...(pair.projects && { projects: pair.projects }),
+    apps, pids, additionalWorkers, stacks: host.stacks, resources: stackReviews.resources, infrastructureDigest: stackReviews.runtimes[2]!.intent,
+  };
+}
+
+/** Compare the original admission, including the saved return image, before either native direction. */
+export function assertPairPlan(binding: PairPlan, plan: RuntimeUpdatePlan): void {
+  const { before, target, infrastructure, systemPair } = plan;
+  const { request, hostReview, resources } = binding;
+  const hash = (value: unknown) => sha.safeParse(value).success;
+  requirePlan(plan.protocol === 1 && plan.stackAdmissionProtocol === 1 && systemPair?.hostReview === hostReview &&
+    isDeepStrictEqual(systemPair.projects, binding.projects) &&
+    [systemPair.nativeReview, systemPair.residentReview, systemPair.restartSha256, systemPair.intentSha256].every(hash) &&
+    !plan.configuration && !plan.consolePublication && !plan.consoleReservation && before.console === null && before.consoleCommit === null &&
+    !plan.watches.length && !plan.backupOperations.length && before.scope === 'system' &&
+    positive.safeParse(before.revision).success && before.ownerLifetime && before.ownerId === binding.ownerId &&
+    before.ownerPid === binding.ownerPid && before.guardianPid === binding.guardianPid && before.backendPid === binding.backendPid &&
+    before.processInventory?.epoch === binding.epoch && hash(before.processInventory.digest) &&
+    before.owner === request.owner && before.guardian === request.guardian && before.backend === request.backend &&
+    before.ownerCommit === binding.ownerCommit && before.backendCommit === binding.backendCommit &&
+    target.artifact === request.target && target.commit === binding.targetCommit, 'native role, epoch or build mismatch');
+  const retiring = new Set(before.retiredPids);
+  requirePlan(retiring.size === before.retiredPids.length && !retiring.has(before.ownerPid) &&
+    before.retiredPids.every(pid => positive.safeParse(pid).success) &&
+    retiring.size === binding.pids.length + binding.additionalWorkers && binding.pids.every(pid => retiring.has(pid)),
+  'retiring process inventory differs from the reviewed applications');
+  const containers = new Map(infrastructure.containers.map(item => [item.name, item.id]));
+  requirePlan(infrastructure.schemaScope === resources.schemaScope && infrastructure.database === resources.database &&
+    infrastructure.digest === binding.infrastructureDigest && infrastructure.coldStackAdmissionProtocol === 1 &&
+    infrastructure.runtimeRestartProtocol === 1 && containers.size === infrastructure.containers.length &&
+    resources.containers.length === containers.size && resources.containers.every(item => containers.get(item.name) === item.id),
+  'retained infrastructure changed');
+
+  const expected = new Map(binding.apps.map(app => [app.handleKey, app]));
+  const scopes = new Set(binding.stacks);
+  const projects = new Map(binding.projects?.map(item => [item.stack, item]));
+  for (const stack of plan.stacks) {
+    const key = stack.project + '/' + stack.stack;
+    const selection = stack.selection;
+    const installed = projects.get(key);
+    requirePlan(scopes.delete(key) && stack.runtimeScope.project === stack.project && stack.runtimeScope.stack === stack.stack &&
+      stack.enabled && stack.status === 'running' && !stack.preservationRenewal && hash(stack.startReview) && stack.apps.length &&
+      ((stack.infrastructureMode === 'preserve' && stack.infrastructureReview === stack.startReview) ||
+        (stack.infrastructureMode === 'reconcile' && stack.infrastructureReview === null)) &&
+      (installed ? stack.path === installed.path && isDeepStrictEqual(selection, { kind: 'working-tree' }) : selection.kind === 'release') &&
+      isDeepStrictEqual(selection, stack.savedSelection), 'stack, saved release or startup review changed');
+    for (const app of stack.apps) {
+      const seen = expected.get(app.handleKey);
+      requirePlan(seen && app.handleKey === key + '/' + app.name && app.status === 'online' && app.health === 'healthy' &&
+        app.pid === seen.pid && app.generation === seen.generation && isDeepStrictEqual(app.release, seen.release) &&
+        (installed ? seen.release === null : seen.release && selection.kind === 'release' &&
+          selection.id === seen.release.id && selection.manifestSha256 === seen.release.manifestSha256),
+      'live application or release mismatch');
+      expected.delete(app.handleKey);
+    }
+  }
+  requirePlan(!scopes.size && !expected.size && plan.excluded.every(item => !binding.stacks.includes(item.project + '/' + item.stack)),
+    'missing, excluded or repeated reviewed application');
+}

@@ -1,0 +1,181 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+
+import { parsePairPlan, assertPairPlan } from '../../src/commands/systemd-pair-plan.js';
+import { systemPairPlanFixture as fixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
+import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
+
+const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+it('binds both qualified Fleets, consumer release, sampled workers and all retained containers', () => {
+  const { raw, real } = fixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  expect(binding.request).toEqual({ ...raw.pair.restore, target: raw.candidate.runtime });
+  expect(binding.hostReview).toBe(real.systemPair!.hostReview);
+  expect(binding.additionalWorkers).toBe(1);
+  expect(binding.apps[0]!.release?.id).toBe('retained');
+  assertPairPlan(binding, real);
+  raw.host.apps.pop();
+  assertPairPlan(binding, real);
+});
+
+it('does not accept the CLI envelope or permit a stale digest over a newer plan', () => {
+  const { raw } = fixture();
+  const token = hash(raw);
+  expect(() => parsePairPlan({ plan: raw }, token)).toThrow();
+  raw.host.epoch++;
+  expect(() => parsePairPlan(raw, token)).toThrow('digest');
+});
+
+it('requires exact worker PIDs and generation for an application without its own process', () => {
+  const { raw, real } = fixture();
+  raw.host.apps[0]!.pid = null;
+  real.systemPair!.hostReview = hash(raw);
+  const binding = parsePairPlan(raw, hash(raw));
+  const app = real.stacks[0]!.apps[0]!;
+  expect(() => assertPairPlan(binding, real)).toThrow();
+  app.pid = null;
+  assertPairPlan(binding, real);
+  const original = app.generation;
+  app.generation = randomUUID();
+  expect(() => assertPairPlan(binding, real)).toThrow();
+  app.generation = original;
+  real.before.retiredPids[2] = 99;
+  expect(() => assertPairPlan(binding, real)).toThrow();
+  raw.host.apps[0]!.children = [];
+  expect(() => parsePairPlan(raw, hash(raw))).toThrow();
+});
+
+const externalChanges: Record<string, (plan: ReturnType<typeof fixture>['raw']) => void> = {
+  'schema 2': plan => { plan.schema = 2; },
+  'missing root and workers': plan => { plan.host.apps[1]!.pid = null; },
+  'application origin': plan => { plan.host.apps[0]!.origin.state = 'unreported'; },
+  'consumer identity': plan => { plan.host.apps[0]!.origin.consumer!.app = 'other'; },
+  'producer evidence': plan => { plan.host.apps[0]!.origin.treeSha256 = 'short'; },
+  'overlapping PIDs': plan => { plan.host.apps[1]!.pid = plan.host.pids.owner; },
+  'generation': plan => { plan.host.apps[1]!.generation = plan.host.apps[0]!.generation; },
+  'pool sample': plan => { plan.host.apps[0]!.children[1]!.sampled = false; },
+  'owner archive': plan => { plan.ownerBaseline.archive = plan.baseline.archive; },
+  'owner chain': plan => { plan.baseline.previous = plan.candidate.commit; },
+  'backend publication': plan => { plan.backendPublication.commit = plan.ownerBaseline.commit; },
+  'candidate receipt': plan => { plan.candidate.runId = plan.baseline.runId; },
+  'node version': plan => { plan.candidate.node = 'v24.10.1'; },
+  'stage ID': plan => { plan.rollout = randomUUID(); },
+  'duplicate request': plan => { plan.pair.fleet.id = plan.pair.stage.id; },
+  'out of order': plan => { plan.pair.fleet.updatedAt = plan.pair.stage.updatedAt; },
+  'unreviewed scope': plan => { plan.pair.stackReviews.stacks.pop(); },
+  'wrong role': plan => { plan.pair.restore.guardian = plan.baseline.runtime; },
+  'unbound reverse intent': plan => { plan.pair.stackReviews.runtimes[1]!.intent = hash('wrong'); },
+  'container alias': plan => { plan.pair.stackReviews.resources.containers[0]!.id = hash('db'); },
+};
+it.each(Object.keys(externalChanges))('refuses a rehashed external plan with changed %s', key => {
+  const { raw } = fixture();
+  externalChanges[key]!(raw);
+  expect(() => parsePairPlan(raw, hash(raw))).toThrow();
+});
+
+const internalChanges: Record<string, (plan: RuntimeUpdatePlan) => void> = {
+  'host digest': plan => { plan.systemPair!.hostReview = hash('other'); },
+  'owner ID': plan => { plan.before.ownerId = randomUUID(); },
+  'guardian PID': plan => { plan.before.guardianPid = 1; },
+  'epoch': plan => { plan.before.processInventory!.epoch++; },
+  'missing pool member': plan => { plan.before.retiredPids.pop(); },
+  'swapped child': plan => { plan.before.retiredPids[4] = 11; },
+  'unknown PID': plan => { plan.before.retiredPids.push(99); },
+  'backend commit': plan => { plan.before.backendCommit = hash('other').slice(0, 40); },
+  'candidate runtime': plan => { plan.target.artifact = hash('other'); },
+  'changed definition': plan => { plan.stacks[0]!.startReview = hash('other'); },
+  'switch to working tree': plan => { plan.stacks[0]!.selection = { kind: 'working-tree' }; },
+  'altered saved release': plan => { plan.stacks[0]!.savedSelection = { kind: 'unreported' }; },
+  'altered launch': plan => { plan.stacks[0]!.apps[0]!.release = { id: 'producer', manifestSha256: hash('producer') }; },
+  'unhealthy application': plan => { plan.stacks[1]!.apps[0]!.health = 'degraded'; },
+  'new generation': plan => { plan.stacks[0]!.apps[0]!.generation = randomUUID(); },
+  'stack scope': plan => { plan.stacks[0]!.runtimeScope.stack = 'other'; },
+  'missing stack': plan => { plan.stacks.pop(); },
+  'repeated application': plan => { plan.stacks[0]!.apps.push(plan.stacks[0]!.apps[0]!); },
+  'excluded running stack': plan => { plan.excluded.push({ project: 'two', stack: 'main', reason: 'remote' }); },
+  'replacement database': plan => { plan.infrastructure.database = null; },
+  'container identity': plan => { plan.infrastructure.containers[1]!.id = hash('other'); },
+  'intent': plan => { plan.infrastructure.digest = hash('other'); },
+};
+it.each(Object.keys(internalChanges))('refuses an internal observation with changed %s', key => {
+  const { raw, real } = fixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  internalChanges[key]!(real);
+  expect(() => assertPairPlan(binding, real)).toThrow();
+});
+
+it('binds an independent project only to a complete native working-tree stack and its original definition', () => {
+  const { raw, real } = systemPairProjectFixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  expect(binding.projects).toEqual(real.systemPair!.projects);
+  expect(binding.apps.map(app => app.release?.id ?? null)).toEqual(['retained', null]);
+  assertPairPlan(binding, real);
+  raw.pair.projects[0]!.path = '/different';
+  assertPairPlan(binding, real);
+});
+
+it('accepts the registered directory at the verified root itself', () => {
+  const { raw, real } = systemPairProjectFixture();
+  const project = raw.pair.projects[0]!;
+  project.registeredDirectory = project.directory;
+  real.systemPair!.hostReview = hash(raw);
+  real.systemPair!.projects = [structuredClone(project)];
+  assertPairPlan(parsePairPlan(raw, hash(raw)), real);
+});
+
+it('rejects absence of a project receipt for an unreported origin, including a genuine release peer', () => {
+  const { raw } = systemPairProjectFixture();
+  const missing = structuredClone(raw);
+  Reflect.deleteProperty(missing.pair, 'projects');
+  expect(() => parsePairPlan(missing, hash(missing))).toThrow('origins');
+  const mixed = structuredClone(raw);
+  mixed.host.apps.push({ ...mixed.host.apps[0]!, name: 'two/main/worker', pid: 66, generation: randomUUID(), children: [],
+    mode: 'classic', origin: fixture().raw.host.apps[1]!.origin });
+  expect(() => parsePairPlan(mixed, hash(mixed))).toThrow('origins');
+  Object.assign(raw.host.apps[1]!.origin, { releaseId: 'embedded' });
+  expect(() => parsePairPlan(raw, hash(raw))).toThrow();
+});
+
+const projectChanges: Record<string, (plan: ReturnType<typeof systemPairProjectFixture>['raw']) => void> = {
+  'duplicate scope': plan => { plan.pair.projects.push(plan.pair.projects[0]!); },
+  'missing stack': plan => { plan.pair.projects[0]!.stack = 'other/main'; },
+  'switched definition': plan => { plan.pair.stackReviews.stacks[1]!.definitionSha256 = hash('changed'); },
+  'relative registration': plan => { plan.pair.projects[0]!.path = 'relative'; },
+  'unresolved directory': plan => { plan.pair.projects[0]!.directory = '/srv/x/../current'; },
+  'sibling prefix': plan => { plan.pair.projects[0]!.registeredDirectory = '/srv/builds/current-copy'; },
+  'parent traversal': plan => { plan.pair.projects[0]!.registeredDirectory = '/srv/builds/current/../copy'; },
+  'missing registered directory': plan => { Reflect.deleteProperty(plan.pair.projects[0]!, 'registeredDirectory'); },
+  'invalid archive digest': plan => { plan.pair.projects[0]!.artifact = 'archive'; },
+  'missing acceptance': plan => { Reflect.deleteProperty(plan.pair.projects[0]!, 'acceptanceSha256'); },
+};
+it.each(Object.keys(projectChanges))('rejects unauthenticated project evidence, %s', key => {
+  const { raw } = systemPairProjectFixture();
+  projectChanges[key]!(raw);
+  expect(() => parsePairPlan(raw, hash(raw))).toThrow();
+});
+
+const projectObservations: Record<string, (plan: RuntimeUpdatePlan) => void> = {
+  'missing proof': plan => { delete plan.systemPair!.projects; },
+  'changed directory': plan => { plan.systemPair!.projects![0]!.directory = '/other'; },
+  'changed registered directory': plan => { plan.systemPair!.projects![0]!.registeredDirectory = '/srv/builds/current/other'; },
+  'changed delivery': plan => { plan.systemPair!.projects![0]!.deliverySha256 = hash('different'); },
+  'changed registration': plan => { plan.stacks[1]!.path = '/different'; },
+  'changed selection': plan => {
+    plan.stacks[1]!.selection = plan.stacks[0]!.selection;
+    plan.stacks[1]!.savedSelection = plan.stacks[0]!.selection;
+  },
+  'changed saved selection': plan => { plan.stacks[1]!.savedSelection = { kind: 'unreported' }; },
+  'added release': plan => { plan.stacks[1]!.apps[0]!.release = plan.stacks[0]!.apps[0]!.release; },
+  'other stack switched to project': plan => {
+    plan.stacks[0]!.selection = { kind: 'working-tree' };
+    plan.stacks[0]!.savedSelection = { kind: 'working-tree' };
+    plan.stacks[0]!.apps[0]!.release = null;
+  },
+};
+it.each(Object.keys(projectObservations))('rejects a changed independent project on the receiver, %s', key => {
+  const { raw, real } = systemPairProjectFixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  projectObservations[key]!(real);
+  expect(() => assertPairPlan(binding, real)).toThrow();
+});

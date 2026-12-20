@@ -107,7 +107,8 @@ function manager(role: Role) {
 }
 
 /** Descend by directory descriptors. A service-owned link cannot redirect the root reader. */
-function activeRecord(request: SystemPairRequest, uid: number) {
+function readPrivateRuntime<T>(request: SystemPairRequest, uid: number,
+  read: (directory: string, anchor: string) => T): T {
   let fd = fs.openSync('/', serviceReadFlags | fs.constants.O_DIRECTORY);
   try {
     let anchor = '';
@@ -121,15 +122,36 @@ function activeRecord(request: SystemPairRequest, uid: number) {
           (stat.mode & (privateDir ? 0o077n : 0o022n)) !== 0n) throw Error('Unsafe directory in the dedicated instance path');
       if (index === parts.length - 1) anchor = stat.dev + ':' + stat.ino;
     }
-    const raw = readOwnedServiceBytes('/proc/self/fd/' + fd + '/supervision.json', uid, 1024 * 1024, true);
+    return read('/proc/self/fd/' + fd, anchor);
+  } finally { fs.closeSync(fd); }
+}
+
+export function readPairReceipt(request: SystemPairRequest, uid: number): unknown {
+  return readPrivateRuntime(request, uid, directory => {
+    const updates = fs.openSync(directory + '/local-updates', serviceReadFlags | fs.constants.O_DIRECTORY);
+    try {
+      const stat = fs.fstatSync(updates);
+      if (stat.uid !== uid || (stat.mode & 0o077)) throw Error('Invalid instance update directory');
+      const bytes = readOwnedServiceBytes('/proc/self/fd/' + updates + '/current.json', uid, 4 * 1024 * 1024, true);
+      try { return JSON.parse(bytes.toString('utf8')); }
+      catch { throw Error('Malformed instance update receipt'); }
+    } finally { fs.closeSync(updates); }
+  });
+}
+
+function activeRecord(request: SystemPairRequest, uid: number) {
+  return readPrivateRuntime(request, uid, (directory, anchor) => {
+    const raw = readOwnedServiceBytes(directory + '/supervision.json', uid, 1024 * 1024, true);
     if (hash(raw) !== request.record) throw Error('The active private supervision record differs from the reviewed bytes');
-    const config = JSON.parse(raw.toString('utf8'));
+    let config;
+    try { config = JSON.parse(raw.toString('utf8')); }
+    catch { throw Error('Malformed private supervision record'); }
     if (config.protocol !== 1 || config.scope !== 'system' || config.instanceHome !== request.home ||
         config.environment?.OMNITRON_HOME !== request.home || roles.some(role =>
           config[role]?.unit !== units[role] || config[role]?.artifact !== request.to[role]))
       throw Error('The active private record does not select the reviewed instance and role pair');
     return anchor;
-  } finally { fs.closeSync(fd); }
+  });
 }
 
 export interface PairSystem {
@@ -235,71 +257,85 @@ export function systemPairCommand(action: string, request: SystemPairRequest, re
   if (!['review', 'install', 'start'].includes(action) || (action === 'review' ? review !== undefined : !digest.test(review ?? '')))
     throw Error('Use review, then install or start with the exact review digest');
   if (os === host && action !== 'review') {
-    host.identity(request.account);
-    // flock inherits this open file description. The parent retains it across both OS operations.
-    const lock = '/run/omnitron-system-pair';
-    fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
-    const fd = fs.openSync(lock, serviceReadFlags | fs.constants.O_DIRECTORY);
-    try {
-      const stat = fs.fstatSync(fd);
-      if (stat.uid !== 0 || (stat.mode & 0o077)) throw Error('Unexpected administrative lock directory');
-      execFileSync('/usr/bin/flock', ['--exclusive', '--nonblock', '3'], { env: nativeEnv, stdio: ['ignore', 'ignore', 'pipe', fd] });
-      return operate(action, request, review, host);
-    } finally { fs.closeSync(fd); }
+    const release = lockSystemPair(request.account);
+    try { return operate(action, request, review, host); } finally { release(); }
   }
   return operate(action, request, review, os);
 }
 
+export function lockSystemPair(account: string) {
+  if (!accountName.test(account)) throw Error('Invalid system account');
+  host.identity(account);
+  // flock inherits this open file description. The parent retains it across both OS operations.
+  const lock = '/run/omnitron-system-pair';
+  fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(lock, serviceReadFlags | fs.constants.O_DIRECTORY);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.uid !== 0 || (stat.mode & 0o077)) throw Error('Unexpected administrative lock directory');
+    execFileSync('/usr/bin/flock', ['--exclusive', '--nonblock', '3'], { env: nativeEnv, stdio: ['ignore', 'ignore', 'pipe', fd] });
+    return () => fs.closeSync(fd);
+  } catch (error) { fs.closeSync(fd); throw error; }
+}
+
+export const systemPairHost = { ...host, stop(role: Role) { control(['stop', units[role]]); } };
+
+export function inspectSystemPair(request: SystemPairRequest, os: PairSystem, active: { record: string; pair: Pair },
+  allowReload: boolean | 'reverse', attest = true, review?: string) {
+  validate(request);
+  const identity = os.identity(request.account);
+  const state = os.record({ ...request, record: active.record, to: active.pair }, identity.uid);
+  const jobs = roles.map(role => {
+    const body = os.unit(role);
+    const definition = systemPairUnit(body, role, request, identity.group);
+    const facts = os.facts(role);
+    checkGuardianStopEffects(facts, !allowReload);
+    const pendingOwnWrite = allowReload && (body === definition.after || allowReload === 'reverse' && body === definition.before) && definition.before !== definition.after;
+    if (facts['Id'] !== units[role] || facts['FragmentPath'] !== path.join(system, units[role]) || facts['User'] !== request.account ||
+        !['', identity.group].includes(facts['Group'] ?? '?') || facts['Job'] !== '' ||
+        !['no', ...(pendingOwnWrite ? ['yes'] : [])].includes(facts['NeedDaemonReload'] ?? '?'))
+      throw Error('Loaded service identity, policy or pending job differs from the reviewed system pair');
+    const bindingsMatch = (property: 'BindPaths' | 'BindReadOnlyPaths', wanted: ReadOnlyMount[]) => {
+      const actual = os.property(role, property);
+      return Array.isArray(actual) && actual.length === wanted.length && wanted.every(mount => actual.some(row =>
+        Array.isArray(row) && row.length === 4 && row[0] === mount.source && row[1] === mount.destination &&
+        row[2] === false && [0, 16_384].includes(row[3])));
+    };
+    const separate = request.home !== request.state;
+    const overlay = os.property(role, 'TemporaryFileSystem');
+    if (!bindingsMatch('BindReadOnlyPaths', definition.mounts) || !bindingsMatch('BindPaths', separate ? [{ source: request.state, destination: request.home }] : []) ||
+        !Array.isArray(overlay) || overlay.length !== (separate ? 1 : 0) ||
+        (separate && (!Array.isArray(overlay[0]) || overlay[0][0] !== path.dirname(request.home) || !['mode=0755', 'mode=755'].includes(overlay[0][1]))))
+      throw Error('Loaded systemd mount policy differs from the root-owned instance and application paths');
+    const starts = os.property(role, 'ExecStartEx');
+    const allowed = pendingOwnWrite ? [request.from[role], request.to[role]] : [definition.current];
+    const loaded = Array.isArray(starts) && starts.length === 1 && Array.isArray(starts[0]) && allowed.find(id => {
+      const base = path.join(request.home, 'runtime/releases', id);
+      const [exe, argv, options] = starts[0];
+      return exe === base + '/node' && JSON.stringify(argv) === JSON.stringify([exe, base + '/packages/0/dist/daemon/managed-entry.js', role]) &&
+        Array.isArray(options) && options.length === 0 && facts['WorkingDirectory'] === base + '/packages/0';
+    });
+    if (!loaded) throw Error('Loaded systemd executable, arguments, flags or working directory differ');
+    const stopped = facts['ActiveState'] === 'inactive' && facts['SubState'] === 'dead' && facts['MainPID'] === '0';
+    const running = facts['ActiveState'] === 'active' && facts['SubState'] === 'running' && /^[1-9]\d*$/.test(facts['MainPID'] ?? '');
+    if (!stopped && !running) throw Error('System pair has no settled native state');
+    if (running && attest) os.attest(role, Number(facts['MainPID']), { ...request, to: { ...request.to, [role]: definition.current } }, identity.uid, identity.gid, definition.mounts);
+    return { role, body, ...definition, stopped, dirty: facts['NeedDaemonReload'] === 'yes' || loaded !== definition.current,
+      pid: running ? Number(facts['MainPID']) : null };
+  });
+  if (jobs[0]!.home !== jobs[1]!.home) throw Error('The native roles have different account homes');
+  const bindings = jobs.map(job => ({ role: job.role, before: hash(job.before), after: hash(job.after),
+    mounts: job.mounts.map(mount => ({ ...mount, identity: os.mountIdentity(mount.source, identity.uid) })) }));
+  const token = hash(JSON.stringify([1, identity.machine, identity.uid, identity.gid, identity.group, request.account,
+    request.home, request.state, state, request.record, ...roles.flatMap(role => [request.from[role], request.to[role]]), bindings]));
+  if (review && review !== token) throw Error('The host, instance, account, pair or unit policy changed since review');
+  return { jobs, token, bindings, identity };
+}
+
 function operate(action: string, request: SystemPairRequest, review: string | undefined, os: PairSystem) {
   const identity = os.identity(request.account);
-  const observe = (allowReload: boolean) => {
-    const state = os.record(request, identity.uid);
-    const jobs = roles.map(role => {
-      const body = os.unit(role);
-      const definition = systemPairUnit(body, role, request, identity.group);
-      const facts = os.facts(role);
-      checkGuardianStopEffects(facts, !allowReload);
-      const pendingOwnWrite = allowReload && body === definition.after && definition.before !== definition.after;
-      if (facts['Id'] !== units[role] || facts['FragmentPath'] !== path.join(system, units[role]) || facts['User'] !== request.account ||
-          !['', identity.group].includes(facts['Group'] ?? '?') || facts['Job'] !== '' ||
-          !['no', ...(pendingOwnWrite ? ['yes'] : [])].includes(facts['NeedDaemonReload'] ?? '?'))
-        throw Error('Loaded service identity, policy or pending job differs from the reviewed system pair');
-      const bindingsMatch = (property: 'BindPaths' | 'BindReadOnlyPaths', wanted: ReadOnlyMount[]) => {
-        const actual = os.property(role, property);
-        return Array.isArray(actual) && actual.length === wanted.length && wanted.every(mount => actual.some(row =>
-          Array.isArray(row) && row.length === 4 && row[0] === mount.source && row[1] === mount.destination &&
-          row[2] === false && [0, 16_384].includes(row[3])));
-      };
-      const separate = request.home !== request.state;
-      const overlay = os.property(role, 'TemporaryFileSystem');
-      if (!bindingsMatch('BindReadOnlyPaths', definition.mounts) || !bindingsMatch('BindPaths', separate ? [{ source: request.state, destination: request.home }] : []) ||
-          !Array.isArray(overlay) || overlay.length !== (separate ? 1 : 0) ||
-          (separate && (!Array.isArray(overlay[0]) || overlay[0][0] !== path.dirname(request.home) || !['mode=0755', 'mode=755'].includes(overlay[0][1]))))
-        throw Error('Loaded systemd mount policy differs from the root-owned instance and application paths');
-      const starts = os.property(role, 'ExecStartEx');
-      const allowed = pendingOwnWrite ? [request.from[role], request.to[role]] : [definition.current];
-      const loaded = Array.isArray(starts) && starts.length === 1 && Array.isArray(starts[0]) && allowed.find(id => {
-        const base = path.join(request.home, 'runtime/releases', id);
-        const [exe, argv, options] = starts[0];
-        return exe === base + '/node' && JSON.stringify(argv) === JSON.stringify([exe, base + '/packages/0/dist/daemon/managed-entry.js', role]) &&
-          Array.isArray(options) && options.length === 0 && facts['WorkingDirectory'] === base + '/packages/0';
-      });
-      if (!loaded) throw Error('Loaded systemd executable, arguments, flags or working directory differ');
-      const stopped = facts['ActiveState'] === 'inactive' && facts['SubState'] === 'dead' && facts['MainPID'] === '0';
-      const running = facts['ActiveState'] === 'active' && facts['SubState'] === 'running' && /^[1-9]\d*$/.test(facts['MainPID'] ?? '');
-      if (!stopped && !running) throw Error('System pair has no settled native state');
-      if (running && action === 'start') os.attest(role, Number(facts['MainPID']), request, identity.uid, identity.gid, definition.mounts);
-      return { role, body, ...definition, stopped, dirty: facts['NeedDaemonReload'] === 'yes' || loaded !== definition.current,
-        pid: running ? Number(facts['MainPID']) : null };
-    });
-    if (jobs[0]!.home !== jobs[1]!.home) throw Error('The native roles have different account homes');
-    const bindings = jobs.map(job => ({ role: job.role, before: hash(job.before), after: hash(job.after),
-      mounts: job.mounts.map(mount => ({ ...mount, identity: os.mountIdentity(mount.source, identity.uid) })) }));
-    const token = hash(JSON.stringify([1, identity.machine, identity.uid, identity.gid, identity.group, request.account,
-      request.home, request.state, state, request.record, ...roles.flatMap(role => [request.from[role], request.to[role]]), bindings]));
-    if (review && review !== token) throw Error('The host, instance, account, pair or unit policy changed since review');
-    return { jobs, token, bindings };
-  };
+  const observe = (allowReload: boolean) => inspectSystemPair(request, os, { record: request.record, pair: request.to },
+    allowReload, action === 'start', review);
   const seen = observe(action === 'install');
   const requireStopped = (jobs: typeof seen.jobs) => {
     if (jobs.some(job => !job.stopped)) throw Error('Both native services must already be cold and free of jobs before installation');

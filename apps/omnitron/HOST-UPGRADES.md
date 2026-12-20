@@ -741,6 +741,77 @@ Check each kernel UID, GID, process, cgroup and serving backend reply. A
 rollback also needs the previous private record and the data accepted since
 the cutover. A renamed directory can invalidate absolute paths in the registry.
 
+#### Reviewed transition of a live dedicated system pair
+
+`service system-transition` coordinates one Linux system instance independently of
+its two services. This command requires a separately installed administrator
+build that contains the transition operator. A staged backend alone does not
+install that operator. Qualify the installed command in an isolated systemd
+environment for the actual three artifacts before scheduling an interruption.
+The command is for cold maintenance. It interrupts all included applications.
+
+Use the Xec host readiness workflow for a completed backend handoff and one
+staged successor on the same host. Save and independently recheck its schema 3
+plan, including the stack evidence for all three releases. Keep the original
+plan unchanged, with `activationAuthorized` false. A verified package release
+or an independently accepted immutable project must account for every enabled
+local application. Project evidence binds the registration and its resolved
+path, the delivery and release manifests, the acceptance receipt, the launch
+definition and all declared file hashes. The operator refuses incomplete
+origins, active backups, watches, a local Console, infrastructure changes and
+unconfirmed generations.
+
+The administrator supplies the checked raw JSON plan in a root-owned regular
+file. Its host digest covers the compact JSON serialization of that object.
+The revision is the native selection revision of the serving backend.
+Use the same parameters for all steps. For example, in Bash:
+
+```sh
+site=(--account "$account" --instance "$instance" --state "$state"
+      --plan "$plan_file" --host-review "$host_digest" --revision "$revision")
+"$admin_omnitron" --json service system-transition prepare "${site[@]}"
+```
+
+Preparation reads the running roles, checks cgroup membership and mount
+identity, verifies the two possible cold starts, and records the local plan.
+It leaves services running. Review the returned digest, scope, application
+counts and independent rollback evidence with the operator. Only in a
+separately authorized maintenance window, issue one request using that digest.
+
+```sh
+"$admin_omnitron" --json service system-transition apply "${site[@]}" --review "$transition_digest"
+```
+
+The administrator holds the native lock and confines privileged changes to
+the two reviewed units. A transient helper runs under the dedicated account
+using `systemd-run` with the original instance and read-only mounts. Selection
+and private records stay with that account. The instance holds the runtime
+update lock, admits the entire application inventory together, and records
+each phase. The administrator records native intents and observed outcomes
+in `/var/lib/omnitron-system-pair`. Preserve these receipts and the private
+instance journal through acceptance and recovery.
+
+On a confirmed failure the coordinator attempts the reverse transition.
+It restores the original owner and guardian and the independently selected
+backend, even when those versions differ. The reverse boot must pass the
+application and retained-resource checks. A failed application can trigger
+rollback only with a known, quiescent controller. A new owner by itself may
+be retired only before any guardian dispatch, with its original lifetime,
+empty private inventory, unclaimed grant and matching kernel evidence.
+
+After a disconnected operation inspect the original journals. Do not issue
+another apply or invoke individual installation commands. For a reviewed
+recovery of the current transaction use the same operator and original digest.
+Recovery of an accepted transition explicitly requests its rollback.
+
+```sh
+"$admin_omnitron" --json service system-transition recover "${site[@]}" --review "$transition_digest"
+```
+
+Unknown ownership, a pending native job, an unconfirmed guardian start,
+an unclean owner exit or mismatched receipts can leave recovery pending.
+Keep the evidence intact. Never infer an empty instance from a missing reply.
+
 #### Cold maintenance of a registered dedicated system pair
 
 Use a root-owned CLI installation and Node executable for the administrative

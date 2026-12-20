@@ -385,6 +385,29 @@ service.command('inspect-stage-fence')
     if (!emitJson(report)) emitInfo(`Unresolved passive stage, boot ${report.bootId}, command ${report.commandId}`);
   });
 
+service.command('system-transition-worker', { hidden: true }).allowExcessArguments(false)
+  .action(async () => {
+    const { servePairWorker } = await import('../commands/systemd-pair-worker.js');
+    await servePairWorker();
+  });
+
+service.command('system-transition <operation>').allowExcessArguments(false)
+  .description('Prepare, apply or recover one reviewed Linux system service transition')
+  .requiredOption('--account <name>', 'Dedicated service account')
+  .requiredOption('--instance <path>', 'Private instance home in the service mount view')
+  .requiredOption('--state <path>', 'Physical instance directory')
+  .requiredOption('--revision <number>', 'Reviewed native selection revision')
+  .requiredOption('--plan <path>', 'Root-owned Xec host readiness plan')
+  .requiredOption('--host-review <digest>', 'SHA-256 of the independently checked Xec plan')
+  .option('--review <digest>', 'Exact prepared transition digest for apply or recover')
+  .structuredAction(async (operation: string, options) => {
+    const { systemTransitionCommand } = await import('../commands/systemd-pair-transition.js');
+    const { emitInfo, emitJson } = await import('../commands/output.js');
+    const result = await systemTransitionCommand(operation, options);
+    if (!emitJson(result)) emitInfo(`System transition ${result.phase} · ${result.review}`);
+    if (result.phase === 'aborted' || (operation === 'apply' && result.phase === 'rolled-back')) process.exitCode = 1;
+  });
+
 service.command('system-pair <action>')
   .description('Review, install or start an existing dedicated Linux systemd pair as its root operator')
   .requiredOption('--account <name>', 'Dedicated service account')

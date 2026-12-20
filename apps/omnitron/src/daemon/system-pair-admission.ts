@@ -1,0 +1,219 @@
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../commands/service-units.js';
+import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
+import { restartConfigurationDigest, restartIntentDigest, restartLaunchIntent } from '../project/runtime-restart.js';
+import { stackExecutionKey } from '../shared/dto/stack-execution.js';
+import type { RuntimeRestartConfiguration, RuntimeUpdateIdentity, RuntimeUpdatePhase, RuntimeUpdatePlan } from '../shared/dto/runtime-update.js';
+import type { BackendControlService } from './backend-control.js';
+import { RuntimeObservationConflict, RuntimeObservationUnconfirmed } from './runtime-observation.js';
+import { readRuntimeUpdateReceipt, runtimeUpdatePlanDigest } from './runtime-update.js';
+import { admitRestartOnce, assertReviewedBoot, observeRestartProbe } from './runtime-update-host.js';
+import { pairProjectBindings } from './system-pair-projects.js';
+
+export type SystemPairAdmissionControl = Pick<BackendControlService, 'status' | 'runtimeRestartReview' |
+  'runtimeRestartPrepare' | 'runtimeRestartRelease' | 'runtimeRestart'>;
+
+const hash = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const revision = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
+
+function assertIdentity(identity: RuntimeUpdateIdentity) {
+  const pids = [identity.ownerPid, identity.guardianPid, identity.backendPid];
+  if (identity.scope !== 'system' || !identity.ownerId || !identity.ownerLifetime || !positive(identity.revision) ||
+      !pids.every(positive) || new Set(pids).size !== 3 || !identity.processInventory ||
+      !positive(identity.processInventory.epoch) || !hash(identity.processInventory.digest) ||
+      identity.owner !== identity.guardian || !hash(identity.owner) || !hash(identity.backend) ||
+      !revision(identity.ownerCommit) || !revision(identity.backendCommit))
+    throw new RuntimeObservationConflict('Incomplete system service or execution identity');
+}
+
+function assertPlan(plan: RuntimeUpdatePlan) {
+  const pair = plan.systemPair;
+  assertIdentity(plan.before);
+  if (!pair || !hash(pair.hostReview) || !hash(pair.residentReview) || !hash(pair.nativeReview) ||
+      !path.isAbsolute(plan.instance) || path.resolve(plan.instance) !== plan.instance ||
+      plan.protocol !== 1 || plan.stackAdmissionProtocol !== 1 || plan.infrastructure.coldStackAdmissionProtocol !== 1 ||
+      plan.infrastructure.runtimeRestartProtocol !== 1 || !hash(plan.target.artifact) || !revision(plan.target.commit) ||
+      plan.before.console !== null || plan.before.consoleCommit !== null || plan.consolePublication || plan.consoleReservation ||
+      plan.configuration !== undefined || !Array.isArray(plan.backupOperations) || plan.backupOperations.length !== 0 ||
+      plan.stacks.length < 1 || plan.stacks.length > 1000 || plan.stacks.some(stack => stack.preservationRenewal))
+    throw new RuntimeObservationConflict('Expected a reviewed system pair with ordinary cold starts and no active backups');
+}
+
+/** Both services understand the same nonterminal receipt. Always use current.json,
+ * never a matching historical copy that may belong to a completed operation. */
+async function currentReceipt(plan: RuntimeUpdatePlan, digest: string, phases: RuntimeUpdatePhase[]) {
+  assertPlan(plan);
+  if (runtimeUpdatePlanDigest(plan) !== digest || !hash(plan.systemPair!.restartSha256) || !hash(plan.systemPair!.intentSha256))
+    throw new RuntimeObservationConflict('The system pair differs from its reviewed digest');
+  const record = await readRuntimeUpdateReceipt(path.join(plan.instance, 'runtime/local-updates'));
+  if (!record || record.digest !== digest || !phases.includes(record.phase) || record.preflightHealth?.length)
+    throw new RuntimeObservationConflict('The system pair has no matching current admission receipt');
+  return record;
+}
+
+/** These are the only volatile observations across two independent cold boots.
+ * Keep the registry, effective configuration and every launch binding private. */
+function intent(configuration: RuntimeRestartConfiguration): string {
+  return restartIntentDigest({ ...configuration, ownerId: '', inventoryDigest: '',
+    stacks: configuration.stacks.map(stack => ({ ...stack,
+      entries: stack.entries.map(restartLaunchIntent), launches: stack.launches.map(restartLaunchIntent) })) });
+}
+
+function bindConfiguration(plan: RuntimeUpdatePlan, configuration: RuntimeRestartConfiguration,
+  identity: RuntimeUpdateIdentity, afterRestart = false): RuntimeUpdatePlan {
+  const pair = plan.systemPair!;
+  if (configuration.protocol !== 1 || configuration.ownerId !== identity.ownerId ||
+      configuration.inventoryDigest !== identity.processInventory!.digest || !hash(configuration.registryDigest) ||
+      !Array.isArray(configuration.projects) || !Array.isArray(configuration.stacks) ||
+      configuration.stacks.length !== plan.stacks.length)
+    throw new RuntimeObservationConflict('The private review differs from the reviewed execution inventory');
+  const projects = new Map(configuration.projects);
+  const immutable = pairProjectBindings(plan);
+  const scopes = new Set<string>(), handles = new Set<string>();
+  if (projects.size !== configuration.projects.length)
+    throw new RuntimeObservationConflict('Duplicate system project definition');
+  const stacks = plan.stacks.map((stack, index) => {
+    const captured = configuration.stacks[index]!;
+    const key = stackExecutionKey(stack.runtimeScope);
+    const definition = projects.get(captured.project)?.config.stacks?.[captured.stack];
+    const review = captured.review;
+    const project = immutable.get(key);
+    if (project && (captured.selection !== null || !isDeepStrictEqual(review.selection, { workingTree: true }) ||
+        stackDefinitionFingerprint(captured.definition) !== project.definitionSha256 ||
+        !isDeepStrictEqual(stack.apps.map(app => app.name).sort(), captured.entries.map(entry => entry.name).sort()) ||
+        [...captured.entries, ...captured.launches].some(entry => entry.releaseRoot || entry.releaseFrom)))
+      throw new RuntimeObservationConflict('Immutable project definition or launch differs from the reviewed local stack');
+    const selection = captured.selection ? { kind: 'release', ...captured.selection } : { kind: 'working-tree' };
+    if (scopes.has(key) || stackExecutionKey(captured) !== key || !stack.enabled || captured.path !== stack.path ||
+        !path.isAbsolute(stack.path) || !definition || definition.type !== 'local' || definition.managedOrigin ||
+        !isDeepStrictEqual(definition, captured.definition) || !isDeepStrictEqual(selection, stack.selection) ||
+        !isDeepStrictEqual(stack.selection, stack.savedSelection) ||
+        review.protocol !== 1 || stackExecutionKey(review) !== key || review.infrastructure !== 'preserve' ||
+        !review.digest || !hash(review.digest) || (stack.startReview !== '' && stack.startReview !== review.digest) ||
+        !stack.apps.length || stack.apps.length !== captured.entries.length ||
+        !isDeepStrictEqual(stack.apps.map(app => app.handleKey).sort(), captured.launches.map(entry => entry.name).sort()))
+      throw new RuntimeObservationConflict('System stack definitions, selection or launch inventory changed');
+    scopes.add(key);
+    for (const app of stack.apps) {
+      if (!app.handleKey || handles.has(app.handleKey)) throw new RuntimeObservationConflict('Duplicate system application');
+      handles.add(app.handleKey);
+    }
+    assertReviewedBoot(stack, review.digest, plan.stackAdmissionProtocol);
+    return { ...stack, startReview: review.digest };
+  });
+  const restartSha256 = restartConfigurationDigest(configuration);
+  const intentSha256 = intent(configuration);
+  if ((!afterRestart && pair.restartSha256 !== '' && pair.restartSha256 !== restartSha256) ||
+      (pair.intentSha256 !== '' && pair.intentSha256 !== intentSha256))
+    throw new RuntimeObservationConflict('System restart configuration changed since review');
+  // Never attach plan.configuration. Older controllers select the target backend
+  // even on rollback when that field exists. This host boots the original pair.
+  return { ...plan, stacks, systemPair: { ...pair, restartSha256, intentSha256 } };
+}
+
+/** Use the resident private control service in the service account's mount view.
+ * runRuntimeUpdate owns the kernel lock and writes the only admission journal. */
+export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
+  let issued = false;
+  let admitted: string | undefined;
+  const status = async (plan: RuntimeUpdatePlan, live: RuntimeUpdateIdentity) => {
+    const current = await control.status();
+    const runtime = current.runtime;
+    if (current.backupHandoffProtocol !== 1 ||
+        current.runtimeRollbackAdmissionProtocol !== 1 || current.daemonSocket !== path.join(plan.instance, 'daemon.sock') ||
+        current.entry !== path.join(plan.instance, 'runtime/releases', live.backend, 'packages/0/dist/daemon/daemon-entry.js') ||
+        current.schemaScope !== plan.infrastructure.schemaScope || current.build?.dirty !== false ||
+        current.build.commit !== live.backendCommit || runtime.ownerBuild?.dirty !== false ||
+        runtime.ownerBuild.commit !== live.ownerCommit || runtime.supervision?.ownerUnit !== OWNER_SYSTEMD_UNIT ||
+        runtime.supervision.backendUnit !== SYSTEMD_UNIT || runtime.supervision.guardianBuild?.dirty !== false ||
+        runtime.supervision.guardianBuild.commit !== live.ownerCommit)
+      throw new RuntimeObservationConflict('The serving system pair changed or cannot attest its roles');
+    return current;
+  };
+
+  const capture = async (plan: RuntimeUpdatePlan, live: RuntimeUpdateIdentity = plan.before, afterRestart = false) => {
+    assertPlan(plan);
+    const probe = { ...plan, before: { ...plan.before, ...live } };
+    const readStatus = () => status(plan, live);
+    const configuration = await observeRestartProbe(probe, readStatus, async () => {
+      const result = await control.runtimeRestartReview({ stacks: plan.stacks.map(stack => stack.runtimeScope) });
+      if (!Array.isArray(result.backups) || result.backups.length)
+        throw new RuntimeObservationConflict('Backup operations changed before the system transition');
+      return result.configuration;
+    }, false, () => {});
+    const bound = bindConfiguration(plan, configuration, live, afterRestart);
+    await observeRestartProbe(probe, readStatus, async () => {}, false, () => {});
+    return { bound, configuration };
+  };
+
+  return {
+    async review(plan: RuntimeUpdatePlan): Promise<RuntimeUpdatePlan> {
+      return (await capture(plan)).bound;
+    },
+
+    async admit(plan: RuntimeUpdatePlan, digest: string): Promise<void> {
+      if (issued) throw new RuntimeObservationConflict('System restart admission was already issued');
+      await currentReceipt(plan, digest, ['draining']);
+      const { bound, configuration } = await capture(plan);
+      if (runtimeUpdatePlanDigest(bound) !== digest)
+        throw new RuntimeObservationConflict('System restart review does not match the current launch inventory');
+      const confirmed = await admitRestartOnce(plan, digest, configuration, {
+        status: () => status(plan, plan.before),
+        runtimeRestartPrepare: async request => {
+          await currentReceipt(plan, digest, ['draining']);
+          if (issued) throw new RuntimeObservationConflict('System restart admission was already issued');
+          issued = true;
+          try { return await control.runtimeRestartPrepare(request); }
+          catch { throw new RuntimeObservationUnconfirmed('System backup admission did not return a confirmed reply'); }
+        },
+      }, () => {});
+      if (restartConfigurationDigest(confirmed) !== plan.systemPair!.restartSha256)
+        throw new RuntimeObservationConflict('Restart admission did not confirm the reviewed system configuration');
+      await currentReceipt(plan, digest, ['draining']);
+      admitted = digest;
+    },
+
+    async validateStop(plan: RuntimeUpdatePlan, digest: string): Promise<void> {
+      if (admitted !== digest) throw new RuntimeObservationConflict('No confirmed system admission for this stop');
+      await currentReceipt(plan, digest, ['draining']);
+      await capture(plan);
+      await currentReceipt(plan, digest, ['draining']);
+    },
+
+    async releaseAdmission(plan: RuntimeUpdatePlan, digest: string, requested: boolean): Promise<void> {
+      if (!requested) return;
+      admitted = undefined;
+      await currentReceipt(plan, digest, ['draining']);
+      const current = await status(plan, plan.before);
+      if (current.pid !== plan.before.backendPid || current.instanceHome !== plan.instance || current.retired !== false ||
+          current.ticketId !== null || current.runtimeRestartAdmissionProtocol !== 1 ||
+          current.runtime.owner?.id !== plan.before.ownerId || current.runtime.owner.pid !== plan.before.ownerPid ||
+          current.runtime.supervision?.guardianPid !== plan.before.guardianPid ||
+          current.runtime.epoch !== plan.before.processInventory!.epoch)
+        throw new RuntimeObservationUnconfirmed('Cannot release an admission on a replacement controller');
+      await control.runtimeRestartRelease({ planDigest: digest });
+    },
+
+    async verifyRestart(plan: RuntimeUpdatePlan, digest: string, direction: 'target' | 'previous',
+      current: RuntimeUpdateIdentity): Promise<void> {
+      assertIdentity(current);
+      const phases: RuntimeUpdatePhase[] = direction === 'target'
+        ? ['starting', 'verifying', 'failed', 'recovery-required', 'accepted'] : ['restoring', 'rolled-back'];
+      const receipt = await currentReceipt(plan, digest, phases);
+      const forward = direction === 'target';
+      const owner = forward ? plan.target.artifact : plan.before.owner;
+      const backend = forward ? plan.target.artifact : plan.before.backend;
+      if (forward && (receipt.restoreAttempted || receipt.rollbackOwner) || !forward && !receipt.restoreAttempted ||
+          current.ownerId === plan.before.ownerId || current.ownerId === receipt.rollbackOwner?.ownerId ||
+          current.owner !== owner || current.backend !== backend || current.revision < plan.before.revision ||
+          current.backend !== plan.before.backend && current.revision === plan.before.revision ||
+          current.ownerCommit !== (forward ? plan.target.commit : plan.before.ownerCommit) ||
+          current.backendCommit !== (forward ? plan.target.commit : plan.before.backendCommit))
+        throw new RuntimeObservationConflict('The system pair did not start the reviewed owner and backend');
+      await capture(plan, current, true);
+      await currentReceipt(plan, digest, [receipt.phase]);
+    },
+  };
+}

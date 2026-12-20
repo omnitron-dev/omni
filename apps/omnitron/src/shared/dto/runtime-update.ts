@@ -170,8 +170,30 @@ export interface RuntimeConsoleConfigIdentity {
   sha256: string;
 }
 
+/** An independently accepted immutable project has no package-release selection. */
+export interface SystemPairProject {
+  stack: string;
+  path: string;
+  directory: string;
+  registeredDirectory: string;
+  artifact: string;
+  manifestSha256: string;
+  deliverySha256: string;
+  definitionSha256: string;
+  acceptanceSha256: string;
+}
+
 export interface RuntimeUpdatePlan {
   protocol: 1;
+  /** Linux verifies both original release declarations. The rollback boots the original backend directly. */
+  systemPair?: {
+    hostReview: string;
+    nativeReview: string;
+    residentReview: string;
+    restartSha256: string;
+    intentSha256: string;
+    projects?: SystemPairProject[];
+  };
   /** A former create can arrive late. A new attempt must have its own immutable Docker name. */
   retryAfter?: string;
   stackAdmissionProtocol?: 1;

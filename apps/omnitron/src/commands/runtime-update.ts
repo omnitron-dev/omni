@@ -36,7 +36,7 @@ export async function resumeRuntimeApplicationsCommand(digest: string, project: 
 }
 
 /** A CLI response is admitted once. A missing acknowledgement never repeats a host action. */
-async function callRuntime<T>(runtime: VerifiedRuntimeReference, args: readonly string[], timeoutMs = 30 * 60_000, signal?: AbortSignal, run = releaseCommand): Promise<T> {
+export async function callRuntime<T>(runtime: VerifiedRuntimeReference, args: readonly string[], timeoutMs = 30 * 60_000, signal?: AbortSignal, run = releaseCommand): Promise<T> {
   let output: string;
   let failure: ReleaseCommandError | undefined;
   try {

@@ -10,7 +10,11 @@ export function metricsStorageReading(status: MetricsStorageStatus | null | unde
   if (status.syncError) issues.push(`Post-write callback failed: ${status.syncError}`);
   if (status.droppedSamples > 0) issues.push(`${status.droppedSamples} samples lost before persistence in this process`);
   const retention = status.lastCleanup;
-  if (retention?.more && retention.removed === 0) issues.push('Expired samples remain after a pass without progress');
+  if (retention?.more && retention.removed === 0) {
+    if (retention.deferred === 'index-vacuum') issues.push('Retention deferred during PostgreSQL index maintenance');
+    else if (retention.deferred === 'slow-write') issues.push('Retention deferred for a slow PostgreSQL write');
+    else issues.push('Expired samples remain after a pass without progress');
+  }
   const oldest = status.oldestPendingAt ? Date.parse(status.oldestPendingAt) : NaN;
   if (status.pendingSamples > 0 && Number.isFinite(oldest) && now - oldest >= 60_000) issues.push('Database write queue is more than 60s behind');
   const commit = status.lastWriteAt ? `Last completed write ${status.lastWriteAt}` : 'No completed write in this process yet';

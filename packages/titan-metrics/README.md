@@ -41,7 +41,9 @@ When a page fills, the service checks again within 250 ms. An active write or a 
 
 Set `retention.maxAge` to the history window. The service starts maintenance within 30 seconds and uses `retention.cleanupInterval` between completed sweeps. Each pass takes at most 32 pages of up to 1,000 expired samples. It stops issuing pages after ten seconds. Each statement has its own timeout. A timeout reduces the size of the next page.
 
-Inspect `getStorageStatus().lastCleanup` for the last pass, its committed row count, time and `more` flag. If PostgreSQL reports index maintenance on this table in the current database, retention returns `deferred: 'index-vacuum'` and preserves the last committed boundary and any prior `cleanupError`. The first retry runs within 30 seconds. Repeated cancellations or index maintenance increase the delay up to five minutes, capped by the cleanup interval. A successful pass resets the delay and clears the error.
+Inspect `getStorageStatus().lastCleanup` for the last pass, its committed row count, time and `more` flag. PostgreSQL index maintenance on this table yields `deferred: 'index-vacuum'`. When a write has already taken half the configured statement timeout, cleanup yields `deferred: 'slow-write'` before issuing a deletion. Both cases preserve the last committed boundary and any prior `cleanupError`. The first retry runs within 30 seconds. Repeated cancellations or deferrals increase the delay up to five minutes, capped by the cleanup interval. A successful pass resets the delay and clears the error.
+
+`writing` includes replication receipt transactions through commit or rollback. `pendingSamples` and `writtenSamples` count local samples. A zero local queue can coincide with an active replication write.
 
 For replicated samples, `withReceiptTransaction` applies the statement timeout before the claim and tracks the writer through the commit. A failed transaction leaves the sender responsible for retrying the same sample identities. PostgreSQL vacuum makes deleted space available for reuse inside the database. The filesystem allocation can remain high.
 

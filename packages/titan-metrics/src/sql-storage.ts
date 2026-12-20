@@ -107,7 +107,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   protected readonly statementTimeoutMs: number;
   private cleanupRows: number;
   private expiryWindow: ExpiryWindow | null = null;
-  private writers = 0;
+  private readonly writers = new Set<{ started: number }>();
   private initializing: Promise<void> | null = null;
   private initialized = false;
   // Restrict queries to Titan's table even when the connection exposes an application schema.
@@ -176,9 +176,19 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     await this.trackWrite(() => this.db.transaction().execute(trx => this.writePages(trx, prepared, this.local)));
   }
 
+  get writing(): boolean { return this.writers.size > 0; }
+
+  private get slowWriter(): boolean {
+    // Set insertion order preserves the oldest outstanding transaction, even
+    // if nested operations share a timestamp or finish out of order.
+    const oldest = this.writers.values().next().value;
+    return oldest !== undefined && performance.now() - oldest.started >= this.statementTimeoutMs / 2;
+  }
+
   protected async trackWrite(operation: () => Promise<void>): Promise<void> {
-    this.writers++;
-    try { await operation(); } finally { this.writers--; }
+    const writer = { started: performance.now() };
+    this.writers.add(writer);
+    try { await operation(); } finally { this.writers.delete(writer); }
   }
 
   /** The outer commit proves persistence. Use a trusted sender identity for pacing, never a sample label. */
@@ -387,6 +397,9 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     const until = performance.now() + 10_000;
     let removed = 0;
     let batches = 0;
+    // Fast writers can overlap one page. A slow receipt may already be
+    // waiting for a connection or COMMIT with an empty local sample queue.
+    if (this.slowWriter) return { removed, batches, more: true, deferred: 'slow-write' };
     // Bound this traversal even if new samples keep expiring. A longer
     // retention period or a clock correction must take effect immediately.
     let range: ExpiryWindow = this.expiryWindow && this.expiryWindow.cutoff <= cutoff
@@ -411,7 +424,8 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
                 AND phase IN ('vacuuming indexes', 'cleaning up indexes')
             ) AS busy
           `.execute(db);
-          if (maintenance.rows[0]!.busy) return null;
+          if (maintenance.rows[0]!.busy) return 'index-vacuum' as const;
+          if (this.slowWriter) return 'slow-write' as const;
           return sql<{ n: number; edge: string | null }>`
             WITH expired AS MATERIALIZED (
               SELECT ctid FROM metrics_samples WHERE "timestamp" < ${range.cutoff} ${lower} ${upper}
@@ -424,7 +438,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
             SELECT count(*)::int AS n, ${boundary}::text AS edge FROM removed
           `.execute(db);
         });
-        if (!page) return { removed, batches, more: true, deferred: 'index-vacuum' };
+        if (typeof page === 'string') return { removed, batches, more: true, deferred: page };
         const { n, edge } = page.rows[0]!;
         batches++;
         removed += n;
@@ -432,7 +446,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
           // Revisit backfills and skipped locks on the next pass. Check the
           // full, current horizon separately so a slow probe cannot undo work.
           this.expiryWindow = null;
-          if (this.writers || performance.now() >= until) return { removed, batches, more: true };
+          if (this.writing || performance.now() >= until) return { removed, batches, more: true };
           const pending = await this.withStatementTimeout(db => db.selectFrom('metrics_samples')
             .select('timestamp').where('timestamp', '<', cutoff).orderBy('timestamp', 'desc').limit(1).executeTakeFirst());
           return { removed, batches, more: Boolean(pending) };
@@ -451,7 +465,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
         }
         throw error;
       }
-    } while (!this.writers && batches < 32 && performance.now() < until);
+    } while (!this.writing && batches < 32 && performance.now() < until);
     return { removed, batches, more: true };
   }
 

@@ -1,4 +1,4 @@
-import { sql, type Kysely } from 'kysely';
+import { sql, type Kysely, type Transaction } from 'kysely';
 import type { OmnitronDatabase } from '../database/schema.js';
 import { dialectOf } from '../database/dialect.js';
 import { batchesPerPass, type RetentionPlan } from './log-retention.js';
@@ -9,9 +9,20 @@ const INITIAL_ROWS = 1_000;
 const PASS_MS = 10_000;
 type Target = 'logs' | 'sync_ingested';
 
+async function withinBudget(trx: Transaction<OmnitronDatabase>, until: number, stopped: () => boolean) {
+  // Pool admission and previous committed pages consume the same pass budget.
+  const ms = Math.floor(until - performance.now());
+  if (ms < 1 || stopped()) return false;
+  await sql`SELECT set_config('statement_timeout', least(nullif(setting::int, 0), ${ms})::text, true)
+    FROM pg_catalog.pg_settings WHERE name='statement_timeout'`.execute(trx);
+  return performance.now() < until && !stopped();
+}
+
 export class RetentionPages {
   private rows = INITIAL_ROWS;
   more = false;
+  // Undefined means the pass could not observe the oldest row. Null means the table was empty.
+  oldestKept: Date | string | null | undefined;
   constructor(private readonly target: Target) {}
 
   async run(
@@ -21,6 +32,8 @@ export class RetentionPages {
     const pg = dialectOf(db) === 'postgres';
     const until = performance.now() + PASS_MS;
     this.more = true;
+    this.oldestKept = undefined;
+    let shortPage = false;
     let removed = 0;
     const maxPages = pg ? plan.maxThisPass : batchesPerPass(plan);
     for (let i = 0; i < maxPages && removed < plan.maxThisPass && !stopped(); i++) {
@@ -29,7 +42,9 @@ export class RetentionPages {
       const started = performance.now();
       let count: number;
       try {
-        count = pg ? await this.postgres(db, plan.cutoff, limit) : await this.portable(db, plan.cutoff, limit);
+        const result = pg ? await this.postgres(db, plan.cutoff, limit, until, stopped) : await this.portable(db, plan.cutoff, limit);
+        if (result === undefined) break;
+        count = result;
       } catch (error) {
         if (pg && (error as { code?: string } | null)?.code === '57014') this.rows = Math.max(1, Math.floor(limit / 2));
         throw error;
@@ -38,9 +53,8 @@ export class RetentionPages {
       removed += count;
       committed?.(removed);
       if (count < limit) {
-        // SKIP LOCKED can return a short page even with work outstanding.
-        this.more = pg && (await sql`SELECT 1 FROM ${sql.table(this.target)} WHERE ${sql.ref(this.time)} < ${plan.cutoff}
-          ORDER BY ${sql.ref(this.time)} LIMIT 1`.execute(db)).rows.length > 0;
+        shortPage = true;
+        if (!pg) this.more = false;
         break;
       }
       if (pg) {
@@ -50,16 +64,35 @@ export class RetentionPages {
         if (performance.now() >= until) break;
       }
     }
+    const reportOldest = this.target === 'sync_ingested' && removed > 0;
+    if (pg && (shortPage || reportOldest) && !stopped() && performance.now() < until) {
+      // SKIP LOCKED can leave expired rows behind. One indexed read checks
+      // that and reports the oldest claim without extending the pass.
+      const observed = await db.transaction().execute(async trx => {
+        if (!await withinBudget(trx, until, stopped)) return undefined;
+        const time = sql.ref(this.time);
+        const { rows } = await sql<{ oldest: Date; expired: boolean }>`
+          SELECT ${time} AS oldest, ${time} < ${plan.cutoff} AS expired
+          FROM ${sql.table(this.target)} ORDER BY ${time} LIMIT 1`.execute(trx);
+        return rows[0] ?? null;
+      });
+      if (observed !== undefined) {
+        if (shortPage) this.more = observed?.expired ?? false;
+        if (reportOldest) this.oldestKept = observed?.oldest ?? null;
+      }
+    } else if (!pg && reportOldest && !stopped()) {
+      const left = await db.selectFrom('sync_ingested').select(eb => eb.fn.min('ingestedAt').as('oldest')).executeTakeFirst();
+      this.oldestKept = left?.oldest ?? null;
+    }
     return removed;
   }
 
   private get time() { return this.target === 'logs' ? 'timestamp' : 'ingestedAt'; }
 
-  private postgres(db: Kysely<OmnitronDatabase>, cutoff: Date, limit: number) {
+  private postgres(db: Kysely<OmnitronDatabase>, cutoff: Date, limit: number, until: number, stopped: () => boolean) {
     const table = sql.table(this.target), time = sql.ref(this.time);
     return db.transaction().execute(async trx => {
-      await sql`SELECT set_config('statement_timeout', least(nullif(setting::int, 0), ${PASS_MS})::text, true)
-        FROM pg_settings WHERE name='statement_timeout'`.execute(trx);
+      if (!await withinBudget(trx, until, stopped)) return undefined;
       // Lock and consume physical addresses in the same statement. Re-check
       // age on the victim. No client ID round-trip or second random PK walk.
       const result = await sql`WITH expired AS MATERIALIZED (

@@ -331,7 +331,7 @@ export class MetricsService implements IMetricsService {
     try {
       const result = await this.storage.cleanup(this.maxAgeMs);
       if (result) this.lastCleanup = { ...result, completedAt: new Date().toISOString(), maxAgeMs: this.maxAgeMs };
-      if (result?.deferred === 'index-vacuum') {
+      if (result?.deferred) {
         // A pause is not evidence that the last failed DELETE recovered.
         this.scheduleRetention('backlog');
         this.retentionRetryMs = Math.min(300_000, this.retentionRetryMs * 2);
@@ -379,7 +379,8 @@ export class MetricsService implements IMetricsService {
   getStorageStatus(): MetricsStorageStatus {
     return {
       ...this.storage.capabilities ?? { type: 'custom', durability: 'unknown' },
-      pendingSamples: this.storageBuffer.length, capacity: this.capacity, writing: this.flushing !== null || this.durableWrites.size > 0,
+      pendingSamples: this.storageBuffer.length, capacity: this.capacity,
+      writing: this.flushing !== null || this.durableWrites.size > 0 || this.storage.writing === true,
       pendingBytes: this.pendingBytes, capacityBytes: this.capacityBytes,
       oldestPendingAt: this.storageBuffer.length ? new Date(this.queuedMetadata.get(this.storageBuffer[0]!)!.at).toISOString() : null,
       writtenSamples: this.writtenSamples, droppedSamples: this.dropped + (this.collector?.totalDropped ?? 0),

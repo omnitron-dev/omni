@@ -15,7 +15,7 @@ import { assertLogDurability } from '../database/log-durability.js';
  * Delivery is therefore bounded at-least-once, not an unlimited no-loss promise.
  */
 
-import type { Insertable, Kysely, Transaction } from 'kysely';
+import type { Insertable, Kysely, Selectable, Transaction } from 'kysely';
 import { type IMetricsRegistry, type MetricSample, type PostgresMetricsStorage } from '@omnitron-dev/titan-metrics';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import type { OmnitronDatabase } from '../database/schema.js';
@@ -71,6 +71,8 @@ export interface SyncBatch {
  * inside the transaction that claims the entry, so it cannot take `this.db`.
  */
 export type SyncExecutor = Kysely<OmnitronDatabase> | Transaction<OmnitronDatabase>;
+type ClaimReceipt = Pick<Selectable<OmnitronDatabase['sync_ingested']>, 'entryId' | 'outcome'>;
+type IngestPage = IngestOutcome & { fresh: ClaimReceipt[] };
 
 /**
  * What the master did with a batch.
@@ -863,18 +865,40 @@ export class SyncService {
       );
     }
 
-    const released = deliveredIds(outcome);
-    const receipts = released.length ? await this.db.selectFrom('sync_ingested').select(['entryId', 'outcome'])
-      .where('nodeId', '=', batch.nodeId).where('entryId', 'in', released).execute() : [];
-    const discarded = new Set(receipts.filter(row => row.outcome === 'discarded').map(row => row.entryId));
-    const unverified = new Set(receipts.filter(row => row.outcome === 'unverified').map(row => row.entryId));
-    const reconciled = await reconciledMetricIds(this.db as Kysely<unknown>, batch.nodeId, batch.entries.filter(entry => unverified.has(entry.id)));
+    // Fresh claims came from RETURNING, and are visible here only after
+    // both payload and receipt committed. Only conflicts need a ledger read.
+    const receipts = new Map<string, ClaimReceipt['outcome']>();
+    const missing = new Set(deliveredIds(outcome));
+    for (const row of outcome.fresh) {
+      if (!missing.delete(row.entryId)) throw new Error('Unexpected replication receipt after commit');
+      receipts.set(row.entryId, row.outcome);
+    }
+    if (missing.size) {
+      const previous = await this.db.selectFrom('sync_ingested').select(['entryId', 'outcome'])
+        .where('nodeId', '=', batch.nodeId).where('entryId', 'in', [...missing]).execute();
+      for (const row of previous) {
+        if (!missing.delete(row.entryId)) throw new Error('Unexpected replication receipt after conflict');
+        receipts.set(row.entryId, row.outcome);
+      }
+      if (missing.size) throw new Error('Replication receipt missing after conflict; source must keep the page');
+    }
+    const reconciled = new Set(await reconciledMetricIds(this.db as Kysely<unknown>, batch.nodeId,
+      batch.entries.filter(entry => receipts.get(entry.id) === 'unverified')));
+    // A replay may mix fresh and prior receipts. Always reply in source order,
+    // independent of the insertion order or the query plan used for conflicts.
+    const discarded = new Set<string>();
+    const committed = new Set<string>();
+    for (const { id } of batch.entries) {
+      const status = receipts.get(id);
+      if (status === 'discarded') discarded.add(id);
+      else if (status === 'committed' || (status === 'unverified' && reconciled.has(id))) committed.add(id);
+    }
     const acceptedIds = outcome.accepted.filter(id => !discarded.has(id));
     const duplicateIds = outcome.duplicates.filter(id => !discarded.has(id));
     return {
       ...(cancelled && { cancelled }),
       receiptVersion: 1,
-      committedIds: [...receipts.filter(row => row.outcome === 'committed').map(row => row.entryId), ...reconciled],
+      committedIds: [...committed],
       // Kept as a number for the existing RPC contract; the id lists are
       // what the slave needs to know which entries it may release.
       accepted: acceptedIds.length,
@@ -894,8 +918,8 @@ export class SyncService {
   private async ingest(
     nodeId: string,
     entries: SyncBatch['entries'],
-  ): Promise<{ outcome: IngestOutcome; causes: Map<string, number>; cancelled?: true }> {
-    const outcome: IngestOutcome = { accepted: [], duplicates: [], failed: [], discarded: [] };
+  ): Promise<{ outcome: IngestPage; causes: Map<string, number>; cancelled?: true }> {
+    const outcome: IngestPage = { accepted: [], duplicates: [], failed: [], discarded: [], fresh: [] };
     try {
       await this.ingestPart(nodeId, entries, outcome);
       return { outcome, causes: new Map() };
@@ -903,7 +927,7 @@ export class SyncService {
       const cancelled = !!error && typeof error === 'object' && 'code' in error && error.code === '57014';
       return {
         ...(cancelled && { cancelled: true }),
-        outcome: { accepted: [], duplicates: [], discarded: [], failed: entries.map(entry => entry.id) },
+        outcome: { accepted: [], duplicates: [], discarded: [], fresh: [], failed: entries.map(entry => entry.id) },
         causes: new Map([[describeError(error), entries.length]]),
       };
     }
@@ -912,12 +936,14 @@ export class SyncService {
   /** Split only a confirmed payload refusal. One bad entry costs logarithmically
    * many transactions. Claims, connection errors and ambiguous commits never
    * authorize another attempt within this pull. */
-  private async ingestPart(nodeId: string, entries: SyncBatch['entries'], outcome: IngestOutcome): Promise<void> {
+  private async ingestPart(nodeId: string, entries: SyncBatch['entries'], outcome: IngestPage): Promise<void> {
     const taken: SyncBatch['entries'] = [], duplicates: string[] = [];
+    let staged: ClaimReceipt[] = [];
     let refusal: object | undefined;
     try {
       const ingest = async (trx: Transaction<OmnitronDatabase>) => {
-        const claimed = await this.claimAll(trx, nodeId, entries);
+        staged = await this.claimAll(trx, nodeId, entries);
+        const claimed = new Set(staged.map(row => row.entryId));
         for (const entry of entries) {
           if (claimed.delete(entry.id)) taken.push(entry);
           else duplicates.push(entry.id);
@@ -948,6 +974,7 @@ export class SyncService {
       await this.ingestPart(nodeId, entries.slice(middle), outcome);
       return;
     }
+    outcome.fresh.push(...staged);
     outcome.accepted.push(...taken.map(entry => entry.id));
     outcome.duplicates.push(...duplicates);
     this.recordMetrics(nodeId, taken);
@@ -959,20 +986,20 @@ export class SyncService {
    * Sorted, so that two transactions claiming overlapping batches take the
    * ledger's rows in the same order and cannot deadlock on each other.
    */
-  private async claimAll(db: SyncExecutor, nodeId: string, entries: SyncBatch['entries']): Promise<Set<string>> {
+  private async claimAll(db: SyncExecutor, nodeId: string, entries: SyncBatch['entries']): Promise<ClaimReceipt[]> {
     const byId = new Map<string, IngestEntry>();
     for (const entry of entries) if (!byId.has(entry.id)) byId.set(entry.id, entry);
     const rows = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id))
       .map(entry => ({ nodeId, entryId: entry.id, outcome: this.receiptOutcome(entry.category) }));
-    const claimed = new Set<string>();
+    const claimed: ClaimReceipt[] = [];
     for (const part of statementsOf(rows)) {
       const taken = await db
         .insertInto('sync_ingested')
         .values(part)
         .onConflict((oc) => oc.columns(['nodeId', 'entryId']).doNothing())
-        .returning('entryId')
+        .returning(['entryId', 'outcome'])
         .execute();
-      for (const row of taken) claimed.add(String(row.entryId));
+      claimed.push(...taken);
     }
     return claimed;
   }
@@ -1073,16 +1100,17 @@ export class SyncService {
 
   /** The singleton payload failed and its transaction rolled back. Keep the
    * rejection durable, respecting any earlier receipt for the same wire ID. */
-  private async recordDiscard(nodeId: string, entry: IngestEntry, outcome: IngestOutcome, error: unknown): Promise<void> {
+  private async recordDiscard(nodeId: string, entry: IngestEntry, outcome: IngestPage, error: unknown): Promise<void> {
     const recorded = await this.db
       .insertInto('sync_ingested')
       .values({ nodeId, entryId: entry.id, outcome: 'discarded' })
       .onConflict((oc) => oc.columns(['nodeId', 'entryId']).doNothing())
-      .returning('entryId').executeTakeFirst();
+      .returning(['entryId', 'outcome']).executeTakeFirst();
     if (!recorded) {
       outcome.duplicates.push(entry.id);
       return;
     }
+    outcome.fresh.push(recorded);
     outcome.discarded.push(entry.id);
     this.logger.error(
       { nodeId, entryId: entry.id, category: entry.category, error: describeError(error) },
@@ -1138,15 +1166,12 @@ export class SyncService {
       await this.expiry.run(this.db, plan, () => this.disposed, total => { removed = total; });
 
       if (removed > 0) {
-        const left = await this.db
-          .selectFrom('sync_ingested')
-          .select((eb) => eb.fn.min('ingestedAt').as('oldest'))
-          .executeTakeFirst();
+        const oldest = this.expiry.oldestKept;
         this.logger.info(
           {
             removed,
             cutoff: plan.cutoff.toISOString(),
-            oldestKept: left?.oldest ? toIsoUtc(left.oldest) : null,
+            ...(oldest !== undefined && { oldestKept: oldest === null ? null : toIsoUtc(oldest) }),
             windowDays: LEDGER_WINDOW_DAYS,
           },
           'Pruned sync ledger claims past the dedup window'

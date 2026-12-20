@@ -32,6 +32,14 @@ describe('source-limited replication', () => {
     expect(nextConfirmedPull(500, [{ category: 'alerts' }, ...page.slice(1)], 500, 100, true)).toBe(500);
     expect(nextConfirmedPull(500, page, 500, 100, true)).toBe(625);
   });
+  it('holds a reduced page while ingestion outlasts the heartbeat and grows again after recovery', () => {
+    const page = metrics.slice(0, 500);
+    expect(nextConfirmedPull(500, page, 1_000, 15_000, true)).toBe(500);
+    expect(nextConfirmedPull(500, page, 1_000, 14_999, true)).toBe(625);
+    expect(nextConfirmedPull(500, page, 1_000, 7_001, true, 7_000)).toBe(500);
+    expect(nextConfirmedPull(500, page, 8_000, 7_001, true, 7_000)).toBe(625);
+    expect(nextConfirmedPull(500, page, 1_000, 3_000, true, 7_000)).toBe(625);
+  });
   it('grows only when the source bounds throughput and proves release', () => {
     expect(nextConfirmedPull(1_000, metrics, 3_999, 200, true)).toBe(1_000);
     expect(nextConfirmedPull(1_000, metrics, 4_000, 200, true)).toBe(2_000);

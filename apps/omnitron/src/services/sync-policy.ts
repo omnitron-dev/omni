@@ -34,6 +34,7 @@
 
 /** A transaction can amortize a journal flush across several bounded SQL statements. */
 export const CONTROLLER_PAGE_ROWS = 1_000;
+export const DEFAULT_HEARTBEAT_MS = 15_000;
 
 // A slow worker can spend more time reading and committing its receipt than
 // the controller spends ingesting a whole page. Amortize those two round trips
@@ -48,8 +49,13 @@ export function nextConfirmedPull(
   sourceMs: number,
   ingestMs: number,
   fullyReleased: boolean,
+  heartbeatMs = DEFAULT_HEARTBEAT_MS,
 ): number {
   if (!fullyReleased || entries.length !== limit || entries.some(entry => entry.category === 'alerts')) return limit;
+  // After a cancellation, one commit proves delivery but not spare capacity.
+  // Avoid immediately growing the next transaction when ingestion alone
+  // already occupied an entire heartbeat. Keep draining at the proven size.
+  if (limit < CONTROLLER_PAGE_ROWS && ingestMs >= heartbeatMs && ingestMs > sourceMs) return limit;
   // Recovery also counts a durable replay once the source confirms release.
   if (limit < CONTROLLER_PAGE_ROWS) return Math.min(CONTROLLER_PAGE_ROWS, limit + Math.ceil(limit / 4));
   // Reading and acknowledging a page can each wait for a writer. If

@@ -55,20 +55,56 @@ function makeBatch(count: number): SyncBatch {
     checksum: createHash('sha256').update(JSON.stringify(entries)).digest('hex') };
 }
 
-function receiver() {
+function receiver(queries?: { sql: string; parameters: readonly unknown[] }[]) {
   const database = new Database(':memory:');
   database.exec(`
     CREATE TABLE sync_ingested (nodeId TEXT, entryId TEXT, outcome TEXT, PRIMARY KEY(nodeId, entryId));
     CREATE TABLE logs (timestamp TEXT, nodeId TEXT, app TEXT, level TEXT, message TEXT,
       labels TEXT, traceId TEXT, spanId TEXT, metadata TEXT);
   `);
-  const db = new Kysely<OmnitronDatabase>({ dialect: new SqliteDialect({ database }) });
+  const db = new Kysely<OmnitronDatabase>({ dialect: new SqliteDialect({ database }),
+    log: event => { queries?.push(event.query); } });
   const logger = { ...createNullLogger(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() };
   const service = new SyncService(db, logger, 'master-1', 'master');
   return { database, db, logger, service };
 }
 
 describe('sync ingestion failures', () => {
+  it('uses committed insert results for fresh IDs and looks up only the conflicts', async () => {
+    const queries: { sql: string; parameters: readonly unknown[] }[] = [];
+    const { database, db, service } = receiver(queries);
+    const reads = () => queries.filter(q => /^select .*from "sync_ingested"/i.test(q.sql));
+    try {
+      const page = makeBatch(1_000);
+      expect((await service.receiveBatch(page)).committedIds).toHaveLength(1_000);
+      expect(reads()).toHaveLength(0);
+      database.exec(`INSERT INTO sync_ingested VALUES ('edge-1','1001','discarded'), ('another','1001','committed')`);
+      const more = makeBatch(1_003);
+      more.entries = more.entries.slice(999);
+      more.checksum = createHash('sha256').update(JSON.stringify(more.entries)).digest('hex');
+      const result = await service.receiveBatch(more);
+      expect(result.acceptedIds).toEqual(['1002', '1003']);
+      expect(result.duplicateIds).toEqual(['1000']);
+      expect(result.discardedIds).toEqual(['1001']);
+      expect(result.committedIds).toEqual(['1000', '1002', '1003']);
+      expect(reads().map(q => q.parameters)).toEqual([['edge-1', '1000', '1001']]);
+      expect(database.prepare('SELECT count(*) FROM logs').pluck().get()).toBe(1_002);
+    } finally { await db.destroy(); }
+  });
+
+  it('keeps a page pending when a conflict no longer has a receipt', async () => {
+    const { database, db, service } = receiver();
+    try {
+      const batch = makeBatch(1);
+      await service.receiveBatch(batch);
+      database.exec(`CREATE TRIGGER disappear BEFORE INSERT ON sync_ingested BEGIN
+        DELETE FROM sync_ingested WHERE nodeId = NEW.nodeId AND entryId = NEW.entryId;
+        SELECT RAISE(IGNORE);
+      END`);
+      await expect(service.receiveBatch(batch)).rejects.toThrow('receipt missing');
+    } finally { await db.destroy(); }
+  });
+
   it('leaves a full page pending after one failed connection, then commits each ID once on retry', async () => {
     const { database, db, logger, service } = receiver();
     try {

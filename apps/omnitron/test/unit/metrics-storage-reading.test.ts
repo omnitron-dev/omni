@@ -36,6 +36,15 @@ describe('the same persistence reading for health, CLI and Console', () => {
     expect(metricsStorageReading({ ...status, lastCleanup: { ...lastCleanup, more: false } }).detail).toContain('No expired samples');
   });
 
+  it.each([['index-vacuum', 'index maintenance'], ['slow-write', 'slow PostgreSQL write']] as const)(
+    'keeps the warning but reports %s without claiming a scan ran', (deferred, reason) => {
+      const lastCleanup = { removed: 0, batches: 0, more: true, maxAgeMs: 604800000, completedAt: new Date(now).toISOString(), deferred };
+      const reading = metricsStorageReading({ ...status, lastCleanup });
+      expect(reading.severity).toBe('warning');
+      expect(reading.detail).toContain(reason);
+      expect(reading.detail).not.toContain('Expired samples remain');
+    });
+
   it('allows viewers to inspect storage and denies them maintenance', () => {
     const roles = (method: string) => Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, OmnitronMetricsRpcService.prototype, method).roles;
     expect(roles('getStorageStatus')).toContain('viewer');

@@ -1178,6 +1178,10 @@ Open **Nodes** in Console or run `omnitron stack status <project> <stack>`. For 
 
 The committed rate counts durable receipts. Evictions, rejected entries and unverified releases appear separately. A negative queue change alone cannot establish delivery. The controller starts a new interval after a reconnect, a source epoch change or inconsistent counters. Until it has a full minute of observations, the node details page can show the source's 60-second release rate instead. This rate includes releases without a durable receipt.
 
+For completed pulls, compare `readMs`, `ingestMs` and `ackMs` in `Sync data pulled from slave`. Count cancelled pages separately. A PostgreSQL cancellation (`57014`) leaves the page pending and reduces the next request. If ingestion still occupies a heartbeat and takes longer than the source round trips, the controller keeps the reduced size. It can increase again when a full page is confirmed and the pressure subsides.
+
+The controller uses new receipt rows only after their payload transaction commits. A replay reads the existing receipts for conflicting IDs. If any are missing, the source keeps the page. The local sample queue excludes those incoming pages, so check `writing` and each node's delivery counters as well.
+
 ### Critical alerts from mesh nodes
 
 Upgrade the controller first, then the originating node. The node's `sync.categories` includes `alerts` by default. If you list categories explicitly, keep `alerts` alongside the other categories you need. The Console can be closed during delivery.

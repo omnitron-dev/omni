@@ -195,14 +195,16 @@ export interface MetricsCleanupResult {
   removed: number;
   batches: number;
   more: boolean;
-  /** PostgreSQL is maintaining this table's indexes. The traversal remains open. */
-  deferred?: 'index-vacuum';
+  /** Maintenance yielded before completing the traversal. Expiry is still unconfirmed. */
+  deferred?: 'index-vacuum' | 'slow-write';
 }
 
 /** Pluggable storage backend contract */
 export interface IMetricsStorage {
   /** Missing capabilities mean unknown, never proof of durability. */
   readonly capabilities?: MetricsStorageCapabilities;
+  /** Includes transactions submitted directly to the backend, such as replication receipts. */
+  readonly writing?: boolean;
   /** Resolves after the storage completes the write; rejects on failure. */
   write(samples: MetricSample[]): Promise<void>;
   /** Query time-series (supports time-bucket aggregation) */

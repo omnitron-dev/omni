@@ -46,7 +46,7 @@ describe('MetricsService interval options', () => {
     vi.useFakeTimers();
     const write = vi.fn<IMetricsStorage['write']>().mockRejectedValue(new Error('database busy'));
     const cleanup = vi.fn<IMetricsStorage['cleanup']>().mockResolvedValue({ removed: 0, batches: 1, more: false });
-    const service = new MetricsService({ appName: 'test', collection: { enabled: false }, storage: { batchSize: 1 } },
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false }, storage: { type: 'postgres', batchSize: 1 } },
       { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup, write });
     service.start();
     service.record({ name: 'cpu', value: 1, timestamp: Date.now(), labels: {} });
@@ -81,11 +81,11 @@ describe('MetricsService interval options', () => {
     await service.stop();
   });
 
-  it('backs off during index vacuum and keeps the prior error until a real page succeeds', async () => {
+  it.each(['index-vacuum', 'slow-write'] as const)('backs off during %s and keeps the prior error until a real page succeeds', async deferred => {
     vi.useFakeTimers();
     const cleanup = vi.fn<IMetricsStorage['cleanup']>()
       .mockRejectedValueOnce(new Error('retention failed'))
-      .mockResolvedValue({ removed: 0, batches: 0, more: true, deferred: 'index-vacuum' });
+      .mockResolvedValue({ removed: 0, batches: 0, more: true, deferred });
     const service = new MetricsService({ appName: 'test', collection: { enabled: false } },
       { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup });
     service.start();
@@ -93,7 +93,7 @@ describe('MetricsService interval options', () => {
     expect(cleanup).toHaveBeenCalledTimes(2);
     expect(service.getStorageStatus()).toMatchObject({
       cleanupError: expect.stringContaining('retention failed'),
-      lastCleanup: { removed: 0, batches: 0, more: true, deferred: 'index-vacuum' },
+      lastCleanup: { removed: 0, batches: 0, more: true, deferred },
     });
     for (const delay of [30_000, 60_000, 120_000, 240_000, 300_000]) {
       const calls = cleanup.mock.calls.length;

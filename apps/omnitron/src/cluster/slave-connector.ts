@@ -32,7 +32,7 @@ import { checkTicket } from '../services/alert-drill.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
 import { DeliveryWindow } from './delivery-window.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
-import { CONTROLLER_PAGE_ROWS, deliveredIds, nextConfirmedPull, sweepMadeProgress } from '../services/sync-policy.js';
+import { CONTROLLER_PAGE_ROWS, DEFAULT_HEARTBEAT_MS, deliveredIds, nextConfirmedPull, sweepMadeProgress } from '../services/sync-policy.js';
 import { receiptGroups } from '../services/replication-evidence.js';
 import { assertMeshCredentialEndpoint, directLink, stableNodeUuid, type MeshDialer, type MeshLink } from './mesh-link.js';
 
@@ -244,7 +244,7 @@ export class SlaveConnector {
     private readonly syncService: SyncService | null,
     options?: { heartbeatInterval?: number; maxBackoff?: number; dial?: MeshDialer; cleanupTimeout?: number },
   ) {
-    this.heartbeatInterval = options?.heartbeatInterval ?? 15_000;
+    this.heartbeatInterval = options?.heartbeatInterval ?? DEFAULT_HEARTBEAT_MS;
     this.maxBackoff = options?.maxBackoff ?? 120_000;
     this.dial = options?.dial ?? directLink;
     this.cleanupTimeout = options?.cleanupTimeout ?? 5_000;
@@ -1094,7 +1094,8 @@ export class SlaveConnector {
         // throughput. Only a fresh, fully committed page can do that.
         if (limit === targetRows && ids.length === limit) {
           conn.nextPullRows = nextConfirmedPull(limit, batch.entries, readMs + ackMs, ingestMs,
-            groups.committed.length === limit && (limit < CONTROLLER_PAGE_ROWS || outcome.accepted.length === limit));
+            groups.committed.length === limit && (limit < CONTROLLER_PAGE_ROWS || outcome.accepted.length === limit),
+            this.heartbeatInterval);
         }
         conn.lastPullError = null;
         if (offered >= 10_000) break;

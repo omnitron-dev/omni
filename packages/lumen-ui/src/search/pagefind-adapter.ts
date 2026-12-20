@@ -47,22 +47,50 @@ function longestRun(result: unknown): number {
 
 // Retain only a bounded window. Ties and the order within the chosen set
 // follow Pagefind, until the fragment text confirms a literal match.
-function phraseWindow(results: unknown[], limit: number): unknown[] {
+async function phraseWindow(
+  results: unknown[], limit: number, segmentCount: number, exactIds: () => Promise<unknown[]>,
+): Promise<unknown[]> {
   if (results.length <= limit) return results;
   // Protect the leading native hits when tokenization splits a phrase
   // differently in the query and the page. Leave at least one slot to rank.
   const reserved = Math.min(2, limit - 1);
   const selected: { index: number; run: number }[] = [];
-  for (let index = reserved; index < results.length; index++) {
+  let fullRuns = 0;
+  for (let index = 0; index < results.length; index++) {
     const run = longestRun(results[index]);
+    if (run >= segmentCount) fullRuns++;
+    if (index < reserved) continue;
     let at = selected.length;
     while (at > 0 && selected[at - 1].run < run) at--;
     if (at === limit - reserved) continue;
     if (selected.length === limit - reserved) selected.pop();
     selected.splice(at, 0, { index, run });
   }
-  selected.sort((a, b) => a.index - b.index);
-  return results.slice(0, reserved).concat(selected.map(({ index }) => results[index]));
+  // Positions alone cannot distinguish word order or repeated tokens. Only
+  // break a crowded window with another metadata lookup. Intersect by ID
+  // before data(), keeping native order and the original fragment budget.
+  const ranked = selected.map(item => item.index);
+  for (let index = reserved - 1; index >= 0; index--) ranked.unshift(index);
+  const chosen = new Set<number>();
+  if (fullRuns >= Math.max(2, limit)) {
+    const ids = new Set<string>();
+    for (const hit of await exactIds()) {
+      if (isRecord(hit) && typeof hit.id === 'string') ids.add(hit.id);
+    }
+    // Keep every already selected exact candidate, even if many more
+    // documents match than can fit. Fill vacancies in native order.
+    const prefer = (index: number) => {
+      const hit = results[index];
+      if (isRecord(hit) && typeof hit.id === 'string' && ids.delete(hit.id)) chosen.add(index);
+    };
+    for (const index of ranked) prefer(index);
+    for (let index = 0; index < results.length && ids.size && chosen.size < limit; index++) prefer(index);
+  }
+  for (const index of ranked) {
+    if (chosen.size === limit) break;
+    chosen.add(index);
+  }
+  return [...chosen].sort((a, b) => a - b).map(index => results[index]);
 }
 
 type TitleIndex = Map<string, PagefindSearchResult[]>;
@@ -151,6 +179,7 @@ export class PagefindAdapter {
   private loadError: unknown;
 
   private generation = 0;
+  private segmenter?: Intl.Segmenter;
 
   constructor(
     private readonly pagefindPath: string = '/pagefind/pagefind.js',
@@ -242,7 +271,17 @@ export class PagefindAdapter {
       const literal = phrase ?? unquoted;
       const prefixes = evidencePrefixes(query, Boolean(unquoted));
       // Pagefind discloses URLs only in data(). Fetch one window in parallel.
-      const candidates = literal ? phraseWindow(results, maxResults) : results.slice(0, maxResults);
+      let segmentCount = Infinity;
+      if (unquoted && results.length > maxResults && typeof Intl.Segmenter === 'function') {
+        this.segmenter ??= new Intl.Segmenter(language, { granularity: 'word' });
+        let words = 0;
+        for (const part of this.segmenter.segment(unquoted)) if (part.isWordLike) words++;
+        segmentCount = Math.max(2, words);
+      }
+      const candidates = literal && results.length > maxResults
+        ? await phraseWindow(results, maxResults, segmentCount, async () => searchResults(await lookup('"' + literal + '"')))
+        : results.slice(0, maxResults);
+      if (generation !== this.generation) return [];
       const fragments = await Promise.all(candidates.map(async result => {
         if (generation !== this.generation) return undefined;
         if (!isRecord(result) || typeof result.data !== 'function') {

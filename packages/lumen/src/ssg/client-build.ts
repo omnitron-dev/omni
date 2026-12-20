@@ -26,10 +26,12 @@ export async function buildClientAssets(
 ): Promise<{
   assets: Map<string, string | Uint8Array>;
   scripts: string[];
+  preloads: string[];
   styles: string[];
 }> {
   const assets = new Map<string, string | Uint8Array>();
   const scripts: string[] = [];
+  const staticImports = new Map<string, readonly string[]>();
   const styles: string[] = [];
   const { build } = await import('vite');
   const entry = config.clientEntry
@@ -83,9 +85,23 @@ export async function buildClientAssets(
     if (!('output' in bundle)) throw new Error('Lumen client build unexpectedly entered watch mode');
     for (const file of bundle.output) {
       assets.set(file.fileName, file.type === 'chunk' ? file.code : file.source);
-      if (file.type === 'chunk' && file.isEntry) scripts.push(file.fileName);
+      if (file.type === 'chunk') {
+        staticImports.set(file.fileName, file.imports);
+        if (file.isEntry) scripts.push(file.fileName);
+      }
       if (file.fileName.endsWith('.css')) styles.push(file.fileName);
     }
   }
-  return { assets, scripts, styles };
+  // Follow only static edges to emitted modules. Iterating the growing set
+  // visits direct dependencies first and handles shared chunks and cycles once.
+  const reachable = new Set(scripts);
+  const preloads: string[] = [];
+  for (const name of reachable) {
+    for (const dependency of staticImports.get(name) ?? []) {
+      if (reachable.has(dependency) || !staticImports.has(dependency)) continue;
+      reachable.add(dependency);
+      preloads.push(dependency);
+    }
+  }
+  return { assets, scripts, preloads, styles };
 }

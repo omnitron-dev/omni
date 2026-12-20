@@ -286,11 +286,21 @@ export function LumenSearchDialogContent({
     if (resultsRef.current) resultsRef.current.scrollTop = 0;
     if (!request.term || request.tab === 'local' && request.local.cache.has(request.term)) return undefined;
     let cancelled = false;
+    // Overlap only the shared index initialization with the debounce. The
+    // term stays local until the timer fires, including during composition.
+    const { adapter, limit } = request.local;
+    const starting = request.tab === 'local' && !adapter.isReady &&
+      Number.isInteger(limit) && limit > 0 && limit <= 100 ? adapter.init() : undefined;
     const run = async () => {
       try {
         let hits: Hit[];
         if (request.tab === 'local') {
-          const entries = await request.local.adapter.search(request.term, request.local.limit);
+          if (starting) {
+            const ready = await starting;
+            if (cancelled) return;
+            if (!ready) throw new Error('Local index initialization failed');
+          }
+          const entries = await adapter.search(request.term, limit);
           if (cancelled) return;
           hits = entries.map(r => ({ id: r.id, title: r.title, url: r.url, snippet: r.excerpt }));
           if (request.local.cache.size >= 12) request.local.cache.delete(request.local.cache.keys().next().value!);

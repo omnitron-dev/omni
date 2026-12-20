@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
 import { gunzipSync } from 'node:zlib';
 import { parseDocumentSync } from '@omnitron-dev/lumen-ast';
 import { CorpusGraph } from '../src/corpus/graph.js';
@@ -20,6 +21,88 @@ function corpus(locales: Array<string | undefined>): CorpusGraph {
 }
 
 describe('Pagefind language indexes', () => {
+  it('invalidates the metadata URL on entry changes, including sites without a segmentation table', async () => {
+    const generate = async (locales: string[]) => {
+      const { files } = await buildSearchIndex(corpus(locales));
+      const digest = computeContentHash(files['pagefind/pagefind-entry.json']!, 0);
+      expect(files['pagefind/pagefind.js']).toContain('metaCacheTag="' + digest + '"');
+      return digest;
+    };
+    const original = await generate(['en']);
+    expect(await generate(['en'])).toBe(original);
+    expect(await generate(['en', 'fr'])).not.toBe(original);
+  });
+
+  it.each([false, true])('scopes the entry tag to the bundled index and respects overrides (noWorker=%s)', async noWorker => {
+    const { files } = await buildSearchIndex(corpus(['en']));
+    const digest = computeContentHash(files['pagefind/pagefind-entry.json']!, 0);
+    const location = new URL('https://manual.example/nested/');
+    const requests: string[] = [];
+    const assets = new Map(Object.entries(files).map(([name, content]) => [name.split('/').at(-1), content]));
+    const fetch = async (input: string) => {
+      const url = new URL(input, location);
+      const name = url.pathname.split('/').at(-1);
+      if (name === 'pagefind-entry.json') requests.push(url.pathname + url.search);
+      if (!assets.has(name)) throw Error('Unexpected request ' + url.pathname);
+      return new Response(assets.get(name) as BodyInit);
+    };
+    // Run the actual generated worker in a separate realm, with an in-memory
+    // message port and the same offline assets as the main thread.
+    const workerFetch = vi.fn(fetch);
+    type Listener = (event: { data: unknown }) => void;
+    class LocalWorker {
+      private receive!: Listener;
+      private send!: Listener;
+      constructor() {
+        const self = {
+          addEventListener: (_event: string, callback: Listener) => { this.send = callback; },
+          postMessage: (data: unknown) => this.receive({ data: structuredClone(data) }),
+        };
+        runInNewContext(new TextDecoder().decode(files['pagefind/pagefind-worker.js'] as Uint8Array), {
+          self, fetch: workerFetch, location, URL, TextEncoder, TextDecoder, setTimeout,
+        });
+      }
+      addEventListener(event: string, callback: Listener) {
+        if (event === 'message') this.receive = callback;
+      }
+      postMessage(data: unknown) { this.send({ data: structuredClone(data) }); }
+      terminate() {}
+    }
+    vi.stubGlobal('Worker', LocalWorker);
+    vi.stubGlobal('location', location);
+    vi.stubGlobal('window', { location });
+    vi.stubGlobal('document', { querySelector: () => ({ getAttribute: () => 'en' }) });
+    vi.stubGlobal('fetch', fetch);
+    try {
+      // Give an in-memory ESM the origin and prefix of a deployed client.
+      const path = new URL('pagefind/pagefind.js', location);
+      const source = String(files['pagefind/pagefind.js']).replaceAll('import.meta.url', JSON.stringify(path.href));
+      const moduleUrl = 'data:text/javascript;base64,' + Buffer.from(source).toString('base64') + '#' + noWorker;
+      const runtime = await import(/* @vite-ignore */ moduleUrl);
+      await runtime.options({ noWorker });
+      await runtime.filters();
+      await runtime.mergeIndex('/other/');
+      await runtime.mergeIndex('/tagged/', { metaCacheTag: 'secondary' });
+      await runtime.destroy();
+      await runtime.options({ noWorker, metaCacheTag: '' });
+      await runtime.filters();
+      await runtime.destroy();
+      for (const opts of [{}, { basePath: '/external/' }, { metaCacheTag: 'explicit' }]) {
+        const instance = runtime.createInstance({ noWorker, ...opts });
+        await instance.filters();
+        await instance.destroy();
+      }
+      const own = '/nested/pagefind/pagefind-entry.json?ts=';
+      expect(requests).toEqual([
+        own + digest, expect.stringMatching(/^\/other\/pagefind-entry\.json\?ts=\d+$/),
+        '/tagged/pagefind-entry.json?ts=secondary', own, own + digest,
+        expect.stringMatching(/^\/external\/pagefind-entry\.json\?ts=\d+$/), own + 'explicit',
+      ]);
+      const workerEntries = workerFetch.mock.calls.filter(([input]) => input.includes('pagefind-entry.json'));
+      expect(workerEntries).toHaveLength(noWorker ? 0 : requests.length);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('binds the generated module to the adapted worker bytes', async () => {
     const { files } = await buildSearchIndex(corpus(['ja']));
     const worker = files['pagefind/pagefind-worker.js']!;

@@ -57,6 +57,10 @@ Set `trailingSlash: true` for directory output (`docs/api/index.html`). Both loc
 
 Under a deployment prefix such as `/manual/`, pass `pagefindUrl="/manual/pagefind/pagefind.js"` to a custom `LumenSearchDialog`. Pagefind resolves results relative to that deployed index. The public URLs returned by `buildSearchIndex` include the configured prefix and follow the page's trailing-slash policy.
 
+The generated client uses the SHA-256 of its own `pagefind-entry.json` as the default metadata cache tag in both Worker and inline modes. Custom tags, merged indexes and other base paths retain their own cache policy. Deploy the entire `pagefind/` directory together and let clients revalidate the stable `pagefind.js` URL on each release.
+
+On pages with a bundled client, the static renderer emits `modulepreload` links for its local static imports. Dynamic imports stay lazy. Pages without a client and prebuilt assets supplied without the Vite import graph receive no speculative module links.
+
 Deploy the whole `pagefind/` directory together. For Japanese, a build with Japanese ICU support compares the published fragments with `Intl.Segmenter` and emits `lumen-segments.ja.<hash>.json` when it finds unambiguous differences. Both generated clients load the table on demand and verify its digest and the index it belongs to. Serve the site over HTTPS or localhost for browser integrity checks. Rebuild the clients and data together when the content or build runtime changes.
 
 ## Build and publication

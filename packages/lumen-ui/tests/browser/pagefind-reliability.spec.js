@@ -78,6 +78,34 @@ const scenarios = [
 
 for (const noWorker of [false, true]) {
   const mode = noWorker ? 'mainthread' : 'webworker';
+  test(`${mode} starts the index during debounce and stays offline during composition`, async ({ page, context, url, siteUrl }) => {
+    if (noWorker) await page.addInitScript(() => { window.Worker = undefined; });
+    const requests = [];
+    context.on('request', request => {
+      if (new URL(request.url()).pathname.startsWith('/pagefind/')) requests.push(request.url());
+    });
+    await intercept(context, '.pf_index', [], { siteUrl });
+    await page.clock.install({ time: new Date('2025-01-01T00:00:00Z') });
+    await page.goto(url + '?locale=ja');
+    await page.getByRole('button', { name: 'Search documentation', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('tab', { name: 'ドキュメント', exact: true }).click();
+    const query = dialog.getByRole('searchbox');
+    await page.clock.pauseAt(new Date('2025-01-01T00:05:00Z'));
+    await query.dispatchEvent('compositionstart');
+    await query.fill(term);
+    await page.clock.runFor(300);
+    expect(requests).toEqual([]);
+    await query.dispatchEvent('compositionend');
+    // No timer ticks between compositionend and the metadata request.
+    await expect.poll(() => requests.find(url => url.includes('/pagefind-entry.json'))).toMatch(/\?ts=[a-f0-9]{64}$/);
+    expect(requests.some(url => /\.pf_(index|filter|fragment)$/.test(url))).toBe(false);
+    await page.clock.resume();
+    await expect(dialog.getByRole('link')).toHaveAttribute('href', '/docs');
+    expect(page.workers().some(worker => worker.url().includes('pagefind-worker'))).toBe(!noWorker);
+    expect(requests.filter(url => url.includes('/pagefind-entry.json'))).toHaveLength(1);
+  });
+
   for (const { extension, grouped } of [
     { extension: '.pf_index' }, { extension: '.pf_filter' },
     { extension: '.pf_fragment' }, { extension: '.pf_fragment', grouped: true },

@@ -121,7 +121,7 @@ export async function buildStaticSite(
   const client =
     !options?.clientAssets && needsClient
       ? await buildClientAssets(options?.rootDir ?? process.cwd(), config)
-      : { assets: options?.clientAssets, scripts: options?.clientScripts, styles: options?.clientStyles };
+      : { assets: options?.clientAssets, scripts: options?.clientScripts, styles: options?.clientStyles, preloads: [] };
   options?.signal?.throwIfAborted();
 
   const pages = new Map<string, string>();
@@ -205,6 +205,9 @@ export async function buildStaticSite(
     hash: stylesHash,
   };
   const stylesheetLinkTag = `<link rel="stylesheet" href="${escapeHtml(normalizedBase + stylesRelPath)}" />`;
+  const modulePreloads = client.preloads.map(
+    path => `<link rel="modulepreload" href="${escapeHtml(assetUrl(path))}" />`
+  );
   const writeStyle = config.externalSsrStyles ? (css: string) => {
     const name = `assets/lumen-ssr.${computeContentHash(css, 20)}.css`;
     const existing = assets.get(name);
@@ -242,6 +245,7 @@ export async function buildStaticSite(
             ...[...new Set([...(options?.serverStyles ?? []), ...(config.stylesheets ?? []), ...(client.styles ?? [])])].map(
               (path) => `<link rel="stylesheet" href="${escapeHtml(assetUrl(path))}" />`
             ),
+            ...(pageScripts?.length ? modulePreloads : []),
             ...(config.url
               ? [`<link rel="canonical" href="${escapeHtml(config.url.replace(/\/$/, '') + assetUrl(canonicalRoute))}" />`]
               : []),

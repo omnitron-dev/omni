@@ -22,6 +22,56 @@ function fragment(id: string, raw?: string) {
 
 beforeEach(() => { search.mockReset(); });
 
+it('resolves competing runs with filtered IDs before reading one window of original fragments', async () => {
+  const text = '東京 大阪';
+  const results = Array.from({ length: 8 }, (_, i) => ({
+    ...fragment(String(i), i === 6 ? text : '大阪 東京'), words: [1, 2, 3, 4],
+  }));
+  const exact = [fragment('3'), fragment('6'), fragment('outside'), fragment('6')];
+  search.mockResolvedValueOnce({ results }).mockResolvedValueOnce({ results: exact });
+  const hits = await new PagefindAdapter(url, 'ja').search(text, 3);
+  const options = { filters: { language: 'ja' } };
+  expect(search.mock.calls).toEqual([[text, options], ['"' + text + '"', options]]);
+  expect(hits.map(hit => hit.id)).toEqual(['6', '0', '3']);
+  expect(results.map(row => row.data.mock.calls.length)).toEqual([1, 0, 0, 1, 0, 0, 1, 0]);
+  for (const row of exact) expect(row.data).not.toHaveBeenCalled();
+});
+
+it('keeps a complete window even when more documents match than fit', async () => {
+  const text = '明日 東京';
+  const results = Array.from({ length: 6 }, (_, i) => ({
+    ...fragment(String(i), text), words: i === 5 ? [1, 2, 3, 4, 5] : [1, 2, 3, 4],
+  }));
+  search.mockResolvedValueOnce({ results }).mockResolvedValueOnce({ results: [...results].reverse() });
+  expect((await new PagefindAdapter(url, 'ja').search(text, 3)).map(hit => hit.id)).toEqual(['0', '1', '5']);
+  expect(search).toHaveBeenCalledTimes(2);
+  expect(results.map(hit => hit.data.mock.calls.length)).toEqual([1, 1, 0, 0, 0, 1]);
+});
+
+it('keeps the previous window for an empty tie-break and checks cancellation before data()', async () => {
+  const adapter = new PagefindAdapter(url, 'zh');
+  const text = '早晨 公园';
+  const results = Array.from({ length: 6 }, (_, i) => ({
+    ...fragment(String(i), text), words: [1, 2, 3, 4],
+  }));
+  search.mockResolvedValueOnce({ results }).mockImplementationOnce(async () => {
+    adapter.cancelPending();
+    return { results };
+  });
+  expect(await adapter.search(text, 3)).toEqual([]);
+  for (const hit of results) expect(hit.data).not.toHaveBeenCalled();
+  search.mockResolvedValueOnce({ results }).mockResolvedValueOnce({ results: [] });
+  expect((await adapter.search(text, 3)).map(hit => hit.id)).toEqual(['0', '1', '2']);
+  expect(search).toHaveBeenCalledTimes(4);
+});
+
+it('surfaces an unavailable tie-break instead of caching a partial result', async () => {
+  const results = ['a', 'b', 'c'].map(id => ({ ...fragment(id), words: [1, 2, 3, 4] }));
+  search.mockResolvedValueOnce({ results }).mockRejectedValueOnce(new Error('shard unavailable'));
+  await expect(new PagefindAdapter(url, 'ja').search('東京 大阪', 2)).rejects.toThrow('Local search failed');
+  for (const hit of results) expect(hit.data).not.toHaveBeenCalled();
+});
+
 it('ranks a continuous mixed phrase beyond the first window using one filtered search', async () => {
   const text = 'Alpha 旅の記録';
   const rows = [

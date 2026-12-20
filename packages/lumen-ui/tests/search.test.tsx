@@ -53,7 +53,9 @@ describe('Search Dialog & Adapters', () => {
     const adapter = new PagefindAdapter('/non-existent/pagefind.js');
     await expect(adapter.search('test')).rejects.toThrow('Local search index is unavailable');
     const search = vi.spyOn(PagefindAdapter.prototype, 'search');
+    const init = vi.spyOn(PagefindAdapter.prototype, 'init');
     const root = createRoot(container);
+    vi.useFakeTimers();
     try {
       await act(async () => {
         root.render(React.createElement(LumenSearchDialog, {
@@ -61,13 +63,17 @@ describe('Search Dialog & Adapters', () => {
         }));
       });
       await act(async () => {
-        await vi.waitFor(() => expect(search).toHaveBeenCalledWith('test', 10), { timeout: 5000 });
-        await expect(search.mock.results[0]?.value).rejects.toThrow('Local search index is unavailable');
+        await expect(init.mock.results[0]?.value).resolves.toBe(false);
+        await vi.advanceTimersByTimeAsync(100);
       });
+      expect(init).toHaveBeenCalledOnce();
+      expect(search).not.toHaveBeenCalled();
       expect(document.querySelector('[role="alert"]')?.textContent).toContain('Local search index is unavailable');
       expect(document.body.textContent).not.toContain('No results found');
     } finally {
       await act(async () => { root.unmount(); });
+      vi.useRealTimers();
+      init.mockRestore();
       search.mockRestore();
     }
   });

@@ -98,7 +98,9 @@ async lumenWords(segmenter, term, language) {
 }
 `;
 
-function adaptClient(input: string, segments: readonly SegmentAsset[], workerTag?: string): string {
+function adaptClient(
+  input: string, segments: readonly SegmentAsset[], bundle?: { workerTag: string; entryTag: string },
+): string {
   let script = input;
   // Check each exact call site once. A version change or an unrecognised
   // runtime must fail the build to prevent partial search.
@@ -113,6 +115,21 @@ function adaptClient(input: string, segments: readonly SegmentAsset[], workerTag
   }
   if (!script.includes('pagefind_version="1.6.0"') || script.includes('lumenFetchShard')) {
     throw Error('Unsupported Pagefind runtime');
+  }
+  // Bind the default index before the wrapper sends its options to either
+  // backend. Compare the original base paths without same-origin shortening.
+  // A merged index bypasses this wrapper and has its own cache policy.
+  requireOnce('this.metaCacheTag=opts.metaCacheTag??null;');
+  if (bundle) {
+    requireOnce('var deriveBasePath=(explicit)=>');
+    requireOnce('sendWorkerMessage(this.instanceId,"init",[this.initOptions])');
+    requireOnce('this.fallback=new Pagefind(this.initOptions);');
+    const setup = 'this.initOptions={...this.initOptions,basePath:this.basePath};';
+    edit(setup, 'const ownIndex=this.initOptions.basePath&&this.initOptions.basePath===deriveBasePath();' +
+      setup + 'if(ownIndex&&!Object.hasOwn(this.initOptions,"metaCacheTag"))this.initOptions.metaCacheTag="' +
+      bundle.entryTag + '";');
+  } else {
+    requireOnce('instances.set(instanceId,new Pagefind(options));');
   }
   // One retry per physical request, even for a group shared by multiple hits.
   // Both fragment caches already discard a rejected load.
@@ -142,13 +159,13 @@ function adaptClient(input: string, segments: readonly SegmentAsset[], workerTag
   }
   // A speculative preload must not cause an unhandled rejection while the
   // debounce timer is pending, or give the same request another retry budget.
-  const options = workerTag ? 'options2' : 'options';
+  const options = bundle ? 'options2' : 'options';
   const preload = 'this.preload(term,' + options + ')';
   const wait = 'await asyncSleep(debounceTimeoutMs);if(thisSearchID!==this.searchID){return null;}';
   edit(preload + ';' + wait, 'const ready=' + preload + '.then(()=>true,()=>false);' + wait +
     'const ok=await ready;if(thisSearchID!==this.searchID){return null;}if(!ok)throw new Error("LUMEN_INDEX_UNAVAILABLE");');
-  if (workerTag) {
-    edit('pagefind-worker.js`;sharedWorker=new Worker(workerUrl)', 'pagefind-worker.js?v=' + workerTag + '`;sharedWorker=new Worker(workerUrl)');
+  if (bundle) {
+    edit('pagefind-worker.js`;sharedWorker=new Worker(workerUrl)', 'pagefind-worker.js?v=' + bundle.workerTag + '`;sharedWorker=new Worker(workerUrl)');
   }
   return script;
 }
@@ -156,12 +173,16 @@ function adaptClient(input: string, segments: readonly SegmentAsset[], workerTag
 export function pagefindClients(
   files: readonly { path: string; content: Uint8Array }[], segments: readonly SegmentAsset[] = [],
 ) {
-  function read(path: string) {
+  function bytes(path: string) {
     const matches = files.filter(file => file.path === path);
     if (matches.length !== 1) throw Error('Expected one Pagefind runtime at ' + path);
-    return new TextDecoder('utf-8', { fatal: true }).decode(matches[0]!.content);
+    return matches[0]!.content;
   }
-  const worker = adaptClient(read('pagefind-worker.js'), segments);
-  const main = adaptClient(read('pagefind.js'), segments, computeContentHash(worker, 16));
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const worker = adaptClient(decoder.decode(bytes('pagefind-worker.js')), segments);
+  const main = adaptClient(decoder.decode(bytes('pagefind.js')), segments, {
+    workerTag: computeContentHash(worker, 16),
+    entryTag: computeContentHash(bytes('pagefind-entry.json'), 0),
+  });
   return { worker, main };
 }

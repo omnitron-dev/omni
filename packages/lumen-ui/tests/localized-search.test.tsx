@@ -98,6 +98,7 @@ it('drops stale work before reading fragments and permits a fresh request after 
 });
 
 it('replaces results and errors on a locale change, and never displays a superseded response', async () => {
+  vi.spyOn(PagefindAdapter.prototype, 'init').mockResolvedValue(true);
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
@@ -130,6 +131,7 @@ it('replaces results and errors on a locale change, and never displays a superse
 });
 
 it('waits for composition to finish and displays cached hits synchronously without a timer', async () => {
+  const init = vi.spyOn(PagefindAdapter.prototype, 'init').mockResolvedValue(true);
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
@@ -148,9 +150,11 @@ it('waits for composition to finish and displays cached hits synchronously witho
     await act(async () => { field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
     await type('けん');
     await advance(300);
+    expect(init).not.toHaveBeenCalled();
     expect(search).not.toHaveBeenCalled();
     await type('検索');
     await act(async () => { field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(init).toHaveBeenCalledOnce();
     await advance(89);
     expect(search).not.toHaveBeenCalled();
     await advance(1);
@@ -160,6 +164,7 @@ it('waits for composition to finish and displays cached hits synchronously witho
     await advance(90);
     await type('検索');
     expect(host.querySelector('a')?.textContent).toContain('検索');
+    expect(init).toHaveBeenCalledTimes(2);
     await advance(90);
     expect(search).toHaveBeenCalledTimes(2);
   } finally {

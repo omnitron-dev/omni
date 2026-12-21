@@ -8,7 +8,7 @@ import { systemInstanceAnchor, systemPairHost, systemPairUnit } from './systemd-
 
 export const deliveryRoot = '/var/lib/omnitron-system-delivery';
 export const inboxRoot = '/var/lib/omnitron-system-inbox';
-const inboxIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4})-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export const inboxIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4})-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const sha256 = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 const digest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const absolute = (value: string) => typeof value === 'string' && value !== '/' && /^\/[a-zA-Z0-9._/-]+$/.test(value) &&

@@ -11,6 +11,7 @@ interface Delivery {
   base: string;
   tmp: string;
   receiver: string;
+  receiverDigest: string;
   site: { account: string; instance: string; state: string };
   plan: unknown;
   hostReview: string;
@@ -66,7 +67,7 @@ async function hostFingerprint() {
 /** Only the checked raw plan leaves the passive delivery path for the subsequent cold rehearsal. */
 export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: string; node: string; cli: string }> {
   await assertGuest(inputs);
-  const { tmp, receiver, site, plan, hostReview, operatorReview } = inputs;
+  const { tmp, receiver, receiverDigest, site, plan, hostReview, operatorReview } = inputs;
   const binding = parsePairPlan(plan, hostReview);
   assert(binding.previousBackend);
   assert.match(operatorReview, digest);
@@ -86,6 +87,28 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
     assert.equal(reply.exitCode, 0, 'Isolated delivery fixture failed at ' + command);
     return reply.stdout.trim();
   };
+  // Bootstrap from the independent verified build inside the disposable VM.
+  // Use the same passive installation and fixed path as the Fleet inspector.
+  const maintenance = '/root/.omnitron-maintenance';
+  assert.match(receiverDigest, digest);
+  assert.equal(await root('/usr/bin/stat', '-c', '%u:%a', '/root'), '0:700');
+  await root('/usr/bin/mkdir', '-m', '0700', '--', maintenance);
+  const admin = ['-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', 'OMNITRON_HOME=' + maintenance];
+  const adminCli = (runtime: string) => [...admin, runtime + '/node', runtime + '/packages/0/dist/cli/omnitron.js', '--json'];
+  const installedReceiver = maintenance + '/runtime/releases/' + receiverDigest;
+  const install = JSON.parse(await root('/usr/bin/env', ...adminCli(receiver), 'backend', 'install', receiver));
+  assert.equal(install.ok, true);
+  assert.equal(install.data.id, receiverDigest);
+  assert.equal(install.data.directory, installedReceiver);
+  assert.equal(install.data.selected, false);
+  const adminSelection = async () => {
+    const response = JSON.parse(await root('/usr/bin/env', ...adminCli(installedReceiver), 'backend', 'installation'));
+    assert.equal(response.ok, true);
+    assert.equal(response.data.directory, maintenance + '/runtime');
+    assert.equal(response.data.selection, null);
+    assert.equal(response.data.activation, null);
+  };
+  await adminSelection();
   let fingerprint = await hostFingerprint();
   if (!fingerprint) {
     await root('/usr/bin/ssh-keygen', '-A');
@@ -93,8 +116,8 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
   }
   assert(fingerprint);
   const endpoint = createHash('sha256').update(randomUUID()).digest('hex');
-  const invoke = (operation: string, ...args: string[]) => sudo(['--', '/usr/bin/env', '-i', 'HOME=/root', systemPath,
-    receiver + '/node', receiver + '/packages/0/dist/cli/omnitron.js', '--json', 'service', 'system-delivery', operation,
+  const invoke = (operation: string, ...args: string[]) => sudo(['--', '/usr/bin/env', ...adminCli(installedReceiver),
+    'service', 'system-delivery', operation,
     '--node-id', binding.nodeId, '--fingerprint', fingerprint, '--endpoint', endpoint, '--operator-review', operatorReview,
     '--account', site.account, '--instance', site.instance, '--state', site.state, ...args]);
   const reason = (stderr: string) => {
@@ -150,6 +173,8 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
   await assert.rejects(fs.lstat('/var/lib/omnitron-system-delivery'), { code: 'ENOENT' });
   const installed = await accept('operator', '--review', review, '--input', operatorInbox);
   assert.equal(installed.phase, 'operator-verified');
+  assert.equal(installed.inboxId, path.basename(operatorInbox));
+  assert.deepEqual(await accept('inspect', '--review', review), installed);
   assert.equal(installed.review, review);
   assert.equal(installed.operator, delivery.descriptor.operator);
   assert.equal(installed.operatorDigest, delivery.descriptor.operatorDigest);
@@ -165,6 +190,7 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
   const inspected = await accept('inspect', ...receipt);
   for (const record of [saved, inspected]) {
     assert.equal(record.phase, 'plan-verified');
+    assert.equal(record.inboxId, path.basename(planInbox));
     assert.equal(record.review, review);
     assert.equal(record.planReview, delivery.sha256);
     assert.equal(record.planSha256, delivery.descriptor.planSha256);
@@ -175,6 +201,7 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
     assert(path.isAbsolute(record.planFile));
   }
   assert.equal(inspected.planFile, saved.planFile);
+  await adminSelection();
   await root('/usr/bin/cmp', '--', host, inspected.planFile);
   const home = path.dirname(site.instance);
   const help = await sudo(['-u', site.account, '--', '/usr/bin/env', '-i', '-C', home, 'HOME=' + home,

@@ -6,7 +6,7 @@ import { readOwnedServiceBytes, serviceReadFlags } from './service-record.js';
 import { lockSystemPair } from './systemd-pair.js';
 import { verifyOperatorInputs, verifyPlanInputs } from './system-delivery-inputs.js';
 import { installOperatorRuntime, verifyOperatorRuntime } from './system-delivery-runtime.js';
-import { adminDirectory, checkDeliveryRequest, checkDeliveryUnits, deliveryRoot, deliverySite, inboxRoot,
+import { adminDirectory, checkDeliveryRequest, checkDeliveryUnits, deliveryRoot, deliverySite, inboxIdPattern, inboxRoot,
   type DeliveryOptions } from './system-delivery-site.js';
 
 const operatorFiles = ['NATIVE.json', 'operator.json', 'system-transition-proof.json'];
@@ -29,8 +29,18 @@ function store(directory: string, name: string, bytes: Buffer) {
   fs.writeFileSync(path.join(directory, name), bytes, { flag: 'wx', mode: 0o600, flush: true });
 }
 
-function checkSite(directory: string, site: Site) {
-  if (!site.bytes.equals(read(directory, 'recipient.json'))) throw Error('Stored recipient binding differs');
+// A second inbox may target the same immutable destination. Inspection must
+// identify the request that actually published the files, even after cleanup.
+function provenance(site: Site, id: string, planReview?: string) {
+  return Buffer.from(JSON.stringify({ schema: 1, recipient: site.binding, inboxId: id, planReview }));
+}
+
+function checkSite(directory: string, site: Site, planReview?: string): string {
+  const receipt = read(directory, 'recipient.json');
+  const id = JSON.parse(receipt.toString('utf8'))?.inboxId;
+  if (typeof id !== 'string' || !inboxIdPattern.test(id) || !provenance(site, id, planReview).equals(receipt))
+    throw Error('Stored recipient binding differs');
+  return id;
 }
 
 function operatorInputs(directory: string, site: Site) {
@@ -117,7 +127,7 @@ async function receiveRuntime(input: string, stage: string, site: Site) {
   fs.mkdirSync(metadata, { mode: 0o700 });
   for (const name of operatorFiles) store(metadata, name, read(input, name));
   const operator = operatorInputs(metadata, site);
-  store(metadata, 'recipient.json', site.bytes);
+  store(metadata, 'recipient.json', provenance(site, path.basename(input)));
   const archive = path.join(stage, 'runtime.tgz');
   const source = await fs.promises.open(path.join(input, 'runtime.tgz'), serviceReadFlags);
   try {
@@ -137,10 +147,10 @@ async function inspectRuntime(directory: string, site: Site) {
   inventory(directory, ['receipts', 'node', 'runtime'], 0o755);
   const metadata = path.join(directory, 'receipts');
   inventory(metadata, [...operatorFiles, 'recipient.json']);
-  checkSite(metadata, site);
+  const inboxId = checkSite(metadata, site);
   const operator = operatorInputs(metadata, site);
   await verifyOperatorRuntime(directory, operator);
-  return operator;
+  return { operator, inboxId };
 }
 
 /** A passive local administrator operation. No controller or instance RPC and no service start, stop or selection. */
@@ -171,12 +181,12 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
         checkUnchanged(site, options);
       });
     }
-    const operator = await inspectRuntime(directory, site);
+    const { operator, inboxId } = await inspectRuntime(directory, site);
     const receipt = { ...result, node: path.join(directory, 'node'),
       cli: path.join(directory, 'runtime/packages/0/dist/cli/omnitron.js'),
       operator: operator.operator, operatorDigest: operator.operatorDigest };
     checkUnchanged(site, options);
-    if (!planReview) return { ...receipt, phase: 'operator-verified' };
+    if (!planReview) return { ...receipt, inboxId, phase: 'operator-verified' };
     const delivery = path.join(deliveryRoot, 'plan-' + review + '-' + planReview);
     if (operation === 'plan') {
       checkInbox();
@@ -184,15 +194,15 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
         inventory(options.input!, planFiles);
         for (const name of planFiles) store(stage, name, read(options.input!, name));
         planInputs(stage, site, planReview, operator);
-        store(stage, 'recipient.json', site.bytes);
+        store(stage, 'recipient.json', provenance(site, path.basename(options.input!), planReview));
         checkInbox();
         checkUnchanged(site, options);
       });
     }
     inventory(delivery, [...planFiles, 'recipient.json']);
-    checkSite(delivery, site);
+    const planInbox = checkSite(delivery, site, planReview);
     const plan = planInputs(delivery, site, planReview, operator);
     checkUnchanged(site, options);
-    return { ...receipt, phase: 'plan-verified', planReview, ...plan, planFile: path.join(delivery, 'host.json') };
+    return { ...receipt, phase: 'plan-verified', inboxId: planInbox, planReview, ...plan, planFile: path.join(delivery, 'host.json') };
   } finally { unlock(); }
 }

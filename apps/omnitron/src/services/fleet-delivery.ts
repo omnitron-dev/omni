@@ -34,11 +34,10 @@ function command({ q, b }: Input, operation: Operation) {
   return adminStageCommand(b.receiverArtifact, 'system-delivery ' + operation + ' ' + args.map(shellEscape).join(' '));
 }
 
-function checked(input: Input, operation: Operation, stdout: string) {
+/** Apply the same receipt checks to the receiver reply and the final RPC reply. */
+export function checkDeliveryReply(input: Input, operation: Operation, data: unknown) {
   const { b, q, operator, plan } = input;
-  const response = JSON.parse(stdout);
-  if (response?.ok !== true) throw Error('No administrative acknowledgement');
-  const data = response.data;
+  if (!data || typeof data !== 'object' || !('recipient' in data)) throw Error('No administrative acknowledgement');
   const actual = recipient.parse(data.recipient);
   const { account, instance, state, operatorReview } = b;
   const review = sha(JSON.stringify(actual));
@@ -47,7 +46,7 @@ function checked(input: Input, operation: Operation, stdout: string) {
     throw Error('Administrative binding differs');
   const base = { review, activationAuthorized: false as const, recipient: actual };
   const folder = deliveryRoot + '/operator-' + review;
-  const verified = { ...base, node: folder + '/node', cli: folder + '/runtime/packages/0/dist/cli/omnitron.js',
+  const verified = { ...base, inboxId: b.inboxId, node: folder + '/node', cli: folder + '/runtime/packages/0/dist/cli/omnitron.js',
     operator: operator.operator, operatorDigest: operator.operatorDigest };
   const expected = operation === 'review' ? { ...base, phase: 'reviewed' }
     : operation === 'inbox' || operation === 'inbox-status'
@@ -59,7 +58,7 @@ function checked(input: Input, operation: Operation, stdout: string) {
   return expected;
 }
 
-type Channel = Pick<RemoteDeployer, 'underLease' | 'readFromNode' | 'uploadToNode'>;
+type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'readFromNode' | 'uploadToNode'>;
 export interface DeliveryAuthority {
   confirm(id: string): Promise<StageFenceRecipient>;
   resolve(id: string): Promise<DeployTarget>;
@@ -80,6 +79,7 @@ export async function deliverToRegisteredHost(request: DeliveryRequest, authorit
   const target = await authority.resolve(b.nodeId);
   if (target.username !== 'root' || !isDeepStrictEqual(stageFenceRecipient(target), expected))
     throw Error('Unconfirmed administrative endpoint');
+  await deployer.admitMaintenanceRuntime(target, b.receiverArtifact);
   await confirm();
   const write = q.operation === 'operator' || q.operation === 'plan';
   await authority.audit(q, 'requested');
@@ -91,7 +91,9 @@ export async function deliverToRegisteredHost(request: DeliveryRequest, authorit
         const reply = await deployer.readFromNode(target, command(input, operation), 300_000);
         await confirm();
         if (reply.code !== 0 || Buffer.byteLength(reply.stdout) > 65536) throw Error('Unconfirmed receiver reply');
-        return checked(input, operation, reply.stdout);
+        const response = JSON.parse(reply.stdout);
+        if (response?.ok !== true) throw Error('No administrative acknowledgement');
+        return checkDeliveryReply(input, operation, response.data);
       };
       const review = await invoke('review');
       if (q.operation === 'review') return review;

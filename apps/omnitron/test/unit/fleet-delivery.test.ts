@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { afterEach, expect, it, vi } from 'vitest';
-import { deliverToRegisteredHost } from '../../src/services/fleet-delivery.js';
+import { checkDeliveryReply, deliverToRegisteredHost } from '../../src/services/fleet-delivery.js';
 import { importDelivery, loadDelivery, sha, type DeliveryRequest } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
@@ -66,7 +66,7 @@ async function setup(isPlan = false) {
   const base = { activationAuthorized: false, review, recipient };
   const root = '/var/lib/omnitron-system-delivery/';
   const dir = root + 'operator-' + review;
-  const final = { ...base, operator, operatorDigest, node: dir + '/node', cli: dir + '/runtime/packages/0/dist/cli/omnitron.js',
+  const final = { ...base, inboxId, operator, operatorDigest, node: dir + '/node', cli: dir + '/runtime/packages/0/dist/cli/omnitron.js',
     ...(isPlan ? { phase: 'plan-verified', planReview: sha(plan), hostReview, planSha256,
       planFile: root + 'plan-' + review + '-' + sha(plan) + '/host.json' } : { phase: 'operator-verified' }) };
   const steps: string[] = [];
@@ -77,7 +77,8 @@ async function setup(isPlan = false) {
       ...(isPlan && { planReview: sha(plan) }) };
     return final;
   });
-  const channel: Pick<RemoteDeployer, 'underLease' | 'uploadToNode' | 'readFromNode'> = {
+  const channel = {
+    admitMaintenanceRuntime: vi.fn(async () => {}),
     underLease: async (_target, _purpose, run) => { steps.push('lease'); return run(); },
     readFromNode: async (_, cmd) => {
       expect(cmd).toContain('/root/.omnitron-maintenance/runtime/releases/' + receiverArtifact + '/node');
@@ -92,12 +93,35 @@ async function setup(isPlan = false) {
       expect(fs.statSync(local).mode & 0o7777).toBe(0o600);
       steps.push(path.basename(local));
     },
-  };
+  } satisfies Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'uploadToNode' | 'readFromNode'>;
   const request: DeliveryRequest = { operation: isPlan ? 'plan' : 'operator', manifest, inboxId, review };
   const send = (override: Partial<DeliveryRequest> = {}) =>
     deliverToRegisteredHost({ ...request, ...override }, authority, channel, home);
   return { send, steps, authority, pin, target, request, respond, channel, home, final, file, source, options };
 }
+
+it('requires the exact receiver in the Linux catalog before taking the deployment lease', async () => {
+  const { channel, target, steps, send } = await setup();
+  channel.admitMaintenanceRuntime.mockRejectedValueOnce(Error('unverified receiver'));
+  await expect(send()).rejects.toThrow('unverified receiver');
+  expect(channel.admitMaintenanceRuntime).toHaveBeenCalledExactlyOnceWith(target, sha('inspector'));
+  expect(steps).toEqual([]);
+});
+
+it.each([false, true])('binds the checked CLI reply to the exact original inbox and operation (plan %s)', async isPlan => {
+  const { request, home, final, respond, send } = await setup(isPlan);
+  const input = await loadDelivery(request, home);
+  expect(checkDeliveryReply(input, request.operation, final)).toEqual(final);
+  for (const drift of [{ inboxId: randomUUID() }, { phase: 'reviewed' }, { planReview: sha('other') },
+    { activationAuthorized: true }, { recipient: { ...final.recipient, account: 'other' } }]) {
+    expect(() => checkDeliveryReply(input, request.operation, { ...final, ...drift })).toThrow();
+  }
+  const status = respond('inbox-status');
+  expect(() => checkDeliveryReply(input, 'inbox-status', { ...status, inboxId: randomUUID() })).toThrow();
+  const original = respond.getMockImplementation()!;
+  respond.mockImplementation(op => op === 'inspect' ? { ...final, inboxId: randomUUID() } : original(op));
+  await expect(send({ operation: 'inspect' })).rejects.toThrow('No verified');
+});
 
 it('requires administrator authorization and never accepts a source or endpoint in RPC', async () => {
   expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, 'deliverSystemInputs').roles).toEqual(['admin']);
@@ -177,7 +201,7 @@ it('runs the administrative RPC through the enrolled endpoint with a required au
   const validateSession = vi.fn(async () => ({ id: 'admin', role: 'admin' }));
   const manager = { meshIdentity: () => 'stable', nodeToDeployTarget: async () => target };
   const rpc = new NodeManagerRpcService(manager as never, { record } as never, undefined, { validateSession } as never);
-  rpc.setRemoteDeployer(channel as RemoteDeployer);
+  rpc.setRemoteDeployer(channel as unknown as RemoteDeployer);
   const invoke = () => runWithAuth(principal as never, () => rpc.deliverSystemInputs(request));
   record.mockRejectedValueOnce(Error('audit unavailable'));
   await expect(invoke()).rejects.toThrow('audit unavailable');

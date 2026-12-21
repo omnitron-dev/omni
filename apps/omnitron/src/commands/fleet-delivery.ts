@@ -1,5 +1,6 @@
 import { createDaemonClient, LONG_REQUEST_TIMEOUT } from '../daemon/daemon-client.js';
-import { deliveryRequest, importDelivery } from '../services/fleet-delivery-inputs.js';
+import { deliveryRequest, importDelivery, loadDelivery } from '../services/fleet-delivery-inputs.js';
+import { checkDeliveryReply } from '../services/fleet-delivery.js';
 import type { IOmnitronNodesService } from '../shared/dto/services.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
@@ -17,11 +18,10 @@ export async function fleetDelivery(operation: string, inboxId: string, options:
   const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
   try {
     const request = deliveryRequest.parse({ operation, inboxId, ...options });
+    const input = await loadDelivery(request);
     if (!(await requireDaemon(client, 'cannot inspect the administrative endpoint'))) { process.exitCode = 1; return; }
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
-    const result = await nodes.deliverSystemInputs(request);
-    if (result?.activationAuthorized !== false || !/^[0-9a-f]{64}$/.test(result.review) ||
-        (request.review && result.review !== request.review)) throw Error('Invalid administrative receipt');
+    const result = checkDeliveryReply(input, request.operation, await nodes.deliverSystemInputs(request));
     if (!emitJson(result)) emitInfo('Passive system delivery ' + result.phase + ' · ' + result.review);
   } catch (error) { emitError((error as Error).message); process.exitCode = 1; }
   finally { await client.disconnect(); }

@@ -1847,9 +1847,9 @@ export class RemoteDeployer {
     if (!target.expectedHostFingerprint) throw Error('Managed kernel rollout requires a pinned SSH host key');
   }
 
-  private async admitStageInspector(target: DeployTarget, inspectorArtifact: string) {
+  async admitMaintenanceRuntime(target: DeployTarget, inspectorArtifact: string) {
     this.assertManagedTarget(target);
-    if (!target.registrationId || target[serviceAccount]) throw Error('Fence inspection requires a registered administrative endpoint');
+    if (!target.registrationId || target[serviceAccount]) throw Error('Maintenance requires a registered administrative endpoint');
     if (!/^[a-f0-9]{64}$/.test(inspectorArtifact)) throw Error('Select a qualified Linux inspector artifact by SHA-256');
     const { listKernelBuilds, resolveKernelBuild } = await import('./kernel-catalog.js');
     const entry = (await listKernelBuilds()).find(build => build.platform === 'linux' && build.artifact === inspectorArtifact);
@@ -1859,14 +1859,14 @@ export class RemoteDeployer {
   }
 
   async inspectLegacyStageFence(target: DeployTarget, inspectorArtifact: string) {
-    await this.admitStageInspector(target, inspectorArtifact);
+    await this.admitMaintenanceRuntime(target, inspectorArtifact);
     const { inspectRegisteredStageFence, stageFenceRecipient } = await import('./legacy-stage-fence.js');
     return inspectRegisteredStageFence(stageFenceRecipient(target), inspectorArtifact,
       command => this.readFromNodeRaw(target, command, 15_000));
   }
 
   async recoverLegacyStageFence(target: DeployTarget, inspector: string, request: import('../shared/dto/nodes.js').StageRecoveryRequest, beforeDispatch: () => Promise<void>) {
-    await this.admitStageInspector(target, inspector);
+    await this.admitMaintenanceRuntime(target, inspector);
     const { recoverRegisteredStageFence } = await import('./legacy-stage-fence.js');
     await beforeDispatch();
     return recoverRegisteredStageFence(inspector, request, command => this.readFromNodeRaw(target, command, 45_000));

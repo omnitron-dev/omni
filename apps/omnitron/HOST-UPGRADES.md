@@ -769,7 +769,9 @@ its review after both successful Fleet handoffs. Keep the original bytes.
 ##### Upload from the registered controller
 
 Use a qualified receiver in the separate root-owned maintenance installation
-described under stage inspection. Verify its artifact independently. Keep the
+described under stage inspection. Import the same verified Linux build into
+the controller kernel catalog. Fleet verifies its archive before taking the
+deployment lease. Keep the
 original operator directory private. The controller import copies reviewed
 files into its own private store. It never connects to the node. Run the
 following from the primary checkout with the installed controller CLI.
@@ -807,7 +809,13 @@ recipient again with the new ID and manifest. Use `delivery plan` in place of
 If a reply is lost, preserve the original ID, manifest and review. Use
 `delivery inbox-status` to check allocation or `delivery inspect` to verify
 publication with the original arguments. Do not resend. An inbox receipt
-alone cannot establish that a package was delivered.
+alone cannot establish that a package was delivered. Both the controller
+and CLI compare the publication's original inbox ID to the imported ID.
+The operator and its later plan have independent IDs. A hard remote
+timeout can leave an unresolved execution record and block even an
+inspection lease. In that case retain the record and stop for independent
+host reconciliation. The managed kernel stage recovery command is scoped
+to kernel staging and cannot clear a delivery lease.
 
 ##### Receiving command contract
 

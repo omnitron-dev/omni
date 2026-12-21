@@ -60,7 +60,7 @@ export function verifyMembers(members, types, id, declaration) {
 
 // A dedicated Lima issuer is an artifact source only. All application changes
 // still go through Files, the registered project and its release admission.
-async function exportLima(input, proof, directory, execute) {
+async function checkedGuest(input, execute) {
   const { issuer, store, sourceRoot } = input;
   const { cli, home, instance, mount, uuid, releases, exchange, volumeId, backing } = issuer;
   if (![cli, home, mount, exchange, backing].every(absolute) || ![instance, uuid, volumeId].every(simple) ||
@@ -82,6 +82,41 @@ async function exportLima(input, proof, directory, execute) {
   const marker = join(exchange, 'STORE.json');
   if (await hash(marker) !== issuer.markerSha256 || (await guest(['sha256sum', marker])).split(' ')[0] !== issuer.markerSha256)
     throw Error('Shared release store identity changed');
+  return guest;
+}
+
+// The exchange and the guest staging filesystem have different reserves.
+// Check the retained checkout and rule out even partial publisher output
+// before allocating the one successor of a failed source-space admission.
+export async function checkRetrySpace(config, input, predecessor, profile, tree, run = releaseCommand) {
+  const { mount, releases } = input.issuer;
+  const attempt = 'return-' + input.commit.slice(0, 12) + '-' + predecessor.runId.replaceAll('-', '');
+  if (config.issuer.kind !== 'lima' || input.role !== 'return' || input.step !== 'build-return' ||
+      input.runId !== predecessor.runId || releases !== join(mount, attempt, 'releases') ||
+      !simple(attempt) || !sha(tree) || !Number.isSafeInteger(predecessor.required) || predecessor.required <= 0)
+    throw Error('Invalid return capacity request');
+  const guest = await checkedGuest(input, (command, args, options) => run(profile.repository, command, args,
+    { timeoutMs: 30000, signal: getExecutionSignal(), ...options }));
+  if (await guest(['realpath', '-e', mount]) !== mount ||
+      await guest(['find', mount, '-mindepth', '1', '-maxdepth', '1', '-name', attempt, '-print']) ||
+      await guest(['systemctl', 'list-units', '--plain', '--no-legend', '--state=activating,running,deactivating',
+        '*-candidate-*.service', '*-return-*.service', '*-publisher-*.service']))
+    throw Error('Issuer busy or previous return attempt directory present');
+  const checkout = join(mount, 'sources', 'release-' + input.commit.slice(0, 12), 'project');
+  if (await guest(['realpath', '-e', checkout]) !== checkout ||
+      await guest(['findmnt', '-n', '-T', checkout, '-o', 'TARGET']) !== mount ||
+      await guest(['/usr/bin/git', '--no-optional-locks', '--no-replace-objects', '-c', 'safe.directory=' + checkout,
+        '-C', checkout, 'rev-parse', 'HEAD', 'HEAD^{tree}']) !== input.commit + '\n' + tree)
+    throw Error('Previously verified return checkout changed');
+  const result = await guest(['df', '-B1', '--output=avail', mount]);
+  const bytes = result.split('\n').at(-1)?.trim();
+  if (!/^\d+$/.test(bytes) || !Number.isSafeInteger(Number(bytes)) || Number(bytes) < predecessor.required)
+    throw Error('Insufficient space on the return producer volume');
+}
+
+async function exportLima(input, proof, directory, execute) {
+  const { issuer: { releases, backing }, store } = input;
+  const guest = await checkedGuest(input, execute);
   const id = proof.releaseId, declaration = '.remote-sources/' + proof.declarations + '.json';
   const names = [...parts.map(part => id + '/' + part), declaration];
   const paths = names.map(name => join(releases, name));

@@ -9,6 +9,7 @@ export function command(program) {
     .requiredOption('--template <file>', 'Private return issuer workflow for the reviewed SDK')
     .option('--dry-run', 'Verify the staged source, candidate and return graph without contacting the controller')
     .option('--review <sha256>', 'Start or rejoin the reviewed return run')
+    .option('--retry-capacity <runId/digest>', 'Replace a reviewed pre-build source-space refusal once')
     .allowExcessArguments(false)
     .action(async (file, snapshot, staged, values) => {
       const policy = await loadAutomation(resolve(file));

@@ -6,9 +6,9 @@ import { getExecutionSignal } from '@xec-sh/core';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
 import { issuerFile, placementFile, privateFile } from './stack-auto.js';
-import { bindIssuer, buildRun, issuerTemplate, stagePublisher, validateIssuer, verifyIssuerDefinition } from './stack-issuer.js';
+import { bindIssuer, buildRun, capacitySuccessor, issuerTemplate, stagePublisher, validateIssuer, verifyIssuerDefinition } from './stack-issuer.js';
 import { verifyRecoveryExport } from './recovery-export.js';
-import { collect } from './intake.js';
+import { checkRetrySpace, collect } from './intake.js';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 const digest = value => hash(JSON.stringify(value));
@@ -26,13 +26,21 @@ async function withPipelines(operation) {
   finally { await client.disconnect(); }
 }
 
+async function checkHistory(pipelines, { pipelineId, runId }) {
+  const rows = await pipelines.listRuns({ pipelineId, limit: 2 });
+  assert.ok(rows.length === 1 && rows[0].id === runId && rows[0].pipelineId === pipelineId &&
+    rows[0].status === 'failed', 'Expected only the reviewed failed run for this return workflow');
+}
+
 // Only the selected candidate's SDK and project can supply the base. A return
 // cannot reuse its build identity, SDK proof, or automatic deployment journal.
 export async function issueRecovery(policy, snapshot, staged, template, options, services = {}) {
   const { directory, builder, profile } = policy;
   const { base, commit, sdk, tree, bundleSha256, sourceRoot } = staged;
-  const { dryRun, review, progress = () => {} } = options;
+  const { dryRun, review, retryCapacity, progress = () => {} } = options;
   assert.ok(dryRun === true ? review === undefined : /^[a-f0-9]{64}$/.test(review), 'Choose --dry-run or --review');
+  if (retryCapacity !== undefined) assert.ok(!dryRun && typeof retryCapacity === 'string' &&
+    /^[a-f0-9-]{36}\/[a-f0-9]{64}$/.test(retryCapacity), 'Use --review with the exact failed run ID and recovery digest');
   assert.match(commit, /^[a-f0-9]{40}$/);
   const active = placementFile(policy);
   const file = join(directory, 'return-' + commit + '.json');
@@ -64,6 +72,11 @@ export async function issueRecovery(policy, snapshot, staged, template, options,
     assert.ok(!graph.steps.some(step => step.name === builder.step), 'Candidate step in return workflow');
     const pin = digest({ schema: 1, policy: prior.pin, candidate, staged, sha256, step: config.step });
     const saved = await checkpoint(file);
+    if (retryCapacity !== undefined) {
+      assert.ok(saved?.pipelineId && retryCapacity.split('/')[0] === saved.runId &&
+        Object.keys(saved).every(key => ['role', 'pin', 'commit', 'runId', 'pipelineId', 'revision'].includes(key)),
+      'Expected the original unissued return attempt without a predecessor');
+    }
     if (saved !== undefined) {
       assert.ok(saved?.role === 'return' && saved.commit === commit && saved.pin === pin &&
         uuid.test(saved.runId) && saved.runId !== prior.runId &&
@@ -97,11 +110,35 @@ export async function issueRecovery(policy, snapshot, staged, template, options,
       if (config.publisher) await stagePublisher(config);
       await save({});
     }
-    const attempt = state.runId.replaceAll('-', '');
     return (services.withPipelines ?? withPipelines)(async pipelines => {
-      const workflow = definition(attempt);
+      const predecessor = state.capacityPredecessor;
+      if (retryCapacity !== undefined || predecessor !== undefined) {
+        // Reconstruct the old graph with its own attempt ID, even when
+        // reconciling a crash after the successor checkpoint was written.
+        const { pipelineId, runId, revision } = predecessor ?? state;
+        assert.ok(uuid.test(pipelineId) && uuid.test(runId) && pipelineId !== prior.pipelineId && runId !== prior.runId &&
+          (!predecessor || (state.runId !== runId && state.pipelineId !== pipelineId)), 'Conflicting issuer identities');
+        const old = { role: 'return', commit, pipelineId, runId, revision };
+        const stored = await verifyIssuerDefinition(pipelines, old, definition(runId.replaceAll('-', '')));
+        const run = await pipelines.getRunStatus({ runId });
+        const expectedDigest = retryCapacity?.split('/')[1] ?? predecessor.recovery;
+        const next = capacitySuccessor(stored, old, run, 'verify-sources', {
+          baseline: base, tree, expectedDigest, lock: hash(await readFile(join(sourceRoot, 'pnpm-lock.yaml'))),
+        });
+        await checkHistory(pipelines, old);
+        if (retryCapacity !== undefined) {
+          await (services.checkRetrySpace ?? checkRetrySpace)(config, intakeFor(old), next.capacityPredecessor, profile, tree);
+          await checkHistory(pipelines, old);
+          assert.deepEqual(await checkpoint(file), state, 'Return checkpoint changed during capacity review');
+          assert.equal(await checkpoint(intake), undefined, 'Return intake appeared during capacity review');
+          getExecutionSignal()?.throwIfAborted();
+          await save(next);
+        } else assert.deepEqual(predecessor, next.capacityPredecessor, 'Return predecessor evidence changed');
+      }
+      const workflow = definition(state.runId.replaceAll('-', ''));
       if (state.pipelineId) await verifyIssuerDefinition(pipelines, state, workflow);
-      if (!state.issued) await buildRun(pipelines, workflow, state, save, progress);
+      if (!state.issued) await buildRun(pipelines, workflow, state, save, progress, getExecutionSignal(),
+        [prior.pipelineId, state.capacityPredecessor?.pipelineId]);
       const { runId, pipelineId } = state;
       assert.ok(uuid.test(pipelineId) && pipelineId !== prior.pipelineId);
       const input = intakeFor(state);

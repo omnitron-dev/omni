@@ -80,11 +80,12 @@ async function checkIssue(policy, bytes, staged) {
   const { directory, profile, builder } = policy;
   const template = path.join(directory, 'workflow.json');
   const pipelineId = randomUUID(), candidateId = randomUUID();
-  const steps = [{ kind: 'build-issuer', name: 'check-build-issuer', target: {
+  const names = ['check-build-issuer', 'restore-isolated-fixtures', 'prepare-external-workspace', 'verify-sources', 'build-return'];
+  const steps = names.map((step, i) => i === 0 ? { kind: 'build-issuer', name: step, target: {
     project: profile.project, stack: profile.stack, host: '127.0.0.1', issuer: builder.issuer.instance,
-    projectCommit: '{{commit}}', omniCommit: staged.sdk, fingerprint: 'fixed' } },
-  { name: 'build-return', kind: 'xec', nodeId: 'local', retries: 0, dependsOn: ['check-build-issuer'],
-    run: '{{tree}} {{bundle}} {{attempt}} {{bundleSha256}} {{sdkReceipt}}' }];
+    projectCommit: '{{commit}}', omniCommit: staged.sdk, fingerprint: 'fixed' } } :
+  { name: step, kind: 'xec', nodeId: 'local', retries: 0, dependsOn: [names[i - 1]],
+    run: i === 4 ? '{{tree}} {{bundle}} {{attempt}} {{bundleSha256}} {{sdkReceipt}}' : step });
   const workflow = json({ name: 'return', description: 'pinned', steps, triggers: [{ type: 'manual', config: {} }] });
   const enrolled = workflow.replace(staged.sdk, builder.sdk).replace('build-return', builder.step);
   builder.template = path.join(directory, 'candidate.json');
@@ -98,7 +99,7 @@ async function checkIssue(policy, bytes, staged) {
     createPipeline: async def => {
       registrations++;
       assert.equal(def.steps[0].target.projectCommit, staged.commit);
-      assert.match(def.steps[1].run, / reproduce$/);
+      assert.match(def.steps.at(-1).run, / reproduce$/);
       stored = { ...def, revision: review.definitionRevision, id: pipelineId };
       return stored;
     },
@@ -186,6 +187,172 @@ async function checkIssue(policy, bytes, staged) {
   assert.equal(starts, 1);
   assert.equal(registrations, 1);
   assert.equal(await fs.readFile(file, 'utf8'), prior);
+  await checkCapacityRetry({ ...policy, directory: path.join(directory, 'capacity') }, bytes, staged, template, JSON.parse(prior));
+  assert.equal(await fs.readFile(file, 'utf8'), prior);
+}
+
+async function checkCapacityRetry(policy, bytes, staged, template, candidate) {
+  const { directory, profile, builder } = policy;
+  const { commit, tree, sdk, base } = staged;
+  await fs.mkdir(directory, { mode: 0o700 });
+  const original = issuerFile(policy, base);
+  const prior = json({ ...candidate, pin: sha(JSON.stringify(policy)) });
+  await fs.writeFile(original, prior, { mode: 0o600 });
+  const journal = path.join(directory, 'return-' + commit + '.json');
+  const saved = async () => JSON.parse(await fs.readFile(journal));
+  const startedAt = '2026-01-02T03:04:05.000Z', completedAt = '2026-01-02T03:04:06.000Z';
+  const required = 8710221824, available = 8707100672;
+  const evidence = [{ phase: 'verified-pnpm' },
+    { phase: 'source-verified', role: 'return', commit, tree, baseline: base, lock: JSON.parse(bytes).lock },
+    { phase: 'source-space', required, available, roles: ['return'] }];
+  const output = fields => fields.map(field => JSON.stringify(field)).join('\n') + '\n';
+  const digest = run => sha(JSON.stringify([run.id, run.status, run.steps]));
+  const refusal = (run, definition) => {
+    const steps = definition.steps.map((step, i) => ({
+      kind: step.kind, name: step.name, nodeId: 'local', sourceHash: sha(JSON.stringify(step)),
+      completedAt, outputTruncated: false, output: '', stderr: '', duration: i === 4 ? 0 : 20,
+      ...i < 4 && { startedAt, attempts: 1 },
+      ...i < 3 ? { status: 'success', exitCode: 0 } : i === 3 ? {
+        status: 'failed', exitCode: 1, error: 'Command exited with code 1', output: output(evidence),
+        stderr: 'AssertionError [ERR_ASSERTION]: Source checkouts consumed the producer reserve\n',
+      } : { status: 'skipped', exitCode: -1, error: 'Skipped due to dependency failure' },
+    }));
+    const failed = { ...run, status: 'failed', steps, params: {}, startedAt, completedAt, triggeredBy: 'manual',
+      activity: { kind: 'build-workflow', project: profile.project, stack: profile.stack, nodeId: 'local',
+        issuer: builder.issuer.instance, projectCommit: commit, omniCommit: sdk },
+      recovery: { completed: ['restore-isolated-fixtures', 'prepare-external-workspace'],
+        blocked: ['verify-sources'], pending: ['check-build-issuer', 'build-return'] } };
+    failed.recovery.digest = digest(failed);
+    return failed;
+  };
+  const definitions = new Map(), runs = new Map(), starts = [], checks = [];
+  let history, room = false, collections = 0;
+  const pipelines = {
+    createPipeline: async def => {
+      const stored = { ...def, id: randomUUID(), revision: sha(JSON.stringify(def)) };
+      definitions.set(stored.id, stored);
+      return stored;
+    },
+    getPipeline: async ({ id }) => definitions.get(id),
+    getRunStatus: async ({ runId }) => runs.get(runId),
+    listRuns: async ({ pipelineId, limit }) => {
+      assert.equal(limit, 2);
+      const summaries = [...runs.values()].filter(run => run.pipelineId === pipelineId)
+        .map(({ id, pipelineId, status, startedAt, completedAt, triggeredBy, activity }) =>
+          ({ id, pipelineId, status, startedAt, completedAt, triggeredBy, activity }));
+      return history ? history(summaries) : summaries;
+    },
+    prepareRun: async ({ id, runId, expectedRevision }) => {
+      assert.equal(definitions.get(id).revision, expectedRevision);
+      const run = { id: runId, pipelineId: id, status: 'awaiting-review', review: { protocol: 1,
+        projects: [profile.project], parameterNames: [], digest: sha(runId), definitionRevision: expectedRevision } };
+      runs.set(runId, run);
+      return run;
+    },
+    startRun: async ({ runId, expectedDigest }) => {
+      const run = runs.get(runId);
+      assert.equal(run.review.digest, expectedDigest);
+      const state = await saved();
+      assert.equal(state.runId, runId);
+      assert.equal(state.pipelineId, run.pipelineId);
+      starts.push(runId);
+      const result = starts.length === 1 ? refusal(run, definitions.get(run.pipelineId)) : { ...run, status: 'success' };
+      runs.set(runId, result);
+      return result;
+    },
+  };
+  const services = {
+    validate: async () => {},
+    withPipelines: fn => fn(pipelines),
+    checkRetrySpace: async (config, input, predecessor, scope, expectedTree) => {
+      const old = await saved();
+      assert.equal(config.step, 'build-return');
+      assert.deepEqual(scope, profile);
+      assert.equal(expectedTree, tree);
+      assert.equal(input.runId, old.runId);
+      assert.equal(input.pipelineId, old.pipelineId);
+      assert.equal(input.role, 'return');
+      assert.equal(input.commit, commit);
+      assert.equal(old.capacityPredecessor, undefined);
+      checks.push(predecessor);
+      if (!room) throw Error('producer reserve still short');
+    },
+    collect: async (_, input) => {
+      if (++collections === 1) throw Error('interrupted after successor dispatch');
+      return { buildRun: input.runId, role: input.role, commit, sdk,
+        release: 'qualified-return', manifestSha256: sha('new return') };
+    },
+  };
+  const issue = options => issueRecovery(policy, bytes, staged, template, options, services);
+  const { review, intake } = await issue({ dryRun: true });
+  await assert.rejects(issue({ review }), /failed/);
+  const previous = await saved();
+  const first = runs.get(previous.runId);
+  const token = run => run.id + '/' + run.recovery.digest;
+  const retry = { review, retryCapacity: token(first) };
+  await assert.rejects(issue({ review }), /verify-sources/);
+  await assert.rejects(issue({ dryRun: true, retryCapacity: token(first) }), /--review/);
+  await assert.rejects(issue({ ...retry, review: sha('stale review') }), /review changed/);
+  await assert.rejects(issue({ review, retryCapacity: randomUUID() + '/' + first.recovery.digest }), /original unissued/);
+  await assert.rejects(issue({ review, retryCapacity: first.id + '/' + sha('stale refusal') }), /capacity refusal/);
+  const twoRuns = ([row]) => [row, { ...row, id: randomUUID() }];
+  for (history of [() => [], ([row]) => [{ ...row, id: randomUUID() }], twoRuns])
+    await assert.rejects(issue(retry), /only the reviewed failed run/);
+  history = undefined;
+  // Recompute the digest so the tests exercise semantic admission as well as the pin.
+  for (const alter of [
+    run => run.activity.omniCommit = builder.sdk,
+    run => run.steps[3].outputTruncated = true,
+    run => run.steps[3].output = output([evidence[0], { ...evidence[1], lock: sha('other') }, evidence[2]]),
+    run => run.steps[3].output = output([...evidence.slice(0, 2), { ...evidence[2], available: required }]),
+    run => run.steps[4].startedAt = startedAt,
+    run => run.steps[4].releaseBuild = {},
+  ]) {
+    const observed = structuredClone(first);
+    alter(observed);
+    observed.recovery.digest = digest(observed);
+    runs.set(first.id, observed);
+    await assert.rejects(issue({ review, retryCapacity: token(observed) }), /capacity refusal|capacity evidence/);
+  }
+  runs.set(first.id, first);
+  assert.deepEqual(checks, []);
+  await assert.rejects(issue(retry), /producer reserve still short/);
+  assert.deepEqual(await saved(), previous);
+  await assert.rejects(fs.stat(intake), { code: 'ENOENT' });
+  assert.equal(definitions.size, 1);
+  assert.deepEqual(starts, [first.id]);
+  const predecessor = { runId: first.id, pipelineId: first.pipelineId, revision: previous.revision, review: first.review.digest,
+    recovery: first.recovery.digest, stepName: 'verify-sources', phase: 'source-space', required, available, completedAt };
+  room = true;
+  // Another run can appear during the capacity query. Re-read before replacing the journal.
+  let observations = 0;
+  history = rows => ++observations === 1 ? rows : twoRuns(rows);
+  await assert.rejects(issue(retry), /only the reviewed failed run/);
+  assert.deepEqual(await saved(), previous);
+  assert.equal(definitions.size, 1);
+  history = undefined;
+  await assert.rejects(issue(retry), /interrupted after successor dispatch/);
+  const next = await saved();
+  assert.deepEqual(checks, [predecessor, predecessor, predecessor]);
+  assert.deepEqual(next.capacityPredecessor, predecessor);
+  assert.equal(next.issued, undefined);
+  assert.notEqual(next.runId, first.id);
+  assert.notEqual(next.pipelineId, first.pipelineId);
+  await assert.rejects(issue(retry), /original unissued/);
+  await assert.rejects(issue({ review, retryCapacity: next.runId + '/' + sha('another') }), /without a predecessor/);
+  history = twoRuns;
+  await assert.rejects(issue({ review }), /only the reviewed failed run/);
+  assert.deepEqual(await saved(), next);
+  history = undefined;
+  const issued = await issue({ review });
+  assert.equal(issued.buildRun, next.runId);
+  assert.equal(JSON.parse(await fs.readFile(intake)).runId, next.runId);
+  await assert.rejects(issue(retry), /original unissued/);
+  assert.deepEqual(await issue({ review }), issued);
+  assert.deepEqual(await saved(), { ...next, issued });
+  assert.deepEqual(starts, [first.id, next.runId]);
+  assert.equal(definitions.size, 2);
+  assert.equal(await fs.readFile(original, 'utf8'), prior);
 }
 
 async function checkExport(root, project, branch, snapshot, git) {

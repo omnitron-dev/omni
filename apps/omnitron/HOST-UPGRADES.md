@@ -394,6 +394,15 @@ Use that path as `RETURN-INPUT.json` for a subsequent delivery through Files
 before requesting recovery on the serving node. The serving selection stays
 in place.
 
+If the return run failed at `verify-sources` with a recorded `source-space`
+shortage, restore capacity on the issuer staging volume. Review the failed
+run ID and its recovery digest. Use the same inputs and issue digest with
+`--retry-capacity FAILED_RUN_ID/RECOVERY_DIGEST` once. This requires a single
+failed run, the exact verified checkout, and evidence that the publisher
+never started. Xec checks the guest volume and saves the predecessor with a
+new run ID before submitting work. After an interruption, rejoin with the
+ordinary `--review` command. A second replacement is refused.
+
 For a separately completed return Pipeline, collect its reviewed request
 with `release-intake` instead. Use the receipt from either path to generate
 the single-step qualification definition in a private directory.

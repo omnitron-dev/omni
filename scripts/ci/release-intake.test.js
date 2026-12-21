@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { collect, inspectStore, producerReceipt, verifyMembers } from '../../.xec/release/intake.js';
+import { checkRetrySpace, collect, inspectStore, producerReceipt, verifyMembers } from '../../.xec/release/intake.js';
 import { deliver, inspectRefusedDelivery } from '../../.xec/release/deliver.js';
 import { sdkReproduction } from '../../apps/omnitron/data/operations/sdk-reproduction.js';
 
@@ -40,6 +40,34 @@ test('intake rejects traversal, links, duplicate and foreign files', () => {
   for (const name of ['sample-1/logs/../x', 'sample-1/manifest.json', '/tmp/logs', 'sample-1/tmp/x', 'other/logs/a'])
     assert.throws(() => check(name, '-'));
   for (const link of ['l', 'h']) assert.throws(() => check('sample-1/logs/a', link));
+});
+
+test('a return retry requires the same guest checkout, no producer and the full reserve on its own volume', async t => {
+  const exchange = await temp(t), store = join(exchange, 'store'), sourceRoot = join(store, 'source');
+  await mkdir(sourceRoot, { recursive: true });
+  await writeFile(join(exchange, 'STORE.json'), '{}');
+  const runId = randomUUID(), tree = 'd'.repeat(40), mount = '/staging';
+  const attempt = 'return-' + input.commit.slice(0, 12) + '-' + runId.replaceAll('-', '');
+  const issuer = { kind: 'lima', cli: '/bin/limactl', home: '/vm/home', instance: 'issuer', uuid: 'disk',
+    mount, releases: join(mount, attempt, 'releases'), exchange, volumeId: 'exchange', backing: exchange, markerSha256: hash('{}') };
+  const request = { ...input, step: 'build-return', sourceRoot, store, runId, issuer };
+  const inspect = overrides => checkRetrySpace({ issuer }, request, { runId, required: 1000 }, { repository: sourceRoot },
+    tree, async (_, cmd, args) => {
+      if (cmd === '/usr/sbin/diskutil') return '<key>VolumeUUID</key><string>exchange</string>';
+      assert.equal(cmd, issuer.cli);
+      const [command, ...params] = args.slice(args.indexOf('--') + 3);
+      if (command === 'find') assert.deepEqual(params, [mount, '-mindepth', '1', '-maxdepth', '1', '-name', attempt, '-print']);
+      if (command === 'df') assert.deepEqual(params, ['-B1', '--output=avail', mount]);
+      const results = { findmnt: params.includes('-M') ? '/dev/loop1' : mount, blkid: issuer.uuid,
+        sha256sum: issuer.markerSha256, realpath: params.at(-1), find: '', systemctl: '', '/usr/bin/git': input.commit + '\n' + tree,
+        df: 'Avail\n 1000', ...overrides };
+      assert.ok(Object.hasOwn(results, command));
+      return results[command];
+    });
+  await inspect({});
+  for (const override of [{ df: 'Avail\n999' }, { df: '' }, { df: 'Avail\n1e6' }, { blkid: 'different' },
+    { sha256sum: 'bad' }, { realpath: '/link' }, { find: attempt }, { systemctl: 'active' }, { '/usr/bin/git': tree }])
+    await assert.rejects(inspect(override));
 });
 
 test('Lima intake stages in the private store with a read-only volume root and cleans failed exports', async t => {

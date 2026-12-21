@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
+import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
 import { sdkReproduction } from '../../apps/omnitron/data/operations/sdk-reproduction.js';
 import { gitFor } from './stack.js';
 import { collect } from './intake.js';
@@ -178,16 +179,18 @@ export async function snapshot(profile, builder, commit, signal = getExecutionSi
 
 // Persist the caller-owned run ID before preparation. A lost response is
 // resolved against that same ID. Never submit a second build for a live job.
-export async function buildRun(pipelines, definition, state, save, progress, signal = getExecutionSignal()) {
+export async function buildRun(pipelines, definition, state, save, progress, signal = getExecutionSignal(), excludedPipelineIds = []) {
   const { runId } = state;
   if (!state.pipelineId) {
     const created = await pipelines.createPipeline(definition);
     const { name, description, steps, triggers } = created;
-    if (!created.id || !digest(created.revision) || !isDeepStrictEqual({ name, description, steps, triggers }, definition))
+    if (!created.id || excludedPipelineIds.includes(created.id) || !digest(created.revision) ||
+        !isDeepStrictEqual({ name, description, steps, triggers }, definition))
       throw Error('Controller recorded a different issuer definition');
     await save({ pipelineId: created.id, revision: created.revision });
   }
   const { pipelineId, revision } = state;
+  if (excludedPipelineIds.includes(pipelineId)) throw Error('Issuer pipeline identity already used');
   const request = { id: pipelineId, runId, expectedRevision: revision };
   let run = await pipelines.getRunStatus({ runId });
   if (!run) run = await pipelines.prepareRun(request);
@@ -306,10 +309,52 @@ function physicalRefusal(definition, state, run, at) {
     throw Error('Invalid physical capacity evidence before publication');
 }
 
+// Only the reviewed return checkout can exhaust the producer reserve here.
+// The skipped publisher must match the entire undispatched journal entry.
+function returnSourceRefusal(definition, state, run, at, review) {
+  const { steps } = definition;
+  const { project, stack, issuer, projectCommit, omniCommit } = steps[0].target;
+  const { commit, runId } = state;
+  const { baseline, tree, lock, expectedDigest } = review ?? {};
+  const last = steps.at(-1), failed = run.steps[at];
+  const names = ['check-build-issuer', 'restore-isolated-fixtures', 'prepare-external-workspace', 'verify-sources', 'build-return'];
+  if (state.role !== 'return' || state.resumeDigest !== undefined || definition.id !== state.pipelineId ||
+      definition.revision !== state.revision || !digest(state.revision) || !sha(commit) || projectCommit !== commit ||
+      !sha(omniCommit) || !sha(baseline) || baseline === commit || !sha(tree) || !digest(lock) ||
+      !digest(expectedDigest) || expectedDigest !== run.recovery.digest ||
+      jsonDigest([run.id, run.status, run.steps]) !== expectedDigest ||
+      at !== steps.length - 2 || !isDeepStrictEqual(steps.map(step => step.name), names) ||
+      steps[0].kind !== 'build-issuer' || !last.run?.includes(runId.replaceAll('-', '')) || !last.run.includes(commit) ||
+      run.deployment || run.releaseBuild || !isDeepStrictEqual(run.params, {}) ||
+      !isDeepStrictEqual(run.review.parameterNames, []) ||
+      !isDeepStrictEqual(run.activity, { kind: 'build-workflow', project, stack, nodeId: 'local', issuer, projectCommit, omniCommit }) ||
+      !isDeepStrictEqual(run.recovery.completed, names.slice(1, at)) ||
+      !isDeepStrictEqual(run.recovery.pending, [names[0], last.name]) ||
+      !run.steps.every((step, i) => {
+        if (step.nodeId !== 'local' || !step.completedAt || step.outputTruncated !== false ||
+            (i > 0 && step.kind !== 'xec')) return false;
+        if (i > at) return isDeepStrictEqual(step, { kind: 'xec', name: last.name, nodeId: 'local', status: 'skipped',
+          sourceHash: step.sourceHash, duration: 0, completedAt: step.completedAt, exitCode: -1, output: '', stderr: '',
+          outputTruncated: false, error: 'Skipped due to dependency failure' });
+        return step.attempts === 1 && step.startedAt && (i === at || !step.error);
+      }) || failed.error !== 'Command exited with code 1' ||
+      !isDeepStrictEqual(failed.stderr?.split('\n').filter(line => line.startsWith('AssertionError')),
+        ['AssertionError [ERR_ASSERTION]: Source checkouts consumed the producer reserve']))
+    throw Error('No reviewed return capacity refusal before publisher dispatch');
+  const lines = failed.output.trim().split('\n').map(line => parseStrict(Buffer.from(line)));
+  const [pnpm, source, space] = lines;
+  if (lines.length !== 3 || pnpm?.phase !== 'verified-pnpm' ||
+      !isDeepStrictEqual(source, { phase: 'source-verified', role: 'return', commit, tree, baseline, lock }) ||
+      space?.phase !== 'source-space' || !isDeepStrictEqual(space.roles, ['return']) ||
+      !Number.isSafeInteger(space.available) || space.available < 0 ||
+      !Number.isSafeInteger(space.required) || space.available >= space.required)
+    throw Error('Invalid return source or capacity evidence before publication');
+}
+
 /** A terminal capacity refusal is retained intact. An isolated successor
  * gets a fresh attempt directory and a new pipeline admission. Never use
  * stderr alone, or retry after verification, publication or unknown work. */
-export function capacitySuccessor(definition, state, run, stepName) {
+export function capacitySuccessor(definition, state, run, stepName, sourceReview) {
   const at = definition.steps.findIndex(step => step.name === stepName);
   const failed = run?.steps?.[at];
   const check = run?.recovery;
@@ -329,7 +374,10 @@ export function capacitySuccessor(definition, state, run, stepName) {
   const line = failed.output.trim().split('\n').at(-1);
   const sample = JSON.parse(line);
   const physical = sample?.phase === 'physical-capacity';
-  if (physical) physicalRefusal(definition, state, run, at);
+  const source = sample?.phase === 'source-space';
+  if (source || sourceReview !== undefined || state.role === 'return' || definition.steps.at(-1).name === 'build-return')
+    returnSourceRefusal(definition, state, run, at, sourceReview);
+  else if (physical) physicalRefusal(definition, state, run, at);
   else if (sample?.phase !== 'staging-capacity' || !Number.isSafeInteger(sample.available) || sample.available < 0 ||
       !Number.isSafeInteger(sample.required) || sample.available >= sample.required)
     throw Error('The last observed capacity does not prove a shortage');
@@ -337,7 +385,8 @@ export function capacitySuccessor(definition, state, run, stepName) {
   return { pipelineId: undefined, revision: undefined, resumeDigest: undefined, runId: randomUUID(),
     capacityPredecessor: { runId, pipelineId, revision, review: run.review.digest, recovery: check.digest, stepName,
       required: sample.required, available: sample.available,
-      ...(physical && { phase: sample.phase, remaining: sample.remaining }) } };
+      ...(physical && { phase: sample.phase, remaining: sample.remaining }),
+      ...(source && { phase: sample.phase, completedAt: run.completedAt }) } };
 }
 
 // A journal failure marks even undispatched steps as failed. Require the

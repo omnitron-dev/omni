@@ -548,6 +548,36 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return listKernelBuilds();
   }
 
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async deliverSystemInputs(data: import('./fleet-delivery-inputs.js').DeliveryRequest) {
+    const principal = await this.revalidateKernelPrincipal();
+    const audit = this.audit;
+    if (!audit || !principal.context.userId) throw Error('System delivery requires an audited administrator');
+    const { deliveryRequest } = await import('./fleet-delivery-inputs.js');
+    const request = deliveryRequest.parse(data);
+    const { deliverToRegisteredHost } = await import('./fleet-delivery.js');
+    let pin: ReturnType<NodeManagerService['meshIdentity']> | undefined;
+    const confirm = async (nodeId: string) => {
+      const active = await this.revalidateKernelPrincipal();
+      if (active.context.userId !== principal.context.userId || active.sessionId !== principal.sessionId)
+        throw Error('Administrator changed during system delivery');
+      const before = this.nodeManager.meshIdentity(nodeId);
+      pin ??= before;
+      const bound = await this.getSystemDeliveryRecipient({ nodeId });
+      if (!pin || pin !== before || this.nodeManager.meshIdentity(nodeId) !== pin)
+        throw Error('Registration changed during system delivery');
+      return bound;
+    };
+    return deliverToRegisteredHost(request, {
+      confirm,
+      resolve: id => this.nodeManager.nodeToDeployTarget(id),
+      audit: (q, phase) => audit.record({ action: 'node.system-delivery.' + q.operation,
+        resourceType: 'system-delivery', resourceId: q.inboxId,
+        outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
+        details: { manifest: q.manifest, review: q.review, phase } }, true),
+    }, this.deployer());
+  }
+
   /** Read only the controller's approved administrative registration. No remote inspection or staging. */
   @Public({ auth: { roles: ADMIN_ROLES } })
   async getSystemDeliveryRecipient(data: { nodeId: string }) {

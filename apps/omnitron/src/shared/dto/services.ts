@@ -793,6 +793,9 @@ export interface IOmnitronNodesService {
   publishStaticAssets(data: import('./static-assets.js').FleetStaticAssetRequest): Promise<import('./static-assets.js').FleetStaticAssetReceipt>;
   recoverLegacyStageFence(data: { action: 'prepare' | 'finish'; recordId: string; nodeId: string; inspectorArtifact: string }): Promise<import('./nodes.js').RegisteredStageRecoveryReceipt>;
   getSystemDeliveryRecipient(data: { nodeId: string }): Promise<import('./nodes.js').StageFenceRecipient>;
+  deliverSystemInputs(data: import('./nodes.js').FleetDeliveryRequest): Promise<{
+    activationAuthorized: false; review: string; phase: string;
+  }>;
   inspectLegacyStageFence(data: { nodeId: string; inspectorArtifact: string; recordId?: string }): Promise<import('./nodes.js').LegacyStageFenceObservation>;
   listKernelBuilds(): Promise<import('./kernel-catalog.js').KernelCatalogEntry[]>;
   planKernelRollout(data: { commit: string; nodeIds?: string[]; requestId?: string; stage?: boolean }): Promise<import('./nodes.js').KernelRollout>;

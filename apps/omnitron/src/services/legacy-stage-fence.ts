@@ -24,7 +24,7 @@ export function readNativeFence(value: Partial<NativeLegacyStageFence> | undefin
     machineIdSha256: value.machineIdSha256, leaseSha256: value.leaseSha256, executionSha256: value.executionSha256 };
 }
 
-function adminStageCommand(inspectorArtifact: string, subcommand: string) {
+export function adminStageCommand(inspectorArtifact: string, subcommand: string) {
   if (!digest(inspectorArtifact)) throw Error('Invalid inspector artifact');
   // backend install copies a sealed, internally linked closure into this private store.
   // The service account cannot supply a program via PATH, a selected release, a global npm link or a forwarded environment.

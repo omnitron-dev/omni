@@ -431,6 +431,13 @@ export interface NativeLegacyStageFence {
   timeoutMs: number;
 }
 
+export interface FleetDeliveryRequest {
+  operation: 'review' | 'operator' | 'plan' | 'inspect' | 'inbox-status';
+  inboxId: string;
+  manifest: string;
+  review?: string | undefined;
+}
+
 export interface StageFenceRecipient {
   nodeId: string;
   sshFingerprint: string;

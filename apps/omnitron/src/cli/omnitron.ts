@@ -1193,6 +1193,25 @@ rollout.command('recover-stage-fence <node> <action>')
     const { fleetRolloutCommand } = await import('../commands/fleet-rollout.js');
     await fleetRolloutCommand({ kind: 'recover-stage-fence', node, action, inspector: options.inspector, recordId: options.record });
   });
+rollout.command('delivery-import <binding>').allowExcessArguments(false)
+  .description('Import a private passive delivery locally by a fresh inbox ID without contacting a node')
+  .requiredOption('--operator-directory <path>', 'Private directory from Xec host-operator')
+  .option('--plan-descriptor <path>', 'Xec plan descriptor for a separate plan delivery')
+  .option('--host-plan <path>', 'Exact rechecked schema 4 host plan')
+  .structuredAction(async (binding: string, options) => {
+    const { importFleetDelivery } = await import('../commands/fleet-delivery.js');
+    await importFleetDelivery(binding, options);
+  });
+
+rollout.command('delivery <operation> <inboxId>').allowExcessArguments(false)
+  .description('Review, passively deliver operator or plan, check inbox-status or inspect the original receipt')
+  .requiredOption('--manifest <sha256>', 'Digest returned by the local delivery import')
+  .option('--review <sha256>', 'Separate reviewed recipient digest, required after review')
+  .structuredAction(async (operation: string, inboxId: string, options) => {
+    const { fleetDelivery } = await import('../commands/fleet-delivery.js');
+    await fleetDelivery(operation, inboxId, options);
+  });
+
 rollout.command('delivery-recipient <node>').allowExcessArguments(false)
   .description('Read the pinned administrative registration without connecting to the recipient')
   .structuredAction(async (node: string) => {

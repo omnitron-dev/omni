@@ -766,6 +766,51 @@ Obtain the first from `xec host-operator`. Obtain the second from a fresh
 `xec host-update --check --after-backend` with the operator directory and
 its review after both successful Fleet handoffs. Keep the original bytes.
 
+##### Upload from the registered controller
+
+Use a qualified receiver in the separate root-owned maintenance installation
+described under stage inspection. Verify its artifact independently. Keep the
+original operator directory private. The controller import copies reviewed
+files into its own private store. It never connects to the node. Run the
+following from the primary checkout with the installed controller CLI.
+
+```sh
+pnpm exec xec host-delivery "$NODE_ID" --inbox-id "$ID" \
+  --receiver-artifact "$RECEIVER" --operator-directory "$OPERATOR_DIR" \
+  --operator-review "$OPERATOR_REVIEW" --account "$ACCOUNT" \
+  --instance "$INSTANCE" --state "$STATE"
+```
+
+Use a fresh lowercase UUIDv4 as `ID`. Save the returned `manifest` as
+`MANIFEST`. The following review contacts the node under its deployment lease.
+Verify the recipient, administrative registration, service units and account
+before setting `REVIEW` to the returned review digest.
+
+```sh
+omnitron --json fleet rollout delivery review "$ID" --manifest "$MANIFEST"
+```
+
+For the first delivery, send only the operator. The controller records its
+intent before allocating the inbox, checks the administrative session and
+endpoint between files, then requires a separate matching inspection.
+
+```sh
+omnitron --json fleet rollout delivery operator "$ID" --manifest "$MANIFEST" --review "$REVIEW"
+```
+
+For the later plan, repeat the local import with a fresh ID and add
+`--plan-review "$PLAN_REVIEW" --host-review "$HOST_REVIEW"`. These digests
+identify the descriptor and the exact host assessment saved by Xec. Review the
+recipient again with the new ID and manifest. Use `delivery plan` in place of
+`delivery operator`. Neither command authorizes an activation.
+
+If a reply is lost, preserve the original ID, manifest and review. Use
+`delivery inbox-status` to check allocation or `delivery inspect` to verify
+publication with the original arguments. Do not resend. An inbox receipt
+alone cannot establish that a package was delivered.
+
+##### Receiving command contract
+
 On the controller, an administrator reads
 `omnitron --json fleet rollout delivery-recipient <node>`. Compare the
 registration before and after delivery. Stop on any difference. This reads

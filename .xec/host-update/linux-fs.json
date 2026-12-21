@@ -1,0 +1,14 @@
+{
+  "version": "0.13.4",
+  "source": "9e731db982457fb948730e9cd38ac08705a2b6cb",
+  "integrity": "sha512-vhzeuVXom/mbKjG9rxZ7XdTLKO64ae8Ar6h1QJRv6Yo5d42j4oQ6f7BMQNzsvHTefnTu/19DZBKCWz7N0PnU0Q==",
+  "bytes": 97833,
+  "runId": 50798186759,
+  "attempt": 1,
+  "sha256": {
+    "index.js": "29639fc46057eb64ffc0d2f2d4b259038f0533916ac24c26045b9978ac4aa35a",
+    "tree.js": "5a0796ac67869e4869726a53e3e5fe2b2fec91ce00845398e793db8ebbb3861a",
+    "verify-tree-x64": "d2f8fa849507fac5b8a47f97bb6357b731970df8eced28af1403936313bbd99e",
+    "verify-tree-arm64": "0144d237baccd038b50243376c6795ecb49cdf537d293f502b2e66d500d46c06"
+  }
+}

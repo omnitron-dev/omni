@@ -218,3 +218,35 @@ Each descriptor uses SHA-256 of its compact JSON in field order.
 Both outputs have `activationAuthorized: false`. Delivery must independently
 bind the approved endpoint, registration and account. The installer must verify
 the archive and sealed tree again on the destination before native preparation.
+
+## Independent receiver inventory
+
+Use the existing controller SDK as the reader. Select a Linux catalog entry
+whose original receipt digest and runtime artifact have already been reviewed.
+The package pin in `linux-fs.json` is for the private Xec release qualified on
+both Linux architectures in [run 50798186759](https://github.com/xec-sh/xec/actions/runs/50798186759).
+Use those published bytes, including when building on another architecture.
+
+```sh
+pnpm exec xec host-receiver "$CONTROLLER_HOME" \
+  --reader-artifact "$READER_SHA256" --receiver-artifact "$RECEIVER_SHA256" \
+  --catalog-entry "$CATALOG_BUILD_JSON" --catalog-review "$RECEIPT_SHA256" \
+  --linux-fs "$RELEASED_LINUX_FS_TGZ" --output "$NEW_PRIVATE_DIRECTORY"
+```
+
+This command works offline. It checks the local SDK, resolves and rechecks
+the exact kernel catalog entry, and unpacks a private copy. It verifies the
+native digest and the original manifest around the Xec inventory. The output
+contains a non-executable `verify-tree` and a compact `receiver.json`. Review
+the SHA-256 of that file independently. It binds the reader, catalog, helper,
+target architecture, manifest and tree. The result alone grants no right to
+install or select a receiver.
+
+Before executing any candidate bytes, the administrative transport must
+independently check the helper outside the candidate directory. It must pass
+the raw Xec result of `verify-tree ROOT TREE_SHA256` to `verifyTreeReply`.
+Keep the original inventory for comparison. An incomplete reply leaves the
+tree unconfirmed. Run the native runtime checks separately and verify the tree
+again immediately before installation. To test both packaged helpers locally,
+set `XEC_LINUX_FS_ARCHIVE` to the absolute package path when running
+`node --test .xec/host-update/receiver.test.mjs`.

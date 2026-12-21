@@ -439,6 +439,26 @@ exercise an idempotent write across releases. The probe runs through
 `recordSets` whose records represent individual completed operations.
 The existing protocols 1 and 2 do not certify this retry.
 
+When the candidate is already built, pin a separate probe against that
+exact clean primary `main` commit. Put the policy JSON and Xec TypeScript
+in two private regular files inside a private external directory (0700).
+Use a pinned QA image matching all three releases. For example, run
+
+```sh
+pnpm exec xec recovery-probe --project "$PROJECT" --candidate "$CANDIDATE" \
+  --scratch "$QA" --policy "$QA/policy.json" --source "$QA/probe.ts" --dry-run
+pnpm exec xec recovery-probe --project "$PROJECT" --candidate "$CANDIDATE" \
+  --scratch "$QA" --policy "$QA/policy.json" --source "$QA/probe.ts" --review "$REVIEW"
+```
+
+Compare the returned file hashes, image and record sets with the inspected
+inputs before using `review`. The second command pins just those inputs under
+`refs/omnitron/qualifications/post-write-<review>` with the candidate as
+the only parent. It preserves the current branch, index and SDK return
+reference. Repeating the same review reuses its commit. Supply the resulting
+`commit` as `--probe` to `update plan-recovery`. Pinning checks syntax and
+provenance. Only the isolated qualification run can confirm replay behavior.
+
 During the full rehearsal the worker supplies `replay.key` (a fresh UUID)
 and `replay.recordSet` to the candidate in `candidate-write`. It gives the
 return release the same key in `recovery-read`, without telling it which

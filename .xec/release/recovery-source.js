@@ -6,6 +6,7 @@ import { getExecutionSignal } from '@xec-sh/core';
 import { releaseCommand } from '@xec-sh/ops/release';
 
 const sha = data => createHash('sha256').update(data).digest('hex');
+const blob = data => createHash('sha1').update('blob ' + data.length + '\0').update(data).digest('hex');
 
 // Bind the preview to every projected byte, including archive removals. Nothing
 // supplied on the command line can specify a replacement file or destination ref.
@@ -30,10 +31,45 @@ export async function snapshotRecoverySource(root, directory, result, changes, c
     'Return source requires a distinct reviewed SDK');
   const ref = 'refs/omnitron/recovery/' + base;
   const message = 'Prepare SDK return source ' + recovery.snapshotDigest;
+  return commitSnapshot(root, directory, base, changes.map(([file, next, prior]) => [file, next, prior && blob(prior)]),
+    { ref, message, name: 'Omnitron SDK snapshot' }, clean);
+}
+
+// Keep the paths, ref namespace and parent fixed by the operation. A probe has
+// no authority to add SDK inputs, replace a branch or choose its own Git ref.
+export async function snapshotProbeSource(root, directory, base, policy, source, review, clean) {
+  assertRecoveryCheckout();
+  assert.match(base, /^[0-9a-f]{40}$/);
+  const policySha256 = sha(policy), sourceSha256 = sha(source);
+  const digest = sha(JSON.stringify({ operation: 'recovery-probe', protocol: 3, candidate: base, policySha256, sourceSha256 }));
+  const ref = 'refs/omnitron/qualifications/post-write-' + digest;
+  const plan = { candidate: base, review: digest, ref, policySha256, sourceSha256 };
+  if (review !== undefined) assert.equal(review, digest, 'Probe inputs differ from the review');
+  const files = new Map([['.omnitron/recovery-qualification.json', policy], ['.xec/rehearse-post-write.ts', source]]);
+  const prior = new Map();
+  const listing = await releaseCommand(root, 'git', ['--no-replace-objects', '--literal-pathspecs',
+    'ls-tree', '-z', '--full-tree', base, '--', ...files.keys()], { signal: getExecutionSignal(), timeoutMs: 30000 });
+  for (const line of listing.split('\0').filter(Boolean)) {
+    const row = /^100644 blob ([0-9a-f]{40})\t(.+)$/.exec(line);
+    assert.ok(row && files.has(row[2]), 'Expected regular candidate probe inputs');
+    prior.set(row[2], row[1]);
+  }
+  const changes = [...files].filter(([file, next]) => prior.get(file) !== blob(next))
+    .map(([file, next]) => [file, next, prior.get(file)]);
+  assert.ok(changes.length, 'The candidate already contains this probe');
+  await clean();
+  if (review === undefined) return { ...plan, state: 'reviewed' };
+  const snapshot = await commitSnapshot(root, directory, base, changes,
+    { ref, message: 'Pin post-write qualification ' + digest, name: 'Omnitron QA snapshot' }, clean);
+  return { ...plan, ...snapshot, state: 'pinned' };
+}
+
+// Only the two reviewed operations above can supply a tree projection.
+async function commitSnapshot(root, directory, base, changes, { ref, message, name }, clean) {
   const temp = await fs.mkdtemp(path.join(directory, 'return-source-'));
   try {
     const index = path.join(temp, 'index');
-    const name = 'Omnitron SDK snapshot', email = 'snapshot@omnitron.invalid';
+    const email = 'snapshot@omnitron.invalid';
     const run = (...args) => releaseCommand(root, 'git', ['--no-replace-objects', '--literal-pathspecs',
       '-c', 'core.splitIndex=false', '-c', 'core.fsmonitor=false', ...args], {
       signal: getExecutionSignal(), timeoutMs: 30000,
@@ -42,11 +78,10 @@ export async function snapshotRecoverySource(root, directory, result, changes, c
     });
     assert.equal(await run('rev-parse', '--path-format=absolute', '--git-path', 'index'), index);
     await run('read-tree', base);
-    const blob = data => createHash('sha1').update('blob ' + data.length + '\0').update(data).digest('hex');
     const expected = new Map();
     for (const [file, next, prior] of changes) {
       assert.ok(!expected.has(file) && !/[\r\n\t]/.test(file), 'Ambiguous return path');
-      const before = prior ? '100644 ' + blob(prior) + ' 0\t' + file + '\0' : '';
+      const before = prior ? '100644 ' + prior + ' 0\t' + file + '\0' : '';
       assert.equal(await run('ls-files', '-s', '-z', '--', file), before, 'Unexpected source path: ' + file);
       if (!next) {
         await run('update-index', '--force-remove', '--', file);
@@ -78,7 +113,7 @@ export async function snapshotRecoverySource(root, directory, result, changes, c
     const commit = existing ? existing.split(' ')[0] : await run('commit-tree', tree, '-p', base, '-m', message);
     assert.match(commit, /^[a-f0-9]{40}$/);
     assert.equal(await run('show', '-s', '--format=%T %P %B', commit), [tree, base, message].join(' '),
-      'A different return source is already pinned');
+      ref.startsWith('refs/omnitron/recovery/') ? 'A different return source is already pinned' : 'A different QA probe is already pinned');
     await clean();
     if (!existing) await run('update-ref', '--no-deref', ref, commit, '0'.repeat(40));
     assert.equal(await readRef(), commit + ' ' + ref, 'Unexpected return reference');

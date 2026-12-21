@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { prepareOperator, describePlan, savePlanDescriptor } from './operator.js';
+import { command } from '../commands/host-operator.js';
+import { command as hostCommand } from '../commands/host-update.js';
+import builds from './system-transition-builds.json' with { type: 'json' };
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const encode = value => JSON.stringify(value, null, 2) + '\n';
+const operator = 'a'.repeat(40), intent = randomUUID(), operatorDigest = 'd'.repeat(64);
+
+async function setup(t) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'operator-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const output = path.join(root, 'inputs');
+  const workflow = { id: 13, run_attempt: 2, event: 'workflow_dispatch', conclusion: 'success',
+    status: 'completed', head_sha: operator, head_branch: 'main', path: '.github/workflows/qualify-system-transition.yml',
+    display_title: 'System transition · ' + operator + ' · ' + intent };
+  const job = { run_id: 13, run_attempt: 2, status: 'completed', name: 'systemd', head_sha: operator, conclusion: 'success',
+    steps: ['Exercise the installed operator and return to the mixed service pair', 'Recheck native trees and the transition result']
+      .map(name => ({ name, conclusion: 'success' })) };
+  const artifact = { id: 31, name: 'system-transition-' + intent + '-2', workflow_run: { head_sha: operator, id: 13 },
+    size_in_bytes: 2056, digest: 'sha256:' + 'a'.repeat(64), expired: false };
+  const proof = { schema: 2, run: '13', attempt: '2', workflow: operator, operator, operatorDigest, intent,
+    resultSha256: 'e'.repeat(64), applied: true, restored: true, builds: structuredClone(builds), finalRevision: 6,
+    mixed: { stacks: 2, applications: 2, hostReview: '1'.repeat(64), review: '2'.repeat(64), revisions: [2, 3, 4] },
+    retained: { stacks: 3, applications: 3, hostReview: '3'.repeat(64), review: '4'.repeat(64), revisions: [5, 5, 5] } };
+  const archive = Buffer.from('an inert native archive fixture');
+  const native = { schema: 1, commit: operator, previous: builds[2].commit, node: builds[2].node, platform: 'linux', arch: 'x64',
+    runtime: operatorDigest, runId: 11, attempt: 1, bytes: archive.length, archive: sha(archive) };
+  const state = { workflow, job, artifact, proof, native, root, output, downloaded: 0, changed: false };
+  const run = async (cwd, command, args) => {
+    assert.equal(cwd, root);
+    assert.equal(command, 'gh');
+    if (args[0] === 'run') {
+      assert.deepEqual(args.slice(0, 3), ['run', 'download', '13']);
+      assert.equal(args.at(-1), output);
+      assert.equal(args.at(-3), artifact.name);
+      await fs.writeFile(path.join(output, 'system-transition-proof.json'), encode(proof));
+      if (state.changed) artifact.id++;
+      return '';
+    }
+    assert.equal(args[0], 'api');
+    if (args[1].endsWith('/runs/13')) return JSON.stringify(workflow);
+    if (args[1].endsWith('/attempts/2/jobs?per_page=100')) return JSON.stringify({ total_count: 1, jobs: [job] });
+    assert.ok(args[1].endsWith('/runs/13/artifacts?per_page=100'));
+    return JSON.stringify({ total_count: 1, artifacts: [artifact] });
+  };
+  const provider = {
+    async ci(ctx) { assert.equal(ctx.observeOnly, true); assert.equal(ctx.commit, operator); },
+    async native(ctx, saved) {
+      assert.equal(ctx.observeOnly, true);
+      assert.equal(ctx.previous, builds[2].commit);
+      assert.deepEqual(saved, { runId: 11, workflowCommit: operator });
+      return { id: 11, attempt: 1, commit: operator, workflowCommit: operator };
+    },
+    async downloadNative(ctx, evidence, dir) {
+      state.downloaded++;
+      assert.equal(evidence.id, 11);
+      assert.equal(ctx.commit, operator);
+      await fs.writeFile(path.join(dir, 'NATIVE.json'), JSON.stringify(native));
+      await fs.writeFile(path.join(dir, 'runtime.tgz'), archive);
+    },
+  };
+  state.prepare = () => prepareOperator(operator, { nativeRun: '11', proofRun: '13', output }, { root, run, provider });
+  state.options = { root, run, provider };
+  return state;
+}
+
+test('the controller can collect the archive before any host request and refuses an unbound plan', async t => {
+  const f = await setup(t);
+  const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+  const cli = new Command().exitOverride();
+  let report;
+  const options = { ...f.options, progress: line => { report = JSON.parse(line); } };
+  command(cli, options);
+  hostCommand(cli, options);
+  const invoke = (...args) => cli.parseAsync(args, { from: 'user' });
+  await invoke('host-operator', operator, '--native-run', '11', '--proof-run', '13', '--output', f.output);
+  assert.equal(f.downloaded, 1);
+  assert.equal(report.sha256, sha(JSON.stringify(report.descriptor)));
+  assert.equal(report.descriptor.kind, 'system-transition-operator');
+  assert.equal(report.descriptor.activationAuthorized, false);
+  assert.equal(report.descriptor.operatorDigest, operatorDigest);
+  await assert.rejects(invoke('host-update', '1.2.3', '--node', 'test', '--scope', 'system',
+    '--baseline', 'NATIVE.json', '--runtime', 'runtime', '--rollout', randomUUID(),
+    '--operator-directory', f.output, '--operator-review', report.sha256), /completed chain with --check/);
+});
+
+test('unrelated CI, a changed attempt or an incomplete recovery cannot stage an operator', async t => {
+  for (const change of [
+    f => { f.workflow.head_sha = builds[2].commit; }, f => { f.artifact.expired = true; },
+    f => { f.job.run_attempt++; }, f => { f.job.steps.pop(); }, f => { f.proof.attempt = '1'; },
+    f => { f.proof.restored = false; }, f => { f.proof.retained.revisions[1]++; },
+    f => { f.proof.builds[1].archive = 'b'.repeat(64); }, f => { f.proof.operator = builds[1].commit; },
+  ]) {
+    const f = await setup(t);
+    change(f);
+    await assert.rejects(f.prepare(), /workflow|successful|artifact|verified system transition/);
+    assert.equal(f.downloaded, 0);
+    assert.deepEqual(await fs.readdir(f.root), []);
+  }
+});
+
+test('operator digest, bytes, handoff attempt and rehearsal must all belong together', async t => {
+  for (const change of [
+    f => { f.native.archive = 'f'.repeat(64); }, f => { f.native.runtime = builds[2].runtime; },
+    f => { f.native.bytes++; }, f => { f.native.previous = builds[0].commit; },
+    f => { f.native.attempt++; }, f => { f.changed = true; },
+  ]) {
+    const f = await setup(t);
+    change(f);
+    await assert.rejects(f.prepare(), /differ|changed/);
+    assert.equal(f.downloaded, 1);
+    assert.deepEqual(await fs.readdir(f.root), []);
+  }
+});
+
+test('operator and later saved plan have distinct byte digests, neither can activate or replace a receipt', async t => {
+  const f = await setup(t);
+  const result = await f.prepare();
+  const read = file => fs.readFile(path.join(f.output, file));
+  assert.equal(result.sha256, sha(await read('operator.json')));
+  assert.equal(result.descriptor.activationAuthorized, false);
+  assert.equal(result.descriptor.proofSha256, sha(await read('system-transition-proof.json')));
+  assert.equal(result.descriptor.nativeSha256, sha(await read('NATIVE.json')));
+  await assert.rejects(f.prepare(), { code: 'EEXIST' });
+  const rollout = randomUUID();
+  const plan = { schema: 4, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: 'system',
+    ownerBaseline: builds[0], baseline: builds[1], candidate: builds[2], rollout, pair: { handoff: { id: rollout } } };
+  const file = path.join(f.root, 'plan.json');
+  await fs.writeFile(file, encode(plan));
+  const report = { mode: 'rechecked', plan, digest: sha(JSON.stringify(plan)) };
+  const review = (override, hash = result.sha256) => describePlan(file, { ...report, ...override }, f.output, hash);
+  const delivery = await review();
+  assert.deepEqual(delivery.descriptor, { schema: 1, kind: 'system-transition-plan', activationAuthorized: false,
+    operator, operatorDigest, planSha256: sha(encode(plan)), hostReview: report.digest });
+  assert.notEqual(report.digest, delivery.descriptor.planSha256);
+  const dest = path.join(f.root, 'plan-review.json');
+  await savePlanDescriptor(dest, delivery);
+  await savePlanDescriptor(dest, delivery);
+  assert.equal(sha(await fs.readFile(dest)), delivery.sha256);
+  await fs.writeFile(dest, '{}');
+  await assert.rejects(savePlanDescriptor(dest, delivery), /Conflicting/);
+  await assert.rejects(review({ mode: 'saved' }), /fresh checked/);
+  await assert.rejects(review({}, '0'.repeat(64)), /descriptor digest/);
+  await fs.writeFile(file, JSON.stringify(plan));
+  await assert.rejects(review(), /Saved plan/);
+  for (const patch of [{ schema: 3 }, { activationAuthorized: true }, { baseline: builds[0] }, { pair: {} }]) {
+    const updated = { ...plan, ...patch };
+    await fs.writeFile(file, encode(updated));
+    await assert.rejects(review({ plan: updated, digest: sha(JSON.stringify(updated)) }), /Saved plan/);
+  }
+  await fs.writeFile(file, encode(plan));
+  await fs.appendFile(path.join(f.output, 'runtime.tgz'), '!');
+  await assert.rejects(review(), /differ/);
+});

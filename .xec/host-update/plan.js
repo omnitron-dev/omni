@@ -16,6 +16,7 @@ import { publishedPlatform } from '../release/published.js';
 import { component, digest, inventory, uuid, verifyStage } from './inventory.js';
 import { compareStackReviews } from './stack-reviews.js';
 import { observedDispatch } from './observed-dispatch.js';
+import { describePlan, savePlanDescriptor } from './operator.js';
 import { compareProjectReviews } from './project-reviews.js';
 
 const positive = number => Number.isSafeInteger(number) && number > 0;
@@ -106,6 +107,10 @@ export async function hostPlan(version, values, options = {}) {
   const { ownerBaseline: ownerFile, backendRollout, handoffIntent } = values;
   const chained = ownerFile !== undefined || backendRollout !== undefined;
   const completedChain = chained && afterBackend;
+  const operator = values.operatorDirectory !== undefined || values.operatorReview !== undefined;
+  if (operator && (!completedChain || !digest(check) || !digest(values.operatorReview) ||
+      typeof values.operatorDirectory !== 'string' || !path.isAbsolute(values.operatorDirectory)))
+    throw Error('Supply an operator directory and digest only for a completed chain with --check');
   if (chained && (scope !== 'system' || !uuid(backendRollout) || backendRollout === rollout ||
       typeof ownerFile !== 'string' || path.basename(ownerFile) !== 'NATIVE.json'))
     throw Error('Use --owner-baseline and a distinct --backend-rollout together for a staged system update or completed handoff');
@@ -241,7 +246,15 @@ export async function hostPlan(version, values, options = {}) {
   if (check && (hash !== check || !isDeepStrictEqual(plan, saved))) throw Error('Host plan changed. Review a new dry run.');
   signal?.throwIfAborted();
   if (values.save) await saveEvidence(receipt(hash), plan);
-  return { digest: hash, mode: check ? 'rechecked' : values.save ? 'saved' : 'dry-run', plan, unlisted, absent,
+  const mode = check ? 'rechecked' : values.save ? 'saved' : 'dry-run';
+  let delivery;
+  if (operator) {
+    delivery = await describePlan(receipt(hash), { digest: hash, mode, plan }, values.operatorDirectory, values.operatorReview);
+    if (!isDeepStrictEqual(await observe(), observed)) throw Error('Receiver changed while verifying operator inputs');
+    signal?.throwIfAborted();
+    await savePlanDescriptor(path.join(root, '.release-artifacts', 'host-update', delivery.sha256 + '.plan.json'), delivery);
+  }
+  return { digest: hash, mode, plan, unlisted, absent, ...(delivery && { delivery }),
     unreported: host.apps.filter(app => app.origin.state === 'unreported').map(app => app.name),
     remaining: [...(pair ? ['Confirm the current and prior native selections, revision and sealed runtime of each process',
       'Rehearse restoring the original owner and guardian with the updated backend'] : []),

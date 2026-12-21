@@ -189,3 +189,32 @@ for the actual manager. Dedicated system services additionally require
 [native system-pair review](../../apps/omnitron/HOST-UPGRADES.md#cold-maintenance-of-a-registered-dedicated-system-pair)
 including an inverse transition. Keep the existing services running if any
 stack cannot be recovered under the new owner.
+
+## Prepare the independent operator on the controller
+
+Use the same operator commit for the successful native handoff from C and the
+isolated system service transition. Choose a new absolute output directory on
+the development volume. The command reads completed GitHub runs and downloads
+the two original artifacts. It never executes their contents or contacts a host.
+
+```sh
+pnpm exec xec host-operator "$OPERATOR_COMMIT" --native-run "$NATIVE_RUN" \
+  --proof-run "$TRANSITION_RUN" --output "$OPERATOR_DIRECTORY"
+```
+
+The result binds `runtime.tgz`, `NATIVE.json` and `system-transition-proof.json`
+to `operator.json`. Review its SHA-256 independently. The sealed runtime digest
+must match the operator that performed both transitions and both returns.
+The archive can be reviewed before a backend handoff.
+
+After both successful Fleet handoffs, repeat the schema 4 `host-update --check`
+with the original arguments and add `--operator-directory "$OPERATOR_DIRECTORY"`
+and `--operator-review "$OPERATOR_SHA256"`. This rechecks the live inventory
+and writes `.release-artifacts/host-update/<delivery.sha256>.plan.json`.
+Keep the original `<hostReview>.json` unchanged. The descriptor records both
+the digest of its exact bytes and the review digest of the compact plan JSON.
+Each descriptor uses SHA-256 of its compact JSON in field order.
+
+Both outputs have `activationAuthorized: false`. Delivery must independently
+bind the approved endpoint, registration and account. The installer must verify
+the archive and sealed tree again on the destination before native preparation.

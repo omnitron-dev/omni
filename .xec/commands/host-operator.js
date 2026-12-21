@@ -1,0 +1,14 @@
+import { prepareOperator } from '../host-update/operator.js';
+
+export function command(program, options = {}) {
+  program.command('host-operator <commit>')
+    .description('Prepare the verified Linux administrator archive and isolated transition evidence locally')
+    .allowExcessArguments(false)
+    .requiredOption('--native-run <id>', 'Successful native handoff for the operator commit')
+    .requiredOption('--proof-run <id>', 'Successful system transition at the same commit')
+    .requiredOption('--output <directory>', 'New private absolute directory on the controller')
+    .action(async (commit, values) => {
+      const result = await prepareOperator(commit, values, options);
+      (options.progress ?? console.log)(JSON.stringify(result, null, 2));
+    });
+}

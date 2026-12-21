@@ -18,6 +18,8 @@ export function command(program, options = {}) {
     .option('--project-acceptance <file>', 'Original project acceptance, in observation order', (file, list) => [...list, file], [])
     .option('--project-archive <file>', 'Accepted archive with release.json, in observation order', (file, list) => [...list, file], [])
     .option('--managed-registry', 'Use the controller reader for private publication verification')
+    .option('--operator-directory <directory>', 'Private directory returned by host-operator, only with --check and --after-backend')
+    .option('--operator-review <digest>', 'SHA-256 of the independently reviewed operator.json')
     .option('--stack <project/stack>', 'Expected receiver stack, repeat for every running stack', (value, list) => [...list, value], [])
     .addOption(program.createOption('--dry-run', 'Inspect the scope and print JSON without saving (default)').conflicts(['save', 'check']))
     .addOption(program.createOption('--save', 'Save the exact local assessment under .release-artifacts/host-update').conflicts('check'))

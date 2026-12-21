@@ -1,0 +1,183 @@
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { getExecutionSignal } from '@xec-sh/core';
+import { releaseCommand } from '@xec-sh/ops/release';
+import policy from '../release-policy.mjs';
+import { githubQualification } from '../github-qualification.mjs';
+import { digest, uuid } from './inventory.js';
+import { checkRoundTrip, reviewInputs } from './system-transition.js';
+import builds from './system-transition-builds.json' with { type: 'json' };
+
+const proofName = 'system-transition-proof.json';
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+const revision = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const natural = n => Number.isSafeInteger(n) && n > 0;
+const matches = (s, n) => natural(n) && s === String(n);
+
+async function readFile(file, archive = false, signal) {
+  if (!path.isAbsolute(file) || await fs.realpath(file) !== file) throw Error('Expected a physical input path');
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await handle.stat();
+    if (!before.isFile() || before.nlink !== 1 || before.size <= 0 || before.size > (archive ? 2 * 1024 ** 3 : 1024 ** 2))
+      throw Error('Invalid transition input file');
+    if (!archive) return await handle.readFile({ signal });
+    const h = createHash('sha256');
+    let bytes = 0;
+    for await (const chunk of handle.createReadStream({ signal, autoClose: false })) {
+      h.update(chunk);
+      bytes += chunk.length;
+    }
+    if (bytes !== before.size || (await handle.stat()).ctimeMs !== before.ctimeMs) throw Error('Operator archive changed');
+    return { bytes, archive: h.digest('hex') };
+  } finally { await handle.close(); }
+}
+
+function transitionProof(bytes, operator, runId, attempt, intent) {
+  const proof = JSON.parse(bytes.toString('utf8'));
+  if (!revision(operator) || !uuid(intent) || proof.operator !== operator || proof.workflow !== operator ||
+      !matches(proof.run, runId) || !matches(proof.attempt, attempt) || proof.intent !== intent ||
+      !isDeepStrictEqual(proof.builds, builds) || !digest(proof.resultSha256) || !bytes.equals(encode(proof)))
+    throw Error('Transition proof differs from the reviewed workflow, attempt or builds');
+  reviewInputs(builds, operator, builds[2].node.slice(1));
+  checkRoundTrip({ ...proof, operator: proof.operatorDigest, owner: builds[0].runtime,
+    backend: builds[1].runtime, target: builds[2].runtime }, builds, proof.operatorDigest);
+  if (builds.some(pin => pin.runtime === proof.operatorDigest)) throw Error('Expected an independent operator');
+  return proof;
+}
+
+// This directory contains the two *original* native files and the proof obtained from
+// the separate systemd rehearsal. No downloaded executable is invoked on the controller.
+async function inspectOperator(directory, expected, signal) {
+  const bytes = await readFile(path.join(directory, proofName), false, signal);
+  const proof = transitionProof(bytes, expected.operator, expected.runId, expected.attempt, expected.intent);
+  const native = await readFile(path.join(directory, 'NATIVE.json'), false, signal);
+  const receipt = JSON.parse(native.toString('utf8'));
+  const target = builds[2];
+  const archive = await readFile(path.join(directory, 'runtime.tgz'), true, signal);
+  if (!natural(expected.nativeRun) || !natural(expected.nativeAttempt) || !isDeepStrictEqual(receipt, {
+    schema: 1, commit: proof.operator, previous: target.commit, platform: target.platform, arch: target.arch,
+    node: target.node, runtime: proof.operatorDigest, runId: expected.nativeRun, attempt: expected.nativeAttempt, ...archive,
+  })) throw Error('The sealed native archive and the rehearsed operator differ');
+  return { schema: 1, kind: 'system-transition-operator', activationAuthorized: false, operator: proof.operator,
+    operatorDigest: proof.operatorDigest, nativeSha256: hash(native), archiveSha256: archive.archive, bytes: archive.bytes,
+    proofSha256: hash(bytes) };
+}
+
+// Resolve only completed historical runs. There is no workflow dispatch, host
+// connection, operator installation or service request in this command.
+export async function prepareOperator(operator, values, options = {}) {
+  const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand;
+  const signal = getExecutionSignal(), target = builds[2];
+  const nativeRun = Number(values.nativeRun), runId = Number(values.proofRun);
+  const output = values.output;
+  if (!revision(operator) || !matches(values.nativeRun, nativeRun) || !matches(values.proofRun, runId) ||
+      nativeRun === runId || !path.isAbsolute(output) || path.resolve(output) !== output ||
+      (await fs.realpath(path.dirname(output))) !== path.dirname(output))
+    throw Error('Use an exact operator commit, two run IDs and a new physical directory');
+  const provider = options.provider ?? githubQualification({ root, policy, run });
+  const context = { name: 'Native handoff', commit: operator, previous: target.commit, node: target.node.slice(1),
+    observeOnly: true, signal };
+  const api = async endpoint => JSON.parse(await run(root, 'gh',
+    ['api', 'repos/' + policy.repository + '/actions/runs/' + runId + endpoint], { signal, timeoutMs: 60_000 }));
+  const status = await api('');
+  const attempt = status.run_attempt;
+  const title = 'System transition · ' + operator + ' · ';
+  const intent = status.display_title?.slice(title.length);
+  if (!natural(attempt) || !uuid(intent) || status.display_title !== title + intent || status.id !== runId ||
+      status.head_sha !== operator || status.head_branch !== policy.branch || status.event !== 'workflow_dispatch' ||
+      status.path !== '.github/workflows/qualify-system-transition.yml' ||
+      status.status !== 'completed' || status.conclusion !== 'success')
+    throw Error('Expected a successful isolated system transition at the exact operator revision');
+  const jobs = await api('/attempts/' + attempt + '/jobs?per_page=100');
+  const job = jobs.jobs?.[0];
+  if (jobs.total_count !== 1 || jobs.jobs?.length !== 1 || job?.name !== 'systemd' || job.run_id !== runId ||
+      job.run_attempt !== attempt || job.head_sha !== operator || job.status !== 'completed' || job.conclusion !== 'success' ||
+      !['Exercise the installed operator and return to the mixed service pair', 'Recheck native trees and the transition result']
+        .every(name => job.steps?.filter(step => step.name === name && step.conclusion === 'success').length === 1))
+    throw Error('Missing successful systemd rehearsal and independent verification');
+  await provider.ci({ ...context, name: 'Source CI' });
+  const evidence = await provider.native(context, { runId: nativeRun, workflowCommit: operator });
+  if (evidence.id !== nativeRun || !natural(evidence.attempt) || evidence.commit !== operator || evidence.workflowCommit !== operator)
+    throw Error('Native handoff differs from the requested operator');
+  const name = 'system-transition-' + intent + '-' + attempt;
+  const artifact = async () => {
+    const list = await api('/artifacts?per_page=100');
+    const rows = list.artifacts?.filter(row => row.name === name);
+    const row = rows?.[0];
+    if (list.total_count !== list.artifacts?.length || rows?.length !== 1 || !natural(row.id) || row.expired !== false ||
+        row.workflow_run?.head_sha !== operator || row.workflow_run.id !== runId ||
+        !natural(row.size_in_bytes) || row.size_in_bytes > 1024 ** 2 || !/^sha256:[a-f0-9]{64}$/.test(row.digest))
+      throw Error('Missing or ambiguous transition proof artifact');
+    return { id: row.id, digest: row.digest };
+  };
+  const reviewed = await artifact();
+  const expected = { operator, runId, attempt, intent, nativeRun, nativeAttempt: evidence.attempt };
+  await fs.mkdir(output, { mode: 0o700 });
+  try {
+    await run(root, 'gh', ['run', 'download', String(runId), '--repo', policy.repository, '--name', name, '--dir', output],
+      { timeoutMs: 60_000, signal });
+    const proof = await readFile(path.join(output, proofName));
+    transitionProof(proof, operator, runId, attempt, intent);
+    if (!isDeepStrictEqual(await fs.readdir(output), [proofName])) throw Error('Unexpected transition proof files');
+    await provider.downloadNative(context, evidence, output);
+    if (!isDeepStrictEqual((await fs.readdir(output)).sort(), ['NATIVE.json', 'runtime.tgz', proofName]) ||
+        !(await readFile(path.join(output, proofName))).equals(proof)) throw Error('Operator file inventory changed');
+    const descriptor = await inspectOperator(output, expected, signal);
+    const latest = await provider.native(context, { runId: nativeRun, workflowCommit: operator });
+    if (latest.id !== nativeRun || latest.commit !== operator || latest.workflowCommit !== operator ||
+        latest.attempt !== evidence.attempt) throw Error('Native qualification changed during preparation');
+    const current = await api('');
+    if (['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'display_title', 'path', 'event', 'head_branch']
+      .some(key => current[key] !== status[key]) || !isDeepStrictEqual(reviewed, await artifact()))
+      throw Error('Transition proof changed during preparation');
+    signal?.throwIfAborted();
+    const bytes = JSON.stringify(descriptor);
+    await fs.writeFile(path.join(output, 'operator.json'), bytes, { mode: 0o600, flag: 'wx' });
+    return { directory: output, sha256: hash(bytes), descriptor, rehearsal: { runId, attempt, ...reviewed } };
+  } catch (error) {
+    await fs.rm(output, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+// The caller has just repeated the complete --check against both live Fleet
+// receipts. The byte hash covers the existing saved file, not a re-encoding.
+export async function describePlan(file, report, directory, operatorReview) {
+  if (!digest(operatorReview) || !digest(report.digest) || report.mode !== 'rechecked')
+    throw Error('A fresh checked plan and an independent operator review are required');
+  const operatorBytes = await readFile(path.join(directory, 'operator.json'));
+  if (hash(operatorBytes) !== operatorReview) throw Error('Operator descriptor digest differs');
+  const descriptor = JSON.parse(operatorBytes.toString('utf8'));
+  const proof = JSON.parse((await readFile(path.join(directory, proofName))).toString('utf8'));
+  const receipt = JSON.parse((await readFile(path.join(directory, 'NATIVE.json'))).toString('utf8'));
+  const actual = await inspectOperator(directory, { operator: descriptor.operator, runId: Number(proof.run),
+    attempt: Number(proof.attempt), intent: proof.intent, nativeRun: receipt.runId, nativeAttempt: receipt.attempt },
+  getExecutionSignal());
+  if (!operatorBytes.equals(Buffer.from(JSON.stringify(actual)))) throw Error('Retained operator inputs differ from the reviewed descriptor');
+  const bytes = await readFile(file);
+  const plan = JSON.parse(bytes.toString('utf8'));
+  if (!isDeepStrictEqual(plan, report.plan) || !bytes.equals(encode(plan)) || hash(JSON.stringify(plan)) !== report.digest ||
+      plan.schema !== 4 || plan.kind !== 'linux-host-readiness' || plan.activationAuthorized !== false ||
+      plan.requestedScope !== 'system' || !plan.pair?.handoff || plan.pair.handoff.id !== plan.rollout ||
+      !isDeepStrictEqual([plan.ownerBaseline, plan.baseline, plan.candidate], builds))
+    throw Error('Saved plan differs from the rechecked schema 4 transition or the rehearsed builds');
+  const result = { schema: 1, kind: 'system-transition-plan', activationAuthorized: false, operator: actual.operator,
+    operatorDigest: actual.operatorDigest, planSha256: hash(bytes), hostReview: report.digest };
+  return { descriptor: result, sha256: hash(JSON.stringify(result)) };
+}
+
+export async function savePlanDescriptor(file, delivery) {
+  const bytes = Buffer.from(JSON.stringify(delivery.descriptor));
+  if (hash(bytes) !== delivery.sha256) throw Error('Plan descriptor digest differs');
+  try {
+    await fs.writeFile(file, bytes, { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    if (!(await readFile(file)).equals(bytes)) throw Error('Conflicting retained plan descriptor');
+  }
+}

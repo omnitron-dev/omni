@@ -289,6 +289,7 @@ export class HealthService implements IHealthService {
    */
   private async runWithTimeout(indicator: IHealthIndicator): Promise<HealthIndicatorResult> {
     return new Promise((resolve) => {
+      const controller = new AbortController();
       let settled = false;
       const finish = (result: HealthIndicatorResult) => {
         if (settled) return;
@@ -302,10 +303,12 @@ export class HealthService implements IHealthService {
           message: `Health check timed out after ${this.options.timeout}ms`,
           timestamp: new Date(),
         });
+        // Keep the timeout result even when cancellation rejects the read.
+        controller.abort();
       }, this.options.timeout);
 
       indicator
-        .check()
+        .check(controller.signal)
         .then((result) => finish(result))
         .catch((error) => {
           finish({

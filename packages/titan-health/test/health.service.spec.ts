@@ -209,6 +209,34 @@ describe('HealthService', () => {
       expect(result.indicators['slow']?.message).toContain('timed out');
     });
 
+    it('cancels a timed-out composite read and gives the next check a fresh signal', async () => {
+      const service = new HealthService({ timeout: 30, enableCaching: false });
+      const signals: Array<AbortSignal | undefined> = [];
+      const cancelled = vi.fn();
+      service.registerIndicator(new CompositeHealthIndicator('group', [{
+        name: 'reader',
+        async check(signal?: AbortSignal): Promise<HealthIndicatorResult> {
+          signals.push(signal);
+          if (signals.length === 1) {
+            return new Promise((_, reject) => {
+              signal?.addEventListener('abort', () => {
+                cancelled();
+                reject(signal.reason);
+              }, { once: true });
+            });
+          }
+          return { status: 'healthy', timestamp: new Date() };
+        },
+      }]));
+
+      const first = await service.check();
+      expect(first.indicators['group']).toMatchObject({ status: 'unhealthy', message: 'Health check timed out after 30ms' });
+      expect(cancelled).toHaveBeenCalledOnce();
+      expect(signals[0]?.aborted).toBe(true);
+      expect((await service.checkOne('group')).status).toBe('healthy');
+      expect(signals[1]?.aborted).toBe(false);
+    });
+
     it('should run indicators in parallel', async () => {
       const indicator1 = new MockHealthIndicator('test1').setDelay(50);
       const indicator2 = new MockHealthIndicator('test2').setDelay(50);

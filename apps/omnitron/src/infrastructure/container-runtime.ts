@@ -324,7 +324,8 @@ export async function isDockerAvailable(): Promise<boolean> {
 }
 
 /** Read ownership without locking each container for a full native inspection. */
-async function managedContainerInventory(expected?: ReadonlySet<string>, scope?: { project: string; stack: string }): Promise<Array<{ id: string; name: string }>> {
+async function managedContainerInventory(expected?: ReadonlySet<string>, scope?: { project: string; stack: string },
+  signal?: AbortSignal): Promise<Array<{ id: string; name: string }>> {
   const format = '{"id":{{json .ID}},"name":{{json .Names}},"managed":{{json (.Label "omnitron.managed")}},"project":{{json (.Label "omnitron.project")}},"stack":{{json (.Label "omnitron.stack")}}}';
   const args = ['ps', '-a', '--no-trunc', '--format', format];
   // An expected name can be occupied by an unmanaged container. Include it in the ownership check.
@@ -332,7 +333,8 @@ async function managedContainerInventory(expected?: ReadonlySet<string>, scope?:
     args.push('--filter', 'label=omnitron.managed=true');
     if (scope) args.push('--filter', 'label=omnitron.project=' + scope.project, '--filter', 'label=omnitron.stack=' + scope.stack);
   }
-  const { stdout } = await executeDocker(args, { maxBuffer: 32 * 1024 * 1024 });
+  const { stdout } = await executeDocker(args, { maxBuffer: 32 * 1024 * 1024, ...(signal && { signal }) });
+  signal?.throwIfAborted();
   const entries: Array<{ id: string; name: string }> = [];
   for (const line of stdout.trim().split('\n').filter(Boolean)) {
     const entry = JSON.parse(line);
@@ -357,11 +359,12 @@ async function managedContainerInventory(expected?: ReadonlySet<string>, scope?:
  * different states. `orThrow` keeps them apart.
  */
 export async function listManagedContainers(options: { orThrow?: boolean; checkNames?: ReadonlySet<string>; consoleEvidence?: boolean;
-  scope?: { project: string; stack: string } } = {}): Promise<ContainerState[]> {
+  scope?: { project: string; stack: string }; signal?: AbortSignal } = {}): Promise<ContainerState[]> {
   try {
-    const ownership = await managedContainerInventory(options.checkNames, options.scope);
+    const ownership = await managedContainerInventory(options.checkNames, options.scope, options.signal);
     if (!ownership.length) return [];
-    const inspected = await inspectContainers(ownership.map(container => container.id), options.orThrow);
+    const inspected = await inspectContainers(ownership.map(container => container.id), options.orThrow, options.signal);
+    options.signal?.throwIfAborted();
     if (options.orThrow) {
       const names = new Map(inspected.map(container => [container.Id, container.Name]));
       if (ownership.some(container => names.get(container.id) !== '/' + container.name))
@@ -409,7 +412,7 @@ export async function listManagedContainers(options: { orThrow?: boolean; checkN
 
     return managed;
   } catch (err) {
-    if (options.orThrow) throw err;
+    if (options.orThrow || options.signal?.aborted) throw err;
     return [];
   }
 }
@@ -470,20 +473,22 @@ function publishedPorts(info: {
  * array — which is the behaviour wanted here, since a container can be
  * removed between listing and inspecting.
  */
-async function inspectContainers(names: string[], strict = false): Promise<any[]> {
+async function inspectContainers(names: string[], strict = false, signal?: AbortSignal): Promise<any[]> {
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
   const execFileAsync = promisify(execFile);
 
   try {
+    signal?.throwIfAborted();
     const { stdout } = await execFileAsync('docker', ['inspect', ...names], {
+      ...(signal && { signal }),
       timeout: 15_000,
       maxBuffer: 32 * 1024 * 1024,
     });
     const parsed = JSON.parse(stdout || '[]');
     return Array.isArray(parsed) ? parsed : [];
   } catch (err) {
-    if (strict) throw err;
+    if (strict || signal?.aborted) throw err;
     // A non-zero exit means SOME name was unknown; docker still prints the
     // ones it found, so the output is worth parsing rather than discarding.
     const stdout = (err as { stdout?: string }).stdout;
@@ -1208,13 +1213,14 @@ export async function startContainer(nameOrId: string): Promise<void> {
   await adapter.startContainer(nameOrId);
 }
 
-async function executeDocker(args: string[], { maxBuffer = 1024 * 1024, timeout = 60_000, redactOutput = true, stdin }:
-  { maxBuffer?: number; timeout?: number; redactOutput?: boolean; stdin?: Buffer } = {}) {
+async function executeDocker(args: string[], { maxBuffer = 1024 * 1024, timeout = 60_000, redactOutput = true, stdin, signal }:
+  { maxBuffer?: number; timeout?: number; redactOutput?: boolean; stdin?: Buffer; signal?: AbortSignal } = {}) {
   const { ExecutionEngine } = await import('@xec-sh/core');
+  signal?.throwIfAborted();
   const engine = new ExecutionEngine({ defaultShell: false, enableEvents: false });
   try {
     return await engine.execute({ command: 'docker', args, shell: false, adapter: 'local',
-      timeout, maxBuffer, redactOutput, ...(stdin && { stdin }), throwOnNonZeroExit: true });
+      timeout, maxBuffer, redactOutput, ...(signal && { signal }), ...(stdin && { stdin }), throwOnNonZeroExit: true });
   } finally { await engine.dispose(); }
 }
 

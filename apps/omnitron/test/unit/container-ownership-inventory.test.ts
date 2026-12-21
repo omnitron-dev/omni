@@ -9,6 +9,7 @@ vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(), execFile: native.inspect,
 }));
 import { inspectStackContainers, listManagedContainers } from '../../src/infrastructure/container-runtime.js';
+import { DockerHealthIndicator } from '../../src/monitoring/docker-health.indicator.js';
 
 const scope = { project: 'example', stack: 'dev' };
 const database = { ...scope, id: 'a'.repeat(64), name: 'example-dev-db', managed: 'true' };
@@ -18,6 +19,39 @@ const otherStack = { ...database, id: 'c'.repeat(64), name: 'example-test-db', s
 beforeEach(() => {
   vi.resetAllMocks();
   native.execute.mockResolvedValue({ stdout: [unrelated, otherStack, database].map(row => JSON.stringify(row)).join('\n') });
+});
+
+it('never starts a late native inspection when the health check expires during the listing', async () => {
+  const controller = new AbortController();
+  native.execute.mockImplementationOnce(async () => {
+    controller.abort();
+    return { stdout: JSON.stringify(database) };
+  });
+  native.inspect.mockImplementation((_bin, _args, _options, done) => done(null, { stdout: '[]' }));
+  const result = await new DockerHealthIndicator(() => null).check(controller.signal);
+  expect(result.status).toBe('unhealthy');
+  expect(native.inspect).not.toHaveBeenCalled();
+  expect(native.execute.mock.calls[0]![0].signal).toBe(controller.signal);
+});
+
+it('propagates cancellation to an active inspect and refuses a late empty inventory', async () => {
+  const controller = new AbortController();
+  const indicator = new DockerHealthIndicator(() => null);
+  native.inspect.mockImplementationOnce((_bin, _args, _options, done) => {
+    controller.abort();
+    done(new Error('cancelled'));
+  });
+  expect((await indicator.check(controller.signal)).status).toBe('unhealthy');
+  expect(native.inspect.mock.calls[0]![2].signal).toBe(controller.signal);
+  const next = new AbortController();
+  native.execute.mockImplementationOnce(async () => {
+    next.abort();
+    return { stdout: '' };
+  });
+  expect((await indicator.check(next.signal)).status).toBe('unhealthy');
+  await indicator.check(next.signal);
+  expect(native.execute).toHaveBeenCalledTimes(2);
+  expect(native.inspect).toHaveBeenCalledOnce();
 });
 
 it('reviews a stack from the ownership listing even when an unrelated native inspection would hang', async () => {

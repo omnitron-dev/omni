@@ -32,22 +32,24 @@ export class DockerHealthIndicator extends HealthIndicator {
   constructor(
     private readonly getInfra: () => InfrastructureService | null,
     /** What Docker says this host's omnitron manages; throws when Docker cannot be asked. */
-    private readonly readContainers: () => Promise<Seen[]> = async () => {
+    private readonly readContainers: (signal?: AbortSignal) => Promise<Seen[]> = async signal => {
       const { listManagedContainers } = await import('../infrastructure/container-runtime.js');
-      return listManagedContainers({ orThrow: true, consoleEvidence: true });
+      return listManagedContainers({ orThrow: true, consoleEvidence: true, ...(signal && { signal }) });
     },
     private readonly getContext?: () => InfrastructureHealthContext,
   ) {
     super();
   }
 
-  async check(): Promise<HealthIndicatorResult> {
+  async check(signal?: AbortSignal): Promise<HealthIndicatorResult> {
+    if (signal?.aborted) return this.unhealthy('Docker health check cancelled');
     const infra = this.getInfra();
     if (infra && !this.getContext) return this.judge(Object.values(infra.getState().services), 'reconciler');
 
     let seen: Seen[];
     try {
-      seen = await this.readContainers();
+      seen = await this.readContainers(signal);
+      signal?.throwIfAborted();
     } catch (err) {
       return this.unhealthy(`Docker did not answer: ${(err as Error).message}`);
     }

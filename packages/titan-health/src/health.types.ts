@@ -418,9 +418,10 @@ export interface IHealthIndicator {
   readonly name: string;
 
   /**
-   * Perform the health check
+   * The service aborts the signal when its check times out. Forward it to
+   * cancellable reads so an expired check stops consuming resources.
    */
-  check(): Promise<HealthIndicatorResult>;
+  check(signal?: AbortSignal): Promise<HealthIndicatorResult>;
 }
 
 /**

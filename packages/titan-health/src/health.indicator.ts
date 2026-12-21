@@ -44,7 +44,7 @@ export abstract class HealthIndicator implements IHealthIndicator {
    * Perform the health check
    * Must be implemented by subclasses
    */
-  abstract check(): Promise<HealthIndicatorResult>;
+  abstract check(signal?: AbortSignal): Promise<HealthIndicatorResult>;
 
   /**
    * Create a healthy result
@@ -234,9 +234,9 @@ export class CompositeHealthIndicator extends HealthIndicator {
   /**
    * Check all indicators and aggregate results
    */
-  async check(): Promise<HealthIndicatorResult> {
+  async check(signal?: AbortSignal): Promise<HealthIndicatorResult> {
     const start = Date.now();
-    const results = await Promise.allSettled(this.indicators.map((i) => i.check()));
+    const results = await Promise.allSettled(this.indicators.map((i) => i.check(signal)));
 
     const indicatorResults: Record<string, HealthIndicatorResult> = {};
     const statuses: HealthStatus[] = [];

@@ -22,6 +22,8 @@ export const health = TitanHealthModule.forRoot({ detailRpcRoles: ['operator'] }
 
 Add this dynamic module to the `imports` of an existing Titan application.
 
+Custom indicators can implement `check(signal?: AbortSignal)`. The service aborts the signal on timeout and reports the check as unhealthy. Forward the signal to cancellable reads and check it before starting another operation. Composite indicators share the same signal with their children. Each new check gets a fresh signal.
+
 On `Health@1.0.0`, `live()` and `ready()` allow anonymous probes and return status and timestamp. With `detailRpcRoles`, detailed reports require an admitted matching role. Omitting that option leaves health RPCs public; set `enableRpcService: false` to disable RPC exposure.
 
 The Redis indicator accepts a raw client such as `RedisManager.getClient()`. It requires the exact `PONG` reply. Reported latency covers the application’s round trip, including local scheduling. Optional memory diagnostics use the remaining check timeout.

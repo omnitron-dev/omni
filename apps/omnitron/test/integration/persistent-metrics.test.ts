@@ -478,17 +478,23 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
       SELECT n::text, 1, 'api', 'cpu', 1, '{}', 'api-cpu' FROM generate_series(1, 32002) n`.execute(own.db);
     await storage.write([{ id: 'recent', name: 'cpu', timestamp: Date.now(), value: 1, labels: {} }]);
     await own.db.transaction().execute(async lock => {
+      // Keep VACUUM out of this exact page-count test while allowing DELETE
+      // from other connections. Release only the row lock for the final pass.
+      await sql`LOCK TABLE metrics_samples IN SHARE UPDATE EXCLUSIVE MODE`.execute(lock);
+      await sql`SAVEPOINT hold_expired_row`.execute(lock);
       await sql`SELECT id FROM metrics_samples WHERE id = '1' FOR UPDATE`.execute(lock);
       await service.cleanup();
+      expect(service.getStorageStatus().lastCleanup?.deferred).toBeUndefined();
       expect(service.getStorageStatus()).toMatchObject({ lastCleanup: { removed: 32_000, batches: 32, more: true } });
       expect(await count('metrics_samples')).toBe(3);
       await service.cleanup();
       expect(service.getStorageStatus()).toMatchObject({ lastCleanup: { removed: 1, more: true } });
       expect(await count('metrics_samples')).toBe(2);
+      await sql`ROLLBACK TO SAVEPOINT hold_expired_row`.execute(lock);
+      await service.cleanup();
+      expect(service.getStorageStatus()).toMatchObject({ lastCleanup: { removed: 1, more: false } });
+      expect((await sql`SELECT id FROM metrics_samples`.execute(own.db)).rows).toEqual([{ id: 'recent' }]);
     });
-    await service.cleanup();
-    expect(service.getStorageStatus()).toMatchObject({ lastCleanup: { removed: 1, more: false } });
-    expect((await sql`SELECT id FROM metrics_samples`.execute(own.db)).rows).toEqual([{ id: 'recent' }]);
   });
 
   it('bounds retention lock waits and preserves history when cleanup fails', async () => {

@@ -64,8 +64,8 @@ export async function issueRecovery(policy, snapshot, staged, template, options,
     assert.ok(!graph.steps.some(step => step.name === builder.step), 'Candidate step in return workflow');
     const pin = digest({ schema: 1, policy: prior.pin, candidate, staged, sha256, step: config.step });
     const saved = await checkpoint(file);
-    if (saved) {
-      assert.ok(saved.role === 'return' && saved.commit === commit && saved.pin === pin &&
+    if (saved !== undefined) {
+      assert.ok(saved?.role === 'return' && saved.commit === commit && saved.pin === pin &&
         uuid.test(saved.runId) && saved.runId !== prior.runId &&
         (saved.pipelineId === undefined ? saved.revision === undefined :
           uuid.test(saved.pipelineId) && saved.pipelineId !== prior.pipelineId && /^[a-f0-9]{64}$/.test(saved.revision)),
@@ -74,6 +74,18 @@ export async function issueRecovery(policy, snapshot, staged, template, options,
         saved.issued.buildRun === saved.runId && saved.issued.commit === commit && saved.issued.sdk === sdk &&
         saved.issued.release !== candidate.release && /^[a-f0-9]{64}$/.test(saved.issued.manifestSha256) &&
         saved.issued.manifestSha256 !== candidate.manifestSha256, 'Wrong return receipt');
+    }
+    const intakeFor = ({ runId, pipelineId, revision }) => ({
+      role: 'return', commit, pipelineId, revision, runId, sourceRoot, step: config.step, store: config.store, sdk,
+      sdkReceipt: 'reproduce', issuer: { ...config.issuer, releases: join(config.issuer.mount,
+        'return-' + commit.slice(0, 12) + '-' + runId.replaceAll('-', ''), 'releases') },
+    });
+    // An intake is published only after saving the issued checkpoint. A
+    // partial restore must never be mistaken for permission to start anew.
+    const published = await checkpoint(intake);
+    if (published !== undefined) {
+      assert.ok(saved?.issued, 'Reconcile return intake without an issued checkpoint');
+      assert.deepEqual(published, intakeFor(saved), 'Return intake changed');
     }
     const plan = { role: 'return', commit, base, sdk, tree, bundleSha256, templateSha256: sha256, review: pin,
       candidate: candidate.release, steps: graph.steps.map(step => step.name), intake, runId: saved?.runId };
@@ -90,11 +102,9 @@ export async function issueRecovery(policy, snapshot, staged, template, options,
       const workflow = definition(attempt);
       if (state.pipelineId) await verifyIssuerDefinition(pipelines, state, workflow);
       if (!state.issued) await buildRun(pipelines, workflow, state, save, progress);
-      const { runId, pipelineId, revision } = state;
+      const { runId, pipelineId } = state;
       assert.ok(uuid.test(pipelineId) && pipelineId !== prior.pipelineId);
-      const releases = join(config.issuer.mount, 'return-' + commit.slice(0, 12) + '-' + attempt, 'releases');
-      const input = { role: 'return', commit, pipelineId, revision, runId,
-        sourceRoot, step: config.step, store: config.store, sdk, sdkReceipt: 'reproduce', issuer: { ...config.issuer, releases } };
+      const input = intakeFor(state);
       const previous = await checkpoint(intake);
       if (previous !== undefined) assert.deepEqual(previous, input, 'Return intake changed');
       const issued = await (services.collect ?? collect)(profile, input, pipelines);

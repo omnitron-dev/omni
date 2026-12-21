@@ -172,7 +172,16 @@ async function checkIssue(policy, bytes, staged) {
   assert.equal(intake.pipelineId, pipelineId);
   assert.equal(intake.runId, issued.buildRun);
   assert.equal(intake.role, 'return');
+  const complete = await fs.readFile(journal);
+  await fs.unlink(journal);
+  await assert.rejects(issue(preview), /without an issued checkpoint/);
+  await assert.rejects(issue(apply), /without an issued checkpoint/);
+  await assert.rejects(fs.stat(journal), { code: 'ENOENT' });
+  await fs.writeFile(journal, json(saved), { mode: 0o600 });
+  await assert.rejects(issue(apply), /without an issued checkpoint/);
+  await fs.writeFile(journal, complete);
   await fs.writeFile(plan.intake, json({ ...intake, role: 'candidate' }));
+  await assert.rejects(issue(preview), /Return intake changed/);
   await assert.rejects(issue(apply), /Return intake changed/);
   assert.equal(starts, 1);
   assert.equal(registrations, 1);

@@ -772,6 +772,11 @@ the cutover. A renamed directory can invalidate absolute paths in the registry.
 
 Use an independently trusted receiver with `service system-delivery` on the
 Linux x64 host. The incoming archive cannot establish trust in the receiver.
+For a host without a receiver follow the [first installation procedure](../../.xec/host-update/README.md).
+It uses the original native archive, an independent Linux rehearsal,
+the pinned Xec verifier and a one-time Fleet operation. Stop on an uncertain
+result and inspect the original request. Keep the maintenance runtime
+unselected. Receiver installation alone does not qualify a service change.
 The receiving administrator needs two independent Xec descriptor digests.
 Obtain the first from `xec host-operator`. Obtain the second from a fresh
 `xec host-update --check --after-backend` with the operator directory and

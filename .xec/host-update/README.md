@@ -221,6 +221,22 @@ the archive and sealed tree again on the destination before native preparation.
 
 ## Independent receiver inventory
 
+For the first installation use the original archive and receipts from
+`host-operator` for the **receiver** build. Keep the separate operator
+that was delivered during its rehearsal in a different directory. Download
+`receiver-proof.json` from the matching successful systemd job's
+`receiver-inventory-<intent>-<attempt>` artifact into a private directory.
+Verify the artifact identity, run, attempt and digest before import. Both
+the native handoff and the full delivery rehearsal must identify the same
+original archive. The import validates both receipts before publishing an
+immutable catalog entry. It does not connect to a host.
+
+```sh
+omnitron --json fleet rollout import-receiver-catalog "$RECEIVER_DIR" \
+  --operator-review "$RECEIVER_OPERATOR_REVIEW" --qualification "$PROOF" \
+  --qualification-sha256 "$PROOF_SHA256"
+```
+
 Use the existing controller SDK as the reader. Select a Linux catalog entry
 whose original receipt digest and runtime artifact have already been reviewed.
 The package pin in `linux-fs.json` is for the private Xec release qualified on
@@ -242,11 +258,41 @@ the SHA-256 of that file independently. It binds the reader, catalog, helper,
 target architecture, manifest and tree. The result alone grants no right to
 install or select a receiver.
 
-Before executing any candidate bytes, the administrative transport must
-independently check the helper outside the candidate directory. It must pass
-the raw Xec result of `verify-tree ROOT TREE_SHA256` to `verifyTreeReply`.
-Keep the original inventory for comparison. An incomplete reply leaves the
-tree unconfirmed. Run the native runtime checks separately and verify the tree
-again immediately before installation. To test both packaged helpers locally,
+Bind the local inventory to the enrolled administrative endpoint. This reads
+the registration twice and retains the private binding. Supply a fresh UUIDv4
+for the receiver. Use separate UUIDs for the subsequent operator and plan.
+
+```sh
+pnpm exec xec host-receiver-bind "$NODE_ID" --inbox-id "$RECEIVER_ID" \
+  --operator-directory "$RECEIVER_DIR" --operator-review "$RECEIVER_OPERATOR_REVIEW" \
+  --qualification "$PROOF" --qualification-sha256 "$PROOF_SHA256" \
+  --inventory-directory "$NEW_PRIVATE_DIRECTORY" --receiver-review "$INVENTORY_SHA256" \
+  --receiver-artifact "$RECEIVER_SHA256"
+omnitron --json fleet rollout receiver review "$RECEIVER_ID" --manifest "$MANIFEST"
+```
+
+The last command contacts the registered host under a Fleet lease. It checks
+the Linux architecture, physical administrator directory, free space and
+absence of a prior installation. After reviewing the endpoint and the exact
+receipts, use the returned review digest for one passive installation.
+
+```sh
+omnitron --json fleet rollout receiver install "$RECEIVER_ID" \
+  --manifest "$MANIFEST" --review "$REVIEW"
+omnitron --json fleet rollout receiver inspect "$RECEIVER_ID" \
+  --manifest "$MANIFEST" --review "$REVIEW"
+```
+
+Fleet records the intent before creating the private staging directory.
+After a missing reply use only `inspect` with the same ID and digests.
+Incomplete staging requires reconciliation. Do not allocate a replacement
+ID to get around an uncertain result. The independently pinned Xec helper
+stays outside the candidate. Fleet checks its hash before execution,
+compares the exact LF-terminated tree confirmation and manifest hash,
+and separately checks the native protocol. The final observation must show
+an unselected maintenance installation with no activation. This does not
+approve a backend handoff or a maintenance window.
+
+To test both packaged helpers locally,
 set `XEC_LINUX_FS_ARCHIVE` to the absolute package path when running
 `node --test .xec/host-update/receiver.test.mjs`.

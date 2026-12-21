@@ -15,12 +15,33 @@ const identifier = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-
 // twice, bracketing the local import. The operator approves the site separately.
 export async function prepareDelivery(nodeId, values, options = {}) {
   const { inboxId, receiverArtifact, operatorReview, operatorDirectory, account, instance, state, planReview, hostReview } = values;
-  const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand, signal = getExecutionSignal();
   const planned = planReview !== undefined || hostReview !== undefined;
   if (!identifier(nodeId) || !identifier(inboxId) || inboxId[14] !== '4' || !/[89ab]/.test(inboxId[19]) ||
       !digest(operatorReview) || !digest(receiverArtifact) || !path.isAbsolute(operatorDirectory) ||
       !path.isAbsolute(instance) || !path.isAbsolute(state) || !/^[a-z_][a-z0-9_.-]*\$?$/.test(account) ||
       (planned && !(digest(planReview) && digest(hostReview)))) throw Error('Use exact passive delivery inputs and paired plan digests');
+  const evidence = path.join(options.root ?? process.cwd(), '.release-artifacts', 'host-update');
+  return importBound(nodeId, inboxId, options, before => ({ schema: 1, inboxId, receiverArtifact, operatorReview,
+    ...before, account, instance, state, ...(planned && { planReview }) }), file => [
+    'delivery-import', file, '--operator-directory', operatorDirectory,
+    ...(planned ? ['--plan-descriptor', path.join(evidence, planReview + '.plan.json'),
+      '--host-plan', path.join(evidence, hostReview + '.json')] : [])]);
+}
+
+export async function bindReceiver(nodeId, values, options = {}) {
+  const { inboxId, operatorReview, operatorDirectory, inventoryDirectory, qualification,
+    qualificationSha256, receiverReview, receiverArtifact } = values;
+  if (!identifier(nodeId) || !identifier(inboxId) || inboxId[14] !== '4' || !/[89ab]/.test(inboxId[19]) ||
+      ![operatorReview, receiverArtifact, receiverReview, qualificationSha256].every(digest) ||
+      ![operatorDirectory, inventoryDirectory, qualification].every(value => typeof value === 'string' && path.isAbsolute(value)))
+    throw Error('Use an independent receiver inventory, qualification and original operator inputs');
+  return importBound(nodeId, inboxId, options, before => ({ schema: 1, inboxId, ...before, receiverReview,
+    qualificationSha256, operatorReview }), file => ['import-receiver', file, '--inventory-directory', inventoryDirectory,
+    '--operator-directory', operatorDirectory, '--qualification', qualification], { receiverArtifact });
+}
+
+async function importBound(nodeId, inboxId, options, bind, argsFor, expected = {}) {
+  const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand, signal = getExecutionSignal();
   const call = async args => {
     signal?.throwIfAborted();
     return readCommandResult(await run(root, 'omnitron', ['--json', 'fleet', 'rollout', ...args],
@@ -33,8 +54,7 @@ export async function prepareDelivery(nodeId, values, options = {}) {
     return pin;
   };
   const before = await registration();
-  const binding = { schema: 1, inboxId, receiverArtifact, operatorReview, ...before, account, instance, state,
-    ...(planned && { planReview }) };
+  const binding = bind(before);
   const directory = path.join(root, '.release-artifacts', 'host-delivery');
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   const stat = await fs.lstat(directory);
@@ -44,11 +64,8 @@ export async function prepareDelivery(nodeId, values, options = {}) {
   const bytes = JSON.stringify(binding, null, 2) + '\n';
   await fs.writeFile(file, bytes, { mode: 0o600, flag: 'wx', flush: true });
   const manifest = createHash('sha256').update(bytes).digest('hex');
-  const evidence = path.join(root, '.release-artifacts', 'host-update');
-  const result = await call(['delivery-import', file, '--operator-directory', operatorDirectory,
-    ...(planned ? ['--plan-descriptor', path.join(evidence, planReview + '.plan.json'),
-      '--host-plan', path.join(evidence, hostReview + '.json')] : [])]);
-  if (!isDeepStrictEqual(result, { inboxId, manifest, activationAuthorized: false }) ||
+  const result = await call(argsFor(file));
+  if (!isDeepStrictEqual(result, { inboxId, manifest, activationAuthorized: false, ...expected }) ||
       !isDeepStrictEqual(before, await registration())) throw Error('Local import unconfirmed. Keep the original ID for inspection.');
   return { ...result, binding: file, nodeId, phase: 'imported-locally' };
 }

@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { prepareDelivery } from '../commands/host-delivery.js';
+import { prepareDelivery, bindReceiver } from '../commands/host-delivery.js';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 async function fixture(t) {
@@ -31,6 +31,27 @@ async function fixture(t) {
   };
   return { node, values, calls, pin, root, run };
 }
+
+test('the receiver binding verifies both registrations and never requests installation', async t => {
+  const f = await fixture(t);
+  const values = { ...f.values, qualification: path.join(f.root, 'proof'), inventoryDirectory: f.root,
+    qualificationSha256: sha('proof'), receiverReview: sha('inventory') };
+  const run = async (cwd, command, args) => {
+    if (args[3] !== 'import-receiver') return f.run(cwd, command, args);
+    f.calls.push(args.slice(3));
+    const raw = await fs.readFile(args[4]);
+    assert.deepEqual(JSON.parse(raw), { schema: 1, ...f.pin, inboxId: values.inboxId,
+      receiverReview: values.receiverReview, qualificationSha256: values.qualificationSha256,
+      operatorReview: values.operatorReview });
+    return JSON.stringify({ ok: true, data: { inboxId: values.inboxId, manifest: sha(raw),
+      receiverArtifact: values.receiverArtifact, activationAuthorized: false } });
+  };
+  await assert.rejects(bindReceiver(f.node, { ...values, receiverReview: '' }, { ...f, run }), /inventory/);
+  const result = await bindReceiver(f.node, values, { ...f, run });
+  assert.equal(result.receiverArtifact, values.receiverArtifact);
+  assert.equal(result.activationAuthorized, false);
+  assert.deepEqual(f.calls.map(args => args[0]), ['delivery-recipient', 'import-receiver', 'delivery-recipient']);
+});
 
 for (const plan of [true, false]) test('controller-only import with two registration reads, plan ' + plan, async t => {
   const f = await fixture(t);

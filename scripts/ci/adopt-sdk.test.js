@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { adoptSdk, resolveSdkLock, selectPackages } from '../../.xec/release/adopt-sdk.js';
-import { exportRecovery } from '../../.xec/release/recovery-export.js';
+import { exportRecovery, verifyRecoveryExport } from '../../.xec/release/recovery-export.js';
+import { issueRecovery } from '../../.xec/release/recovery-issuer.js';
+import { issuerFile, placementFile } from '../../.xec/release/stack-auto.js';
 import { projectRegistry } from '../../.xec/release-registry.js';
 
 test('use the controller reader only for the isolated lock resolver and close the session on failure', async () => {
@@ -74,14 +76,118 @@ async function pack(dir, version, sourceRevision) {
   return row;
 }
 
+async function checkIssue(policy, bytes, staged) {
+  const { directory, profile, builder } = policy;
+  const template = path.join(directory, 'workflow.json');
+  const pipelineId = randomUUID(), candidateId = randomUUID();
+  const steps = [{ kind: 'build-issuer', name: 'check-build-issuer', target: {
+    project: profile.project, stack: profile.stack, host: '127.0.0.1', issuer: builder.issuer.instance,
+    projectCommit: '{{commit}}', omniCommit: staged.sdk, fingerprint: 'fixed' } },
+  { name: 'build-return', kind: 'xec', nodeId: 'local', retries: 0, dependsOn: ['check-build-issuer'],
+    run: '{{tree}} {{bundle}} {{attempt}} {{bundleSha256}} {{sdkReceipt}}' }];
+  const workflow = json({ name: 'return', description: 'pinned', steps, triggers: [{ type: 'manual', config: {} }] });
+  const enrolled = workflow.replace(staged.sdk, builder.sdk).replace('build-return', builder.step);
+  builder.template = path.join(directory, 'candidate.json');
+  builder.sha256 = sha(enrolled);
+  await fs.writeFile(builder.template, enrolled, { mode: 0o600 });
+  await fs.writeFile(template, workflow, { mode: 0o600 });
+  let run, stored, starts = 0, registrations = 0, collected = 0;
+  const review = { protocol: 1, projects: [profile.project], definitionRevision: sha('workflow'),
+    digest: sha('admission'), parameterNames: [] };
+  const pipelines = {
+    createPipeline: async def => {
+      registrations++;
+      assert.equal(def.steps[0].target.projectCommit, staged.commit);
+      assert.match(def.steps[1].run, / reproduce$/);
+      stored = { ...def, revision: review.definitionRevision, id: pipelineId };
+      return stored;
+    },
+    getPipeline: async () => stored,
+    getRunStatus: async () => run,
+    prepareRun: async ({ runId }) => ({ id: runId, pipelineId, review, status: 'awaiting-review' }),
+    startRun: async ({ runId }) => {
+      starts++;
+      const saved = JSON.parse(await fs.readFile(path.join(directory, 'return-' + staged.commit + '.json')));
+      assert.equal(saved.runId, runId);
+      assert.equal(saved.pipelineId, pipelineId);
+      run = { id: runId, pipelineId, review, status: 'success' };
+      throw Error('lost start reply');
+    },
+  };
+  const services = {
+    validate: async () => {},
+    withPipelines: fn => fn(pipelines),
+    collect: async (_, input) => {
+      assert.equal(input.role, 'return');
+      assert.equal(input.sourceRoot, staged.sourceRoot);
+      assert.equal(input.runId, run.id);
+      assert.equal(input.issuer.releases, path.join(builder.issuer.mount,
+        'return-' + staged.commit.slice(0, 12) + '-' + run.id.replaceAll('-', ''), 'releases'));
+      if (++collected === 1) throw Error('interrupted collection');
+      return { buildRun: input.runId, sdk: input.sdk, commit: input.commit, role: input.role,
+        manifestSha256: sha('return'), release: 'return' };
+    },
+  };
+  const issue = (options, input = staged) => issueRecovery(policy, bytes, input, template, options, services);
+  const preview = { dryRun: true };
+  await assert.rejects(issue(preview), /candidate issuer/);
+  const prior = json({ pin: sha(JSON.stringify(policy)), commit: staged.base, pipelineId: randomUUID(), runId: candidateId,
+    issued: { role: 'candidate', buildRun: candidateId, release: 'original', sdk: builder.sdk,
+      commit: staged.base, manifestSha256: sha('candidate') } });
+  const file = issuerFile(policy, staged.base);
+  await fs.writeFile(file, prior, { mode: 0o600 });
+  await assert.rejects(issue(preview, { ...staged, role: 'candidate' }), /export changed/);
+  await assert.rejects(issue(preview, { ...staged, bundleSha256: sha('stale') }), /export changed/);
+  const plan = await issue(preview);
+  assert.equal(plan.state, 'reviewed');
+  await assert.rejects(issue({ review: staged.review }), /review changed/);
+  const apply = { review: plan.review };
+  await fs.writeFile(template, workflow.replace('build-return', 'build-candidate'));
+  await assert.rejects(issue(apply), /ordered build policy/);
+  await fs.writeFile(template, workflow.replace('fixed', 'changed'));
+  await assert.rejects(issue(preview), /enrolled issuer/);
+  await fs.writeFile(template, json({ ...JSON.parse(workflow), description: undefined }));
+  await assert.rejects(issue(preview), /canonical name/);
+  await fs.writeFile(template, workflow);
+  await fs.writeFile(placementFile(policy), json({ state: 'deploying' }), { mode: 0o600 });
+  await assert.rejects(issue(apply), /deployment first/);
+  await fs.writeFile(placementFile(policy), json({ state: 'confirmed' }));
+  assert.equal(registrations, 0);
+  await assert.rejects(issue(apply), /interrupted collection/);
+  assert.equal((await issue(preview)).runId, run.id);
+  const journal = path.join(directory, 'return-' + staged.commit + '.json');
+  const saved = JSON.parse(await fs.readFile(journal));
+  await fs.writeFile(journal, json({ ...saved, pipelineId: randomUUID(), revision: sha('another') }));
+  await assert.rejects(issue(apply), /Stored issuer definition changed/);
+  await fs.writeFile(journal, json({ ...saved, issued: { role: 'candidate' } }));
+  await assert.rejects(issue(preview), /Wrong return receipt/);
+  await fs.writeFile(journal, json(saved));
+  await fs.writeFile(template, workflow + ' ');
+  await assert.rejects(issue(apply), /checkpoint/);
+  await fs.writeFile(template, workflow);
+  const issued = await issue(apply);
+  assert.equal(issued.role, 'return');
+  assert.deepEqual(await issue(apply), issued);
+  const intake = JSON.parse(await fs.readFile(plan.intake));
+  assert.equal(intake.pipelineId, pipelineId);
+  assert.equal(intake.runId, issued.buildRun);
+  assert.equal(intake.role, 'return');
+  await fs.writeFile(plan.intake, json({ ...intake, role: 'candidate' }));
+  await assert.rejects(issue(apply), /Return intake changed/);
+  assert.equal(starts, 1);
+  assert.equal(registrations, 1);
+  assert.equal(await fs.readFile(file, 'utf8'), prior);
+}
+
 async function checkExport(root, project, branch, snapshot, git) {
   const input = path.join(root, 'input'), store = path.join(root, 'store');
   await fs.mkdir(input);
   await fs.mkdir(store);
   await fs.writeFile(path.join(root, 'STORE.json'), '{}');
-  const issuer = { kind: 'lima', backing: root, exchange: root, markerSha256: sha('{}') };
-  const builder = { store, input, issuer, base: 'a'.repeat(40), sdk: snapshot.recovery.previousSdk };
-  const policy = { directory: root, builder, profile: { repository: project, publication: { branch: branch.slice(11) } } };
+  const issuer = { kind: 'lima', backing: root, exchange: root, markerSha256: sha('{}'), instance: 'builder', mount: '/output' };
+  const builder = { store, input, issuer, base: 'a'.repeat(40), sdk: snapshot.recovery.previousSdk, step: 'build-candidate' };
+  const policy = { directory: root, builder, profile: { project: 'sample', stack: 'test', nodeId: 'recipient',
+    repository: project, publication: { branch: branch.slice(11) } } };
   const bytes = Buffer.from(json(snapshot)), review = sha(bytes);
   const preview = await exportRecovery(policy, bytes, { dryRun: true });
   assert.equal(preview.review, review);
@@ -106,9 +212,11 @@ async function checkExport(root, project, branch, snapshot, git) {
   assert.equal(await git('-C', staged.sourceRoot, 'rev-parse', 'HEAD^'), snapshot.base);
   assert.equal(await git('-C', staged.sourceRoot, 'branch', '--show-current'), '');
   assert.deepEqual(await exportRecovery(policy, bytes, { review }), staged);
+  await checkIssue(policy, bytes, staged);
   await git('-C', staged.sourceRoot, 'update-index', '--assume-unchanged', '.pnpmfile.mjs');
   await fs.appendFile(path.join(staged.sourceRoot, '.pnpmfile.mjs'), ' ');
   assert.equal(await git('-C', staged.sourceRoot, 'status', '--porcelain'), '');
+  await assert.rejects(verifyRecoveryExport(policy, bytes, staged), /visible return index/);
   await assert.rejects(exportRecovery(policy, bytes, { review }), /checkout changed/);
   await fs.chmod(staged.bundle, 0o600);
   await assert.rejects(exportRecovery(policy, bytes, { review }), /immutable issuer input/);

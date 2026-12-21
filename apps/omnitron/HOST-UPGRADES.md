@@ -369,12 +369,41 @@ bundle without replacing either. The issuer must import the recorded return
 ref with the candidate as its only prerequisite. Keep the candidate branch
 selected. A staged result has `issued: false` and cannot authorize activation.
 
-Prepare the compatible return build using its own request with role `return`.
-Generate the single-step manual qualification definition in a private directory.
+Keep the export JSON as `STAGED.json`. Prepare a private issuer workflow
+with the same enrolled build VM, a separate `build-return` step, the exact
+candidate as the bundle base, and a verified mirror of the new SDK on the
+issuer. The workflow must check the registered branch against the candidate
+and bind its build to the detached return commit. The output directory under
+the issuer mount is `return-<12-character-commit>-<run-UUID-without-hyphens>/releases`.
+
+```sh
+pnpm exec xec recovery-issue POLICY.json SNAPSHOT.json STAGED.json \
+  --template RETURN-WORKFLOW.json --dry-run
+pnpm exec xec recovery-issue POLICY.json SNAPSHOT.json STAGED.json \
+  --template RETURN-WORKFLOW.json --review ISSUE_DIGEST > RETURN.json
+```
+
+Review the workflow contents, template hash, both source revisions, bundle
+hash and steps before using the new `review` value. The preview checks local
+inputs only. The return run uses fresh SDK reproduction and shares the
+placement lock with automatic deployment. An interrupted call rejoins the
+recorded run. A changed workflow or source requires reconciliation. Success
+prints an issuer receipt after verifying and collecting the release. It also
+saves the exact request at the private `intake` path shown by the preview.
+Use that path as `RETURN-INPUT.json` for a subsequent delivery through Files
+before requesting recovery on the serving node. The serving selection stays
+in place.
+
+For a separately completed return Pipeline, collect its reviewed request
+with `release-intake` instead. Use the receipt from either path to generate
+the single-step qualification definition in a private directory.
 
 ```sh
 pnpm exec xec release-intake PROFILE.json RETURN-INPUT.json \
   --out RETURN.json --destination var/lib/runtime/.omnitron/releases
+```
+
+```sh
 pnpm exec xec update plan-recovery PROFILE.json --incumbent SERVING.json \
   --candidate CANDIDATE.json --recovery RETURN.json --probe FULL_SHA \
   --qa-node ISOLATED_NODE --out PRIVATE/qualification.json

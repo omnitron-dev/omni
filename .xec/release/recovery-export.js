@@ -52,10 +52,9 @@ async function verifyProjection(profile, root, receipt, delta) {
   assert.equal(recoverySnapshotDigest(receipt, changes), snapshotDigest, 'Return projection differs from the review');
 }
 
-export async function exportRecovery({ profile, directory, builder }, bytes, { dryRun, review }, signal = getExecutionSignal()) {
+async function inspectSource({ profile, builder }, bytes, signal) {
   assertRecoveryCheckout();
   const digest = hash(bytes);
-  assert.ok(dryRun === true ? review === undefined : review === digest, 'Choose --dry-run or the exact reviewed snapshot digest');
   const receipt = JSON.parse(bytes);
   const { base, revision, files, recovery, snapshot } = receipt;
   const { ref, commit, tree } = snapshot;
@@ -91,6 +90,43 @@ export async function exportRecovery({ profile, directory, builder }, bytes, { d
   }
   assert.deepEqual(files.toSorted(), [...delta.keys()].sort(), 'Return paths differ from the review');
   const pin = { role: 'return', issued: false, review: digest, base, ref, commit, tree, sdk: revision, sourceRoot, bundle };
+  const readBundle = async file => {
+    const stat = await fs.lstat(file);
+    assert.ok(stat.isFile() && !(stat.mode & 0o222) && await fs.realpath(file) === file, 'Expected immutable issuer input');
+    assert.equal(await git('bundle', 'list-heads', file), head, 'Wrong return bundle head');
+    const content = await fs.readFile(file);
+    const end = content.indexOf('\n\n');
+    assert.ok(end > 0, 'Missing return bundle header');
+    const prerequisites = content.toString('utf8', 0, end).split('\n').filter(line => line.startsWith('-'));
+    assert.deepEqual(prerequisites.map(line => line.split(' ')[0]), ['-' + base], 'Expected only the candidate prerequisite');
+    return hash(content);
+  };
+  return { pin, git, branch, head, check, readBundle, project: target => verifyProjection(profile, target, receipt, delta) };
+}
+
+export async function verifyRecoveryExport(policy, bytes, staged) {
+  const { pin, git, readBundle, check, project } = await inspectSource(policy, bytes, getExecutionSignal());
+  const { sourceRoot, commit, tree, bundle } = pin;
+  assert.deepEqual(staged, { ...pin, state: 'staged', bundleSha256: await readBundle(bundle) }, 'Return export changed');
+  assert.equal(await fs.realpath(sourceRoot), sourceRoot);
+  assert.ok((await fs.lstat(join(sourceRoot, '.git'))).isDirectory());
+  assert.ok(!await exists(join(sourceRoot, '.git/objects/info/alternates')));
+  const run = (...args) => git('-C', sourceRoot, '--no-optional-locks', ...args);
+  assert.equal(await run('rev-parse', '--show-toplevel'), sourceRoot);
+  assert.equal((await fs.readFile(join(sourceRoot, '.git/HEAD'), 'utf8')).trim(), commit);
+  assert.equal(await run('rev-parse', 'HEAD^{tree}'), tree);
+  const entries = (await run('ls-files', '-v', '-z')).split('\0').filter(Boolean);
+  assert.ok(entries.length && entries.every(line => line.startsWith('H ')), 'Expected a fully visible return index');
+  assert.equal(await run('status', '--porcelain', '--ignored'), '', 'Return checkout changed');
+  await project(sourceRoot);
+  await check();
+}
+
+export async function exportRecovery(policy, bytes, { dryRun, review }, signal = getExecutionSignal()) {
+  assert.ok(dryRun === true ? review === undefined : review === hash(bytes), 'Choose --dry-run or the exact reviewed snapshot digest');
+  const { profile, directory, builder } = policy;
+  const { pin, git, branch, head, check, readBundle, project } = await inspectSource(policy, bytes, signal);
+  const { commit, base, tree, ref, sourceRoot, bundle } = pin;
   if (dryRun) return { ...pin, state: 'reviewed' };
 
   // Import into an empty repository with only the candidate as shallow base.
@@ -110,17 +146,6 @@ export async function exportRecovery({ profile, directory, builder }, bytes, { d
         await git('bundle', 'create', input, ref, '^' + base);
         await fs.chmod(input, 0o444);
       }
-      const readBundle = async file => {
-        const stat = await fs.lstat(file);
-        assert.ok(stat.isFile() && !(stat.mode & 0o222) && await fs.realpath(file) === file, 'Expected immutable issuer input');
-        assert.equal(await git('bundle', 'list-heads', file), head, 'Wrong return bundle head');
-        const content = await fs.readFile(file);
-        const end = content.indexOf('\n\n');
-        assert.ok(end > 0, 'Missing return bundle header');
-        const prerequisites = content.toString('utf8', 0, end).split('\n').filter(line => line.startsWith('-'));
-        assert.deepEqual(prerequisites.map(line => line.split(' ')[0]), ['-' + base], 'Expected only the candidate prerequisite');
-        return hash(content);
-      };
       const bundleSha256 = await readBundle(input);
       await git('init', '--quiet', root);
       const anchor = 'refs/omnitron/issuer-base';
@@ -141,7 +166,7 @@ export async function exportRecovery({ profile, directory, builder }, bytes, { d
       // tracked files assume-unchanged or skip-worktree and hide edits.
       assert.equal(await run('--work-tree=' + target, '--no-optional-locks', 'status', '--porcelain', '--ignored'), '', 'Return checkout changed');
       if (existing) assert.equal(await git('-C', target, 'diff-index', '--cached', '--name-only', commit), '', 'Changed return index');
-      await verifyProjection(profile, target, receipt, delta);
+      await project(target);
       await check();
       if (!existing) await fs.rename(root, sourceRoot);
       if (!reuse) await fs.link(input, bundle);

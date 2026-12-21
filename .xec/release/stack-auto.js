@@ -17,7 +17,7 @@ const hash = input => createHash('sha256').update(JSON.stringify(input)).digest(
 const read = file => readFile(file, 'utf8').then(JSON.parse, error => {
   if (error.code !== 'ENOENT') throw error;
 });
-const privateFile = async file => {
+export const privateFile = async file => {
   const stat = await lstat(file);
   if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid() || await realpath(file) !== file)
     throw Error('Expected an owner-only automation policy at its physical path');
@@ -154,10 +154,18 @@ export async function installationEvidence({ profile, builder, destination }, se
     checkpoint: hash(state), serving: incumbent.digest, apps, attemptId, fileTransferId, startedAt, finishedAt, refusal };
 }
 
+export function placementFile({ directory, profile: { project, stack, nodeId } }) {
+  return join(directory, hash([project, stack, nodeId]) + '.json');
+}
+
+export function issuerFile(policy, commit) {
+  return join(policy.directory, hash([hash(policy), commit]) + '.issuer.json');
+}
+
 // Keep build evidence per source pin. Only one handoff can own a placement,
 // even if the local branch advances while the controller is restarting.
 export async function updateBranch(policy, services, options = {}) {
-  const { profile, builder, directory, destination } = policy;
+  const { profile, builder, destination } = policy;
   const { project, stack, nodeId } = profile;
   const { projects, pipelines, files } = services;
   const { dryRun, until, transition, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
@@ -174,8 +182,8 @@ export async function updateBranch(policy, services, options = {}) {
   if (transition !== undefined && (until || !['preserve', 'seamless'].includes(transition)))
     throw Error('Expected a preserve or seamless transition on activation only');
   const scope = { project, stack };
-  const id = hash([project, stack, nodeId]), pin = hash(policy);
-  const active = join(directory, id + '.json');
+  const pin = hash(policy);
+  const active = placementFile(policy);
   const signal = getExecutionSignal();
   const resume = async (entry, admitted) => {
     if (entry.pin !== pin) throw Error('Policy changed during a deployment');
@@ -225,7 +233,7 @@ export async function updateBranch(policy, services, options = {}) {
       if (previous?.state === 'rolled-back' && previous.commit === commit)
         throw Error('This revision was already rolled back. Waiting for a newer branch tip');
       await gitFor(profile)('merge-base', '--is-ancestor', incumbent.commit, commit);
-      const file = join(directory, hash([pin, commit]) + '.issuer.json');
+      const file = issuerFile(policy, commit);
       const state = await read(file) ?? { pin, commit };
       if (state.pin !== pin || state.commit !== commit) throw Error('Wrong issuer checkpoint');
       const save = async fields => { Object.assign(state, fields); await saveEvidence(file, state); };

@@ -384,10 +384,7 @@ function preflightSuccessor(stored, state, run, expectedDigest, baseline, lock) 
       stepName: verify.name, completedAt: run.completedAt, source: proof } };
 }
 
-export async function renewIssuer(profile, builder, pipelines, state, request) {
-  if (state.runId !== request.runId || !digest(state.revision) || !state.pipelineId) throw Error('Issuer attempt changed');
-  const template = await issuerTemplate(builder);
-  const definition = bindIssuer(template, profile, builder, { ...state, attempt: state.runId.replaceAll('-', '') });
+export async function verifyIssuerDefinition(pipelines, state, definition) {
   // The controller hashes the stored property order. Verify the complete
   // graph first, then use that same order to attest each recorded step.
   const stored = await pipelines.getPipeline({ id: state.pipelineId });
@@ -395,6 +392,14 @@ export async function renewIssuer(profile, builder, pipelines, state, request) {
       !isDeepStrictEqual({ name: stored.name, description: stored.description,
         steps: stored.steps, triggers: stored.triggers }, definition))
     throw Error('Stored issuer definition changed');
+  return stored;
+}
+
+export async function renewIssuer(profile, builder, pipelines, state, request) {
+  if (state.runId !== request.runId || !digest(state.revision) || !state.pipelineId) throw Error('Issuer attempt changed');
+  const template = await issuerTemplate(builder);
+  const definition = bindIssuer(template, profile, builder, { ...state, attempt: state.runId.replaceAll('-', '') });
+  const stored = await verifyIssuerDefinition(pipelines, state, definition);
   const run = await pipelines.getRunStatus({ runId: state.runId });
   const successor = request.expectedDigest === undefined ? capacitySuccessor(stored, state, run, request.step) : undefined;
   if (!successor || successor.capacityPredecessor.phase === 'physical-capacity') {

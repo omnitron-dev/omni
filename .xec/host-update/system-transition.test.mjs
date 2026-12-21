@@ -3,7 +3,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { checkRoundTrip, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
+import { checkDeliveryIdentity, checkRoundTrip, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
+import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { sha256 } from './tree-verifier.js';
 import { writePortableArchive } from '../../apps/omnitron/src/release/portable-archive.ts';
@@ -37,10 +38,28 @@ test('restore all native bytes without any executable reader in the candidate', 
   assert.equal(await runtimeArtifactDigest(path.join(temp, 'omnitron-handoff-' + pin.commit)), pin.runtime);
 });
 
+test('delivery binds all five operator fields to the checkout and excludes the receiver', () => {
+  const receiver = { commit: operator, artifact: sha256('receiver'), run: 321 };
+  assert.deepEqual(Object.keys(qualified).sort(), ['artifact', 'commit', 'nativeRun', 'proofRun', 'review']);
+  assert.equal(checkDeliveryIdentity({ ...qualified }, receiver), qualified.review);
+  for (const field of Object.keys(qualified)) {
+    const incomplete = { ...qualified };
+    delete incomplete[field];
+    assert.throws(() => checkDeliveryIdentity(incomplete, receiver), /pinned independent/);
+  }
+  for (const change of [{ commit: 'a'.repeat(40) }, { artifact: sha256('other') }, { review: sha256('other') },
+    { nativeRun: qualified.proofRun }, { proofRun: qualified.nativeRun }, { nativeRun: String(qualified.nativeRun) },
+    { nativeRun: qualified.proofRun, proofRun: qualified.nativeRun }, { command: 'other' }])
+    assert.throws(() => checkDeliveryIdentity({ ...qualified, ...change }, receiver), /pinned independent/);
+  for (const change of [{ commit: qualified.commit }, { artifact: qualified.artifact },
+    { run: qualified.nativeRun }, { run: qualified.proofRun }])
+    assert.throws(() => checkDeliveryIdentity(qualified, { ...receiver, ...change }), /pinned independent/);
+});
+
 test('initial inventory, repeat and installed receiver require different evidence', () => {
   const record = (h, r) => ({ hostReview: h.repeat(64), review: r.repeat(64), stacks: 3, applications: 3, revisions: [5, 5, 5] });
   const first = { mixed: record('1', '2'), retained: record('3', '4'), confirmations: ['source'], additional: [] };
-  const full = { ...first, delivery: '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436',
+  const full = { ...first, delivery: qualified.review,
     confirmations: ['source', 'source', 'installed'], additional: [record('5', '6'), record('7', '8')] };
   assert.equal(receiverEvidence(first, 'false').mode, 'first-execution');
   assert.equal(receiverEvidence(full, 'true').selected, false);

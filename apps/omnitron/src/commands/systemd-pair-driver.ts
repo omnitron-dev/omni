@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
-import { guardianControlGroup, guardianGroupIdentity, checkGuardianStopFence, checkPairBackendFence,
+import { observeServiceFence, guardianControlGroup, guardianGroupIdentity, checkGuardianStopFence, checkPairBackendFence,
   verifyStoppedServiceGroup } from '../daemon/system-guardian-cgroup.js';
 import type { RuntimeUpdateIdentity } from '../shared/dto/runtime-update.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from './service-units.js';
@@ -36,6 +36,11 @@ function kernelFence(os: PairHost, current: RuntimeUpdateIdentity, onlyOwner: bo
     attestPairCompiler(home, ownerPid, current.owner, owner, compiler);
     members.push(compiler.pid);
   }
+  const lifetimes = workers.map(pid => {
+    const currentWorker = readProcessLifetime(pid);
+    if (currentWorker.state !== 'alive') throw Error('Reviewed owner child disappeared');
+    return currentWorker.identity;
+  });
   const identity = guardianGroupIdentity(path.join('/sys/fs/cgroup', owner), members);
   const backendCompiler = current.backendCompiler;
   const backendFence = () => {
@@ -50,7 +55,7 @@ function kernelFence(os: PairHost, current: RuntimeUpdateIdentity, onlyOwner: bo
     return { ...proof, compiler: backendCompiler };
   };
   return {
-    owner: { group: owner, identity, ...(compiler && { compiler }) },
+    owner: { group: owner, identity, lifetimes, ...(compiler && { compiler }) },
     backend: backendFence(),
   };
 }
@@ -101,9 +106,7 @@ export function pairDriver(site: NativePairSite, resident: ResidentPairReview, t
       verifyDead(job.role);
     }
   };
-  const operation = (effect: Effect, check: () => void, issue: () => void, verify: () => void) => {
-    journal(effect, false);
-    check();
+  const issueOnce = (effect: Effect, issue: () => void, verify: () => void) => {
     try { issue(); } catch (cause) {
       // A late systemd acknowledgement may be lost. Observe once, never issue a duplicate job.
       try { verify(); } catch (error) { throw new AggregateError([cause, error], 'Service operation is unconfirmed', { cause: error }); }
@@ -112,6 +115,11 @@ export function pairDriver(site: NativePairSite, resident: ResidentPairReview, t
     }
     verify();
     journal(effect, true);
+  };
+  const operation = (effect: Effect, check: () => void, issue: () => void, verify: () => void) => {
+    journal(effect, false);
+    check();
+    issueOnce(effect, issue, verify);
   };
   const attest = (current: RuntimeUpdateIdentity) => {
     const direction = current.owner === resident.to.owner ? 'target' : 'previous';
@@ -133,22 +141,40 @@ export function pairDriver(site: NativePairSite, resident: ResidentPairReview, t
       verifyDead('owner');
       return true;
     },
-    stop(current: RuntimeUpdateIdentity) {
+    async stop(current: RuntimeUpdateIdentity, revalidate: () => void = () => {}) {
       const direction = current.owner === resident.to.owner ? 'target' : 'previous';
-      const before = attest(current);
-      if (!isDeepStrictEqual(before, attest(current))) throw Error('Service cgroup changed during shutdown admission');
+      const surviving = [current.ownerPid, ...current.retiredPids.filter(pid =>
+        pid !== current.guardianPid && pid !== current.backendPid)];
+      if (current.ownerCompiler) surviving.push(current.ownerCompiler.pid);
+      const both = [...surviving, current.guardianPid, current.backendPid];
+      if (current.backendCompiler) both.push(current.backendCompiler.pid);
+      const before = await observeServiceFence(both, () => attest(current));
+      const full = () => {
+        revalidate();
+        const live = attest(current);
+        if (!isDeepStrictEqual(before, live)) throw Error('Service cgroup changed during shutdown admission');
+        return live;
+      };
+      const remainingOwner = () => {
+        revalidate();
+        verifyDead('backend', before);
+        const remaining = inspect(direction);
+        requireExact(remaining, direction);
+        const live = fence(os, current, true, site.home).owner;
+        if (remaining.jobs[0]!.pid !== current.ownerPid || !isDeepStrictEqual(before.owner, live))
+          throw Error('The surviving owner changed before shutdown');
+        return live;
+      };
+      await observeServiceFence(both, full);
       for (const role of ['backend', 'owner'] as const) {
-        operation({ action: 'stop', role, direction }, () => {
-          if (role === 'backend') {
-            if (!isDeepStrictEqual(before, attest(current))) throw Error('The supervised pair changed after stop intent');
-            return;
-          }
-          verifyDead('backend', before);
-          const remaining = inspect(direction);
-          requireExact(remaining, direction);
-          if (remaining.jobs[0]!.pid !== current.ownerPid || !isDeepStrictEqual(before.owner, fence(os, current, true, site.home).owner))
-            throw Error('The surviving owner changed before shutdown');
-        }, () => os.stop(role), () => verifyDead(role, before));
+        const effect: Effect = { action: 'stop', role, direction };
+        journal(effect, false);
+        // A short-lived child may finish while the original processes are still
+        // intact. Only repeat evidence gathering. Never replay an intent or stop.
+        if (role === 'backend') await observeServiceFence(both, full);
+        else await observeServiceFence(surviving, remainingOwner);
+        revalidate();
+        issueOnce(effect, () => os.stop(role), () => verifyDead(role, before));
       }
       requireCold(inspect(direction));
     },

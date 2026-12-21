@@ -6,9 +6,11 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { githubQualification } from '../github-qualification.mjs';
 import { retainNativeRuntime } from '../native-delivery.mjs';
 import policy from '../release-policy.mjs';
+import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 import { verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { digest, uuid } from './inventory.js';
 import { readInventory, stageInventory } from './receiver-rehearsal.js';
+import { readInput, sha256 } from './tree-verifier.js';
 
 const revision = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -62,12 +64,40 @@ export async function restoreBuild(pin, operator, localRuntime, directory, provi
   await fs.copyFile(path.join(scratch, 'native/NATIVE.json'), root + '.json', fs.constants.COPYFILE_EXCL);
 }
 
+// Only the checked-in identity is trusted. Neither CI inputs nor downloaded
+// receipts can nominate a different operator for the delivery rehearsal.
+export function checkDeliveryIdentity(actual, receiver) {
+  const { commit, artifact, nativeRun, proofRun, review } = qualified;
+  if (!revision(commit) || !digest(artifact) || !positive(nativeRun) || !positive(proofRun) ||
+      nativeRun === proofRun || !digest(review) || !isDeepStrictEqual(actual, qualified) ||
+      !revision(receiver.commit) || !digest(receiver.artifact) || !positive(receiver.run) ||
+      receiver.commit === commit || receiver.artifact === artifact || [nativeRun, proofRun].includes(receiver.run))
+    throw Error('Expected the pinned independent delivery operator');
+  return review;
+}
+
+export async function readDeliveryReview(temp, receiverRoot, receiver) {
+  const input = file => readInput(path.join(temp, 'delivery-source', file), 16_384);
+  const bytes = await input('operator.json');
+  const descriptor = JSON.parse(bytes.toString('utf8'));
+  const native = await input('NATIVE.json');
+  const proof = await input('system-transition-proof.json');
+  const frozen = await readInput(path.join(receiverRoot, 'packages/0/dist/shared/qualified-system-operator.json'), 4096);
+  if (!isDeepStrictEqual(JSON.parse(frozen.toString('utf8')), qualified) ||
+      descriptor.nativeSha256 !== sha256(native) || descriptor.proofSha256 !== sha256(proof))
+    throw Error('Frozen receiver or independent delivery inputs differ from the qualification');
+  const run = JSON.parse(proof.toString('utf8')).run;
+  if (String(Number(run)) !== run) throw Error('Invalid operator rehearsal run');
+  return checkDeliveryIdentity({ commit: descriptor.operator, artifact: descriptor.operatorDigest,
+    nativeRun: JSON.parse(native.toString('utf8')).runId, proofRun: Number(run), review: sha256(bytes) }, receiver);
+}
+
 export function receiverEvidence(result, mode) {
   const full = mode === 'true';
   const expected = full ? ['source', 'source', 'installed'] : ['source'];
   if ((!full && mode !== 'false') || !isDeepStrictEqual(result.confirmations, expected) ||
       !Array.isArray(result.additional) || result.additional.length !== (full ? 2 : 0) ||
-      result.delivery !== (full ? '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436' : undefined))
+      result.delivery !== (full ? qualified.review : undefined) || full && !digest(result.delivery))
     throw Error('Missing matching first execution or installation confirmation');
   const seen = new Set([result.mixed.hostReview, result.mixed.review, result.retained.hostReview, result.retained.review]);
   for (const record of result.additional) {
@@ -115,6 +145,8 @@ export async function qualifySystemTransition(operation, env = process.env) {
   const bytes = await fs.readFile(file);
   const result = JSON.parse(bytes.toString('utf8'));
   checkRoundTrip(result, builds, reader.sha256);
+  if (env.CHECK_DELIVERY === 'true') await readDeliveryReview(temp, operatorRoot,
+    { commit: operator, artifact: reader.sha256, run: Number(env.GITHUB_RUN_ID) });
   const { descriptor } = await readInventory(temp, operator, reader.sha256, env.RECEIVER_REVIEW);
   if (result.receiverReview !== env.RECEIVER_REVIEW || !digest(result.receiverReview))
     throw Error('The privileged rehearsal lacks the reviewed receiver inventory');

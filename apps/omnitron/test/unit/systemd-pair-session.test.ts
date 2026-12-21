@@ -44,11 +44,13 @@ function fixture(project = false) {
   vi.spyOn(native, 'inspectTransition').mockReturnValue({ token } as ReturnType<typeof native.inspectTransition>);
   vi.spyOn(native, 'pairDriver').mockImplementation((_site, _resident, _token, journal) => ({
     stopped: () => true, attest: vi.fn(),
-    stop(current) {
+    stop(current, revalidate) {
       const intent = { action: 'stop', role: 'backend', direction: current.owner === source.owner ? 'previous' : 'target' } as const;
       journal(intent, false);
+      revalidate!();
       effects.push('stop ' + intent.direction);
       journal(intent, true);
+      return Promise.resolve();
     },
     retireEmpty() {
       const intent = { action: 'retire-empty', role: 'owner', direction: 'target' } as const;
@@ -93,7 +95,7 @@ function fixture(project = false) {
 }
 
 describe('Independent operator and instance protocol', () => {
-  it('reobserves only attestation and never the check within a journaled stop', async () => {
+  it('reobserves attestation but dispatches the journaled stop only once', async () => {
     const f = fixture();
     f.prepare();
     const handle = f.bind(f.open('apply'));
@@ -104,12 +106,12 @@ describe('Independent operator and instance protocol', () => {
     await expect(handle({ method: 'attest', current })).resolves.toBe(true);
     expect(wait).toHaveBeenCalledWith([current.ownerPid, ...current.retiredPids], expect.any(Function));
     f.phase('stopping');
-    handle({ method: 'stop', current });
+    await handle({ method: 'stop', current });
     expect(f.effects).toEqual(['stop previous']);
     expect(wait).toHaveBeenCalledTimes(1);
   });
 
-  it.each([false, true])('binds both sides of the host plan to the instance and durable operator intent (project=%s)', project => {
+  it.each([false, true])('binds both sides of the host plan to the instance and durable operator intent (project=%s)', async project => {
     const f = fixture(project);
     f.prepare();
     const session = f.open('apply');
@@ -118,7 +120,7 @@ describe('Independent operator and instance protocol', () => {
     expect(() => call({ method: 'stop', current: f.real.before })).toThrow('receipt');
     f.phase('stopping');
     expect(() => call({ method: 'stop', current: { ...f.real.before, ownerPid: 123 } })).toThrow('retirement');
-    call({ method: 'stop', current: f.real.before });
+    await call({ method: 'stop', current: f.real.before });
     expect(() => call({ method: 'stop', current: f.real.before })).toThrow('already issued');
     f.phase('starting');
     expect(() => call({ method: 'startOwner', direction: 'previous' })).toThrow('receipt');
@@ -133,11 +135,11 @@ describe('Independent operator and instance protocol', () => {
     expect(() => call({ method: 'stopped', current: f.real.before })).toThrow('complete');
   });
 
-  it('recovers a stopped pair under the original journal, never repeating forward dispatch', () => {
+  it('recovers a stopped pair under the original journal, never repeating forward dispatch', async () => {
     const f = fixture();
     f.prepare();
     f.phase('stopping');
-    f.bind(f.open('apply'))({ method: 'stop', current: f.real.before });
+    await f.bind(f.open('apply'))({ method: 'stop', current: f.real.before });
     const recovery = f.open('recover');
     const call = f.bind(recovery);
     expect(() => call({ method: 'stop', current: f.real.before })).toThrow('admission');

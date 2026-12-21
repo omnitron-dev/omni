@@ -1,9 +1,21 @@
-import { expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { guardianGroupIdentity } from '../../src/daemon/system-guardian-cgroup.js';
+import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT, renderSystemdUnit } from '../../src/commands/service-units.js';
 import type { ResidentPairReview } from '../../src/commands/service-resident-pair.js';
 import { inspectTransition, nativePairDigest, pairDriver, type NativeFence, type PairHost, type PairJournal } from '../../src/commands/systemd-pair-driver.js';
 import { guardianStopProperties } from '../../src/daemon/system-guardian-unit.js';
 import type { RuntimeUpdateIdentity } from '../../src/shared/dto/runtime-update.js';
+
+vi.mock('@omnitron-dev/common/process-identity', async importOriginal => ({
+  ...await importOriginal<typeof import('@omnitron-dev/common/process-identity')>(), readProcessLifetime: vi.fn(),
+}));
+beforeEach(() => {
+  vi.mocked(readProcessLifetime).mockImplementation(pid => ({ state: 'alive', identity: 'birth-' + pid }));
+});
 
 type Role = 'owner' | 'backend';
 const names = { owner: OWNER_SYSTEMD_UNIT, backend: SYSTEMD_UNIT };
@@ -29,7 +41,7 @@ function fixture() {
   const loaded = { owner: from.owner, backend: from.guardian };
   const pid = { owner: 21, backend: 22 };
   const state = { active: from, mount: '1:2', directory: '3:4', ownerGroup: '5:6',
-    lose: '', refuse: '', onIntent: (_operation: string) => {}, after: (_operation: string) => {} };
+    observeOwner: () => {}, lose: '', refuse: '', onIntent: (_operation: string) => {}, after: (_operation: string) => {} };
   const effects: string[] = [], receipts: string[] = [];
   const perform = (name: string, mutate: () => void) => {
     effects.push(name);
@@ -87,11 +99,14 @@ function fixture() {
     receipts.push(operation.direction + ' ' + key + (completed ? ' done' : ' intent'));
     if (!completed) state.onIntent(key);
   };
-  const fence: NativeFence = (_host, current, onlyOwner) => ({
-    owner: { group: '/owner', identity: state.ownerGroup },
-    backend: onlyOwner ? null : { group: '/guardian', directoryId: '8:9',
-      guardianProcess: String(current.guardianPid), backendProcess: String(current.backendPid) },
-  });
+  const fence: NativeFence = (_host, current, onlyOwner) => {
+    if (onlyOwner) state.observeOwner();
+    return {
+      owner: { group: '/owner', identity: state.ownerGroup, lifetimes: ['worker-58'] },
+      backend: onlyOwner ? null : { group: '/guardian', directoryId: '8:9',
+        guardianProcess: String(current.guardianPid), backendProcess: String(current.backendPid) },
+    };
+  };
   const empty = vi.fn((name: string) => {
     if (pid[name === SYSTEMD_UNIT ? 'backend' : 'owner']) throw Error('live native members');
   });
@@ -103,16 +118,16 @@ function fixture() {
 const stopping = ['stop backend', 'stop owner'];
 const starting = ['replace owner', 'replace backend', 'reload owner', 'start owner', 'start backend'];
 
-it('stops guardian before owner, starts owner first, then restores the exact original mixed service definitions', () => {
+it('stops guardian before owner, starts owner first, then restores the exact original mixed service definitions', async () => {
   const f = fixture(), initial = { ...f.unit };
   expect(f.driver.stopped()).toBe(false);
-  f.driver.stop(f.identity());
+  await f.driver.stop(f.identity());
   expect(f.driver.stopped()).toBe(true);
   f.state.active = to;
   startPair(f, 'target');
   expect(f.unit.owner).toEqual(render('owner', to.owner));
   expect(f.unit.backend).toEqual(render('backend', to.guardian));
-  f.driver.stop(f.identity());
+  await f.driver.stop(f.identity());
   f.state.active = from;
   startPair(f, 'previous');
   expect(f.unit).toEqual(initial);
@@ -124,9 +139,9 @@ it('stops guardian before owner, starts owner first, then restores the exact ori
     .flatMap(name => [name + ' intent', name + ' done']));
 });
 
-it('reverses a partial owner write while systemd still has the original loaded pair', () => {
+it('reverses a partial owner write while systemd still has the original loaded pair', async () => {
   const f = fixture(), initial = { ...f.unit };
-  f.driver.stop(f.identity());
+  await f.driver.stop(f.identity());
   f.state.active = to;
   f.state.refuse = 'replace backend';
   expect(() => startPair(f, 'target')).toThrow();
@@ -139,10 +154,10 @@ it('reverses a partial owner write while systemd still has the original loaded p
   expect(f.effects).toEqual([...stopping, 'replace owner', 'replace backend', 'replace owner', 'reload owner', 'start owner', 'start backend']);
 });
 
-it.each([...stopping, ...starting])('observes the exact completed state after a lost %s acknowledgement', lost => {
+it.each([...stopping, ...starting])('observes the exact completed state after a lost %s acknowledgement', async lost => {
   const f = fixture();
   f.state.lose = lost;
-  f.driver.stop(f.identity());
+  await f.driver.stop(f.identity());
   f.state.active = to;
   startPair(f, 'target');
   expect(f.effects).toEqual([...stopping, ...starting]);
@@ -151,7 +166,7 @@ it.each([...stopping, ...starting])('observes the exact completed state after a 
 });
 
 it.each(['mount', 'private directory', 'policy', 'selection', 'guardian PID', 'owner PID', 'controller hash'])(
-  'blocks a changed %s without dispatching a stop', fault => {
+  'blocks a changed %s without dispatching a stop', async fault => {
     const f = fixture(), current = f.identity();
     if (fault === 'mount') f.state.mount = '1:3';
     if (fault === 'private directory') f.state.directory = '3:5';
@@ -160,11 +175,11 @@ it.each(['mount', 'private directory', 'policy', 'selection', 'guardian PID', 'o
     if (fault === 'guardian PID') f.pid.backend++;
     if (fault === 'owner PID') f.pid.owner++;
     if (fault === 'controller hash') current.backend = sha('9');
-    expect(() => f.driver.stop(current)).toThrow();
+    await expect(f.driver.stop(current)).rejects.toThrow();
     expect(f.effects).toEqual([]);
   });
 
-it.each(['owner PID', 'owner cgroup', 'mount', 'guardian returned'])('leaves the owner running after %s drift at the first stop', fault => {
+it.each(['owner PID', 'owner cgroup', 'mount', 'guardian returned'])('leaves the owner running after %s drift at the first stop', async fault => {
   const f = fixture();
   f.state.after = operation => {
     if (operation !== 'stop backend') return;
@@ -173,21 +188,21 @@ it.each(['owner PID', 'owner cgroup', 'mount', 'guardian returned'])('leaves the
     if (fault === 'mount') f.state.mount = '1:9';
     if (fault === 'guardian returned') f.pid.backend = 33;
   };
-  expect(() => f.driver.stop(f.identity())).toThrow();
+  await expect(f.driver.stop(f.identity())).rejects.toThrow();
   expect(f.effects).toEqual(['stop backend']);
   expect(f.pid.owner).toBeGreaterThan(0);
 });
 
-it.each(['backend', 'owner'] as const)('rechecks the %s PID after writing the stop intent', role => {
+it.each(['backend', 'owner'] as const)('rechecks the %s PID after writing the stop intent', async role => {
   const f = fixture();
   f.state.onIntent = operation => { if (operation === 'stop ' + role) f.pid[role] += 100; };
-  expect(() => f.driver.stop(f.identity())).toThrow();
+  await expect(f.driver.stop(f.identity())).rejects.toThrow();
   expect(f.effects).not.toContain('stop ' + role);
 });
 
-it('does not start the guardian if the owner changes while the intent is being saved', () => {
+it('does not start the guardian if the owner changes while the intent is being saved', async () => {
   const f = fixture();
-  f.driver.stop(f.identity());
+  await f.driver.stop(f.identity());
   f.state.active = to;
   f.state.onIntent = operation => { if (operation === 'start backend') f.pid.owner += 100; };
   expect(() => startPair(f, 'target')).toThrow();
@@ -205,9 +220,9 @@ it('requires matching private selection, revision and external review hash in th
   expect(f.effects).toEqual([]);
 });
 
-it.each(starting)('rejects a replaced application mount after journaling %s and before issuing it', action => {
+it.each(starting)('rejects a replaced application mount after journaling %s and before issuing it', async action => {
   const f = fixture();
-  f.driver.stop(f.identity());
+  await f.driver.stop(f.identity());
   f.state.active = to;
   f.state.onIntent = name => { if (name === action) f.state.mount = '1:99'; };
   expect(() => startPair(f, 'target')).toThrow();
@@ -215,18 +230,68 @@ it.each(starting)('rejects a replaced application mount after journaling %s and 
   expect(f.receipts.at(-1)).toBe('target ' + action + ' intent');
 });
 
-it.each([...stopping, ...starting])('does not replay or confirm an unobserved %s operation', refused => {
+it.each([...stopping, ...starting])('does not replay or confirm an unobserved %s operation', async refused => {
   const f = fixture();
   f.state.refuse = refused;
-  expect(() => {
-    f.driver.stop(f.identity());
+  await expect((async () => {
+    await f.driver.stop(f.identity());
     f.state.active = to;
     startPair(f, 'target');
-  }).toThrow('unconfirmed');
+  })()).rejects.toThrow('unconfirmed');
   expect(f.effects.at(-1)).toBe(refused);
   expect(f.effects.filter(operation => operation === refused)).toHaveLength(1);
   expect(f.receipts.at(-1)).toMatch(new RegExp(refused + ' intent$'));
 });
+
+it.each(['gone', 'permanent', 'PID reuse', 'policy drift', 'admission revoked', 'lost acknowledgement'])(
+  'only repeats observations between backend and owner stops (%s)', async fault => {
+    const f = fixture(), current = f.identity();
+    const group = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pair-owner-')));
+    const members = path.join(group, 'cgroup.procs');
+    fs.writeFileSync(path.join(group, 'cgroup.type'), 'domain\n');
+    fs.writeFileSync(path.join(group, 'cgroup.events'), 'populated 1\nfrozen 0\n');
+    fs.writeFileSync(path.join(group, 'cgroup.stat'), 'nr_descendants 0\nnr_dying_descendants 0\n');
+    fs.writeFileSync(members, '21\n58\n999\n');
+    const observations = vi.fn(() => { guardianGroupIdentity(group, [21, 58]); });
+    f.state.observeOwner = observations;
+    if (fault === 'lost acknowledgement') f.state.lose = 'stop owner';
+    let revoked = false;
+    const validate = () => { if (revoked) throw Error('admission revoked'); };
+    vi.useFakeTimers();
+    try {
+      const pending = f.driver.stop(current, validate);
+      const success = fault === 'gone' || fault === 'lost acknowledgement';
+      const checked = success ? expect(pending).resolves.toBeUndefined() : expect(pending).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.effects).toEqual(['stop backend']);
+      expect(f.receipts.at(-1)).toBe('previous stop owner intent');
+      expect(observations).toHaveBeenCalledTimes(1);
+      if (fault !== 'permanent') fs.writeFileSync(members, '58\n21\n');
+      if (fault === 'policy drift') f.state.mount = '1:999';
+      if (fault === 'admission revoked') revoked = true;
+      if (fault === 'PID reuse') vi.mocked(readProcessLifetime).mockImplementation(pid =>
+        ({ state: 'alive', identity: pid === 58 ? 'reused' : 'birth-' + pid }));
+      await vi.advanceTimersByTimeAsync(1600);
+      await checked;
+      expect(f.effects).toEqual(success ? stopping : ['stop backend']);
+      expect(f.receipts.filter(value => value.endsWith(' intent'))).toEqual(['previous stop backend intent', 'previous stop owner intent']);
+      if (success) {
+        expect(observations).toHaveBeenCalledTimes(3);
+        expect(f.driver.stopped()).toBe(true);
+        f.state.active = to;
+        startPair(f, 'target');
+        f.state.lose = '';
+        await f.driver.stop(f.identity());
+        f.state.active = from;
+        startPair(f, 'previous');
+        expect(f.loaded).toEqual({ owner: from.owner, backend: from.guardian });
+        expect(f.effects).toEqual([...stopping, ...starting, ...stopping, ...starting]);
+      }
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(group, { recursive: true, force: true });
+    }
+  });
 
 function startPair(f: ReturnType<typeof fixture>, direction: 'target' | 'previous') {
   f.driver.startGuardian(direction, f.driver.startOwner(direction));

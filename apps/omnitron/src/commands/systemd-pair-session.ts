@@ -175,8 +175,8 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         checked = true;
         return true;
       case 'attest': {
-        // Only an observation can wait out an extra process. In particular,
-        // the driver's checks after recording a stop intent remain one-shot.
+        // Only observation can wait out an extra process. Stop intents and
+        // native operations are never part of a retry.
         const { ownerPid, guardianPid, backendPid, retiredPids } = request.current;
         if (!Array.isArray(retiredPids) || !retiredPids.includes(guardianPid) ||
             !retiredPids.includes(backendPid) || guardianPid === backendPid)
@@ -189,13 +189,15 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
       }
       case 'stop': {
         const rollback = request.current.owner === original.to.owner;
-        const receipt = admitted(rollback ? 'stopping-candidate' : 'stopping');
-        const expected = rollback ? receipt.rollbackOwner : receipt.plan.before;
-        if (!expected || !isDeepStrictEqual({ ...expected, ...request.current }, expected) ||
-            Object.keys(expected).some(key => !['console', 'consoleCommit'].includes(key) && !Object.hasOwn(request.current, key)))
-          throw Error('Unreviewed process retirement');
-        driver.stop(request.current);
-        return true;
+        const revalidate = () => {
+          const receipt = admitted(rollback ? 'stopping-candidate' : 'stopping');
+          const expected = rollback ? receipt.rollbackOwner : receipt.plan.before;
+          if (!expected || !isDeepStrictEqual({ ...expected, ...request.current }, expected) ||
+              Object.keys(expected).some(key => !['console', 'consoleCommit'].includes(key) && !Object.hasOwn(request.current, key)))
+            throw Error('Unreviewed process retirement');
+        };
+        revalidate();
+        return driver.stop(request.current, revalidate).then(() => true);
       }
       case 'stopped':
         return driver.stopped();

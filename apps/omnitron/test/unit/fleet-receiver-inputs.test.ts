@@ -6,6 +6,7 @@ import { afterEach, expect, it } from 'vitest';
 import { sha } from '../../src/services/fleet-delivery-inputs.js';
 import { importReceiver, loadReceiver, receiverRequest } from '../../src/services/fleet-receiver-inputs.js';
 import { importKernelBuild, resolveKernelBuild } from '../../src/services/kernel-catalog.js';
+import qualified from '../../src/shared/qualified-system-operator.json' with { type: 'json' };
 import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
 
 const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -18,14 +19,13 @@ const verifier = { name: '@xec-sh/linux-fs', version: release.version, source: r
 const temporary: string[] = [];
 afterEach(() => { for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true }); });
 
-async function fixture() {
+async function fixture(commit = sha('supervisor').slice(0, 40)) {
   const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'receiver-inputs-'));
   temporary.push(home);
   const write = (file: string, bytes: Buffer, mode = 0o600) => fs.writeFileSync(file, bytes, { mode });
   const inventoryDirectory = path.join(home, 'inventory'), operatorDirectory = path.join(home, 'operator');
   const source = path.join(home, 'runtime'), dist = path.join(source, 'packages/0/dist');
   for (const dir of [inventoryDirectory, operatorDirectory, dist]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const commit = sha('supervisor').slice(0, 40);
   write(path.join(dist, 'BUILD.json'), pretty({ commit, dirty: false, builtAt: '2026-01-01' }));
   write(path.join(source, 'node'), Buffer.from('inert'), 0o700);
   const runtime = pretty({ protocol: 1, sha256: await runtimeArtifactDigest(source), platform: 'linux', arch: 'x64',
@@ -45,7 +45,7 @@ async function fixture() {
   });
   const mixed = trip('mixed', 2, [2, 3, 4]), retained = trip('retained');
   const evidence = { mode: 'passive-install', confirmations: ['source', 'source', 'installed'], selected: false,
-    operatorReview: '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436',
+    operatorReview: qualified.review,
     repeat: trip('repeat'), delivered: trip('delivered') };
   const inboxId = randomUUID(), nodeId = randomUUID();
   const binding = path.join(home, 'binding.json'), qualification = path.join(home, 'receiver-proof.json');
@@ -160,12 +160,29 @@ it('rejects a partial rehearsal, selection, reused returns and an unrelated proo
   await expect(f.submit()).rejects.toThrow('independent receiver returns');
 });
 
+it('refuses the delivered operator as its own receiver even with reissued receipts', async () => {
+  const sameCommit = await fixture(qualified.commit);
+  await expect(sameCommit.submit()).rejects.toThrow('independent receiver');
+  const f = await fixture();
+  f.native.runtime = f.descriptor.entry.artifact = f.ci.entry.artifact = qualified.artifact;
+  f.ci.catalogReview = sha(JSON.stringify(f.ci.entry) + '\n');
+  f.issue();
+  await expect(f.submit()).rejects.toThrow('independent receiver');
+});
+
 it('requires an independent native archive from the exact chain of qualified builds', async () => {
   const f = await fixture();
   f.issue({ proof: { builds: [{ ...builds[0], attempt: 3 }, ...builds.slice(1)] } });
   await expect(f.submit()).rejects.toThrow('inventory differs');
-  f.issue({ proof: { run: '50748353312' } });
-  await expect(f.submit()).rejects.toThrow('independent receiver');
+  const originalRun = f.native.runId;
+  for (const run of [qualified.nativeRun, qualified.proofRun]) {
+    f.issue({ proof: { run: String(run) } });
+    await expect(f.submit()).rejects.toThrow('independent receiver');
+    f.native.runId = run;
+    f.issue();
+    await expect(f.submit()).rejects.toThrow('independent receiver');
+    f.native.runId = originalRun;
+  }
   f.native.archive = sha('other');
   f.issue();
   await expect(f.submit()).rejects.toThrow('independent receiver');

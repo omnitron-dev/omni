@@ -7,11 +7,16 @@ import { readOwnedServiceBytes, serviceReadFlags } from '../commands/service-rec
 import { verifyOperatorInputs } from '../commands/system-delivery-inputs.js';
 import { inboxIdPattern } from '../commands/system-delivery-site.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
+import operatorPin from '../shared/qualified-system-operator.json' with { type: 'json' };
 import { recordDelivery, sha } from './fleet-delivery-inputs.js';
 import { MAX_KERNEL_ARCHIVE_BYTES, resolveKernelBuild } from './kernel-catalog.js';
 import { isSshHostFingerprint } from './node-host-key.js';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const deliveredOperator = z.strictObject({
+  commit: z.string().regex(/^[a-f0-9]{40}$/), artifact: digest,
+  nativeRun: z.int().positive(), proofRun: z.int().positive(), review: digest,
+}).refine(pin => pin.nativeRun !== pin.proofRun).parse(operatorPin);
 const inboxId = z.string().regex(inboxIdPattern);
 export const receiverRequest = z.strictObject({
   operation: z.enum(['review', 'install', 'inspect']), inboxId, manifest: digest, review: digest.optional(),
@@ -52,7 +57,7 @@ const qualification = z.strictObject({
   schema: z.literal(1), activationAuthorized: z.literal(false), review: digest, descriptor: inventory,
   evidence: z.strictObject({
     mode: z.literal('passive-install'), confirmations: z.tuple([z.literal('source'), z.literal('source'), z.literal('installed')]),
-    selected: z.literal(false), operatorReview: z.literal('30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436'),
+    selected: z.literal(false), operatorReview: z.literal(deliveredOperator.review),
     repeat: additional, delivered: additional,
   }),
   systemProofSha256: digest,
@@ -124,9 +129,9 @@ export function receiverCatalogReview(dir: string, review: string, file: string,
   const { mixed, retained, finalRevision, resultSha256, run } = JSON.parse(system.toString('utf8'));
   if (entry.commit !== op.operator || entry.artifact !== op.operatorDigest ||
       entry.archive !== op.archiveSha256 || entry.bytes !== op.bytes ||
-      entry.commit === '38633764f2b058771b17e0acc258795b701d67f5' ||
-      entry.artifact === '4cf84538d2ff49657b4e677e49535952510d135d6c2e9c14c69faecf0443111d' ||
-      [Number(run), JSON.parse(native.toString('utf8')).runId].some(id => [50752013121, 50748353312].includes(id)))
+      entry.commit === deliveredOperator.commit || entry.artifact === deliveredOperator.artifact ||
+      [Number(run), JSON.parse(native.toString('utf8')).runId].some(id =>
+        id === deliveredOperator.nativeRun || id === deliveredOperator.proofRun))
     throw Error('Expected an independent receiver matching the qualified native archive');
 
   // Reconstruct the exact system-transition.json emitted by the isolated runner.

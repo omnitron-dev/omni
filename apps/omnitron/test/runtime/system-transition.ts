@@ -2,6 +2,7 @@ import '@xec-sh/cli/globals';
 import assert from 'node:assert/strict';
 import { tsImport } from 'tsx/esm/api';
 import { readInventory } from '../../../../.xec/host-update/receiver-rehearsal.js';
+import { readDeliveryReview } from '../../../../.xec/host-update/system-transition.js';
 import { verifyTreeReply } from '../../../../.xec/host-update/tree-verifier.js';
 import type { DeliveredOperator } from './transition-delivery.js';
 import type { Native } from './transition-evidence.js';
@@ -93,6 +94,8 @@ mark('install-verified-runtimes');
 const receiverReview = env['RECEIVER_REVIEW'];
 assert(receiverReview && /^[0-9a-f]{64}$/.test(receiverReview));
 const expected = await verifyRuntimeArtifact(operator);
+const operatorReview = env['CHECK_DELIVERY'] === 'true' ? await readDeliveryReview(tmp, operator,
+  { commit: operatorCommit, artifact: expected.sha256, run: Number(env['GITHUB_RUN_ID']) }) : undefined;
 const { descriptor, archive, binary } = await readInventory(tmp, operatorCommit, expected.sha256, receiverReview);
 const helper = base + '/verify-tree';
 const confirmations: string[] = [];
@@ -177,10 +180,9 @@ try {
     let file: string;
     let delivered: DeliveredOperator | undefined;
     if (prefix === 'delivered') {
-      assert(fixed && env['CHECK_DELIVERY'] === 'true');
+      assert(fixed && operatorReview);
       mark('receive-operator-and-plan');
       const { exerciseDelivery } = await source('./transition-delivery.ts') as typeof import('./transition-delivery.js');
-      const operatorReview = '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436';
       delivered = await exerciseDelivery({ base, tmp, receiver: builds.operator,
         receiverDigest: operatorHash, site, plan, hostReview, operatorReview, confirmReceiver, descriptor, binary, archive });
       file = delivered.planFile;

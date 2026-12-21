@@ -14,7 +14,7 @@ async function sha256(file) {
 }
 
 /** Decode with the already qualified local SDK; never execute code from the download. */
-export async function retainNativeRuntime({ directory, localRuntime, readerCommit, readerArtifact, evidence, context, download, observeOnly }) {
+export async function retainNativeRuntime({ directory, localRuntime, readerCommit, readerArtifact, evidence, context, download, observeOnly, checkoutReader = false }) {
   async function verify(root) {
     const proof = await json(path.join(root, 'NATIVE.json'));
     if (proof.schema !== 1 || proof.commit !== context.commit || proof.previous !== context.previous ||
@@ -61,15 +61,25 @@ export async function retainNativeRuntime({ directory, localRuntime, readerCommi
     const proof = await verify(temporary);
     const runtime = path.join(temporary, 'runtime');
     await fs.mkdir(runtime, { mode: 0o700 });
-    // Older sealed readers let open(2) mask file execute bits. Scope the mask
-    // to this extraction, retaining the operator's read/write restrictions.
-    const readerUrl = pathToFileURL(path.join(localRuntime, 'packages/0/dist/release/frozen-installation.js')).href;
-    const worker = `process.umask(process.umask() & 0o666);
+    if (checkoutReader) {
+      // The transition harness is restoring the independent SDK itself.
+      // Neither the candidate nor the downloaded releases can supply code.
+      const { tsImport } = await import('tsx/esm/api');
+      const { extractFrozenArchive } = await tsImport('../apps/omnitron/src/release/frozen-installation.ts', import.meta.url);
+      context.signal?.throwIfAborted();
+      await extractFrozenArchive(path.join(temporary, 'runtime.tgz'), runtime);
+      context.signal?.throwIfAborted();
+    } else {
+      // Older sealed readers let open(2) mask file execute bits. Scope the mask
+      // to this extraction, retaining the operator's read/write restrictions.
+      const readerUrl = pathToFileURL(path.join(localRuntime, 'packages/0/dist/release/frozen-installation.js')).href;
+      const worker = `process.umask(process.umask() & 0o666);
 const [reader, archive, root] = process.argv.slice(1);
 await (await import(reader)).extractFrozenArchive(archive, root);`;
-    await releaseCommand(temporary, process.execPath,
-      ['--input-type=module', '-e', worker, readerUrl, path.join(temporary, 'runtime.tgz'), runtime],
-      { envMode: 'replace', env: {}, signal: context.signal, timeoutMs: 600_000 });
+      await releaseCommand(temporary, process.execPath,
+        ['--input-type=module', '-e', worker, readerUrl, path.join(temporary, 'runtime.tgz'), runtime],
+        { envMode: 'replace', env: {}, signal: context.signal, timeoutMs: 600_000 });
+    }
     await verifyExtracted(temporary, proof);
     await fs.rename(temporary, directory);
     return path.join(directory, 'runtime');

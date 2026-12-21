@@ -8,6 +8,7 @@ import { retainNativeRuntime } from '../native-delivery.mjs';
 import policy from '../release-policy.mjs';
 import { verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { digest, uuid } from './inventory.js';
+import { readInventory, stageInventory } from './receiver-rehearsal.js';
 
 const revision = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -50,7 +51,7 @@ export async function restoreBuild(pin, operator, localRuntime, directory, provi
     throw Error('Pinned workflow revision or qualification attempt changed');
   // Never use a cached runtime as a substitute for a newly downloaded artifact.
   const scratch = await fs.mkdtemp(path.join(directory, 'qualified-'));
-  const runtime = await retain({ directory: path.join(scratch, 'native'), localRuntime, readerCommit: operator,
+  const runtime = await retain({ directory: path.join(scratch, 'native'), localRuntime, readerCommit: operator, checkoutReader: true,
     context, evidence, download: async destination => {
       await provider.downloadNative(context, evidence, destination);
       const receipt = await read(path.join(destination, 'NATIVE.json'));
@@ -61,9 +62,29 @@ export async function restoreBuild(pin, operator, localRuntime, directory, provi
   await fs.copyFile(path.join(scratch, 'native/NATIVE.json'), root + '.json', fs.constants.COPYFILE_EXCL);
 }
 
+export function receiverEvidence(result, mode) {
+  const full = mode === 'true';
+  const expected = full ? ['source', 'source', 'installed'] : ['source'];
+  if ((!full && mode !== 'false') || !isDeepStrictEqual(result.confirmations, expected) ||
+      !Array.isArray(result.additional) || result.additional.length !== (full ? 2 : 0) ||
+      result.delivery !== (full ? '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436' : undefined))
+    throw Error('Missing matching first execution or installation confirmation');
+  const seen = new Set([result.mixed.hostReview, result.mixed.review, result.retained.hostReview, result.retained.review]);
+  for (const record of result.additional) {
+    if (!digest(record?.review) || !digest(record.hostReview) || seen.has(record.review) || seen.has(record.hostReview) ||
+        record.hostReview === record.review || record.stacks !== 3 || record.applications !== 3 ||
+        !isDeepStrictEqual(record.revisions, result.retained.revisions))
+      throw Error('Additional system returns must be independently reviewed');
+    seen.add(record.review);
+    seen.add(record.hostReview);
+  }
+  return { mode: full ? 'passive-install' : 'first-execution', confirmations: expected,
+    ...(full && { selected: false, operatorReview: result.delivery, repeat: result.additional[0], delivered: result.additional[1] }) };
+}
+
 export async function qualifySystemTransition(operation, env = process.env) {
   const { RUNNER_TEMP: temp, OPERATOR: operator, TARGET_NODE: node, QUALIFICATION: intent } = env;
-  if (!['restore', 'verify'].includes(operation) || process.platform !== 'linux' || process.arch !== 'x64' ||
+  if (!['restore', 'inventory', 'verify'].includes(operation) || process.platform !== 'linux' || process.arch !== 'x64' ||
       process.getuid() === 0 || !path.isAbsolute(temp) || !uuid(intent) || node !== process.versions.node ||
       env.GITHUB_ACTIONS !== 'true' || env.GITHUB_REPOSITORY !== policy.repository ||
       env.GITHUB_REF !== 'refs/heads/' + policy.branch || !revision(env.GITHUB_SHA))
@@ -87,16 +108,26 @@ export async function qualifySystemTransition(operation, env = process.env) {
     await verifyRuntimeArtifact(runtime, pin.runtime);
     if (!isDeepStrictEqual(await read(runtime + '.json'), pin)) throw Error('Retained runtime receipt changed');
   }
+  if (operation === 'inventory') return stageInventory(temp, operatorRoot, operator, reader.sha256);
   const file = path.join(temp, 'system-transition.json');
   const stat = await fs.lstat(file);
   if (!stat.isFile() || stat.size > 1024 * 1024) throw Error('Invalid system transition result file');
   const bytes = await fs.readFile(file);
   const result = JSON.parse(bytes.toString('utf8'));
   checkRoundTrip(result, builds, reader.sha256);
+  const { descriptor } = await readInventory(temp, operator, reader.sha256, env.RECEIVER_REVIEW);
+  if (result.receiverReview !== env.RECEIVER_REVIEW || !digest(result.receiverReview))
+    throw Error('The privileged rehearsal lacks the reviewed receiver inventory');
   const summary = { schema: 2, intent, workflow: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
     mixed: result.mixed, retained: result.retained, finalRevision: result.finalRevision,
     operator, operatorDigest: reader.sha256, builds, applied: true, restored: true,
     resultSha256: createHash('sha256').update(bytes).digest('hex') };
-  await fs.writeFile(path.join(temp, 'system-transition-proof.json'), JSON.stringify(summary, null, 2) + '\n',
+  const proof = JSON.stringify(summary, null, 2) + '\n';
+  await fs.writeFile(path.join(temp, 'receiver-proof.json'), JSON.stringify({
+    schema: 1, activationAuthorized: false, review: result.receiverReview, descriptor,
+    evidence: receiverEvidence(result, env.CHECK_DELIVERY),
+    systemProofSha256: createHash('sha256').update(proof).digest('hex'),
+  }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  await fs.writeFile(path.join(temp, 'system-transition-proof.json'), proof,
     { flag: 'wx', mode: 0o600 });
 }

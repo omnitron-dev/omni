@@ -12,6 +12,7 @@ interface Delivery {
   tmp: string;
   receiver: string;
   receiverDigest: string;
+  confirmReceiver: (directory: string) => Promise<void>;
   site: { account: string; instance: string; state: string };
   plan: unknown;
   hostReview: string;
@@ -96,11 +97,13 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
   const admin = ['-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', 'OMNITRON_HOME=' + maintenance];
   const adminCli = (runtime: string) => [...admin, runtime + '/node', runtime + '/packages/0/dist/cli/omnitron.js', '--json'];
   const installedReceiver = maintenance + '/runtime/releases/' + receiverDigest;
+  await inputs.confirmReceiver(receiver);
   const install = JSON.parse(await root('/usr/bin/env', ...adminCli(receiver), 'backend', 'install', receiver));
   assert.equal(install.ok, true);
   assert.equal(install.data.id, receiverDigest);
   assert.equal(install.data.directory, installedReceiver);
   assert.equal(install.data.selected, false);
+  await inputs.confirmReceiver(installedReceiver);
   const adminSelection = async () => {
     const response = JSON.parse(await root('/usr/bin/env', ...adminCli(installedReceiver), 'backend', 'installation'));
     assert.equal(response.ok, true);

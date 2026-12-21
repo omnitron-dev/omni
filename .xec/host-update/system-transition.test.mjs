@@ -3,10 +3,24 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { checkRoundTrip, restoreBuild, reviewInputs } from './system-transition.js';
+import { checkRoundTrip, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
 
 const builds = JSON.parse(await fs.readFile(new URL('./system-transition-builds.json', import.meta.url), 'utf8'));
 const operator = '1'.repeat(40);
+
+test('initial inventory, repeat and installed receiver require different evidence', () => {
+  const record = (h, r) => ({ hostReview: h.repeat(64), review: r.repeat(64), stacks: 3, applications: 3, revisions: [5, 5, 5] });
+  const first = { mixed: record('1', '2'), retained: record('3', '4'), confirmations: ['source'], additional: [] };
+  const full = { ...first, delivery: '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436',
+    confirmations: ['source', 'source', 'installed'], additional: [record('5', '6'), record('7', '8')] };
+  assert.equal(receiverEvidence(first, 'false').mode, 'first-execution');
+  assert.equal(receiverEvidence(full, 'true').selected, false);
+  assert.throws(() => receiverEvidence(full, 'false'));
+  assert.throws(() => receiverEvidence(first, 'true'));
+  for (const delta of [{ delivery: 'd'.repeat(64) }, { confirmations: ['source', 'source'] },
+    { additional: [full.additional[0], full.additional[0]] }, { additional: [first.retained, full.additional[1]] }])
+    assert.throws(() => receiverEvidence({ ...full, ...delta }, 'true'));
+});
 
 test('qualify the exact mixed chain with an independent operator', () => {
   reviewInputs(builds, operator, '24.10.0');
@@ -40,6 +54,7 @@ test('the reviewed job attempt and all receipt fields are bound before extractio
   const run = () => restoreBuild(pin, operator, operatorRoot, temp, provider, async options => {
     assert.equal(options.localRuntime, operatorRoot);
     assert.equal(options.readerCommit, operator);
+    assert.equal(options.checkoutReader, true);
     await fs.mkdir(options.directory);
     await options.download(options.directory);
     extracted++;

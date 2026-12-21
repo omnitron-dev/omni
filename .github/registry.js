@@ -26,13 +26,18 @@ export function checkArchive(bytes, pin) {
     throw Error('Package manager integrity mismatch');
 }
 
-export async function provisionManager(dir, pin, token) {
+async function checkedDownload(pin, token) {
   const response = await fetch(pin.url, {
     headers: { authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(120000),
   });
-  if (!response.ok) throw Error('Registry package manager download failed: ' + response.status);
+  if (!response.ok) throw Error('Registry archive download failed: ' + response.status);
   const bytes = Buffer.from(await response.arrayBuffer());
   checkArchive(bytes, pin);
+  return bytes;
+}
+
+export async function provisionManager(dir, pin, token) {
+  const bytes = await checkedDownload(pin, token);
   const bin = join(dir, 'bin');
   await mkdir(bin, { mode: 0o700 });
   const archive = join(dir, 'pnpm.tgz');
@@ -61,6 +66,19 @@ async function main() {
   const lock = await readFile('pnpm-lock.yaml', 'utf8');
   const pin = managerPin(spec, lock);
   const token = await login();
+  if (process.argv[2] === '--tree-verifier') {
+    if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' ||
+        process.env.GITHUB_WORKFLOW !== 'Qualify an isolated system service transition')
+      throw Error('The receiver archive belongs to the isolated system transition workflow');
+    const release = JSON.parse(await readFile(new URL('../.xec/host-update/linux-fs.json', import.meta.url), 'utf8'));
+    if (!/^\d+\.\d+\.\d+$/.test(release.version)) throw Error('Expected an exact Xec release');
+    const url = registry + '@xec-sh/linux-fs/-/linux-fs-' + release.version + '.tgz';
+    const bytes = await checkedDownload({ url, integrity: release.integrity }, token);
+    if (bytes.length !== release.bytes) throw Error('Unexpected Xec archive size');
+    const file = join(RUNNER_TEMP, 'linux-fs.tgz');
+    await writeFile(file, bytes, { mode: 0o600, flag: 'wx' });
+    await appendFile(GITHUB_ENV, 'XEC_LINUX_FS_ARCHIVE=' + file + '\n');
+  }
   const dir = await mkdtemp(join(RUNNER_TEMP, 'omni-pnpm-'));
   const pnpm = await provisionManager(dir, pin, token);
   const settings = {

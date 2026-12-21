@@ -1,6 +1,8 @@
 import '@xec-sh/cli/globals';
 import assert from 'node:assert/strict';
 import { tsImport } from 'tsx/esm/api';
+import { readInventory } from '../../../../.xec/host-update/receiver-rehearsal.js';
+import { verifyTreeReply } from '../../../../.xec/host-update/tree-verifier.js';
 import type { Native } from './transition-evidence.js';
 
 // Xec reads TS entry files before a workspace build. Resolve NodeNext .js
@@ -86,7 +88,32 @@ async function reportGroupCounts() {
   }
 }
 mark('install-verified-runtimes');
+const receiverReview = env['RECEIVER_REVIEW'];
+assert(receiverReview && /^[0-9a-f]{64}$/.test(receiverReview));
+const expected = await verifyRuntimeArtifact(operator);
+const { descriptor, archive, binary } = await readInventory(tmp, operatorCommit, expected.sha256, receiverReview);
+const helper = base + '/verify-tree';
+const confirmations: string[] = [];
+const verifiedHash = async (file: string, digest: string) => {
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  const result = await root('/usr/bin/sha256sum', '--', file);
+  assert(result.ok && !result.stderr && result.stdout === digest + '  ' + file + '\n');
+};
+const confirmReceiver = async (directory: string) => {
+  assert(directory === builds.operator || directory === '/root/.omnitron-maintenance/runtime/releases/' + expected.sha256);
+  await verifiedHash(helper, descriptor.verifier.sha256);
+  const result = await root(helper, directory, descriptor.tree.sha256);
+  verifyTreeReply(descriptor.tree, result);
+  await verifiedHash(directory + '/RUNTIME.json', descriptor.manifestSha256);
+  confirmations.push(directory === builds.operator ? 'source' : 'installed');
+};
 await root('/usr/bin/mkdir', '-m', '0755', base);
+await root('/usr/bin/install', '-m', '0500', '--', binary, helper);
+await checkAdministratorPath(helper);
+await verifiedHash(helper, descriptor.verifier.sha256);
+const received = base + '/receiver.tgz';
+await root('/usr/bin/install', '-m', '0600', '--', archive, received);
+await verifiedHash(received, descriptor.entry.archive);
 let operatorHash = '';
 for (const [name, source] of Object.entries({ operator, a, b, c })) {
   const destination = builds[name as keyof typeof builds];
@@ -96,13 +123,19 @@ for (const [name, source] of Object.entries({ operator, a, b, c })) {
   const stamp = await fs.readJson(path.join(source, 'packages/0/dist/BUILD.json'));
   assert.equal(stamp.dirty, false);
   assert.equal(stamp.commit, pin ? pin.commit : operatorCommit);
-  await root('/usr/bin/cp', '-a', '--no-preserve=ownership', '--', source, destination);
-  // Expose only executable directories and readable files to the dedicated
-  // account. Leave executable bits of files unchanged for the native seal.
-  await root('/usr/bin/find', destination, '-type', 'd', '-exec', '/usr/bin/chmod', '0755', '{}', '+');
-  await root('/usr/bin/find', destination, '-type', 'f', '-exec', '/usr/bin/chmod', 'a+r,go-w', '{}', '+');
-  // The native verifier checks every entry against its own UID. Audit the
-  // installed copy as its owner with the independent, sealed CLI.
+  if (name === 'operator') {
+    // The sealed receiver must not execute even its own "runtime verify"
+    // until the independent Xec binary has verified the deployed tree.
+    await root('/usr/bin/mkdir', '-m', '0755', destination);
+    await root('/usr/bin/tar', '--no-same-owner', '-xzpf', received, '-C', destination);
+    await confirmReceiver(destination);
+    mark('receiver-tree-before-first-execution');
+  } else {
+    await root('/usr/bin/cp', '-a', '--no-preserve=ownership', '--', source, destination);
+    await root('/usr/bin/find', destination, '-type', 'd', '-exec', '/usr/bin/chmod', '0755', '{}', '+');
+    await root('/usr/bin/find', destination, '-type', 'f', '-exec', '/usr/bin/chmod', 'a+r,go-w', '{}', '+');
+  }
+  // Independently retain the ordinary native protocol check for all four builds.
   const verified = JSON.parse((await root('/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
     builds.operator + '/node', builds.operator + '/packages/0/dist/cli/omnitron.js', '--json',
     'runtime', 'verify', destination)).stdout);
@@ -147,7 +180,7 @@ try {
       const { exerciseDelivery } = await source('./transition-delivery.ts') as typeof import('./transition-delivery.js');
       const operatorReview = '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436';
       ({ planFile: file, node, cli } = await exerciseDelivery({ base, tmp, receiver: builds.operator,
-        receiverDigest: operatorHash, site, plan, hostReview, operatorReview }));
+        receiverDigest: operatorHash, site, plan, hostReview, operatorReview, confirmReceiver }));
       assert.deepEqual(await observer.read(false), { host, revision }, 'Passive receipt changed the live inventory');
       delivery = operatorReview;
       mark('verified-passive-delivery');
@@ -231,19 +264,22 @@ try {
   assert.deepEqual(await observer.read(false), current);
   const { restored: retainedReturn, ...retained } = await roundTrip(observer, 'retained');
   let restored = retainedReturn;
+  const additional: typeof retained[] = [];
   if (env['CHECK_DELIVERY'] === 'true') {
     // Reproduce the unchanged selector twice with the candidate itself
     // before independently exercising the received archive.
-    const repeated = await roundTrip(observer, 'repeat');
+    const { restored: repeatedReturn, ...repeated } = await roundTrip(observer, 'repeat');
+    assert.equal(repeatedReturn.apps.length, 3);
     assert.deepEqual(repeated.revisions, retained.revisions);
     assert.notEqual(repeated.hostReview, retained.hostReview);
     assert.notEqual(repeated.review, retained.review);
     mark('verified-repeat-return');
-    const delivered = await roundTrip(observer, 'delivered');
+    const { restored: deliveredReturn, ...delivered } = await roundTrip(observer, 'delivered');
     assert.deepEqual(delivered.revisions, retained.revisions);
     assert.notEqual(delivered.hostReview, retained.hostReview);
     assert.notEqual(delivered.review, retained.review);
-    restored = delivered.restored;
+    restored = deliveredReturn;
+    additional.push(repeated, delivered);
     mark('verified-delivered-return');
   }
   mark('review-and-restore-backend');
@@ -254,7 +290,8 @@ try {
   await verifyTransitionProjects(site);
   await verifyTransitionRelease(site);
   await fs.writeFile(outfile, JSON.stringify({ schema: 2, operator: operatorHash, owner: owner.runtime, backend: backend.runtime,
-    target: target.runtime, applied: true, restored: true, mixed, retained, finalRevision: final.revision, delivery }),
+    target: target.runtime, applied: true, restored: true, mixed, retained, finalRevision: final.revision,
+    delivery, receiverReview, additional, confirmations }),
   { mode: 0o600, flag: 'wx' });
   mark('verified-return');
 } finally {

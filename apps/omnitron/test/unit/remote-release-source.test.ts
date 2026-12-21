@@ -842,6 +842,7 @@ describe('prepared source of one registered remote release', () => {
     };
     let launched: { id: string; manifestSha256: string; artifactSha256: string } | undefined;
     let observedPid = 102;
+    let unhealthyRelease: string | null = null;
     let loseLaunchReply = false;
     let failInstallation = false;
     let retained: StoppedReleaseEvidence | undefined;
@@ -853,8 +854,11 @@ describe('prepared source of one registered remote release', () => {
     let attempts = 0;
     const expiresAt = Date.now() + 120_000;
     const read = vi.fn(async (method: string, body?: { operationId: string; stoppedReleaseFor?: string; keepInfrastructure?: boolean }) => {
-      if (handoff && method === 'getHealth') return { apps: Object.fromEntries(inv.execution.apps.map(app =>
-        [app.name, { generation: app.generation, status: inv.execution.stack === 'deployed-b' ? 'unhealthy' : 'healthy', checks: [] }])) };
+      if ((handoff || registrationMode === 'qualified') && method === 'getHealth') {
+        const unhealthy = inv.execution.stack === 'deployed-b' || launched?.id === unhealthyRelease;
+        return { apps: Object.fromEntries(inv.execution.apps.map(app =>
+          [app.name, { generation: app.generation, status: unhealthy ? 'unhealthy' : 'healthy', checks: [] }])) };
+      }
       if (handoff && method === 'inspectNodeHandoff') {
         if (!overlap) throw Object.assign(Error('Unknown operation'), { code: 'PEER_METHOD_NOT_FOUND' });
         return { protocol: 1, project: 'sample', stack: 'test', definition: inv.definition, membership: '6'.repeat(64),
@@ -1244,8 +1248,49 @@ describe('prepared source of one registered remote release', () => {
         await expect(rpc.deployReviewedRelease(confirm)).resolves.toMatchObject({ selectedRelease: { id: name } });
         expect(stopCount()).toBe(1);
         expect(launches).toHaveLength(2);
+        // A confirmed candidate can fail readiness while its original processes still own the release.
+        const confirmed = await rpc.getStack(scope);
+        const launch = confirmed.launchConfirmation!;
+        expect(confirmed).toMatchObject({
+          deploymentOperation: { phase: 'confirmed', review: confirm.review, release: name, rollbackRelease: fallback, recoveryRunId: runId },
+          launchConfirmation: { id: name, manifestSha256: next.manifestSha256, nodeId, observedAt: expect.any(String) },
+          health: { status: 'healthy' },
+        });
+        const { pid, generation } = launch.apps[0]!;
+        unhealthyRelease = name;
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+          for (let sample = 1; sample <= 3; sample++) {
+            const observed = new Date(Date.parse(launch.observedAt!) + sample * 5000);
+            vi.setSystemTime(observed);
+            const info = await rpc.getStack(scope);
+            expect(info.launchConfirmation).toEqual(launch);
+            expect(info.deploymentOperation).toEqual(confirmed.deploymentOperation);
+            expect(info).toMatchObject({
+              status: 'running', infrastructure: { ready: true },
+              selectedRelease: { id: name, manifestSha256: next.manifestSha256 },
+              apps: [{ name: 'main', status: 'online', pid, generation, health: 'unhealthy',
+                release: { state: 'confirmed', launchId: generation, releaseId: name, manifestSha256: next.manifestSha256 } }],
+              health: { status: 'unhealthy', observedAt: observed.toISOString(),
+                apps: [{ name: 'main', node: launch.node, status: 'unhealthy' }] },
+            });
+          }
+        } finally { vi.useRealTimers(); }
+        // The original schema cannot be selected. The qualified return needs a fresh, ordinary review.
+        await expect(rpc.checkRelease({ ...scope, release: id })).resolves.toMatchObject({
+          ok: false, migrationHistory: { kind: 'existing-history-changed' },
+        });
         const returning = await rpc.checkRelease({ ...scope, release: fallback });
-        expect(returning, returning.because).toMatchObject({ ok: true, deployment: { release: fallback } });
+        expect(returning, returning.because).toMatchObject({ ok: true, deployment: {
+          nodeId, release: fallback, prepared: back.digest, rollback: { release: name, prepared: next.digest },
+          stop: { digest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+        } });
+        expect(returning.deployment!.digest).not.toBe(confirm.review);
+        expect(returning.deployment!.recoveryOf).toBeUndefined();
+        expect(returning.deployment!.postWriteRecovery).toBeUndefined();
+        expect(journal.inspect(scope).placement?.selected?.release).toBe(name);
+        expect(stopCount()).toBe(1);
+        expect(launches).toHaveLength(2);
         await expect(rpc.deployReviewedRelease({ ...scope, release: fallback, review: returning.deployment!.digest }))
           .resolves.toMatchObject({ selectedRelease: { id: fallback }, status: 'running' });
         expect(stopCount()).toBe(2);

@@ -352,18 +352,7 @@ test('automatic return requires the controller to bind the failed launch, with n
   assert.equal(invocations.at(-1), reverse.digest);
 });
 
-async function retained(t, sample, transition = 'preserve') {
-  const f = await fixture(t);
-  const { first, second, projects, plan, forward, starts, serving, select, operation } = f;
-  const proof = { mode: 'applications-only', continuity: 'interrupted', owner: hash('owner'), inventory: hash('inventory'),
-    sourcePlacement: hash('source'), infrastructure: hash('infra'), forward: hash('target'), rollback: hash('previous') };
-  forward.preservation = proof;
-  const reverse = { ...plan(first, second), preservation: { ...proof,
-    sourcePlacement: hash('changed'), forward: proof.rollback, rollback: proof.forward } };
-  projects.checkRelease = async r => {
-    assert.equal(r.infrastructure, transition);
-    return { ok: true, deployment: r.release === first.release ? reverse : forward };
-  };
+function observeLaunch(projects, sample) {
   const get = projects.getStack;
   let i = 0;
   projects.getStack = async () => {
@@ -377,6 +366,22 @@ async function retained(t, sample, transition = 'preserve') {
     }
     return info;
   };
+  return () => i;
+}
+
+async function retained(t, sample, transition = 'preserve') {
+  const f = await fixture(t);
+  const { first, second, projects, plan, forward, starts, serving, select, operation } = f;
+  const proof = { mode: 'applications-only', continuity: 'interrupted', owner: hash('owner'), inventory: hash('inventory'),
+    sourcePlacement: hash('source'), infrastructure: hash('infra'), forward: hash('target'), rollback: hash('previous') };
+  forward.preservation = proof;
+  const reverse = { ...plan(first, second), preservation: { ...proof,
+    sourcePlacement: hash('changed'), forward: proof.rollback, rollback: proof.forward } };
+  projects.checkRelease = async r => {
+    assert.equal(r.infrastructure, transition);
+    return { ok: true, deployment: r.release === first.release ? reverse : forward };
+  };
+  const probes = observeLaunch(projects, sample);
   projects.deployReviewedRelease = async r => {
     assert.equal(r.infrastructure, transition);
     starts.push(r.release);
@@ -384,8 +389,94 @@ async function retained(t, sample, transition = 'preserve') {
     select(serving(next, operation(next === first ? reverse : forward, 'confirmed')));
     throw Error('lost response');
   };
-  return { ...f, reverse, probes: () => i };
+  return { ...f, reverse, probes };
 }
+
+async function postWrite(t, sample) {
+  const f = await fixture(t);
+  const { first, second, projects, policy, plan, starts, serving, select, operation } = f;
+  const back = await f.add('back');
+  const recovery = { release: back.release, runId: randomUUID(), probeCommit: second.commit };
+  policy.recoveries = { [second.commit]: recovery };
+  const forward = { ...plan(second, back), postWriteRecovery: { ...recovery, proofDigest: hash('proof'),
+    incumbent: { release: first.release, prepared: first.digest } } };
+  const reverse = plan(back, second);
+  const probes = observeLaunch(projects, sample);
+  projects.checkRelease = async r => {
+    assert.equal(r.infrastructure, undefined);
+    assert.ok([back.release, second.release].includes(r.release));
+    assert.deepEqual(r.recovery, r.release === second.release ? recovery : undefined);
+    return { ok: true, deployment: r.release === second.release ? forward : reverse };
+  };
+  projects.deployReviewedRelease = async r => {
+    starts.push(r.release);
+    const next = r.release === second.release ? second : back;
+    const proof = (await projects.checkRelease(r)).deployment;
+    assert.equal(r.review, proof.digest);
+    select(serving(next, { ...operation(proof, 'confirmed'), recoveryRunId: r.recovery?.runId }));
+    throw Error('lost response');
+  };
+  return { starts, probes, reverse, run: () => f.run({ head: async () => second.commit }) };
+}
+
+test('post-write recovery observes a late failure and verifies the qualified return exactly once', async t => {
+  const { run, starts, probes } = await postWrite(t, (info, i) =>
+    info.selectedRelease.id === 'two' && i > 1 ? { status: 'unhealthy' } : {});
+  await assert.rejects(run(), /rollback confirmed: back/);
+  assert.ok(probes() >= 8);
+  await assert.rejects(run(), /already rolled back/);
+  assert.deepEqual(starts, ['two', 'back']);
+});
+
+test('post-write verification can resume after cached samples without redeploying', async t => {
+  let cached = true;
+  const { run, starts, probes } = await postWrite(t, () => cached ? { time: 1 } : {});
+  await assert.rejects(run(), /stable health/);
+  cached = false;
+  const before = probes();
+  await run();
+  assert.ok(probes() >= before + 3);
+  assert.deepEqual(starts, ['two']);
+});
+
+test('a recovered post-write launch or a mismatched return plan blocks reversal', async t => {
+  const transient = await postWrite(t, (_, i) => i <= 3 ? { status: 'unhealthy' } : {});
+  await assert.rejects(transient.run(), /no longer unhealthy/);
+  await transient.run();
+  assert.deepEqual(transient.starts, ['two']);
+  const mismatch = await postWrite(t, () => ({ status: 'unhealthy' }));
+  mismatch.reverse.rollback.prepared = hash('other');
+  await assert.rejects(mismatch.run(), /No verified return/);
+  assert.deepEqual(mismatch.starts, ['two']);
+});
+
+test('post-write recovery rejects a changed rehearsal, a different process or recovery during review', async t => {
+  for (const change of [
+    info => { info.deploymentOperation.recoveryRunId = randomUUID(); },
+    info => { info.apps[0].pid++; },
+    info => { info.infrastructure.ready = false; },
+  ]) {
+    const { run, starts } = await postWrite(t, (info, i) => {
+      if (i === 5) change(info);
+      return { status: 'unhealthy' };
+    });
+    await assert.rejects(run(), /no longer unhealthy|observed processes/);
+    assert.deepEqual(starts, ['two']);
+  }
+  const recovered = await postWrite(t, (_, i) => i < 5 ? { status: 'unhealthy' } : {});
+  await assert.rejects(recovered.run(), /no longer unhealthy/);
+  assert.deepEqual(recovered.starts, ['two']);
+});
+
+test('a cached post-write return waits for fresh confirmation and never bounces to the candidate', async t => {
+  let cached = true;
+  const { run, starts } = await postWrite(t, info =>
+    info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : cached ? { time: 1 } : {});
+  await assert.rejects(run(), /stable health/);
+  cached = false;
+  await assert.rejects(run(), /rollback confirmed: back/);
+  assert.deepEqual(starts, ['two', 'back']);
+});
 
 test('a preserved start must never authorize a request for uninterrupted service', async t => {
   const { run, starts } = await retained(t, undefined, 'seamless');
@@ -485,6 +576,11 @@ test('only an unambiguous exact rehearsal can authorize an added migration and a
   await assert.rejects(check(), /new migration/);
   runs = [run];
   assert.equal((await check()).fallback.release, fallback.release);
+  const unsafe = { release: first.release, runId: run.id, probeCommit: second.commit };
+  projects.checkRelease = async () => ({ ok: true, deployment: { ...plan(second, first), postWriteRecovery: {
+    ...unsafe, incumbent: { release: first.release, prepared: first.digest }, proofDigest: hash('proof'),
+  } } });
+  await assert.rejects(reviewSwitch(projects, policy.profile, first, second, unsafe), /recovery proof or incumbent/);
   assert.equal(starts.length, 0);
 });
 

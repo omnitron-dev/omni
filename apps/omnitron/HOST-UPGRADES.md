@@ -219,6 +219,17 @@ Unknown or degraded observations do not initiate a return. An ambiguous
 operation keeps its journal for reconciliation. A confirmed return blocks
 automatic activation of the same unsuccessful source commit.
 
+For a deployment with qualified post-write recovery, Xec also observes
+the candidate and the return release until each has three healthy samples
+at least five seconds apart. Three consecutive unhealthy samples for the
+same application on the confirmed candidate trigger a recheck of that
+launch and a new controller review of the qualified return release.
+The return must match the prepared digest and name the candidate as its
+predecessor. Xec persists this review before dispatch and resumes observation
+after a lost reply. It never switches back automatically from that return.
+Monitoring ends once verification succeeds. This migration path requires
+its own admission and cannot be combined with either preservation mode.
+
 An interrupted issuer can resume the original job once when the controller
 reports no blocked effects. Xec records the recovery digest before dispatch.
 After a terminal workspace capacity refusal, first restore capacity. With

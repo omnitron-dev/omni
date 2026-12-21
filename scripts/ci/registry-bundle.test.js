@@ -186,21 +186,67 @@ test('offline reuse binds a new receipt to unchanged inputs without modifying th
   assert.equal(await fs.readFile(path.join(result.directory, 'store/mark'), 'utf8'), 'changed');
 });
 
+function objectName(data, executable = false) {
+  const hash = createHash('sha512').update(data).digest('hex');
+  return 'store/v11/files/' + hash.slice(0, 2) + '/' + hash.slice(2) + (executable ? '-exec' : '');
+}
+
 test('pnpm staging links, local clone caches and prior policy decisions stay behind on reuse', async t => {
   const { next, root, offline } = await reuseFixture(t);
   const stale = ['store/v11/projects/old', 'store/v11/dir-clone-cache/old', 'cache/pnpm/lockfile-verified.jsonl'];
-  for (const file of [...stale, 'store/v11/files/12/blob', 'cache/pnpm/v12/metadata'])
+  const kept = [objectName('data'), 'cache/pnpm/v12/metadata'];
+  for (const file of [...stale, ...kept])
     await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true });
   const oldProject = path.join(root, stale[0]);
   await fs.symlink(path.join(root, '../deleted-stage'), oldProject);
-  for (const file of [...stale.slice(1), 'store/v11/files/12/blob', 'cache/pnpm/v12/metadata'])
+  for (const file of [...stale.slice(1), ...kept])
     await fs.writeFile(path.join(root, file), 'data');
   const { directory } = await prepareRegistryBundle(next, offline);
   for (const file of stale)
     await assert.rejects(fs.lstat(path.join(directory, file)), { code: 'ENOENT' });
-  for (const file of ['store/v11/files/12/blob', 'cache/pnpm/v12/metadata'])
+  for (const file of kept)
     assert.equal(await fs.readFile(path.join(directory, file), 'utf8'), 'data');
   assert.equal((await fs.lstat(oldProject)).isSymbolicLink(), true);
+});
+
+test('private pnpm objects support empty files and executables without sharing writes', async t => {
+  const { next, root, offline } = await reuseFixture(t);
+  const blobs = ['', 'executable', 'x'.repeat(1024 * 1024 + 1)];
+  const entries = blobs.map((data, i) => objectName(data, i === 1));
+  for (const [index, file] of entries.entries()) {
+    await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await fs.writeFile(path.join(root, file), blobs[index], { mode: index === 1 ? 0o755 : 0o644 });
+  }
+  const { directory } = await prepareRegistryBundle(next, offline);
+  for (const [index, file] of entries.entries()) {
+    const dest = path.join(directory, file);
+    assert.equal((await fs.stat(dest)).nlink, 1);
+    if (index === 1) assert.ok((await fs.stat(dest)).mode & 0o100);
+    assert.equal(await fs.readFile(dest, 'utf8'), blobs[index]);
+    await fs.writeFile(dest, 'private');
+    assert.equal(await fs.readFile(path.join(root, file), 'utf8'), blobs[index]);
+  }
+});
+
+test('offline reuse refuses an equal-size content change with the old timestamp and refuses links', async t => {
+  const { next, root, offline } = await reuseFixture(t);
+  const blob = path.join(root, objectName('data'));
+  await fs.mkdir(path.dirname(blob), { recursive: true });
+  await fs.writeFile(blob, 'data');
+  const old = await fs.stat(blob);
+  await fs.writeFile(blob, 'edit');
+  await fs.utimes(blob, old.atime, old.mtime);
+  let installs = 0;
+  const run = async (...args) => {
+    if (args[2][0] === 'install') installs++;
+    return offline.run(...args);
+  };
+  await assert.rejects(prepareRegistryBundle(next, { ...offline, run }), /content differs from its digest/);
+  await fs.unlink(blob);
+  await fs.symlink(path.join(root, 'pnpm.tgz'), blob);
+  await assert.rejects(prepareRegistryBundle(next, { ...offline, run }), /Invalid pnpm content object/);
+  assert.equal(installs, 0);
+  await assert.rejects(fs.stat(next.output), { code: 'ENOENT' });
 });
 
 test('reuse rejects a missing pin, mismatched SDK, stale tool, wrong target and altered receipt', async t => {

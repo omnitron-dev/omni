@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { cp, lstat, open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { releaseCommand } from '@xec-sh/ops/release';
 
 // A receipt covers the SDK pins, not pnpm's mutable store. Never lend a
 // writable store to another issuer. Reinstall offline from the private copy.
@@ -21,13 +22,61 @@ const config = ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', 'pnpmfi
   'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', '.pnpm-config.*']
   .map(name => ':(top,glob)**/' + name);
 
-async function regular(file, limit, read) {
+async function regular(file, limit, read, emptyAllowed = false) {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
-    assert.ok(stat.isFile() && stat.size > 0 && stat.size <= limit, 'Invalid registry bundle member');
-    return await read(handle);
+    assert.ok(stat.isFile() && (emptyAllowed || stat.size > 0) && stat.size <= limit, 'Invalid registry bundle member');
+    return await read(handle, stat);
   } finally { await handle.close(); }
+}
+
+// Node's COPYFILE_FICLONE can make full byte copies on macOS. Use the
+// native clone request for pnpm's content files on the same filesystem.
+// cp can still copy on non-cloning volumes. Neither mtime nor a successful
+// copy proves a byte match, so verify the private objects before pnpm runs.
+const content = path.join('store', 'v11', 'files');
+async function contentList(directory, signal) {
+  const files = [];
+  assert.ok((await lstat(directory)).isDirectory(), 'Expected a physical pnpm content directory');
+  for (const bucket of await readdir(directory, { withFileTypes: true })) {
+    signal?.throwIfAborted();
+    assert.ok(bucket.isDirectory() && /^[0-9a-f]{2}$/.test(bucket.name), 'Invalid pnpm content bucket');
+    const base = path.join(directory, bucket.name);
+    for (const entry of await readdir(base, { withFileTypes: true })) {
+      assert.ok(entry.isFile() && /^[0-9a-f]{126}(?:-exec)?$/.test(entry.name), 'Invalid pnpm content object');
+      files.push(path.join(bucket.name, entry.name));
+    }
+  }
+  return files.sort();
+}
+
+async function copyContent(source, destination, signal) {
+  const files = await contentList(source, signal);
+  signal?.throwIfAborted();
+  const parent = path.dirname(destination);
+  if (process.platform === 'darwin' && (await lstat(source)).dev === (await lstat(parent)).dev) {
+    await releaseCommand(parent, '/bin/cp', ['-cRPnx', source, destination], {
+      envMode: 'replace', env: { PATH: '/usr/bin:/bin' }, signal, timeoutMs: 30 * 60_000,
+    });
+  } else {
+    await cp(source, destination, { recursive: true, mode: constants.COPYFILE_FICLONE,
+      force: false, errorOnExist: true, filter() { signal?.throwIfAborted(); return true; } });
+  }
+  const copied = await contentList(destination, signal);
+  assert.ok(files.length === copied.length && files.every((item, index) => item === copied[index]),
+    'Private pnpm content inventory differs');
+  for (const name of files) {
+    signal?.throwIfAborted();
+    const expected = name.replace(path.sep, '').replace(/-exec$/, '');
+    await regular(path.join(destination, name), 512 * 1024 ** 2, async (file, stat) => {
+      assert.equal(stat.nlink, 1, 'Private pnpm content must not share hard links');
+      const h = createHash('sha512');
+      if (stat.size <= 1024 ** 2) h.update(await file.readFile());
+      else for await (const chunk of file.createReadStream({ autoClose: false, signal })) h.update(chunk);
+      assert.ok(h.digest('hex') === expected, 'Private pnpm content differs from its digest');
+    }, true);
+  }
 }
 
 async function checkArchives(root, input) {
@@ -80,6 +129,7 @@ export async function reviewBundleReuse(values, { git, project, platform, output
   return {
     source: { projectCommit: from, sha256: digest },
     async copy(data, signal) {
+      let hasContent = false;
       for (const name of ['archives', 'pnpm.tgz', 'cache', 'store']) {
         const source = path.join(root, name);
         if (name !== 'pnpm.tgz') assert.ok((await lstat(source)).isDirectory(), 'Missing registry directory');
@@ -87,13 +137,19 @@ export async function reviewBundleReuse(values, { git, project, platform, output
           recursive: true, mode: constants.COPYFILE_FICLONE, errorOnExist: true, force: false,
           async filter(file) {
             signal?.throwIfAborted();
-            if (ephemeral.has(path.relative(root, file))) return false;
+            const relative = path.relative(root, file);
+            if (ephemeral.has(relative)) return false;
+            if (relative === content) {
+              hasContent = true;
+              return false;
+            }
             const item = await lstat(file);
             assert.ok(item.isFile() || item.isDirectory(), 'Unexpected link or special file in registry data');
             return true;
           },
         });
       }
+      if (hasContent) await copyContent(path.join(root, content), path.join(data, content), signal);
     },
     async recheck(data) {
       await receipt();

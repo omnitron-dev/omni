@@ -9,13 +9,25 @@ const INITIAL_ROWS = 1_000;
 const PASS_MS = 10_000;
 type Target = 'logs' | 'sync_ingested';
 
-async function withinBudget(trx: Transaction<OmnitronDatabase>, until: number, stopped: () => boolean) {
+async function withinBudget(trx: Transaction<OmnitronDatabase>, until: number, stopped: () => boolean, deleting?: Target) {
   // Pool admission and previous committed pages consume the same pass budget.
   const ms = Math.floor(until - performance.now());
   if (ms < 1 || stopped()) return false;
-  await sql`SELECT set_config('statement_timeout', least(nullif(setting::int, 0), ${ms})::text, true)
-    FROM pg_catalog.pg_settings WHERE name='statement_timeout'`.execute(trx);
-  return performance.now() < until && !stopped();
+  // Recheck each page on its transaction's search path. Unrelated tables
+  // and the final read of the oldest row can proceed during index vacuum.
+  const idle = deleting ? sql`AND NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_stat_progress_vacuum AS v
+    WHERE v.datname = pg_catalog.current_database()
+      AND v.relid = pg_catalog.to_regclass(${deleting}::text)
+      AND v.phase IN ('vacuuming indexes', 'cleaning up indexes')
+  )` : sql``;
+  // Charge the catalog scan to the next statement. Zero disables the
+  // timeout, so clamp to one millisecond and check the deadline again below.
+  const { rows } = await sql`SELECT set_config('statement_timeout',
+    least(nullif(setting::int, 0), greatest(1, ${ms}::int -
+      ceil(extract(epoch FROM (clock_timestamp() - statement_timestamp())) * 1000)::int))::text, true)
+    FROM pg_catalog.pg_settings WHERE name='statement_timeout' ${idle}`.execute(trx);
+  return rows.length === 1 && performance.now() < until && !stopped();
 }
 
 export class RetentionPages {
@@ -40,15 +52,9 @@ export class RetentionPages {
       const limit = Math.min(plan.maxThisPass - removed, plan.batchSize, pg ? this.rows : plan.batchSize);
       if (!Number.isSafeInteger(limit) || limit < 1) throw Error('Invalid retention page size');
       const started = performance.now();
-      let count: number;
-      try {
-        const result = pg ? await this.postgres(db, plan.cutoff, limit, until, stopped) : await this.portable(db, plan.cutoff, limit);
-        if (result === undefined) break;
-        count = result;
-      } catch (error) {
-        if (pg && (error as { code?: string } | null)?.code === '57014') this.rows = Math.max(1, Math.floor(limit / 2));
-        throw error;
-      }
+      const count = pg ? await this.postgres(db, plan.cutoff, limit, until, stopped) : await this.portable(db, plan.cutoff, limit);
+      // Leave more set for the backlog timer, even after a committed prefix.
+      if (count === undefined) return removed;
       // A later timeout cannot roll back pages which have already committed.
       removed += count;
       committed?.(removed);
@@ -91,16 +97,24 @@ export class RetentionPages {
 
   private postgres(db: Kysely<OmnitronDatabase>, cutoff: Date, limit: number, until: number, stopped: () => boolean) {
     const table = sql.table(this.target), time = sql.ref(this.time);
+    let deleteStarted = false;
     return db.transaction().execute(async trx => {
-      if (!await withinBudget(trx, until, stopped)) return undefined;
+      if (!await withinBudget(trx, until, stopped, this.target)) return undefined;
       // Lock and consume physical addresses in the same statement. Re-check
       // age on the victim. No client ID round-trip or second random PK walk.
+      deleteStarted = true;
       const result = await sql`WITH expired AS MATERIALIZED (
         SELECT ctid FROM ${table} WHERE ${time} < ${cutoff}
         ORDER BY ${time} LIMIT ${limit} FOR UPDATE SKIP LOCKED
       ) DELETE FROM ${table} AS victim USING expired
         WHERE victim.ctid=expired.ctid AND victim.${time} < ${cutoff}`.execute(trx);
       return Number(result.numAffectedRows);
+    }).catch((error: unknown) => {
+      // Cancellation at COMMIT still belongs to this page. A cancelled
+      // catalog read gives no evidence about the cost of the DELETE.
+      if (deleteStarted && (error as { code?: string } | null)?.code === '57014')
+        this.rows = Math.max(1, Math.floor(limit / 2));
+      throw error;
     });
   }
 

@@ -18,9 +18,9 @@ import { TEST_POSTGRES_URL } from '@omnitron-dev/testing/env';
  * statement over a composite key, which a stand-in would accept in any form.
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi, afterEach, onTestFinished } from 'vitest';
 import { createHash } from 'node:crypto';
-import { sql, type Kysely } from 'kysely';
+import { OperationNodeTransformer, sql, type Kysely, type RawNode } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
@@ -91,6 +91,45 @@ function batch(id: string): SyncBatch {
 }
 
 describe.skipIf(!testPg.ok)('a ledger nothing pruned', () => {
+  it('resumes pruning after index cleanup on the same relation in this database', async () => {
+    // Control only the progress view. PostgreSQL resolves the OIDs and
+    // evaluates the actual predicate and DELETE against the migrated tables.
+    await sql`CREATE TABLE test_vacuum_progress (datname name, relid oid, phase text)`.execute(db);
+    onTestFinished(async () => { await sql`DROP TABLE test_vacuum_progress`.execute(db); });
+    class Progress extends OperationNodeTransformer {
+      protected override transformRaw(node: RawNode): RawNode {
+        return super.transformRaw({ ...node, sqlFragments: node.sqlFragments.map(fragment =>
+          fragment.replace('pg_catalog.pg_stat_progress_vacuum', 'test_vacuum_progress')) });
+      }
+    }
+    const progress = new Progress();
+    const controlled = db.withPlugin({
+      transformQuery: ({ node }) => progress.transformNode(node),
+      transformResult: async ({ result }) => result,
+    });
+    const now = Date.now();
+    await claimed('expired', 5000, now);
+    await claimed('keep', 0, now);
+    const pages = new RetentionPages('sync_ingested');
+    const prune = () => pages.run(controlled, { cutoff: new Date(now), batchSize: 4, maxThisPass: 8 }, () => false);
+    await sql`INSERT INTO test_vacuum_progress VALUES
+      (current_database(), 'sync_ingested'::regclass, 'vacuuming indexes'),
+      (current_database(), 'logs'::regclass, 'vacuuming indexes'),
+      ('other_database', 'sync_ingested'::regclass, 'cleaning up indexes')`.execute(db);
+    for (const phase of ['vacuuming indexes', 'cleaning up indexes']) {
+      await sql`UPDATE test_vacuum_progress SET phase = ${phase}
+        WHERE datname = current_database() AND relid = 'sync_ingested'::regclass`.execute(db);
+      expect(await prune()).toBe(0);
+      expect(pages.more).toBe(true);
+      expect(await claims()).toEqual(['expired', 'keep']);
+    }
+    await sql`UPDATE test_vacuum_progress SET phase = 'vacuuming heap'
+      WHERE datname = current_database() AND relid = 'sync_ingested'::regclass`.execute(db);
+    expect(await prune()).toBe(1);
+    expect(await claims()).toEqual(['keep']);
+    expect(pages.more).toBe(false);
+  });
+
   it('skips locked claims and rechecks exact timestamps without changing the cutoff', async () => {
     const now = Date.now();
     const plan = { cutoff: new Date(now), batchSize: 3, maxThisPass: 4 };

@@ -42,7 +42,9 @@ export async function requiresTestPostgres(url: string): Promise<TestPostgres> {
   let db: Awaited<ReturnType<typeof createOmnitronDb>> | undefined;
 
   try {
-    db = await createOmnitronDb({ max: 1 });
+    // Probe the same endpoint as databaseOfItsOwn, including a Unix
+    // socket directory supplied in the URL's host query parameter.
+    db = await createOmnitronDb({ max: 1, connectionString: url });
     await sql`SELECT 1`.execute(db);
     return { ok: true, url };
   } catch (err) {

@@ -196,6 +196,25 @@ it('requires a complete fresh operation answer from the reviewed listener before
   expect(retire).not.toHaveBeenCalled();
 });
 
+it.each(['forward', 'return'])('keeps the predecessor when the selected socket fails during the first %s drain', async direction => {
+  const state = await installed();
+  const { root, gateway, a, b, witness, read } = state;
+  const returning = direction === 'return';
+  const before = returning ? await state.run() : state.before;
+  const next = returning ? fresh(a) : b;
+  const { transfer, drain, retire } = returning ? operation(state, b, next) : state;
+  const original = await read();
+  await expect(gateway.switch(before.id, next, async (selection, phase) => {
+    await witness(selection, phase);
+    if (phase === 'serving' && selection.generation.slot === next.slot && drain.mock.calls.length)
+      throw Error('selected socket disappeared during drain');
+  }, transfer)).rejects.toThrow('selected socket disappeared during drain');
+  expect(drain).toHaveBeenCalledTimes(1);
+  expect(retire).not.toHaveBeenCalled();
+  expect(await read()).toEqual(original);
+  expect(await new GatewayHandoff(root, scope).recover(witness)).toEqual(before);
+});
+
 it('restores service if an operation becomes unavailable while draining the prior generation', async () => {
   const { run, transfer, read, drain, retire } = await installed();
   const original = await read();

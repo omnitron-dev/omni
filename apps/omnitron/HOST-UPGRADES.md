@@ -191,6 +191,9 @@ An initial listener review applies only to the original process generations.
 The first transfer ticket expires at or before that review's deadline.
 The recipient checks the local rollback grant and live worker facts again
 before starting passive processes and before retiring a running predecessor.
+After draining the original listeners, the recipient verifies the selected
+sockets and operation readiness again. If this first check after draining
+fails, it restores the previous route before sending any retirement request.
 If a dispatch acknowledgement was lost and the predecessor is still running,
 the recipient verifies the selected sockets, drains the original listeners
 again and checks readiness before rejoining the same operation. Once retirement

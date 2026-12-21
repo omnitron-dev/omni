@@ -528,6 +528,15 @@ export class GatewayHandoff {
         await verifyAllocation(owner, request.candidate);
         await verifyAllocation(owner, request.stop.plan);
       };
+      // A running process can lose its socket while the old route drains.
+      // Require the same live evidence on first dispatch and on re-entry.
+      const verifyAfterDrain = async (handoff: InstalledGatewayTransfer) => {
+        await witnessSelected();
+        await ready();
+        if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed during drain');
+        await handoff.admit();
+        await verifyRunningPair();
+      };
       // The durable request pins the operations challenged before retirement.
       // A service can degrade after taking over. Prove who owns the route and
       // workers so the controller can assess health and authorize a fresh return.
@@ -579,10 +588,7 @@ export class GatewayHandoff {
           // Connections may have arrived since the recorded drain. Check
           // the selected sockets again after waiting on the predecessor.
           await transfer.drain(predecessor);
-          await witnessSelected();
-          await ready();
-          await transfer.admit();
-          await verifyRunningPair();
+          await verifyAfterDrain(transfer);
         } else if ((source.phase !== 'stopping' && source.phase !== 'stopped') ||
             !isDeepStrictEqual(source, { ...plan, phase: source.phase, revision: plan.revision + 1 })) {
           throw Error('Gateway allocation changed');
@@ -693,12 +699,9 @@ export class GatewayHandoff {
           if (!work) throw Error('Missing worker transfer identity');
           await transfer.drain(current);
           await confirm();
-          await ready();
-          if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed during drain');
           // A failed final admission still leaves the pending route reversible.
           // Once dispatch is recorded, recovery must rejoin this exact request.
-          await transfer.admit();
-          await verifyRunningPair();
+          await verifyAfterDrain(transfer);
           await this.record({ ...change, state: 'delegating', work });
         } else {
           const reverse = prior?.state === 'accepted' && prior.to === expected && prior.from === candidate.id;

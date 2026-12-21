@@ -142,8 +142,41 @@ async function fixture() {
   return { db, root, host, pair, local, resolve, retirements };
 }
 
+it('limits the ticket to the original review and refuses a revoked source before starting a listener', async () => {
+  const { host, pair, resolve, retirements } = await fixture();
+  const confirm = vi.fn(async () => {});
+  const expiresAt = Date.now() + 30_000;
+  host.sourceApproval = { expiresAt, confirm };
+  const start = vi.spyOn(host.execution, 'startInstalledStandby');
+  const receiver = await nativeReleaseHandoff(pair, host, resolve);
+  const ticket = await receiver.review(pair);
+  expect(ticket.expiresAt).toBe(expiresAt);
+  confirm.mockRejectedValue(Error('source revoked'));
+  const reopened = await nativeReleaseHandoff(pair, host, resolve, ticket);
+  await expect(reopened.execute({ request: pair, ticket, review: handoffDeployment(pair, ticket).digest }))
+    .rejects.toThrow('source revoked');
+  expect(start).not.toHaveBeenCalled();
+  expect(retirements.size).toBe(0);
+  expect((await host.gateway.selected()).id).toBe(pair.route);
+});
+
+it('returns the route if permission is withdrawn while the original listeners drain', async () => {
+  const { host, pair, resolve, retirements } = await fixture();
+  const confirm = vi.fn(async () => {});
+  host.sourceApproval = { expiresAt: Date.now() + 60_000, confirm };
+  host.drain = async () => { confirm.mockRejectedValue(Error('source revoked')); };
+  const receiver = await nativeReleaseHandoff(pair, host, resolve);
+  const ticket = await receiver.review(pair);
+  await expect(receiver.execute({ request: pair, ticket, review: handoffDeployment(pair, ticket).digest }))
+    .rejects.toThrow('source revoked');
+  expect(retirements.size).toBe(0);
+  expect((await host.gateway.selected()).id).toBe(pair.route);
+});
+
 it('reopens the admitted source after publication and expiry without storing launch secrets or starting again', async () => {
   const { db, root, host, pair, resolve, retirements } = await fixture();
+  const confirm = vi.fn(async () => {});
+  host.sourceApproval = { expiresAt: Date.now() + 60_000, confirm };
   const receiver = await nativeReleaseHandoff(pair, host, resolve);
   expect(resolve).toHaveBeenCalledWith(scope, handoffRequestFingerprint(pair));
   const ticket = await receiver.review(pair);
@@ -158,6 +191,7 @@ it('reopens the admitted source after publication and expiry without storing lau
   host.gateway = new GatewayHandoff(root, scope);
   expect((await host.gateway.selected()).generation.slot).toBe('b');
   vi.spyOn(Date, 'now').mockReturnValue(ticket.expiresAt + 1);
+  confirm.mockClear().mockRejectedValue(Error('source no longer running'));
   const reopened = await nativeReleaseHandoff(pair, host, resolve, ticket);
   const receipt = await reopened.execute(submitted);
   expect(receipt.from).toBe(pair.route);
@@ -165,6 +199,7 @@ it('reopens the admitted source after publication and expiry without storing lau
   expect(receipt.operationId).toBe(ticket.operationId);
   expect(await reopened.execute(submitted)).toEqual(receipt);
   expect(host.drain).toHaveBeenCalledTimes(1);
+  expect(confirm).not.toHaveBeenCalled();
   expect(retirements).toEqual(new Set([ticket.operationId]));
 });
 

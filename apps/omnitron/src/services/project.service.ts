@@ -773,13 +773,19 @@ export class ProjectService extends EventEmitter {
 
   private async openManagedHandoff(request: HandoffRequest, ticket?: HandoffTicket) {
     const { project, stack, definition } = request;
-    const policy = this.managedPair(request);
+    const policy = structuredClone(this.managedPair(request));
     const config = this.getLoadedConfig(project);
     const registration = this.registry.get(project);
     if (!config || !policy || !registration) throw Error('Missing recipient installation review');
     const { managedReleaseHandoff } = await import('../project/managed-handoff.js');
     return managedReleaseHandoff(request, ticket, policy, {
       execution: this.orchestrator, store: this.daemonStateStore, config, cwd: process.cwd(),
+      confirmInitial: async () => {
+        const initial = await this.initialRouteHost({ project, stack }, ticket !== undefined);
+        if (initial.binding.fingerprint !== definition || !isDeepStrictEqual(initial.policy, policy))
+          throw Error('The initial gateway registration changed');
+        await initial.host.confirm();
+      },
       admit: async () => {
         this.assertHandoffIdle({ project, stack }, ticket !== undefined);
         const owner = await this.orchestrator.getExecutionOwnerRuntime?.();

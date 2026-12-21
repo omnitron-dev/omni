@@ -110,7 +110,8 @@ it('returns with a fresh worker generation, joins a lost reply, and switches for
   const again = await retry();
   expect(await retry()).toEqual(again);
   expect(back.retire).toHaveBeenCalledTimes(2);
-  expect(back.drain).toHaveBeenCalledTimes(1);
+  expect(back.drain).toHaveBeenCalledTimes(2);
+  expect(back.drain).toHaveBeenLastCalledWith(active);
   expect(back.retire.mock.calls[0]).toEqual(back.retire.mock.calls[1]);
   expect(again.id).not.toBe(state.before.id);
   const next = fresh(b);
@@ -335,10 +336,96 @@ it('only rejoins the pinned owner operation after uncertain retirement and never
   expect(retire).toHaveBeenCalledTimes(1);
   const receipt = await run();
   expect(await run()).toEqual(receipt);
-  expect(drain).toHaveBeenCalledTimes(1);
+  expect(drain).toHaveBeenCalledTimes(2);
+  expect(drain).toHaveBeenLastCalledWith(before);
   expect(retire).toHaveBeenCalledTimes(2);
   expect(retire.mock.calls[0]).toEqual(retire.mock.calls[1]);
   expect((await read())[0]).toBe('b');
+});
+
+it('keeps an uncertain delegation pinned until the live route and its drain are witnessed again', async () => {
+  const { root, before, b, witness, transfer, drain, retire, run } = await installed();
+  retire.mockRejectedValueOnce(Error('lost reply'));
+  await expect(run()).rejects.toThrow('lost reply');
+  const gateway = new GatewayHandoff(root, scope);
+  const selected = await gateway.selected();
+  const retry = (attest: GatewayWitness) => gateway.switch(before.id, b, attest, transfer);
+  const unavailable: GatewayWitness = async (route, phase) => {
+    expect(route).toEqual(selected);
+    expect(phase).toBe('serving');
+    throw Error('selected socket unavailable');
+  };
+  await expect(retry(unavailable)).rejects.toThrow('selected socket unavailable');
+  expect(drain).toHaveBeenCalledTimes(1);
+  drain.mockRejectedValueOnce(Error('requests outstanding'));
+  await expect(retry(witness)).rejects.toThrow('requests outstanding');
+  expect(drain).toHaveBeenLastCalledWith(before);
+  await expect(retry(vi.fn(unavailable).mockImplementationOnce(witness))).rejects.toThrow('selected socket unavailable');
+  expect(drain).toHaveBeenCalledTimes(3);
+  expect(retire).toHaveBeenCalledTimes(1);
+  expect(await gateway.selected()).toEqual(selected);
+  await expect(gateway.recover(witness)).rejects.toThrow('exact installed worker transfer');
+  expect(await retry(witness)).toEqual(selected);
+  expect(retire).toHaveBeenCalledTimes(2);
+  expect(retire.mock.calls[0]).toEqual(retire.mock.calls[1]);
+});
+
+it.each(['source', 'candidate'] as const)('refuses to repeat retirement when the %s changes during final admission', async side => {
+  const { gateway, run, witness, transfer, retire, drain } = await installed();
+  retire.mockRejectedValueOnce(Error('lost reply'));
+  await expect(run()).rejects.toThrow('lost reply');
+  const selected = await gateway.selected();
+  const inspected = side === 'source' ? transfer.stop.plan : transfer.candidate;
+  vi.mocked(transfer.admit).mockImplementation(async () => {
+    if (drain.mock.calls.length > 1) inspected.revision++;
+  });
+  await expect(run()).rejects.toThrow('allocation changed');
+  expect(retire).toHaveBeenCalledTimes(1);
+  expect(await gateway.selected()).toEqual(selected);
+  await expect(gateway.recover(witness)).rejects.toThrow('exact installed worker transfer');
+});
+
+it('requires fresh operation readiness after repeating a drain', async () => {
+  const { gateway, run, witness, transfer, retire, drain } = await installed();
+  retire.mockRejectedValueOnce(Error('lost reply'));
+  await expect(run()).rejects.toThrow('lost reply');
+  const selected = await gateway.selected();
+  const answer = transfer.probe;
+  transfer.probe = async (...args) => drain.mock.calls.length > 1 ? { ready: [] } : answer(...args);
+  await expect(run()).rejects.toThrow('required operations');
+  expect(retire).toHaveBeenCalledTimes(1);
+  expect(await gateway.selected()).toEqual(selected);
+  await expect(gateway.recover(witness)).rejects.toThrow('exact installed worker transfer');
+});
+
+it('does not drain or retire on a changed selection during the renewed socket witness', async () => {
+  const { root, gateway, before, b, transfer, retire, drain, run } = await installed();
+  retire.mockRejectedValueOnce(Error('lost reply'));
+  await expect(run()).rejects.toThrow('lost reply');
+  await expect(gateway.switch(before.id, b, async () => {
+    await unlink(join(root, live));
+    await symlink('routes-sample-public/' + before.id, join(root, live));
+  }, transfer)).rejects.toThrow('Gateway changed during acceptance');
+  expect(drain).toHaveBeenCalledTimes(1);
+  expect(retire).toHaveBeenCalledTimes(1);
+  await expect(run()).rejects.toThrow('Gateway lost selection');
+});
+
+it.each(['stopping', 'stopped'] as const)('only rejoins the recorded retirement once the predecessor is %s', async phase => {
+  const { run, retire, drain, transfer } = await installed();
+  retire.mockRejectedValueOnce(Error('lost reply'));
+  await expect(run()).rejects.toThrow('lost reply');
+  const { execution, stop: { plan } } = transfer;
+  const inspect = execution.inspectStackExecution;
+  execution.inspectStackExecution = async scope => scope.stack === plan.stack && retire.mock.calls.length === 1
+    ? { ...plan, phase, revision: plan.revision + 1 } : inspect(scope);
+  transfer.probe = vi.fn(async () => { throw Error('unexpected probe'); });
+  const accepted = await run();
+  expect(await run()).toEqual(accepted);
+  expect(transfer.probe).not.toHaveBeenCalled();
+  expect(drain).toHaveBeenCalledTimes(1);
+  expect(retire).toHaveBeenCalledTimes(2);
+  expect(retire.mock.calls[0]).toEqual(retire.mock.calls[1]);
 });
 
 it('restores the old gateway if the final admission expires before the owner can receive a grant', async () => {

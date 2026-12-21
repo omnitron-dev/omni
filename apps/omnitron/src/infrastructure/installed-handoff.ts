@@ -49,6 +49,8 @@ export interface InstalledHandoffHost {
   drain: InstalledGatewayTransfer['drain'];
   /** Revalidate the receiver's authenticated owner, inventory and placement. */
   admit: InstalledGatewayTransfer['admit'];
+  /** The original enrollment's live rollback evidence, local to the receiver. */
+  sourceApproval?: { expiresAt: number; confirm: () => Promise<void> };
 }
 
 export interface InstalledHandoffReview {
@@ -275,8 +277,18 @@ export async function inspectInstalledHandoff(scope: StackExecutionScope, host: 
   return { ...selected, plan, destination, inventory: topologyRevision(active) };
 }
 
+async function confirmRunningSource(input: InstalledHandoffInput, host: InstalledHandoffHost) {
+  const approval = host.sourceApproval;
+  if (!approval) return;
+  const deadline = Math.min(approval.expiresAt, input.expiresAt);
+  if (!Number.isSafeInteger(deadline) || Date.now() >= deadline) throw Error('Initial source approval expired');
+  await approval.confirm();
+  if (Date.now() >= deadline) throw Error('Initial source approval expired');
+}
+
 async function inspect(input: InstalledHandoffInput, host: InstalledHandoffHost) {
   await host.admit();
+  await confirmRunningSource(input, host);
   const { selected, plan, destination, active } = await live(input, host);
   if (!isDeepStrictEqual(selected.generation, input.source)) throw Error('Serving gateway changed');
   verifySourcePorts(input, active);
@@ -407,6 +419,7 @@ export async function applyInstalledHandoff(input: InstalledHandoffInput, host: 
         throw Error('Unexpected predecessor retirement');
       return;
     }
+    await confirmRunningSource(input, host);
     if (!isDeepStrictEqual(original, review.plan) ||
         topologyRevision(inventory(host, original, input.source.manifestSha256)) !== review.inventory ||
         input.expiresAt <= Date.now()) throw Error('Installed admission expired or predecessor changed');

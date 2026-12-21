@@ -109,6 +109,18 @@ it('refuses moving protected operations between apps before acquiring admission 
   expect(admit).not.toHaveBeenCalled();
 });
 
+it('requires a local source check on the enrolled route before resolving any installation', async () => {
+  const { config, pair, review } = fixture();
+  review.initial = { route: pair.route, expiresAt: Date.now() + 30_000,
+    operationId: '7416bd63-b8be-48b9-aaaf-18d99616a872',
+    source: { project: pair.project, stack: 'deployed', revision: 1, phase: 'running',
+      apps: [{ name: 'sample/deployed/api', generation: 'active' }] } };
+  const admit = vi.fn();
+  const host = { config, admit } as unknown as Parameters<typeof managedReleaseHandoff>[3];
+  await expect(managedReleaseHandoff(pair, undefined, review, host)).rejects.toThrow('Missing initial source approval');
+  expect(admit).not.toHaveBeenCalled();
+});
+
 it('requires the full reviewed pair even when only one slot is being opened', () => {
   const { config, pair, review } = fixture();
   for (const request of [{ ...pair, nodeId: 'foreign' }, { ...pair, statics: { source: 'f'.repeat(64), target: review.slots.b.tree } },

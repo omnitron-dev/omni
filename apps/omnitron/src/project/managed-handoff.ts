@@ -81,7 +81,9 @@ export function requireInitialOperationCoverage(project: string, policy: Managed
   }
 }
 
-type LocalHost = Pick<InstalledHandoffHost, 'config' | 'execution' | 'cwd' | 'store' | 'admit'>;
+type LocalHost = Pick<InstalledHandoffHost, 'config' | 'execution' | 'cwd' | 'store' | 'admit'> & {
+  confirmInitial?: () => Promise<void>;
+};
 const component = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
 
 function installedApps(project: string, stack: string, slot: Slot, review: SlotReview, config: IEcosystemConfig): NativeHandoffApp[] {
@@ -191,10 +193,17 @@ export async function managedReleaseHandoff(request: HandoffRequest, ticket: Han
   const pair = structuredClone(request);
   const review = structuredClone(policy);
   const resolved = resolveManagedHandoff(pair, review, local.config);
+  // A return to slot A has new generations and a different route. The
+  // original enrollment can authorize only its own running generation.
+  const initial = review.initial?.route === pair.route ? review.initial : undefined;
+  const sourceApproval = initial && local.confirmInitial && { expiresAt: initial.expiresAt, confirm: local.confirmInitial };
+  if (initial && (!sourceApproval || resolved.gateway.slot !== 'b' || !Number.isSafeInteger(initial.expiresAt)))
+    throw Error('Missing initial source approval');
   const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, pair, review);
   const witness = managedWitness(pair, review, local);
   return nativeReleaseHandoff(pair, {
     ...local, gateway, witness,
+    ...(sourceApproval && { sourceApproval }),
     drain: async prior => {
       const selected = await gateway.selected();
       if (prior.id !== pair.route || selected.id === prior.id || selected.generation.slot !== resolved.gateway.slot ||

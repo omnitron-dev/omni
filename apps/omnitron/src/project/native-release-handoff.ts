@@ -84,7 +84,8 @@ export async function nativeReleaseHandoff(request: HandoffRequest, host: Instal
   for (const app of apps) verified.push(await admitInstalledApp(app, local, host, 'applications'));
   const input: InstalledHandoffInput = {
     project, stack, operationId: saved?.ticket.operationId ?? randomUUID(),
-    expiresAt: saved?.ticket.expiresAt ?? Date.now() + INSTALLED_RESUME_TTL_MS,
+    expiresAt: saved?.ticket.expiresAt ?? Math.min(Date.now() + INSTALLED_RESUME_TTL_MS,
+      host.sourceApproval?.expiresAt ?? Infinity),
     source: original.generation, target: gateway, apps: verified, sockets, offset: sockets.offset,
   };
   if (saved && topologyRevision(input) !== saved.binding)

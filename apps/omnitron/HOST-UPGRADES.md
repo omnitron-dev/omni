@@ -188,6 +188,14 @@ a native installation adapter refuses overlap. A retained assignment still
 governs stop requests after a backend restart.
 
 An initial listener review applies only to the original process generations.
+The first transfer ticket expires at or before that review's deadline.
+The recipient checks the local rollback grant and live worker facts again
+before starting passive processes and before retiring a running predecessor.
+If a dispatch acknowledgement was lost and the predecessor is still running,
+the recipient verifies the selected sockets, drains the original listeners
+again and checks readiness before rejoining the same operation. Once retirement
+is underway, recovery can only rejoin its recorded operation. It cannot use
+the original grant to start another generation.
 Before gateway adoption and again before preparing request-only processes,
 the recipient compares both operation lists for every pinned HTTP process
 by application and process name. The sets must match in both directions.

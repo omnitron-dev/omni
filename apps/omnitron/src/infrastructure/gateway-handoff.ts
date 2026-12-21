@@ -514,6 +514,20 @@ export class GatewayHandoff {
         await checkListenerOperations(transfer.execution, request.candidate, candidate.generation.manifestSha256,
           request.listeners, transfer.probe);
       };
+      const witnessSelected = async () => {
+        const observed = await this.selected();
+        if (observed.id !== candidate.id) throw Error('Gateway lost selection');
+        await witness(observed, 'serving');
+        if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed during acceptance');
+        return observed;
+      };
+      const verifyRunningPair = async () => {
+        if (!request || !transfer) throw Error('Missing worker transfer identity');
+        const owner = transfer.execution;
+        await verifyListenerMembership(owner, request.candidate, candidate.generation.manifestSha256, request.listeners);
+        await verifyAllocation(owner, request.candidate);
+        await verifyAllocation(owner, request.stop.plan);
+      };
       // The durable request pins the operations challenged before retirement.
       // A service can degrade after taking over. Prove who owns the route and
       // workers so the controller can assess health and authorize a fresh return.
@@ -556,10 +570,19 @@ export class GatewayHandoff {
           // The original call might never have reached the owner. Qualify
           // this dispatch again without ever undoing an ambiguous switch.
           if (!isDeepStrictEqual(source, plan)) throw Error('Gateway allocation changed');
-          await verifyAllocation(owner, request.candidate);
+          const predecessor = await this.inspect(prior.from);
+          await this.verifyBuild(candidate.generation);
+          await witnessSelected();
           await ready();
-          await verifyAllocation(owner, plan);
+          await verifyRunningPair();
+          if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed before drain');
+          // Connections may have arrived since the recorded drain. Check
+          // the selected sockets again after waiting on the predecessor.
+          await transfer.drain(predecessor);
+          await witnessSelected();
+          await ready();
           await transfer.admit();
+          await verifyRunningPair();
         } else if ((source.phase !== 'stopping' && source.phase !== 'stopped') ||
             !isDeepStrictEqual(source, { ...plan, phase: source.phase, revision: plan.revision + 1 })) {
           throw Error('Gateway allocation changed');
@@ -665,10 +688,7 @@ export class GatewayHandoff {
       await this.record(change);
       try {
         await this.publish(this.live, this.routes + '/' + candidate.id);
-        const observed = await this.selected();
-        if (observed.id !== candidate.id) throw Error('Gateway lost selection');
-        await witness(observed, 'serving');
-        if ((await this.selected()).id !== candidate.id) throw Error('Gateway changed during acceptance');
+        const observed = await witnessSelected();
         if (transfer) {
           if (!work) throw Error('Missing worker transfer identity');
           await transfer.drain(current);
@@ -678,6 +698,7 @@ export class GatewayHandoff {
           // A failed final admission still leaves the pending route reversible.
           // Once dispatch is recorded, recovery must rejoin this exact request.
           await transfer.admit();
+          await verifyRunningPair();
           await this.record({ ...change, state: 'delegating', work });
         } else {
           const reverse = prior?.state === 'accepted' && prior.to === expected && prior.from === candidate.id;

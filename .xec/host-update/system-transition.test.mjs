@@ -4,9 +4,38 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { checkRoundTrip, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
+import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
+import { sha256 } from './tree-verifier.js';
+import { writePortableArchive } from '../../apps/omnitron/src/release/portable-archive.ts';
 
 const builds = JSON.parse(await fs.readFile(new URL('./system-transition-builds.json', import.meta.url), 'utf8'));
 const operator = '1'.repeat(40);
+
+test('restore all native bytes without any executable reader in the candidate', async t => {
+  const temp = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'independent-reader-'));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const local = path.join(temp, 'candidate'), original = path.join(temp, 'original');
+  for (const [dir, commit] of [[local, operator], [original, builds[0].commit]]) {
+    await fs.mkdir(path.join(dir, 'packages/0/dist'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'packages/0/dist/BUILD.json'), JSON.stringify({ commit, dirty: false }));
+    await fs.writeFile(path.join(dir, 'node'), 'inert fixture', { mode: 0o700 });
+    await fs.writeFile(path.join(dir, 'RUNTIME.json'), JSON.stringify({ protocol: 1, sha256: await runtimeArtifactDigest(dir),
+      platform: dir === local ? process.platform : 'linux', arch: dir === local ? process.arch : 'x64',
+      nodeVersion: dir === local ? process.version : builds[0].node, packages: 1 }));
+  }
+  const tar = path.join(temp, 'fixture.tgz');
+  await writePortableArchive(original, tar, { preserveExecutableBits: true });
+  const payload = await fs.readFile(tar);
+  const pin = { ...builds[0], runtime: await runtimeArtifactDigest(original), archive: sha256(payload), bytes: payload.length };
+  await restoreBuild(pin, operator, local, temp, {
+    native: async () => ({ id: pin.runId, attempt: pin.attempt, commit: pin.commit, workflowCommit: pin.commit }),
+    async downloadNative(_context, _evidence, dir) {
+      await fs.writeFile(path.join(dir, 'NATIVE.json'), JSON.stringify(pin));
+      await fs.writeFile(path.join(dir, 'runtime.tgz'), payload);
+    },
+  });
+  assert.equal(await runtimeArtifactDigest(path.join(temp, 'omnitron-handoff-' + pin.commit)), pin.runtime);
+});
 
 test('initial inventory, repeat and installed receiver require different evidence', () => {
   const record = (h, r) => ({ hostReview: h.repeat(64), review: r.repeat(64), stacks: 3, applications: 3, revisions: [5, 5, 5] });

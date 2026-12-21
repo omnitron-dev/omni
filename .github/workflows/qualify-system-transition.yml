@@ -72,6 +72,8 @@ jobs:
           node .github/registry.js --tree-verifier
           cd "$RUNNER_TEMP/operator-source"
           node "$GITHUB_WORKSPACE/.github/registry.js"
+      - name: Build the trusted checkout reader dependency
+        run: pnpm exec turbo run build --filter=@omnitron-dev/titan
       - name: Check input bindings and failure cases
         run: node --test .xec/host-update/*.test.mjs
       - name: Build the operator from the exact independent revision

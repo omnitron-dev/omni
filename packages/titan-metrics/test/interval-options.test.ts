@@ -81,7 +81,7 @@ describe('MetricsService interval options', () => {
     await service.stop();
   });
 
-  it.each(['index-vacuum', 'vacuum-wal', 'slow-write'] as const)('backs off during %s and keeps the prior error until a real page succeeds', async deferred => {
+  it.each(['index-vacuum', 'vacuum-wal', 'slow-write', 'time-budget'] as const)('backs off during %s and keeps the prior error until a real page succeeds', async deferred => {
     vi.useFakeTimers();
     const cleanup = vi.fn<IMetricsStorage['cleanup']>()
       .mockRejectedValueOnce(new Error('retention failed'))

@@ -38,6 +38,7 @@ describe('the same persistence reading for health, CLI and Console', () => {
 
   it.each([
     ['index-vacuum', 'index maintenance'], ['vacuum-wal', 'vacuum waits for WAL'], ['slow-write', 'slow PostgreSQL write'],
+    ['time-budget', 'cleanup time limit'],
   ] as const)(
     'keeps the warning but reports %s without claiming a scan ran', (deferred, reason) => {
       const lastCleanup = { removed: 0, batches: 0, more: true, maxAgeMs: 604800000, completedAt: new Date(now).toISOString(), deferred };

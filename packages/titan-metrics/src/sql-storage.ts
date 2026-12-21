@@ -411,65 +411,68 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
       const upper = range.upper === null ? sql`` : sql`AND "timestamp" <= ${range.upper}::bigint`;
       const direction = range.reverse ? sql`DESC` : sql`ASC`;
       const boundary = range.reverse ? sql`min("timestamp")` : sql`max("timestamp")`;
-      try {
-        // Keep physical tuple IDs local to one statement. Both edges include
-        // ties. Only advance an edge once its DELETE has committed.
-        const page = await this.withStatementTimeout(async db => {
-          // Recheck each page in its own transaction. Heap cleanup can last
-          // hours. Yield only on a WAL wait by this table's vacuum worker.
-          const maintenance = await sql<{ phase: string; waitType: string | null; waitEvent: string | null }>`
-            SELECT v.phase, a.wait_event_type AS "waitType", a.wait_event AS "waitEvent"
-            FROM pg_catalog.pg_stat_progress_vacuum v
-            LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = v.pid AND a.datid = v.datid
-            WHERE v.datname = current_database() AND v.relid = pg_catalog.to_regclass('metrics_samples')
-              AND v.phase IN ('vacuuming indexes', 'cleaning up indexes', 'vacuuming heap')
-          `.execute(db);
-          for (const { phase, waitType, waitEvent } of maintenance.rows) {
-            if (phase === 'vacuuming indexes' || phase === 'cleaning up indexes') return 'index-vacuum' as const;
-            if (phase === 'vacuuming heap' && (
-              (waitType === 'IO' && (waitEvent === 'WalSync' || waitEvent === 'WalWrite')) ||
-              (waitType === 'LWLock' && (waitEvent === 'WALInsert' || waitEvent === 'WALWrite'))
-            )) return 'vacuum-wal' as const;
+      // Keep physical tuple IDs local to one statement. Both edges include
+      // ties. Only advance an edge once its DELETE has committed.
+      const page = await this.withStatementTimeout(async db => {
+        // Recheck each page in its own transaction. Heap cleanup can last
+        // hours. Yield only on a WAL wait by this table's vacuum worker.
+        if (performance.now() >= until) return 'time-budget' as const;
+        const maintenance = await sql<{ phase: string; waitType: string | null; waitEvent: string | null }>`
+          SELECT v.phase, a.wait_event_type AS "waitType", a.wait_event AS "waitEvent"
+          FROM pg_catalog.pg_stat_progress_vacuum v
+          LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = v.pid AND a.datid = v.datid
+          WHERE v.datname = current_database() AND v.relid = pg_catalog.to_regclass('metrics_samples')
+            AND v.phase IN ('vacuuming indexes', 'cleaning up indexes', 'vacuuming heap')
+        `.execute(db);
+        for (const { phase, waitType, waitEvent } of maintenance.rows) {
+          if (phase === 'vacuuming indexes' || phase === 'cleaning up indexes') return 'index-vacuum' as const;
+          if (phase === 'vacuuming heap' && (
+            (waitType === 'IO' && (waitEvent === 'WalSync' || waitEvent === 'WalWrite')) ||
+            (waitType === 'LWLock' && (waitEvent === 'WALInsert' || waitEvent === 'WALWrite'))
+          )) return 'vacuum-wal' as const;
+        }
+        if (this.slowWriter) return 'slow-write' as const;
+        if (performance.now() >= until) return 'time-budget' as const;
+        return sql<{ n: number; edge: string | null }>`
+          WITH expired AS MATERIALIZED (
+            SELECT ctid FROM metrics_samples WHERE "timestamp" < ${range.cutoff} ${lower} ${upper}
+            ORDER BY "timestamp" ${direction} LIMIT ${limit} FOR UPDATE SKIP LOCKED
+          ), removed AS (
+            DELETE FROM metrics_samples AS sample USING expired
+            WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${range.cutoff}
+            RETURNING sample."timestamp"
+          )
+          SELECT count(*)::int AS n, ${boundary}::text AS edge FROM removed
+        `.execute(db).catch((error: unknown) => {
+          // Only a cancelled deletion is evidence about the page size or
+          // index edge. Connection, maintenance and backlog reads are separate.
+          if ((error as { code?: string } | null)?.code === '57014') {
+            this.cleanupRows = Math.max(1, Math.floor(limit / 2));
+            this.expiryWindow = { ...range, reverse: !range.reverse };
           }
-          if (this.slowWriter) return 'slow-write' as const;
-          return sql<{ n: number; edge: string | null }>`
-            WITH expired AS MATERIALIZED (
-              SELECT ctid FROM metrics_samples WHERE "timestamp" < ${range.cutoff} ${lower} ${upper}
-              ORDER BY "timestamp" ${direction} LIMIT ${limit} FOR UPDATE SKIP LOCKED
-            ), removed AS (
-              DELETE FROM metrics_samples AS sample USING expired
-              WHERE sample.ctid = expired.ctid AND sample."timestamp" < ${range.cutoff}
-              RETURNING sample."timestamp"
-            )
-            SELECT count(*)::int AS n, ${boundary}::text AS edge FROM removed
-          `.execute(db);
+          throw error;
         });
-        if (typeof page === 'string') return { removed, batches, more: true, deferred: page };
-        const { n, edge } = page.rows[0]!;
-        batches++;
-        removed += n;
-        if (n < limit) {
-          // Revisit backfills and skipped locks on the next pass. Check the
-          // full, current horizon separately so a slow probe cannot undo work.
-          this.expiryWindow = null;
-          if (this.writing || performance.now() >= until) return { removed, batches, more: true };
-          const pending = await this.withStatementTimeout(db => db.selectFrom('metrics_samples')
-            .select('timestamp').where('timestamp', '<', cutoff).orderBy('timestamp', 'desc').limit(1).executeTakeFirst());
-          return { removed, batches, more: Boolean(pending) };
-        }
-        range = range.reverse ? { ...range, upper: edge } : { ...range, lower: edge };
-        this.expiryWindow = range;
-        if (performance.now() - started < this.statementTimeoutMs / 4) {
-          this.cleanupRows = Math.min(1_000, limit * 2);
-        }
-      } catch (error) {
-        if ((error as { code?: string } | null)?.code === '57014') {
-          this.cleanupRows = Math.max(1, Math.floor(limit / 2));
-          // Shrinking LIMIT alone cannot get past a cold index prefix. Retry
-          // from the opposite edge, retaining only the committed boundaries.
-          if (this.expiryWindow !== null || batches === 0) this.expiryWindow = { ...range, reverse: !range.reverse };
-        }
-        throw error;
+      });
+      if (typeof page === 'string') return { removed, batches, more: true, deferred: page };
+      const { n, edge } = page.rows[0]!;
+      batches++;
+      removed += n;
+      if (n < limit) {
+        // Revisit backfills and skipped locks on the next pass. Check the
+        // full, current horizon separately so a slow probe cannot undo work.
+        this.expiryWindow = null;
+        if (this.writing || performance.now() >= until) return { removed, batches, more: true };
+        const more = await this.withStatementTimeout(async db => {
+          if (this.writing || performance.now() >= until) return true;
+          return Boolean(await db.selectFrom('metrics_samples').select('timestamp')
+            .where('timestamp', '<', cutoff).orderBy('timestamp', 'desc').limit(1).executeTakeFirst());
+        });
+        return { removed, batches, more };
+      }
+      range = range.reverse ? { ...range, upper: edge } : { ...range, lower: edge };
+      this.expiryWindow = range;
+      if (performance.now() - started < this.statementTimeoutMs / 4) {
+        this.cleanupRows = Math.min(1_000, limit * 2);
       }
     } while (!this.writing && batches < 32 && performance.now() < until);
     return { removed, batches, more: true };

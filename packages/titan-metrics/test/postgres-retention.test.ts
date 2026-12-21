@@ -11,6 +11,9 @@ function fixture(hold = true) {
   const commit = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   const statements: string[] = [];
+  const pages: CompiledQuery[] = [];
+  const delays: number[] = [];
+  const plan = { fullPage: false, timeoutAfterPage: '' };
   const vacuum: { phase: string; waitType: string | null; waitEvent: string | null }[] = [];
   let scanMs = 0;
   class Driver extends DummyDriver {
@@ -22,14 +25,22 @@ function fixture(hold = true) {
     }
 
     override async acquireConnection() {
+      clock += delays.shift() ?? 0;
       const connection = await super.acquireConnection();
       connection.executeQuery = async <R>(query: CompiledQuery) => {
         statements.push(query.sql);
+        if (pages.length && plan.timeoutAfterPage && query.sql.includes(plan.timeoutAfterPage)) {
+          plan.timeoutAfterPage = '';
+          throw Object.assign(new Error('statement timeout'), { code: '57014' });
+        }
         if (query.sql.includes('pg_stat_progress_vacuum')) {
           clock += scanMs;
           return { rows: vacuum as R[] };
         }
-        if (query.sql.includes('DELETE FROM')) return { rows: [{ n: 0, edge: null }] as R[] };
+        if (query.sql.includes('DELETE FROM')) {
+          pages.push(query);
+          return { rows: [plan.fullPage && pages.length === 1 ? { n: 1000, edge: '1234' } : { n: 0, edge: null }] as R[] };
+        }
         return { rows: [] };
       };
       return connection;
@@ -43,13 +54,65 @@ function fixture(hold = true) {
   } });
   const storage = new PostgresMetricsStorage(db, { statementTimeoutMs: 1_000 });
   const service = new MetricsService({ appName: 'test', collection: { enabled: false } }, storage);
-  return { db, storage, service, entered, commit, statements, vacuum,
+  return { db, storage, service, entered, commit, statements, vacuum, delays, pages, plan,
     timing: (age: number, scan: number) => { clock = age; scanMs = scan; } };
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe('PostgreSQL retention under replication load', () => {
+  it.each([
+    [10_000, 0, 0, 0], [9_500, 500, 0, 1], [10_000, 0, 1, 1],
+  ])('checks the budget after %i ms in the pool and %i ms reading vacuum with %i committed pages', async (wait, scan, batches, probes) => {
+    const { db, storage, delays, timing, statements, pages, plan } = fixture(false);
+    try {
+      if (batches) { plan.fullPage = true; delays.push(0); }
+      delays.push(wait);
+      timing(0, scan);
+      const result = await storage.cleanup(1_000);
+      expect(statements.filter(text => text.includes('pg_stat_progress_vacuum'))).toHaveLength(probes);
+      expect(pages).toHaveLength(batches);
+      expect(result).toEqual({ deferred: 'time-budget', more: true, removed: batches * 1000, batches });
+      if (batches) {
+        await storage.cleanup(1_000);
+        const cutoff = pages[0]!.parameters[0];
+        expect(pages[1]!.parameters).toEqual([cutoff, '1234', 1000, cutoff]);
+      }
+    } finally { await db.destroy(); }
+  });
+
+  it('allows a page just inside the budget but skips a late backlog probe', async () => {
+    const { db, storage, delays, timing, statements, pages } = fixture(false);
+    try {
+      delays.push(9_500, 1);
+      timing(0, 499);
+      expect(await storage.cleanup(1_000)).toEqual({ batches: 1, removed: 0, more: true });
+      expect(pages).toHaveLength(1);
+      expect(statements.some(sql => sql.includes('select "timestamp" from "metrics_samples"'))).toBe(false);
+      expect(await storage.cleanup(1_000)).toEqual({ batches: 1, removed: 0, more: false });
+    } finally { await db.destroy(); }
+  });
+
+  it.each([
+    ['pg_stat_progress_vacuum', 'ASC', 1000, true],
+    ['DELETE FROM', 'DESC', 500, true],
+    ['select "timestamp" from "metrics_samples"', 'ASC', 1000, false],
+  ] as const)('resizes and reverses only on a DELETE timeout after a committed page (57014 on %s)', async (sql, direction, limit, resume) => {
+    const { db, storage, pages, plan } = fixture(false);
+    try {
+      const wall = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+      plan.fullPage = true;
+      plan.timeoutAfterPage = sql;
+      await expect(storage.cleanup(1_000)).rejects.toMatchObject({ code: '57014' });
+      wall.mockReturnValue(11_000);
+      await storage.cleanup(1_000);
+      const next = pages.at(-1)!;
+      expect(next.sql).toContain(`ORDER BY "timestamp" ${direction} LIMIT`);
+      const cutoff = resume ? 9_000 : 10_000;
+      expect(next.parameters).toEqual(resume ? [cutoff, '1234', limit, cutoff] : [cutoff, limit, cutoff]);
+    } finally { await db.destroy(); }
+  });
+
   it.each([
     ['IO', 'WalWrite'], ['IO', 'WalSync'], ['LWLock', 'WALInsert'], ['LWLock', 'WALWrite'],
   ])('yields to a heap vacuum waiting on %s/%s and resumes as soon as that wait ends', async (waitType, waitEvent) => {

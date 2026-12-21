@@ -14,6 +14,7 @@ export function metricsStorageReading(status: MetricsStorageStatus | null | unde
     if (retention.deferred === 'index-vacuum') issues.push('Retention deferred during PostgreSQL index maintenance');
     else if (retention.deferred === 'vacuum-wal') issues.push('Retention deferred while PostgreSQL vacuum waits for WAL');
     else if (retention.deferred === 'slow-write') issues.push('Retention deferred for a slow PostgreSQL write');
+    else if (retention.deferred === 'time-budget') issues.push('Retention deferred after the PostgreSQL cleanup time limit');
     else issues.push('Expired samples remain after a pass without progress');
   }
   const oldest = status.oldestPendingAt ? Date.parse(status.oldestPendingAt) : NaN;

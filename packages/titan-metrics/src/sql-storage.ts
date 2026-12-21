@@ -413,6 +413,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
       const boundary = range.reverse ? sql`min("timestamp")` : sql`max("timestamp")`;
       // Keep physical tuple IDs local to one statement. Both edges include
       // ties. Only advance an edge once its DELETE has committed.
+      let deleteStarted = false;
       const page = await this.withStatementTimeout(async db => {
         // Recheck each page in its own transaction. Heap cleanup can last
         // hours. Yield only on a WAL wait by this table's vacuum worker.
@@ -433,6 +434,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
         }
         if (this.slowWriter) return 'slow-write' as const;
         if (performance.now() >= until) return 'time-budget' as const;
+        deleteStarted = true;
         return sql<{ n: number; edge: string | null }>`
           WITH expired AS MATERIALIZED (
             SELECT ctid FROM metrics_samples WHERE "timestamp" < ${range.cutoff} ${lower} ${upper}
@@ -443,15 +445,15 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
             RETURNING sample."timestamp"
           )
           SELECT count(*)::int AS n, ${boundary}::text AS edge FROM removed
-        `.execute(db).catch((error: unknown) => {
-          // Only a cancelled deletion is evidence about the page size or
-          // index edge. Connection, maintenance and backlog reads are separate.
-          if ((error as { code?: string } | null)?.code === '57014') {
-            this.cleanupRows = Math.max(1, Math.floor(limit / 2));
-            this.expiryWindow = { ...range, reverse: !range.reverse };
-          }
-          throw error;
-        });
+        `.execute(db);
+      }).catch((error: unknown) => {
+        // A deferred constraint can cancel the page at COMMIT. Keep the
+        // last committed bounds and adapt only if the DELETE was attempted.
+        if (deleteStarted && (error as { code?: string } | null)?.code === '57014') {
+          this.cleanupRows = Math.max(1, Math.floor(limit / 2));
+          this.expiryWindow = { ...range, reverse: !range.reverse };
+        }
+        throw error;
       });
       if (typeof page === 'string') return { removed, batches, more: true, deferred: page };
       const { n, edge } = page.rows[0]!;

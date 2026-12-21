@@ -17,7 +17,13 @@ function fixture(hold = true) {
   const vacuum: { phase: string; waitType: string | null; waitEvent: string | null }[] = [];
   let scanMs = 0;
   class Driver extends DummyDriver {
+    private commits = 0;
+
     override async commitTransaction() {
+      if (++this.commits === 2 && plan.timeoutAfterPage === 'COMMIT') {
+        plan.timeoutAfterPage = '';
+        throw Object.assign(new Error('commit cancelled'), { code: '57014' });
+      }
       if (!hold) return;
       hold = false;
       entered.resolve();
@@ -39,6 +45,9 @@ function fixture(hold = true) {
         }
         if (query.sql.includes('DELETE FROM')) {
           pages.push(query);
+          if (plan.timeoutAfterPage === 'COMMIT' && pages.length === 2) {
+            return { rows: [{ n: 800, edge: '2034' }] as R[] };
+          }
           return { rows: [plan.fullPage && pages.length === 1 ? { n: 1000, edge: '1234' } : { n: 0, edge: null }] as R[] };
         }
         return { rows: [] };
@@ -96,20 +105,37 @@ describe('PostgreSQL retention under replication load', () => {
   it.each([
     ['pg_stat_progress_vacuum', 'ASC', 1000, true],
     ['DELETE FROM', 'DESC', 500, true],
+    ['COMMIT', 'DESC', 500, true],
     ['select "timestamp" from "metrics_samples"', 'ASC', 1000, false],
-  ] as const)('resizes and reverses only on a DELETE timeout after a committed page (57014 on %s)', async (sql, direction, limit, resume) => {
+  ] as const)('resizes and reverses only on cancellation of a deletion transaction (57014 on %s)', async (sql, direction, limit, resume) => {
     const { db, storage, pages, plan } = fixture(false);
     try {
       const wall = vi.spyOn(Date, 'now').mockReturnValue(10_000);
       plan.fullPage = true;
       plan.timeoutAfterPage = sql;
       await expect(storage.cleanup(1_000)).rejects.toMatchObject({ code: '57014' });
+      if (sql === 'COMMIT') expect(pages).toHaveLength(2);
       wall.mockReturnValue(11_000);
       await storage.cleanup(1_000);
       const next = pages.at(-1)!;
       expect(next.sql).toContain(`ORDER BY "timestamp" ${direction} LIMIT`);
       const cutoff = resume ? 9_000 : 10_000;
       expect(next.parameters).toEqual(resume ? [cutoff, '1234', limit, cutoff] : [cutoff, limit, cutoff]);
+    } finally { await db.destroy(); }
+  });
+
+  it('keeps the page size and direction when COMMIT is cancelled after deferring the DELETE', async () => {
+    const { db, storage, delays, pages, plan } = fixture(false);
+    try {
+      vi.spyOn(Date, 'now').mockReturnValue(10_000);
+      plan.fullPage = true;
+      plan.timeoutAfterPage = 'COMMIT';
+      delays.push(0, 10_000);
+      await expect(storage.cleanup(1_000)).rejects.toMatchObject({ code: '57014' });
+      expect(pages).toHaveLength(1);
+      await storage.cleanup(1_000);
+      expect(pages[1]!.sql).toContain('ORDER BY "timestamp" ASC LIMIT');
+      expect(pages[1]!.parameters).toEqual([9_000, '1234', 1000, 9_000]);
     } finally { await db.destroy(); }
   });
 

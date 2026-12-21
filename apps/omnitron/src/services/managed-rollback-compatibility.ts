@@ -87,11 +87,23 @@ export interface ManagedRollbackGrant {
   };
 }
 
-export function managedRollbackObserver(grant?: ManagedRollbackGrant) {
-  if (!grant) return undefined;
-  const { scope, ownerPid, applications } = grant;
-  const policy = structuredClone({ scope, ownerPid, applications });
-  return (challenge: string) => structuredClone({ ...policy, observation: grant.inspect(challenge) });
+function grantPolicy({ scope, ownerPid, applications }: ManagedRollbackGrant) {
+  return { scope, ownerPid, applications };
+}
+
+/** Resolve at each inspection, including after worker probes. The local reader
+ * can itself invalidate the allocation, so check it again before returning. */
+export function managedRollbackObserver(resolve?: () => ManagedRollbackGrant | undefined) {
+  if (!resolve) return undefined;
+  return (challenge: string) => {
+    const grant = resolve();
+    check(grant);
+    const policy = structuredClone(grantPolicy(grant));
+    const observation = structuredClone(grant.inspect(challenge));
+    const current = resolve();
+    check(current && isDeepStrictEqual(policy, grantPolicy(current)));
+    return { ...policy, observation };
+  };
 }
 
 export interface ManagedRollbackExpectation extends Scope {

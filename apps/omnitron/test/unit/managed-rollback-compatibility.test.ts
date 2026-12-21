@@ -72,11 +72,12 @@ function fixture(label = 'api', offset = 0) {
       processes: [], operations: {}, artifactSha256: launches[which].artifactSha256 }],
   });
   const slots = { a: slot('source', 'first'), b: slot('target', 'second') };
-  const expected = { ...scope, execution, config, cwd, slots, observe: managedRollbackObserver(grant) };
+  const resolve = vi.fn<() => ManagedRollbackGrant | undefined>(() => grant);
+  const expected = { ...scope, execution, config, cwd, slots, observe: managedRollbackObserver(resolve) };
   const review = () => reviewManagedRollbackCompatibility(expected);
   const proof = review();
   const confirm = () => requireManagedRollbackCompatibility(proof, expected);
-  return { grant, expected, live, observation, rule, proof, review, confirm, info, workers, names, handle, pool, processes, launches };
+  return { resolve, grant, expected, live, observation, rule, proof, review, confirm, info, workers, names, handle, pool, processes, launches };
 }
 
 describe('receiver-local rollback review', () => {
@@ -91,6 +92,46 @@ describe('receiver-local rollback review', () => {
       workers: f.workers.map(({ id, pid }) => ({ id, pid })),
     });
     expect(f.review()).toEqual(f.proof);
+  });
+
+  it('rejects a policy change during the live worker probe even if the new rule passes', async () => {
+    const f = fixture();
+    vi.mocked(f.expected.execution.inspectRollbackFacts).mockImplementationOnce(async ({ challenge }) => {
+      f.rule.forbiddenSettings.push('service.other');
+      return challenge;
+    });
+    await expect(f.confirm()).rejects.toThrow(fail);
+    expect(f.review()).not.toEqual(f.proof);
+  });
+
+  it('stops using the old reader if its grant is withdrawn during a worker probe', async () => {
+    const f = fixture();
+    vi.mocked(f.expected.execution.inspectRollbackFacts).mockImplementationOnce(async ({ challenge }) => {
+      f.resolve.mockReturnValue(undefined);
+      return challenge;
+    });
+    await expect(f.confirm()).rejects.toThrow(fail);
+    expect(f.grant.inspect).toHaveBeenCalledTimes(2);
+    expect(f.review).toThrow(fail);
+  });
+
+  it('rejects withdrawal or reassignment inside the local reader', () => {
+    for (const ownerPid of [undefined, 301]) {
+      const f = fixture();
+      f.grant.inspect.mockImplementationOnce(challenge => {
+        f.resolve.mockReturnValue(ownerPid ? { ...f.grant, ownerPid } : undefined);
+        return { ...f.observation, challenge, observedAt: Date.now() };
+      });
+      expect(f.review).toThrow(fail);
+    }
+  });
+
+  it('accepts fresh equivalent grants and suppresses local issuer errors', async () => {
+    const f = fixture();
+    f.resolve.mockImplementation(() => ({ ...f.grant, applications: structuredClone(f.grant.applications) }));
+    await f.confirm();
+    f.resolve.mockImplementation(() => { throw Error('private issuer failure'); });
+    expect(f.review).toThrow(/^Managed rollback compatibility is unconfirmed$/);
   });
 
   it('requires the resident owner, a fresh answer and a stable inventory', async () => {
@@ -152,7 +193,7 @@ describe('receiver-local rollback review', () => {
       Object.assign(f.rule.files[role], { 'config/local.json': h('c') });
       Object.assign(f.launches[role].files, { 'config/local.json': { sha256: h('c'), paths: ['service__INCOMPATIBLE'] } });
     }
-    expect(() => reviewManagedRollbackCompatibility({ ...f.expected, observe: managedRollbackObserver(f.grant) })).toThrow(fail);
+    expect(f.review).toThrow(fail);
   });
 
   it('compares both returns to the pinned launch even when policy facts still pass', async () => {
@@ -217,7 +258,7 @@ describe('receiver-local rollback review', () => {
     const f = fixture();
     Reflect.deleteProperty(f.expected.source.apps[0]!, 'installed');
     f.grant.scope.source = structuredClone(f.expected.source);
-    const review = () => reviewManagedRollbackCompatibility({ ...f.expected, observe: managedRollbackObserver(f.grant) });
+    const { review } = f;
     expect(review()).toHaveProperty('protocol', 1);
     f.handle.entry.bootstrap += '.changed';
     expect(review).toThrow(fail);
@@ -246,12 +287,12 @@ describe('receiver-local rollback review', () => {
       getChildProcessInfo: id => owners[0]!.getChildProcessInfo(id) ?? owners[1]!.getChildProcessInfo(id),
       getWorkerHandle: id => owners[0]!.getWorkerHandle(id) ?? owners[1]!.getWorkerHandle(id),
     } satisfies OrchestratorControl;
-    const input = { ...a.expected, ...scope, execution, observe: managedRollbackObserver(a.grant) };
+    const input = { ...a.expected, ...scope, execution };
     const review = () => reviewManagedRollbackCompatibility(input);
     const proof = review();
     await requireManagedRollbackCompatibility(proof, input);
     b.rule.forbiddenSettings = [];
-    expect(() => reviewManagedRollbackCompatibility({ ...input, observe: managedRollbackObserver(a.grant) })).toThrow(fail);
+    expect(review).toThrow(fail);
     b.rule.forbiddenSettings = ['service.incompatible'];
     b.workers[2]!.name = a.workers[2]!.name;
     expect(review).toThrow(fail);
@@ -292,7 +333,6 @@ describe('receiver-local rollback review', () => {
     for (const proc of noFacts.live.processes) proc.environment.facts = [];
     for (const candidate of Object.values(noFacts.launches)) candidate.environment.facts = [];
     noFacts.rule.requiredFacts = [];
-    noFacts.expected.observe = managedRollbackObserver(noFacts.grant);
     expect(noFacts.review).toThrow(fail);
   });
 

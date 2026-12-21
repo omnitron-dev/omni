@@ -819,7 +819,7 @@ export class ProjectService extends EventEmitter {
     const gateway = new GatewayHandoff(GATEWAY_STATIC_ROOT, scope, policy);
     const { initial, slots } = policy;
     const { managedRollbackObserver, requireManagedRollbackCompatibility } = await import('./managed-rollback-compatibility.js');
-    const observe = managedRollbackObserver(this.rollbackGrant?.(scope));
+    const observe = managedRollbackObserver(() => this.rollbackGrant?.({ ...scope }));
     const confirm = async () => {
       this.assertHandoffIdle(scope, applying);
       await this.orchestrator.refreshObservation?.();

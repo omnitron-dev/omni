@@ -7,6 +7,7 @@ export function command(program) {
     .requiredOption('--revision <sha>', 'Exact upstream source revision')
     .requiredOption('--manifest <sha256>', 'Inventory digest from the independent producer')
     .requiredOption('--scratch <directory>', 'External workspace for lock resolution')
+    .option('--recovery-from <sha>', 'Check that only SDK bindings change from this exact consumer commit for a return build')
     .option('--dry-run', 'Check all inputs and resolve the lock without writing consumer files')
     .option('--offline', 'Use only packages available in the pnpm store')
     .option('--managed-registry', 'Resolve the lock with the controller’s private registry reader')

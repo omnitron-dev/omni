@@ -42,6 +42,23 @@ const revision = '2'.repeat(40);
 const name = '@omnitron-dev/common';
 const json = value => JSON.stringify(value, null, 2) + '\n';
 
+test('the return comparison preserves peer-qualified snapshots and the package manager document', async () => {
+  const { equivalentRecoveryMetadata } = await import('../../apps/omnitron/src/shared/recovery-consumer-inputs.ts');
+  const pkg = tag => ({ name, version: '1.0.0', file: 'vendor/' + tag + '.tgz', integrity: 'sha512-' + tag });
+  const from = pkg('before'), to = pkg('after');
+  const lock = (entry, peer = '1.0.0', manager = 'fixed') => {
+    const locator = 'file:' + entry.file, key = name + '@' + locator;
+    return 'manager: ' + manager + '\n---\n' + json({
+      packages: { [key]: { version: entry.version, resolution: { tarball: locator, integrity: entry.integrity } } },
+      snapshots: { ['app@1(' + key + ')']: { dependencies: { [name]: locator, peer } } },
+    });
+  };
+  const matches = after => equivalentRecoveryMetadata('pnpm-lock.yaml', lock(from), after, [{ from, to }], '1'.repeat(40), revision);
+  assert.equal(matches(lock(to)), true);
+  assert.equal(matches(lock(to, '2.0.0')), false);
+  assert.equal(matches(lock(to, '1.0.0', 'other')), false);
+});
+
 async function pack(dir, version, sourceRevision) {
   const pkg = path.join(dir, 'package');
   await fs.mkdir(pkg, { recursive: true });
@@ -97,14 +114,52 @@ for (const withHook of [false, true]) test('resolve verified archives ' +
   await fs.appendFile(archive, '.');
   await assert.rejects(adoptSdk(options), /SDK archive changed/);
   await fs.writeFile(archive, bytes);
+  const recoveryFrom = await git('rev-parse', 'HEAD');
+  await assert.rejects(adoptSdk({ ...options, recoveryFrom: '0'.repeat(40) }), /reviewed consumer commit/);
+  const previousLock = sha(await fs.readFile(path.join(project, 'pnpm-lock.yaml')));
+  const verified = await adoptSdk({ ...options, dryRun: true, recoveryFrom });
+  assert.deepEqual(verified.recovery, { previousSdk: old.sourceRevision, previousLock, changedArchives: 1 });
+  assert.equal(verified.applied, false);
+  assert.equal(await git('status', '--porcelain'), '');
+  // Git status alone cannot attest to a path marked assume-unchanged.
+  const hidden = withHook ? '.pnpmfile.mjs' : 'apps/api/package.json';
+  const tracked = await fs.readFile(path.join(project, hidden));
+  await git('update-index', '--assume-unchanged', hidden);
+  await fs.appendFile(path.join(project, hidden), ' ');
+  assert.equal(await git('status', '--porcelain'), '');
+  await assert.rejects(adoptSdk({ ...options, dryRun: true, recoveryFrom }), /differs from the reviewed commit/);
+  await fs.writeFile(path.join(project, hidden), tracked);
+  await git('update-index', '--no-assume-unchanged', hidden);
+  if (!withHook) {
+    const destination = path.join(project, 'vendor', next.filename);
+    await fs.writeFile(destination, bytes, { flag: 'wx' });
+    await git('add', 'vendor/' + next.filename);
+    const commit = message => git('-c', 'user.name=Unit', '-c', 'user.email=unit@example.invalid', 'commit', '-qam', message);
+    await commit('retain an archive at the proposed destination');
+    await assert.rejects(adoptSdk({ ...options, dryRun: true, recoveryFrom: await git('rev-parse', 'HEAD') }),
+      /archive destination already exists/);
+    await fs.unlink(destination);
+    await commit('free the destination');
+    const data = JSON.parse(await fs.readFile(fragment));
+    data.scripts = { inspect: 'cat ../../vendor/' + old.filename };
+    await fs.writeFile(fragment, json(data));
+    await commit('reference in a script');
+    await assert.rejects(adoptSdk({ ...options, recoveryFrom: await git('rev-parse', 'HEAD') }), /consumer inputs: apps\/api\/package.json/);
+    assert.equal(await git('status', '--porcelain'), '');
+    assert.equal(sha(await fs.readFile(path.join(project, 'pnpm-lock.yaml'))), previousLock);
+    delete data.scripts;
+    await fs.writeFile(fragment, json(data));
+    await commit('remove script reference');
+  }
   const preview = await adoptSdk({ ...options, dryRun: true });
+  assert.equal(preview.lock, verified.lock);
   assert.equal(await git('status', '--porcelain'), '');
   await fs.appendFile(fragment, ' ');
   await assert.rejects(adoptSdk(options), /must be clean/);
   assert.ok((await fs.readFile(fragment, 'utf8')).endsWith(' '));
   await git('restore', 'apps/api/package.json');
-  const result = await adoptSdk(options);
-  assert.deepEqual(result, { ...preview, applied: true });
+  const result = await adoptSdk(withHook ? { ...options, recoveryFrom } : options);
+  assert.deepEqual(result, { ...(withHook ? verified : preview), applied: true });
   assert.ok(result.files.includes('pnpm-lock.yaml'));
   assert.equal(JSON.parse(await fs.readFile(fragment)).dependencies[name], 'file:../../vendor/' + next.filename);
   await assert.rejects(fs.stat(path.join(project, 'vendor', old.filename)), { code: 'ENOENT' });

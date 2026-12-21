@@ -315,6 +315,24 @@ stop automation. Inspect the original Deployments and Files records in that case
 ### Qualify migration recovery
 
 For schema changes, retain the previous issuer receipt as SERVING.json.
+When a return build needs a different vendored SDK, check its proposed inputs
+against the exact candidate commit before writing any consumer files.
+
+```sh
+pnpm exec xec adopt-sdk --project PROJECT --qualification VERIFIED_SDK \
+  --revision SDK_COMMIT --manifest SDK_MANIFEST_SHA256 --scratch PRIVATE_SCRATCH \
+  --recovery-from CANDIDATE_COMMIT --offline --dry-run
+```
+
+Use a clean consumer checkout at the full candidate commit. The recovery check
+compares the vendor index, workspace overrides, changed package manifests and
+the complete resolved lock using the same metadata comparison as the release
+verifier. A changed package script or unrelated dependency blocks the update.
+Keep `--recovery-from` when applying a reviewed SDK change. The preview records
+the previous SDK revision, previous and proposed lock digests and number of
+changed archives. It creates no release or recovery authorization. Qualification
+still verifies the committed trees, reproduced packages and application data.
+
 Prepare the compatible return build using its own request with role `return`.
 Generate the single-step manual qualification definition in a private directory.
 

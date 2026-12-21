@@ -26,7 +26,7 @@ function lockDocuments(bytes) {
 // A registry reader must never share a process with consumer hooks. Only
 // restore a hook pinned by the previous distribution lock, after that reader
 // has closed. pnpm itself records the checksum and validates the frozen lock.
-async function verifyDistributionLock(root, directory, files, initial) {
+async function verifyDistributionLock(readInput, directory, files, initial) {
   const tracked = hooks.filter(file => files.includes(file));
   const checksum = lockDocuments(initial).at(-1).pnpmfileChecksum;
   assert.equal(tracked.length, checksum === undefined ? 0 : 1, 'Expected a single pinned distribution hook or none');
@@ -34,7 +34,7 @@ async function verifyDistributionLock(root, directory, files, initial) {
     '--offline', mode], { signal: getExecutionSignal(), timeoutMs: 240000 });
   if (tracked.length) {
     const file = tracked[0];
-    const content = await regular(root, file);
+    const content = await readInput(file);
     assert.equal('sha256-' + createHash('sha256').update(content).digest('base64'), checksum,
       'Distribution hook differs from the committed lock');
     const expected = lockDocuments(await regular(directory, lock));
@@ -130,13 +130,57 @@ export async function resolveSdkLock(directory, { offline, managedRegistry },
     '--no-frozen-lockfile', ...(offline ? ['--offline'] : [])], options);
 }
 
-export async function adoptSdk({ project, qualification, scratch, revision, manifest, dryRun, offline, managedRegistry }) {
+function verifyLockArchives(bytes, entries) {
+  const packages = lockDocuments(bytes).at(-1)?.packages;
+  for (const entry of entries) {
+    const file = 'file:vendor/' + entry.filename;
+    const record = packages?.[entry.name + '@' + file];
+    assert.ok(record?.version === entry.version && record.resolution?.tarball === file &&
+      record.resolution.integrity === entry.integrity, 'Missing SDK lock integrity: ' + entry.name);
+  }
+}
+
+// status can omit files marked assume-unchanged. Bind each input to its Git
+// object before using those bytes for resolution or running a distribution hook.
+async function reviewedReader(root, git, base, paths) {
+  const listing = await git('--literal-pathspecs', 'ls-tree', '-rz', '--full-tree', base, '--', ...paths);
+  const blobs = new Map();
+  for (const line of listing.split('\0')) {
+    const tab = line.indexOf('\t');
+    if (line.startsWith('100644 blob ')) blobs.set(line.slice(tab + 1), line.slice(0, tab).split(' ')[2]);
+  }
+  return async file => {
+    assert.ok(blobs.has(file), 'Return input must be a committed regular file: ' + file);
+    const bytes = await regular(root, file);
+    const oid = createHash(base.length === 40 ? 'sha1' : 'sha256').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
+    assert.equal(oid, blobs.get(file), 'Return input differs from the reviewed commit: ' + file);
+    return bytes;
+  };
+}
+
+// The issuer still verifies both complete Git trees after building.
+async function recoveryInputs(current, selected, revision, files) {
+  const { equivalentRecoveryMetadata } = await import('../../apps/omnitron/src/shared/recovery-consumer-inputs.ts');
+  const previous = current[0].sourceRevision;
+  assert.match(previous, /^[a-f0-9]{40}$/);
+  const archive = row => ({ ...row, file: 'vendor/' + row.filename });
+  const swaps = current.map((entry, i) => ({ from: archive(entry), to: archive(selected[i]) }));
+  const decode = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  for (const [file, [before, after]] of files) {
+    assert.ok(equivalentRecoveryMetadata(file, decode(before), decode(after), swaps, previous, revision),
+      'Return build would change consumer inputs: ' + file);
+  }
+  return { previousSdk: previous, previousLock: hash(files.get(lock)[0]), changedArchives: swaps.filter(pair => pair.from.sha256 !== pair.to.sha256).length };
+}
+
+export async function adoptSdk({ project, qualification, scratch, revision, manifest, dryRun, offline, managedRegistry, recoveryFrom }) {
   assert.match(revision, /^[a-f0-9]{40}$/);
   assert.match(manifest, /^[a-f0-9]{64}$/);
   const root = await fs.realpath(project), input = await fs.realpath(qualification);
   const git = gitFor({ repository: root });
   assert.equal(await git('rev-parse', '--show-toplevel'), root);
   const base = await git('rev-parse', '--verify', 'HEAD');
+  if (recoveryFrom !== undefined) assert.equal(recoveryFrom, base, 'The return build must start at the reviewed consumer commit');
   const clean = async () => {
     assert.equal(await git('status', '--porcelain'), '', 'Consumer working tree must be clean');
     assert.equal(await git('rev-parse', 'HEAD'), base, 'Consumer revision changed');
@@ -154,7 +198,12 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
   const sums = records.map(entry => Buffer.from(entry.integrity.slice(7), 'base64').toString('hex') +
     '  ' + entry.filename + '\n').join('');
   assert.equal((await regular(input, 'sdk/SHA512SUMS')).toString(), sums, 'SDK checksum list differs');
-  const original = await regular(root, inventory);
+  const files = (await git('ls-files', '-z', '--', 'package.json', '*/package.json', workspace, lock, 'patches/', ...hooks)).split('\0').filter(Boolean);
+  assert.ok(files.includes(lock) && files.includes(workspace) && files.includes('package.json'));
+  const readInput = recoveryFrom
+    ? await reviewedReader(root, git, base, [...files, 'vendor'])
+    : file => regular(root, file);
+  const original = await readInput(inventory);
   const current = JSON.parse(original);
   const selected = selectPackages(current, records);
   const directory = await fs.realpath(scratch);
@@ -162,6 +211,7 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
   const temp = await fs.mkdtemp(path.join(directory, 'adopt-sdk-'));
   try {
     const changes = [], removed = [];
+    const metadata = new Map();
     const write = async (file, bytes) => {
       const dest = path.join(temp, file);
       await fs.mkdir(path.dirname(dest), { recursive: true });
@@ -169,23 +219,27 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
     };
     for (const [i, entry] of selected.entries()) {
       const before = current[i], file = 'vendor/' + entry.filename;
-      const prior = await regular(root, 'vendor/' + before.filename);
+      const prior = await readInput('vendor/' + before.filename);
       assert.equal(hash(prior), before.sha256);
+      if (recoveryFrom) assert.equal('sha512-' + createHash('sha512').update(prior).digest('base64'), before.integrity,
+        'Original SDK archive integrity differs: ' + before.name);
       const content = await regular(input, 'sdk/' + entry.filename);
       assert.equal(hash(content), entry.sha256);
       await write(file, content);
       if (before.filename !== entry.filename) {
+        if (recoveryFrom) assert.ok(!await fs.lstat(path.join(root, file)).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        }), 'Return archive destination already exists: ' + file);
         changes.push([file, content]);
         removed.push(['vendor/' + before.filename, undefined, prior]);
       }
     }
     const pinned = Buffer.from(JSON.stringify(selected, null, 2) + '\n');
+    metadata.set(inventory, [original, pinned]);
     if (!pinned.equals(original)) changes.push([inventory, pinned, original]);
-    const files = (await git('ls-files', '-z', '--', 'package.json', '*/package.json', workspace, lock, 'patches/', ...hooks)).split('\0').filter(Boolean);
-    assert.ok(files.includes(lock) && files.includes(workspace) && files.includes('package.json'));
     for (const file of files) {
       if (hooks.includes(file)) continue;
-      const initial = await regular(root, file);
+      const initial = await readInput(file);
       let content = initial;
       if (file === workspace || path.basename(file) === 'package.json') {
         let text = initial.toString();
@@ -195,27 +249,29 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
           for (const entry of selected) assert.equal(overrides[entry.name], 'file:vendor/' + entry.filename);
         } else JSON.parse(text);
         content = Buffer.from(text);
-        if (!content.equals(initial)) changes.push([file, content, initial]);
+        if (!content.equals(initial)) {
+          metadata.set(file, [initial, content]);
+          changes.push([file, content, initial]);
+        }
       }
       await write(file, content);
     }
     // Use pnpm's own resolver with the distribution inputs only. No linked
     // development profile, workspace scripts, app builds or node_modules.
-    const initial = await regular(root, lock);
+    const initial = await readInput(lock);
+    if (recoveryFrom) verifyLockArchives(initial, current);
     await resolveSdkLock(temp, { offline, managedRegistry });
-    const resolved = await verifyDistributionLock(root, temp, files, initial);
-    const packages = lockDocuments(resolved).at(-1)?.packages;
-    for (const entry of selected) {
-      const file = 'file:vendor/' + entry.filename;
-      const record = packages?.[entry.name + '@' + file];
-      assert.ok(record?.version === entry.version && record.resolution?.tarball === file &&
-        record.resolution.integrity === entry.integrity, 'Missing SDK lock integrity: ' + entry.name);
-    }
+    const resolved = await verifyDistributionLock(readInput, temp, files, initial);
+    verifyLockArchives(resolved, selected);
     for (const [file] of removed) assert.ok(!resolved.includes(file), 'Superseded SDK archive remains in the lock');
     if (!resolved.equals(initial)) changes.push([lock, resolved, initial]);
     changes.push(...removed);
     const result = { base, revision, manifest, packages: selected.length, lock: hash(resolved),
       files: changes.map(([file]) => file), applied: !dryRun };
+    if (recoveryFrom) {
+      metadata.set(lock, [initial, resolved]);
+      result.recovery = await recoveryInputs(current, selected, revision, metadata);
+    }
     if (dryRun) { await clean(); return result; }
     const guard = path.join(await git('rev-parse', '--absolute-git-dir'), 'sdk-publication');
     await fs.mkdir(guard, { mode: 0o700, recursive: true });

@@ -25,6 +25,8 @@ import { assertResidentServicesStopped } from './service-resident.js';
 import { LAUNCHD_LABEL, SYSTEMD_UNIT, OWNER_LAUNCHD_LABEL, OWNER_SYSTEMD_UNIT } from './service-units.js';
 
 export interface ResidentPairRequest {
+  /** The independently verified host plan includes the serving generations. */
+  hostReview: string;
   owner: string;
   guardian: string;
   backend: string;
@@ -173,7 +175,7 @@ export async function residentPairCommand(action: string, request: ResidentPairR
   if (!['review', 'apply', 'restore', 'verify', 'verify-restore'].includes(action) ||
       (startOwner !== undefined && (!writing || typeof startOwner !== 'function')) ||
       (action === 'review' ? review !== undefined : !digest(review)) ||
-      ![owner, guardian, backend, target].every(digest) || owner !== guardian || owner === target ||
+      ![owner, guardian, backend, target, request.hostReview].every(digest) || owner !== guardian || owner === target ||
       !Number.isSafeInteger(revision) || revision < 1 || revision > Number.MAX_SAFE_INTEGER - 2)
     throw Error('Expected an exact resident role pair, selected backend, revision, target and matching review');
 
@@ -229,9 +231,17 @@ export async function residentPairCommand(action: string, request: ResidentPairR
     const to = { owner: target, guardian: target, backend: target, record: sha(proposed) };
     const scope = backendSchemaScope(config);
     const pidFile = expandPath(config.pidFile);
-    const token = sha(JSON.stringify(['resident-pair-v1', home, process.getuid!(), process.getgid!(), anchor,
-      pidFile, scope, initial, from, to]));
+    // A retained transition can restore all these bytes without moving the
+    // selector. A fresh host review must still own a distinct publication.
+    const token = sha(JSON.stringify(['resident-pair-v2', request.hostReview, request.previousBackend ?? null,
+      home, process.getuid!(), process.getgid!(), anchor, pidFile, scope, initial, from, to]));
     if (review !== undefined && review !== token) throw Error('The resident pair review no longer matches this installation');
+    const archived = (id: string) => path.join(directory, 'resident-pair-' + id + '.receipt');
+    // A crash between retaining the original and writing 'applying' can
+    // still restore the untouched source under its existing native fence.
+    if (!saved && (original?.review === token || lstatSync(archived(token), { throwIfNoEntry: false }) ||
+        (action === 'review' || action === 'apply') && lstatSync(retained(token), { throwIfNoEntry: false })))
+      throw Error('The resident pair review was already consumed');
 
     const previous = await instance.artifact(backend);
     const candidate = await instance.artifact(target);
@@ -300,7 +310,7 @@ export async function residentPairCommand(action: string, request: ResidentPairR
 
     if (action === 'apply' && !saved) {
       cold(initial, from.record);
-      if (original) await writePrivateRecord(path.join(directory, 'resident-pair-' + original.review + '.receipt'), original);
+      if (original) await writePrivateRecord(archived(original.review), original);
       await writePrivateFile(retained(token), bytes);
       if (sha(read(retained(token))) !== from.record) throw Error('Could not retain the resident pair predecessor');
       await save('applying', initial, from.record);

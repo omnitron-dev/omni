@@ -130,8 +130,10 @@ try {
   const projects = await installTransitionProjects(site, site.registration);
   const { installTransitionRelease, verifyTransitionRelease } =
     await source('./transition-release.ts') as typeof import('./transition-release.js');
-  const roundTrip = async (observer: ReturnType<typeof observeTransitionSite>, fixed: boolean, receive = false) => {
-    const prefix = receive ? 'delivered' : fixed ? 'retained' : 'mixed';
+  const consumed = new Set<string>();
+  const roundTrip = async (observer: ReturnType<typeof observeTransitionSite>,
+    prefix: 'mixed' | 'retained' | 'repeat' | 'delivered') => {
+    const fixed = prefix !== 'mixed';
     mark(prefix + '-stack-previews');
     const { plan, revision, host, hostReview } = await observer.plan(projects, started);
     const evidence = parsePairPlan(plan, hostReview);
@@ -139,7 +141,7 @@ try {
     assert.equal(evidence.previousBackend, fixed ? backend.runtime : undefined);
     let file: string;
     let node = sharedNode, cli = builds.operator + '/packages/0/dist/cli/omnitron.js';
-    if (receive) {
+    if (prefix === 'delivered') {
       assert(fixed && env['CHECK_DELIVERY'] === 'true');
       mark('receive-operator-and-plan');
       const { exerciseDelivery } = await source('./transition-delivery.ts') as typeof import('./transition-delivery.js');
@@ -154,6 +156,7 @@ try {
       await fs.writeFile(input, JSON.stringify(plan), { flag: 'wx', mode: 0o600 });
       await root('/usr/bin/install', '-m', '0600', input, file);
     }
+    let residentReview: string | undefined;
     const invoke = async (operation: string, phase: string, review?: string) => {
       mark(prefix + '-' + operation);
       const reply = await $.execute({
@@ -177,6 +180,9 @@ try {
       assert.equal(ok, true);
       assert.equal(data.phase, phase);
       assert.equal(data.hostReview, hostReview);
+      assert.match(data.residentReview, /^[a-f0-9]{64}$/);
+      if (residentReview === undefined) residentReview = data.residentReview;
+      assert.equal(data.residentReview, residentReview);
       assert.match(data.review, /^[a-f0-9]{64}$/);
       if (review) assert.equal(data.review, review);
       assert.deepEqual([...data.stacks].sort(), host.stacks);
@@ -184,6 +190,8 @@ try {
       return data.review as string;
     };
     const review = await invoke('prepare', 'prepared');
+    assert(residentReview && !consumed.has(residentReview), 'A previous publication would be consumed twice');
+    consumed.add(residentReview);
     assert.deepEqual(await observer.read(false), { host, revision }, 'Preparation must leave the live site intact');
     await invoke('apply', 'accepted', review);
     const applied = await observer.read(true);
@@ -201,7 +209,7 @@ try {
     return { hostReview, review, stacks: host.stacks.length, applications: host.apps.length,
       revisions: [revision, applied.revision, restored.revision], restored: restored.host };
   };
-  const { restored: mixedReturn, ...mixed } = await roundTrip(observeTransitionSite(site, owner, backend, target), false);
+  const { restored: mixedReturn, ...mixed } = await roundTrip(observeTransitionSite(site, owner, backend, target), 'mixed');
   assert.equal(mixedReturn.apps.length, 2);
   mark('install-imported-application');
   await installTransitionRelease(site, builds);
@@ -213,12 +221,17 @@ try {
   assertHotHandoff(before.host, current.host);
   await site.switchBackend(false, true);
   assert.deepEqual(await observer.read(false), current);
-  const { restored: retainedReturn, ...retained } = await roundTrip(observer, true);
-  // Keep the candidate's own qualification independent. A third full
-  // transition uses the received build and a new inventory after recovery.
+  const { restored: retainedReturn, ...retained } = await roundTrip(observer, 'retained');
   let restored = retainedReturn;
   if (env['CHECK_DELIVERY'] === 'true') {
-    const delivered = await roundTrip(observer, true, true);
+    // Reproduce the unchanged selector twice with the candidate itself
+    // before independently exercising the received archive.
+    const repeated = await roundTrip(observer, 'repeat');
+    assert.deepEqual(repeated.revisions, retained.revisions);
+    assert.notEqual(repeated.hostReview, retained.hostReview);
+    assert.notEqual(repeated.review, retained.review);
+    mark('verified-repeat-return');
+    const delivered = await roundTrip(observer, 'delivered');
     assert.deepEqual(delivered.revisions, retained.revisions);
     assert.notEqual(delivered.hostReview, retained.hostReview);
     assert.notEqual(delivered.review, retained.review);

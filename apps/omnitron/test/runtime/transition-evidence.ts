@@ -8,6 +8,8 @@ import { compareStackReviews } from '../../../../.xec/host-update/stack-reviews.
 const phases = ['draining', 'stopping', 'starting', 'verifying', 'failed', 'accepted',
   'stopping-candidate', 'restoring', 'rolled-back', 'aborted', 'recovery-required'];
 const reasons = new Map([
+  ['A completed resident publication cannot dispatch another owner start', 'publication-completed'],
+  ['The resident pair review was already consumed', 'publication-consumed'],
   ['System restart configuration changed since review', 'restart-intent'],
   ['The private review differs from the reviewed execution inventory', 'inventory'],
   ['System stack definitions, selection or launch inventory changed', 'stack-definition'],

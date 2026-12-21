@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RuntimeSelection } from '../../src/daemon/runtime-installation.js';
 
 const a = 'a'.repeat(64), b = 'b'.repeat(64), c = 'c'.repeat(64);
-const request = { owner: a, guardian: a, backend: b, target: c, revision: 24 };
+const request = { owner: a, guardian: a, backend: b, target: c, revision: 24, hostReview: 'd'.repeat(64) };
 const state = vi.hoisted(() => ({
   home: '', selected: {} as RuntimeSelection, activation: false, lease: false, writerOpens: 0,
   onSelect: '', crash: '', running: false, busy: false, required: 1, reads: [] as string[], starts: [] as string[],
@@ -170,6 +170,49 @@ afterEach(async () => {
 });
 
 describe.skipIf(!process.getuid?.())('dedicated instance pair with an independently selected backend', () => {
+  it('requires the reviewed host digest and keeps an interrupted predecessor available only for return', async () => {
+    for (const hostReview of ['', '0', 'x'.repeat(64)])
+      await expect(command('review', { ...request, hostReview })).rejects.toThrow(/matching review/);
+    const { review, from } = await command('review', request);
+    await fs.copyFile(active, path.join(state.home, 'runtime', 'resident-pair-' + review + '.original'));
+    await expect(command('review', request)).rejects.toThrow(/consumed/);
+    const start = vi.fn(async () => (await ownerFixture(a)).owner.pid);
+    await expect(command('apply', request, review, start)).rejects.toThrow(/consumed/);
+    expect(start).not.toHaveBeenCalled();
+    expect((await command('restore', request, review, start)).active).toEqual(from);
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('separates consecutive reviewed transitions after a return at the same selection revision', async () => {
+    const first = { ...request, backend: c, previousBackend: b };
+    const second = { ...first, hostReview: sha('new reviewed host generations') };
+    state.selected = { ...state.selected, previous: b, current: c, bootstrap: c };
+    const initial = structuredClone(state.selected);
+    const start = vi.fn(async (id: string) => (await ownerFixture(id)).owner.pid);
+    const run = async (input: typeof first) => {
+      const { review, from, to } = await command('review', input);
+      expect((await command('review', input)).review).toBe(review);
+      expect((await command('apply', input, review, () => start(c))).active).toEqual(to);
+      expect((await command('restore', input, review, () => start(a))).active).toEqual(from);
+      expect((await command('verify-restore', input, review)).active).toEqual(from);
+      expect(state.selected).toEqual(initial);
+      return review;
+    };
+    const previous = await run(first);
+    const current = await run(second);
+    expect(current).not.toBe(previous);
+    const before = await fs.readFile(receipt());
+    for (const input of [first, second]) {
+      await expect(command('review', input)).rejects.toThrow(/consumed/);
+      for (const action of ['apply', 'restore']) for (const token of [previous, current])
+        await expect(command(action, input, token, () => start(c))).rejects.toThrow();
+    }
+    expect(await fs.readFile(receipt())).toEqual(before);
+    expect(start.mock.calls).toEqual([[c], [a], [c], [a]]);
+    expect(state.selected).toEqual(initial);
+    expect(state.starts).toEqual([]);
+  });
+
   it('requires the selected handoff, original predecessor and launcher for a fixed backend', async () => {
     const input = { ...request, backend: c, previousBackend: b };
     state.selected = { ...state.selected, previous: b, current: c, bootstrap: c };

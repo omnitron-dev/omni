@@ -848,6 +848,12 @@ backend order. A, B and C denote the three pinned Linux builds.
   current review and acceptance, including the launcher and unchanged
   application generations.
 
+Each resident publication is bound to the independently checked host plan.
+After a return with an unchanged selector, obtain a new plan covering the
+restored generations. A consumed resident review is rejected before service
+shutdown. Preserve the original operator and its receipts for recovery of
+that exact transaction.
+
 The isolated transition workflow exercises both cases and the final hot
 return. Require a successful proof from the exact operator and builds
 before scheduling service work. A successful test on the disposable guest

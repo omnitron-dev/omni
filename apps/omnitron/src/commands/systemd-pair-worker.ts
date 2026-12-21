@@ -12,7 +12,7 @@ import { confirmUnclaimedOwner, residentPairCommand, type ResidentPairRequest, t
 
 export type PairTask = {
   operation: 'prepare' | 'apply' | 'recover';
-  request: ResidentPairRequest;
+  request: Omit<ResidentPairRequest, 'hostReview'>;
   instance: string;
   uid: number;
   gid: number;
@@ -38,7 +38,8 @@ type Invoke = (request: NativeRequest) => Promise<PairReply>;
 /** A dedicated system service runs this side with the instance account and the same private mount view.
  * Only public plan evidence crosses the pipe. Selection, credentials, journals and live RPC stay here. */
 export async function executePairTask(task: PairTask, invoke: Invoke) {
-  const { operation, request, hostReview, review, instance } = task;
+  const { operation, hostReview, review, instance } = task;
+  const request = { ...task.request, hostReview };
   if (process.platform !== 'linux' || task.uid !== process.getuid?.() || task.gid !== process.getgid?.() ||
       !task.uid || !task.gid || instance !== OMNITRON_HOME || !sha.test(hostReview) ||
       (request.backend === request.target) !== (request.previousBackend !== undefined) ||

@@ -392,7 +392,7 @@ service.command('system-transition-worker', { hidden: true }).allowExcessArgumen
   });
 
 service.command('system-delivery <operation>').allowExcessArguments(false)
-  .description('Review, issue or inspect an inbox, receive an operator or plan, or inspect passive Linux delivery')
+  .description('Review a Linux recipient, manage passive delivery, inspect source units or inspect-return for recovery')
   .requiredOption('--node-id <uuid>', 'Registered administrative recipient')
   .requiredOption('--endpoint <sha256>', 'Independently verified endpoint digest from Fleet')
   .requiredOption('--fingerprint <pin>', 'Enrolled SSH host public key fingerprint')
@@ -1238,6 +1238,17 @@ rollout.command('delivery <operation> <inboxId>').allowExcessArguments(false)
   .structuredAction(async (operation: string, inboxId: string, options) => {
     const { fleetDelivery } = await import('../commands/fleet-delivery.js');
     await fleetDelivery(operation, inboxId, options);
+  });
+
+rollout.command('system-transition <operation> <inboxId>').allowExcessArguments(false)
+  .description('Prepare, apply or recover a Linux service transition using the delivered plan inbox')
+  .requiredOption('--manifest <sha256>', 'Digest returned by the local plan delivery import')
+  .requiredOption('--recipient-review <sha256>', 'Original administrative recipient digest from delivery review')
+  .requiredOption('--revision <number>', 'Reviewed native selection revision')
+  .option('--review <sha256>', 'Exact prepared transition digest, required for apply and recover')
+  .structuredAction(async (operation: string, inboxId: string, options) => {
+    const { fleetSystemTransition } = await import('../commands/fleet-system-transition.js');
+    await fleetSystemTransition(operation, inboxId, options);
   });
 
 rollout.command('delivery-recipient <node>').allowExcessArguments(false)

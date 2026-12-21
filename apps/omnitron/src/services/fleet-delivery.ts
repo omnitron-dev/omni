@@ -16,13 +16,13 @@ const recipient = z.strictObject({
   instance: z.string(), state: z.string(), anchor: z.string().min(1), ownerUnitSha256: digest, guardianUnitSha256: digest,
 });
 type Input = Awaited<ReturnType<typeof loadDelivery>>;
-type Operation = DeliveryRequest['operation'] | 'inbox';
+type Operation = DeliveryRequest['operation'] | 'inbox' | 'inspect-return';
 
 function registration(b: FleetSite): StageFenceRecipient {
   return { nodeId: b.nodeId, sshFingerprint: b.sshFingerprint, endpointSha256: b.endpointSha256 };
 }
 
-function command({ q, b }: Input, operation: Operation) {
+export function deliveryCommand({ q, b }: Input, operation: Operation) {
   const args = ['--node-id', b.nodeId, '--fingerprint', b.sshFingerprint, '--endpoint', b.endpointSha256,
     '--operator-review', b.operatorReview, '--account', b.account, '--instance', b.instance, '--state', b.state];
   if (operation !== 'review') {
@@ -51,7 +51,7 @@ export function checkDeliveryReply(input: Input, operation: Operation, data: unk
   const expected = operation === 'review' ? { ...base, phase: 'reviewed' }
     : operation === 'inbox' || operation === 'inbox-status'
       ? { ...base, phase: 'inbox-ready', inboxId: b.inboxId, ...(b.planReview && { planReview: b.planReview }) }
-      : plan ? { ...verified, phase: 'plan-verified', planReview: b.planReview, ...plan,
+      : plan ? { ...verified, phase: operation === 'inspect-return' ? 'return-verified' : 'plan-verified', planReview: b.planReview, ...plan,
         planFile: deliveryRoot + '/plan-' + review + '-' + b.planReview + '/host.json' }
         : { ...verified, phase: 'operator-verified' };
   if (!isDeepStrictEqual(data, expected)) throw Error('Unconfirmed passive delivery');
@@ -88,7 +88,7 @@ export async function deliverToRegisteredHost(request: DeliveryRequest, authorit
     const result = await deployer.underLease(target, 'verify passive system delivery ' + q.inboxId, async () => {
       const invoke = async (operation: Operation) => {
         await confirm();
-        const reply = await deployer.readFromNode(target, command(input, operation), 300_000);
+        const reply = await deployer.readFromNode(target, deliveryCommand(input, operation), 300_000);
         await confirm();
         if (reply.code !== 0 || Buffer.byteLength(reply.stdout) > 65536) throw Error('Unconfirmed receiver reply');
         const response = JSON.parse(reply.stdout);

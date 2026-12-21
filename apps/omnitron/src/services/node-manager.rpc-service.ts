@@ -34,7 +34,8 @@ import type {
 import { daemonPrincipal } from './daemon-principal.js';
 import { isSshHostFingerprint } from './node-host-key.js';
 import type { KernelRolloutService } from './kernel-rollout.service.js';
-import type { FleetDeliveryRequest, FleetReceiverRequest, FleetReceiverReceipt, KernelRollout } from '../shared/dto/nodes.js';
+import { fleetTransitionSucceeded, type FleetDeliveryRequest, type FleetReceiverRequest, type FleetReceiverReceipt,
+  type FleetTransitionRequest, type FleetTransitionReceipt, type KernelRollout } from '../shared/dto/nodes.js';
 import type { FleetStaticAssetRequest, FleetStaticAssetReceipt } from '../shared/dto/static-assets.js';
 import type { AuthService } from './auth.service.js';
 import type { NodeCheckConfig } from './remote-ops.service.js';
@@ -548,7 +549,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return listKernelBuilds();
   }
 
-  private async systemDeliveryAuthority(resourceType: 'system-delivery' | 'system-receiver') {
+  private async systemDeliveryAuthority(resourceType: 'system-delivery' | 'system-receiver' | 'system-transition') {
     const principal = await this.revalidateKernelPrincipal();
     const audit = this.audit, actor = principal.context.userId;
     if (!audit || !actor) throw Error('System delivery requires an audited administrator');
@@ -567,10 +568,16 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return {
       confirm,
       resolve: (id: string) => this.nodeManager.nodeToDeployTarget(id),
-      audit: (q: FleetDeliveryRequest | FleetReceiverRequest, phase: string) => audit.record({
-        action: 'node.' + resourceType + '.' + q.operation, resourceType, resourceId: q.inboxId,
-        outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
-        details: { manifest: q.manifest, review: q.review, phase } }, true),
+      audit: (q: FleetDeliveryRequest | FleetReceiverRequest | FleetTransitionRequest, phase: string) => {
+        const failed = phase === 'unconfirmed' ||
+          ('recipientReview' in q && phase !== 'requested' && !fleetTransitionSucceeded(q.operation, phase));
+        return audit.record({
+          action: 'node.' + resourceType + '.' + q.operation, resourceType, resourceId: q.inboxId,
+          outcome: failed ? 'failed' : 'ok',
+          details: { manifest: q.manifest, review: q.review, phase,
+            ...('recipientReview' in q && { recipientReview: q.recipientReview, revision: q.revision }) },
+        }, true);
+      },
     };
   }
 
@@ -590,6 +597,13 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     const request = receiverRequest.parse(data);
     const { deliverReceiver } = await import('./fleet-receiver.js');
     return deliverReceiver(request, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async transitionSystemPair(data: FleetTransitionRequest): Promise<FleetTransitionReceipt> {
+    const authority = await this.systemDeliveryAuthority('system-transition');
+    const { transitionRequest, runFleetTransition } = await import('./fleet-system-transition.js');
+    return runFleetTransition(transitionRequest.parse(data), authority, this.deployer());
   }
 
   /** Read only the controller's approved administrative registration. No remote inspection or staging. */

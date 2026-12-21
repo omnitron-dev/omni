@@ -891,6 +891,46 @@ subsequent transition review.
 
 #### Reviewed transition of a live dedicated system pair
 
+After Fleet confirms the separate plan delivery, use the **plan** inbox ID
+and its import manifest. The recipient review identifies the administrative
+binding from delivery. The selection revision comes from the current
+instance. Keep both values unchanged through the whole operation.
+
+```sh
+pair=("$PLAN_INBOX_ID" --manifest "$PLAN_MANIFEST" --recipient-review "$REVIEW" --revision "$REVISION")
+omnitron --json fleet rollout system-transition prepare "${pair[@]}"
+```
+
+Compare the returned host review, native review, resident review, stacks,
+application count and container count with the approved maintenance scope.
+Save the returned `review` as `TRANSITION_REVIEW`. Only issue the next command
+inside the approved interruption window.
+
+```sh
+omnitron --json fleet rollout system-transition apply "${pair[@]}" --review "$TRANSITION_REVIEW"
+```
+
+Each operation uses a registered administrative lease. Fleet checks the
+original delivery before preparation and application. It records intent on
+the controller before each dispatch. After a lost reply, reconcile the
+original instance and operator receipts before deciding on recovery.
+Reissuing an operation or importing the same selection again cannot clear
+a prior intent. An accepted application and a confirmed rollback are
+distinct results. A rollback during application reports a failed apply.
+
+For an independently approved return, use the same controller, original
+plan and prepared digest.
+
+```sh
+omnitron --json fleet rollout system-transition recover "${pair[@]}" --review "$TRANSITION_REVIEW"
+```
+
+Before recovery, `service system-delivery inspect-return` reconstructs the
+original unit bytes from the qualified source or target of each service
+and checks their hashes against the original recipient. The native operator
+also checks its own journal and transition token. A confirmed return requires
+a final ordinary inspection with both original units in place.
+
 `service system-transition` coordinates one Linux system instance independently of
 its two services. This command requires a separately installed administrator
 build that contains the transition operator. A staged backend alone does not

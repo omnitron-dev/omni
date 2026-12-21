@@ -52,6 +52,11 @@ describe('passive administrative recipient', () => {
     checkDeliveryRequest('operator', operator);
     checkDeliveryRequest('plan', { ...operator, planReview: digest });
     checkDeliveryRequest('inspect', { ...args, review: digest, planReview: digest });
+    const returning = { ...args, review: digest, planReview: digest };
+    checkDeliveryRequest('inspect-return', returning);
+    for (const request of [{ ...args, review: digest }, { ...args, planReview: digest },
+      { ...returning, planReview: 'short' }, { ...returning, inboxId }, { ...returning, input: operator.input }])
+      expect(() => checkDeliveryRequest('inspect-return', request)).toThrow();
     for (const action of ['apply', 'start', 'recover', 'review', 'inspect', 'plan'])
       expect(() => checkDeliveryRequest(action, operator)).toThrow();
     expect(() => checkDeliveryRequest('operator', { ...args, input: '/var/lib/inbox' })).toThrow();

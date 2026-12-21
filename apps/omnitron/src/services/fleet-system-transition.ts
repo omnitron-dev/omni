@@ -1,0 +1,157 @@
+import { isDeepStrictEqual } from 'node:util';
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+import { readOwnedServiceBytes } from '../commands/service-record.js';
+import { inboxIdPattern } from '../commands/system-delivery-site.js';
+import { parsePairPlan, type PairPlan } from '../commands/systemd-pair-plan.js';
+import type { FleetTransitionRequest, FleetTransitionReceipt } from '../shared/dto/nodes.js';
+import { shellEscape } from '../shared/shell-escape.js';
+import { checkDeliveryReply, deliveryCommand, type DeliveryAuthority } from './fleet-delivery.js';
+import { loadDelivery, recordDelivery, sha } from './fleet-delivery-inputs.js';
+import { transitionArgv } from './fleet-transition-argv.js';
+import { stageFenceRecipient } from './legacy-stage-fence.js';
+import type { RemoteDeployer } from './remote-deployer.service.js';
+
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
+export const transitionRequest = z.strictObject({
+  operation: z.enum(['prepare', 'apply', 'recover']), inboxId: z.string().regex(inboxIdPattern),
+  manifest: digest, recipientReview: digest, revision: z.int().positive(), review: digest.optional(),
+}).refine(q => (q.operation === 'prepare') === (q.review === undefined));
+const receipt = z.strictObject({
+  phase: z.enum(['prepared', 'accepted', 'rolled-back', 'aborted']),
+  nativeReview: digest, residentReview: digest, review: digest, hostReview: digest,
+  applications: z.int().positive(), containers: z.int().nonnegative(), stacks: z.array(z.string()),
+});
+type Request = FleetTransitionRequest;
+type Input = { q: Request; binding: PairPlan; delivery: Awaited<ReturnType<typeof loadDelivery>>;
+  prepared?: FleetTransitionReceipt };
+const read = (dir: string, name: string) => readOwnedServiceBytes(path.join(dir, name), process.getuid!(), 1024 ** 2, true);
+const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
+const attempt = (op: Request['operation']) => 'transition-' + op + '-attempt.json';
+const outcome = (op: Request['operation']) => 'transition-' + op + '-result.json';
+
+function requireRecord(dir: string, file: string, expected: unknown) {
+  if (!read(dir, file).equals(compact(expected))) throw Error('Original transition or delivery request changed');
+}
+
+export function checkTransitionReply({ q, binding, prepared }: Input, reply: unknown): FleetTransitionReceipt {
+  const result = receipt.parse(reply);
+  if (result.hostReview !== binding.hostReview || result.applications !== binding.apps.length ||
+      result.containers !== binding.resources.containers.length ||
+      !isDeepStrictEqual([...result.stacks].sort(), binding.stacks) ||
+      (q.operation === 'prepare' ? result.phase !== 'prepared' :
+        result.phase === 'prepared' || !prepared || result.review !== q.review ||
+        !isDeepStrictEqual({ ...result, phase: 'prepared' }, prepared)))
+    throw Error('Transition receipt does not match the reviewed host, selection and application inventory');
+  return result;
+}
+
+/** No caller-supplied remote path, account or executable is accepted. */
+export async function loadTransition(request: Request, home?: string): Promise<Input> {
+  const q = transitionRequest.parse(request);
+  const { manifest, inboxId, revision, recipientReview } = q;
+  const delivery = await loadDelivery({ operation: 'inspect', manifest, inboxId, review: recipientReview }, home);
+  const { dir, plan, b } = delivery;
+  if (!plan || !b.planReview) throw Error('A separately delivered host plan is required');
+  requireRecord(dir, 'attempt.json', { ...delivery.q, operation: 'plan' });
+  const raw = read(dir, 'host.json');
+  if (sha(raw) !== plan.planSha256) throw Error('Delivered host plan changed');
+  const binding = parsePairPlan(JSON.parse(raw.toString('utf8')), plan.hostReview);
+  const initial: Request = { operation: 'prepare', inboxId, manifest, recipientReview, revision };
+  const input: Input = { q, binding, delivery };
+  if (q.operation !== 'prepare') {
+    requireRecord(dir, attempt('prepare'), initial);
+    const prepared = checkTransitionReply({ ...input, q: initial }, JSON.parse(read(dir, outcome('prepare')).toString('utf8')));
+    if (prepared.review !== q.review) throw Error('Use the original prepared transition digest');
+    input.prepared = prepared;
+    if (q.operation === 'recover') {
+      const apply = { ...q, operation: 'apply' as const };
+      requireRecord(dir, attempt('apply'), apply);
+      // Losing the apply reply must not disable explicit native recovery.
+      if (fs.lstatSync(path.join(dir, outcome('apply')), { throwIfNoEntry: false })) {
+        const applied = checkTransitionReply({ ...input, q: apply }, JSON.parse(read(dir, outcome('apply')).toString('utf8')));
+        if (applied.phase !== 'accepted') throw Error('The original transition has already stopped or returned');
+      }
+    }
+  }
+  if (fs.lstatSync(path.join(dir, attempt(q.operation)), { throwIfNoEntry: false }))
+    throw Error('Transition was already dispatched. Inspect the original receipts. Do not repeat the request.');
+  return input;
+}
+
+type Authority = Pick<DeliveryAuthority, 'confirm' | 'resolve'> & { audit(q: Request, phase: string): Promise<void> };
+type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'readFromNode'>;
+
+export async function runFleetTransition(request: Request, authority: Authority, deployer: Channel, home?: string) {
+  const input = await loadTransition(request, home);
+  const { q, delivery } = input;
+  const { dir, b } = delivery;
+  const { nodeId, sshFingerprint, endpointSha256, account, instance, state } = b;
+  const registration = { nodeId, sshFingerprint, endpointSha256 };
+  const confirm = async () => {
+    if (!isDeepStrictEqual(await authority.confirm(nodeId), registration))
+      throw Error('System transition registration changed');
+  };
+  await confirm();
+  const target = await authority.resolve(nodeId);
+  if (target.username !== 'root' || !isDeepStrictEqual(stageFenceRecipient(target), registration))
+    throw Error('Unconfirmed administrative endpoint');
+  await deployer.admitMaintenanceRuntime(target, b.receiverArtifact);
+  await confirm();
+  await authority.audit(q, 'requested');
+  let issued = false;
+  try {
+    const result = await deployer.underLease(target, 'system transition ' + q.operation + ' ' + q.inboxId, async () => {
+      await confirm();
+      const inspection = q.operation === 'recover' ? 'inspect-return' : 'inspect';
+      const check = await deployer.readFromNode(target, deliveryCommand(delivery, inspection), 300_000);
+      await confirm();
+      if (check.code !== 0 || Buffer.byteLength(check.stdout) > 65536) throw Error('Missing passive inspection');
+      const inspected = JSON.parse(check.stdout);
+      if (inspected?.ok !== true) throw Error('Unconfirmed inspection');
+      const site = checkDeliveryReply(delivery, inspection, inspected.data);
+      if (!('planFile' in site)) throw Error('Missing original operator or plan');
+      const { node, cli, planFile, hostReview } = site;
+      const command = transitionArgv({ ...q, node, cli, planFile, hostReview, account, instance, state })
+        .map(shellEscape).join(' ');
+      const current = await loadTransition(q, home);
+      if (!isDeepStrictEqual(current, input)) throw Error('Local transition changed while inspecting the host');
+      await confirm();
+      // A resident publication may have a longer lifetime than this host review.
+      // Even a different plan or inbox cannot apply a consumed selection twice.
+      if (q.operation === 'apply') {
+        const id = sha(JSON.stringify([nodeId, account, instance, state, input.prepared!.residentReview]));
+        recordDelivery(path.dirname(dir), 'resident-' + id + '.json', compact(q));
+      }
+      recordDelivery(dir, attempt(q.operation), compact(q));
+      issued = true;
+      const reply = await deployer.readFromNode(target, command, 1_500_000);
+      await confirm();
+      if (Buffer.byteLength(reply.stdout) > 65536) throw Error('Unexpected transition reply');
+      const body = JSON.parse(reply.stdout);
+      if (body?.ok !== true) throw Error('No transition acknowledgement');
+      const checked = checkTransitionReply(input, body.data);
+      const failed = checked.phase === 'aborted' || (q.operation === 'apply' && checked.phase === 'rolled-back');
+      if (reply.code !== (failed ? 1 : 0)) throw Error('Inconsistent transition status');
+      if (checked.phase === 'rolled-back') {
+        const restored = await deployer.readFromNode(target, deliveryCommand(delivery, 'inspect'), 300_000);
+        await confirm();
+        if (restored.code !== 0 || Buffer.byteLength(restored.stdout) > 65536)
+          throw Error('Missing original unit inspection after recovery');
+        const original = JSON.parse(restored.stdout);
+        if (original?.ok !== true) throw Error('Recovery could not be confirmed');
+        checkDeliveryReply(delivery, 'inspect', original.data);
+      }
+      recordDelivery(dir, outcome(q.operation), compact(checked));
+      return checked;
+    });
+    await confirm();
+    await authority.audit(q, result.phase);
+    return result;
+  } catch {
+    await authority.audit(q, 'unconfirmed');
+    throw Error(issued ? 'Transition unconfirmed. Inspect the original host and operator receipts. Do not repeat the request.'
+      : 'System transition refused before dispatch. Verify the original delivery, registration and selection.');
+  }
+}

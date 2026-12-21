@@ -43,11 +43,11 @@ function checkSite(directory: string, site: Site, planReview?: string): string {
   return id;
 }
 
-function operatorInputs(directory: string, site: Site) {
-  const result = verifyOperatorInputs(read(directory, 'operator.json'), site.binding.operatorReview,
+function operatorInputs(directory: string, site: Site, returnReview?: string) {
+  const operator = verifyOperatorInputs(read(directory, 'operator.json'), site.binding.operatorReview,
     read(directory, 'NATIVE.json'), read(directory, 'system-transition-proof.json'));
-  checkDeliveryUnits(site, result.builds[0].runtime, result.builds[2].runtime);
-  return result;
+  const recipient = checkDeliveryUnits(site, operator.builds[0].runtime, operator.builds[2].runtime, returnReview);
+  return { operator, recipient };
 }
 
 function planInputs(directory: string, site: Site, review: string, operator: Operator) {
@@ -126,7 +126,7 @@ async function receiveRuntime(input: string, stage: string, site: Site) {
   const metadata = path.join(stage, 'receipts');
   fs.mkdirSync(metadata, { mode: 0o700 });
   for (const name of operatorFiles) store(metadata, name, read(input, name));
-  const operator = operatorInputs(metadata, site);
+  const { operator } = operatorInputs(metadata, site);
   store(metadata, 'recipient.json', provenance(site, path.basename(input)));
   const archive = path.join(stage, 'runtime.tgz');
   const source = await fs.promises.open(path.join(input, 'runtime.tgz'), serviceReadFlags);
@@ -143,14 +143,14 @@ async function receiveRuntime(input: string, stage: string, site: Site) {
   syncDirectory(metadata);
 }
 
-async function inspectRuntime(directory: string, site: Site) {
+async function inspectRuntime(directory: string, live: Site, returnReview?: string) {
   inventory(directory, ['receipts', 'node', 'runtime'], 0o755);
   const metadata = path.join(directory, 'receipts');
   inventory(metadata, [...operatorFiles, 'recipient.json']);
-  const inboxId = checkSite(metadata, site);
-  const operator = operatorInputs(metadata, site);
+  const { operator, recipient } = operatorInputs(metadata, live, returnReview);
+  const inboxId = checkSite(metadata, recipient);
   await verifyOperatorRuntime(directory, operator);
-  return { operator, inboxId };
+  return { operator, inboxId, recipient };
 }
 
 /** A passive local administrator operation. No controller or instance RPC and no service start, stop or selection. */
@@ -158,8 +158,13 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
   checkDeliveryRequest(operation, options);
   const unlock = lockSystemPair(options.account);
   try {
-    const site = deliverySite(options);
-    const { review } = site;
+    // Only a return may observe a different pair. Its original review is
+    // checked against the qualified A/C reconstruction in inspectRuntime.
+    const returning = operation === 'inspect-return';
+    const { review: requested, ...observation } = options;
+    const liveOptions = returning ? observation : options;
+    const site = deliverySite(liveOptions);
+    const review = returning ? requested! : site.review;
     const result = { review, activationAuthorized: false, recipient: site.binding };
     if (operation === 'review') return { ...result, phase: 'reviewed' };
     const directory = path.join(deliveryRoot, 'operator-' + review);
@@ -181,11 +186,11 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
         checkUnchanged(site, options);
       });
     }
-    const { operator, inboxId } = await inspectRuntime(directory, site);
-    const receipt = { ...result, node: path.join(directory, 'node'),
+    const { operator, inboxId, recipient } = await inspectRuntime(directory, site, returning ? review : undefined);
+    const receipt = { ...result, recipient: recipient.binding, node: path.join(directory, 'node'),
       cli: path.join(directory, 'runtime/packages/0/dist/cli/omnitron.js'),
       operator: operator.operator, operatorDigest: operator.operatorDigest };
-    checkUnchanged(site, options);
+    checkUnchanged(site, liveOptions);
     if (!planReview) return { ...receipt, inboxId, phase: 'operator-verified' };
     const delivery = path.join(deliveryRoot, 'plan-' + review + '-' + planReview);
     if (operation === 'plan') {
@@ -200,9 +205,10 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
       });
     }
     inventory(delivery, [...planFiles, 'recipient.json']);
-    const planInbox = checkSite(delivery, site, planReview);
-    const plan = planInputs(delivery, site, planReview, operator);
-    checkUnchanged(site, options);
-    return { ...receipt, phase: 'plan-verified', inboxId: planInbox, planReview, ...plan, planFile: path.join(delivery, 'host.json') };
+    const planInbox = checkSite(delivery, recipient, planReview);
+    const plan = planInputs(delivery, recipient, planReview, operator);
+    checkUnchanged(site, liveOptions);
+    return { ...receipt, phase: returning ? 'return-verified' : 'plan-verified', inboxId: planInbox, planReview,
+      ...plan, planFile: path.join(delivery, 'host.json') };
   } finally { unlock(); }
 }

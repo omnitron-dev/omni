@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { tsImport } from 'tsx/esm/api';
 import { readInventory } from '../../../../.xec/host-update/receiver-rehearsal.js';
 import { verifyTreeReply } from '../../../../.xec/host-update/tree-verifier.js';
+import type { DeliveredOperator } from './transition-delivery.js';
 import type { Native } from './transition-evidence.js';
 
 // Xec reads TS entry files before a workspace build. Resolve NodeNext .js
@@ -10,6 +11,7 @@ import type { Native } from './transition-evidence.js';
 const source = (name: string) => tsImport(name, import.meta.url);
 const { verifyRuntimeArtifact } = await source('../../src/shared/runtime-artifact.ts') as typeof import('../../src/shared/runtime-artifact.js');
 const { parsePairPlan } = await source('../../src/commands/systemd-pair-plan.ts') as typeof import('../../src/commands/systemd-pair-plan.js');
+const { transitionArgv } = await source('../../src/services/fleet-transition-argv.ts') as typeof import('../../src/services/fleet-transition-argv.js');
 const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary, nativeEffects, assertNativeReturn } =
   await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
 const { setupTransitionSite } = await source('./transition-site.ts') as typeof import('./transition-site.js');
@@ -173,14 +175,15 @@ try {
     assert.equal(evidence.stacks.length, fixed ? 3 : 2);
     assert.equal(evidence.previousBackend, fixed ? backend.runtime : undefined);
     let file: string;
-    let node = sharedNode, cli = builds.operator + '/packages/0/dist/cli/omnitron.js';
+    let delivered: DeliveredOperator | undefined;
     if (prefix === 'delivered') {
       assert(fixed && env['CHECK_DELIVERY'] === 'true');
       mark('receive-operator-and-plan');
       const { exerciseDelivery } = await source('./transition-delivery.ts') as typeof import('./transition-delivery.js');
       const operatorReview = '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436';
-      ({ planFile: file, node, cli } = await exerciseDelivery({ base, tmp, receiver: builds.operator,
-        receiverDigest: operatorHash, site, plan, hostReview, operatorReview, confirmReceiver, descriptor, binary, archive }));
+      delivered = await exerciseDelivery({ base, tmp, receiver: builds.operator,
+        receiverDigest: operatorHash, site, plan, hostReview, operatorReview, confirmReceiver, descriptor, binary, archive });
+      file = delivered.planFile;
       assert.deepEqual(await observer.read(false), { host, revision }, 'Passive receipt changed the live inventory');
       delivery = operatorReview;
       mark('verified-passive-delivery');
@@ -190,17 +193,21 @@ try {
       await fs.writeFile(input, JSON.stringify(plan), { flag: 'wx', mode: 0o600 });
       await root('/usr/bin/install', '-m', '0600', input, file);
     }
+    const { node, cli } = delivered ?? { node: sharedNode, cli: builds.operator + '/packages/0/dist/cli/omnitron.js' };
     let residentReview: string | undefined;
     const effects = async (review: string) => nativeEffects(await site.nativeReceipt(review), review, hostReview);
-    const invoke = async (operation: string, phase: string, review?: string) => {
+    const invoke = async (operation: 'prepare' | 'apply' | 'recover', phase: string, review?: string) => {
+      if (delivered) {
+        mark('delivered-inspect-before-' + operation);
+        await delivered.inspect(operation === 'recover' ? 'target' : 'original');
+      }
+      const argv = transitionArgv({ operation, account: site.account, instance: site.instance, state: site.state,
+        node, cli, planFile: file, hostReview, revision, review });
+      assert.equal(argv[0], '/usr/bin/env');
       mark(prefix + '-' + operation);
       const reply = await $.execute({
         command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
-        args: ['-n', '--', '/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
-          node, cli, '--json',
-          'service', 'system-transition', operation, '--account', site.account, '--instance', site.instance,
-          '--state', site.state, '--revision', String(revision), '--plan', file, '--host-review', hostReview,
-          ...(review ? ['--review', review] : [])],
+        args: ['-n', '--', ...argv],
       });
       if (reply.exitCode !== 0 || review && JSON.parse(reply.stdout)?.data?.phase !== phase) {
         if (review) {
@@ -240,6 +247,10 @@ try {
     if (fixed) await verifyTransitionRelease(site);
     await invoke('recover', 'rolled-back', review);
     assertNativeReturn(await effects(review));
+    if (delivered) {
+      mark('delivered-inspect-after-recover');
+      await delivered.inspect('original');
+    }
     mark(prefix + '-verified-native-return');
     const restored = await observer.read(false);
     assert.equal(restored.revision, revision + (fixed ? 0 : 2));

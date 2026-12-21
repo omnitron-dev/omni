@@ -438,6 +438,34 @@ export interface FleetDeliveryRequest {
   review?: string | undefined;
 }
 
+/** Select a previously delivered host plan. Only apply and recover carry the prepared review. */
+export interface FleetTransitionRequest {
+  operation: 'prepare' | 'apply' | 'recover';
+  inboxId: string;
+  manifest: string;
+  recipientReview: string;
+  revision: number;
+  review?: string | undefined;
+}
+
+export interface FleetTransitionReceipt {
+  phase: 'prepared' | 'accepted' | 'aborted' | 'rolled-back';
+  review: string;
+  hostReview: string;
+  nativeReview: string;
+  residentReview: string;
+  stacks: string[];
+  applications: number;
+  containers: number;
+}
+
+/** A verified rollback fulfills recover and leaves apply unsuccessful. */
+export function fleetTransitionSucceeded(operation: FleetTransitionRequest['operation'], phase: string): boolean {
+  return operation === 'prepare' && phase === 'prepared' ||
+    operation === 'apply' && phase === 'accepted' ||
+    operation === 'recover' && phase === 'rolled-back';
+}
+
 /** A controller import is selected by ID and digest. Its local file paths stay off Netron. */
 export interface FleetReceiverRequest {
   operation: 'review' | 'install' | 'inspect';

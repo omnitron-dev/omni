@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
 
+import { renderSystemdUnit } from '../../src/commands/service-units.js';
+import { systemDeliveryCommand } from '../../src/commands/system-delivery.js';
 import { verifyOperatorInputs, verifyPlanInputs } from '../../src/commands/system-delivery-inputs.js';
+import { deliveryRoot, deliverySite, sshPublicPin } from '../../src/commands/system-delivery-site.js';
 import { systemPairHandoffFixture, systemPairPlanFixture } from './systemd-pair-plan.fixture.js';
 
 const hash = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
@@ -114,4 +119,120 @@ it('rejects a staged, misbound or internally inconsistent host plan even with fr
     expect(() => verifyPlanInputs(...planInputs({ ...raw, [key]: { ...raw[key], attempt: raw[key].attempt + 1 } }))).toThrow();
   raw.pair.restore.backend = raw.baseline.runtime;
   expect(() => verifyPlanInputs(...planInputs())).toThrow('role bindings');
+});
+
+// Keep the actual native unit parser, delivery inventory, both provenance
+// records and all proof and plan checks. Only the host and runtime are virtual.
+const host = vi.hoisted(() => ({
+  identity: vi.fn(() => ({ uid: 930, gid: 940, group: 'workers', machine: '1'.repeat(32) })),
+  anchor: vi.fn(() => '7:100'), unit: vi.fn(), read: vi.fn(), verify: vi.fn(), unlock: vi.fn(),
+}));
+vi.mock('../../src/commands/systemd-pair.js', async original => ({
+  ...await original<typeof import('../../src/commands/systemd-pair.js')>(),
+  systemPairHost: host, systemInstanceAnchor: host.anchor, lockSystemPair: () => host.unlock,
+}));
+vi.mock('../../src/commands/service-record.js', () => ({ readOwnedServiceBytes: host.read }));
+vi.mock('../../src/commands/system-delivery-runtime.js', () => ({ verifyOperatorRuntime: host.verify }));
+afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
+
+function installed() {
+  const { raw, verified, operatorInputs, planInputs } = fixture();
+  const [operator, operatorReview, native, proof] = operatorInputs();
+  const [plan, planReview, bytes, nodeId] = planInputs();
+  const key = 'ssh-ed25519 ' + Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from('ssh-ed25519'),
+    Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, 1)]).toString('base64');
+  const instance = '/srv/service/instance';
+  const args = { operatorReview, nodeId, fingerprint: sshPublicPin(key), endpoint: hash('endpoint'),
+    instance, state: instance, account: 'resident' };
+  const a = raw.ownerBaseline.runtime, b = raw.baseline.runtime, c = raw.candidate.runtime;
+  const render = (role: 'owner' | 'backend', id: string) => {
+    const root = instance + '/runtime/releases/' + id;
+    return renderSystemdUnit({ scope: 'system', execPath: root + '/node', workdir: root + '/packages/0',
+      entryPath: root + '/packages/0/dist/daemon/managed-entry.js', args: [role], nodeArgs: [], path: '/usr/bin:/bin',
+      stderrLog: '/tmp/test', identity: { user: args.account, home: '/srv/service' }, environment: { OMNITRON_HOME: instance },
+      ...(role === 'owner' ? { restart: false, forceKill: false } : {}) });
+  };
+  const units = { owner: render('owner', a), backend: render('backend', a) };
+  host.unit.mockImplementation((role: keyof typeof units) => units[role]);
+  const files = new Map([['/etc/ssh/ssh_host_ed25519_key.pub', Buffer.from(key)]]);
+  host.read.mockImplementation((file: string, uid: number) => {
+    if (uid !== 0 || !files.has(file)) throw Error('Unexpected host read');
+    return files.get(file);
+  });
+  const privateDirs = new Set<string>();
+  vi.spyOn(fs, 'lstatSync').mockImplementation(((file: string, options?: { throwIfNoEntry?: boolean }) =>
+    options?.throwIfNoEntry === false && !files.has(file) ? undefined : ({
+    mode: files.has(file) ? 0o600 : privateDirs.has(file) ? 0o700 : 0o755, uid: 0, nlink: 1,
+    isFile: () => files.has(file), isDirectory: () => !files.has(file),
+  })) as unknown as typeof fs.lstatSync);
+  const { review, binding: recipient } = deliverySite(args);
+  const directory = path.join(deliveryRoot, 'operator-' + review);
+  const metadata = path.join(directory, 'receipts'), delivery = path.join(deliveryRoot, 'plan-' + review + '-' + planReview);
+  const inboxId = randomUUID();
+  privateDirs.add(metadata);
+  privateDirs.add(delivery);
+  files.set(metadata + '/operator.json', operator);
+  files.set(metadata + '/NATIVE.json', native);
+  files.set(metadata + '/system-transition-proof.json', proof);
+  files.set(metadata + '/recipient.json', compact({ schema: 1, recipient, inboxId: randomUUID() }));
+  files.set(delivery + '/plan.json', plan);
+  files.set(delivery + '/host.json', bytes);
+  files.set(delivery + '/recipient.json', compact({ schema: 1, recipient, inboxId, planReview }));
+  vi.spyOn(fs, 'readdirSync').mockImplementation(((dir: string) => dir === directory ? ['receipts', 'runtime', 'node']
+    : [...files.keys()].filter(file => path.dirname(file) === dir).map(file => path.basename(file))) as typeof fs.readdirSync);
+  const options = { ...args, review, planReview };
+  const inspect = (operation = 'inspect-return') => systemDeliveryCommand(operation, options);
+  return { inspect, options, directory, metadata, delivery, files, verified, units, render, a, b, c, recipient, inboxId };
+}
+
+it('recovers only the original passive receipt at every intermediate A/C unit combination', async () => {
+  const { inspect, directory, verified, units, render, a, c, recipient, inboxId } = installed();
+  const original = await inspect('inspect');
+  expect(original).toMatchObject({ phase: 'plan-verified', activationAuthorized: false, recipient, inboxId });
+  for (const owner of [a, c]) for (const guardian of [a, c]) {
+    units.owner = render('owner', owner);
+    units.backend = render('backend', guardian);
+    if (owner === c || guardian === c) await expect(inspect('inspect')).rejects.toThrow('recipient changed');
+    await expect(inspect()).resolves.toStrictEqual({ ...original, phase: 'return-verified' });
+    expect(host.verify).toHaveBeenLastCalledWith(directory, verified);
+  }
+  expect(host.verify).toHaveBeenCalledTimes(5);
+  expect(host.unlock).toHaveBeenCalledTimes(8);
+});
+
+it('refuses a third runtime, policy changes, host drift and a different live pair during return inspection', async () => {
+  const { inspect, options, units, render, a, b, c } = installed();
+  units.owner = render('owner', b);
+  await expect(inspect()).rejects.toThrow('release differs');
+  units.owner = render('owner', c).replace('/usr/bin:/bin', '/usr/bin');
+  await expect(inspect()).rejects.toThrow('recipient changed');
+  units.owner = render('owner', c);
+  host.anchor.mockReturnValueOnce('7:101');
+  await expect(inspect()).rejects.toThrow('recipient changed');
+  host.identity.mockReturnValueOnce({ uid: 931, gid: 940, group: 'workers', machine: '1'.repeat(32) });
+  await expect(inspect()).rejects.toThrow('recipient changed');
+  await expect(systemDeliveryCommand('inspect-return', { ...options, fingerprint: 'SHA256:' + 'a'.repeat(43) }))
+    .rejects.toThrow('host key differs');
+  expect(host.verify).not.toHaveBeenCalled();
+  host.verify.mockImplementationOnce(() => { units.owner = render('owner', a); });
+  await expect(inspect()).rejects.toThrow('changed during delivery');
+  host.anchor.mockReturnValueOnce('7:100').mockReturnValueOnce('7:100').mockReturnValueOnce('7:101');
+  await expect(inspect()).rejects.toThrow('changed during delivery');
+});
+
+it('rechecks both original delivery records, inventory, operator, runtime and plan before reporting a return', async () => {
+  const { inspect, metadata, delivery, files, units, render, c } = installed();
+  units.backend = render('backend', c);
+  for (const file of [metadata + '/recipient.json', delivery + '/recipient.json', metadata + '/NATIVE.json',
+    metadata + '/system-transition-proof.json', delivery + '/host.json']) {
+    const saved = files.get(file)!;
+    files.set(file, compact({ schema: 1, inboxId: randomUUID() }));
+    await expect(inspect()).rejects.toThrow();
+    files.set(file, saved);
+  }
+  files.set(delivery + '/unexpected', Buffer.alloc(0));
+  await expect(inspect()).rejects.toThrow('inventory');
+  files.delete(delivery + '/unexpected');
+  host.verify.mockRejectedValueOnce(Error('runtime drift'));
+  await expect(inspect()).rejects.toThrow('runtime drift');
 });

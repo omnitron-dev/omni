@@ -23,6 +23,13 @@ interface Delivery {
   operatorReview: string;
 }
 
+export interface DeliveredOperator {
+  planFile: string;
+  node: string;
+  cli: string;
+  inspect(units: 'original' | 'target'): Promise<void>;
+}
+
 const digest = /^[a-f0-9]{64}$/;
 const systemPath = 'PATH=/usr/sbin:/usr/bin:/sbin:/bin';
 const inboxRoot = '/var/lib/omnitron-system-inbox';
@@ -70,7 +77,7 @@ async function hostFingerprint() {
 }
 
 /** Only the checked raw plan leaves the passive delivery path for the subsequent cold rehearsal. */
-export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: string; node: string; cli: string }> {
+export async function exerciseDelivery(inputs: Delivery): Promise<DeliveredOperator> {
   await assertGuest(inputs);
   const { tmp, receiver, receiverDigest, site, plan, hostReview, operatorReview } = inputs;
   const binding = parsePairPlan(plan, hostReview);
@@ -223,7 +230,7 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
     assert.equal(record.hostReview, hostReview);
     assert(path.isAbsolute(record.planFile));
   }
-  assert.equal(inspected.planFile, saved.planFile);
+  assert.deepEqual(inspected, saved);
   await adminSelection();
   await root('/usr/bin/cmp', '--', host, inspected.planFile);
   const home = path.dirname(site.instance);
@@ -231,5 +238,16 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
     'OMNITRON_HOME=' + site.instance, systemPath, inspected.node, inspected.cli, '--help']);
   assert.equal(help.exitCode, 0, 'The service account cannot execute the delivered operator');
   assert.match(help.stdout, /Usage: omnitron/);
-  return { planFile: inspected.planFile, node: inspected.node, cli: inspected.cli };
+  return {
+    planFile: inspected.planFile, node: inspected.node, cli: inspected.cli,
+    async inspect(units) {
+      if (units === 'target') {
+        // The new units must never pass an ordinary source-side inspection.
+        await refuse('The reviewed administrative recipient changed', 'inspect', ...receipt);
+        assert.deepEqual(await accept('inspect-return', ...receipt), { ...saved, phase: 'return-verified' });
+      } else {
+        assert.deepEqual(await accept('inspect', ...receipt), saved);
+      }
+    },
+  };
 }

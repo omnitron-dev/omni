@@ -8,6 +8,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { checkDeliveryReply, deliverToRegisteredHost } from '../../src/services/fleet-delivery.js';
 import { importDelivery, loadDelivery, sha, type DeliveryRequest } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
+import { loadTransition, runFleetTransition } from '../../src/services/fleet-system-transition.js';
+import type { FleetTransitionRequest } from '../../src/shared/dto/nodes.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
 import { NodeManagerRpcService } from '../../src/services/node-manager.rpc-service.js';
 import type { RemoteDeployer } from '../../src/services/remote-deployer.service.js';
@@ -223,4 +225,100 @@ it('requires a separately confirmed inspection and withholds success on a mismat
   const { dir } = await loadDelivery(request, home);
   expect(fs.existsSync(path.join(dir, 'attempt.json'))).toBe(true);
   expect(fs.existsSync(path.join(dir, 'verified.json'))).toBe(false);
+});
+
+async function transitionCase() {
+  const { home, request, send, final, channel, authority, steps, pin } = await setup(true);
+  await send();
+  steps.length = 0;
+  const { manifest, inboxId, review } = request;
+  const prepare: FleetTransitionRequest = { operation: 'prepare', manifest, inboxId, recipientReview: review!, revision: 24 };
+  const { binding } = await loadTransition(prepare, home);
+  const result = { review: sha('transition'), residentReview: sha('resident'), nativeReview: sha('native'),
+    hostReview: binding.hostReview, stacks: binding.stacks, applications: binding.apps.length,
+    containers: binding.resources.containers.length };
+  const apply = { ...prepare, operation: 'apply' as const, review: result.review };
+  const recover = { ...apply, operation: 'recover' as const };
+  const observe = vi.fn((op: string): unknown => op === 'inspect-return' ? { ...final, phase: 'return-verified' } : final);
+  const issue = vi.fn((op: string) => ({ code: 0, data: { ...result, phase: op === 'prepare' ? 'prepared' :
+    op === 'apply' ? 'accepted' : 'rolled-back' } }));
+  const read: typeof channel.readFromNode = async (_, command) => {
+    const inspect = /service system-delivery ([-a-z]+)/.exec(command);
+    if (inspect) {
+      steps.push(inspect[1]!);
+      return { code: 0, stdout: JSON.stringify({ ok: true, data: observe(inspect[1]!) }), stderr: '' };
+    }
+    const op = /'system-transition' '(prepare|apply|recover)'/.exec(command)![1]!;
+    expect(command).toContain("'" + final.node + "' '" + final.cli + "'");
+    expect(command).toContain("'--revision' '24' '--plan' '" + ('planFile' in final && final.planFile) + "'");
+    expect(command.includes("'--review' '" + result.review + "'")).toBe(op !== 'prepare');
+    steps.push(op);
+    const { code, data } = issue(op);
+    return { code, stdout: JSON.stringify({ ok: true, data }), stderr: '' };
+  };
+  const run = (q: FleetTransitionRequest) => runFleetTransition(q, authority, { ...channel, readFromNode: read }, home);
+  return { run, issue, observe, result, apply, prepare, recover, steps, home, authority, pin, final };
+}
+
+it('binds every issued transition to its own passive inspection and prepared receipt', async () => {
+  const { run, result, steps, prepare, apply, recover } = await transitionCase();
+  await expect(run(apply)).rejects.toThrow();
+  await expect(run(prepare)).resolves.toEqual({ ...result, phase: 'prepared' });
+  await expect(run(prepare)).rejects.toThrow('already dispatched');
+  await expect(run({ ...apply, revision: 25 })).rejects.toThrow();
+  await expect(run({ ...apply, review: sha('other') })).rejects.toThrow();
+  await expect(run(recover)).rejects.toThrow();
+  await expect(run(apply)).resolves.toEqual({ ...result, phase: 'accepted' });
+  await expect(run(recover)).resolves.toEqual({ ...result, phase: 'rolled-back' });
+  await expect(run(recover)).rejects.toThrow('already dispatched');
+  expect(steps).toEqual(['lease', 'inspect', 'prepare', 'lease', 'inspect', 'apply', 'lease', 'inspect-return', 'recover', 'inspect']);
+});
+
+it('withholds recovery success until the original units pass the normal inspection again', async () => {
+  const { run, prepare, apply, recover, observe, final, issue } = await transitionCase();
+  await run(prepare);
+  await run(apply);
+  observe.mockReturnValueOnce({ ...final, phase: 'return-verified' }).mockReturnValueOnce({ ...final, phase: 'return-verified' });
+  await expect(run(recover)).rejects.toThrow('Do not repeat');
+  await expect(run(recover)).rejects.toThrow('already dispatched');
+  expect(issue).toHaveBeenCalledTimes(3);
+});
+
+it.each(['lost', 'native', 'instance', 'inventory'])('blocks replay after an unconfirmed application (%s)', async reason => {
+  const { run, prepare, apply, recover, issue, result, steps } = await transitionCase();
+  await run(prepare);
+  issue.mockImplementationOnce(() => {
+    if (reason === 'lost') throw Error('lost reply');
+    return { code: 0, data: { ...result, phase: 'accepted', ...(reason === 'native' ? { nativeReview: sha('other') } :
+      reason === 'instance' ? { residentReview: sha('new') } : { applications: 99 }) } };
+  });
+  await expect(run(apply)).rejects.toThrow('Do not repeat');
+  await expect(run(apply)).rejects.toThrow('already dispatched');
+  await expect(run(recover)).resolves.toMatchObject({ phase: 'rolled-back' });
+  expect(steps.filter(s => s === 'apply')).toHaveLength(1);
+});
+
+it.each(['aborted', 'rolled-back'])('preserves an unsuccessful terminal receipt (%s)', async phase => {
+  const { run, issue, prepare, apply, recover, result } = await transitionCase();
+  await run(prepare);
+  issue.mockReturnValueOnce({ code: 1, data: { ...result, phase } });
+  await expect(run(apply)).resolves.toEqual({ ...result, phase });
+  await expect(run(recover)).rejects.toThrow('already stopped or returned');
+});
+
+it('checks the registration after inspection and refuses an unbound return', async () => {
+  const { run, prepare, apply, recover, observe, issue, authority, pin, final } = await transitionCase();
+  observe.mockImplementationOnce(() => {
+    authority.confirm.mockResolvedValueOnce({ ...pin, nodeId: randomUUID() });
+    return final;
+  });
+  await expect(run(prepare)).rejects.toThrow('before dispatch');
+  expect(issue).not.toHaveBeenCalled();
+  await run(prepare);
+  await run(apply);
+  observe.mockReturnValueOnce(final);
+  await expect(run(recover)).rejects.toThrow('before dispatch');
+  observe.mockReturnValueOnce({ ...final, phase: 'return-verified', inboxId: randomUUID() });
+  await expect(run(recover)).rejects.toThrow('before dispatch');
+  expect(issue).toHaveBeenCalledTimes(2);
 });

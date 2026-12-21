@@ -33,7 +33,7 @@ export function checkDeliveryRequest(operation: string, options: DeliveryOptions
   const { nodeId, fingerprint, endpoint, account, instance, state, operatorReview, planReview, review, input } = options;
   const issuing = operation === 'inbox' || operation === 'inbox-status';
   const consuming = operation === 'operator' || operation === 'plan';
-  if (!['review', 'operator', 'plan', 'inspect'].includes(operation) && !issuing ||
+  if (!['review', 'operator', 'plan', 'inspect', 'inspect-return'].includes(operation) && !issuing ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(nodeId) ||
       !isSshHostFingerprint(fingerprint) || !digest(endpoint) || !digest(operatorReview) ||
       !/^[a-z_][a-z0-9_.-]*\$?$/.test(account) || !absolute(instance) || !absolute(state) ||
@@ -44,7 +44,7 @@ export function checkDeliveryRequest(operation: string, options: DeliveryOptions
       (consuming
         ? !input || !absolute(input) || path.dirname(input) !== inboxRoot || !inboxIdPattern.test(path.basename(input))
         : input !== undefined) ||
-      (operation === 'plan' || ((issuing || operation === 'inspect') && planReview !== undefined)
+      (operation === 'plan' || operation === 'inspect-return' || ((issuing || operation === 'inspect') && planReview !== undefined)
         ? !digest(planReview) : planReview !== undefined))
     throw Error('Use the exact administrative binding, inbox and independent delivery reviews');
 }
@@ -101,15 +101,24 @@ export function deliverySite(options: DeliveryOptions) {
   return { review, bytes, binding, owner, guardian };
 }
 
-export function checkDeliveryUnits(site: ReturnType<typeof deliverySite>, original: string, target: string) {
+export function checkDeliveryUnits(site: ReturnType<typeof deliverySite>, original: string, target: string, returnReview?: string) {
   const { account, instance, state, group } = site.binding;
   const request = { account, state, home: instance, record: '',
     from: { owner: original, backend: original }, to: { owner: target, backend: target } };
   const owner = systemPairUnit(site.owner, 'owner', request, group);
   const guardian = systemPairUnit(site.guardian, 'backend', request, group);
-  if (!owner.home || owner.home !== guardian.home || owner.current !== original || guardian.current !== original ||
+  if (!owner.home || owner.home !== guardian.home ||
+      (returnReview === undefined && (owner.current !== original || guardian.current !== original)) ||
       !isDeepStrictEqual(owner.mounts, guardian.mounts) ||
       owner.mounts.some(mount => [inboxRoot, deliveryRoot].some(root =>
         overlaps(mount.destination, root) || overlaps(mount.source, root))))
     throw Error('The native services do not describe this operator delivery');
+  if (returnReview === undefined) return site;
+
+  // Each unit may have reached C independently. Reconstruct only the three
+  // installer directives and bind all other bytes and host facts to review A.
+  const binding = { ...site.binding, ownerUnitSha256: sha256(owner.before), guardianUnitSha256: sha256(guardian.before) };
+  const bytes = Buffer.from(JSON.stringify(binding));
+  if (sha256(bytes) !== returnReview) throw Error('The reviewed administrative recipient changed');
+  return { review: returnReview, bytes, binding, owner: owner.before, guardian: guardian.before };
 }

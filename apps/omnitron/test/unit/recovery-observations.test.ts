@@ -1,12 +1,12 @@
 import { expect, it } from 'vitest';
-import { checkObservation, checkObservations, digest, encoded, parseStrict, phases } from '../../data/operations/recovery-observations.js';
+import { checkObservation, checkObservations, digest, encoded, parseStrict, phases, replayRequests,
+  type RecoveryObservation as Observation } from '../../data/operations/recovery-observations.js';
 
 const prior = { 'main/001': '0'.repeat(64), 'unaffected/001': '5'.repeat(64) };
 const added = ['main/002', 'main/003'];
 const history = ['main/001', ...added].map((name, i) => ({ name, sha256: String(i + 1).repeat(64) }));
 const categories = ['orders', 'awards'];
 const challenge = 'neutral-run';
-type Observation = { history: typeof history; records: Record<string, Record<string, string>> };
 
 function fixture(migrations = added) {
   const values: Record<string, Record<string, Observation>> = {};
@@ -35,7 +35,7 @@ it('rejects a repeated decoded key before reading its value, including in nested
   expect(() => parseStrict('{"__proto__":0,"__proto__":1}')).toThrow('Duplicate JSON key');
   const rows = parseStrict(' [ { "x" : "\\\"x\\\": [}]" }, { "x": 2 } ] ');
   expect(rows).toEqual([{ x: '"x": [}]' }, { x: 2 }]);
-  expect(Object.hasOwn(parseStrict('{"__proto__":42}'), '__proto__')).toBe(true);
+  expect(Object.hasOwn(parseStrict('{"__proto__":42}') as object, '__proto__')).toBe(true);
   expect(() => parseStrict(Buffer.from([0x22, 0xff, 0x22]))).toThrow();
   expect(() => parseStrict('['.repeat(129) + ']'.repeat(129))).toThrow('nesting');
   expect(() => parseStrict('1e400')).toThrow('number');
@@ -51,6 +51,60 @@ it('accepts all ten observations, including different source and database migrat
   const values = fixture();
   expect(Object.values(values).flatMap(run => Object.values(run))).toHaveLength(10);
   expect(() => checkObservations(values, added, prior)).not.toThrow();
+});
+
+it('binds replay evidence to the protected result and the key supplied by the worker', () => {
+  const probe = { runner: 'xec', recordSets: categories, replayRecordSet: 'orders' };
+  expect(replayRequests({ recordSets: categories })).toEqual({});
+  expect(() => replayRequests({ ...probe, replayRecordSet: 'absent' })).toThrow('protected');
+  const keys = replayRequests(probe);
+  const phase = 'recovery-read';
+  const replay = keys[phase]!;
+  expect(replay).toEqual(keys['candidate-write']);
+  expect(replay.key).not.toBe(keys['recovery-write']!.key);
+  expect(replay.key).not.toBe(replayRequests(probe)[phase]!.key);
+  const request = { challenge, scenario: 'full', phase, replay, recordSets: categories };
+  const { history: rows, records } = fixture()['full']![phase]!;
+  const base = { exitCode: 0, checkedMigrations: rows.length, historySha256: digest(encoded(rows)) };
+  const raw = { challenge, phase, records, history: rows, verification: base };
+  const result = { key: replay.key, recordSet: 'orders', requestSha256: digest('payload'), recordId: '1' };
+  expect(() => checkObservation(raw, request)).toThrow();
+  for (const bad of [{ ...result, key: 'another' }, { ...result, recordSet: 'awards' }, { ...result, requestSha256: 'short' },
+    { ...result, recordId: 'absent' }, { ...result, recordId: 'constructor' }, { ...result, extra: 0 }]) {
+    expect(() => checkObservation({ ...raw, verification: { ...base, replay: bad } }, request)).toThrow('Replay does not');
+  }
+  const observed = checkObservation({ ...raw, verification: { ...base, replay: result } }, request);
+  expect(observed).toEqual({ records, history: rows, replay: result });
+});
+
+it('refuses a different request, an old result, a reused key and a duplicate after return', () => {
+  const sample = fixture();
+  const candidate = { key: 'first', recordSet: 'orders', requestSha256: digest('one'), recordId: '1' };
+  const recovery = { key: 'second', recordSet: 'orders', requestSha256: digest('two'), recordId: '2' };
+  for (const phase of ['candidate-write', 'recovery-read']) sample['full']![phase]!.replay = { ...candidate };
+  for (const phase of ['recovery-write', 'recovery-replay']) sample['full']![phase]!.replay = { ...recovery };
+  const verify = (values: typeof sample) => checkObservations(values, added, prior, 'orders');
+  expect(() => verify(sample)).not.toThrow();
+  expect(() => verify(fixture())).toThrow('replay');
+  for (const change of [{ key: 'lost' }, { recordId: '0' }, { requestSha256: digest('altered') }]) {
+    const values = structuredClone(sample);
+    Object.assign(values['full']!['recovery-read']!.replay!, change);
+    expect(() => verify(values)).toThrow('recovery-read');
+  }
+  const old = structuredClone(sample);
+  for (const phase of ['candidate-write', 'recovery-read']) old['full']![phase]!.replay!.recordId = '0';
+  expect(() => verify(old)).toThrow('replay');
+  const reused = structuredClone(sample);
+  for (const phase of ['recovery-write', 'recovery-replay']) reused['full']![phase]!.replay!.key = candidate.key;
+  expect(() => verify(reused)).toThrow('recovery-replay');
+  for (const from of ['candidate-write', 'recovery-write']) {
+    const values = structuredClone(sample);
+    const phases = Object.keys(values['full']!);
+    for (const phase of phases.slice(phases.indexOf(from))) values['full']![phase]!.records['orders']!['duplicate'] = digest('duplicate');
+    expect(() => verify(values)).toThrow('exactly one');
+  }
+  sample['full']!['recovery-read']!.records['orders']!['duplicate'] = digest('other');
+  expect(() => verify(sample)).toThrow('duplicate write');
 });
 
 it('recovers before the only pending migration commits, then preserves the interrupted writer', () => {

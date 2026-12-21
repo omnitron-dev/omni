@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -94,6 +94,23 @@ export function digest(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// Only the worker chooses the keys. Never supply the original response to
+// the recovery probe: it must obtain the record identity from the retry.
+const retries = [['candidate-write', 'recovery-read'], ['recovery-write', 'recovery-replay']];
+export function replayRequests(probe) {
+  const recordSet = probe.replayRecordSet;
+  /** @type {Record<string, { recordSet: string, key: string }>} */
+  const requests = {};
+  if (recordSet === undefined) return requests;
+  check(probe.runner === 'xec' && typeof recordSet === 'string' && probe.recordSets.includes(recordSet),
+    'Replay requires a protected record set and an Xec probe');
+  for (const [write, retry] of retries) {
+    requests[write] = { recordSet, key: randomUUID() };
+    requests[retry] = requests[write];
+  }
+  return requests;
+}
+
 export function checkObservation(raw, request) {
   check(hasKeys(raw, ['challenge', 'phase', 'history', 'records', 'verification']) &&
     raw.challenge === request.challenge && raw.phase === request.phase, 'Probe returned an invalid observation or a stale challenge');
@@ -104,6 +121,7 @@ export function checkObservation(raw, request) {
   const interrupted = request.scenario === 'partial' && request.phase === 'candidate-partial' && request.addedMigrations?.length === 1;
   const verificationKeys = ['exitCode', 'historySha256', 'checkedMigrations'];
   if (interrupted) verificationKeys.push('interruptedMigration');
+  if (request.replay) verificationKeys.push('replay');
   check(hasKeys(verification, verificationKeys) && verification.exitCode === 0 &&
     verification.checkedMigrations === history.length && verification.historySha256 === digest(encoded(history)),
   'Native migration verification did not confirm this measured history');
@@ -118,10 +136,19 @@ export function checkObservation(raw, request) {
     check(isObject(group) && Object.keys(group).length <= 512 && Object.entries(group).every(([key, sum]) =>
       validText(key, 256) && !/[\p{C}\p{Z}]/u.test(key.replaceAll(' ', '')) && hash(sum)), 'Invalid measured record identities or content digests');
   }
+  if (request.replay) {
+    const { replay } = verification;
+    const { recordSet, key } = request.replay;
+    check(hasKeys(replay, ['key', 'recordSet', 'requestSha256', 'recordId']) && replay.key === key &&
+      replay.recordSet === recordSet && hash(replay.requestSha256) &&
+      validText(replay.recordId, 256) && Object.hasOwn(records, recordSet) && Object.hasOwn(records[recordSet], replay.recordId),
+    'Replay does not identify the requested operation and its protected result');
+    return { history, records, replay };
+  }
   return interrupted ? { history, records, interruptedMigration: verification.interruptedMigration } : { history, records };
 }
 
-export function checkObservations(values, added, prior) {
+export function checkObservations(values, added, prior, replayRecordSet) {
   check(added.length > 0, 'Partial qualification requires a new migration');
   const baseline = values.full.baseline.history;
   const names = new Set(baseline.map(row => row.name));
@@ -136,6 +163,22 @@ export function checkObservations(values, added, prior) {
     'Observed candidate migration sequence differs');
   // A single transaction must be interrupted before its only new history row commits.
   const interruptedPrefix = additions.length === 1 ? [] : additions.slice(0, 1);
+
+  if (replayRecordSet !== undefined) {
+    const keys = new Set();
+    let before = values.full.baseline;
+    for (const [write, retry] of retries) {
+      const issued = values.full[write].replay;
+      check(issued && issued.recordSet === replayRecordSet && !keys.has(issued.key) &&
+        isDeepStrictEqual(issued, values.full[retry].replay), retry + ': replay must return the original new record for the same request');
+      const created = Object.keys(values.full[write].records[replayRecordSet])
+        .filter(id => !Object.hasOwn(before.records[replayRecordSet], id));
+      check(created.length === 1 && created[0] === issued.recordId,
+        write + ': replay must identify exactly one new protected record');
+      keys.add(issued.key);
+      before = values.full[retry];
+    }
+  }
 
   for (const [scenario, sequence] of Object.entries(phases)) {
     const seen = values[scenario];

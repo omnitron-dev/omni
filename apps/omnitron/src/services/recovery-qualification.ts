@@ -9,6 +9,7 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 import type { LoadedRelease } from '../release/load.js';
 import { isReleaseId } from '../release/load.js';
 import { ExecutionEngine } from '@xec-sh/core';
+import { parseStrict } from '../../data/operations/recovery-observations.js';
 import { stableJson } from '../shared/canonical-json.js';
 import type { Pipeline, PipelineDef, PipelineRun, PipelineStep } from '../shared/dto/pipelines.js';
 import type { SSHTarget } from '../execution/execution.service.js';
@@ -33,7 +34,7 @@ export interface RecoveryQualificationExpected {
   candidate: RecoveryQualificationRelease;
   recovery: RecoveryQualificationRelease;
   addedMigrations: string[];
-  probe: { commit: string; sha256: string; image: string; recordSets: string[]; runner?: 'xec' };
+  probe: { commit: string; sha256: string; image: string; recordSets: string[]; runner?: 'xec'; replayRecordSet?: string };
 }
 
 type Nodes = Pick<NodeManagerService, 'getNode' | 'nodeToSshTarget'>;
@@ -98,17 +99,26 @@ export async function readRecoveryQualificationProbe(root: string, candidateComm
     return git(root, 'cat-file', 'blob', row[2]!);
   };
   const policyBytes = await blob(recoveryPolicyPath);
-  const policy = JSON.parse(policyBytes.toString()) as Record<string, unknown>;
-  requireProof(exactFields(policy, ['image', 'protocol', 'recordSets']) && (policy['protocol'] === 1 || policy['protocol'] === 2) &&
+  const policy = parseStrict(policyBytes) as Record<string, unknown>;
+  const replay = policy?.['protocol'] === 3;
+  requireProof(exactFields(policy, ['image', 'protocol', 'recordSets', ...(replay ? ['replayRecordSet'] : [])]) &&
+    (policy['protocol'] === 1 || policy['protocol'] === 2 || replay) &&
     typeof policy['image'] === 'string' && /^sha256:[a-f0-9]{64}$/.test(policy['image']) && recordSets(policy['recordSets']),
     'invalid committed QA image or record coverage');
-  const runner = policy['protocol'] === 2 ? 'xec' : undefined;
+  const runner = policy['protocol'] === 1 ? undefined : 'xec';
+  let replayRecordSet: string | undefined;
+  if (replay) {
+    const group = policy['replayRecordSet'];
+    requireProof(label(group) && policy['recordSets'].includes(group), 'replay must target a protected record set');
+    replayRecordSet = group;
+  }
   const file = recoveryProbePath(runner);
   requireProof(changes.toString().split('\0').filter(Boolean).every(name => name === file || name === recoveryPolicyPath),
     'the probe revision changes other project files');
   const probe = await blob(file);
   requireProof(probe.length > 0, 'empty committed QA probe');
-  return { commit: probeCommit, sha256: hash(probe), image: policy['image'], recordSets: policy['recordSets'], ...(runner && { runner }) };
+  return { commit: probeCommit, sha256: hash(probe), image: policy['image'], recordSets: policy['recordSets'],
+    ...(runner && { runner }), ...(replayRecordSet && { replayRecordSet }) };
 }
 
 /** The content index can be staged alongside the release's individual static files. */
@@ -168,7 +178,8 @@ function exactFields(value: unknown, fields: string[]) {
 
 export function validateRecoveryQualification(spec: RecoveryQualificationExpected) {
   requireProof(exactFields(spec, ['project', 'stack', 'nodeId', 'incumbent', 'candidate', 'recovery', 'addedMigrations', 'probe']) &&
-    exactFields(spec.probe, ['commit', 'sha256', 'image', 'recordSets', ...(spec.probe?.runner === 'xec' ? ['runner'] : [])]),
+    exactFields(spec.probe, ['commit', 'sha256', 'image', 'recordSets', ...(spec.probe?.runner === 'xec' ? ['runner'] : []),
+      ...(spec.probe?.replayRecordSet !== undefined ? ['replayRecordSet'] : [])]),
     'unexpected qualification request fields');
   requireProof(label(spec.project) && label(spec.stack) && label(spec.nodeId) && spec.nodeId !== 'local', 'invalid production scope');
   requireProof(Array.isArray(spec.addedMigrations) && spec.addedMigrations.length > 0 && spec.addedMigrations.length <= 64 &&
@@ -176,6 +187,9 @@ export function validateRecoveryQualification(spec: RecoveryQualificationExpecte
     'exact ordered migration additions required');
   requireProof(oid(spec.probe.commit) && sha(spec.probe.sha256) && typeof spec.probe.image === 'string' && /^sha256:[a-f0-9]{64}$/.test(spec.probe.image) &&
     recordSets(spec.probe.recordSets), 'invalid immutable probe');
+  if (spec.probe.replayRecordSet !== undefined) requireProof(spec.probe.runner === 'xec' &&
+    label(spec.probe.replayRecordSet) && spec.probe.recordSets.includes(spec.probe.replayRecordSet),
+  'replay must target a protected record set of an Xec probe');
   const releases = [spec.incumbent, spec.candidate, spec.recovery];
   for (const release of releases) {
     requireProof(exactFields(release, ['id', 'commit', 'tree', 'manifestSha256', 'artifacts', 'staticsIndexSha256']) &&

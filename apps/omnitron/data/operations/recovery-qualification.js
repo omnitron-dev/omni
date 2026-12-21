@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { ExecutionEngine } from '@xec-sh/core';
-import { check, checkObservation, checkObservations, digest, encoded, parseStrict, phases } from './recovery-observations.js';
+import { check, checkObservation, checkObservations, digest, encoded, parseStrict, phases, replayRequests } from './recovery-observations.js';
 import { stageInputs } from './recovery-input-store.js';
 
 const runtimeFile = fileURLToPath(new URL('./runtime-identity.js', import.meta.url));
@@ -26,6 +26,7 @@ export async function exercise(spec, roles, probe, docker, signal) {
   const image = spec.probe.image;
   check(spec.probe.runner === undefined || spec.probe.runner === 'xec', 'Unsupported recovery probe runner');
   const xec = spec.probe.runner === 'xec';
+  const replays = replayRequests(spec.probe);
   const probeFile = xec ? '/probe.ts' : '/probe.py';
   const invocation = xec ? ['/usr/bin/node', '/opt/xec/bin/xec', '--quiet', 'run', probeFile] : ['/usr/bin/python3', '-I', '-B', probeFile];
   check(typeof image === 'string' && /^sha256:[0-9a-f]{64}$/.test(image), 'Expected pinned QA image digest');
@@ -69,6 +70,7 @@ export async function exercise(spec, roles, probe, docker, signal) {
         signal.throwIfAborted();
         const name = 'omni-probe-' + randomUUID();
         const request = { protocol: 1, scenario, phase, challenge, recordSets: spec.probe.recordSets, addedMigrations: spec.addedMigrations,
+          ...(replays[phase] && { replay: replays[phase] }),
           releaseId: spec[role].id, manifestSha256: spec[role].manifestSha256 };
         try {
           const raw = await docker(['run', '--rm', '--name', name, ...isolation, '--pids-limit=160', '--memory=3g', '--memory-swap=3g',
@@ -88,7 +90,7 @@ export async function exercise(spec, roles, probe, docker, signal) {
       finally { await docker(['volume', 'rm', '--force', volume], { cleanup: true }); }
     }
   }
-  checkObservations(values, spec.addedMigrations, roles.incumbent.manifest.migrations);
+  checkObservations(values, spec.addedMigrations, roles.incumbent.manifest.migrations, spec.probe.replayRecordSet);
   return { protocol: 1, challenge, phases: summaries };
 }
 

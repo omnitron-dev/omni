@@ -212,6 +212,7 @@
     "data/operations/pipeline-shell-receipt.d.ts",
     "data/operations/pipeline-shell-receipt.js",
     "data/operations/recovery-input-store.js",
+    "data/operations/recovery-observations.d.ts",
     "data/operations/recovery-observations.js",
     "data/operations/recovery-qualification.js",
     "data/operations/rehearsal-copy.py",

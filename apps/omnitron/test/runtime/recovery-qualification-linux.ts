@@ -122,7 +122,8 @@ async function inputs(root: string, image: string, runtime: TargetRuntime, runne
       artifacts: { ledger: archiveSha }, staticsIndexSha256: await retain(encoded(index)) };
   }
   return { project: 'lab', stack: 'fixture', nodeId: 'production-fixture', addedMigrations,
-    probe: { commit: 'f'.repeat(40), sha256: await retain(probe), image, recordSets: ['awards'], ...(runner && { runner }) },
+    probe: { commit: 'f'.repeat(40), sha256: await retain(probe), image, recordSets: ['awards'],
+      ...(runner && { runner, replayRecordSet: 'awards' }) },
     incumbent: await release('incumbent'), candidate: await release('candidate'), recovery: await release('recovery') };
 }
 

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -19,6 +19,7 @@ import { loadRelease } from '../../src/release/load.js';
 import { loadIssuedRecoverySources } from '../../src/project/recovery-sources.js';
 import { stageRecoveryInputs } from '../../src/services/recovery-inputs.js';
 import { readRecoveryQualificationRelease } from '../../src/services/recovery-qualification.js';
+import { exercise } from '../../data/operations/recovery-qualification.js';
 
 const exec = promisify(execFile);
 const hex = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -30,11 +31,60 @@ function fixture(): RecoveryQualificationExpected {
     probe: { commit: hex('probe').slice(0, 40), sha256: hex('probe'), image: 'sha256:' + hex('image'), recordSets: ['award'] } };
 }
 describe('native recovery qualification', () => {
+  it('retries a lost candidate reply in a fresh return process using the same SQLite ledger', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'omni-replay-'));
+    try {
+      const spec = fixture();
+      spec.probe = { ...spec.probe, runner: 'xec', recordSets: ['awards'], replayRecordSet: 'awards' };
+      const runtime = { platform: 'linux', arch: 'x64', executableSha256: hex('node') };
+      const roles = Object.fromEntries(['candidate', 'incumbent', 'recovery'].map(role => [role, {
+        root: '/' + role, manifest: { builtWith: { target: runtime }, migrations: { 'main/218.sql': hex('source') } },
+      }]));
+      const code = await readFile(new URL('../fixtures/recovery-qualification/app.cjs', import.meta.url), 'utf8');
+      const observed = new Map<string, { key: string; recordId: string; size: number }>();
+      type Phase = { scenario: string; phase: string; releaseId: string; replay?: { key: string; recordSet: string } };
+      // Substitute only the transport. Each phase opens the persisted database
+      // in its own application process, with a fresh directory per scenario.
+      const transport = async (args: string[], options?: { request?: Phase }) => {
+        if (args[0] === 'image') return JSON.stringify({ Id: spec.probe.image, Os: 'linux', Architecture: 'amd64' });
+        if (args.includes('/runtime.mjs')) return JSON.stringify(runtime);
+        const request = options?.request;
+        if (!request) return '';
+        const { phase, scenario, releaseId, replay } = request;
+        const dir = path.join(root, scenario);
+        for (const sub of ['state', 'input/statics', 'tmp']) await mkdir(path.join(dir, sub), { recursive: true });
+        await writeFile(path.join(dir, 'input/statics/index.html'), releaseId);
+        const app = path.join(dir, 'tmp/app.cjs');
+        await writeFile(app, 'const ROLE=' + JSON.stringify(releaseId) + ';\n' + code);
+        const raw = execFileSync(process.execPath, ['--no-warnings', app], { input: JSON.stringify(request), timeout: 15_000 });
+        if (replay) {
+          expect(Object.keys(replay).sort()).toEqual(['key', 'recordSet']);
+          const result = JSON.parse(raw.toString());
+          observed.set(phase, { key: replay.key, recordId: result.verification.replay.recordId,
+            size: Object.keys(result.records.awards).length });
+        }
+        return raw;
+      };
+      const receipt = await exercise(spec, roles, '/probe.ts', transport, new AbortController().signal);
+      expect(receipt.phases).toHaveLength(10);
+      expect([...observed.keys()]).toEqual(['candidate-write', 'recovery-read', 'recovery-write', 'recovery-replay']);
+      expect(observed.get('candidate-write')?.size).toBe(2);
+      expect(observed.get('recovery-read')).toEqual(observed.get('candidate-write'));
+      expect(observed.get('recovery-write')?.size).toBe(3);
+      expect(observed.get('recovery-replay')).toEqual(observed.get('recovery-write'));
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it('admits a single pending migration and limits the runner to installed protocols', () => {
     const spec = fixture();
     expect(() => validateRecoveryQualification({ ...spec, addedMigrations: spec.addedMigrations.slice(0, 1) })).not.toThrow();
     expect(() => validateRecoveryQualification({ ...spec, addedMigrations: [] })).toThrow('ordered migration additions');
     expect(() => validateRecoveryQualification({ ...spec, probe: { ...spec.probe, runner: 'xec' } })).not.toThrow();
+    const replay = { ...spec.probe, replayRecordSet: 'award' };
+    expect(() => validateRecoveryQualification({ ...spec, probe: replay })).toThrow('replay must target');
+    expect(() => validateRecoveryQualification({ ...spec, probe: { ...replay, runner: 'xec' } })).not.toThrow();
+    expect(() => validateRecoveryQualification({ ...spec, probe: { ...replay, runner: 'xec', replayRecordSet: 'missing' } }))
+      .toThrow('replay must target');
     expect(() => validateRecoveryQualification({ ...spec, probe: { ...spec.probe, runner: 'shell' } } as unknown as RecoveryQualificationExpected))
       .toThrow('unexpected qualification request fields');
   });
@@ -153,7 +203,7 @@ describe('native recovery qualification', () => {
     } finally { await rm(home, { recursive: true, force: true }); }
   });
 
-  it.each([1, 2])('stages the reviewed protocol %i Git probe in a detached checkout and rejects unrelated changes', async protocol => {
+  it.each([1, 2, 3])('stages the reviewed protocol %i Git probe in a detached checkout and rejects unrelated changes', async protocol => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'omni-probe-source-'));
     const git = async (...args: string[]) => (await exec('git', ['-c', 'user.name=Test', '-c', 'user.email=test@invalid', ...args], { cwd: root })).stdout.trim();
     try {
@@ -164,12 +214,13 @@ describe('native recovery qualification', () => {
       await git('commit', '-qm', 'candidate');
       const candidate = await git('rev-parse', 'HEAD');
       await git('checkout', '--detach', candidate);
-      const runner = protocol === 2 ? 'xec' : undefined;
+      const runner = protocol === 1 ? undefined : 'xec';
       const filePath = recoveryProbePath(runner);
       const code = runner ? 'const result: string = "probe"; process.stdout.write(result);' : 'print("probe")';
       await mkdir(path.dirname(path.join(root, filePath)));
-      const recordSets = protocol === 2 ? ['award', 'orders', 'claims'] : ['award'];
-      await writeFile(path.join(root, recoveryPolicyPath), JSON.stringify({ protocol, image: 'sha256:' + hex('image'), recordSets }));
+      const recordSets = runner ? ['award', 'orders', 'claims'] : ['award'];
+      const replayRecordSet = protocol === 3 ? 'orders' : undefined;
+      await writeFile(path.join(root, recoveryPolicyPath), JSON.stringify({ protocol, image: 'sha256:' + hex('image'), recordSets, replayRecordSet }));
       await writeFile(path.join(root, filePath), code);
       await git('add', '.'); await git('commit', '-qm', 'reviewed probe');
       const reviewed = await git('rev-parse', 'HEAD');
@@ -178,6 +229,17 @@ describe('native recovery qualification', () => {
       expect(probe).toMatchObject({ commit: reviewed, recordSets });
       expect(probe.sha256).toBe(hex(code));
       expect(probe.runner).toBe(runner);
+      expect(probe.replayRecordSet).toBe(replayRecordSet);
+      if (protocol === 3) {
+        const policy = JSON.stringify({ protocol, image: 'sha256:' + hex('image'), recordSets, replayRecordSet });
+        for (const field of ['"protocol":2', '"replayRecordSet":"claims"']) {
+          await writeFile(path.join(root, recoveryPolicyPath), '{' + field + ',' + policy.slice(1));
+          await git('commit', '-qm', 'ambiguous policy', '--', recoveryPolicyPath);
+          await expect(readRecoveryQualificationProbe(root, candidate, await git('rev-parse', 'HEAD')))
+            .rejects.toThrow('Duplicate JSON key');
+        }
+        await git('checkout', '--detach', reviewed);
+      }
       const store = path.join(await realpath(root), 'releases'), spec = fixture();
       spec.probe = probe;
       for (const role of ['incumbent', 'candidate', 'recovery'] as const) {

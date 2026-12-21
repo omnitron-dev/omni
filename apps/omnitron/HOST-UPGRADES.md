@@ -422,6 +422,31 @@ Inspect Deployments after an interruption and repeat the plan before resuming
 the same review. Completion requires current owner evidence for each healthy
 generation on the selected manifest.
 
+### Retrying a write after the response is lost
+
+Use protocol 3 in the reviewed `.omnitron/recovery-qualification.json` to
+exercise an idempotent write across releases. The probe runs through
+`.xec/rehearse-post-write.ts`. Set `replayRecordSet` to one of the protected
+`recordSets` whose records represent individual completed operations.
+The existing protocols 1 and 2 do not certify this retry.
+
+During the full rehearsal the worker supplies `replay.key` (a fresh UUID)
+and `replay.recordSet` to the candidate in `candidate-write`. It gives the
+return release the same key in `recovery-read`, without telling it which
+result to expect. A second key covers `recovery-write` and `recovery-replay`.
+Each time, submit the request through the application using the same
+business inputs and idempotency key. Read the resulting identity from the
+application response and measure committed records independently.
+
+For those four observations include `verification.replay` with exactly
+`key`, `recordSet`, `requestSha256` and `recordId`. Hash the same canonical
+business input on both attempts, excluding transport metadata. The first
+attempt must add exactly one record in the designated set with the
+returned identity. The retry must return that identity for the same input
+and leave every protected set unchanged. A changed verifier requires a
+new qualification run. These checks cover the records measured by the
+probe. External effects require their own evidence.
+
 ## Managed backend rollout
 
 The local controller replaces its backend through its independent supervisor.

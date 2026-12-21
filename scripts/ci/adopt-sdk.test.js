@@ -118,9 +118,55 @@ for (const withHook of [false, true]) test('resolve verified archives ' +
   await assert.rejects(adoptSdk({ ...options, recoveryFrom: '0'.repeat(40) }), /reviewed consumer commit/);
   const previousLock = sha(await fs.readFile(path.join(project, 'pnpm-lock.yaml')));
   const verified = await adoptSdk({ ...options, dryRun: true, recoveryFrom });
-  assert.deepEqual(verified.recovery, { previousSdk: old.sourceRevision, previousLock, changedArchives: 1 });
+  const { snapshotDigest, ...delta } = verified.recovery;
+  assert.deepEqual(delta, { previousSdk: old.sourceRevision, previousLock, changedArchives: 1 });
+  assert.match(snapshotDigest, /^[a-f0-9]{64}$/);
   assert.equal(verified.applied, false);
   assert.equal(await git('status', '--porcelain'), '');
+  const ref = 'refs/omnitron/recovery/' + recoveryFrom;
+  const capture = { ...options, recoveryFrom, recoverySnapshot: snapshotDigest };
+  try {
+    process.env.GIT_INDEX_FILE = path.join(root, 'shadow-index');
+    await assert.rejects(adoptSdk(capture), /explicit checkout/);
+  } finally { delete process.env.GIT_INDEX_FILE; }
+  await assert.rejects(adoptSdk({ ...capture, dryRun: true }), /separately/);
+  await assert.rejects(adoptSdk({ ...capture, recoveryFrom: undefined }), /recovery-from/);
+  assert.equal(await git('for-each-ref', '--format=%(refname)', ref), '');
+  if (withHook) {
+    await assert.rejects(adoptSdk({ ...capture, recoverySnapshot: '0'.repeat(64) }), /differs from the review/);
+    assert.equal(await git('for-each-ref', '--format=%(refname)', ref), '');
+    const branch = await git('symbolic-ref', 'HEAD');
+    const index = await git('ls-files', '--stage', '-z');
+    const indexPath = path.join(project, '.git/index');
+    const original = await fs.readFile(indexPath);
+    await fs.utimes(fragment, new Date(0), new Date(0));
+    const snapshot = await adoptSdk(capture);
+    assert.equal(snapshot.applied, false);
+    assert.equal(snapshot.snapshot.ref, ref);
+    assert.equal(await git('rev-parse', ref), snapshot.snapshot.commit);
+    assert.equal(await git('rev-parse', ref + '^'), recoveryFrom);
+    assert.equal(await git('rev-parse', ref + '^{tree}'), snapshot.snapshot.tree);
+    assert.deepEqual((await git('diff', '--name-only', '--no-renames', '-z', recoveryFrom, ref)).split('\0').filter(Boolean).sort(),
+      verified.files.toSorted());
+    assert.equal(await git('rev-parse', ref + ':vendor/' + next.filename), await git('hash-object', '--no-filters', archive));
+    assert.equal(await git('rev-parse', ref + ':.pnpmfile.mjs'), await git('rev-parse', 'HEAD:.pnpmfile.mjs'));
+    assert.deepEqual(await adoptSdk(capture), snapshot);
+    assert.ok(original.equals(await fs.readFile(indexPath)));
+    assert.equal(await git('rev-parse', 'HEAD'), recoveryFrom);
+    assert.equal(await git('symbolic-ref', 'HEAD'), branch);
+    assert.equal(await git('ls-files', '--stage', '-z'), index);
+    assert.equal(await git('status', '--porcelain'), '');
+    assert.equal(sha(await fs.readFile(path.join(project, 'pnpm-lock.yaml'))), previousLock);
+  } else {
+    await git('symbolic-ref', ref, 'refs/heads/other');
+    await assert.rejects(adoptSdk(capture), /symbolic return ref/);
+    assert.equal(await git('symbolic-ref', ref), 'refs/heads/other');
+    await git('symbolic-ref', '--delete', ref);
+    await git('update-ref', ref, recoveryFrom);
+    await assert.rejects(adoptSdk(capture), /different return source/);
+    assert.equal(await git('rev-parse', ref), recoveryFrom);
+    assert.equal(await git('status', '--porcelain'), '');
+  }
   // Git status alone cannot attest to a path marked assume-unchanged.
   const hidden = withHook ? '.pnpmfile.mjs' : 'apps/api/package.json';
   const tracked = await fs.readFile(path.join(project, hidden));

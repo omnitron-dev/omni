@@ -333,6 +333,24 @@ the previous SDK revision, previous and proposed lock digests and number of
 changed archives. It creates no release or recovery authorization. Qualification
 still verifies the committed trees, reproduced packages and application data.
 
+To keep the candidate checkout in service, take `recovery.snapshotDigest` from
+the preview and pin the reviewed inputs separately.
+
+```sh
+pnpm exec xec adopt-sdk --project PROJECT --qualification VERIFIED_SDK \
+  --revision SDK_COMMIT --manifest SDK_MANIFEST_SHA256 --scratch PRIVATE_SCRATCH \
+  --recovery-from CANDIDATE_COMMIT --offline --recovery-snapshot SNAPSHOT_DIGEST
+```
+
+This recomputes the preview and checks every affected path in a private Git
+index. It writes one local source commit under
+`refs/omnitron/recovery/CANDIDATE_COMMIT` with the candidate as its parent.
+It leaves the current branch, worktree and user index in place. A matching
+repeat returns the same commit. A conflicting ref or changed input fails.
+Use `snapshot.commit` and `snapshot.tree` to review the separate return
+issuer. The source pin does not run a build, publish a release, or authorize
+a deployment. The next step requires a matching SDK on the isolated issuer.
+
 Prepare the compatible return build using its own request with role `return`.
 Generate the single-step manual qualification definition in a private directory.
 

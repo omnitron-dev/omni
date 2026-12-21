@@ -8,6 +8,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { verifiedSdkArchives } from './build.js';
 import { gitFor } from './stack.js';
+import { assertRecoveryCheckout, recoverySnapshotDigest, snapshotRecoverySource } from './recovery-source.js';
 import { authenticatedRegistryCommand, controllerSession, projectRegistry } from '../release-registry.js';
 
 const yaml = createRequire(new URL('../../apps/omnitron/package.json', import.meta.url))('yaml');
@@ -173,7 +174,13 @@ async function recoveryInputs(current, selected, revision, files) {
   return { previousSdk: previous, previousLock: hash(files.get(lock)[0]), changedArchives: swaps.filter(pair => pair.from.sha256 !== pair.to.sha256).length };
 }
 
-export async function adoptSdk({ project, qualification, scratch, revision, manifest, dryRun, offline, managedRegistry, recoveryFrom }) {
+export async function adoptSdk({ project, qualification, scratch, revision, manifest, dryRun, offline, managedRegistry,
+  recoveryFrom, recoverySnapshot }) {
+  if (recoveryFrom !== undefined) assertRecoveryCheckout();
+  if (recoverySnapshot !== undefined) {
+    assert.match(recoverySnapshot, /^[a-f0-9]{64}$/);
+    assert.ok(recoveryFrom && !dryRun, 'Choose a reviewed --recovery-from snapshot separately from --dry-run');
+  }
   assert.match(revision, /^[a-f0-9]{40}$/);
   assert.match(manifest, /^[a-f0-9]{64}$/);
   const root = await fs.realpath(project), input = await fs.realpath(qualification);
@@ -182,7 +189,7 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
   const base = await git('rev-parse', '--verify', 'HEAD');
   if (recoveryFrom !== undefined) assert.equal(recoveryFrom, base, 'The return build must start at the reviewed consumer commit');
   const clean = async () => {
-    assert.equal(await git('status', '--porcelain'), '', 'Consumer working tree must be clean');
+    assert.equal(await git('--no-optional-locks', 'status', '--porcelain'), '', 'Consumer working tree must be clean');
     assert.equal(await git('rev-parse', 'HEAD'), base, 'Consumer revision changed');
   };
   await clean();
@@ -267,10 +274,12 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
     if (!resolved.equals(initial)) changes.push([lock, resolved, initial]);
     changes.push(...removed);
     const result = { base, revision, manifest, packages: selected.length, lock: hash(resolved),
-      files: changes.map(([file]) => file), applied: !dryRun };
+      files: changes.map(([file]) => file), applied: !dryRun && !recoverySnapshot };
     if (recoveryFrom) {
       metadata.set(lock, [initial, resolved]);
       result.recovery = await recoveryInputs(current, selected, revision, metadata);
+      result.recovery.snapshotDigest = recoverySnapshotDigest(result, changes);
+      if (recoverySnapshot) assert.equal(recoverySnapshot, result.recovery.snapshotDigest, 'Return snapshot differs from the review');
     }
     if (dryRun) { await clean(); return result; }
     const guard = path.join(await git('rev-parse', '--absolute-git-dir'), 'sdk-publication');
@@ -278,7 +287,8 @@ export async function adoptSdk({ project, qualification, scratch, revision, mani
     assert.equal(await fs.realpath(guard), guard);
     await withKernelFileLock(path.join(guard, 'adopt.lock'), async () => {
       await clean();
-      await publish(root, changes);
+      if (recoverySnapshot) result.snapshot = await snapshotRecoverySource(root, directory, result, changes, clean);
+      else await publish(root, changes);
     });
     return result;
   } finally { await fs.rm(temp, { recursive: true, force: true }); }

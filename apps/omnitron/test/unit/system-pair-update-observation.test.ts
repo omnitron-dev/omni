@@ -6,7 +6,7 @@ import { assertSystemPairMembers, observeSystemPair } from '../../src/daemon/sys
 import type { RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtime-update.js';
 
 const live = vi.hoisted(() => ({
-  managed: vi.fn(), stamp: vi.fn(), processes: vi.fn(), close: vi.fn(),
+  managed: vi.fn(), stamp: vi.fn(), processes: vi.fn(), close: vi.fn(), snapshot: vi.fn(),
 }));
 vi.mock('../../src/daemon/system-pair-compiler.js', () => ({ observePairCompiler: vi.fn() }));
 vi.mock('../../src/daemon/managed-runtime.js', () => ({ readManagedRuntime: live.managed, verifyManagedIsolation: vi.fn() }));
@@ -14,7 +14,7 @@ vi.mock('../../src/daemon/runtime-update-host.js', () => ({ assertLocalIdle: vi.
 vi.mock('../../src/daemon/runtime-update-processes.js', () => ({ readRetiringRuntimeProcesses: live.processes }));
 vi.mock('../../src/shared/build-stamp.js', () => ({ readBuildStamp: live.stamp }));
 vi.mock('../../src/daemon/private-control-client.js', () => ({
-  privateControlClient: async () => ({ close: live.close }),
+  privateControlClient: async () => ({ close: live.close, service: { snapshot: live.snapshot } }),
 }));
 vi.mock('@omnitron-dev/common/process-identity', () => ({
   readProcessLifetime: () => ({ state: 'alive', identity: '01234567-0000-0000-0000-000000000001:1234' }),
@@ -28,14 +28,15 @@ const compiler = (pid: number) => ({ pid, packageIndex: 3, version: '2.1.3', sha
 const stamp = (id: string) => ({ dirty: false, commit: id.slice(0, 40) });
 const status = {
   pid: backendPid, build: stamp(backend), apps: [],
-  execution: { owner: { id: 'owner', pid: ownerPid }, ownerBuild: stamp(owner), supervision: { guardianPid } },
+  execution: { owner: { id: 'owner', pid: ownerPid }, epoch: 1, ownerBuild: stamp(owner), supervision: { guardianPid } },
 } as unknown as RuntimeUpdateStatusObservation;
-const read = () => observeSystemPair(home, status, async <T>(args: readonly string[]) => {
+const read = (mode: 'prepare' | 'verify' = 'verify') => observeSystemPair(home, status, async <T>(args: readonly string[]) => {
   expect(args).toEqual(['backend', 'installation']);
   return { directory: home + '/runtime', selection: { current: backend, revision: 2 }, activation: null } as T;
-});
+}, mode);
 
 beforeEach(() => {
+  live.snapshot.mockReset();
   vi.mocked(observePairCompiler).mockReset().mockResolvedValue(undefined);
   live.close.mockClear();
   vi.spyOn(fs, 'readFile').mockResolvedValue('PPid:\t' + guardianPid + '\n');
@@ -45,6 +46,31 @@ beforeEach(() => {
   live.processes.mockResolvedValue({ retiredPids, processInventory: { epoch: 1, digest: 'd'.repeat(64) } });
 });
 afterEach(() => { vi.restoreAllMocks(); });
+
+it.each(['settled', 'changed', 'verify'])('rechecks only a pinned, busy owner during preflight (%s)', async outcome => {
+  const { readRetiringRuntimeProcesses } = await vi.importActual<typeof import('../../src/daemon/runtime-update-processes.js')>(
+    '../../src/daemon/runtime-update-processes.js');
+  live.processes.mockImplementationOnce(readRetiringRuntimeProcesses);
+  const snapshot = {
+    protocol: 1, apps: [], workers: [], watchedApps: [], inventoryDigest: 'a'.repeat(64),
+    status: { phase: 'active', inFlight: 1, owner: status.execution!.owner,
+      controller: { ownerId: 'owner', controllerId: 'live', epoch: 1 } },
+  };
+  live.snapshot.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({
+    ...snapshot, status: { ...snapshot.status, inFlight: 0 },
+    inventoryDigest: outcome === 'changed' ? 'c'.repeat(64) : snapshot.inventoryDigest,
+  });
+  if (outcome === 'verify') {
+    await expect(read()).rejects.toThrow('Application ownership is changing');
+    expect(live.snapshot).toHaveBeenCalledOnce();
+  } else {
+    const result = read('prepare');
+    if (outcome === 'changed') await expect(result).rejects.toThrow('inventory or generation changed');
+    else await expect(result).resolves.toMatchObject({ processInventory: { epoch: 1, digest: snapshot.inventoryDigest } });
+    expect(live.snapshot).toHaveBeenCalledTimes(2);
+  }
+  expect(live.close).toHaveBeenCalledOnce();
+});
 
 it('observes the selected backend and owner independently and never looks for a guardian compiler', async () => {
   vi.mocked(observePairCompiler).mockResolvedValueOnce(compiler(21)).mockResolvedValueOnce(compiler(22));

@@ -271,7 +271,11 @@ it('captures two enabled stacks, applies once and restores the original mixed pa
   expect(review.plan.systemPair?.restartSha256).toHaveLength(64);
   expect(review.plan.stacks).toHaveLength(2);
   expect(host.trace).toEqual([]);
+  // The unsigned review also observes compiler acquisition after reading release definitions.
+  expect(live.pair.mock.calls.map(row => row[3])).toEqual(['prepare', 'prepare', 'prepare']);
+  live.pair.mockClear();
   await expect(host.execute('apply', review.digest)).resolves.toMatchObject({ phase: 'accepted' });
+  expect(live.pair.mock.calls.map(row => row[3])).toEqual(['prepare', 'prepare', 'prepare', 'prepare', 'verify', 'verify']);
   await host.execute('apply', review.digest);
   await expect(host.execute('recover', review.digest)).resolves.toMatchObject({ phase: 'rolled-back',
     acceptance: { owner: sha('a'), guardian: sha('a'), backend: sha('b') } });

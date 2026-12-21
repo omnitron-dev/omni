@@ -8,6 +8,18 @@ import { compareStackReviews } from '../../../../.xec/host-update/stack-reviews.
 const phases = ['draining', 'stopping', 'starting', 'verifying', 'failed', 'accepted',
   'stopping-candidate', 'restoring', 'rolled-back', 'aborted', 'recovery-required'];
 const reasons = new Map([
+  ['Application ownership is changing during native process observation', 'owner-busy'],
+  ['Execution mutations have not settled', 'recovery-busy'],
+  ['System backup admission did not return a confirmed reply', 'admission-unconfirmed'],
+  ['The system pair or its inventory changed', 'identity-changed'],
+  ['System pair operator declined the reviewed action', 'native-refusal'],
+  ['The release or current generation changed before retirement', 'retirement-drift'],
+  ['Infrastructure changed while preparing to retire the system pair', 'infrastructure-drift'],
+  ['The prepared system pair restart changed on review', 'restart-drift'],
+  ['System restart review does not match the current launch inventory', 'launch-drift'],
+  ['Restart admission did not confirm the reviewed system configuration', 'configuration-drift'],
+  ['The application stop review changed since host qualification', 'stop-drift'],
+  ['Application process inventory or generation changed while preparing the runtime update', 'inventory-drift'],
   ['A completed resident publication cannot dispatch another owner start', 'publication-completed'],
   ['The resident pair review was already consumed', 'publication-consumed'],
   ['System restart configuration changed since review', 'restart-intent'],

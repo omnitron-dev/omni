@@ -71,7 +71,8 @@ function assertCompilerPids(current: RuntimeUpdateIdentity) {
   }
 }
 
-export async function observeSystemPair(home: string, status: RuntimeUpdateStatusObservation, call: RuntimeUpdateCall) {
+export async function observeSystemPair(home: string, status: RuntimeUpdateStatusObservation, call: RuntimeUpdateCall,
+  mode: 'prepare' | 'verify') {
   assertLocalIdle(status);
   const config = await readManagedRuntime(home);
   const execution = status.execution!;
@@ -97,7 +98,7 @@ export async function observeSystemPair(home: string, status: RuntimeUpdateStatu
       const snapshot = await client.service.snapshot(EXECUTION_INVENTORY);
       if (!Array.isArray(snapshot.watchedApps) || snapshot.watchedApps.length) throw Error('Source watches cannot be transferred by this system pair');
       return snapshot;
-    }, status, guardianPid, 'verify');
+    }, status, guardianPid, mode);
     const ownerCompiler = await observePairCompiler(home, config.owner.artifact, owner.pid, processes.retiredPids);
     // Fleet selects the backend independently of its guardian. Only the owner
     // has application workers, so the backend has no known children to skip.

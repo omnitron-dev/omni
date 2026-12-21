@@ -110,9 +110,11 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         plan.stacks.some(stack => stack.preservationRenewal || stack.selection.kind !== (projectFor(stack) ? 'working-tree' : 'release')))
       throw Error('The receipt does not authorize this system pair operation');
   };
-  const read = async (invoke: RuntimeUpdateCall = call) => {
+  // Only the private snapshot can wait for in-flight work on the same
+  // retiring inventory. Acceptance already has its own observation budget.
+  const read = async (mode: 'prepare' | 'verify', invoke: RuntimeUpdateCall = call) => {
     const status = await observeStartingController(() => invoke<RuntimeUpdateStatusObservation>(['status']));
-    const current = await observeSystemPair(home, status, invoke);
+    const current = await observeSystemPair(home, status, invoke, mode);
     await native.attest(current);
     return { current, status };
   };
@@ -174,7 +176,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   const accept = async (plan: RuntimeUpdatePlan, direction: Direction, observation: RuntimeObservation): Promise<RuntimeUpdateAcceptance> => {
     bind(plan);
     const invoke: RuntimeUpdateCall = args => call(args, { timeoutMs: observation.remaining(), signal: observation.signal });
-    const { current, status } = await read(invoke);
+    const { current, status } = await read('verify', invoke);
     requireReplacement(plan, current, direction);
     const inventory = await observeStacks(status, invoke);
     if (!isDeepStrictEqual(inventory.excluded, plan.excluded)) throw new RuntimeObservationConflict('Excluded stack membership changed');
@@ -207,7 +209,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     await withSystemPairControl(home, current.backendPid, control =>
       createSystemPairAdmission(control).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current, inventory.targets));
     await checkPairProjects(plan);
-    sameIdentity(current, (await read(invoke)).current);
+    sameIdentity(current, (await read('verify', invoke)).current);
     return { backend: current.backend, owner: current.owner, guardian: current.guardian, ownerId: current.ownerId,
       console: { artifact: null, commit: null }, stacks, watches: [] };
   };
@@ -215,7 +217,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   return {
     async prepare(reviewed) {
       await assertNoSystemPairConsole(home);
-      const { current: before, status } = await read();
+      const { current: before, status } = await read('prepare');
       const inventory = await observeStacks(status, call);
       assertSystemPairMembers(before, inventory.targets);
       if (!inventory.targets.length || before.owner !== before.guardian || before.owner === target)
@@ -241,7 +243,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       let baseline = before;
       if (options.operation === 'prepare' && !reviewed && !before.backendCompiler &&
           stacks.some(stack => stack.selection.kind === 'release')) {
-        baseline = (await read()).current;
+        baseline = (await read('prepare')).current;
         sameIdentity(baseline.backendCompiler ? { ...before, backendCompiler: baseline.backendCompiler } : before, baseline);
         assertSystemPairMembers(baseline, inventory.targets);
       }
@@ -252,7 +254,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         stacks, infrastructure, excluded: inventory.excluded, watches: [],
       }, reviewed));
       await verifyReturn(plan);
-      const after = await read();
+      const after = await read('prepare');
       sameIdentity(baseline, after.current);
       if (!isDeepStrictEqual(inventory, await observeStacks(after.status, call))) throw Error('Stack inventory changed during review');
       return plan;
@@ -276,7 +278,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       const plan = forward ?? rollback;
       if (!plan || (forward && rollback)) throw Error('A single system pair direction is required');
       bind(plan);
-      const { current, status } = await read();
+      const { current, status } = await read('prepare');
       sameIdentity(serving(previous), current);
       if (rollback) requireReplacement(plan, current, 'target');
       else sameIdentity(plan.before, current);
@@ -296,7 +298,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
           throw Error('Infrastructure changed while preparing to retire the system pair');
       }
       await verifyReturn(plan);
-      sameIdentity(current, (await read()).current);
+      sameIdentity(current, (await read('prepare')).current);
     },
     async isPreviousServing(this: RuntimeUpdateActions, plan) {
       try {
@@ -336,7 +338,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     validateRestore: verifyReturn,
     async captureForRollback(plan) {
       bind(plan);
-      const { current } = await read();
+      const { current } = await read('prepare');
       requireReplacement(plan, current, 'target');
       return current;
     },

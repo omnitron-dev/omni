@@ -11,6 +11,17 @@ it('separates original and rollback failures without echoing the instance journa
   expect(() => receiptSummary(raw, 'b'.repeat(64))).toThrow('Missing current');
 });
 
+it('identifies known pre-stop observations without echoing unknown reasons', () => {
+  const digest = 'a'.repeat(64);
+  const summarize = (error: string) => receiptSummary(JSON.stringify({ protocol: 1, digest, phase: 'aborted',
+    phaseEnteredAt: { draining: 'private', aborted: 'private' }, error }), digest);
+  expect(summarize('Execution mutations have not settled').original).toBe('recovery-busy');
+  expect(summarize('System backup admission did not return a confirmed reply').original).toBe('admission-unconfirmed');
+  expect(summarize('The system pair or its inventory changed').original).toBe('identity-changed');
+  expect(summarize('Execution mutations have not settled private')).toEqual({ phase: 'aborted',
+    entered: ['draining', 'aborted'], original: 'other', recovery: null, restoreAttempted: false, retirementRecorded: false });
+});
+
 function sample(offset: number) {
   return {
     ownerId: 'owner-' + offset, epoch: offset, stacks: ['alpha/local', 'beta/local'],

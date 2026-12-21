@@ -35,7 +35,20 @@ describe('passive administrative recipient', () => {
 
   it('keeps delivery and inspection separate from review and activation', () => {
     checkDeliveryRequest('review', args);
-    const operator = { ...args, input: '/var/lib/inbox', review: digest };
+    const inboxId = '00112233-4455-4677-8899-aabbccddeeff';
+    const operator = { ...args, input: '/var/lib/omnitron-system-inbox/' + inboxId, review: digest };
+    const inbox = { ...args, review: digest, inboxId };
+    for (const operation of ['inbox', 'inbox-status']) {
+      checkDeliveryRequest(operation, inbox);
+      checkDeliveryRequest(operation, { ...inbox, planReview: digest });
+      expect(() => checkDeliveryRequest(operation, { ...args, review: digest })).toThrow();
+      expect(() => checkDeliveryRequest(operation, { ...args, inboxId })).toThrow();
+      for (const change of [{ inboxId: args.nodeId }, { inboxId: inboxId.toUpperCase() },
+        { inboxId: '../' + inboxId }, { planReview: 'short' }, { input: operator.input }])
+        expect(() => checkDeliveryRequest(operation, { ...inbox, ...change })).toThrow();
+    }
+    for (const action of ['operator', 'plan', 'inspect', 'review'])
+      expect(() => checkDeliveryRequest(action, { ...operator, inboxId })).toThrow();
     checkDeliveryRequest('operator', operator);
     checkDeliveryRequest('plan', { ...operator, planReview: digest });
     checkDeliveryRequest('inspect', { ...args, review: digest, planReview: digest });
@@ -43,7 +56,8 @@ describe('passive administrative recipient', () => {
       expect(() => checkDeliveryRequest(action, operator)).toThrow();
     expect(() => checkDeliveryRequest('operator', { ...args, input: '/var/lib/inbox' })).toThrow();
     expect(() => checkDeliveryRequest('operator', { ...operator, planReview: digest })).toThrow();
-    for (const input of ['/srv', '/home/service', '/var/lib/omnitron-system-delivery', '/a/../b', 'relative', '/'])
+    for (const input of ['/srv', '/home/service', '/var/lib/omnitron-system-delivery', '/a/../b', 'relative', '/',
+      '/var/lib/inbox', operator.input + '/other', operator.input.replace('4677', '3677')])
       expect(() => checkDeliveryRequest('operator', { ...operator, input })).toThrow();
   });
 

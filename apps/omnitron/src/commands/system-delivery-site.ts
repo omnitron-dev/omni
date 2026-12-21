@@ -7,6 +7,8 @@ import { readOwnedServiceBytes } from './service-record.js';
 import { systemInstanceAnchor, systemPairHost, systemPairUnit } from './systemd-pair.js';
 
 export const deliveryRoot = '/var/lib/omnitron-system-delivery';
+export const inboxRoot = '/var/lib/omnitron-system-inbox';
+const inboxIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4})-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const sha256 = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 const digest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const absolute = (value: string) => typeof value === 'string' && value !== '/' && /^\/[a-zA-Z0-9._/-]+$/.test(value) &&
@@ -24,23 +26,27 @@ export interface DeliveryOptions {
   planReview?: string;
   review?: string;
   input?: string;
+  inboxId?: string;
 }
 
 export function checkDeliveryRequest(operation: string, options: DeliveryOptions) {
   const { nodeId, fingerprint, endpoint, account, instance, state, operatorReview, planReview, review, input } = options;
-  if (!['review', 'operator', 'plan', 'inspect'].includes(operation) ||
+  const issuing = operation === 'inbox' || operation === 'inbox-status';
+  const consuming = operation === 'operator' || operation === 'plan';
+  if (!['review', 'operator', 'plan', 'inspect'].includes(operation) && !issuing ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(nodeId) ||
       !isSshHostFingerprint(fingerprint) || !digest(endpoint) || !digest(operatorReview) ||
       !/^[a-z_][a-z0-9_.-]*\$?$/.test(account) || !absolute(instance) || !absolute(state) ||
-      overlaps(state, deliveryRoot) || overlaps(instance, deliveryRoot) ||
-      (state !== instance && overlaps(path.dirname(instance), deliveryRoot)) ||
+      [inboxRoot, deliveryRoot].some(root => overlaps(state, root) || overlaps(instance, root) ||
+        (state !== instance && overlaps(path.dirname(instance), root))) ||
       (operation === 'review' ? review !== undefined : !digest(review)) ||
-      (operation === 'operator' || operation === 'plan'
-        ? !input || !absolute(input) || [instance, state, deliveryRoot].some(p => overlaps(input, p))
+      (issuing ? typeof options.inboxId !== 'string' || !inboxIdPattern.test(options.inboxId) : options.inboxId !== undefined) ||
+      (consuming
+        ? !input || !absolute(input) || path.dirname(input) !== inboxRoot || !inboxIdPattern.test(path.basename(input))
         : input !== undefined) ||
-      (operation === 'plan' || (operation === 'inspect' && planReview !== undefined)
+      (operation === 'plan' || ((issuing || operation === 'inspect') && planReview !== undefined)
         ? !digest(planReview) : planReview !== undefined))
-    throw Error('Use review, operator, plan or inspect with the exact administrative binding and independent reviews');
+    throw Error('Use the exact administrative binding, inbox and independent delivery reviews');
 }
 
 // Check each parent before opening the next one. No unprivileged directory
@@ -103,6 +109,7 @@ export function checkDeliveryUnits(site: ReturnType<typeof deliverySite>, origin
   const guardian = systemPairUnit(site.guardian, 'backend', request, group);
   if (!owner.home || owner.home !== guardian.home || owner.current !== original || guardian.current !== original ||
       !isDeepStrictEqual(owner.mounts, guardian.mounts) ||
-      owner.mounts.some(mount => overlaps(mount.destination, deliveryRoot) || overlaps(mount.source, deliveryRoot)))
+      owner.mounts.some(mount => [inboxRoot, deliveryRoot].some(root =>
+        overlaps(mount.destination, root) || overlaps(mount.source, root))))
     throw Error('The native services do not describe this operator delivery');
 }

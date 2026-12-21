@@ -19,6 +19,7 @@ interface Delivery {
 
 const digest = /^[a-f0-9]{64}$/;
 const systemPath = 'PATH=/usr/sbin:/usr/bin:/sbin:/bin';
+const inboxRoot = '/var/lib/omnitron-system-inbox';
 
 async function assertGuest({ base, tmp, receiver, site }: Delivery) {
   const env = process.env;
@@ -35,6 +36,7 @@ async function assertGuest({ base, tmp, receiver, site }: Delivery) {
   assert.equal(await fs.realpath(tmp), tmp);
   assert.equal(base, '/var/lib/omnitron-transition');
   await assert.rejects(fs.lstat('/var/lib/omnitron-system-delivery'), { code: 'ENOENT' });
+  await assert.rejects(fs.lstat(inboxRoot), { code: 'ENOENT' });
   assert(receiver.startsWith(base + '/'));
   for (const file of [base, receiver, receiver + '/node', receiver + '/packages/0/dist/cli/omnitron.js']) {
     assert.equal(await fs.realpath(file), file);
@@ -64,7 +66,7 @@ async function hostFingerprint() {
 /** Only the checked raw plan leaves the passive delivery path for the subsequent cold rehearsal. */
 export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: string; node: string; cli: string }> {
   await assertGuest(inputs);
-  const { base, tmp, receiver, site, plan, hostReview, operatorReview } = inputs;
+  const { tmp, receiver, site, plan, hostReview, operatorReview } = inputs;
   const binding = parsePairPlan(plan, hostReview);
   assert(binding.previousBackend);
   assert.match(operatorReview, digest);
@@ -82,17 +84,8 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
   const root = async (command: string, ...args: string[]) => {
     const reply = await sudo(['--', command, ...args]);
     assert.equal(reply.exitCode, 0, 'Isolated delivery fixture failed at ' + command);
+    return reply.stdout.trim();
   };
-  const inbox = async (name: string, from: string, files: string[]) => {
-    const directory = path.join(base, name);
-    await root('/usr/bin/mkdir', '-m', '0700', '--', directory);
-    for (const file of files)
-      await root('/usr/bin/install', '-m', '0600', '--', path.join(from, file), path.join(directory, file));
-    return directory;
-  };
-  const operatorInbox = await inbox('operator-inbox', source,
-    ['operator.json', 'NATIVE.json', 'system-transition-proof.json', 'runtime.tgz']);
-  const planInbox = await inbox('plan-inbox', stage, ['plan.json', 'host.json']);
   let fingerprint = await hostFingerprint();
   if (!fingerprint) {
     await root('/usr/bin/ssh-keygen', '-A');
@@ -130,6 +123,28 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
   assert.equal(recipient.sshFingerprint, fingerprint);
   assert.equal(recipient.endpointSha256, endpoint);
   assert.equal(createHash('sha256').update(JSON.stringify(recipient)).digest('hex'), review);
+  const inbox = async (purpose: 'operator' | 'plan') => {
+    const inboxId = randomUUID();
+    const request = ['--inbox-id', inboxId, '--review', review];
+    const withPlan = [...request, '--plan-review', delivery.sha256];
+    const options = purpose === 'plan' ? withPlan : request;
+    const expected = { phase: 'inbox-ready', activationAuthorized: false, recipient, review, inboxId,
+      ...(purpose === 'plan' && { planReview: delivery.sha256 }) };
+    assert.deepEqual(await accept('inbox', ...options), expected);
+    const directory = path.join(inboxRoot, inboxId);
+    assert.equal(await root('/usr/bin/stat', '-c', '%u:%a:%F', '--', directory), '0:700:directory');
+    await refuse('Administrative inbox already issued. Inspect the original request', 'inbox', ...options);
+    await refuse('Administrative inbox binding changed', 'inbox-status', ...(purpose === 'plan' ? request : withPlan));
+    assert.deepEqual(await accept('inbox-status', ...options), expected);
+    const from = purpose === 'plan' ? stage : source;
+    const files = purpose === 'plan' ? ['plan.json', 'host.json'] :
+      ['operator.json', 'NATIVE.json', 'system-transition-proof.json', 'runtime.tgz'];
+    for (const file of files)
+      await root('/usr/bin/install', '-m', '0600', '--', path.join(from, file), path.join(directory, file));
+    assert.deepEqual(await accept('inbox-status', ...options), expected);
+    return directory;
+  };
+  const operatorInbox = await inbox('operator');
   const wrong = (review.startsWith('0') ? '1' : '0') + review.slice(1);
   await refuse('The reviewed administrative recipient changed', 'operator', '--review', wrong, '--input', operatorInbox);
   await assert.rejects(fs.lstat('/var/lib/omnitron-system-delivery'), { code: 'ENOENT' });
@@ -142,6 +157,8 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
   assert.notEqual(installed.cli, receiver + '/packages/0/dist/cli/omnitron.js');
   const duplicate = 'Delivery already exists. Inspect the original receipt';
   await refuse(duplicate, 'operator', '--review', review, '--input', operatorInbox);
+  const planInbox = await inbox('plan');
+  assert.notEqual(planInbox, operatorInbox);
   const receipt = ['--review', review, '--plan-review', delivery.sha256];
   const saved = await accept('plan', ...receipt, '--input', planInbox);
   await refuse(duplicate, 'plan', ...receipt, '--input', planInbox);

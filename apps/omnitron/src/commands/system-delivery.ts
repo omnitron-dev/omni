@@ -6,7 +6,7 @@ import { readOwnedServiceBytes, serviceReadFlags } from './service-record.js';
 import { lockSystemPair } from './systemd-pair.js';
 import { verifyOperatorInputs, verifyPlanInputs } from './system-delivery-inputs.js';
 import { installOperatorRuntime, verifyOperatorRuntime } from './system-delivery-runtime.js';
-import { adminDirectory, checkDeliveryRequest, checkDeliveryUnits, deliveryRoot, deliverySite,
+import { adminDirectory, checkDeliveryRequest, checkDeliveryUnits, deliveryRoot, deliverySite, inboxRoot,
   type DeliveryOptions } from './system-delivery-site.js';
 
 const operatorFiles = ['NATIVE.json', 'operator.json', 'system-transition-proof.json'];
@@ -18,6 +18,11 @@ type Operator = ReturnType<typeof verifyOperatorInputs>;
 function inventory(directory: string, files: string[], mode = 0o700) {
   adminDirectory(directory, mode);
   if (!isDeepStrictEqual(fs.readdirSync(directory).sort(), [...files].sort())) throw Error('Unexpected delivery file inventory');
+  if (mode === 0o700) for (const file of files) {
+    const st = fs.lstatSync(path.join(directory, file));
+    if (!st.isFile() || st.uid !== 0 || st.nlink !== 1 || (st.mode & 0o7777) !== 0o600)
+      throw Error('Expected private administrator files');
+  }
 }
 
 function store(directory: string, name: string, bytes: Buffer) {
@@ -46,6 +51,38 @@ function checkUnchanged(site: Site, options: DeliveryOptions) {
 function syncDirectory(directory: string) {
   const fd = fs.openSync(directory, serviceReadFlags | fs.constants.O_DIRECTORY);
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+// A request ID is chosen and journaled by the sender before dispatch. Keep
+// the receiving record outside the upload directory. A partial allocation
+// never permits the caller to adopt an unrelated or replaced directory.
+function inbox(site: Site, id: string, planReview: string | undefined, issue = false) {
+  const directory = path.join(inboxRoot, id);
+  const record = id + '.json';
+  if (issue) {
+    adminDirectory(path.dirname(inboxRoot));
+    if (!fs.lstatSync(inboxRoot, { throwIfNoEntry: false })) {
+      fs.mkdirSync(inboxRoot, { mode: 0o700 });
+      syncDirectory(path.dirname(inboxRoot));
+    }
+  }
+  adminDirectory(inboxRoot, 0o700);
+  if (issue) {
+    if (fs.lstatSync(directory, { throwIfNoEntry: false }) ||
+        fs.lstatSync(path.join(inboxRoot, record), { throwIfNoEntry: false }))
+      throw Error('Administrative inbox already issued. Inspect the original request');
+    fs.mkdirSync(directory, { mode: 0o700 });
+    syncDirectory(directory);
+  }
+  adminDirectory(directory, 0o700);
+  const stat = fs.lstatSync(directory, { bigint: true });
+  const binding = Buffer.from(JSON.stringify({ schema: 1, inboxId: id, review: site.review, planReview,
+    directory: stat.dev + ':' + stat.ino }));
+  if (issue) {
+    store(inboxRoot, record, binding);
+    syncDirectory(inboxRoot);
+  }
+  if (!binding.equals(read(inboxRoot, record))) throw Error('Administrative inbox binding changed');
 }
 
 // The same native lock protects all writers. Never adopt, merge, replace or
@@ -116,9 +153,21 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
     const result = { review, activationAuthorized: false, recipient: site.binding };
     if (operation === 'review') return { ...result, phase: 'reviewed' };
     const directory = path.join(deliveryRoot, 'operator-' + review);
+    const { planReview } = options;
+    if (operation === 'inbox' || operation === 'inbox-status') {
+      const inboxId = options.inboxId!;
+      if (operation === 'inbox' && planReview) await inspectRuntime(directory, site);
+      checkUnchanged(site, options);
+      inbox(site, inboxId, planReview, operation === 'inbox');
+      checkUnchanged(site, options);
+      return { ...result, phase: 'inbox-ready', inboxId, ...(planReview && { planReview }) };
+    }
+    const checkInbox = () => inbox(site, path.basename(options.input!), planReview);
     if (operation === 'operator') {
+      checkInbox();
       await publish(directory, 0o755, async stage => {
         await receiveRuntime(options.input!, stage, site);
+        checkInbox();
         checkUnchanged(site, options);
       });
     }
@@ -126,16 +175,17 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
     const receipt = { ...result, node: path.join(directory, 'node'),
       cli: path.join(directory, 'runtime/packages/0/dist/cli/omnitron.js'),
       operator: operator.operator, operatorDigest: operator.operatorDigest };
-    const { planReview } = options;
     checkUnchanged(site, options);
     if (!planReview) return { ...receipt, phase: 'operator-verified' };
     const delivery = path.join(deliveryRoot, 'plan-' + review + '-' + planReview);
     if (operation === 'plan') {
+      checkInbox();
       await publish(delivery, 0o700, async stage => {
         inventory(options.input!, planFiles);
         for (const name of planFiles) store(stage, name, read(options.input!, name));
         planInputs(stage, site, planReview, operator);
         store(stage, 'recipient.json', site.bytes);
+        checkInbox();
         checkUnchanged(site, options);
       });
     }

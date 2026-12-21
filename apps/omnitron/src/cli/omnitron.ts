@@ -392,7 +392,7 @@ service.command('system-transition-worker', { hidden: true }).allowExcessArgumen
   });
 
 service.command('system-delivery <operation>').allowExcessArguments(false)
-  .description('Review, receive an operator or plan, or inspect passive Linux delivery without switching services')
+  .description('Review, issue or inspect an inbox, receive an operator or plan, or inspect passive Linux delivery')
   .requiredOption('--node-id <uuid>', 'Registered administrative recipient')
   .requiredOption('--endpoint <sha256>', 'Independently verified endpoint digest from Fleet')
   .requiredOption('--fingerprint <pin>', 'Enrolled SSH host public key fingerprint')
@@ -402,6 +402,7 @@ service.command('system-delivery <operation>').allowExcessArguments(false)
   .requiredOption('--operator-review <sha256>', 'Independently checked Xec operator descriptor')
   .option('--plan-review <sha256>', 'Independently checked Xec plan descriptor')
   .option('--input <directory>', 'Private administrator inbox for just this delivery')
+  .option('--inbox-id <uuid>', 'Preassigned UUIDv4 for inbox or inbox-status')
   .option('--review <sha256>', 'Exact local recipient binding from review')
   .structuredAction(async (operation: string, options) => {
     const { systemDeliveryCommand } = await import('../commands/system-delivery.js');

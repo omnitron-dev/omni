@@ -778,17 +778,28 @@ for `--instance` and its physical directory for `--state`.
 1. Run `service system-delivery review`. Independently compare the local
    binding with the intended machine, account, state directory and service
    units. Pass its digest as `--review` on each subsequent command.
-2. Transfer only `operator.json`, `NATIVE.json`, `runtime.tgz` and
+2. Record a fresh lowercase UUIDv4 before requesting
+   `service system-delivery inbox --inbox-id <uuid>`. Verify the
+   `inbox-ready` reply against that ID and the reviewed recipient. Transfer
+   only `operator.json`, `NATIVE.json`, `runtime.tgz` and
    `system-transition-proof.json` through the approved administrative
-   channel to a private inbox. Run `service system-delivery operator`
-   with `--input` pointing at that directory.
-3. Use a different inbox for the compact descriptor `plan.json` and the
-   unchanged schema 4 plan `host.json`. Run `service system-delivery plan`
-   with `--input` and the second digest as `--plan-review`.
+   channel. Run `service system-delivery operator` with `--input` set to
+   `/var/lib/omnitron-system-inbox/<uuid>`.
+3. Once the operator is verified, issue a separate inbox under another
+   recorded UUID for the compact descriptor `plan.json` and the unchanged
+   schema 4 plan `host.json`. Include the second digest as `--plan-review`
+   when requesting that inbox and when running `service system-delivery plan`
+   with its exact `--input` directory.
 4. Verify the result with `service system-delivery inspect` without an
    inbox. Include `--plan-review` to check both receipts. After a lost
    response inspect the original destination. An existing receipt cannot
    be overwritten. A failed comparison requires investigation.
+
+If the response to allocation is lost, run `service system-delivery inbox-status`
+with the original arguments and UUID. This confirms the directory identity
+and purpose independently of any contents. A successful status does not
+prove that files arrived. Never allocate another inbox to resolve a lost
+response. Keep the inbox and its private receipt until reconciliation.
 
 Both inboxes must be physical root-owned directories with mode 0700 and
 private regular files with mode 0600. The receiver checks the local public

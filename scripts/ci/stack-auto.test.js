@@ -559,14 +559,15 @@ test('no automatic restart for stopped or unrelated work', async t => {
 test('only an unambiguous exact rehearsal can authorize an added migration and a different return', async t => {
   const { first, second, plan, add, projects, policy, starts } = await fixture(t);
   const fallback = await add('back');
+  const probeCommit = (await add('probe')).commit;
   const run = { status: 'success', id: randomUUID(), activity: { ...scope, kind: 'rehearsal',
     releaseId: second.release, manifestSha256: second.manifestSha256, recoveryReleaseId: fallback.release,
-    recoveryManifestSha256: fallback.manifestSha256 } };
+    recoveryManifestSha256: fallback.manifestSha256, probeCommit } };
   let runs = [{ ...run, activity: { ...run.activity, manifestSha256: hash('different') } }];
   const pipelines = { listWorkspace: async () => ({ runs }) };
   projects.checkRelease = async ({ recovery }) => {
     if (!recovery) return { ok: false, because: 'new migration', migrationHistory: { kind: 'added-migrations' } };
-    assert.deepEqual(recovery, { runId: run.id, probeCommit: second.commit, release: fallback.release });
+    assert.deepEqual(recovery, { runId: run.id, probeCommit, release: fallback.release });
     return { ok: true, deployment: { ...plan(second, fallback), postWriteRecovery: { ...recovery,
       incumbent: { release: first.release, prepared: first.digest }, proofDigest: hash('proof') } } };
   };
@@ -575,7 +576,17 @@ test('only an unambiguous exact rehearsal can authorize an added migration and a
   runs = [run, { ...run, activity: { ...run.activity, recoveryReleaseId: 'other' } }];
   await assert.rejects(check(), /new migration/);
   runs = [run];
-  assert.equal((await check()).fallback.release, fallback.release);
+  const intent = await check();
+  assert.equal(intent.fallback.release, fallback.release);
+  assert.equal(intent.recovery.probeCommit, probeCommit);
+  runs = [run, { ...run, id: randomUUID(), activity: { ...run.activity, probeCommit: second.commit } }];
+  await assert.rejects(check(), /new migration/);
+  for (const bad of [undefined, 'HEAD', 'a'.repeat(39)]) {
+    runs = [{ ...run, activity: { ...run.activity, probeCommit: bad } }];
+    await assert.rejects(check(), /new migration/);
+  }
+  runs = [{ ...run, activity: { ...run.activity, recoveryManifestSha256: hash('wrong manifest') } }];
+  await assert.rejects(check(), /return manifest/);
   const unsafe = { release: first.release, runId: run.id, probeCommit: second.commit };
   projects.checkRelease = async () => ({ ok: true, deployment: { ...plan(second, first), postWriteRecovery: {
     ...unsafe, incumbent: { release: first.release, prepared: first.digest }, proofDigest: hash('proof'),

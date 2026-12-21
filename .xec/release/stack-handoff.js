@@ -23,7 +23,7 @@ export function requireServing(info, receipt, profile) {
 // Only the controller can authorize the reverse route. A new schema needs a
 // qualified post-write return. Matching release names alone grant no authority.
 export async function reviewSwitch(projects, profile, current, next, recovery, pipelines, transition) {
-  let admission;
+  let admission, rehearsedManifest;
   try { admission = await admittedDeployment(projects, profile, next, recovery, transition); }
   catch (error) {
     if (transition || recovery || error.migrationHistory?.kind !== 'added-migrations' || !pipelines) throw error;
@@ -35,10 +35,13 @@ export async function reviewSwitch(projects, profile, current, next, recovery, p
     const matches = runs.filter(({ status, activity: a }) => status === 'success' && a?.kind === 'rehearsal' &&
       a.project === project && a.stack === stack && a.nodeId === nodeId && a.releaseId === next.release &&
       a.manifestSha256 === next.manifestSha256 && hash(a.recoveryManifestSha256));
-    if (!matches.length || new Set(matches.map(({ activity: a }) =>
-      a.recoveryReleaseId + '/' + a.recoveryManifestSha256)).size !== 1) throw error;
+    if (!matches.length || matches.some(({ activity: a }) => typeof a.probeCommit !== 'string' ||
+        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(a.probeCommit)) ||
+        new Set(matches.map(({ activity: a }) =>
+          a.recoveryReleaseId + '/' + a.recoveryManifestSha256 + '/' + a.probeCommit)).size !== 1) throw error;
     const [run] = matches;
-    recovery = { release: run.activity.recoveryReleaseId, runId: run.id, probeCommit: next.commit };
+    rehearsedManifest = run.activity.recoveryManifestSha256;
+    recovery = { release: run.activity.recoveryReleaseId, runId: run.id, probeCommit: run.activity.probeCommit };
     admission = await admittedDeployment(projects, profile, next, recovery);
   }
   const { plan, phase } = admission;
@@ -50,6 +53,8 @@ export async function reviewSwitch(projects, profile, current, next, recovery, p
         !hash(plan.postWriteRecovery.proofDigest))
       throw Error('Unexpected recovery proof or incumbent');
     fallback = await pinnedSource(projects, profile, plan.rollback);
+    if (rehearsedManifest && fallback.manifestSha256 !== rehearsedManifest)
+      throw Error('Prepared return manifest differs from the successful rehearsal');
   } else if (plan.postWriteRecovery || !matches(current, plan.rollback)) {
     throw Error('The return path must be the verified serving release');
   }

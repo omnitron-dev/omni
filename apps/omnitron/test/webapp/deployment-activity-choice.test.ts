@@ -11,7 +11,7 @@ it('joins matching manifest bytes, preserves issuer job IDs and leaves an earlie
     activity: { kind: 'build', project: 'sample', stack: 'prod', nodeId: 'issuer', projectCommit: 'a'.repeat(40), omniCommit: 'b'.repeat(40),
       releaseId: release, manifestSha256: current } };
   const rehearsal: PipelineRunSummary = { ...run, id: 'rehearsal', activity: { kind: 'rehearsal', project: 'sample', stack: 'prod', nodeId,
-    releaseId: release, manifestSha256: current, recoveryReleaseId: 'return', recoveryManifestSha256: 'f'.repeat(64) } };
+    releaseId: release, manifestSha256: current, recoveryReleaseId: 'return', recoveryManifestSha256: 'f'.repeat(64), probeCommit: 'c'.repeat(40) } };
   const results = deploymentActivityChoices([job], [{ ...run, id: 'other-build' }, run, rehearsal], [{
     project: 'sample', stack: 'prod', attemptId: 'prepare', nodeId, state: 'refused', release, manifestSha256: current, startedAt: at,
   }], { phase: 'starting', release, rollbackRelease: 'return', nodeId, review: 'review', recoveryRunId: rehearsal.id }, 'run/producer');

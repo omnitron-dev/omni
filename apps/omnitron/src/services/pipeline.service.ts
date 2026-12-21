@@ -211,7 +211,9 @@ export class PipelineService {
   async initialize(): Promise<void> {
     this.initialization ??= this.db.transaction().execute(async trx => {
       const prior = await trx.selectFrom('pipeline_runs').select(['id', 'admission'])
-        .where(sql<boolean>`admission ->> 'activity' IS NULL AND ${pinnedPipelineDefinition(this.db)} ->> 'name' LIKE 'recovery-qualification-%'`).execute();
+        .where(sql<boolean>`(admission ->> 'activity' IS NULL OR
+          (admission -> 'activity' ->> 'kind' = 'rehearsal' AND admission -> 'activity' ->> 'probeCommit' IS NULL))
+          AND ${pinnedPipelineDefinition(this.db)} ->> 'name' LIKE 'recovery-qualification-%'`).execute();
       for (const row of prior) {
         try {
           const admission = readAdmission(row.admission);
@@ -1102,5 +1104,5 @@ export class PipelineService {
 function rehearsalActivity(spec: RecoveryQualificationExpected): DeploymentPipelineActivity {
   return { kind: 'rehearsal', project: spec.project, stack: spec.stack, nodeId: spec.nodeId,
     releaseId: spec.candidate.id, manifestSha256: spec.candidate.manifestSha256,
-    recoveryReleaseId: spec.recovery.id, recoveryManifestSha256: spec.recovery.manifestSha256 };
+    recoveryReleaseId: spec.recovery.id, recoveryManifestSha256: spec.recovery.manifestSha256, probeCommit: spec.probe.commit };
 }

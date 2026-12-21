@@ -129,9 +129,13 @@ export function readActivity(value: unknown, receipt?: unknown): DeploymentPipel
   const { project, stack, nodeId, kind, releaseId, manifestSha256, recoveryReleaseId, recoveryManifestSha256, projectCommit, omniCommit } = data;
   if (typeof project !== 'string' || !name.test(project) || typeof stack !== 'string' || !name.test(stack) ||
       typeof nodeId !== 'string' || !name.test(nodeId)) return undefined;
-  if (kind === 'rehearsal' && typeof releaseId === 'string' && isReleaseId(releaseId) && sum(manifestSha256) &&
-      typeof recoveryReleaseId === 'string' && isReleaseId(recoveryReleaseId) && sum(recoveryManifestSha256))
-    return { kind, project, stack, nodeId, releaseId, manifestSha256, recoveryReleaseId, recoveryManifestSha256 };
+  if (kind === 'rehearsal') {
+    const { probeCommit } = data;
+    if (typeof releaseId !== 'string' || !isReleaseId(releaseId) || !sum(manifestSha256) ||
+        typeof recoveryReleaseId !== 'string' || !isReleaseId(recoveryReleaseId) || !sum(recoveryManifestSha256) ||
+        typeof probeCommit !== 'string' || !gitOid.test(probeCommit)) return undefined;
+    return { kind, project, stack, nodeId, releaseId, manifestSha256, recoveryReleaseId, recoveryManifestSha256, probeCommit };
+  }
   if (typeof projectCommit !== 'string' || !gitOid.test(projectCommit) || typeof omniCommit !== 'string' || !gitOid.test(omniCommit))
     return undefined;
   if (kind === 'build-workflow' && nodeId === 'local' && isName(data['issuer']))

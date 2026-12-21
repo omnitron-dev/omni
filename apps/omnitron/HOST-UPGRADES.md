@@ -219,6 +219,14 @@ Unknown or degraded observations do not initiate a return. An ambiguous
 operation keeps its journal for reconciliation. A confirmed return blocks
 automatic activation of the same unsuccessful source commit.
 
+When an added migration requires post-write recovery, Xec can discover a
+successful rehearsal for the recipient and exact candidate manifest.
+The matching runs must agree on the return release, its manifest and the
+commit of the probe. A separately reviewed probe can have a different
+commit from the candidate. Historical runs supply that commit only when
+the controller can verify their pinned qualification command. The controller
+reopens the proof, and Xec checks the prepared return manifest before dispatch.
+
 For a deployment with qualified post-write recovery, Xec also observes
 the candidate and the return release until each has three healthy samples
 at least five seconds apart. Three consecutive unhealthy samples for the

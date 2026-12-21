@@ -62,7 +62,7 @@ export type DeploymentPipelineActivity = { project: string; stack: string; nodeI
   | { kind: 'build'; projectCommit: string; omniCommit: string; tests?: 'affected' | 'none'; testBase?: string; testScope?: string;
     captureFor?: string; releaseId?: string; manifestSha256?: string; declarationsSha256?: string }
   | { kind: 'build-workflow'; issuer: string; projectCommit: string; omniCommit: string; releaseId?: never; manifestSha256?: never }
-  | { kind: 'rehearsal'; releaseId: string; manifestSha256: string; recoveryReleaseId: string; recoveryManifestSha256: string }
+  | { kind: 'rehearsal'; releaseId: string; manifestSha256: string; recoveryReleaseId: string; recoveryManifestSha256: string; probeCommit: string }
 );
 
 /** Expected identity of a builder reached through a controller-local SSH forward. */

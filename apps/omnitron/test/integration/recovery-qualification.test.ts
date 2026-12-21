@@ -66,14 +66,22 @@ describe('native recovery qualification', () => {
       const run = await complete(def);
       expect((await service.getRunStatus(run))?.activity).toEqual({ kind: 'rehearsal', project: spec.project, stack: spec.stack,
         nodeId: spec.nodeId, releaseId: spec.candidate.id, manifestSha256: spec.candidate.manifestSha256,
-        recoveryReleaseId: spec.recovery.id, recoveryManifestSha256: spec.recovery.manifestSha256 });
+        recoveryReleaseId: spec.recovery.id, recoveryManifestSha256: spec.recovery.manifestSha256, probeCommit: spec.probe.commit });
+      expect(spec.probe.commit).not.toBe(spec.candidate.commit);
+      expect((await service.listRuns()).find(row => row.id === run)?.activity).toMatchObject({ probeCommit: spec.probe.commit });
+      await db.updateTable('pipeline_runs').set({ admission: sql`json_remove(admission, '$.activity.probeCommit')` }).where('id', '=', run).execute();
+      const prior = new PipelineService(db, createNullLogger(), { execute } as unknown as ExecutionService);
+      try {
+        await prior.initialize();
+        expect((await prior.getRunStatus(run))?.activity).toMatchObject({ probeCommit: spec.probe.commit });
+      } finally { await prior.dispose(); }
       await db.updateTable('pipeline_runs').set({ admission: sql`json_remove(admission, '$.activity')` }).where('id', '=', run).execute();
       const reader = new PipelineService(db, createNullLogger(), { execute } as unknown as ExecutionService);
       reader.configure({} as never, undefined, { assertLifecycle() {}, projects: { projectConfigurations: () => [],
         resolvePipelineRelease: async () => { throw Error('No execution while reading'); } } });
       await reader.initialize();
       expect((await reader.listWorkspace({ project: spec.project, stack: spec.stack, activityOnly: true })).runs)
-        .toMatchObject([{ id: run, activity: { kind: 'rehearsal', manifestSha256: spec.candidate.manifestSha256 } }]);
+        .toMatchObject([{ id: run, activity: { kind: 'rehearsal', manifestSha256: spec.candidate.manifestSha256, probeCommit: spec.probe.commit } }]);
       expect((await reader.listWorkspace({ project: spec.project, stack: 'other', activityOnly: true })).runs).toEqual([]);
       await reader.dispose();
       const requested = await installedRecoveryCommand(def.steps[0]!);
@@ -99,6 +107,7 @@ describe('native recovery qualification', () => {
       expect(await service.inspectRecoveryQualification(run, spec)).toBe(evidence);
       await expect(service.inspectRecoveryQualification(randomUUID(), spec)).rejects.toThrow('approved');
       for (const changed of [
+        { ...spec, probe: { ...spec.probe, commit: spec.candidate.commit } },
         { ...spec, candidate: { ...spec.candidate, artifacts: { ledger: hex('swapped') } } },
         { ...spec, recovery: { ...spec.recovery, staticsIndexSha256: hex('other-portal') } },
         { ...spec, addedMigrations: [...spec.addedMigrations].reverse() },
@@ -149,19 +158,24 @@ describe('native recovery qualification', () => {
     const git = async (...args: string[]) => (await exec('git', ['-c', 'user.name=Test', '-c', 'user.email=test@invalid', ...args], { cwd: root })).stdout.trim();
     try {
       await git('init', '-q');
-      await git('commit', '--allow-empty', '-qm', 'candidate');
+      await mkdir(path.join(root, '.omnitron'));
+      await writeFile(path.join(root, recoveryPolicyPath), JSON.stringify({ protocol: 1, image: 'sha256:' + hex('base'), recordSets: ['award'] }));
+      await git('add', recoveryPolicyPath);
+      await git('commit', '-qm', 'candidate');
       const candidate = await git('rev-parse', 'HEAD');
       await git('checkout', '--detach', candidate);
       const runner = protocol === 2 ? 'xec' : undefined;
       const filePath = recoveryProbePath(runner);
       const code = runner ? 'const result: string = "probe"; process.stdout.write(result);' : 'print("probe")';
-      await mkdir(path.join(root, '.omnitron')); await mkdir(path.dirname(path.join(root, filePath)));
-      await writeFile(path.join(root, recoveryPolicyPath), JSON.stringify({ protocol, image: 'sha256:' + hex('image'), recordSets: ['award'] }));
+      await mkdir(path.dirname(path.join(root, filePath)));
+      const recordSets = protocol === 2 ? ['award', 'orders', 'claims'] : ['award'];
+      await writeFile(path.join(root, recoveryPolicyPath), JSON.stringify({ protocol, image: 'sha256:' + hex('image'), recordSets }));
       await writeFile(path.join(root, filePath), code);
       await git('add', '.'); await git('commit', '-qm', 'reviewed probe');
       const reviewed = await git('rev-parse', 'HEAD');
       await writeFile(path.join(root, filePath), 'working tree is deliberately different');
       const probe = await readRecoveryQualificationProbe(root, candidate, reviewed);
+      expect(probe).toMatchObject({ commit: reviewed, recordSets });
       expect(probe.sha256).toBe(hex(code));
       expect(probe.runner).toBe(runner);
       const store = path.join(await realpath(root), 'releases'), spec = fixture();

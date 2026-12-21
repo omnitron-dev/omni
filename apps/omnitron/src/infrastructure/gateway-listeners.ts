@@ -215,12 +215,21 @@ async function observeSlot(scope: string, roles: readonly string[], binding: Gat
 
 /** A may be the initial serving generation, with no alternate units yet. */
 export async function verifySelectedSockets(scope: string, roles: readonly string[], binding: GatewaySocketBinding,
-  slot: 'a' | 'b', confirm: () => Promise<void>, adapter?: GatewayDrainHost, initial?: readonly InitialListener[]): Promise<void> {
+  slot: 'a' | 'b', confirm: () => Promise<void>, adapter?: GatewayDrainHost, initial?: readonly InitialListener[],
+  probe?: () => Promise<void>): Promise<void> {
   const selected = await observeSlot(scope, roles, binding, slot, adapter ?? systemdHost(scope, structuredClone(binding)), initial);
+  const recheck = async () => {
+    await selected.poll(); // Traffic is permitted on a serving listener.
+    await selected.recheck();
+    await confirm();
+  };
   await confirm();
-  await selected.poll(); // Traffic is permitted on a serving listener.
-  await selected.recheck();
-  await confirm();
+  await recheck();
+  if (probe) {
+    // Keep the original socket identities pinned across the HTTP round trip.
+    await probe();
+    await recheck();
+  }
 }
 
 export const gatewayDrainTimeoutMs = 60_000;

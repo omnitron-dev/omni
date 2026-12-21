@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { defineEcosystem } from '../../src/config/define-ecosystem.js';
 import { OWNER_CAPABILITIES } from '../../src/daemon/execution-capabilities.js';
+import { gatewayProbe } from '../../src/infrastructure/gateway-probe.js';
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import { initialRoute, requestInstallations } from '../../src/project/initial-listener-installation.js';
 import { installationDigest, managedInstallationDigest, managedReleaseHandoff, managedWitness, resolveManagedHandoff, type ManagedHandoff } from '../../src/project/managed-handoff.js';
@@ -8,10 +9,15 @@ import { renderNodeAppConfig } from '../../src/project/node-app-config.js';
 import type { HandoffRequest } from '../../src/project/release-handoff.js';
 
 vi.mock(import('../../src/infrastructure/gateway-listeners.js'), async original => ({
-  ...await original(), verifySelectedSockets: vi.fn(async (_scope, _roles, _binding, _slot, confirm) => {
+  ...await original(), verifySelectedSockets: vi.fn(async (_scope, _roles, _binding, _slot, confirm, _host, _initial, probe) => {
     await confirm();
+    if (probe) {
+      await probe();
+      await confirm();
+    }
   }),
 }));
+vi.mock(import('../../src/infrastructure/gateway-probe.js'), () => ({ gatewayProbe: vi.fn() }));
 
 function fixture() {
   const owner = 'a'.repeat(64), retained = 'b'.repeat(64);
@@ -166,7 +172,7 @@ it('only selects an independent request-only installation with a pinned former g
   expect(open).toThrow(/allocation/);
 });
 
-it('rejects a changed process or swapped port while observing the registered service', async () => {
+function observation(phase: 'standby' | 'running') {
   const { config, pair, review } = fixture();
   const resolved = resolveManagedHandoff(pair, review, config);
   const { entry, artifactSha256 } = resolved.apps[0]!;
@@ -175,10 +181,11 @@ it('rejects a changed process or swapped port while observing the registered ser
   const http = { host: '127.0.0.1', port: 14200 };
   handle.topologyProcesses = [{ name: 'http', module: './api.js', transports: { http } }];
   const { name, generation } = handle;
-  const plan = { project: 'sample', stack: 'deployed-b', phase: 'standby' as const, revision: 1, apps: [{ name, generation }] };
+  const plan = { project: 'sample', stack: 'deployed-b', phase, revision: 1, apps: [{ name, generation }] };
   let pid = 23;
+  const admit = vi.fn(async () => {});
   const witness = managedWitness(pair, review, {
-    cwd: '/runtime', config, admit: vi.fn(async () => {}), store: { kvGetSync: vi.fn(), kvUpdateSync: vi.fn() },
+    cwd: '/runtime', config, admit, store: { kvGetSync: vi.fn(), kvUpdateSync: vi.fn() },
     execution: {
       getExecutionCapabilities: () => OWNER_CAPABILITIES, getHandle: () => handle, inspectStackExecution: async () => plan,
       getApp: () => ({ name, generation, pid, mode: 'bootstrap', status: 'online', instances: 1, cpu: 0, memory: 0,
@@ -190,15 +197,34 @@ it('rejects a changed process or swapped port while observing the registered ser
     },
   });
   const next = { id: '1'.repeat(64), generation: { ...resolved.gateway, listeners: { api: generation } } };
+  return { witness, next, http, plan, admit, rotate: () => { pid++; } };
+}
+
+it('rejects a changed process or swapped port while observing the registered service', async () => {
+  const { witness, next, http, rotate } = observation('standby');
   await witness(next, 'standby');
   http.port = 14201;
   await expect(witness(next, 'standby')).rejects.toThrow(/different application/);
   http.port = 14200;
   const { verifySelectedSockets } = await import('../../src/infrastructure/gateway-listeners.js');
   vi.mocked(verifySelectedSockets).mockImplementationOnce(async (_scope, _roles, _binding, _slot, confirm) => {
-    pid++;
+    rotate();
     await confirm();
   });
   await expect(witness(next, 'standby')).rejects.toThrow(/changed/);
   await expect(witness(next, 'return')).rejects.toThrow(/scope/);
+});
+
+it.each(['stable', 'revision', 'admission'])('rechecks the owner after a successful return probe (%s)', async change => {
+  const { witness, next, plan, admit } = observation('running');
+  const probe = vi.fn<ReturnType<typeof gatewayProbe>>(async (_app, _process, challenge) => {
+    if (change === 'revision') plan.revision++;
+    if (change === 'admission') admit.mockRejectedValueOnce(Error('Admission revoked'));
+    return { challenge, pid: 23, manifestSha256: next.generation.manifestSha256, ready: ['read.b'] };
+  });
+  vi.mocked(gatewayProbe).mockReturnValueOnce(probe);
+  const result = witness(next, 'return');
+  if (change === 'stable') await result;
+  else await expect(result).rejects.toThrow(change === 'revision' ? /Gateway changed/ : /revoked/);
+  expect(probe).toHaveBeenCalledTimes(1);
 });

@@ -172,16 +172,17 @@ export function managedWitness(request: HandoffRequest, policy: ManagedHandoff, 
       });
       return { plan, active, bindings };
     };
-    const initial = await observe();
-    await verifySelectedSockets(scope, Object.keys(listeners), sockets, slot, async () => {
+    const initial = structuredClone(await observe());
+    const confirm = async () => {
       if (!isDeepStrictEqual(await observe(), initial)) throw Error('Gateway changed during verification');
-    });
+    };
     // A degraded incumbent must still be replaceable by its qualified return.
     // A return before delegation needs its own fresh functional evidence.
-    if (phase === 'return') {
+    const probe = phase === 'return' ? async () => {
       await checkListenerOperations(execution, initial.plan, manifestSha256, initial.bindings,
         gatewayProbe(execution, initial.plan, manifestSha256, initial.bindings));
-    }
+    } : undefined;
+    await verifySelectedSockets(scope, Object.keys(listeners), sockets, slot, confirm, undefined, undefined, probe);
   };
 }
 

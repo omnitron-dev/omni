@@ -7,6 +7,23 @@ const roles = ['ws', 'api'];
 const scope = 'sample-web';
 const source = '/srv/volumes/sample-web-upstreams/_data';
 
+it.each(['a', 'b'] as const)('pins the same socket across the return probe on %s', async slot => {
+  const f = observation(slot);
+  const probe = vi.fn(async () => f.replace());
+  await expect(verifySelectedSockets(scope, roles, binding, slot, f.confirm, f.host, undefined, probe))
+    .rejects.toThrow('Gateway socket changed');
+  expect(probe).toHaveBeenCalledTimes(1);
+});
+
+it('does not probe a return with a missing listener', async () => {
+  const f = observation();
+  f.sockets.mockResolvedValueOnce('');
+  const probe = vi.fn(async () => {});
+  await expect(verifySelectedSockets(scope, roles, binding, 'a', f.confirm, f.host, undefined, probe))
+    .rejects.toThrow(/listener/);
+  expect(probe).not.toHaveBeenCalled();
+});
+
 it('renders only the alternate sockets and pins their independent loopback proxies', () => {
   const units = standbySocketUnits(scope, roles, binding, source);
   expect(units.map(u => u.socket)).toEqual([source + '/b/api.sock', source + '/b/ws.sock']);

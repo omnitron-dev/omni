@@ -23,7 +23,8 @@ import type { ContainerState } from '../infrastructure/types.js';
 import type { InfrastructureHealthContext } from './infrastructure-health.js';
 import { observeProvisioning } from '../infrastructure/provisioning-outcome.js';
 
-type Seen = Pick<ContainerState, 'name' | 'status' | 'health' | 'project' | 'stack' | 'containerId' | 'startedAt' | 'specHash' | 'error' | 'provisioning'>;
+type Seen = Pick<ContainerState, 'name' | 'status' | 'health' | 'project' | 'stack' | 'containerId' | 'startedAt' |
+  'specHash' | 'error' | 'provisioning' | 'app' | 'labels' | 'mounts' | 'exit'>;
 
 export class DockerHealthIndicator extends HealthIndicator {
   readonly name = 'docker';
@@ -33,7 +34,7 @@ export class DockerHealthIndicator extends HealthIndicator {
     /** What Docker says this host's omnitron manages; throws when Docker cannot be asked. */
     private readonly readContainers: () => Promise<Seen[]> = async () => {
       const { listManagedContainers } = await import('../infrastructure/container-runtime.js');
-      return listManagedContainers({ orThrow: true });
+      return listManagedContainers({ orThrow: true, consoleEvidence: true });
     },
     private readonly getContext?: () => InfrastructureHealthContext,
   ) {
@@ -54,10 +55,13 @@ export class DockerHealthIndicator extends HealthIndicator {
     let context: InfrastructureHealthContext;
     try { context = this.getContext(); }
     catch { return this.degraded('Docker answered, but local stack intent could not be read. Check project configuration and daemon logs.'); }
-    seen = observeProvisioning(seen.map(service => ({ image: '', ...service })), [
+    const observed = observeProvisioning(seen.map(service => ({ image: '', ...service })), [
       ...Object.values(infra?.getState().services ?? {}), ...(context.observedServices ?? []),
     ]);
     const required = new Set([...context.requiredContainers, ...(infra?.getDesiredServices().map(s => s.name) ?? [])]);
+    const retained = observed.some(s => s.status === 'exited' && s.name.includes('-retained-'))
+      ? await (await import('./retained-console.js')).retainedConsoles(observed, required) : new Set<string>();
+    seen = observed.map(({ labels: _labels, mounts: _mounts, ...service }) => service);
     const scopes = new Map(context.stacks.map(s => [`${s.project}/${s.stack}`, s.intent]));
     const inventories = new Map(context.stacks.filter(s => s.containers !== undefined).map(s => [`${s.project}/${s.stack}`, new Set(s.containers)]));
     const failures: string[] = [];
@@ -72,6 +76,7 @@ export class DockerHealthIndicator extends HealthIndicator {
       const inventory = inventories.get(`${service.project}/${service.stack}`);
       const noLongerDeclared = !required.has(service.name) && inventory !== undefined && !inventory.has(service.name);
       if (service.status !== 'running') {
+        if (retained.has(service.name)) continue;
         if (noLongerDeclared && ['exited', 'created'].includes(service.status)) {
           retired.push(service.name);
         } else if (intent === 'inactive' && ['exited', 'created'].includes(service.status)) {
@@ -89,11 +94,13 @@ export class DockerHealthIndicator extends HealthIndicator {
       }
     }
     const details = { source: 'docker+desired-state', total: seen.length, running: seen.filter(s => s.status === 'running').length,
-      inactive, retired, failures, warnings, services: seen.map(s => ({ ...s, intent: required.has(s.name) ? 'running' : scopes.get(`${s.project}/${s.stack}`) ?? 'unknown' })) };
+      inactive, retired, retained: [...retained], failures, warnings, services: seen.map(s => ({ ...s,
+        intent: required.has(s.name) ? 'running' : retained.has(s.name) ? 'retained' : scopes.get(`${s.project}/${s.stack}`) ?? 'unknown' })) };
     const message = [...failures, ...warnings].join('; ');
     if (failures.length) return this.unhealthy(message, details);
     if (warnings.length) return this.degraded(message, details);
-    return this.healthy(`${details.running} managed containers running${inactive.length ? `; ${inactive.length} intentionally stopped in disabled local stacks: ${inactive.join(', ')}` : ''}${retired.length ? `; ${retired.length} stopped containers no longer declared by their stack: ${retired.join(', ')}` : ''}.`, details);
+    const history = retained.size ? `. Console rollback retained ${[...retained].join(', ')}` : '';
+    return this.healthy(`${details.running} managed containers running${inactive.length ? `; ${inactive.length} intentionally stopped in disabled local stacks: ${inactive.join(', ')}` : ''}${retired.length ? `; ${retired.length} stopped containers no longer declared by their stack: ${retired.join(', ')}` : ''}${history}.`, details);
   }
 
   private judge(services: Seen[], source: 'reconciler' | 'docker'): HealthIndicatorResult {

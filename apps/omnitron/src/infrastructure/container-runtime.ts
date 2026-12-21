@@ -356,7 +356,7 @@ async function managedContainerInventory(expected?: ReadonlySet<string>, scope?:
  * a health check: «nothing is running» and «Docker did not answer» are
  * different states. `orThrow` keeps them apart.
  */
-export async function listManagedContainers(options: { orThrow?: boolean; checkNames?: ReadonlySet<string>;
+export async function listManagedContainers(options: { orThrow?: boolean; checkNames?: ReadonlySet<string>; consoleEvidence?: boolean;
   scope?: { project: string; stack: string } } = {}): Promise<ContainerState[]> {
   try {
     const ownership = await managedContainerInventory(options.checkNames, options.scope);
@@ -380,6 +380,7 @@ export async function listManagedContainers(options: { orThrow?: boolean; checkN
         continue;
       }
       const failure = describeContainerFailure(info.State);
+      const consoleEvidence = options.consoleEvidence && info.Config.Labels['omnitron.service'] === 'omnitron-nginx';
       managed.push({
         name: (info.Name ?? '').replace(/^\//, ''),
         image: info.Config?.Image ?? '',
@@ -390,6 +391,11 @@ export async function listManagedContainers(options: { orThrow?: boolean; checkN
         health: mapInspectHealth(info.State?.Health?.Status, info.State?.Status),
         healthCheck: nativeHealthCheck(info.State?.Health),
         startedAt: info.State?.StartedAt,
+        ...(consoleEvidence && info.Mounts && { mounts: nativeMounts(info.Mounts) }),
+        ...(consoleEvidence && info.State?.Status === 'exited' && {
+          exit: { finishedAt: info.State.FinishedAt, code: info.State.ExitCode,
+            oomKilled: info.State.OOMKilled !== false, engineError: info.State.Error !== '' },
+        }),
         ports: publishedPorts(info),
         resources: observedResources(info),
         ...(info.Config?.StopTimeout != null && { stopTimeoutSeconds: info.Config.StopTimeout }),
@@ -518,6 +524,15 @@ interface NativeContainerObservation {
   Mounts?: Array<{ Source: string; Destination: string; Type?: string; Name?: string; RW?: boolean }>;
 }
 
+function nativeMounts(mounts: NonNullable<NativeContainerObservation['Mounts']>) {
+  return mounts.map(mount => ({
+    source: mount.Source,
+    target: mount.Destination,
+    ...(typeof mount.RW === 'boolean' && { readOnly: !mount.RW }),
+    ...(mount.Type && { type: mount.Type }), ...(mount.Name && { name: mount.Name }),
+  }));
+}
+
 /** Project the same native observation for one container and for a complete inventory. */
 export function containerObservation(info: NativeContainerObservation, name: string, fullId: boolean): ContainerState {
   // Network attachment: an OrbStack/dockerd restart can leave a container
@@ -545,12 +560,7 @@ export function containerObservation(info: NativeContainerObservation, name: str
     ...(info.Config?.StopTimeout != null && { stopTimeoutSeconds: info.Config.StopTimeout }),
     specHash: info.Config?.Labels?.[SPEC_HASH_LABEL],
     labels: info.Config?.Labels,
-    ...(info.Mounts && { mounts: info.Mounts.map(mount => ({
-      source: mount.Source,
-      target: mount.Destination,
-      ...(typeof mount.RW === 'boolean' && { readOnly: !mount.RW }),
-      ...(mount.Type && { type: mount.Type }), ...(mount.Name && { name: mount.Name }),
-    })) }),
+    ...(info.Mounts && { mounts: nativeMounts(info.Mounts) }),
     service: info.Config?.Labels?.['omnitron.service'],
     project: info.Config?.Labels?.['omnitron.project'],
     stack: info.Config?.Labels?.['omnitron.stack'],

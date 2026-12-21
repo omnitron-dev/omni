@@ -274,6 +274,8 @@ export interface ContainerState {
   /** Last completed native check. Re-reading cached health is not a new failure. */
   healthCheck?: { completedAt: string; exitCode: number } | undefined;
   startedAt?: string | undefined;
+  /** Native exit evidence for matching a stopped Console to a completed rollback. */
+  exit?: { finishedAt: string; code: number; oomKilled: boolean; engineError: boolean };
   /** First positive native health observation, valid only for this ID and StartedAt. */
   nativeReadyObserved?: boolean;
   error?: string | undefined;

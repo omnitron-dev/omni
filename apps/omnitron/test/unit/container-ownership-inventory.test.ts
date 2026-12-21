@@ -62,3 +62,24 @@ it('reports an unavailable native inventory separately from an empty one', async
   await expect(inspectStackContainers(scope)).resolves.toEqual([]);
   expect(native.inspect).not.toHaveBeenCalled();
 });
+
+it('reads Console exit evidence only on request from the same native inventory', async () => {
+  const name = 'example-proxy';
+  native.execute.mockResolvedValue({ stdout: JSON.stringify({ id: database.id, name, managed: 'true' }) });
+  const state = { Status: 'exited', ExitCode: 137, FinishedAt: '2026-01-01T00:00:00Z', OOMKilled: false, Error: '' };
+  const labels = { 'omnitron.managed': 'true', 'omnitron.service': 'omnitron-nginx' };
+  native.inspect.mockImplementation((_bin, _args, _options, done) => done(null, { stdout: JSON.stringify([{
+    Id: database.id, Name: '/' + name, Config: { Labels: labels }, State: state,
+    Mounts: [{ Source: '/example/config', Destination: '/etc/nginx/nginx.conf', Type: 'bind', RW: false }],
+  }]) }));
+  const [ordinary] = await listManagedContainers({ orThrow: true });
+  expect(ordinary?.mounts).toBeUndefined();
+  expect(ordinary?.exit).toBeUndefined();
+  const read = () => listManagedContainers({ orThrow: true, consoleEvidence: true });
+  expect(await read()).toMatchObject([{ exit: { code: 137, finishedAt: state.FinishedAt, engineError: false, oomKilled: false },
+    mounts: [{ source: '/example/config', target: '/etc/nginx/nginx.conf', type: 'bind', readOnly: true }] }]);
+  state.OOMKilled = true;
+  state.Error = 'failure';
+  expect(await read()).toMatchObject([{ exit: { oomKilled: true, engineError: true } }]);
+  expect(native.inspect).toHaveBeenCalledTimes(3);
+});

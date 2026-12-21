@@ -391,6 +391,25 @@ service.command('system-transition-worker', { hidden: true }).allowExcessArgumen
     await servePairWorker();
   });
 
+service.command('system-delivery <operation>').allowExcessArguments(false)
+  .description('Review, receive an operator or plan, or inspect passive Linux delivery without switching services')
+  .requiredOption('--node-id <uuid>', 'Registered administrative recipient')
+  .requiredOption('--endpoint <sha256>', 'Independently verified endpoint digest from Fleet')
+  .requiredOption('--fingerprint <pin>', 'Enrolled SSH host public key fingerprint')
+  .requiredOption('--account <name>', 'Dedicated service account')
+  .requiredOption('--instance <path>', 'Instance home inside the system service')
+  .requiredOption('--state <path>', 'Physical instance directory')
+  .requiredOption('--operator-review <sha256>', 'Independently checked Xec operator descriptor')
+  .option('--plan-review <sha256>', 'Independently checked Xec plan descriptor')
+  .option('--input <directory>', 'Private administrator inbox for just this delivery')
+  .option('--review <sha256>', 'Exact local recipient binding from review')
+  .structuredAction(async (operation: string, options) => {
+    const { systemDeliveryCommand } = await import('../commands/system-delivery.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    const result = await systemDeliveryCommand(operation, options);
+    if (!emitJson(result)) emitInfo('Passive system delivery ' + result.phase + ' · ' + result.review);
+  });
+
 service.command('system-transition <operation>').allowExcessArguments(false)
   .description('Prepare, apply or recover one reviewed Linux system service transition')
   .requiredOption('--account <name>', 'Dedicated service account')
@@ -1173,6 +1192,13 @@ rollout.command('recover-stage-fence <node> <action>')
     const { fleetRolloutCommand } = await import('../commands/fleet-rollout.js');
     await fleetRolloutCommand({ kind: 'recover-stage-fence', node, action, inspector: options.inspector, recordId: options.record });
   });
+rollout.command('delivery-recipient <node>').allowExcessArguments(false)
+  .description('Read the pinned administrative registration without connecting to the recipient')
+  .structuredAction(async (node: string) => {
+    const { fleetRolloutCommand } = await import('../commands/fleet-rollout.js');
+    await fleetRolloutCommand({ kind: 'delivery-recipient', node });
+  });
+
 rollout.command('inspect-stage-fence <node>')
   .description('Read the protected lease and legacy command identity of an interrupted passive staging attempt on a registered Linux node')
   .requiredOption('--inspector <sha256>', 'Qualified Linux runtime already installed in the private host administrator store')

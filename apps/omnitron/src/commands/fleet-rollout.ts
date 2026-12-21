@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDaemonClient, LONG_REQUEST_TIMEOUT } from '../daemon/daemon-client.js';
+import { isSshHostFingerprint } from '../services/node-host-key.js';
 import type { IOmnitronNodesService, KernelCatalogEntry, KernelRollout } from '../shared/dto/services.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
 import { resolveNodeArgument } from './node.js';
 
 type Request =
+  | { kind: 'delivery-recipient'; node: string }
   | { kind: 'recover-stage-fence'; node: string; inspector: string; action: 'prepare' | 'finish'; recordId: string }
   | { kind: 'inspect-stage-fence'; node: string; inspector: string; recordId?: string }
   | { kind: 'plan'; commit: string; nodes: string[]; apply: boolean; wait?: boolean; stage?: boolean; requestId?: string }
@@ -72,9 +74,17 @@ export async function fleetRolloutCommand(request: Request): Promise<void> {
   try {
     if (!(await requireDaemon(client, 'cannot inspect the fleet rollout'))) { process.exitCode = 1; return; }
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
-    if (request.kind === 'inspect-stage-fence' || request.kind === 'recover-stage-fence') {
+    if (request.kind === 'delivery-recipient' || request.kind === 'inspect-stage-fence' || request.kind === 'recover-stage-fence') {
       const match = resolveNodeArgument(request.node, await nodes.listNodes());
       if (match.kind !== 'found' || match.node.isLocal) throw Error('Select one unambiguous registered remote node');
+      if (request.kind === 'delivery-recipient') {
+        const { nodeId, sshFingerprint, endpointSha256 } = await nodes.getSystemDeliveryRecipient({ nodeId: match.node.id });
+        if (nodeId !== match.node.id || !isSshHostFingerprint(sshFingerprint) ||
+            typeof endpointSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(endpointSha256))
+          throw Error('Controller did not confirm the requested delivery recipient');
+        if (!emitJson({ nodeId, sshFingerprint, endpointSha256 })) emitInfo(`${nodeId}  ${sshFingerprint}  ${endpointSha256}`);
+        return;
+      }
       if (request.kind === 'recover-stage-fence') {
         const result = await nodes.recoverLegacyStageFence({ action: request.action, nodeId: match.node.id, inspectorArtifact: request.inspector, recordId: request.recordId });
         if (result.recordId !== request.recordId || result.nodeId !== match.node.id || result.inspectorArtifact !== request.inspector ||

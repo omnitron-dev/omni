@@ -793,7 +793,15 @@ export class NodeManagerService extends EventEmitter {
    */
   async nodeToDeployTarget(
     id: string,
+    options?: { registrationOnly: true },
   ): Promise<import('./remote-deployer.service.js').DeployTarget> {
+    // Passive reviews read the approved endpoint without resolving a vault entry or a key file.
+    if (options !== undefined) {
+      if (options?.registrationOnly !== true) throw Error('Invalid deployment target lookup mode');
+      const { node, fingerprint } = this.reviewedMeshRegistration(id);
+      return { registrationId: node.id, host: node.host, sshPort: node.sshPort, username: node.sshUser,
+        daemonPort: node.daemonPort ?? 9700, expectedHostFingerprint: fingerprint };
+    }
     const node = this.nodes.get(id);
     if (!node) throw new Error(`Node not found: ${id}`);
     if (node.isLocal) {

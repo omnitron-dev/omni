@@ -757,6 +757,47 @@ Check each kernel UID, GID, process, cgroup and serving backend reply. A
 rollback also needs the previous private record and the data accepted since
 the cutover. A renamed directory can invalidate absolute paths in the registry.
 
+#### Passive delivery of an administrator build and a reviewed plan
+
+Use an independently trusted receiver with `service system-delivery` on the
+Linux x64 host. The incoming archive cannot establish trust in the receiver.
+The receiving administrator needs two independent Xec descriptor digests.
+Obtain the first from `xec host-operator`. Obtain the second from a fresh
+`xec host-update --check --after-backend` with the operator directory and
+its review after both successful Fleet handoffs. Keep the original bytes.
+
+On the controller, an administrator reads
+`omnitron --json fleet rollout delivery-recipient <node>`. Compare the
+registration before and after delivery. Stop on any difference. This reads
+the registered node ID, host key fingerprint and endpoint digest without
+opening a remote session. Supply them as `--node-id`, `--fingerprint` and
+`--endpoint` on each receiving command, alongside `--operator-review`,
+`--account`, `--instance` and `--state`. Use the service's view of the home
+for `--instance` and its physical directory for `--state`.
+
+1. Run `service system-delivery review`. Independently compare the local
+   binding with the intended machine, account, state directory and service
+   units. Pass its digest as `--review` on each subsequent command.
+2. Transfer only `operator.json`, `NATIVE.json`, `runtime.tgz` and
+   `system-transition-proof.json` through the approved administrative
+   channel to a private inbox. Run `service system-delivery operator`
+   with `--input` pointing at that directory.
+3. Use a different inbox for the compact descriptor `plan.json` and the
+   unchanged schema 4 plan `host.json`. Run `service system-delivery plan`
+   with `--input` and the second digest as `--plan-review`.
+4. Verify the result with `service system-delivery inspect` without an
+   inbox. Include `--plan-review` to check both receipts. After a lost
+   response inspect the original destination. An existing receipt cannot
+   be overwritten. A failed comparison requires investigation.
+
+Both inboxes must be physical root-owned directories with mode 0700 and
+private regular files with mode 0600. The receiver checks the local public
+host key and the administrative binding again before publishing into
+`/var/lib/omnitron-system-delivery`. It verifies the sealed tree without
+running the incoming program. The two receipts grant no permission to
+switch services. Retain the original build and separate plan for the
+subsequent transition review.
+
 #### Reviewed transition of a live dedicated system pair
 
 `service system-transition` coordinates one Linux system instance independently of

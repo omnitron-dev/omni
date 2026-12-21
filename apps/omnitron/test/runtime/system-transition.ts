@@ -124,28 +124,42 @@ await checkAdministratorPath(builds.operator + '/packages/0/dist/cli/omnitron.js
 const started = new Date().toISOString();
 mark('install-source-pair-and-handoff');
 const site = await setupTransitionSite(builds, registerTransitionProjects);
+let delivery: string | undefined;
 try {
   mark('start-two-independent-projects');
   const projects = await installTransitionProjects(site, site.registration);
   const { installTransitionRelease, verifyTransitionRelease } =
     await source('./transition-release.ts') as typeof import('./transition-release.js');
-  const roundTrip = async (observer: ReturnType<typeof observeTransitionSite>, fixed: boolean) => {
-    const prefix = fixed ? 'retained' : 'mixed';
+  const roundTrip = async (observer: ReturnType<typeof observeTransitionSite>, fixed: boolean, receive = false) => {
+    const prefix = receive ? 'delivered' : fixed ? 'retained' : 'mixed';
     mark(prefix + '-stack-previews');
     const { plan, revision, host, hostReview } = await observer.plan(projects, started);
     const evidence = parsePairPlan(plan, hostReview);
     assert.equal(evidence.stacks.length, fixed ? 3 : 2);
     assert.equal(evidence.previousBackend, fixed ? backend.runtime : undefined);
-    const source = path.join(tmp, prefix + '-isolated-system-plan.json');
-    const file = path.join(base, prefix + '-plan.json');
-    await fs.writeFile(source, JSON.stringify(plan), { flag: 'wx', mode: 0o600 });
-    await root('/usr/bin/install', '-m', '0600', source, file);
+    let file: string;
+    let node = sharedNode, cli = builds.operator + '/packages/0/dist/cli/omnitron.js';
+    if (receive) {
+      assert(fixed && env['CHECK_DELIVERY'] === 'true');
+      mark('receive-operator-and-plan');
+      const { exerciseDelivery } = await source('./transition-delivery.ts') as typeof import('./transition-delivery.js');
+      const operatorReview = '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436';
+      ({ planFile: file, node, cli } = await exerciseDelivery({ base, tmp, receiver: builds.operator, site, plan, hostReview, operatorReview }));
+      assert.deepEqual(await observer.read(false), { host, revision }, 'Passive receipt changed the live inventory');
+      delivery = operatorReview;
+      mark('verified-passive-delivery');
+    } else {
+      const input = path.join(tmp, prefix + '-isolated-system-plan.json');
+      file = path.join(base, prefix + '-plan.json');
+      await fs.writeFile(input, JSON.stringify(plan), { flag: 'wx', mode: 0o600 });
+      await root('/usr/bin/install', '-m', '0600', input, file);
+    }
     const invoke = async (operation: string, phase: string, review?: string) => {
       mark(prefix + '-' + operation);
       const reply = await $.execute({
         command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
         args: ['-n', '--', '/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
-          sharedNode, builds.operator + '/packages/0/dist/cli/omnitron.js', '--json',
+          node, cli, '--json',
           'service', 'system-transition', operation, '--account', site.account, '--instance', site.instance,
           '--state', site.state, '--revision', String(revision), '--plan', file, '--host-review', hostReview,
           ...(review ? ['--review', review] : [])],
@@ -199,7 +213,18 @@ try {
   assertHotHandoff(before.host, current.host);
   await site.switchBackend(false, true);
   assert.deepEqual(await observer.read(false), current);
-  const { restored, ...retained } = await roundTrip(observer, true);
+  const { restored: retainedReturn, ...retained } = await roundTrip(observer, true);
+  // Keep the candidate's own qualification independent. A third full
+  // transition uses the received build and a new inventory after recovery.
+  let restored = retainedReturn;
+  if (env['CHECK_DELIVERY'] === 'true') {
+    const delivered = await roundTrip(observer, true, true);
+    assert.deepEqual(delivered.revisions, retained.revisions);
+    assert.notEqual(delivered.hostReview, retained.hostReview);
+    assert.notEqual(delivered.review, retained.review);
+    restored = delivered.restored;
+    mark('verified-delivered-return');
+  }
   mark('review-and-restore-backend');
   await site.switchBackend(false);
   const final = await observer.read(false, false);
@@ -208,7 +233,7 @@ try {
   await verifyTransitionProjects(site);
   await verifyTransitionRelease(site);
   await fs.writeFile(outfile, JSON.stringify({ schema: 2, operator: operatorHash, owner: owner.runtime, backend: backend.runtime,
-    target: target.runtime, applied: true, restored: true, mixed, retained, finalRevision: final.revision }),
+    target: target.runtime, applied: true, restored: true, mixed, retained, finalRevision: final.revision, delivery }),
   { mode: 0o600, flag: 'wx' });
   mark('verified-return');
 } finally {

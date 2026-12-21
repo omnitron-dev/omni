@@ -32,6 +32,7 @@ import type {
   SshKeyInfo,
 } from './node-manager.service.js';
 import { daemonPrincipal } from './daemon-principal.js';
+import { isSshHostFingerprint } from './node-host-key.js';
 import type { KernelRolloutService } from './kernel-rollout.service.js';
 import type { KernelRollout } from '../shared/dto/nodes.js';
 import type { FleetStaticAssetRequest, FleetStaticAssetReceipt } from '../shared/dto/static-assets.js';
@@ -545,6 +546,36 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     await this.revalidateKernelPrincipal();
     const { listKernelBuilds } = await import('./kernel-catalog.js');
     return listKernelBuilds();
+  }
+
+  /** Read only the controller's approved administrative registration. No remote inspection or staging. */
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async getSystemDeliveryRecipient(data: { nodeId: string }) {
+    const principal = await this.revalidateKernelPrincipal();
+    const actor = principal.context.userId, nodeId = data?.nodeId;
+    if (typeof nodeId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(nodeId) ||
+        Object.keys(data).length !== 1) throw Error('Select a registered delivery node by ID');
+    const { stageFenceRecipient } = await import('./legacy-stage-fence.js');
+    const { assertControlledDaemonPort } = await import('./host-upgrade.js');
+    const read = async () => {
+      const target = await this.nodeManager.nodeToDeployTarget(nodeId, { registrationOnly: true });
+      assertControlledDaemonPort(target.daemonPort);
+      if (target.registrationId !== nodeId || target.username !== 'root' || !isSshHostFingerprint(target.expectedHostFingerprint) ||
+          Reflect.ownKeys(target).some(key => typeof key !== 'string' ||
+            !['registrationId', 'host', 'sshPort', 'username', 'daemonPort', 'expectedHostFingerprint'].includes(key)))
+        throw Error('System delivery requires a registered administrative SSH endpoint');
+      return stageFenceRecipient(target);
+    };
+    const pin = this.nodeManager.meshIdentity(nodeId);
+    const before = await read();
+    const current = await this.revalidateKernelPrincipal();
+    if (!actor || current.context.userId !== actor || current.sessionId !== principal.sessionId)
+      throw Error('Administrator changed during system delivery review');
+    const after = await read();
+    if (this.nodeManager.meshIdentity(nodeId) !== pin || before.nodeId !== after.nodeId ||
+        before.sshFingerprint !== after.sshFingerprint || before.endpointSha256 !== after.endpointSha256)
+      throw Error('Registered recipient changed during system delivery review');
+    return after;
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

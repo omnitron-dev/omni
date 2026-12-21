@@ -107,7 +107,7 @@ function manager(role: Role) {
 }
 
 /** Descend by directory descriptors. A service-owned link cannot redirect the root reader. */
-function readPrivateRuntime<T>(request: SystemPairRequest, uid: number,
+function readPrivateRuntime<T>(request: Pick<SystemPairRequest, 'state'>, uid: number,
   read: (directory: string, anchor: string) => T): T {
   let fd = fs.openSync('/', serviceReadFlags | fs.constants.O_DIRECTORY);
   try {
@@ -124,6 +124,11 @@ function readPrivateRuntime<T>(request: SystemPairRequest, uid: number,
     }
     return read('/proc/self/fd/' + fd, anchor);
   } finally { fs.closeSync(fd); }
+}
+
+export function systemInstanceAnchor(state: string, uid: number): string {
+  if (!plainPath(state)) throw Error('Expected a physical instance state path');
+  return readPrivateRuntime({ state }, uid, (_directory, anchor) => anchor);
 }
 
 export function readPairReceipt(request: SystemPairRequest, uid: number): unknown {

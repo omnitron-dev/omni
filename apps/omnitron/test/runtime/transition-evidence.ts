@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { SystemPairProject } from '../../src/shared/dto/runtime-update.js';
-import { inventory } from '../../../../.xec/host-update/inventory.js';
+import { HostRecoveryPending, inventory } from '../../../../.xec/host-update/inventory.js';
 import { compareStackReviews } from '../../../../.xec/host-update/stack-reviews.js';
 
 const phases = ['draining', 'stopping', 'starting', 'verifying', 'failed', 'accepted',
@@ -97,6 +97,30 @@ export function assertHotHandoff(before: Status, after: Status) {
   assert.deepEqual(after.apps, before.apps);
 }
 
+/** Installation can invalidate the previous recovery snapshot. Only observe
+ * status again if it explicitly reports pending for the same complete site. */
+export async function readCertifiedInventory(site: Cli, nodeId: string, owner: string, backend?: typeof prior) {
+  const deadline = performance.now() + 90_000;
+  let first: HostRecoveryPending | undefined;
+  for (;;) {
+    if (first && performance.now() >= deadline) throw first;
+    const status = await site.run(['status']) as { target: string; nodeId: string; via: string };
+    assert.equal(status.nodeId, 'local');
+    assert.equal(status.via, 'unix');
+    if (first && performance.now() >= deadline) throw first;
+    try {
+      const host = inventory({ ...status, nodeId }, nodeId, owner, backend);
+      assert(!first || first.matches(host), 'Host changed before recovery certification');
+      return host;
+    } catch (error) {
+      if (!(error instanceof HostRecoveryPending)) throw error;
+      if (!first) first = error;
+      else assert(first.matches(error), 'Host changed while awaiting recovery certification');
+      await delay(Math.min(1000, Math.max(0, deadline - performance.now())));
+    }
+  }
+}
+
 export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native, imported = false) {
   assert.equal(b.commit, prior.commit);
   assert.equal(c.commit, next.commit);
@@ -104,10 +128,7 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
   const read = async (onTarget: boolean, fixedBackend = imported) => {
     // The fixture has no remote controller. Bind its local status sample to one
     // run-scoped node ID, keeping every real native and application identity.
-    const status = await site.run(['status']) as { target: string; nodeId: string; via: string };
-    assert.equal(status.nodeId, 'local');
-    assert.equal(status.via, 'unix');
-    const host = inventory({ ...status, nodeId }, nodeId, onTarget ? c.commit : a.commit,
+    const host = await readCertifiedInventory(site, nodeId, onTarget ? c.commit : a.commit,
       onTarget ? undefined : fixedBackend ? next : prior);
     assert.equal(host.apps.length, imported ? 3 : 2);
     assert.equal(host.stacks.length, imported ? 3 : 2);
@@ -124,12 +145,7 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
   return {
     read,
     async plan(projects: Omit<SystemPairProject, 'definitionSha256'>[], started: string) {
-      let observed: Awaited<ReturnType<typeof read>>;
-      const deadline = Date.now() + 90_000;
-      for (;;) {
-        try { observed = await read(false); break; }
-        catch (error) { if (Date.now() >= deadline) throw error; await delay(1000); }
-      }
+      const observed = await read(false);
       const { host, revision } = observed;
       const now = new Date().toISOString();
       const second = { id: randomUUID(), createdAt: now, updatedAt: now };

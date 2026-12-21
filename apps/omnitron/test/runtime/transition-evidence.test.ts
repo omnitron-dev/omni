@@ -1,5 +1,59 @@
-import { it, expect } from 'vitest';
-import { assertChangedSite, assertHotHandoff, receiptSummary } from './transition-evidence.js';
+import { randomUUID } from 'node:crypto';
+import { it, expect, vi } from 'vitest';
+import { assertChangedSite, assertHotHandoff, readCertifiedInventory, receiptSummary } from './transition-evidence.js';
+
+const commit = 'c'.repeat(40);
+function pendingSite() {
+  const role = (pid: number) => ({ pid, version: '1.2.3', commit, dirty: false });
+  return {
+    nodeId: 'local', via: 'unix', target: 'test', version: '1.2.3', errors: [], pid: 30,
+    roles: { owner: role(10), guardian: role(20), backend: role(30) },
+    execution: { mode: 'resident', phase: 'active', handoffSupported: true, epoch: 1,
+      owner: { pid: 10, id: randomUUID() }, observedAgeMs: 100, connection: { status: 'connected' },
+      recovery: { status: 'pending' }, supervision: { type: 'independent', guardianPid: 20,
+        ownerUnit: 'omnitron-owner.service', backendUnit: 'omnitron-daemon.service' },
+      blockers: { backupOperations: 0, pipelineRuns: 0, releaseBuilds: 0, terminalSessions: 0, fileTransfers: 0 } },
+    appsTotal: 1, appsOnline: 1, apps: [{ name: 'sample/local/worker', generation: randomUUID(),
+      critical: true, instances: 1, mode: 'classic', pid: 40, restarts: 0, status: 'online', release: { state: 'unreported' } }],
+  };
+}
+
+it.each(['ready', 'generation', 'epoch'])('waits only for the original recovery certificate (%s)', async outcome => {
+  const first = pendingSite(), next = structuredClone(first);
+  next.execution.observedAgeMs++;
+  if (outcome === 'epoch') next.execution.epoch++;
+  else next.execution.recovery.status = 'ready';
+  if (outcome === 'generation') next.apps[0]!.generation = randomUUID();
+  const run = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(next);
+  const observed = readCertifiedInventory({ run }, randomUUID(), commit);
+  if (outcome === 'ready') await expect(observed).resolves.toMatchObject({ ownerId: first.execution.owner.id });
+  else await expect(observed).rejects.toThrow('Host changed');
+  expect(run.mock.calls).toEqual([[['status']], [['status']]]);
+});
+
+it('does not issue another status read when the pending read exhausted the original deadline', async () => {
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  const run = vi.fn(async () => {
+    clock.mockReturnValue(90_000);
+    return pendingSite();
+  });
+  try {
+    await expect(readCertifiedInventory({ run }, randomUUID(), commit)).rejects.toThrow('Waiting for the recovery certificate');
+    expect(run).toHaveBeenCalledOnce();
+  } finally { clock.mockRestore(); }
+});
+
+it.each(['unavailable', 'stale', 'busy', 'offline', 'transport'])('does not poll through %s', async issue => {
+  const status = pendingSite();
+  if (issue === 'unavailable') status.execution.recovery.status = 'unavailable';
+  if (issue === 'stale') status.execution.observedAgeMs = 5001;
+  if (issue === 'busy') status.execution.blockers.backupOperations++;
+  if (issue === 'offline') status.appsOnline = 0;
+  const run = vi.fn().mockResolvedValueOnce(status);
+  if (issue === 'transport') run.mockReset().mockRejectedValueOnce(Error('no response'));
+  await expect(readCertifiedInventory({ run }, randomUUID(), commit)).rejects.toThrow();
+  expect(run).toHaveBeenCalledOnce();
+});
 
 it('separates original and rollback failures without echoing the instance journal', () => {
   const digest = 'a'.repeat(64);

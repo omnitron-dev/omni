@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import semver from 'semver';
 import { BACKEND_ACTIVITY_COUNTERS } from '../../apps/omnitron/src/shared/dto/backend.ts';
 import { validReleaseConsumer } from '../../apps/omnitron/src/shared/release-consumer.ts';
@@ -52,6 +53,19 @@ function application(app) {
   return { name, generation, pid, instances, critical, mode: app.mode, restarts: app.restarts, children, origin };
 }
 
+/** A pending certificate is a refusal, never a usable plan. The observer
+ * can compare subsequent identities without exposing the unfinished sample. */
+export class HostRecoveryPending extends Error {
+  #sample;
+  constructor(sample) {
+    super('Waiting for the recovery certificate of the observed Linux service pair');
+    this.#sample = sample;
+  }
+  matches(next) {
+    return isDeepStrictEqual(this.#sample, next instanceof HostRecoveryPending ? next.#sample : next);
+  }
+}
+
 /** Public status is a PID sample. Multi-worker pools still need an owner stop review. */
 export function inventory(status, node, previous, servingBackend) {
   if (!status) throw Error('No registered receiver status');
@@ -60,11 +74,14 @@ export function inventory(status, node, previous, servingBackend) {
       !Array.isArray(status.errors) || status.errors.length) throw Error('Incomplete or different registered receiver');
   const owner = execution?.owner, supervision = execution?.supervision;
   if (execution?.mode !== 'resident' || execution.handoffSupported !== true || execution.phase !== 'active' ||
-      execution.connection?.status !== 'connected' || execution.recovery?.status !== 'ready' ||
-      !Number.isFinite(execution.observedAgeMs) || execution.observedAgeMs < 0 || execution.observedAgeMs > 5000 ||
+      execution.connection?.status !== 'connected' ||
       !uuid(owner?.id) || !positive(execution.epoch) || supervision?.type !== 'independent' ||
       supervision.ownerUnit !== 'omnitron-owner.service' || supervision.backendUnit !== 'omnitron-daemon.service')
-    throw Error('A fresh active owner, independent Linux service pair and ready recovery certificate are required');
+    throw Error('A connected active owner and independent Linux service pair are required');
+  if (!Number.isFinite(execution.observedAgeMs) || execution.observedAgeMs < 0 || execution.observedAgeMs > 5000)
+    throw Error('A fresh active owner observation is required');
+  const recovery = execution.recovery?.status;
+  if (recovery !== 'ready' && recovery !== 'pending') throw Error('The recovery certificate is unavailable');
   const counters = execution.blockers;
   for (const key of new Set([...BACKEND_ACTIVITY_COUNTERS, 'backupOperations', ...Object.keys(counters ?? {})]))
     if (counters?.[key] !== 0) throw Error('Receiver activity is busy or unknown: ' + key);
@@ -94,8 +111,10 @@ export function inventory(status, node, previous, servingBackend) {
   unique(apps.map(app => app.generation), 'generation');
   unique([...Object.values(pids), ...apps.flatMap(app => [...new Set([app.pid, ...app.children.map(p => p.pid)].filter(Boolean))])], 'PID');
   const stacks = [...new Set(apps.map(app => app.name.slice(0, app.name.lastIndexOf('/'))))].sort();
-  return { nodeId, target, ownerId: owner.id, epoch: execution.epoch, version, pids, stacks, apps,
+  const sample = { nodeId, target, ownerId: owner.id, epoch: execution.epoch, version, pids, stacks, apps,
     ...(servingBackend && { versions }) };
+  if (recovery === 'pending') throw new HostRecoveryPending(sample);
+  return sample;
 }
 
 export function verifyStage(rollout, id, host, previous, candidate, afterBackend = false) {

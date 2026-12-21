@@ -766,13 +766,15 @@ install that operator. Qualify the installed command in an isolated systemd
 environment for the actual three artifacts before scheduling an interruption.
 The command is for cold maintenance. It interrupts all included applications.
 
-The owner may keep a single compiler service alive for its TypeScript loader.
-The review identifies it separately from application processes. The service
-account verifies the sealed owner package graph, executable, exact arguments
-and process lifetimes. The administrator verifies the same image from the
-owner's mount namespace, the direct parent, account and service cgroup.
-Any other unclaimed process blocks the transition. The operator checks that
-the original compiler exited with its owner before starting a replacement.
+The owner and the selected backend can each keep one compiler service.
+Loading a release definition during a new review can start the backend
+compiler. The review binds it before publishing the plan. The service
+account checks each compiler against its parent's sealed package graph.
+The administrator verifies the direct parent, process lifetimes, executable,
+arguments, account, mount namespace and service cgroup. A compiler parented
+by the guardian or any other unclaimed process blocks the transition.
+The operator verifies that both original compiler processes have exited
+before starting a replacement.
 
 Use the Xec host readiness workflow to save and independently recheck the
 plan, including the stack evidence for all three releases. Keep the original

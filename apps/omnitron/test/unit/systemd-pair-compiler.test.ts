@@ -18,11 +18,14 @@ const home = '/srv/instance', group = '/system.slice/omnitron-owner.service';
 const owner = 42, compiler = 55;
 const artifact = 'a'.repeat(64), image = Buffer.alloc(67_777, 95);
 const file = home + '/runtime/releases/' + artifact + '/packages/8/bin/esbuild';
+const guardian = 44, backend = 45, daemon = '/system.slice/omnitron-daemon.service';
+const active = 'c'.repeat(64), backendFile = file.replace(artifact, active);
 const exe = '/proc/55/exe';
 const life = (pid: number) => '86ad2e11-d70a-46b6-86b5-32ba6321aa29:' + pid;
 const evidence = { pid: compiler, lifetime: life(compiler), packageIndex: 8, version: '0.27.5',
   sha256: createHash('sha256').update(image).digest('hex') };
 const check = () => attestPairCompiler(home, owner, artifact, group, evidence);
+const checkBackend = () => attestPairCompiler(home, backend, active, daemon, evidence, 'backend');
 const credentials = (pid: number, parent: number) => 'Tgid:\t' + pid + '\nPid:\t' + pid + '\nPPid:\t' + parent +
   '\nUid:\t901\t901\t901\t901\nGid:\t902\t902\t902\t902\n';
 
@@ -32,26 +35,36 @@ const model = () => ({
   uid: 901n, mode: 0o100755n, size: BigInt(image.length), links: 1n, device: 123n,
   named: 501n, running: 501n, opened: 501n, ctime: 12n, namespace: 410n, root: 1n,
   parentLife: life(owner), childLife: life(compiler), symlink: false, writable: false,
-  mount: '', link: file, content: image, afterRead: () => {},
+  parentPid: owner, expectedFile: file, mount: '', link: file, content: image, afterRead: () => {},
 });
 let state: ReturnType<typeof model>;
+
+function useBackend() {
+  Object.assign(state, { parentPid: backend, parentLife: life(backend), expectedFile: backendFile, link: backendFile });
+  records.set('/proc/45/status', credentials(backend, guardian));
+  records.set('/proc/55/status', credentials(compiler, backend));
+  records.set('/proc/45/cgroup', '0::' + daemon + '\n');
+  records.set('/proc/55/cgroup', '0::' + daemon + '\n');
+  records.set('/proc/55/cmdline', backendFile + '\0--service=0.27.5\0--ping\0');
+}
 
 beforeEach(() => {
   vi.stubGlobal('process', Object.create(process, {
     platform: { value: 'linux' }, getuid: { value: () => 0 }, geteuid: { value: () => 0 },
   }));
   state = model();
+  records.clear();
   for (const [pid, parent] of [[owner, 1], [compiler, owner]] as const) {
     records.set('/proc/' + pid + '/status', credentials(pid, parent));
     records.set('/proc/' + pid + '/cgroup', '0::' + group + '\n');
   }
   records.set('/proc/55/cmdline', file + '\0--service=0.27.5\0--ping\0');
   kernel.readProcessLifetime.mockImplementation((pid: number) => ({
-    state: 'alive', identity: pid === owner ? state.parentLife : state.childLife,
+    state: 'alive', identity: pid === state.parentPid ? state.parentLife : state.childLife,
   }));
   const binary = (ino: bigint) => ({ dev: state.device, ino, size: state.size, mode: state.mode, nlink: state.links,
     uid: state.uid, gid: 902n, ctimeNs: state.ctime, mtimeNs: 8n, isFile: () => !state.symlink });
-  // Only the verified owner's root may start a directory walk. Resolve
+  // Only the verified parent's root may start a directory walk. Resolve
   // /proc/self/fd references against this test's open descriptor table.
   const anchored = (name: string) => {
     const match = /^\/proc\/self\/fd\/(\d+)(?:\/([^/]+))?$/.exec(name);
@@ -63,7 +76,7 @@ beforeEach(() => {
   let next = 10;
   kernel.openSync.mockImplementation((name: string, flags: number) => {
     const dir = !!(flags & constants.O_DIRECTORY);
-    if (dir && name === '/proc/42/root') name = '/';
+    if (dir && name === '/proc/' + state.parentPid + '/root') name = '/';
     else if (dir) {
       expect(flags & constants.O_NOFOLLOW).toBeTruthy();
       name = anchored(name);
@@ -86,7 +99,7 @@ beforeEach(() => {
     return handle.name === exe ? binary(state.opened) : { isFile: () => true };
   });
   kernel.lstatSync.mockImplementation((name: string) => {
-    expect(anchored(name)).toBe(file);
+    expect(anchored(name)).toBe(state.expectedFile);
     return binary(state.named);
   });
   kernel.readlinkSync.mockImplementation((name: string) => name === exe ? state.link : state.mount + anchored(name));
@@ -113,6 +126,48 @@ it.each(['', '/physical'])('attests the exact single image through a %s mount vi
   check();
   expect(kernel.openSync.mock.calls.filter(([name]) => name === exe)).toHaveLength(1);
   expect(kernel.readProcessLifetime).toHaveBeenCalledTimes(4);
+});
+
+it.each(['', '/physical'])('attests the backend compiler against its own release and %s mount view', mount => {
+  useBackend();
+  state.mount = mount;
+  state.link = mount + backendFile;
+  checkBackend();
+  expect(kernel.openSync.mock.calls.filter(([name]) => name === '/proc/45/root')).toHaveLength(2);
+  expect(kernel.readProcessLifetime.mock.calls).toEqual([[backend], [compiler], [backend], [compiler]]);
+});
+
+it('rejects the other service unit even when the process observations agree', () => {
+  expect(() => attestPairCompiler(home, owner, artifact, group, evidence, 'backend')).toThrow(/binding/);
+  useBackend();
+  expect(() => attestPairCompiler(home, backend, active, daemon, evidence)).toThrow(/binding/);
+  expect(() => attestPairCompiler(home, backend, active, daemon, evidence, 'guardian' as 'backend')).toThrow(/binding/);
+  expect(kernel.openSync).not.toHaveBeenCalled();
+});
+
+it.each([owner, guardian])('refuses a compiler parented by PID %i instead of the live backend', parent => {
+  useBackend();
+  records.set('/proc/55/status', credentials(compiler, parent));
+  expect(checkBackend).toThrow(/ownership/);
+});
+
+it.each([backend, compiler])('rejects the wrong cgroup for backend pair member %i', pid => {
+  useBackend();
+  records.set('/proc/' + pid + '/cgroup', '0::' + group + '\n');
+  expect(checkBackend).toThrow(/cgroup/);
+});
+
+it('requires the selected backend release in both argv and the running image', () => {
+  useBackend();
+  expect(() => attestPairCompiler(home, backend, artifact, daemon, evidence, 'backend')).toThrow(/arguments/);
+  state.link = file;
+  expect(checkBackend).toThrow(/image/);
+});
+
+it('rechecks the backend parent after reading the executable', () => {
+  useBackend();
+  state.afterRead = () => { records.set('/proc/55/status', credentials(compiler, guardian)); };
+  expect(checkBackend).toThrow(/ownership/);
 });
 
 it.each([

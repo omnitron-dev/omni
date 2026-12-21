@@ -64,6 +64,7 @@ function sameIdentity(reviewed: RuntimeUpdateIdentity, current: RuntimeUpdateIde
     'ownerLifetime', 'ownerPid', 'guardianPid', 'backendPid'] as const;
   if (roles.some(field => reviewed[field] !== current[field]) || !isDeepStrictEqual(reviewed.processInventory, current.processInventory) ||
       !isDeepStrictEqual(reviewed.ownerCompiler, current.ownerCompiler) ||
+      !isDeepStrictEqual(reviewed.backendCompiler, current.backendCompiler) ||
       !isDeepStrictEqual(reviewed.retiredPids, current.retiredPids)) throw new RuntimeObservationConflict('The system pair or its inventory changed');
 }
 
@@ -157,8 +158,9 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     const config = await readManagedRuntime(home);
     if (!config || config.scope !== 'system') throw Error('Lost system pair supervision');
     assertRetiringOwnerExited(retiring, readProcessLifetime(retiring.ownerPid));
-    if (retiring.ownerCompiler) {
-      const { pid, lifetime } = retiring.ownerCompiler;
+    for (const service of [retiring.ownerCompiler, retiring.backendCompiler]) {
+      if (!service) continue;
+      const { pid, lifetime } = service;
       const compiler = readProcessLifetime(pid);
       if (compiler.state !== 'dead' && (compiler.state !== 'alive' || compareProcessLifetimes(lifetime, compiler.identity) !== 'different'))
         throw new RuntimeObservationUnconfirmed('The reviewed loader service has not verifiably exited');
@@ -232,15 +234,26 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         path.join(releases, before.backend, 'packages/0/dist'), infrastructure.schemaScope);
       const stacks: RuntimeUpdatePlan['stacks'] = [];
       for (const stack of inventory.targets) stacks.push(await reviewStack(stack, infrastructure, call, true));
+      // Reading the definition inputs of a release can start a persistent
+      // compiler. Only a new, unsigned review may acquire that child. Bind the
+      // independently attested process before assembling the plan and repeat
+      // the complete comparison after the private launch review.
+      let baseline = before;
+      if (options.operation === 'prepare' && !reviewed && !before.backendCompiler &&
+          stacks.some(stack => stack.selection.kind === 'release')) {
+        baseline = (await read()).current;
+        sameIdentity(baseline.backendCompiler ? { ...before, backendCompiler: baseline.backendCompiler } : before, baseline);
+        assertSystemPairMembers(baseline, inventory.targets);
+      }
       const plan = await withSystemPairControl(home, before.backendPid, control => createSystemPairAdmission(control).review({
         protocol: 1, stackAdmissionProtocol: 1, backupOperations: [], instance: home,
         systemPair: { hostReview, nativeReview, residentReview, restartSha256: '', intentSha256: '', ...(projects && { projects }) },
-        before: { ...before, console: null, consoleCommit: null }, target: { artifact: target, commit: systemPairCommit(home, target) },
+        before: { ...baseline, console: null, consoleCommit: null }, target: { artifact: target, commit: systemPairCommit(home, target) },
         stacks, infrastructure, excluded: inventory.excluded, watches: [],
       }, reviewed));
       await verifyReturn(plan);
       const after = await read();
-      sameIdentity(before, after.current);
+      sameIdentity(baseline, after.current);
       if (!isDeepStrictEqual(inventory, await observeStacks(after.status, call))) throw Error('Stack inventory changed during review');
       return plan;
     },

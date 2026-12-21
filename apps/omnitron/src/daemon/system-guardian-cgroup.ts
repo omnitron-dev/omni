@@ -128,6 +128,21 @@ export async function observeServiceFence<T>(pids: readonly number[], inspect: (
 export function checkGuardianStopFence(
   group: string, guardianPid: number, backendPid: number, expected?: GuardianStopFence, retired = false,
 ): GuardianStopFence {
+  return inspectFence(group, guardianPid, backendPid, expected, retired);
+}
+
+type BackendCompiler = { pid: number; lifetime: string; attest(): void };
+
+/** Only the independent system pair operator has a reviewed compiler and
+ * can verify its executable in the live backend's mount namespace. */
+export function checkPairBackendFence(group: string, guardianPid: number, backendPid: number, compiler: BackendCompiler) {
+  if (!Number.isSafeInteger(compiler.pid) || compiler.pid <= 1 || [guardianPid, backendPid].includes(compiler.pid))
+    throw Error('Invalid backend compiler PID');
+  return inspectFence(group, guardianPid, backendPid, undefined, false, compiler);
+}
+
+function inspectFence(group: string, guardianPid: number, backendPid: number, expected: GuardianStopFence | undefined,
+  retired: boolean, compiler?: BackendCompiler): GuardianStopFence {
   requireUnifiedHierarchy();
   const directory = path.join(cgroupRoot, group);
   if (fs.statfsSync(directory).type !== 0x63677270) throw Error('Guardian directory does not belong to a Linux cgroup v2 mount');
@@ -139,6 +154,13 @@ export function checkGuardianStopFence(
       throw Error('Cannot verify the native guardian and backend process lifetimes');
     }
     const pids = backend.state === 'alive' ? [guardianPid, backendPid] : [guardianPid];
+    if (compiler) {
+      compiler.attest();
+      const process = readProcessLifetime(compiler.pid);
+      if (process.state !== 'alive' || process.identity !== compiler.lifetime)
+        throw Error('The reviewed backend compiler lifetime changed');
+      pids.push(compiler.pid);
+    }
     const directoryId = guardianGroupIdentity(directory, pids);
     const processStamp = (pid: number, lifetime: string): string => {
       const proc = '/proc/' + pid;

@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { guardianControlGroup, guardianGroupIdentity, observeServiceFence, checkGuardianStopFence, verifyStoppedServiceGroup } from '../../src/daemon/system-guardian-cgroup.js';
+import { guardianControlGroup, guardianGroupIdentity, observeServiceFence, checkGuardianStopFence,
+  checkPairBackendFence, verifyStoppedServiceGroup } from '../../src/daemon/system-guardian-cgroup.js';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 
 vi.mock('@omnitron-dev/common/process-identity', async importOriginal => ({ ...await importOriginal<typeof import('@omnitron-dev/common/process-identity')>(), readProcessLifetime: vi.fn() }));
@@ -76,6 +77,24 @@ function mountFixture() {
     p.endsWith('/cmdline') ? Buffer.from('node\0service\0') : readFile(p)) as typeof fs.readFileSync);
   vi.mocked(readProcessLifetime).mockImplementation(pid => ({ state: 'alive', identity: 'boot:' + pid }));
 }
+it('requires both independent checks of the sole compiler and keeps the ordinary guardian fence strict', () => {
+  mountFixture();
+  const proof = { pid: 103, lifetime: 'boot:103', attest: vi.fn() };
+  const inspect = () => checkPairBackendFence(group, guardian, backend, proof);
+  expect(inspect).toThrow(/expected PIDs/);
+  write(root, 'cgroup.procs', '101\n102\n103');
+  proof.attest.mockClear();
+  expect(inspect().group).toBe(group);
+  expect(proof.attest).toHaveBeenCalledTimes(2);
+  expect(() => checkGuardianStopFence(group, guardian, backend)).toThrow(/expected PIDs/);
+  expect(() => checkPairBackendFence(group, guardian, backend, { ...proof, pid: guardian })).toThrow(/compiler PID/);
+  expect(() => checkPairBackendFence(group, guardian, backend, { ...proof, lifetime: 'other' })).toThrow(/lifetime/);
+  proof.attest.mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw Error('compiler changed'); });
+  expect(inspect).toThrow(/compiler changed/);
+  write(root, 'cgroup.procs', '101\n102\n103\n104');
+  expect(inspect).toThrow(/expected PIDs/);
+});
+
 it('rejects PID reuse after preparation, and a PID replaced between two observations', () => {
   mountFixture();
   const fence = checkGuardianStopFence(group, guardian, backend);

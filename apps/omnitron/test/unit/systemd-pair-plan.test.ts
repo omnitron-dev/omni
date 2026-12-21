@@ -7,18 +7,20 @@ import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-it('binds one distinct compiler to the reviewed owner boot without extending the application set', () => {
+it.each(['ownerCompiler', 'backendCompiler'] as const)('binds %s to the reviewed boot without extending the application set', key => {
   const { raw, real } = fixture();
   const binding = parsePairPlan(raw, hash(raw));
   const boot = randomUUID();
   real.before.ownerLifetime = boot + ':120';
   const valid = { pid: 981, lifetime: boot + ':123', packageIndex: 12, version: '1.2.3', sha256: hash('compiler') };
-  real.before.ownerCompiler = valid;
+  real.before[key] = valid;
+  assertPairPlan(binding, real);
+  real.before[key === 'ownerCompiler' ? 'backendCompiler' : 'ownerCompiler'] = { ...valid, pid: 982 };
   assertPairPlan(binding, real);
   for (const drift of [{ pid: real.before.ownerPid }, ...real.before.retiredPids.map(pid => ({ pid })),
-    { pid: -1 }, { lifetime: boot + ':119' }, { lifetime: randomUUID() + ':123' }, { packageIndex: 0 },
+    { pid: 982 }, { pid: -1 }, { lifetime: boot + ':119' }, { lifetime: randomUUID() + ':123' }, { packageIndex: 0 },
     { version: 'arbitrary' }, { sha256: '' }, { unreviewed: true }]) {
-    real.before.ownerCompiler = { ...valid, ...drift };
+    real.before[key] = { ...valid, ...drift };
     expect(() => assertPairPlan(binding, real)).toThrow('compiler');
   }
 });

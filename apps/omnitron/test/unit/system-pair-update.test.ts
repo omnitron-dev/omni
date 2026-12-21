@@ -200,42 +200,61 @@ it('does not accept a predecessor unless the backend is already at the target', 
   expect(host.trace).toEqual([]);
 });
 
-it.each(['changed', 'missing', 'reused'])('refuses a %s compiler before any service retirement', async fault => {
+it('binds a newly started backend compiler on the first release review, never after admission', async () => {
   const host = system();
-  const original = { pid: 989, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
+  const { call } = host.options;
+  const compiler = { pid: 991, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
     lifetime: '01234567-0000-0000-0000-000000000001:2244' };
-  host.live.ownerCompiler = original;
+  host.options.call = async <T>(args: readonly string[]) => {
+    const result = await call<T>(args);
+    if (args[0] === 'stack' && args[1] === 'start') host.live.backendCompiler = compiler;
+    return result;
+  };
   const review = await host.prepare();
-  expect(review.plan.before.ownerCompiler).toEqual(original);
-  expect(review.plan.before.retiredPids).not.toContain(original.pid);
-  if (fault === 'missing') delete host.live.ownerCompiler;
-  else host.live.ownerCompiler = fault === 'changed' ? { ...original, sha256: sha('7') }
-    : { ...original, lifetime: '01234567-0000-0000-0000-000000000001:2245' };
-  await expect(host.execute('apply', review.digest)).rejects.toThrow(/plan changed/);
+  expect(review.plan.before.backendCompiler).toEqual(compiler);
+  delete host.live.backendCompiler;
+  await expect(host.execute('apply', review.digest)).rejects.toThrow(/inventory changed/);
   expect(host.trace).toEqual([]);
 });
 
-it.each(['alive', 'unknown', 'recycled', 'dead'])('checks the retired compiler before starting a replacement (%s)', async state => {
-  const host = system();
-  const original = { pid: 989, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
-    lifetime: '01234567-0000-0000-0000-000000000001:2244' };
-  host.live.ownerCompiler = original;
-  const review = await host.prepare();
-  live.lifetime.mockImplementation((pid: number) => {
-    if (pid !== original.pid || state === 'dead') return { state: 'dead' };
-    if (state === 'unknown') return { state: 'unknown' };
-    return { state: 'alive', identity: state === 'alive' ? original.lifetime : original.lifetime + '1' };
+for (const role of ['ownerCompiler', 'backendCompiler'] as const) {
+  it.each(['changed', 'missing', 'reused'])('refuses a %s ' + role + ' before any service retirement', async fault => {
+    const host = system();
+    const original = { pid: 989, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
+      lifetime: '01234567-0000-0000-0000-000000000001:2244' };
+    host.live[role] = original;
+    const review = await host.prepare();
+    expect(review.plan.before[role]).toEqual(original);
+    expect(review.plan.before.retiredPids).not.toContain(original.pid);
+    if (fault === 'missing') delete host.live[role];
+    else host.live[role] = fault === 'changed' ? { ...original, sha256: sha('7') }
+      : { ...original, lifetime: '01234567-0000-0000-0000-000000000001:2245' };
+    await expect(host.execute('apply', review.digest)).rejects.toThrow(/plan changed/);
+    expect(host.trace).toEqual([]);
   });
-  if (state === 'dead' || state === 'recycled') {
-    await expect(host.execute('apply', review.digest)).resolves.toMatchObject({ phase: 'accepted' });
-    expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
-  } else {
-    await expect(host.execute('apply', review.digest)).rejects.toThrow(/loader service/);
-    expect(await host.receipt()).toMatchObject({ phase: 'recovery-required' });
-    expect(host.trace).toEqual(['stop incumbent']);
-  }
-  expect(live.lifetime).toHaveBeenCalledWith(original.pid);
-});
+
+  it.each(['alive', 'unknown', 'recycled', 'dead'])('checks the retired ' + role + ' before starting a replacement (%s)', async state => {
+    const host = system();
+    const original = { pid: 989, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
+      lifetime: '01234567-0000-0000-0000-000000000001:2244' };
+    host.live[role] = original;
+    const review = await host.prepare();
+    live.lifetime.mockImplementation((pid: number) => {
+      if (pid !== original.pid || state === 'dead') return { state: 'dead' };
+      if (state === 'unknown') return { state: 'unknown' };
+      return { state: 'alive', identity: state === 'alive' ? original.lifetime : original.lifetime + '1' };
+    });
+    if (state === 'dead' || state === 'recycled') {
+      await expect(host.execute('apply', review.digest)).resolves.toMatchObject({ phase: 'accepted' });
+      expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
+    } else {
+      await expect(host.execute('apply', review.digest)).rejects.toThrow(/loader service/);
+      expect(await host.receipt()).toMatchObject({ phase: 'recovery-required' });
+      expect(host.trace).toEqual(['stop incumbent']);
+    }
+    expect(live.lifetime).toHaveBeenCalledWith(original.pid);
+  });
+}
 
 it('does not account for a missing application with the loader PID', async () => {
   const host = system();

@@ -220,13 +220,16 @@ export function assertPairPlan(binding: PairPlan, plan: RuntimeUpdatePlan): void
     before.ownerCommit === binding.ownerCommit && before.backendCommit === binding.backendCommit &&
     target.artifact === request.target && target.commit === binding.targetCommit, 'native role, epoch or build mismatch');
   const retiring = new Set(before.retiredPids);
-  if (before.ownerCompiler !== undefined) {
-    const item = compiler.safeParse(before.ownerCompiler);
-    requirePlan(item.success && !retiring.has(item.data.pid) && item.data.pid !== before.ownerPid &&
+  const compilers = new Set<number>();
+  for (const evidence of [before.ownerCompiler, before.backendCompiler]) {
+    if (evidence === undefined) continue;
+    const item = compiler.safeParse(evidence);
+    requirePlan(item.success && !compilers.has(item.data.pid) && !retiring.has(item.data.pid) && item.data.pid !== before.ownerPid &&
       item.data.lifetime.slice(0, 37) === before.ownerLifetime.slice(0, 37) &&
       /^\d{1,20}$/.test(before.ownerLifetime.slice(37)) &&
       BigInt(item.data.lifetime.slice(37)) >= BigInt(before.ownerLifetime.slice(37)),
-    'invalid or overlapping owner compiler evidence');
+    'invalid or overlapping compiler evidence');
+    compilers.add(item.data.pid);
   }
   requirePlan(retiring.size === before.retiredPids.length && !retiring.has(before.ownerPid) &&
     before.retiredPids.every(pid => positive.safeParse(pid).success) &&

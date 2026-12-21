@@ -61,6 +61,16 @@ export async function withSystemPairControl<T>(home: string, pid: number, body: 
   } finally { await control.close(); }
 }
 
+function assertCompilerPids(current: RuntimeUpdateIdentity) {
+  const seen = new Set([current.ownerPid, current.guardianPid, current.backendPid, ...current.retiredPids]);
+  for (const compiler of [current.ownerCompiler, current.backendCompiler]) {
+    if (compiler === undefined) continue;
+    if (!compiler || !Number.isSafeInteger(compiler.pid) || compiler.pid <= 1 || seen.has(compiler.pid))
+      throw new RuntimeObservationConflict('Each compiler must have a distinct PID outside the supervised application and service inventory');
+    seen.add(compiler.pid);
+  }
+}
+
 export async function observeSystemPair(home: string, status: RuntimeUpdateStatusObservation, call: RuntimeUpdateCall) {
   assertLocalIdle(status);
   const config = await readManagedRuntime(home);
@@ -89,13 +99,19 @@ export async function observeSystemPair(home: string, status: RuntimeUpdateStatu
       return snapshot;
     }, status, guardianPid, 'verify');
     const ownerCompiler = await observePairCompiler(home, config.owner.artifact, owner.pid, processes.retiredPids);
-    return {
+    // Fleet selects the backend independently of its guardian. Only the owner
+    // has application workers, so the backend has no known children to skip.
+    const backendCompiler = await observePairCompiler(home, selected.current, status.pid, []);
+    const current = {
       backend: selected.current, owner: config.owner.artifact, guardian: config.backend.artifact,
       backendCommit: status.build.commit, ownerCommit: execution.ownerBuild.commit,
       scope: config.scope, ownerId: owner.id, ownerPid: owner.pid, ownerLifetime: life.identity, guardianPid,
       backendPid: status.pid, revision: selected.revision, ...processes,
       ...(ownerCompiler && { ownerCompiler }),
+      ...(backendCompiler && { backendCompiler }),
     } satisfies RuntimeUpdateIdentity;
+    assertCompilerPids(current);
+    return current;
   } finally { await client.close(); }
 }
 
@@ -177,9 +193,8 @@ export function assertSystemPairStop(stack: RuntimeUpdateStack, definitionSha256
  * Cross-check the resulting set against the independent local stack view. Parentless
  * applications need at least one distinct worker beyond the known parent PIDs. */
 export function assertSystemPairMembers(current: RuntimeUpdateIdentity, stacks: RuntimeUpdateStack[]) {
+  assertCompilerPids(current);
   const workers = new Set(current.retiredPids);
-  if (current.ownerCompiler && (workers.has(current.ownerCompiler.pid) || current.ownerPid === current.ownerCompiler.pid))
-    throw new RuntimeObservationConflict('An owner compiler cannot account for a supervised application or service');
   if (!current.processInventory || !sha.test(current.processInventory.digest) || workers.size !== current.retiredPids.length ||
       current.retiredPids.some(pid => !Number.isSafeInteger(pid) || pid < 1) || workers.has(current.ownerPid) ||
       !workers.delete(current.backendPid) || !workers.delete(current.guardianPid))

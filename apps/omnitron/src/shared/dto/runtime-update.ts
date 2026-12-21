@@ -106,6 +106,14 @@ export interface RuntimeUpdateOwner {
   ownerLifetime: string;
 }
 
+export interface RuntimeCompilerIdentity {
+  pid: number;
+  lifetime: string;
+  packageIndex: number;
+  version: string;
+  sha256: string;
+}
+
 export interface RuntimeUpdateIdentity extends RuntimeUpdateOwner {
   backend: string;
   owner: string;
@@ -117,8 +125,9 @@ export interface RuntimeUpdateIdentity extends RuntimeUpdateOwner {
   backendPid: number;
   revision: number;
   retiredPids: number[];
-  /** A sealed Linux loader service, separate from application and supervisor PIDs. */
-  ownerCompiler?: { pid: number; lifetime: string; packageIndex: number; version: string; sha256: string };
+  /** Sealed Linux compiler children are distinct from applications and supervisors. */
+  ownerCompiler?: RuntimeCompilerIdentity;
+  backendCompiler?: RuntimeCompilerIdentity;
   /** Protocol 1 owner snapshot at review. Older receipts record only the PIDs. */
   processInventory?: { epoch: number; digest: string };
 }

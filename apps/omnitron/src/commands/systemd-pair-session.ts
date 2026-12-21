@@ -184,6 +184,7 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         const inspect = driver.attest;
         const pids = [ownerPid, ...retiredPids];
         if (request.current.ownerCompiler) pids.push(request.current.ownerCompiler.pid);
+        if (request.current.backendCompiler) pids.push(request.current.backendCompiler.pid);
         return observeServiceFence(pids, () => inspect(request.current)).then(() => true);
       }
       case 'stop': {

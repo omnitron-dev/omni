@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
-import { guardianControlGroup, guardianGroupIdentity, checkGuardianStopFence, verifyStoppedServiceGroup } from '../daemon/system-guardian-cgroup.js';
+import { guardianControlGroup, guardianGroupIdentity, checkGuardianStopFence, checkPairBackendFence,
+  verifyStoppedServiceGroup } from '../daemon/system-guardian-cgroup.js';
 import type { RuntimeUpdateIdentity } from '../shared/dto/runtime-update.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from './service-units.js';
 import { attestPairCompiler } from './systemd-pair-compiler.js';
@@ -36,9 +37,21 @@ function kernelFence(os: PairHost, current: RuntimeUpdateIdentity, onlyOwner: bo
     members.push(compiler.pid);
   }
   const identity = guardianGroupIdentity(path.join('/sys/fs/cgroup', owner), members);
+  const backendCompiler = current.backendCompiler;
+  const backendFence = () => {
+    if (!group) return null;
+    if (backendCompiler === undefined) return checkGuardianStopFence(group, guardianPid, backendPid);
+    if (!backendCompiler || retiredPids.includes(backendCompiler.pid) || members.includes(backendCompiler.pid))
+      throw Error('The backend compiler must be distinct from the owner, its compiler and retired processes');
+    const proof = checkPairBackendFence(group, guardianPid, backendPid, {
+      pid: backendCompiler.pid, lifetime: backendCompiler.lifetime,
+      attest: () => attestPairCompiler(home, backendPid, current.backend, group, backendCompiler, 'backend'),
+    });
+    return { ...proof, compiler: backendCompiler };
+  };
   return {
     owner: { group: owner, identity, ...(compiler && { compiler }) },
-    backend: group ? checkGuardianStopFence(group, guardianPid, backendPid) : null,
+    backend: backendFence(),
   };
 }
 

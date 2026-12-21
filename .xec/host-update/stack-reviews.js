@@ -24,10 +24,16 @@ function retainedResources(infrastructure) {
 // evidence and digest as ProjectService. The public stack report omits the
 // generation and container IDs used to compute it. Supply them independently
 // from the live role inventory and the runtime's retained-resource preview.
-export async function compareStackReviews(host, pair, reports) {
-  const runtimes = [...new Set([pair.restore.owner, pair.restore.backend, pair.target.owner])];
+export async function compareStackReviews(host, pair, reports, baseline) {
+  // The restore backend is already C after a second successful handoff.
+  // Keep the independent B preview even though it no longer serves requests.
+  const mixed = pair.handoff ?? pair.stage;
+  const intermediate = pair.handoff ? baseline : pair.restore.backend;
+  const runtimes = mixed ? [pair.restore.owner, intermediate, pair.target.owner] : [pair.restore.owner, pair.target.owner];
+  if (!runtimes.every(digest) || new Set(runtimes).size !== runtimes.length)
+    throw Error('Expected distinct retained runtime hashes');
   if (!host.stacks.length || reports.length !== host.stacks.length * runtimes.length)
-    throw Error(pair.stage ? 'Supply three runtime previews for every running stack' :
+    throw Error(mixed ? 'Supply three runtime previews for every running stack' :
       'Supply both runtime previews for every running stack');
   const { tsImport } = await import('tsx/esm/api');
   const { stackStopReview } = await tsImport('../../apps/omnitron/src/project/stack-stop-review.ts', import.meta.url);
@@ -41,7 +47,7 @@ export async function compareStackReviews(host, pair, reports) {
     if (!component(project) || !component(stack) || !host.stacks.includes(key) || !runtimes.includes(target) ||
         seen.has(key + '/' + target) || input?.ok === false || report.keepInfrastructure !== true ||
         !digest(report.digest) || !Array.isArray(targets) || targets.length !== 1 ||
-        typeof checkedAt !== 'string' || !(Date.parse(checkedAt) >= Date.parse((pair.stage ?? pair.fleet).updatedAt)) ||
+        typeof checkedAt !== 'string' || !(Date.parse(checkedAt) >= Date.parse((mixed ?? pair.fleet).updatedAt)) ||
         !Number.isSafeInteger(minutes) || minutes < 1 || minutes > 60 || (windowMinutes ?? minutes) !== minutes)
       throw Error('Missing, outdated or conflicting stack review');
     seen.add(key + '/' + target);
@@ -74,8 +80,10 @@ export async function compareStackReviews(host, pair, reports) {
         stacks.has(key) && stacks.get(key).digest !== report.digest)
       throw Error('Stack review differs from the running generations, definition or retained resources');
     stacks.set(key, { stack: key, revision, digest: report.digest,
-      ...(pair.stage && { definitionSha256: item.definitionSha256 }) });
+      ...(mixed && { definitionSha256: item.definitionSha256 }) });
   }
+  if (mixed && intents.get(intermediate) !== intents.get(pair.target.owner))
+    throw Error('Intermediate and target infrastructure intents differ');
   return { windowMinutes, resources, runtimes: runtimes.map(runtime => ({ runtime, intent: intents.get(runtime) })),
     stacks: host.stacks.map(stack => stacks.get(stack)) };
 }

@@ -49,7 +49,7 @@ export async function compareProjectReviews(root, host, pair, inputs, signal) {
         report.schema !== 1 || report.nodeId !== host.nodeId || report.deliverySchema !== 2 ||
         !revision(report.revision) || ![artifact, manifestSha256, deliverySha256, definitionSha256].every(digest) ||
         reviewed.digest !== report.stackDigest || reviewed.definitionSha256 !== definitionSha256 ||
-        !(Date.parse(report.checkedAt) >= Date.parse(pair.stage.updatedAt)) ||
+        typeof report.checkedAt !== 'string' || !(Date.parse(report.checkedAt) >= Date.parse((pair.handoff ?? pair.stage).updatedAt)) ||
         !isDeepStrictEqual(report.apps, apps.map(({ name, generation, pid }) => ({ name, generation, pid }))))
       throw Error('Project observation differs from the serving stack, definition or generations');
     if (![directory, registeredDirectory, report.path].every(absolute) ||

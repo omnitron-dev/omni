@@ -15,10 +15,12 @@ const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander
 const version = '1.2.3', node = '22.23.4';
 const write = (file, data) => fs.writeFile(file, JSON.stringify(data));
 
-async function native(root, commit, previous, runId) {
+async function native(root, commit, previous, runId, platformVersion) {
   const dir = path.join(root, commit), runtime = path.join(dir, 'runtime');
   await fs.mkdir(path.join(runtime, 'packages/0/dist'), { recursive: true });
   await write(path.join(runtime, 'packages/0/dist/BUILD.json'), { commit, dirty: false });
+  if (platformVersion) await write(path.join(runtime, 'packages/0/package.json'),
+    { name: '@omnitron-dev/omnitron', version: platformVersion });
   const sha256 = await runtimeArtifactDigest(runtime), platform = 'linux', arch = 'x64';
   await write(path.join(runtime, 'RUNTIME.json'), { protocol: 1, sha256, nodeVersion: 'v' + node, platform, arch, packages: 1 });
   const bytes = Buffer.from('archive ' + commit);
@@ -31,7 +33,7 @@ async function native(root, commit, previous, runId) {
 async function fixture(t, intercept) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'host-update-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const baseline = await native(root, 'a'.repeat(40), 'b'.repeat(40), 20);
+  const baseline = await native(root, 'a'.repeat(40), 'b'.repeat(40), 20, '1.2.2');
   const candidate = await native(root, 'c'.repeat(40), baseline.commit, 21);
   const intent = randomUUID(), { commit } = candidate;
   await write(path.join(root, ['handoff', commit, baseline.commit, baseline.runtime, node].join('-') + '.json'),
@@ -234,7 +236,7 @@ test('three retained releases bind the original pair, serving backend and next s
   samples.push(status, drift);
   await assert.rejects(check(), /inventory changed/);
   await assert.rejects(invoke('user', ...args), /staged system/);
-  await assert.rejects(invoke('system', ...args, '--after-backend'), /staged system/);
+  await assert.rejects(invoke('system', ...args, '--after-backend'), /clean baseline for backend/);
   await assert.rejects(invoke('system', ...args.slice(0, -2)), /staged system/);
   await assert.rejects(invoke('system', ...args.slice(0, -1), stage.id), /staged system/);
   await assert.rejects(invoke('system', ...args, '--handoff-intent', randomUUID()), /intent differs/);
@@ -243,6 +245,90 @@ test('three retained releases bind the original pair, serving backend and next s
   await assert.rejects(check(), /idle stage/);
   fleet.targets[0].previous = baseline.runtime;
   await assert.rejects(check(), /hashes differ/);
+});
+
+async function completedChain(t, separate = false) {
+  const f = await chainFixture(t, separate);
+  const { status, args, owner, baseline, candidate, stage } = f;
+  stage.state = stage.targets[0].state = 'succeeded';
+  status.version = version;
+  Object.assign(status.roles.backend, { version, commit: candidate.commit });
+  status.build = { commit: candidate.commit, dirty: false };
+  const { inputs, reports } = await stackInputs(status, owner, [owner.runtime, baseline.runtime, candidate.runtime]);
+  const project = await projectInputs(owner.dir, status, stage, reports[0]);
+  const reviews = inputs.flatMap(file => ['--stack-review', file]);
+  const invoke = (...extra) => f.invoke('system', ...args, '--after-backend', ...reviews, ...project.args, ...extra);
+  return { ...f, review: invoke, inputs, reports, project };
+}
+
+test('two completed Fleet handoffs bind A/A/C to C/C/C with independent B evidence and no activation', async t => {
+  const { review, fleet, stage, owner, baseline, candidate, status, invoke, args, job } = await completedChain(t, true);
+  const { plan, digest } = await review('--save');
+  assert.equal(plan.schema, 4);
+  assert.equal(plan.activationAuthorized, false);
+  assert.equal(plan.pair.selectionVerified, false);
+  assert.equal(plan.pair.recoveryVerified, false);
+  assert.equal(plan.rollout, stage.id);
+  assert.equal(plan.pair.fleet.id, fleet.id);
+  assert.deepEqual(plan.pair.handoff, { id: stage.id, createdAt: stage.createdAt, updatedAt: stage.updatedAt });
+  assert.ok(!Object.hasOwn(plan.pair, 'stage'));
+  assert.equal(plan.host.version, version);
+  assert.deepEqual(plan.host.versions, { backend: version, owner: '1.2.1', guardian: '1.2.1' });
+  assert.equal(plan.backendPublication.version, '1.2.2');
+  assert.equal(plan.backendPublication.commit, baseline.commit);
+  assert.equal(plan.publication.commit, candidate.commit);
+  assert.equal(plan.qualification.verifiedJob, job.id);
+  assert.equal(plan.backendQualification.sourceRun, 19);
+  assert.deepEqual(plan.pair.restore, { owner: owner.runtime, guardian: owner.runtime, backend: candidate.runtime });
+  assert.deepEqual(plan.pair.target, { owner: candidate.runtime, guardian: candidate.runtime, backend: candidate.runtime });
+  assert.deepEqual(plan.pair.stackReviews.runtimes.map(r => r.runtime), [owner.runtime, baseline.runtime, candidate.runtime]);
+  assert.equal(plan.pair.projects[0].definitionSha256, plan.pair.stackReviews.stacks[0].definitionSha256);
+  assert.equal((await review('--check', digest)).mode, 'rechecked');
+  await assert.rejects(invoke('system', ...args), /clean baseline for backend/);
+  await assert.rejects(invoke('system', ...args, '--after-backend', '--save'), /three runtime previews/);
+  status.roles.backend.commit = baseline.commit;
+  await assert.rejects(review('--check', digest), /clean baseline for backend/);
+});
+
+test('second handoff requires ordered successes, the original owner and fresh B and C observations', async t => {
+  const { review, fleet, stage, baseline, reports, inputs, project, history, fleetSamples, status, samples } = await completedChain(t);
+  const { digest } = await review('--save');
+  const check = () => review('--check', digest);
+  for (const [object, key, value, reason] of [
+    [fleet, 'state', 'planned', /successful Fleet/], [stage, 'state', 'uncertain', /successful Fleet/],
+    [stage, 'createdAt', fleet.createdAt, /idle stage/], [stage, 'reason', 'partial', /completed Fleet/],
+    [stage.targets[0], 'ownerPid', 77, /execution owner/], [fleet.targets[0], 'nodeId', randomUUID(), /execution owner/],
+    [stage.targets[0], 'previous', stage.targets[0].candidate, /runtime hashes/],
+    [stage.targets[0], 'backupOperations', ['busy'], /pending backup/],
+    [status, 'version', '1.2.2', /clean baseline/], [status.build, 'dirty', true, /Running backend/],
+  ]) {
+    const was = object[key];
+    object[key] = value;
+    await assert.rejects(check(), reason);
+    object[key] = was;
+  }
+  for (const [queue, value] of [[history, fleet], [fleetSamples, stage]]) {
+    queue.push(value, { ...value, updatedAt: value.updatedAt.replace('03:00Z', '04:00Z') });
+    await assert.rejects(check(), /inventory changed/);
+  }
+  samples.push(status, { ...status, pid: 55, roles: { ...status.roles, backend: { ...status.roles.backend, pid: 55 } } });
+  await assert.rejects(check(), /inventory changed/);
+  await write(inputs[1], { ...reports[1], checkedAt: stage.createdAt });
+  await assert.rejects(check(), /outdated/);
+  await write(inputs[1], reports[0]);
+  await assert.rejects(check(), /conflicting stack review/);
+  await write(inputs[1], reports[1]);
+  const conflict = structuredClone(reports[2]);
+  conflict.backupWindow.infrastructure.digest = '9'.repeat(64);
+  await write(inputs[2], conflict);
+  await assert.rejects(check(), /infrastructure intents/);
+  await write(inputs[2], reports[2]);
+  await write(project.file, { ...project.report, checkedAt: stage.createdAt });
+  await assert.rejects(check(), /Project observation/);
+  await write(project.file, project.report);
+  await write(path.join(baseline.dir, 'runtime/packages/0/package.json'),
+    { name: '@omnitron-dev/omnitron', version });
+  await assert.rejects(check(), /distinct intermediate/);
 });
 
 test('independent dispatch needs the successful restore job, exact input, output and intent, never a synthetic receipt', async t => {
@@ -305,7 +391,8 @@ async function stackInputs(status, baseline, runtimes) {
     } }], true);
     for (const target of runtimes) {
       reports.push({ ...review, checkedAt: '2026-01-02T00:00:00.000Z', privateValue: 'omit from plan',
-        backupWindow: { minutes: 15, target, infrastructure: { schemaScope: 'node', digest: target,
+        backupWindow: { minutes: 15, target, infrastructure: { schemaScope: 'node',
+          digest: runtimes.length === 3 && target === runtimes[1] ? runtimes[2] : target,
           database, containers: [redis] } } });
     }
   }

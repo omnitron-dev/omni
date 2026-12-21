@@ -6,12 +6,12 @@ export function command(program, options = {}) {
     .allowExcessArguments(false)
     .requiredOption('--node <node>', 'Registered recipient name or ID')
     .requiredOption('--scope <scope>', 'Requested systemd scope: system or user')
-    .requiredOption('--baseline <file>', 'NATIVE.json from the current Linux installation')
+    .requiredOption('--baseline <file>', 'NATIVE.json for the immediate predecessor of the candidate')
     .requiredOption('--runtime <directory>', 'Retained candidate from xec update qualify')
-    .requiredOption('--rollout <id>', 'Single-recipient stage from xec update plan')
-    .option('--after-backend', 'Review a completed Fleet handoff with the original system owner and guardian')
-    .option('--owner-baseline <file>', 'Retained owner and guardian NATIVE.json preceding the current backend')
-    .option('--backend-rollout <id>', 'Successful Fleet handoff to the current backend, before the new stage')
+    .requiredOption('--rollout <id>', 'Single-recipient Fleet stage or completed handoff to the candidate')
+    .option('--after-backend', 'Require the last Fleet handoff to have completed with the original owner and guardian')
+    .option('--owner-baseline <file>', 'Retained owner and guardian NATIVE.json preceding the backend baseline')
+    .option('--backend-rollout <id>', 'Successful Fleet handoff to the intermediate backend before the last rollout')
     .option('--handoff-intent <uuid>', 'Verify a separately dispatched stage from its exact GitHub attempt and job')
     .option('--stack-review <file>', 'Local JSON from a retained stack dry run, once per stack and runtime', (file, list) => [...list, file], [])
     .option('--project-review <file>', 'Installed project observation for a whole stack without release stamps', (file, list) => [...list, file], [])
@@ -22,7 +22,14 @@ export function command(program, options = {}) {
     .addOption(program.createOption('--dry-run', 'Inspect the scope and print JSON without saving (default)').conflicts(['save', 'check']))
     .addOption(program.createOption('--save', 'Save the exact local assessment under .release-artifacts/host-update').conflicts('check'))
     .option('--check <digest>', 'Repeat all reads and compare the saved assessment, without activation')
-    .addHelpText('after', '\nUse the receiver stack names from the dry run. A scope request does not prove native service ownership.\n')
+    .addHelpText('after', [
+      '',
+      'For A to B to C, give --owner-baseline A, --baseline B, --runtime C, --backend-rollout AB and --rollout BC.',
+      'Add --after-backend only once both Fleet operations have succeeded. Review A, B and C again for every stack.',
+      'The resulting schema 4 plan restores A/A/C. Returning the backend to B needs its own reviewed handoff.',
+      'Use the receiver stack names from the dry run. A scope request does not prove native service ownership.',
+      '',
+    ].join('\n'))
     .action(async (version, values) => {
       const report = await hostPlan(version, values, options);
       (options.progress ?? console.log)(JSON.stringify(report, null, 2));

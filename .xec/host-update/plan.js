@@ -76,8 +76,7 @@ function transition(baseline, candidate) {
   return { commit: candidate.commit, previous: baseline.commit, node, previousQualification, name: 'Native handoff' };
 }
 
-// Only a completed backend handoff is eligible for this inventory. Keep the
-// original A -> B CI binding even though the daemon now reports build B.
+// Preserve the original A -> B CI binding after further backend handoffs.
 function completedHandoff(status, stage, host, baseline, candidate) {
   const { ownerRuntime, ownerBuild, ownerVersion, supervision } = status.execution;
   if (ownerRuntime?.platform !== baseline.platform || ownerRuntime.arch !== baseline.arch ||
@@ -106,9 +105,10 @@ export async function hostPlan(version, values, options = {}) {
   const afterBackend = values.afterBackend === true;
   const { ownerBaseline: ownerFile, backendRollout, handoffIntent } = values;
   const chained = ownerFile !== undefined || backendRollout !== undefined;
-  if (chained && (afterBackend || scope !== 'system' || !uuid(backendRollout) || backendRollout === rollout ||
+  const completedChain = chained && afterBackend;
+  if (chained && (scope !== 'system' || !uuid(backendRollout) || backendRollout === rollout ||
       typeof ownerFile !== 'string' || path.basename(ownerFile) !== 'NATIVE.json'))
-    throw Error('Use --owner-baseline and a distinct --backend-rollout together for a staged system update');
+    throw Error('Use --owner-baseline and a distinct --backend-rollout together for a staged system update or completed handoff');
   if (handoffIntent !== undefined && (!chained || !uuid(handoffIntent)))
     throw Error('A handoff intent requires a staged mixed system update and an exact UUID');
   const reviews = values.stackReview ?? [];
@@ -145,9 +145,9 @@ export async function hostPlan(version, values, options = {}) {
     const fleet = chained && await call(['fleet', 'rollout', 'status', backendRollout]);
     const stage = await call(['fleet', 'rollout', 'status', rollout]);
     const status = await call(['remote', 'status', node]);
-    const host = chained
-      ? inventory(status, node, ownerBaseline.commit, { version: status?.version, commit: baseline.commit })
-      : inventory(status, node, baseline.commit, afterBackend ? { version, commit: candidate.commit } : undefined);
+    const serving = afterBackend ? { version, commit: candidate.commit }
+      : chained ? { version: status?.version, commit: baseline.commit } : undefined;
+    const host = inventory(status, node, chained ? ownerBaseline.commit : baseline.commit, serving);
     verifyStage(stage, rollout, host, baseline, candidate, afterBackend);
     if (afterBackend || chained) {
       if (chained) verifyStage(fleet, backendRollout, host, ownerBaseline, baseline, true);
@@ -157,11 +157,14 @@ export async function hostPlan(version, values, options = {}) {
         const { id, createdAt, updatedAt } = stage;
         if (stage.reason !== null || stage.targets[0].reason !== null ||
             !(Date.parse(createdAt) >= Date.parse(fleet.updatedAt) && Date.parse(updatedAt) >= Date.parse(createdAt)))
-          throw Error('Expected an idle stage following the completed backend rollout');
+          throw Error('Expected an idle stage or handoff following the completed backend rollout');
         observed.backendContext = observed.context;
         observed.context = transition(baseline, candidate);
-        observed.pair.stage = { id, createdAt, updatedAt };
         const c = candidate.runtime;
+        if (completedChain) {
+          observed.pair.handoff = { id, createdAt, updatedAt };
+          observed.pair.restore.backend = c;
+        } else observed.pair.stage = { id, createdAt, updatedAt };
         observed.pair.target = { owner: c, guardian: c, backend: c };
       }
       if (reviews.length) {
@@ -170,7 +173,7 @@ export async function hostPlan(version, values, options = {}) {
           signal?.throwIfAborted();
           reports.push(await evidence(path.resolve(root, file)));
         }
-        observed.pair.stackReviews = await compareStackReviews(host, observed.pair, reports);
+        observed.pair.stackReviews = await compareStackReviews(host, observed.pair, reports, baseline.runtime);
         if (projectReview.length) {
           const inputs = [];
           for (const [i, file] of projectReview.entries()) {
@@ -200,8 +203,20 @@ export async function hostPlan(version, values, options = {}) {
   if (candidate.commit !== publication.commit) throw Error('Staged runtime differs from the published release');
   let prior;
   if (chained) {
-    const backendPublication = await publishedPlatform(root, host.version, { managedRegistry: values.managedRegistry, run });
-    if (backendPublication.commit !== baseline.commit) throw Error('Running backend differs from the published baseline');
+    // After B -> C the receiver can no longer supply B's version. Read it
+    // from the retained B installation, never from C or the current checkout.
+    let backendVersion = host.version;
+    if (completedChain) {
+      const file = path.join(receiverDir, 'runtime/packages/0/package.json');
+      const pkg = await evidence(file);
+      if (await fs.realpath(file) !== file || pkg?.name !== '@omnitron-dev/omnitron' ||
+          typeof pkg.version !== 'string' || pkg.version === version)
+        throw Error('Expected a distinct intermediate platform package in the retained backend');
+      releaseTag(pkg.version);
+      backendVersion = pkg.version;
+    }
+    const backendPublication = await publishedPlatform(root, backendVersion, { managedRegistry: values.managedRegistry, run });
+    if (backendPublication.commit !== baseline.commit) throw Error('Backend receipt differs from the published baseline');
     const backendQualification = await verifyQualification(root, run,
       { ...observed.backendContext, publication: backendPublication, observeOnly: true, signal },
       ownerBaseline, baseline, receiverDir);
@@ -220,7 +235,7 @@ export async function hostPlan(version, values, options = {}) {
   }
   if (!isDeepStrictEqual(await observe(), observed))
     throw Error('Receiver roles, epoch or application inventory changed during qualification');
-  const plan = { schema: chained ? 3 : pair ? 2 : 1, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: scope,
+  const plan = { schema: completedChain ? 4 : chained ? 3 : pair ? 2 : 1, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: scope,
     rollout, publication, qualification, baseline, candidate, host, ...prior, ...(pair && { pair }) };
   const hash = planDigest(plan);
   if (check && (hash !== check || !isDeepStrictEqual(plan, saved))) throw Error('Host plan changed. Review a new dry run.');

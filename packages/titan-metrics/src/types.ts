@@ -196,7 +196,7 @@ export interface MetricsCleanupResult {
   batches: number;
   more: boolean;
   /** Maintenance yielded before completing the traversal. Expiry is still unconfirmed. */
-  deferred?: 'index-vacuum' | 'slow-write';
+  deferred?: 'index-vacuum' | 'vacuum-wal' | 'slow-write';
 }
 
 /** Pluggable storage backend contract */

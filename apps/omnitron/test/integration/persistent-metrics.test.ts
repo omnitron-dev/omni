@@ -375,8 +375,12 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     } finally { onExpiry = undefined; }
   });
 
-  it('defers a page during index vacuum and resumes from the last committed boundary', async () => {
-    // Execute the real catalog query. Control only its boolean observation to
+  it.each([
+    { phase: 'vacuuming indexes', waitType: null, waitEvent: null, deferred: 'index-vacuum' },
+    { phase: 'cleaning up indexes', waitType: null, waitEvent: null, deferred: 'index-vacuum' },
+    { phase: 'vacuuming heap', waitType: 'LWLock', waitEvent: 'WALInsert', deferred: 'vacuum-wal' },
+  ])('defers a page during $phase and resumes at the committed boundary', async ({ deferred, ...observation }) => {
+    // Execute the real catalog query. Control only its result to
     // reproduce a phase change between two transactions on a small test table.
     let busy = true;
     const probes = new WeakSet<object>();
@@ -388,8 +392,7 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
       },
       async transformResult({ result, queryId }) {
         if (!probes.has(queryId)) return result;
-        expect(result.rows).toEqual([{ busy: expect.any(Boolean) }]);
-        return { ...result, rows: [{ busy }] };
+        return { ...result, rows: busy ? [observation] : [] };
       },
     });
     const storage = new PostgresMetricsStorage(db);
@@ -398,10 +401,10 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     const pages: string[] = [];
     onExpiry = text => { pages.push(text); busy = true; };
     try {
-      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 0, batches: 0, more: true, deferred: 'index-vacuum' });
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 0, batches: 0, more: true, deferred });
       expect(pages).toHaveLength(0);
       busy = false;
-      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 1000, batches: 1, more: true, deferred: 'index-vacuum' });
+      expect(await storage.cleanup(86_400_000)).toEqual({ removed: 1000, batches: 1, more: true, deferred });
       expect(await count('metrics_samples')).toBe(1);
       busy = false;
       expect(await storage.cleanup(86_400_000)).toEqual({ removed: 1, batches: 1, more: false });

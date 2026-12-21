@@ -12,6 +12,7 @@ export function metricsStorageReading(status: MetricsStorageStatus | null | unde
   const retention = status.lastCleanup;
   if (retention?.more && retention.removed === 0) {
     if (retention.deferred === 'index-vacuum') issues.push('Retention deferred during PostgreSQL index maintenance');
+    else if (retention.deferred === 'vacuum-wal') issues.push('Retention deferred while PostgreSQL vacuum waits for WAL');
     else if (retention.deferred === 'slow-write') issues.push('Retention deferred for a slow PostgreSQL write');
     else issues.push('Expired samples remain after a pass without progress');
   }

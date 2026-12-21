@@ -415,16 +415,22 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
         // Keep physical tuple IDs local to one statement. Both edges include
         // ties. Only advance an edge once its DELETE has committed.
         const page = await this.withStatementTimeout(async db => {
-          // Check on each transaction, including the first page. An index
-          // vacuum can start between two committed pages of a long pass.
-          const maintenance = await sql<{ busy: boolean }>`
-            SELECT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_stat_progress_vacuum
-              WHERE datname = current_database() AND relid = pg_catalog.to_regclass('metrics_samples')
-                AND phase IN ('vacuuming indexes', 'cleaning up indexes')
-            ) AS busy
+          // Recheck each page in its own transaction. Heap cleanup can last
+          // hours. Yield only on a WAL wait by this table's vacuum worker.
+          const maintenance = await sql<{ phase: string; waitType: string | null; waitEvent: string | null }>`
+            SELECT v.phase, a.wait_event_type AS "waitType", a.wait_event AS "waitEvent"
+            FROM pg_catalog.pg_stat_progress_vacuum v
+            LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = v.pid AND a.datid = v.datid
+            WHERE v.datname = current_database() AND v.relid = pg_catalog.to_regclass('metrics_samples')
+              AND v.phase IN ('vacuuming indexes', 'cleaning up indexes', 'vacuuming heap')
           `.execute(db);
-          if (maintenance.rows[0]!.busy) return 'index-vacuum' as const;
+          for (const { phase, waitType, waitEvent } of maintenance.rows) {
+            if (phase === 'vacuuming indexes' || phase === 'cleaning up indexes') return 'index-vacuum' as const;
+            if (phase === 'vacuuming heap' && (
+              (waitType === 'IO' && (waitEvent === 'WalSync' || waitEvent === 'WalWrite')) ||
+              (waitType === 'LWLock' && (waitEvent === 'WALInsert' || waitEvent === 'WALWrite'))
+            )) return 'vacuum-wal' as const;
+          }
           if (this.slowWriter) return 'slow-write' as const;
           return sql<{ n: number; edge: string | null }>`
             WITH expired AS MATERIALIZED (

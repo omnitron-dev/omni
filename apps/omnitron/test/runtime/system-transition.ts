@@ -8,7 +8,7 @@ import type { Native } from './transition-evidence.js';
 const source = (name: string) => tsImport(name, import.meta.url);
 const { verifyRuntimeArtifact } = await source('../../src/shared/runtime-artifact.ts') as typeof import('../../src/shared/runtime-artifact.js');
 const { parsePairPlan } = await source('../../src/commands/systemd-pair-plan.ts') as typeof import('../../src/commands/systemd-pair-plan.js');
-const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary } =
+const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary, nativeEffects, assertNativeReturn } =
   await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
 const { setupTransitionSite } = await source('./transition-site.ts') as typeof import('./transition-site.js');
 const { registerTransitionProjects, installTransitionProjects, verifyTransitionProjects } =
@@ -158,6 +158,7 @@ try {
       await root('/usr/bin/install', '-m', '0600', input, file);
     }
     let residentReview: string | undefined;
+    const effects = async (review: string) => nativeEffects(await site.nativeReceipt(review), review, hostReview);
     const invoke = async (operation: string, phase: string, review?: string) => {
       mark(prefix + '-' + operation);
       const reply = await $.execute({
@@ -173,6 +174,9 @@ try {
           try {
             console.log(JSON.stringify({ stage: 'instance-receipt', ...receiptSummary(await site.receipt(), review) }));
           } catch { mark('instance-receipt-unavailable'); }
+          try {
+            console.log(JSON.stringify({ stage: 'native-receipt', effects: await effects(review) }));
+          } catch { mark('native-receipt-unavailable'); }
         }
         await reportGroupCounts().catch(() => mark('group-sample-unavailable'));
         throw Error(operation + ' failed on the isolated host: ' + (reply.stdout || reply.stderr).slice(-1024));
@@ -191,6 +195,7 @@ try {
       return data.review as string;
     };
     const review = await invoke('prepare', 'prepared');
+    assert.deepEqual(await effects(review), [], 'Preparation must not issue a native operation');
     assert(residentReview && !consumed.has(residentReview), 'A previous publication would be consumed twice');
     consumed.add(residentReview);
     assert.deepEqual(await observer.read(false), { host, revision }, 'Preparation must leave the live site intact');
@@ -201,6 +206,8 @@ try {
     await verifyTransitionProjects(site);
     if (fixed) await verifyTransitionRelease(site);
     await invoke('recover', 'rolled-back', review);
+    assertNativeReturn(await effects(review));
+    mark(prefix + '-verified-native-return');
     const restored = await observer.read(false);
     assert.equal(restored.revision, revision + (fixed ? 0 : 2));
     assertChangedSite(host, restored.host);

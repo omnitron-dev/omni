@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { it, expect, vi } from 'vitest';
-import { assertChangedSite, assertHotHandoff, readCertifiedInventory, receiptSummary } from './transition-evidence.js';
+import { assertChangedSite, assertHotHandoff, assertNativeReturn, nativeEffects, readCertifiedInventory,
+  receiptSummary } from './transition-evidence.js';
 
 const commit = 'c'.repeat(40);
 function pendingSite() {
@@ -74,6 +75,41 @@ it('identifies known pre-stop observations without echoing unknown reasons', () 
   expect(summarize('The system pair or its inventory changed').original).toBe('identity-changed');
   expect(summarize('Execution mutations have not settled private')).toEqual({ phase: 'aborted',
     entered: ['draining', 'aborted'], original: 'other', recovery: null, restoreAttempted: false, retirementRecorded: false });
+});
+
+it('distinguishes an empty native journal from an unconfirmed intent without exposing private fields', () => {
+  const review = 'a'.repeat(64), hostReview = 'b'.repeat(64);
+  const raw = (...effects: unknown[]) => JSON.stringify({ protocol: 1, review, hostReview, effects, site: 'private' });
+  const intent = { direction: 'previous', action: 'stop', role: 'backend', note: 'private' };
+  const pending = { intent, completed: false };
+  expect(nativeEffects(raw(), review, hostReview)).toEqual([]);
+  const effects = nativeEffects(raw(pending), review, hostReview);
+  expect(effects).toEqual([{ step: 'previous/stop/backend', completed: false }]);
+  expect(() => assertNativeReturn(effects)).toThrow('Unconfirmed');
+  expect(() => nativeEffects(raw(), hostReview, hostReview)).toThrow('Missing current');
+  expect(() => nativeEffects(raw(), review, review)).toThrow('Missing current');
+  expect(() => nativeEffects(raw(pending, pending), review, hostReview)).toThrow('Repeated');
+  for (const entry of [null, { intent, completed: 'true' }, ...['action', 'role', 'direction'].map(key =>
+    ({ ...pending, intent: { ...intent, [key]: 'private' } }))]) {
+    expect(() => nativeEffects(raw(entry), review, hostReview)).toThrow('Invalid native intent');
+  }
+  expect(() => nativeEffects(raw().padEnd(1048577), review, hostReview)).toThrow('Oversized');
+});
+
+it('requires confirmed stops and starts in both directions even when the selection revision stays fixed', () => {
+  const review = 'a'.repeat(64), hostReview = 'b'.repeat(64);
+  const leg = (from: string, to: string) => [
+    [from, 'stop', 'backend'], [from, 'stop', 'owner'], [to, 'replace', 'owner'], [to, 'reload', 'owner'],
+    [to, 'start', 'owner'], [to, 'start', 'backend'],
+  ].map(([direction, action, role]) => ({ intent: { direction, action, role }, completed: true }));
+  const raw = JSON.stringify({ review, hostReview, protocol: 1,
+    effects: [...leg('previous', 'target'), ...leg('target', 'previous')] });
+  const effects = nativeEffects(raw, review, hostReview);
+  assertNativeReturn(effects);
+  expect(() => assertNativeReturn(effects.slice(0, -1))).toThrow();
+  expect(() => assertNativeReturn([...effects].reverse())).toThrow();
+  effects[2]!.completed = false;
+  expect(() => assertNativeReturn(effects)).toThrow('Unconfirmed');
 });
 
 function sample(offset: number) {

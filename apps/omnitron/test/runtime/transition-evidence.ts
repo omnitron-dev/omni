@@ -47,6 +47,37 @@ export function receiptSummary(raw: string, digest: string) {
     restoreAttempted: record.restoreAttempted === true, retirementRecorded: !!record.rollbackOwner };
 }
 
+/** The administrator records intent before the last admission check. An
+ * incomplete entry does not establish whether the command was sent. */
+export function nativeEffects(raw: string, review: string, hostReview: string) {
+  if (Buffer.byteLength(raw) > 1024 * 1024) throw Error('Oversized native receipt');
+  const record = JSON.parse(raw);
+  if (![review, hostReview].every(id => /^[a-f0-9]{64}$/.test(id)) || record?.protocol !== 1 ||
+      record.review !== review || record.hostReview !== hostReview || !Array.isArray(record.effects) ||
+      record.effects.length > 20) throw Error('Missing current native receipt');
+  const seen = new Set<string>();
+  const effects: { step: string; completed: boolean }[] = [];
+  for (const effect of record.effects) {
+    const { action, direction, role } = effect?.intent ?? {};
+    if (!['stop', 'replace', 'reload', 'start', 'retire-empty'].includes(action) ||
+        !['owner', 'backend'].includes(role) || !['previous', 'target'].includes(direction) ||
+        typeof effect.completed !== 'boolean') throw Error('Invalid native intent');
+    const step = [direction, action, role].join('/');
+    if (seen.has(step)) throw Error('Repeated native intent');
+    seen.add(step);
+    effects.push({ step, completed: effect.completed });
+  }
+  return effects;
+}
+
+export function assertNativeReturn(effects: ReturnType<typeof nativeEffects>) {
+  assert(effects.every(item => item.completed), 'Unconfirmed native operation');
+  assert.deepEqual(effects.map(item => item.step).filter(step => !/\/(replace|reload)\//.test(step)), [
+    'previous/stop/backend', 'previous/stop/owner', 'target/start/owner', 'target/start/backend',
+    'target/stop/backend', 'target/stop/owner', 'previous/start/owner', 'previous/start/backend',
+  ]);
+}
+
 export interface Native {
   runtime: string;
   commit: string;

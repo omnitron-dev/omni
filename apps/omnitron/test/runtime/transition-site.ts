@@ -283,7 +283,11 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
       assert.equal(current.selection.revision, before.selection.revision + 1);
     };
     const receipt = () => user('/usr/bin/head', '-c', '4194304', runtime + '/local-updates/current.json');
-    return { account, instance, state: instance, run, close, switchBackend, registration, receipt };
+    const nativeReceipt = (review: string) => {
+      if (!/^[a-f0-9]{64}$/.test(review)) throw Error('Invalid native transition review');
+      return root('/usr/bin/head', '-c', '1048577', '/var/lib/omnitron-system-pair/' + review + '.json');
+    };
+    return { account, instance, state: instance, run, close, switchBackend, registration, receipt, nativeReceipt };
   } catch (error) {
     try { await close(); } catch (cleanup) { throw new AggregateError([error, cleanup], 'CI setup and cleanup failed'); }
     throw error;

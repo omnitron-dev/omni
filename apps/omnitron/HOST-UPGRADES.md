@@ -351,6 +351,24 @@ Use `snapshot.commit` and `snapshot.tree` to review the separate return
 issuer. The source pin does not run a build, publish a release, or authorize
 a deployment. The next step requires a matching SDK on the isolated issuer.
 
+Save the exact JSON output of the snapshot command as `SNAPSHOT.json`.
+To prepare a detached source checkout and the issuer input, use the enrolled
+candidate policy for the repository, candidate SDK and mounted directories.
+
+```sh
+pnpm exec xec recovery-export POLICY.json SNAPSHOT.json --dry-run
+pnpm exec xec recovery-export POLICY.json SNAPSHOT.json --review RECEIPT_SHA256
+```
+
+Compare the preview's base, return commit, tree, SDK and paths against the
+reviewed inputs. The `review` field is the SHA-256 of the entire snapshot
+receipt, including its final newline. The export imports the delta into a
+fresh repository containing only the candidate as its base and recomputes
+the SDK changes before staging. A repeat checks the existing checkout and
+bundle without replacing either. The issuer must import the recorded return
+ref with the candidate as its only prerequisite. Keep the candidate branch
+selected. A staged result has `issued: false` and cannot authorize activation.
+
 Prepare the compatible return build using its own request with role `return`.
 Generate the single-step manual qualification definition in a private directory.
 

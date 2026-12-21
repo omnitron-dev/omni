@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { adoptSdk, resolveSdkLock, selectPackages } from '../../.xec/release/adopt-sdk.js';
+import { exportRecovery } from '../../.xec/release/recovery-export.js';
 import { projectRegistry } from '../../.xec/release-registry.js';
 
 test('use the controller reader only for the isolated lock resolver and close the session on failure', async () => {
@@ -71,6 +72,51 @@ async function pack(dir, version, sourceRevision) {
   await fs.writeFile(path.join(dir, filename), data);
   await fs.writeFile(path.join(dir, 'framework-manifest.json'), json([row]));
   return row;
+}
+
+async function checkExport(root, project, branch, snapshot, git) {
+  const input = path.join(root, 'input'), store = path.join(root, 'store');
+  await fs.mkdir(input);
+  await fs.mkdir(store);
+  await fs.writeFile(path.join(root, 'STORE.json'), '{}');
+  const issuer = { kind: 'lima', backing: root, exchange: root, markerSha256: sha('{}') };
+  const builder = { store, input, issuer, base: 'a'.repeat(40), sdk: snapshot.recovery.previousSdk };
+  const policy = { directory: root, builder, profile: { repository: project, publication: { branch: branch.slice(11) } } };
+  const bytes = Buffer.from(json(snapshot)), review = sha(bytes);
+  const preview = await exportRecovery(policy, bytes, { dryRun: true });
+  assert.equal(preview.review, review);
+  assert.equal(preview.state, 'reviewed');
+  await assert.rejects(exportRecovery(policy, bytes, { dryRun: true, review }), /Choose/);
+  await assert.rejects(exportRecovery(policy, bytes, { review: snapshot.recovery.snapshotDigest }), /Choose/);
+  await assert.rejects(exportRecovery(policy, bytes, { review }, AbortSignal.abort()), /aborted/);
+  await assert.rejects(exportRecovery({ ...policy, builder: { ...builder, sdk: revision } }, bytes, { review }), /Candidate SDK/);
+  const altered = json({ ...snapshot, snapshot: { ...snapshot.snapshot, tree: 'f'.repeat(40) } });
+  await assert.rejects(exportRecovery(policy, altered, { review: sha(altered) }), /lineage/);
+  const reordered = json({ ...snapshot, files: snapshot.files.toReversed() });
+  await assert.rejects(exportRecovery(policy, reordered, { review: sha(reordered) }), /projection/);
+  assert.deepEqual(await fs.readdir(input), []);
+  assert.deepEqual(await fs.readdir(store), []);
+  const staged = await exportRecovery(policy, bytes, { review });
+  assert.equal(staged.role, 'return');
+  assert.equal(staged.issued, false);
+  assert.equal(staged.state, 'staged');
+  assert.equal(staged.sdk, revision);
+  assert.equal(staged.bundleSha256, sha(await fs.readFile(staged.bundle)));
+  assert.equal(await git('bundle', 'list-heads', staged.bundle), staged.commit + ' ' + staged.ref);
+  assert.equal(await git('-C', staged.sourceRoot, 'rev-parse', 'HEAD^'), snapshot.base);
+  assert.equal(await git('-C', staged.sourceRoot, 'branch', '--show-current'), '');
+  assert.deepEqual(await exportRecovery(policy, bytes, { review }), staged);
+  await git('-C', staged.sourceRoot, 'update-index', '--assume-unchanged', '.pnpmfile.mjs');
+  await fs.appendFile(path.join(staged.sourceRoot, '.pnpmfile.mjs'), ' ');
+  assert.equal(await git('-C', staged.sourceRoot, 'status', '--porcelain'), '');
+  await assert.rejects(exportRecovery(policy, bytes, { review }), /checkout changed/);
+  await fs.chmod(staged.bundle, 0o600);
+  await assert.rejects(exportRecovery(policy, bytes, { review }), /immutable issuer input/);
+  const full = path.join(root, 'full.bundle');
+  await git('bundle', 'create', full, staged.ref);
+  await fs.copyFile(full, staged.bundle);
+  await fs.chmod(staged.bundle, 0o444);
+  await assert.rejects(exportRecovery(policy, bytes, { review }), /candidate prerequisite/);
 }
 
 for (const withHook of [false, true]) test('resolve verified archives ' +
@@ -151,6 +197,7 @@ for (const withHook of [false, true]) test('resolve verified archives ' +
     assert.equal(await git('rev-parse', ref + ':vendor/' + next.filename), await git('hash-object', '--no-filters', archive));
     assert.equal(await git('rev-parse', ref + ':.pnpmfile.mjs'), await git('rev-parse', 'HEAD:.pnpmfile.mjs'));
     assert.deepEqual(await adoptSdk(capture), snapshot);
+    await checkExport(root, project, branch, snapshot, git);
     assert.ok(original.equals(await fs.readFile(indexPath)));
     assert.equal(await git('rev-parse', 'HEAD'), recoveryFrom);
     assert.equal(await git('symbolic-ref', 'HEAD'), branch);

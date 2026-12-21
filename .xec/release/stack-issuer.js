@@ -126,7 +126,7 @@ export async function validateIssuer(profile, builder) {
 
 const physicalReserve = 4 * 1024 ** 3;
 
-async function checkReleaseCapacity({ input, store, issuer, base }, commit, required = physicalReserve) {
+export async function checkReleaseCapacity({ input, store, issuer, base }, commit, required = physicalReserve) {
   if (!sha(commit) || !sha(base) || commit === base || issuer.kind !== 'lima' ||
       !store.startsWith(issuer.exchange + '/') || await realpath(store) !== store || await realpath(input) !== input ||
       await hash(join(issuer.exchange, 'STORE.json')) !== issuer.markerSha256)

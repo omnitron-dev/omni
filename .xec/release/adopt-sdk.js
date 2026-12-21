@@ -143,7 +143,7 @@ function verifyLockArchives(bytes, entries) {
 
 // status can omit files marked assume-unchanged. Bind each input to its Git
 // object before using those bytes for resolution or running a distribution hook.
-async function reviewedReader(root, git, base, paths) {
+export async function reviewedReader(root, git, base, paths) {
   const listing = await git('--literal-pathspecs', 'ls-tree', '-rz', '--full-tree', base, '--', ...paths);
   const blobs = new Map();
   for (const line of listing.split('\0')) {
@@ -160,7 +160,7 @@ async function reviewedReader(root, git, base, paths) {
 }
 
 // The issuer still verifies both complete Git trees after building.
-async function recoveryInputs(current, selected, revision, files) {
+export async function recoveryInputs(current, selected, revision, files) {
   const { equivalentRecoveryMetadata } = await import('../../apps/omnitron/src/shared/recovery-consumer-inputs.ts');
   const previous = current[0].sourceRevision;
   assert.match(previous, /^[a-f0-9]{40}$/);

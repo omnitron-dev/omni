@@ -180,7 +180,7 @@ try {
       const { exerciseDelivery } = await source('./transition-delivery.ts') as typeof import('./transition-delivery.js');
       const operatorReview = '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436';
       ({ planFile: file, node, cli } = await exerciseDelivery({ base, tmp, receiver: builds.operator,
-        receiverDigest: operatorHash, site, plan, hostReview, operatorReview, confirmReceiver }));
+        receiverDigest: operatorHash, site, plan, hostReview, operatorReview, confirmReceiver, descriptor, binary, archive }));
       assert.deepEqual(await observer.read(false), { host, revision }, 'Passive receipt changed the live inventory');
       delivery = operatorReview;
       mark('verified-passive-delivery');

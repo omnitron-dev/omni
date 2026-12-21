@@ -47,7 +47,11 @@ export function throughDataChannel(command: string): string {
 /** SSH exec requests have a smaller packet budget than channel data. Size the
  * fully quoted command, including the lease guard. A truncated stdin frame
  * must finish verification before the remote shell can execute any of it. */
-export function dataChannelRequest(command: string): { command: string; stdin?: Buffer } {
+export function dataChannelRequest(command: string, keepLines = false): { command: string; stdin?: Buffer } {
+  // Fleet's independent Xec verifier emits exactly one LF-terminated JSON
+  // record. Preserve line endings and the exit status of the leased command.
+  if (keepLines) return sshCommandFrame(command, value =>
+    `out=$(sh -c ${shellEscape(value)}; rc=$?; printf .; exit "$rc"); code=$?; printf '%s' "\${out%.}" | od -An -v -tx1 | tr -d ' \\n'; exit $code`);
   return sshCommandFrame(command, throughDataChannel);
 }
 

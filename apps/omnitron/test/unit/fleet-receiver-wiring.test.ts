@@ -1,0 +1,155 @@
+import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
+import { afterEach, expect, it, vi } from 'vitest';
+import { fleetReceiver, importFleetReceiver, importFleetReceiverCatalog } from '../../src/commands/fleet-receiver.js';
+import { runWithAuth } from '../../src/services/auth-context.js';
+import type { deliverReceiver } from '../../src/services/fleet-receiver.js';
+import { NodeManagerRpcService } from '../../src/services/node-manager.rpc-service.js';
+import type { FleetReceiverRequest } from '../../src/shared/dto/nodes.js';
+
+const output = vi.hoisted(() => ({ emitJson: vi.fn(() => true), emitInfo: vi.fn(), emitError: vi.fn() }));
+const local = vi.hoisted(() => ({ importReceiver: vi.fn(), loadReceiver: vi.fn(), receiverCatalogReview: vi.fn() }));
+const receiver = vi.hoisted(() => ({ deliverReceiver: vi.fn(), checkReceiverReply: vi.fn() }));
+const client = vi.hoisted(() => ({ service: vi.fn(), disconnect: vi.fn(), deliverSystemReceiver: vi.fn() }));
+const connect = vi.hoisted(() => vi.fn(() => client));
+const catalog = vi.hoisted(() => vi.fn());
+vi.mock('../../src/services/receiver-catalog.js', () => ({ importReceiverCatalog: catalog }));
+vi.mock('../../src/commands/output.js', () => output);
+vi.mock('../../src/commands/daemon-required.js', () => ({ requireDaemon: async () => true }));
+vi.mock('../../src/daemon/daemon-client.js', () => ({ LONG_REQUEST_TIMEOUT: 60000, createDaemonClient: connect }));
+vi.mock('../../src/services/fleet-receiver-inputs.js', async original => ({
+  ...await original<typeof import('../../src/services/fleet-receiver-inputs.js')>(), ...local,
+}));
+vi.mock('../../src/services/fleet-receiver.js', () => receiver);
+
+const exitCode = process.exitCode;
+afterEach(() => { process.exitCode = exitCode; vi.resetAllMocks(); });
+
+const inboxId = randomUUID(), nodeId = randomUUID(), manifest = 'a'.repeat(64), review = 'b'.repeat(64);
+const imported = { inboxId, manifest, receiverArtifact: 'c'.repeat(64), activationAuthorized: false };
+const install = { operation: 'install', inboxId, manifest, review } as const;
+const receipt = { inboxId, review, receiverArtifact: imported.receiverArtifact,
+  phase: 'installed', activationAuthorized: false, selected: false } as const;
+const paths = { inventoryDirectory: '/inventory', qualification: '/qualification.json', operatorDirectory: '/operator' };
+
+it('admits the original archive locally without an RPC call', async () => {
+  const result = { catalogEntry: '/catalog/build.json', catalogReview: manifest, entry: { archive: review } };
+  catalog.mockResolvedValueOnce(result);
+  local.receiverCatalogReview.mockReturnValueOnce({ catalogReview: manifest });
+  await importFleetReceiverCatalog('/qualified', review, '/proof', manifest);
+  expect(local.receiverCatalogReview).toHaveBeenCalledExactlyOnceWith('/qualified', review, '/proof', manifest);
+  expect(catalog).toHaveBeenCalledExactlyOnceWith('/qualified', review, manifest);
+  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(result);
+  expect(connect).not.toHaveBeenCalled();
+});
+
+it('imports the three private sources locally without creating a daemon client', async () => {
+  local.importReceiver.mockResolvedValue(imported);
+  await importFleetReceiver('/binding.json', paths);
+  expect(local.importReceiver).toHaveBeenCalledExactlyOnceWith('/binding.json', paths);
+  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(imported);
+  expect(connect).not.toHaveBeenCalled();
+});
+
+it('refuses invalid requests and an invalid local import before connecting', async () => {
+  await fleetReceiver('review', inboxId, { manifest, review });
+  await fleetReceiver('install', inboxId, { manifest });
+  await fleetReceiver('inspect', inboxId, { manifest });
+  await fleetReceiver('activate', inboxId, { manifest, review });
+  await fleetReceiver('review', inboxId, { manifest, ...paths });
+  expect(local.loadReceiver).not.toHaveBeenCalled();
+  local.loadReceiver.mockRejectedValueOnce(Error('changed import'));
+  await fleetReceiver('review', inboxId, { manifest });
+  expect(output.emitError).toHaveBeenLastCalledWith('changed import');
+  expect(connect).not.toHaveBeenCalled();
+  expect(process.exitCode).toBe(1);
+});
+
+function fixture(audited = true) {
+  const principal = { userId: 'admin-one', roles: ['admin'], metadata: { sessionId: 'first' } };
+  const validateSession = vi.fn().mockResolvedValue({ id: principal.userId, role: 'admin' });
+  const record = vi.fn().mockResolvedValue(undefined);
+  const manager = { meshIdentity: vi.fn(() => 'original'), nodeToDeployTarget: vi.fn().mockResolvedValue({
+    registrationId: nodeId, username: 'root', host: 'machine.invalid', expectedHostFingerprint: 'SHA256:' + 'a'.repeat(43),
+  }) };
+  const rpc = new NodeManagerRpcService(manager as never, audited ? { record } as never : undefined, undefined, { validateSession });
+  rpc.setRemoteDeployer({} as never);
+  const invoke = (q: FleetReceiverRequest = install) => runWithAuth(principal as never, () => rpc.deliverSystemReceiver(q));
+  receiver.deliverReceiver.mockImplementation(async (q: FleetReceiverRequest, authority: Parameters<typeof deliverReceiver>[1]) => {
+    await authority.confirm(nodeId);
+    await authority.resolve(nodeId);
+    await authority.audit(q, 'requested');
+    await authority.confirm(nodeId);
+    await authority.audit(q, receipt.phase);
+    return receipt;
+  });
+  return { principal, validateSession, record, manager, invoke };
+}
+
+it('sends only the validated selector to the audited RPC and checks its reply against the local input', async () => {
+  const { invoke, record, manager, validateSession } = fixture();
+  const input = { q: install, ...paths };
+  local.loadReceiver.mockResolvedValue(input);
+  client.service.mockResolvedValue(client);
+  client.deliverSystemReceiver.mockImplementation(invoke);
+  receiver.checkReceiverReply.mockReturnValue(receipt);
+  await fleetReceiver('install', inboxId, { manifest, review });
+  expect(client.service).toHaveBeenCalledExactlyOnceWith('OmnitronNodes');
+  expect(client.deliverSystemReceiver).toHaveBeenCalledExactlyOnceWith(install);
+  expect(manager.nodeToDeployTarget).toHaveBeenCalledWith(nodeId, { registrationOnly: true });
+  expect(validateSession.mock.calls.length).toBeGreaterThan(2);
+  for (const phase of ['requested', 'installed']) {
+    expect(record).toHaveBeenCalledWith({ action: 'node.system-receiver.install', resourceType: 'system-receiver',
+      resourceId: inboxId, outcome: 'ok', details: { manifest, review, phase } }, true);
+  }
+  expect(receiver.checkReceiverReply).toHaveBeenCalledExactlyOnceWith(input, receipt);
+  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(receipt);
+  expect(client.disconnect).toHaveBeenCalledOnce();
+});
+
+it('requires admin authorization, an audit service and a strict RPC selector before delivery', async () => {
+  expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, 'deliverSystemReceiver')?.roles)
+    .toEqual(['admin']);
+  await expect(fixture(false).invoke()).rejects.toThrow('audited administrator');
+  const { principal, invoke } = fixture();
+  principal.roles = ['operator'];
+  await expect(invoke()).rejects.toThrow('admin');
+  principal.roles = ['admin'];
+  for (const extra of [{ ...paths }, { nodeId }, { host: 'other.invalid' }, { selected: true }, { operation: 'activate' },
+    { inboxId: '../bad' }, { manifest: 'bad' }, { review: undefined }]) {
+    await expect(invoke({ ...install, ...extra } as FleetReceiverRequest)).rejects.toThrow();
+  }
+  expect(receiver.deliverReceiver).not.toHaveBeenCalled();
+});
+
+it('fails closed when durable audit is unavailable or the administrator, session or registration changes', async () => {
+  const { principal, invoke, validateSession, record, manager } = fixture();
+  record.mockRejectedValueOnce(Error('audit unavailable'));
+  await expect(invoke()).rejects.toThrow('audit unavailable');
+  record.mockImplementationOnce(() => { principal.metadata.sessionId = 'second'; });
+  await expect(invoke()).rejects.toThrow('Administrator changed');
+  record.mockImplementationOnce(() => { manager.meshIdentity.mockReturnValue('replacement'); });
+  await expect(invoke()).rejects.toThrow('Registration changed');
+  record.mockImplementationOnce(() => {
+    principal.userId = 'admin-two';
+    validateSession.mockResolvedValue({ id: principal.userId, role: 'admin' });
+  });
+  await expect(invoke()).rejects.toThrow('Administrator changed');
+});
+
+it.each(['lost', 'invalid'])('directs the operator to inspect a %s install receipt without a second attempt', async failure => {
+  local.loadReceiver.mockResolvedValue({ q: install });
+  client.service.mockResolvedValue(client);
+  if (failure === 'lost') client.deliverSystemReceiver.mockRejectedValueOnce(Error('reply lost'));
+  else {
+    client.deliverSystemReceiver.mockResolvedValueOnce({ ...receipt, selected: true });
+    receiver.checkReceiverReply.mockImplementationOnce(() => { throw Error('mismatched reply'); });
+  }
+  await fleetReceiver('install', inboxId, { manifest, review });
+  expect(client.deliverSystemReceiver).toHaveBeenCalledExactlyOnceWith(install);
+  expect(output.emitJson).not.toHaveBeenCalled();
+  expect(output.emitError).toHaveBeenCalledWith(expect.stringContaining('inspect'));
+  expect(process.exitCode).toBe(1);
+  expect(client.disconnect).toHaveBeenCalledOnce();
+});

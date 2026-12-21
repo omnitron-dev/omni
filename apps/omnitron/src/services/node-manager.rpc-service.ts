@@ -34,7 +34,7 @@ import type {
 import { daemonPrincipal } from './daemon-principal.js';
 import { isSshHostFingerprint } from './node-host-key.js';
 import type { KernelRolloutService } from './kernel-rollout.service.js';
-import type { KernelRollout } from '../shared/dto/nodes.js';
+import type { FleetDeliveryRequest, FleetReceiverRequest, FleetReceiverReceipt, KernelRollout } from '../shared/dto/nodes.js';
 import type { FleetStaticAssetRequest, FleetStaticAssetReceipt } from '../shared/dto/static-assets.js';
 import type { AuthService } from './auth.service.js';
 import type { NodeCheckConfig } from './remote-ops.service.js';
@@ -548,18 +548,14 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return listKernelBuilds();
   }
 
-  @Public({ auth: { roles: ADMIN_ROLES } })
-  async deliverSystemInputs(data: import('./fleet-delivery-inputs.js').DeliveryRequest) {
+  private async systemDeliveryAuthority(resourceType: 'system-delivery' | 'system-receiver') {
     const principal = await this.revalidateKernelPrincipal();
-    const audit = this.audit;
-    if (!audit || !principal.context.userId) throw Error('System delivery requires an audited administrator');
-    const { deliveryRequest } = await import('./fleet-delivery-inputs.js');
-    const request = deliveryRequest.parse(data);
-    const { deliverToRegisteredHost } = await import('./fleet-delivery.js');
+    const audit = this.audit, actor = principal.context.userId;
+    if (!audit || !actor) throw Error('System delivery requires an audited administrator');
     let pin: ReturnType<NodeManagerService['meshIdentity']> | undefined;
     const confirm = async (nodeId: string) => {
       const active = await this.revalidateKernelPrincipal();
-      if (active.context.userId !== principal.context.userId || active.sessionId !== principal.sessionId)
+      if (active.context.userId !== actor || active.sessionId !== principal.sessionId)
         throw Error('Administrator changed during system delivery');
       const before = this.nodeManager.meshIdentity(nodeId);
       pin ??= before;
@@ -568,14 +564,32 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
         throw Error('Registration changed during system delivery');
       return bound;
     };
-    return deliverToRegisteredHost(request, {
+    return {
       confirm,
-      resolve: id => this.nodeManager.nodeToDeployTarget(id),
-      audit: (q, phase) => audit.record({ action: 'node.system-delivery.' + q.operation,
-        resourceType: 'system-delivery', resourceId: q.inboxId,
+      resolve: (id: string) => this.nodeManager.nodeToDeployTarget(id),
+      audit: (q: FleetDeliveryRequest | FleetReceiverRequest, phase: string) => audit.record({
+        action: 'node.' + resourceType + '.' + q.operation, resourceType, resourceId: q.inboxId,
         outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
         details: { manifest: q.manifest, review: q.review, phase } }, true),
-    }, this.deployer());
+    };
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async deliverSystemInputs(data: FleetDeliveryRequest) {
+    const authority = await this.systemDeliveryAuthority('system-delivery');
+    const { deliveryRequest } = await import('./fleet-delivery-inputs.js');
+    const request = deliveryRequest.parse(data);
+    const { deliverToRegisteredHost } = await import('./fleet-delivery.js');
+    return deliverToRegisteredHost(request, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async deliverSystemReceiver(data: FleetReceiverRequest): Promise<FleetReceiverReceipt> {
+    const authority = await this.systemDeliveryAuthority('system-receiver');
+    const { receiverRequest } = await import('./fleet-receiver-inputs.js');
+    const request = receiverRequest.parse(data);
+    const { deliverReceiver } = await import('./fleet-receiver.js');
+    return deliverReceiver(request, authority, this.deployer());
   }
 
   /** Read only the controller's approved administrative registration. No remote inspection or staging. */

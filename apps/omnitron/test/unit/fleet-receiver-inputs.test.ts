@@ -1,0 +1,228 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, expect, it } from 'vitest';
+import { sha } from '../../src/services/fleet-delivery-inputs.js';
+import { importReceiver, loadReceiver, receiverRequest } from '../../src/services/fleet-receiver-inputs.js';
+import { importKernelBuild, resolveKernelBuild } from '../../src/services/kernel-catalog.js';
+import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
+
+const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
+const pretty = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+const pins = (file: string) => JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../../../../.xec/host-update', file), 'utf8'));
+const release = pins('linux-fs.json');
+const builds = pins('system-transition-builds.json');
+const verifier = { name: '@xec-sh/linux-fs', version: release.version, source: release.source, integrity: release.integrity,
+  runId: release.runId, attempt: release.attempt, platform: 'linux', arch: 'x64', sha256: release.sha256['verify-tree-x64'] };
+const temporary: string[] = [];
+afterEach(() => { for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true }); });
+
+async function fixture() {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'receiver-inputs-'));
+  temporary.push(home);
+  const write = (file: string, bytes: Buffer, mode = 0o600) => fs.writeFileSync(file, bytes, { mode });
+  const inventoryDirectory = path.join(home, 'inventory'), operatorDirectory = path.join(home, 'operator');
+  const source = path.join(home, 'runtime'), dist = path.join(source, 'packages/0/dist');
+  for (const dir of [inventoryDirectory, operatorDirectory, dist]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const commit = sha('supervisor').slice(0, 40);
+  write(path.join(dist, 'BUILD.json'), pretty({ commit, dirty: false, builtAt: '2026-01-01' }));
+  write(path.join(source, 'node'), Buffer.from('inert'), 0o700);
+  const runtime = pretty({ protocol: 1, sha256: await runtimeArtifactDigest(source), platform: 'linux', arch: 'x64',
+    nodeVersion: builds[2].node, packages: 1 });
+  write(path.join(source, 'RUNTIME.json'), runtime);
+  const entry = await importKernelBuild(source, home);
+  const { archive } = await resolveKernelBuild(commit, entry, home);
+  const catalog = path.join(path.dirname(archive), 'build.json');
+  const operatorArchive = path.join(operatorDirectory, 'runtime.tgz');
+  fs.copyFileSync(archive, operatorArchive);
+  const descriptor = { schema: 1, kind: 'receiver-inventory', activationAuthorized: false,
+    readerArtifact: sha('separate local reader'), catalogReview: sha(fs.readFileSync(catalog)), entry, verifier: { ...verifier },
+    manifestSha256: sha(runtime), tree: { schema: 1, sha256: sha('tree'), entries: 7, bytes: 512 } };
+  const ci = { ...structuredClone(descriptor), readerArtifact: builds[2].runtime };
+  const trip = (name: string, count = 3, revisions = [5, 5, 5]) => ({
+    hostReview: sha(name + '-host'), review: sha(name), stacks: count, applications: count, revisions,
+  });
+  const mixed = trip('mixed', 2, [2, 3, 4]), retained = trip('retained');
+  const evidence = { mode: 'passive-install', confirmations: ['source', 'source', 'installed'], selected: false,
+    operatorReview: '30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436',
+    repeat: trip('repeat'), delivered: trip('delivered') };
+  const inboxId = randomUUID(), nodeId = randomUUID();
+  const binding = path.join(home, 'binding.json'), qualification = path.join(home, 'receiver-proof.json');
+  const binary = path.join(inventoryDirectory, 'verify-tree');
+  write(binary, Buffer.from('unqualified helper'));
+  const native = { schema: 1, commit, previous: builds[2].commit, runId: 111, attempt: 2, node: entry.nodeVersion,
+    runtime: entry.artifact, platform: entry.platform, arch: entry.arch, archive: entry.archive, bytes: entry.bytes };
+  const issue = (change: { proof?: object; qualification?: object; binding?: object } = {}) => {
+    const review = sha(compact(ci));
+    const result = { schema: 2, operator: entry.artifact, owner: builds[0].runtime, backend: builds[1].runtime,
+      target: builds[2].runtime, applied: true, restored: true, mixed, retained, finalRevision: 6,
+      delivery: evidence.operatorReview, receiverReview: review, additional: [evidence.repeat, evidence.delivered],
+      confirmations: evidence.confirmations };
+    const proof = pretty({ schema: 2, intent: randomUUID(), workflow: commit, run: '222', attempt: '1',
+      mixed, retained, finalRevision: 6, operator: commit, operatorDigest: entry.artifact, builds, applied: true, restored: true,
+      resultSha256: sha(compact(result)), ...change.proof });
+    const operator = compact({ schema: 1, kind: 'system-transition-operator', activationAuthorized: false, operator: commit,
+      operatorDigest: entry.artifact, nativeSha256: sha(pretty(native)), archiveSha256: native.archive, bytes: native.bytes,
+      proofSha256: sha(proof) });
+    const receiver = pretty({ schema: 1, activationAuthorized: false, review, descriptor: ci, evidence,
+      systemProofSha256: sha(proof), ...change.qualification });
+    write(path.join(operatorDirectory, 'NATIVE.json'), pretty(native), 0o644);
+    write(path.join(operatorDirectory, 'system-transition-proof.json'), proof, 0o644);
+    write(path.join(operatorDirectory, 'operator.json'), operator);
+    write(path.join(inventoryDirectory, 'receiver.json'), compact(descriptor));
+    write(qualification, receiver, 0o644);
+    write(binding, pretty({ schema: 1, inboxId, nodeId, sshFingerprint: 'SHA256:' + 'a'.repeat(43),
+      endpointSha256: sha('endpoint'), receiverReview: sha(compact(descriptor)), qualificationSha256: sha(receiver),
+      operatorReview: sha(operator), ...change.binding }));
+  };
+  issue();
+  const submit = () => importReceiver(binding, { inventoryDirectory, qualification, operatorDirectory }, home);
+  return { home, inboxId, descriptor, ci, evidence, native, submit, issue, binary, binding, qualification, catalog, archive, operatorArchive };
+}
+
+it('accepts only a local receipt, with a review for installation and inspection', () => {
+  const request = { operation: 'review', inboxId: randomUUID(), manifest: sha('receipt') };
+  const review = sha('review');
+  expect(receiverRequest.parse(request)).toEqual(request);
+  for (const operation of ['install', 'inspect']) {
+    expect(receiverRequest.parse({ ...request, operation, review }).operation).toBe(operation);
+    expect(() => receiverRequest.parse({ ...request, operation })).toThrow();
+  }
+  for (const patch of [{ review }, { operation: 'apply' }, { inboxId: '../other' }, { manifest: 'invalid' },
+    { nodeId: randomUUID() }, { archive: '/tmp/example' }, { activationAuthorized: true }])
+    expect(() => receiverRequest.parse({ ...request, ...patch })).toThrow();
+});
+
+it('checks all proofs before rejecting an unqualified helper and leaves the UUID unpublished', async () => {
+  const f = await fixture();
+  await expect(f.submit()).rejects.toThrow('Unexpected receiver verifier binary');
+  expect(fs.existsSync(path.join(f.home, 'system-receiver-inputs', f.inboxId))).toBe(false);
+});
+
+it('rejects fresh bindings that substitute any reviewed digest or name another input', async () => {
+  const f = await fixture();
+  for (const field of ['receiverReview', 'qualificationSha256', 'operatorReview', 'endpoint', 'command']) {
+    f.issue({ binding: { [field]: sha('other') } });
+    await expect(f.submit()).rejects.toThrow();
+  }
+  f.issue();
+  fs.writeFileSync(f.binding, fs.readFileSync(f.binding, 'utf8').replace('{', '{"schema":0,'));
+  await expect(f.submit()).rejects.toThrow('encoding');
+});
+
+it('pins release provenance, helper integrity, architecture, platform and manifest even for reissued proofs', async () => {
+  const f = await fixture();
+  for (const change of [{ version: '0.13.5' }, { source: 'a'.repeat(40) }, { runId: 1 }, { attempt: 2 },
+    { integrity: 'sha512-other' }, { platform: 'darwin' }, { arch: 'arm64' }, { sha256: sha('unqualified helper') }]) {
+    f.descriptor.verifier = f.ci.verifier = { ...verifier, ...change };
+    f.issue();
+    await expect(f.submit()).rejects.toThrow(/Invalid input|Unrecognized/);
+  }
+  f.descriptor.verifier = f.ci.verifier = verifier;
+  f.descriptor.manifestSha256 = sha('other');
+  f.issue();
+  await expect(f.submit()).rejects.toThrow('inventory differs');
+});
+
+it('requires the CI reader from the qualified build and rejects a local self-reader or mismatched inventory', async () => {
+  const f = await fixture();
+  const original = structuredClone(f.descriptor);
+  for (const change of [{ readerArtifact: f.descriptor.entry.artifact }, { catalogReview: sha('other') },
+    { tree: { ...original.tree, bytes: 513 } }, { entry: { ...original.entry, archive: sha('other') } }]) {
+    Object.assign(f.descriptor, original, change);
+    f.issue();
+    await expect(f.submit()).rejects.toThrow('inventory differs');
+  }
+  Object.assign(f.descriptor, original);
+  f.ci.readerArtifact = original.readerArtifact;
+  f.issue();
+  await expect(f.submit()).rejects.toThrow('inventory differs');
+});
+
+it('rejects a partial rehearsal, selection, reused returns and an unrelated proof even with renewed reviews', async () => {
+  const f = await fixture();
+  const original = structuredClone(f.evidence);
+  for (const change of [{ mode: 'first-execution' }, { selected: true }, { operatorReview: sha('unqualified') },
+    { confirmations: ['source'] }, { extra: true }]) {
+    f.issue({ qualification: { evidence: { ...original, ...change } } });
+    await expect(f.submit()).rejects.toThrow(/Invalid input|Unrecognized|Too small/);
+  }
+  f.issue({ qualification: { systemProofSha256: sha('other') } });
+  await expect(f.submit()).rejects.toThrow('inventory differs');
+  f.issue({ proof: { resultSha256: sha('other') } });
+  await expect(f.submit()).rejects.toThrow('independent receiver returns');
+  f.evidence.delivered = f.evidence.repeat;
+  f.issue();
+  await expect(f.submit()).rejects.toThrow('independent receiver returns');
+  f.evidence.delivered = { ...original.delivered, revisions: [5, 5, 6] };
+  f.issue();
+  await expect(f.submit()).rejects.toThrow('independent receiver returns');
+});
+
+it('requires an independent native archive from the exact chain of qualified builds', async () => {
+  const f = await fixture();
+  f.issue({ proof: { builds: [{ ...builds[0], attempt: 3 }, ...builds.slice(1)] } });
+  await expect(f.submit()).rejects.toThrow('inventory differs');
+  f.issue({ proof: { run: '50748353312' } });
+  await expect(f.submit()).rejects.toThrow('independent receiver');
+  f.native.archive = sha('other');
+  f.issue();
+  await expect(f.submit()).rejects.toThrow('independent receiver');
+});
+
+it('rejects unsafe, aliased, executable or oversized inputs before publication', async () => {
+  const f = await fixture();
+  fs.chmodSync(f.binary, 0o700);
+  await expect(f.submit()).rejects.toThrow('mode');
+  fs.chmodSync(f.binary, 0o600);
+  fs.truncateSync(f.binary, 1024 ** 2 + 1);
+  await expect(f.submit()).rejects.toThrow('size');
+  fs.writeFileSync(f.binary, 'x');
+  fs.linkSync(f.binary, f.binary + '-link');
+  await expect(f.submit()).rejects.toThrow('type');
+  fs.unlinkSync(f.binary);
+  fs.symlinkSync(f.binary + '-link', f.binary);
+  await expect(f.submit()).rejects.toThrow('physical');
+});
+
+// Provide the qualified x64 helper for end-to-end controller admission. Never execute it in this suite.
+const supplied = process.env['XEC_LINUX_FS_VERIFIER'];
+it.runIf(supplied)('reloads only the controller catalog bytes and refuses a changed archive, receipt or helper', async () => {
+  const f = await fixture();
+  fs.writeFileSync(f.binary, fs.readFileSync(supplied!));
+  const original = fs.readFileSync(f.archive);
+  const altered = Buffer.alloc(original.length);
+  fs.writeFileSync(f.operatorArchive, altered);
+  await expect(f.submit()).rejects.toThrow('native archive');
+  fs.writeFileSync(f.operatorArchive, original);
+  const result = await f.submit();
+  expect(result).toEqual({ inboxId: f.inboxId, manifest: sha(fs.readFileSync(f.binding)),
+    receiverArtifact: f.descriptor.entry.artifact, activationAuthorized: false });
+  const request = { operation: 'review' as const, inboxId: result.inboxId, manifest: result.manifest };
+  await expect(f.submit()).rejects.toMatchObject({ code: 'EEXIST' });
+  fs.unlinkSync(f.operatorArchive);
+  fs.unlinkSync(f.binary);
+  const load = () => loadReceiver(request, f.home);
+  const input = await load();
+  expect(input.descriptor).toEqual(f.descriptor);
+  expect(input.archive).toBe(f.archive);
+  expect(fs.statSync(input.binary).mode & 0o7777).toBe(0o600);
+  expect(fs.existsSync(path.join(input.dir, 'runtime.tgz'))).toBe(false);
+  await expect(loadReceiver({ ...request, manifest: sha('other') }, f.home)).rejects.toThrow('binding changed');
+  fs.writeFileSync(f.archive, altered);
+  await expect(load()).rejects.toThrow('SHA-256');
+  fs.writeFileSync(f.archive, original);
+  const receipt = fs.readFileSync(f.catalog);
+  fs.appendFileSync(f.catalog, '\n');
+  await expect(load()).rejects.toThrow('catalog entry changed');
+  fs.writeFileSync(f.catalog, receipt);
+  fs.writeFileSync(input.binary, 'changed');
+  await expect(load()).rejects.toThrow('verifier binary');
+  fs.writeFileSync(input.binary, fs.readFileSync(supplied!));
+  const install = { ...request, operation: 'install' as const, review: sha('approved') };
+  fs.writeFileSync(path.join(input.dir, 'attempt.json'), compact(install), { mode: 0o600 });
+  await expect(loadReceiver(install, f.home)).rejects.toThrow('Use inspect');
+  await expect(load()).rejects.toThrow('Use inspect');
+  await expect(loadReceiver({ ...install, operation: 'inspect' }, f.home)).resolves.toMatchObject({ dir: input.dir });
+});

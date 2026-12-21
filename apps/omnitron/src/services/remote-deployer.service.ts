@@ -2220,10 +2220,17 @@ export class RemoteDeployer {
     return this.readFromNodeRaw(target, guarded.command, guarded.timeout);
   }
 
+  /** Line-sensitive Xec attestations must not be trimmed by the SSH data channel. */
+  async readReceiverOutput(target: DeployTarget, command: string, timeoutMs: number) {
+    await this.confirmLease(target, 'receiver attestation');
+    const guarded = this.guardedCommand(target, command, timeoutMs);
+    return this.readFromNodeRaw(target, guarded.command, guarded.timeout, true);
+  }
+
   private async readFromNodeRaw(
-    target: DeployTarget, command: string, timeoutMs: number,
+    target: DeployTarget, command: string, timeoutMs: number, keepLines = false,
   ): Promise<{ stdout: string; stderr: string; code: number }> {
-    const request = dataChannelRequest(command);
+    const request = dataChannelRequest(command, keepLines);
     const result = await this.execution.ssh(sshTargetOf(target), request.command, { timeout: timeoutMs, ...(request.stdin && { stdin: request.stdin }) });
     const data = fromDataChannel(result.stdout);
     if (!data.ok) {

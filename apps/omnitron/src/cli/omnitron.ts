@@ -1193,6 +1193,34 @@ rollout.command('recover-stage-fence <node> <action>')
     const { fleetRolloutCommand } = await import('../commands/fleet-rollout.js');
     await fleetRolloutCommand({ kind: 'recover-stage-fence', node, action, inspector: options.inspector, recordId: options.record });
   });
+rollout.command('import-receiver-catalog <directory>').allowExcessArguments(false)
+  .description('Admit the original qualified native archive locally without repacking or selecting it')
+  .requiredOption('--operator-review <sha256>', 'Reviewed digest of the receiver build from Xec host-operator')
+  .requiredOption('--qualification <file>', 'Independent receiver-proof.json for this receiver')
+  .requiredOption('--qualification-sha256 <sha256>', 'Digest of the original receiver proof')
+  .structuredAction(async (directory: string, options) => {
+    const { importFleetReceiverCatalog } = await import('../commands/fleet-receiver.js');
+    await importFleetReceiverCatalog(directory, options.operatorReview, options.qualification, options.qualificationSha256);
+  });
+rollout.command('import-receiver <binding>').allowExcessArguments(false)
+  .description('Import the qualified administrative receiver locally without contacting any node')
+  .requiredOption('--inventory-directory <path>', 'Verified receiver inventory from Xec host-receiver')
+  .requiredOption('--qualification <file>', 'Independent receiver qualification receipt')
+  .requiredOption('--operator-directory <path>', 'Private directory from Xec host-operator')
+  .structuredAction(async (binding: string, options) => {
+    const { importFleetReceiver } = await import('../commands/fleet-receiver.js');
+    await importFleetReceiver(binding, options);
+  });
+
+rollout.command('receiver <operation> <inboxId>').allowExcessArguments(false)
+  .description('Review, install or inspect the administrative receiver without selecting a runtime')
+  .requiredOption('--manifest <sha256>', 'Digest returned by the local receiver import')
+  .option('--review <sha256>', 'Digest returned by review, required for install and inspect')
+  .structuredAction(async (operation: string, inboxId: string, options) => {
+    const { fleetReceiver } = await import('../commands/fleet-receiver.js');
+    await fleetReceiver(operation, inboxId, options);
+  });
+
 rollout.command('delivery-import <binding>').allowExcessArguments(false)
   .description('Import a private passive delivery locally by a fresh inbox ID without contacting a node')
   .requiredOption('--operator-directory <path>', 'Private directory from Xec host-operator')

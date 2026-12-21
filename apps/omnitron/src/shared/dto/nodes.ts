@@ -438,6 +438,23 @@ export interface FleetDeliveryRequest {
   review?: string | undefined;
 }
 
+/** A controller import is selected by ID and digest. Its local file paths stay off Netron. */
+export interface FleetReceiverRequest {
+  operation: 'review' | 'install' | 'inspect';
+  inboxId: string;
+  manifest: string;
+  review?: string | undefined;
+}
+
+export interface FleetReceiverReceipt {
+  activationAuthorized: false;
+  selected: false;
+  phase: 'reviewed' | 'installed';
+  inboxId: string;
+  receiverArtifact: string;
+  review: string;
+}
+
 export interface StageFenceRecipient {
   nodeId: string;
   sshFingerprint: string;

@@ -1,0 +1,241 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
+import { readOwnedServiceBytes, serviceReadFlags } from '../commands/service-record.js';
+import { verifyOperatorInputs } from '../commands/system-delivery-inputs.js';
+import { inboxIdPattern } from '../commands/system-delivery-site.js';
+import { OMNITRON_HOME } from '../config/defaults.js';
+import { recordDelivery, sha } from './fleet-delivery-inputs.js';
+import { MAX_KERNEL_ARCHIVE_BYTES, resolveKernelBuild } from './kernel-catalog.js';
+import { isSshHostFingerprint } from './node-host-key.js';
+
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const inboxId = z.string().regex(inboxIdPattern);
+export const receiverRequest = z.strictObject({
+  operation: z.enum(['review', 'install', 'inspect']), inboxId, manifest: digest, review: digest.optional(),
+}).refine(q => (q.operation === 'review') === (q.review === undefined));
+export type ReceiverRequest = z.infer<typeof receiverRequest>;
+
+const bindingSchema = z.strictObject({
+  schema: z.literal(1), inboxId, nodeId: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/),
+  sshFingerprint: z.string().refine(isSshHostFingerprint), endpointSha256: digest,
+  receiverReview: digest, qualificationSha256: digest, operatorReview: digest,
+});
+
+// Pin the published Xec release independently of both incoming inventories.
+// The release archive and the extracted executable have different digests.
+const verifier = z.strictObject({
+  name: z.literal('@xec-sh/linux-fs'), version: z.literal('0.13.4'),
+  source: z.literal('9e731db982457fb948730e9cd38ac08705a2b6cb'),
+  integrity: z.literal('sha512-vhzeuVXom/mbKjG9rxZ7XdTLKO64ae8Ar6h1QJRv6Yo5d42j4oQ6f7BMQNzsvHTefnTu/19DZBKCWz7N0PnU0Q=='),
+  runId: z.literal(50798186759), attempt: z.literal(1), platform: z.literal('linux'), arch: z.literal('x64'),
+  sha256: z.literal('d2f8fa849507fac5b8a47f97bb6357b731970df8eced28af1403936313bbd99e'),
+});
+const inventory = z.strictObject({
+  schema: z.literal(1), kind: z.literal('receiver-inventory'), activationAuthorized: z.literal(false),
+  readerArtifact: digest, catalogReview: digest,
+  entry: z.strictObject({
+    commit: z.string().regex(/^[a-f0-9]{40}$/), platform: z.literal('linux'), arch: z.literal('x64'),
+    nodeVersion: z.literal('v24.10.0'), artifact: digest, archive: digest, bytes: z.int().positive().max(MAX_KERNEL_ARCHIVE_BYTES),
+  }),
+  verifier, manifestSha256: digest,
+  tree: z.strictObject({ schema: z.literal(1), sha256: digest, entries: z.int().positive().max(1_000_000), bytes: z.int().nonnegative() }),
+});
+const revision = z.int().positive();
+const additional = z.strictObject({
+  hostReview: digest, review: digest, stacks: z.literal(3), applications: z.literal(3),
+  revisions: z.tuple([revision, revision, revision]),
+});
+const qualification = z.strictObject({
+  schema: z.literal(1), activationAuthorized: z.literal(false), review: digest, descriptor: inventory,
+  evidence: z.strictObject({
+    mode: z.literal('passive-install'), confirmations: z.tuple([z.literal('source'), z.literal('source'), z.literal('installed')]),
+    selected: z.literal(false), operatorReview: z.literal('30b3ae9ef71b34f789c25f8bd3f8ca913b8253502e236dab68d026ed99b12436'),
+    repeat: additional, delivered: additional,
+  }),
+  systemProofSha256: digest,
+});
+const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
+const pretty = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+const parse = (bytes: Buffer): unknown => JSON.parse(bytes.toString('utf8'));
+const root = (home: string) => path.join(home, 'system-receiver-inputs');
+
+function physical(file: string) {
+  if (!path.isAbsolute(file) || fs.realpathSync(file) !== file) throw Error('Expected a physical absolute receiver input');
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (stat.uid !== BigInt(process.getuid!())) throw Error('Unexpected receiver input owner');
+  return stat;
+}
+
+function directory(dir: string) {
+  const st = physical(dir);
+  if (!st.isDirectory() || (st.mode & 0o7777n) !== 0o700n) throw Error('Expected a private receiver directory');
+}
+
+// Downloaded GitHub artifacts can be 0644 inside a private source directory.
+// All stored controller inputs, including the inert helper, must be 0600.
+function identity(file: string, limit: number, downloaded = false) {
+  const st = physical(file);
+  if (!st.isFile() || st.nlink !== 1n || !st.size || st.size > BigInt(limit) ||
+      (st.mode & (downloaded ? 0o7733n : 0o7777n)) !== 0o600n)
+    throw Error('Unexpected receiver input mode, type or size');
+  return [st.dev, st.ino, st.size, st.ctimeNs] as const;
+}
+
+function read(file: string, limit = 16_384, downloaded = false) {
+  const before = identity(file, limit, downloaded);
+  const bytes = readOwnedServiceBytes(file, process.getuid!(), limit, !downloaded);
+  if (!isDeepStrictEqual(before, identity(file, limit, downloaded))) throw Error('Receiver input changed');
+  return bytes;
+}
+
+function binding(bytes: Buffer) {
+  const raw = parse(bytes);
+  if (!bytes.equals(pretty(raw)) && !bytes.equals(compact(raw))) throw Error('Unexpected receiver binding encoding');
+  return bindingSchema.parse(raw);
+}
+
+// This is the compact digest of .xec/host-update/system-transition-builds.json.
+// Bind every native receipt including run and attempt.
+const baseBuilds = 'e0a86505de2f43b469934cb53fb8edbfe3af05cc8cb92dd97890ad51520cb5a1';
+
+// Run this before occupying an immutable catalog slot and again on the
+// private copies. The two CI jobs must agree on the original archive.
+export function receiverCatalogReview(dir: string, review: string, file: string, qualificationSha256: string) {
+  directory(dir);
+  directory(path.dirname(file));
+  const proof = read(file, 16_384, true);
+  const native = read(path.join(dir, 'NATIVE.json'), 16_384, true);
+  const system = read(path.join(dir, 'system-transition-proof.json'), 16_384, true);
+  const op = verifyOperatorInputs(read(path.join(dir, 'operator.json')), review, native, system);
+  const ci = qualification.parse(parse(proof));
+  const { entry, catalogReview } = ci.descriptor;
+  const [owner, backend, target] = op.builds;
+  if (!proof.equals(pretty(ci)) || sha(proof) !== qualificationSha256 ||
+      sha(system) !== ci.systemProofSha256 || sha(compact(ci.descriptor)) !== ci.review ||
+      sha(compact(op.builds)) !== baseBuilds || ci.descriptor.readerArtifact !== target.runtime ||
+      catalogReview !== sha(JSON.stringify(entry) + '\n'))
+    throw Error('Receiver inventory differs from the reviewed installation rehearsal');
+
+  // The new supervisor is the subject of host-operator. The older delivered
+  // operator exercised in its rehearsal must remain a separate build and run.
+  const { mixed, retained, finalRevision, resultSha256, run } = JSON.parse(system.toString('utf8'));
+  if (entry.commit !== op.operator || entry.artifact !== op.operatorDigest ||
+      entry.archive !== op.archiveSha256 || entry.bytes !== op.bytes ||
+      entry.commit === '38633764f2b058771b17e0acc258795b701d67f5' ||
+      entry.artifact === '4cf84538d2ff49657b4e677e49535952510d135d6c2e9c14c69faecf0443111d' ||
+      [Number(run), JSON.parse(native.toString('utf8')).runId].some(id => [50752013121, 50748353312].includes(id)))
+    throw Error('Expected an independent receiver matching the qualified native archive');
+
+  // Reconstruct the exact system-transition.json emitted by the isolated runner.
+  // This also binds the two extra returns and the CI inventory back to the system proof.
+  const { repeat, delivered, confirmations, operatorReview } = ci.evidence;
+  const result = { schema: 2, operator: op.operatorDigest, owner: owner.runtime, backend: backend.runtime,
+    target: target.runtime, applied: true, restored: true, mixed, retained, finalRevision,
+    delivery: operatorReview, receiverReview: ci.review, additional: [repeat, delivered], confirmations };
+  if (sha(compact(result)) !== resultSha256 ||
+      [repeat, delivered].some(item => !isDeepStrictEqual(item.revisions, retained.revisions)) ||
+      new Set([mixed, retained, repeat, delivered].flatMap(item => [item.hostReview, item.review])).size !== 8)
+    throw Error('No matching independent receiver returns');
+  return ci.descriptor;
+}
+
+function verifyInputs(dir: string, b: z.infer<typeof bindingSchema>) {
+  const raw = read(path.join(dir, 'receiver.json'));
+  const descriptor = inventory.parse(parse(raw));
+  const { entry, verifier: helper, readerArtifact } = descriptor;
+  const qualified = receiverCatalogReview(dir, b.operatorReview, path.join(dir, 'receiver-proof.json'), b.qualificationSha256);
+  if (!raw.equals(compact(descriptor)) || sha(raw) !== b.receiverReview || readerArtifact === entry.artifact ||
+      !isDeepStrictEqual(descriptor, { ...qualified, readerArtifact }))
+    throw Error('Receiver inventory differs from the reviewed installation rehearsal');
+  if (sha(read(path.join(dir, 'verify-tree'), 1024 ** 2)) !== helper.sha256)
+    throw Error('Unexpected receiver verifier binary');
+  return descriptor;
+}
+
+async function checkNativeArchive(file: string, entry: z.infer<typeof inventory>['entry']) {
+  const before = identity(file, entry.bytes, true);
+  const handle = await fs.promises.open(file, serviceReadFlags);
+  try {
+    const st = await handle.stat({ bigint: true });
+    if (!st.isFile() || st.size !== BigInt(entry.bytes) || !isDeepStrictEqual(before, [st.dev, st.ino, st.size, st.ctimeNs]))
+      throw Error('The native archive changed before verification');
+    const hash = createHash('sha256');
+    for await (const chunk of handle.createReadStream({ autoClose: false, end: entry.bytes - 1 })) hash.update(chunk);
+    if (hash.digest('hex') !== entry.archive || !isDeepStrictEqual(before, identity(file, entry.bytes, true)))
+      throw Error('The native archive differs from its receipt');
+  } finally { await handle.close(); }
+}
+
+async function checkedInputs(dir: string, b: z.infer<typeof bindingSchema>, home: string, source?: string) {
+  const descriptor = verifyInputs(dir, b);
+  const { entry, catalogReview } = descriptor;
+  if (source) await checkNativeArchive(path.join(source, 'runtime.tgz'), entry);
+
+  // Only resolveKernelBuild can supply the upload path. The native archive
+  // above is evidence and is never copied into the controller inbox.
+  const slot = [entry.commit, entry.platform, entry.arch, entry.nodeVersion].join('-');
+  const expected = path.join(home, 'kernel-catalog', slot, 'runtime.tgz');
+  const original = identity(expected, entry.bytes);
+  const found = await resolveKernelBuild(entry.commit, entry, home);
+  const receipt = read(path.join(path.dirname(found.archive), 'build.json'), 4096);
+  if (found.archive !== expected || !isDeepStrictEqual(found.entry, entry) ||
+      !isDeepStrictEqual(original, identity(found.archive, entry.bytes)) ||
+      !receipt.equals(Buffer.from(JSON.stringify(entry) + '\n')) || sha(receipt) !== catalogReview)
+    throw Error('The receiver catalog entry changed');
+  directory(dir);
+  // Recheck the small files after the asynchronous archive reads.
+  verifyInputs(dir, b);
+  return { dir, descriptor, binary: path.join(dir, 'verify-tree'), archive: found.archive };
+}
+
+// Only the local CLI can name files. Publish the binding last, once all
+// independently reviewed bytes have been verified under this fresh UUID.
+export async function importReceiver(bindingFile: string, options: {
+  inventoryDirectory: string; qualification: string; operatorDirectory: string;
+}, home = OMNITRON_HOME) {
+  const bytes = read(bindingFile);
+  const b = binding(bytes);
+  const { inventoryDirectory, operatorDirectory } = options;
+  directory(inventoryDirectory);
+  directory(operatorDirectory);
+  directory(path.dirname(options.qualification));
+  const parent = physical(home);
+  if (!parent.isDirectory() || (parent.mode & 0o022n)) throw Error('Untrusted controller home');
+  const catalog = root(home);
+  if (!fs.existsSync(catalog)) fs.mkdirSync(catalog, { mode: 0o700 });
+  directory(catalog);
+  const dir = path.join(catalog, b.inboxId);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  try {
+    for (const name of ['receiver.json', 'verify-tree'])
+      recordDelivery(dir, name, read(path.join(inventoryDirectory, name), name === 'verify-tree' ? 1024 ** 2 : 16_384));
+    for (const name of ['operator.json', 'NATIVE.json', 'system-transition-proof.json'])
+      recordDelivery(dir, name, read(path.join(operatorDirectory, name), 16_384, name !== 'operator.json'));
+    recordDelivery(dir, 'receiver-proof.json', read(options.qualification, 16_384, true));
+    const { descriptor } = await checkedInputs(dir, b, home, operatorDirectory);
+    recordDelivery(dir, 'manifest.json', bytes);
+    return { inboxId: b.inboxId, manifest: sha(bytes), receiverArtifact: descriptor.entry.artifact, activationAuthorized: false as const };
+  } catch (error) {
+    if (!fs.existsSync(path.join(dir, 'manifest.json'))) fs.rmSync(dir, { recursive: true });
+    throw error;
+  }
+}
+
+export async function loadReceiver(request: ReceiverRequest, home = OMNITRON_HOME) {
+  const q = receiverRequest.parse(request);
+  directory(root(home));
+  const dir = path.join(root(home), q.inboxId);
+  directory(dir);
+  const bytes = read(path.join(dir, 'manifest.json'));
+  if (sha(bytes) !== q.manifest) throw Error('Receiver binding changed');
+  const b = binding(bytes);
+  if (b.inboxId !== q.inboxId) throw Error('Receiver binding belongs to a different inbox');
+  const input = await checkedInputs(dir, b, home);
+  if (!bytes.equals(read(path.join(dir, 'manifest.json')))) throw Error('Receiver binding changed during review');
+  if (q.operation !== 'inspect' && fs.lstatSync(path.join(dir, 'attempt.json'), { throwIfNoEntry: false }))
+    throw Error('Receiver installation already attempted. Use inspect with the original ID. Do not repeat install.');
+  return { q, b, ...input };
+}

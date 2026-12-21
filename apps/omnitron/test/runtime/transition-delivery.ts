@@ -6,12 +6,16 @@ import path from 'node:path';
 
 import { describePlan, savePlanDescriptor } from '../../../../.xec/host-update/operator.js';
 import { parsePairPlan } from '../../src/commands/systemd-pair-plan.js';
+import { bootstrapReceiver } from '../../src/services/receiver-bootstrap.js';
 
 interface Delivery {
   base: string;
   tmp: string;
   receiver: string;
   receiverDigest: string;
+  descriptor: Parameters<typeof bootstrapReceiver>[2];
+  binary: string;
+  archive: string;
   confirmReceiver: (directory: string) => Promise<void>;
   site: { account: string; instance: string; state: string };
   plan: unknown;
@@ -88,21 +92,37 @@ export async function exerciseDelivery(inputs: Delivery): Promise<{ planFile: st
     assert.equal(reply.exitCode, 0, 'Isolated delivery fixture failed at ' + command);
     return reply.stdout.trim();
   };
-  // Bootstrap from the independent verified build inside the disposable VM.
-  // Use the same passive installation and fixed path as the Fleet inspector.
+  // Exercise Fleet's actual sequence with a local argv adapter inside the
+  // disposable VM. Reconcile the installation without a second upload.
   const maintenance = '/root/.omnitron-maintenance';
   assert.match(receiverDigest, digest);
-  assert.equal(await root('/usr/bin/stat', '-c', '%u:%a', '/root'), '0:700');
-  await root('/usr/bin/mkdir', '-m', '0700', '--', maintenance);
   const admin = ['-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', 'OMNITRON_HOME=' + maintenance];
   const adminCli = (runtime: string) => [...admin, runtime + '/node', runtime + '/packages/0/dist/cli/omnitron.js', '--json'];
   const installedReceiver = maintenance + '/runtime/releases/' + receiverDigest;
   await inputs.confirmReceiver(receiver);
-  const install = JSON.parse(await root('/usr/bin/env', ...adminCli(receiver), 'backend', 'install', receiver));
-  assert.equal(install.ok, true);
-  assert.equal(install.data.id, receiverDigest);
-  assert.equal(install.data.directory, installedReceiver);
-  assert.equal(install.data.selected, false);
+  const receiverId = randomUUID();
+  const sent: string[] = [];
+  let started = false;
+  const channel: Parameters<typeof bootstrapReceiver>[3] = {
+    begin() { assert.equal(started, false); started = true; },
+    async run(args) {
+      const reply = await sudo(['--', ...args]);
+      assert(reply.ok && reply.exitCode === 0 && !reply.signal && !reply.aborted && !reply.stderr,
+        'Receiver confirmation failed at ' + args[4]);
+      return { stdout: reply.stdout, stderr: reply.stderr, code: reply.exitCode };
+    },
+    async upload(file, destination) {
+      assert(started && !sent.includes(file));
+      await root('/usr/bin/install', '-m', '0600', '--', inputs[file], destination);
+      sent.push(file);
+    },
+  };
+  assert.equal(inputs.descriptor.entry.artifact, receiverDigest);
+  await bootstrapReceiver('review', receiverId, inputs.descriptor, channel);
+  assert(!started && !sent.length);
+  await bootstrapReceiver('install', receiverId, inputs.descriptor, channel);
+  await bootstrapReceiver('inspect', receiverId, inputs.descriptor, channel);
+  assert.deepEqual(sent, ['binary', 'archive']);
   await inputs.confirmReceiver(installedReceiver);
   const adminSelection = async () => {
     const response = JSON.parse(await root('/usr/bin/env', ...adminCli(installedReceiver), 'backend', 'installation'));

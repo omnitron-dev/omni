@@ -16,7 +16,7 @@ import { RuntimeObservationConflict, RuntimeObservationPending, RuntimeObservati
 import { readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest, type RuntimeUpdateActions } from './runtime-update.js';
 import { assertRetiringOwnerExited, assertRollbackStackScope, reviewRuntimeInfrastructure,
   withServingRollbackAdmission, type RuntimeUpdateCall } from './runtime-update-host.js';
-import { createSystemPairAdmission } from './system-pair-admission.js';
+import { assertSystemPairRestart, createSystemPairAdmission } from './system-pair-admission.js';
 import { checkPairProjects } from './system-pair-projects.js';
 import { assertNoSystemPairConsole, assertSystemPairStop, assertSystemPairAccount, assertSystemPairMembers,
   bindSystemPairProjects, observeSystemPair, reviewSystemPairStack, systemPairInventory,
@@ -41,6 +41,7 @@ export interface SystemPairUpdateOptions {
   digest?: string;
   instance: string;
   target: string;
+  previousBackend?: string;
   hostReview: string;
   residentReview: string;
   nativeReview: string;
@@ -74,16 +75,17 @@ function requireReplacement(plan: RuntimeUpdatePlan, current: RuntimeUpdateIdent
       current.backend !== (target ? plan.target.artifact : before.backend) ||
       current.ownerCommit !== (target ? plan.target.commit : before.ownerCommit) ||
       current.backendCommit !== (target ? plan.target.commit : before.backendCommit) ||
-      current.revision < before.revision || current.revision === before.revision && current.backend !== before.backend)
+      current.revision < before.revision || current.revision === before.revision && current.backend !== before.backend ||
+      plan.configuration && current.revision !== before.revision)
     throw new RuntimeObservationConflict('Serving roles do not match the reviewed replacement');
 }
 
-/** The published controllers interpret plan.configuration as "use the target backend even for rollback".
- * Linux therefore requires the same saved preserve review on both controllers, without launch renewal.
- * Only hashes of the live restart intent travel with the system pair plan. */
+/** For retained launches the published controllers always start the target backend.
+ * Both directions must therefore select that backend before the pair is stopped. */
 function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   const { instance: home, target, hostReview, nativeReview, residentReview, native, call } = options;
   const releases = path.join(home, 'runtime/releases');
+  const retained = options.previousBackend !== undefined;
   const projects = options.projects && structuredClone(options.projects);
   const stops = new Map(options.stackReviews.map(review => [review.stack, { ...review }]));
   if (!stops.size || stops.size !== options.stackReviews.length || options.stackReviews.some(review =>
@@ -100,7 +102,8 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     if (plan.instance !== home || plan.before.scope !== 'system' || plan.target.artifact !== target ||
         binding?.hostReview !== hostReview || binding.nativeReview !== nativeReview || binding.residentReview !== residentReview ||
         !sha.test(binding.restartSha256) || !sha.test(binding.intentSha256) || !sha.test(plan.before.backend) ||
-        plan.configuration || plan.consolePublication || plan.consoleReservation || plan.before.console || plan.before.consoleCommit ||
+        (plan.before.backend === target) !== retained || (plan.configuration !== undefined) !== retained ||
+        plan.consolePublication || plan.consoleReservation || plan.before.console || plan.before.consoleCommit ||
         plan.watches.length || plan.backupOperations.length || plan.stackAdmissionProtocol !== 1 ||
         !isDeepStrictEqual(binding.projects, projects) || !plan.stacks.length ||
         plan.stacks.some(stack => stack.preservationRenewal || stack.selection.kind !== (projectFor(stack) ? 'working-tree' : 'release')))
@@ -112,7 +115,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     await native.attest(current);
     return { current, status };
   };
-  const reviewStack = async (stack: RuntimeUpdateStack, infrastructure: RuntimeUpdateInfrastructure,
+  const reviewStop = async (stack: RuntimeUpdateStack, infrastructure: RuntimeUpdateInfrastructure,
     invoke: RuntimeUpdateCall, initial: boolean) => {
     const project = projectFor(stack);
     const source = stops.get(stack.project + '/' + stack.stack);
@@ -122,8 +125,12 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     assertSystemPairStop(stack, source.definitionSha256, infrastructure, stop);
     if (initial && (stop.digest !== source.digest || stop.targets[0]?.runtime?.revision !== source.revision))
       throw new RuntimeObservationConflict('The application stop review changed since host qualification');
+  };
+  const reviewStack = async (stack: RuntimeUpdateStack, infrastructure: RuntimeUpdateInfrastructure,
+    invoke: RuntimeUpdateCall, initial: boolean) => {
+    await reviewStop(stack, infrastructure, invoke, initial);
     const launch = await invoke<StackStartReview>(['stack', 'start', stack.project, stack.stack, '--infrastructure', 'preserve', '--dry-run']);
-    return reviewSystemPairStack(stack, launch, infrastructure, project);
+    return reviewSystemPairStack(stack, launch, infrastructure, projectFor(stack));
   };
   const cold = async (artifact: string, selected: string, invoke: RuntimeUpdateCall) => {
     const preview = await reviewRuntimeInfrastructure(artifact, invoke, { requireLive: true });
@@ -135,6 +142,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   };
   const verifyReturn = async (plan: RuntimeUpdatePlan) => {
     bind(plan);
+    await assertSystemPairRestart(plan);
     await checkPairProjects(plan);
     await sourceControllerJournalCheck(home, plan.before.backend)();
     await sourceControllerJournalCheck(home, target)();
@@ -181,7 +189,12 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         const now = stack.apps.find(value => value.handleKey === app.handleKey);
         return !now || now.status !== 'online' || !now.generation || now.generation === app.generation || now.health !== 'healthy';
       })) throw new RuntimeObservationPending('applications', 'Waiting for healthy replacement generations');
-      if ((await reviewStack(stack, plan.infrastructure, invoke, false)).startReview !== prior.startReview)
+      // For relocated releases the controller verifies the original declarations
+      // and the actual installed payload in verifyRestart below. An ordinary
+      // preview fingerprints the new absolute installation directory instead.
+      if (plan.configuration && prior.selection.kind === 'release')
+        await reviewStop(stack, plan.infrastructure, invoke, false);
+      else if ((await reviewStack(stack, plan.infrastructure, invoke, false)).startReview !== prior.startReview)
         throw new RuntimeObservationConflict('Release declarations or infrastructure changed on startup');
       stacks.push({ project: stack.project, stack: stack.stack, selection: stack.selection,
         apps: stack.apps.map(({ handleKey, generation, health, release }) => ({ handleKey, generation, health, release })) });
@@ -190,7 +203,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     if (!isDeepStrictEqual(await cold(current.backend, current.backend, invoke), plan.infrastructure))
       throw new RuntimeObservationConflict('Retained infrastructure changed during replacement');
     await withSystemPairControl(home, current.backendPid, control =>
-      createSystemPairAdmission(control).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current));
+      createSystemPairAdmission(control).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current, inventory.targets));
     await checkPairProjects(plan);
     sameIdentity(current, (await read(invoke)).current);
     return { backend: current.backend, owner: current.owner, guardian: current.guardian, ownerId: current.ownerId,
@@ -198,14 +211,17 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   };
 
   return {
-    async prepare() {
+    async prepare(reviewed) {
       await assertNoSystemPairConsole(home);
       const { current: before, status } = await read();
       const inventory = await observeStacks(status, call);
       assertSystemPairMembers(before, inventory.targets);
       if (!inventory.targets.length || before.owner !== before.guardian || before.owner === target)
         throw Error('A distinct replacement of an active registered system pair is required');
-      for (const artifact of new Set([target, before.owner, before.backend])) {
+      if ((before.backend === target) !== retained || (retained && (!sha.test(options.previousBackend!) ||
+          [before.owner, target].includes(options.previousBackend!))))
+        throw Error('A retained transition requires the completed backend handoff and its distinct predecessor');
+      for (const artifact of new Set([target, before.owner, before.backend, ...(retained ? [options.previousBackend!] : [])])) {
         const manifest = await verifyRuntimeArtifact(path.join(releases, artifact), artifact);
         if (manifest.platform !== 'linux' || manifest.arch !== process.arch) throw Error('The runtime does not match this Linux host');
       }
@@ -221,7 +237,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         systemPair: { hostReview, nativeReview, residentReview, restartSha256: '', intentSha256: '', ...(projects && { projects }) },
         before: { ...before, console: null, consoleCommit: null }, target: { artifact: target, commit: systemPairCommit(home, target) },
         stacks, infrastructure, excluded: inventory.excluded, watches: [],
-      }));
+      }, reviewed));
       await verifyReturn(plan);
       const after = await read();
       sameIdentity(before, after.current);
@@ -321,6 +337,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     },
     async start(destination, plan) {
       bind(plan);
+      await assertSystemPairRestart(plan);
       await checkPairProjects(plan);
       if (destination !== plan.target && destination !== plan.before) throw Error('Unreviewed system pair destination');
       await native.start(plan, destination === plan.target ? 'target' : 'previous');

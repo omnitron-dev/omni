@@ -64,10 +64,16 @@ test('the reviewed job attempt and all receipt fields are bound before extractio
 
 test('a partial, failed or substituted rehearsal cannot produce a round-trip proof', () => {
   const hash = '2'.repeat(64);
-  const valid = { schema: 1, owner: builds[0].runtime, backend: builds[1].runtime, target: builds[2].runtime,
+  const valid = { schema: 2, owner: builds[0].runtime, backend: builds[1].runtime, target: builds[2].runtime,
+    mixed: { hostReview: '3'.repeat(64), review: '4'.repeat(64), stacks: 2, applications: 2, revisions: [3, 4, 5] },
+    retained: { hostReview: '5'.repeat(64), review: '6'.repeat(64), stacks: 3, applications: 3, revisions: [6, 6, 6] },
+    finalRevision: 7,
     operator: hash, applied: true, restored: true };
   checkRoundTrip(valid, builds, hash);
-  for (const change of [{ schema: 2 }, { applied: false }, { restored: false }, { owner: valid.backend },
+  for (const change of [{ schema: 1 }, { applied: false }, { restored: false }, { owner: valid.backend },
+    { mixed: null }, { retained: undefined }, { finalRevision: 6 },
+    { retained: { ...valid.retained, revisions: [6, 7, 8] } }, { retained: { ...valid.retained, applications: 2 } },
+    { retained: { ...valid.retained, review: valid.mixed.review } }, { mixed: { ...valid.mixed, revisions: [3, 4, 4] } },
     { backend: valid.owner }, { target: valid.operator }, { operator: valid.target }])
     assert.throws(() => checkRoundTrip({ ...valid, ...change }, builds, hash), /verified system transition/);
 });

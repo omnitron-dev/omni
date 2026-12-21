@@ -9,6 +9,15 @@ import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js
 import type { SystemPairProject } from '../../src/shared/dto/runtime-update.js';
 import { fixture, sha } from './system-pair-fixture.js';
 
+vi.mock('../../src/daemon/managed-runtime.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/daemon/managed-runtime.js')>(),
+  readManagedRuntime: async (instance: string) => ({ scope: 'system', cwd: instance }),
+}));
+vi.mock('../../src/daemon/startup-config.js', async () => {
+  const { DEFAULT_ECOSYSTEM } = await import('../../src/config/defaults.js');
+  return { loadRegisteredStartupEcosystem: async () => ({ ...DEFAULT_ECOSYSTEM, apps: [] }) };
+});
+
 const hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 let home: string;
 beforeEach(async () => { home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'system-pair-projects-'))); });

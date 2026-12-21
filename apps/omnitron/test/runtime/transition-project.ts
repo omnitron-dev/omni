@@ -140,9 +140,10 @@ export async function verifyTransitionProjects(site: Site) {
   return current;
 }
 
-export async function installTransitionProjects(site: Site, build: Builds): Promise<Binding[]> {
+// Cold owners load the first registered project. Register through the original
+// release before its first boot, leaving both stacks disabled until reviewed.
+export async function registerTransitionProjects(site: Site, build: Builds) {
   await assertGuest(site);
-  assert.deepEqual(await registry(site), []);
   const operator = readBuildStamp(path.join(build.operator, 'packages/0/dist'));
   assert.ok(operator && !operator.dirty && /^[0-9a-f]{40}$/.test(operator.commit));
   assert.equal(operator.commit, process.env['OPERATOR']);
@@ -152,12 +153,32 @@ export async function installTransitionProjects(site: Site, build: Builds): Prom
     const install = installer(engine);
     await install.mkdir(root);
     const staged = new Map<string, Omit<Binding, 'acceptanceSha256'>>();
-    const reviews = new Map<string, string>();
     for (const name of projects) {
       const binding = await stage(site, name, temp, operator.commit, install);
       staged.set(name, binding);
       await site.run(['project', 'add', name, binding.path]);
-      assert.equal((await registry(site)).find(item => item.name === name)?.path, binding.path);
+    }
+    return { staged, operator };
+  } finally {
+    await engine.dispose();
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}
+
+export async function installTransitionProjects(site: Site, registration: Awaited<ReturnType<typeof registerTransitionProjects>>): Promise<Binding[]> {
+  await assertGuest(site);
+  const { staged, operator } = registration;
+  const initial = await registry(site);
+  assert.equal(initial.length, projects.length);
+  const engine = new ExecutionEngine({ quiet: true, enableEvents: false });
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'transition-observations-'));
+  try {
+    const install = installer(engine);
+    const reviews = new Map<string, string>();
+    for (const name of projects) {
+      const registered = initial.find(item => item.name === name);
+      assert.equal(registered?.path, staged.get(name)!.path);
+      assert.deepEqual(registered?.enabledStacks, []);
       const start = ['stack', 'start', name, 'local', '--working-tree', '--infrastructure', 'preserve'];
       const review: StackStartReview = await site.run([...start, '--dry-run']);
       assert.deepEqual(review.selection, { workingTree: true });

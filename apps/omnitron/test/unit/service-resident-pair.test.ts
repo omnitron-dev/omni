@@ -170,6 +170,22 @@ afterEach(async () => {
 });
 
 describe.skipIf(!process.getuid?.())('dedicated instance pair with an independently selected backend', () => {
+  it('requires the selected handoff, original predecessor and launcher for a fixed backend', async () => {
+    const input = { ...request, backend: c, previousBackend: b };
+    state.selected = { ...state.selected, previous: b, current: c, bootstrap: c };
+    const initial = { ...state.selected };
+    for (const delta of [{ previous: a }, { previous: null }, { bootstrap: b }]) {
+      state.selected = { ...initial, ...delta };
+      await expect(command('review', input)).rejects.toThrow(/previous or bootstrap/);
+    }
+    state.selected = initial;
+    const before = await command('review', input);
+    expect((await command('apply', input, before.review)).active).toEqual(before.to);
+    expect(state.selected).toEqual(initial);
+    expect((await command('restore', input, before.review)).active).toEqual(before.from);
+    expect(state.selected).toEqual(initial);
+  });
+
   it.each(['apply', 'restore', 'restore-before-apply'])('fences owner dispatch and both private confirmations for %s', async action => {
     const before = await command('review', request);
     if (action === 'restore') await command('apply', request, before.review);

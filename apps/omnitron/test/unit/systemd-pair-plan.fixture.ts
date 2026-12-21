@@ -103,3 +103,19 @@ export function systemPairProjectFixture() {
   real.systemPair!.projects = [structuredClone(project)];
   return { raw, real };
 }
+
+/** Both Fleet operations have succeeded. The two system services still run A. */
+export function systemPairHandoffFixture() {
+  const { raw: prior, real } = systemPairProjectFixture();
+  const { stage: handoff, ...pair } = prior.pair;
+  const { candidate, publication, host } = prior;
+  const raw = { ...prior, schema: 4,
+    host: { ...host, version: publication.version, versions: { ...host.versions, backend: publication.version } },
+    pair: { ...pair, handoff, restore: { ...pair.restore, backend: candidate.runtime } },
+  };
+  real.before.backend = candidate.runtime;
+  real.before.backendCommit = candidate.commit;
+  real.systemPair!.hostReview = hash(raw);
+  real.configuration = { basis: 'retained-next-start', sha256: real.systemPair!.restartSha256 };
+  return { raw, real };
+}

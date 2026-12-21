@@ -41,6 +41,7 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
   const { operation, request, hostReview, review, instance } = task;
   if (process.platform !== 'linux' || task.uid !== process.getuid?.() || task.gid !== process.getgid?.() ||
       !task.uid || !task.gid || instance !== OMNITRON_HOME || !sha.test(hostReview) ||
+      (request.backend === request.target) !== (request.previousBackend !== undefined) ||
       !['prepare', 'apply', 'recover'].includes(operation) ||
       (operation === 'prepare' ? review !== undefined || task.resident : !sha.test(review ?? '') || !task.resident))
     throw Error('Unbound system pair task');
@@ -106,6 +107,7 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
   };
   const result = await runSystemPairUpdate({ operation, ...(review && { digest: review }), instance,
     target: request.target, hostReview, nativeReview, residentReview: resident.review, native,
+    ...(request.previousBackend && { previousBackend: request.previousBackend }),
     stackReviews: task.stackReviews, ...(task.projects && { projects: task.projects }),
     call: (args, options) => callRuntime(runtime, args, options?.timeoutMs, options?.signal) }).catch(async error => {
     // The shared transaction intentionally throws after automatic rollback. Preserve that terminal

@@ -131,6 +131,17 @@ backend and target, both qualification attempts, all three runtime trees
 and archives, and both Fleet receipts to the same owner, epoch and PIDs.
 The recovery set is A/A/B and the proposed set is C/C/C.
 
+For installed applications whose paths change with the owner, the receiving
+controller must already be C. After a separately reviewed successful second
+Fleet handoff use the same A, B, C inputs and both Fleet IDs with
+`--after-backend`. Obtain new previews for each stack and all three runtimes
+after the second completion. Schema 4 binds both completed handoffs, the
+original A owner and guardian, the C backend and the previous B publication.
+The service operator holds the backend and its selector fixed throughout
+the pair transition. Its recovery set is A/A/C. The final C to B handoff
+needs a new independent review on the restored pair.
+Never reuse the earlier A/A/B plan after the second handoff.
+
 Some locally registered projects have a separate archive acceptance instead
 of per-process release stamps. For each such stack, supply one set of
 `--project-review FILE --project-acceptance FILE --project-archive FILE`,

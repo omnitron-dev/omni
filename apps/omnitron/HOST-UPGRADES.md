@@ -774,15 +774,7 @@ owner's mount namespace, the direct parent, account and service cgroup.
 Any other unclaimed process blocks the transition. The operator checks that
 the original compiler exited with its owner before starting a replacement.
 
-The ordinary cold-start protocol cannot move a frozen installation whose
-launch paths depend on the execution owner's package. Preparation refuses
-such a batch before restart admission, including stacks with imported
-releases. Changing those paths requires retained launch configuration and
-a separate, qualified return to the selected backend. Successful project
-rehearsals alone do not qualify this case.
-
-Use the Xec host readiness workflow for a completed backend handoff and one
-staged successor on the same host. Save and independently recheck its schema 3
+Use the Xec host readiness workflow to save and independently recheck the
 plan, including the stack evidence for all three releases. Keep the original
 plan unchanged, with `activationAuthorized` false. A verified package release
 or an independently accepted immutable project must account for every enabled
@@ -791,6 +783,32 @@ path, the delivery and release manifests, the acceptance receipt, the launch
 definition and all declared file hashes. The operator refuses incomplete
 origins, active backups, watches, a local Console, infrastructure changes and
 unconfirmed generations.
+
+Choose the review that matches the actual roles, in owner, guardian and
+backend order. A, B and C denote the three pinned Linux builds.
+
+* Schema 3 covers A/A/B with C staged. A cold return restores A/A/B.
+  The serving startup configuration must match the one the registered
+  projects would load on cold boot. Register a new site's projects before
+  its first launch. Changes to the registry after that launch can invalidate
+  the review even when application generations have stayed the same.
+  Preparation refuses an installed payload tied to the owner's package
+  because an ordinary cold start cannot relocate its executable.
+* Schema 4 covers A/A/C after two separately admitted Fleet handoffs.
+  It requires the actual selector to name C as both active and bootstrap
+  release and B as its immediate predecessor. Save a fresh plan with
+  `--after-backend`. Retain the private launch definitions and the original
+  startup reviews in the service account. Verify every installed payload,
+  including imported applications. Only paths inside an installation may
+  move. The pair changes to C/C/C and returns to A/A/C without a selector
+  revision change. The independent hot return from C to B needs its own
+  current review and acceptance, including the launcher and unchanged
+  application generations.
+
+The isolated transition workflow exercises both cases and the final hot
+return. Require a successful proof from the exact operator and builds
+before scheduling service work. A successful test on the disposable guest
+does not establish permission to interrupt an active host.
 
 The administrator supplies the checked raw JSON plan in a root-owned regular
 file. Its host digest covers the compact JSON serialization of that object.

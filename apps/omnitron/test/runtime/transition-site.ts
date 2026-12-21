@@ -40,7 +40,8 @@ async function observe<T>(what: string, read: () => Promise<T | null>): Promise<
 }
 
 /** One GitHub-hosted VM per test. Never adopt a pre-existing instance or unit. */
-export async function setupTransitionSite({ a, b, c, operator }: Runtimes) {
+export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
+  register: typeof import('./transition-project.js').registerTransitionProjects) {
   const env = process.env;
   assert(process.platform === 'linux' && process.getuid?.() !== 0 && env['CI'] === 'true' &&
     env['GITHUB_ACTIONS'] === 'true' && env['RUNNER_ENVIRONMENT'] === 'github-hosted' &&
@@ -166,6 +167,11 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes) {
     const { selection } = await run(['backend', 'select', original.id]);
     assert.equal(selection.current, original.id);
     assert.equal(selection.revision, 1);
+    const registration = await register({ account, instance, state: instance, run: async args => {
+      assert.equal(args[0], 'project');
+      assert.equal(args[1], 'add');
+      await cli(original.directory, ...args);
+    } }, { a, b, c, operator });
     await cli(original.directory, 'service', 'install', '--scope', 'system', '--prepare');
     await user('/usr/bin/install', '-m', '0600', plan + '/supervision.json', runtime + '/supervision.json');
     const pair = (id: string) => ({ owner: id, backend: id });
@@ -250,7 +256,34 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes) {
     }
     assert.deepEqual(await run(['backend', 'installation']), active);
     assert.deepEqual(await ready(backendCommit), mixed);
-    return { account, instance, state: instance, run, close };
+    // Use the existing hot-upgrade CLI and an independent review for each leg.
+    // A preflight before changing the owner cannot authorize its later return.
+    const switchBackend = async (forward: boolean, checkOnly = false) => {
+      const [from, to] = forward ? [handoff, destination] : [destination, handoff];
+      const before = await run(['backend', 'installation']);
+      assert.equal(before.activation, null);
+      assert.equal(before.selection.current, from.id);
+      assert.equal(before.selection.bootstrap, from.id);
+      const candidate = dist(inputs + (forward ? '/c' : '/b'));
+      const checked = await run(['backend', 'upgrade', candidate, '--check']);
+      assert.equal(checked.checked, true);
+      assert.equal(checked.build.commit, to.commit);
+      assert.equal(checked.admission.targetRuntimeHash, to.id);
+      assert.deepEqual(await run(['backend', 'installation']), before);
+      if (checkOnly) return;
+      const file = home + (forward ? '/to-target.json' : '/to-prior.json');
+      await privateJson(file, { ok: true, data: checked });
+      const result = await run(['backend', 'upgrade', candidate, '--from-check', file]);
+      assert.equal(result.build.commit, to.commit);
+      const current = await run(['backend', 'installation']);
+      assert.equal(current.activation, null);
+      assert.equal(current.selection.current, to.id);
+      assert.equal(current.selection.previous, from.id);
+      assert.equal(current.selection.bootstrap, to.id);
+      assert.equal(current.selection.revision, before.selection.revision + 1);
+    };
+    const receipt = () => user('/usr/bin/head', '-c', '4194304', runtime + '/local-updates/current.json');
+    return { account, instance, state: instance, run, close, switchBackend, registration, receipt };
   } catch (error) {
     try { await close(); } catch (cleanup) { throw new AggregateError([error, cleanup], 'CI setup and cleanup failed'); }
     throw error;

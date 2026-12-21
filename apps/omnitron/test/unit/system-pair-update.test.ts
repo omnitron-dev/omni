@@ -26,7 +26,11 @@ vi.mock('../../src/daemon/system-pair-update-observation.js', async importOrigin
 }));
 vi.mock('../../src/daemon/backend-candidate.js', () => ({ assertBackendMigrationsCompatible: async () => {} }));
 vi.mock('../../src/daemon/owner-reconciliation.js', () => ({ assertCleanManagedShutdown: live.clean }));
-vi.mock('../../src/daemon/managed-runtime.js', () => ({ readManagedRuntime: async () => ({ scope: 'system' }) }));
+vi.mock('../../src/daemon/managed-runtime.js', () => ({ readManagedRuntime: async () => ({ scope: 'system', cwd: home }) }));
+vi.mock('../../src/daemon/startup-config.js', async () => {
+  const { DEFAULT_ECOSYSTEM } = await import('../../src/config/defaults.js');
+  return { loadRegisteredStartupEcosystem: async () => ({ ...DEFAULT_ECOSYSTEM, apps: [] }) };
+});
 vi.mock('../../src/shared/runtime-artifact.js', () => ({ verifyRuntimeArtifact: live.verify }));
 vi.mock('@omnitron-dev/common/process-identity', async importOriginal => ({
   ...await importOriginal<typeof import('@omnitron-dev/common/process-identity')>(),
@@ -100,6 +104,7 @@ function system() {
         trace.push('start ' + direction + ' ' + batch?.ownerArtifact[0] + '/' + batch?.artifact[0]);
         if (direction === 'target' && behavior.failure === 'before') throw Error('The candidate installation failed');
         change(direction);
+        if (options.previousBackend) state.live.revision = plan.before.revision;
         behavior.revision++;
         state.live.retiredPids = [state.live.guardianPid, state.live.backendPid, 31, 32].sort((a, b) => a - b);
         registry.targets[0]!.apps[0]!.status = direction === 'target' && behavior.failure === 'crashed' ? 'crashed' : 'online';
@@ -138,6 +143,62 @@ function system() {
   return { ...state, options, registry, behavior, hold, trace, bindProject, prepare: () => runSystemPairUpdate(options),
     receipt: () => readRuntimeUpdateReceipt(directory), execute };
 }
+
+function installedSystem() {
+  const host = system();
+  host.options.previousBackend = host.plan.before.backend;
+  for (const identity of [host.live, host.plan.before]) {
+    identity.backend = host.plan.target.artifact;
+    identity.backendCommit = host.plan.target.commit;
+  }
+  for (const stack of host.configuration.stacks) {
+    stack.review.selection = { release: 'fixture' };
+    stack.review.targets[0]!.infrastructure = {
+      protocol: 1, mode: 'preserve', digest: sha('7'), checks: [], containers: [],
+    } as NonNullable<typeof stack.review.targets[number]['infrastructure']>;
+    for (const app of [...stack.entries, ...stack.launches]) {
+      app.releaseRoot = path.join(home, 'releases', 'fixture', '.installed', 'a');
+      app.script = path.join(app.releaseRoot, 'index.js');
+    }
+  }
+  return host;
+}
+
+it('retains private application launches on both cold starts with a fixed selected backend', async () => {
+  const host = installedSystem();
+  const { digest, plan } = await host.prepare();
+  expect(plan.configuration).toEqual({ basis: 'retained-next-start', sha256: plan.systemPair!.restartSha256 });
+  expect(JSON.stringify(plan)).not.toContain('private-fixture-value');
+  const start = host.options.native.start;
+  host.options.native.start = async (next, direction) => {
+    await start(next, direction);
+    for (const stack of host.configuration.stacks) {
+      for (const app of stack.launches) {
+        app.releaseRoot = path.join(home, 'releases', 'fixture', '.installed', direction === 'target' ? 'c' : 'a');
+        app.script = path.join(app.releaseRoot, 'index.js');
+      }
+    }
+  };
+  await expect(host.execute('apply', digest)).resolves.toMatchObject({ phase: 'accepted' });
+  await expect(host.execute('recover', digest)).resolves.toMatchObject({ phase: 'rolled-back',
+    acceptance: { owner: sha('a'), guardian: sha('a'), backend: sha('c') } });
+  expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'stop target', 'start previous a/c']);
+});
+
+it('never regenerates a missing private launch snapshot at application time', async () => {
+  const host = installedSystem();
+  const { digest, plan } = await host.prepare();
+  await fs.unlink(path.join(host.directory, 'configuration-' + plan.configuration!.sha256 + '.json'));
+  await expect(host.execute('apply', digest)).rejects.toThrow(/configuration|retained|ENOENT/i);
+  expect(host.trace).toEqual([]);
+});
+
+it('does not accept a predecessor unless the backend is already at the target', async () => {
+  const host = system();
+  host.options.previousBackend = sha('b');
+  await expect(host.prepare()).rejects.toThrow(/completed backend handoff/);
+  expect(host.trace).toEqual([]);
+});
 
 it.each(['changed', 'missing', 'reused'])('refuses a %s compiler before any service retirement', async fault => {
   const host = system();
@@ -232,7 +293,7 @@ it('proves a clean unclaimed startup owner and the source inventory before resto
   await expect(host.execute('apply', digest)).rejects.toThrow(/rolled-back/);
   expect(retire).toHaveBeenCalledExactlyOnceWith(plan.before);
   expect(live.clean).toHaveBeenCalledTimes(2);
-  expect(live.clean).toHaveBeenLastCalledWith({ scope: 'system' }, solitary, [plan.before.ownerPid, ...plan.before.retiredPids]);
+  expect(live.clean).toHaveBeenLastCalledWith({ scope: 'system', cwd: home }, solitary, [plan.before.ownerPid, ...plan.before.retiredPids]);
   expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'start previous a/b']);
   await host.execute('recover', digest);
   expect(retire).toHaveBeenCalledTimes(1);
@@ -290,7 +351,7 @@ it('uses the recorded empty-owner retirement on recovery without issuing another
   expect(await host.receipt()).toMatchObject({ phase: 'recovery-required' });
   expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
   await expect(host.execute('recover', digest)).resolves.toMatchObject({ phase: 'rolled-back' });
-  expect(live.clean).toHaveBeenLastCalledWith({ scope: 'system' }, solitary, [21, 22, 23, 31, 32]);
+  expect(live.clean).toHaveBeenLastCalledWith({ scope: 'system', cwd: home }, solitary, [21, 22, 23, 31, 32]);
   expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'start previous a/b']);
 });
 

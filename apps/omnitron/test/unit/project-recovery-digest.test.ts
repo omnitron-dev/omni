@@ -32,6 +32,22 @@ async function identity(file: string) {
     sha256: createHash('sha256').update(await fs.readFile(file)).digest('hex') };
 }
 
+it('checks the cold startup project without opening a writable registry or registering cwd', async () => {
+  const { root, store, registry } = await fixture();
+  const folder = path.join(root, 'project');
+  await fs.mkdir(folder);
+  const configPath = path.join(folder, 'omnitron.config.js');
+  await fs.writeFile(configPath, 'export default {}');
+  const digest = registry.recoveryDigest();
+  const before = await identity(store.dbPath), wal = await identity(store.dbPath + '-wal');
+  expect(ProjectRegistry.readStartupProject(store.dbPath, root, digest)).toEqual({ name: 'example', configPath });
+  expect(() => ProjectRegistry.readStartupProject(store.dbPath, root, 'a'.repeat(64))).toThrow('changed');
+  await fs.writeFile(path.join(root, 'omnitron.config.ts'), '');
+  expect(() => ProjectRegistry.readStartupProject(store.dbPath, root, digest)).toThrow('No registered');
+  expect(await identity(store.dbPath)).toEqual(before);
+  expect(await identity(store.dbPath + '-wal')).toEqual(wal);
+});
+
 it('checks every cold claim in the same transaction as lifecycle evidence', async () => {
   const { store } = await fixture();
   const unclaimedBatch = '4'.repeat(64), key = 'lifecycle:cold-start:example/dev';

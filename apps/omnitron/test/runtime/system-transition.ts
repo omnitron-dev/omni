@@ -8,9 +8,11 @@ import type { Native } from './transition-evidence.js';
 const source = (name: string) => tsImport(name, import.meta.url);
 const { verifyRuntimeArtifact } = await source('../../src/shared/runtime-artifact.ts') as typeof import('../../src/shared/runtime-artifact.js');
 const { parsePairPlan } = await source('../../src/commands/systemd-pair-plan.ts') as typeof import('../../src/commands/systemd-pair-plan.js');
-const { observeTransitionSite, assertChangedSite } = await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
+const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary } =
+  await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
 const { setupTransitionSite } = await source('./transition-site.ts') as typeof import('./transition-site.js');
-const { installTransitionProjects, verifyTransitionProjects } = await source('./transition-project.ts') as typeof import('./transition-project.js');
+const { registerTransitionProjects, installTransitionProjects, verifyTransitionProjects } =
+  await source('./transition-project.ts') as typeof import('./transition-project.js');
 
 // This job installs the real unit names. Refuse developer machines, shared
 // runners, existing service directories and any root invocation.
@@ -121,59 +123,93 @@ await checkAdministratorPath(sharedNode);
 await checkAdministratorPath(builds.operator + '/packages/0/dist/cli/omnitron.js');
 const started = new Date().toISOString();
 mark('install-source-pair-and-handoff');
-const site = await setupTransitionSite(builds);
+const site = await setupTransitionSite(builds, registerTransitionProjects);
 try {
   mark('start-two-independent-projects');
-  const projects = await installTransitionProjects(site, builds);
-  mark('review-six-stack-previews');
-  const observer = observeTransitionSite(site, owner, backend, target);
-  const { plan, revision, host, hostReview } = await observer.plan(projects, started);
-  const evidence = parsePairPlan(plan, hostReview);
-  assert.equal(evidence.stacks.length, 2);
-  const source = path.join(tmp, 'isolated-system-plan.json');
-  const file = path.join(base, 'plan.json');
-  await fs.writeFile(source, JSON.stringify(plan), { flag: 'wx', mode: 0o600 });
-  await root('/usr/bin/install', '-m', '0600', source, file);
-  const invoke = async (operation: string, phase: string, review?: string) => {
-    mark(operation);
-    const reply = await $.execute({
-      command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
-      args: ['-n', '--', '/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
-        sharedNode, builds.operator + '/packages/0/dist/cli/omnitron.js', '--json',
-        'service', 'system-transition', operation, '--account', site.account, '--instance', site.instance,
-        '--state', site.state, '--revision', String(revision), '--plan', file, '--host-review', hostReview,
-        ...(review ? ['--review', review] : [])],
-    });
-    if (reply.exitCode !== 0) {
-      await reportGroupCounts().catch(() => mark('group-sample-unavailable'));
-      throw Error(operation + ' failed on the isolated host: ' + (reply.stdout || reply.stderr).slice(-1024));
-    }
-    const { ok, data } = JSON.parse(reply.stdout);
-    assert.equal(ok, true);
-    assert.equal(data.phase, phase);
-    assert.equal(data.hostReview, hostReview);
-    assert.match(data.review, /^[a-f0-9]{64}$/);
-    if (review) assert.equal(data.review, review);
-    assert.deepEqual([...data.stacks].sort(), host.stacks);
-    assert.equal(data.applications, host.apps.length);
-    return data.review as string;
+  const projects = await installTransitionProjects(site, site.registration);
+  const { installTransitionRelease, verifyTransitionRelease } =
+    await source('./transition-release.ts') as typeof import('./transition-release.js');
+  const roundTrip = async (observer: ReturnType<typeof observeTransitionSite>, fixed: boolean) => {
+    const prefix = fixed ? 'retained' : 'mixed';
+    mark(prefix + '-stack-previews');
+    const { plan, revision, host, hostReview } = await observer.plan(projects, started);
+    const evidence = parsePairPlan(plan, hostReview);
+    assert.equal(evidence.stacks.length, fixed ? 3 : 2);
+    assert.equal(evidence.previousBackend, fixed ? backend.runtime : undefined);
+    const source = path.join(tmp, prefix + '-isolated-system-plan.json');
+    const file = path.join(base, prefix + '-plan.json');
+    await fs.writeFile(source, JSON.stringify(plan), { flag: 'wx', mode: 0o600 });
+    await root('/usr/bin/install', '-m', '0600', source, file);
+    const invoke = async (operation: string, phase: string, review?: string) => {
+      mark(prefix + '-' + operation);
+      const reply = await $.execute({
+        command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
+        args: ['-n', '--', '/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+          sharedNode, builds.operator + '/packages/0/dist/cli/omnitron.js', '--json',
+          'service', 'system-transition', operation, '--account', site.account, '--instance', site.instance,
+          '--state', site.state, '--revision', String(revision), '--plan', file, '--host-review', hostReview,
+          ...(review ? ['--review', review] : [])],
+      });
+      if (reply.exitCode !== 0 || review && JSON.parse(reply.stdout)?.data?.phase !== phase) {
+        if (review) {
+          try {
+            console.log(JSON.stringify({ stage: 'instance-receipt', ...receiptSummary(await site.receipt(), review) }));
+          } catch { mark('instance-receipt-unavailable'); }
+        }
+        await reportGroupCounts().catch(() => mark('group-sample-unavailable'));
+        throw Error(operation + ' failed on the isolated host: ' + (reply.stdout || reply.stderr).slice(-1024));
+      }
+      const { ok, data } = JSON.parse(reply.stdout);
+      assert.equal(ok, true);
+      assert.equal(data.phase, phase);
+      assert.equal(data.hostReview, hostReview);
+      assert.match(data.review, /^[a-f0-9]{64}$/);
+      if (review) assert.equal(data.review, review);
+      assert.deepEqual([...data.stacks].sort(), host.stacks);
+      assert.equal(data.applications, host.apps.length);
+      return data.review as string;
+    };
+    const review = await invoke('prepare', 'prepared');
+    assert.deepEqual(await observer.read(false), { host, revision }, 'Preparation must leave the live site intact');
+    await invoke('apply', 'accepted', review);
+    const applied = await observer.read(true);
+    assert.equal(applied.revision, revision + (fixed ? 0 : 1));
+    assertChangedSite(host, applied.host);
+    await verifyTransitionProjects(site);
+    if (fixed) await verifyTransitionRelease(site);
+    await invoke('recover', 'rolled-back', review);
+    const restored = await observer.read(false);
+    assert.equal(restored.revision, revision + (fixed ? 0 : 2));
+    assertChangedSite(host, restored.host);
+    assertChangedSite(applied.host, restored.host);
+    await verifyTransitionProjects(site);
+    if (fixed) await verifyTransitionRelease(site);
+    return { hostReview, review, stacks: host.stacks.length, applications: host.apps.length,
+      revisions: [revision, applied.revision, restored.revision], restored: restored.host };
   };
-  const review = await invoke('prepare', 'prepared');
-  assert.deepEqual(await observer.read(false), { host, revision }, 'Preparation must leave the live site intact');
-  await invoke('apply', 'accepted', review);
-  const applied = await observer.read(true);
-  assert.equal(applied.revision, revision + 1);
-  assertChangedSite(host, applied.host);
+  const { restored: mixedReturn, ...mixed } = await roundTrip(observeTransitionSite(site, owner, backend, target), false);
+  assert.equal(mixedReturn.apps.length, 2);
+  mark('install-imported-application');
+  await installTransitionRelease(site, builds);
+  const observer = observeTransitionSite(site, owner, backend, target, true);
+  const before = await observer.read(false, false);
+  mark('review-and-upgrade-backend');
+  await site.switchBackend(true);
+  const current = await observer.read(false);
+  assertHotHandoff(before.host, current.host);
+  await site.switchBackend(false, true);
+  assert.deepEqual(await observer.read(false), current);
+  const { restored, ...retained } = await roundTrip(observer, true);
+  mark('review-and-restore-backend');
+  await site.switchBackend(false);
+  const final = await observer.read(false, false);
+  assertHotHandoff(restored, final.host);
+  assert.equal(final.revision, before.revision + 2);
   await verifyTransitionProjects(site);
-  await invoke('recover', 'rolled-back', review);
-  const restored = await observer.read(false);
-  assert.equal(restored.revision, revision + 2);
-  assertChangedSite(host, restored.host);
-  assertChangedSite(applied.host, restored.host);
-  await verifyTransitionProjects(site);
-  await fs.writeFile(outfile, JSON.stringify({ schema: 1, operator: operatorHash, owner: owner.runtime, backend: backend.runtime,
-    target: target.runtime, applied: true, restored: true, hostReview, review, stacks: host.stacks.length,
-    applications: host.apps.length, revisions: [revision, applied.revision, restored.revision] }), { mode: 0o600, flag: 'wx' });
+  await verifyTransitionRelease(site);
+  await fs.writeFile(outfile, JSON.stringify({ schema: 2, operator: operatorHash, owner: owner.runtime, backend: backend.runtime,
+    target: target.runtime, applied: true, restored: true, mixed, retained, finalRevision: final.revision }),
+  { mode: 0o600, flag: 'wx' });
   mark('verified-return');
 } finally {
   await site.close();

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 
 import { parsePairPlan, assertPairPlan } from '../../src/commands/systemd-pair-plan.js';
-import { systemPairPlanFixture as fixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
+import { systemPairPlanFixture as fixture, systemPairHandoffFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
 import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -27,12 +27,78 @@ it('binds both qualified Fleets, consumer release, sampled workers and all retai
   const { raw, real } = fixture();
   const binding = parsePairPlan(raw, hash(raw));
   expect(binding.request).toEqual({ ...raw.pair.restore, target: raw.candidate.runtime });
+  expect(binding).not.toHaveProperty('previousBackend');
   expect(binding.hostReview).toBe(real.systemPair!.hostReview);
   expect(binding.additionalWorkers).toBe(1);
   expect(binding.apps[0]!.release?.id).toBe('retained');
   assertPairPlan(binding, real);
   raw.host.apps.pop();
   assertPairPlan(binding, real);
+});
+
+it('keeps the active backend through both cold starts after two completed handoffs', () => {
+  const { raw, real } = systemPairHandoffFixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  expect(binding.request).toEqual({
+    owner: raw.ownerBaseline.runtime, guardian: raw.ownerBaseline.runtime,
+    backend: raw.candidate.runtime, target: raw.candidate.runtime,
+  });
+  expect(binding.previousBackend).toBe(raw.baseline.runtime);
+  expect(binding.backendCommit).toBe(raw.candidate.commit);
+  expect(binding.apps.map(app => app.release?.id ?? null)).toEqual(['retained', null]);
+  assertPairPlan(binding, real);
+  const { previousBackend, ...missing } = binding;
+  expect(() => assertPairPlan(missing, real)).toThrow('retained launch');
+  for (const invalid of ['', raw.candidate.runtime, raw.ownerBaseline.runtime])
+    expect(() => assertPairPlan({ ...binding, previousBackend: invalid }, real)).toThrow('retained launch');
+  real.before.backend = previousBackend!;
+  expect(() => assertPairPlan(binding, real)).toThrow('native role');
+});
+
+it('allows the exact retained configuration only after the second backend handoff', () => {
+  const { raw, real } = systemPairHandoffFixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  const retained = real.configuration!;
+  const staged = fixture();
+  const original = parsePairPlan(staged.raw, hash(staged.raw));
+  expect(() => assertPairPlan(original, { ...staged.real, configuration: retained })).toThrow('retained launch');
+  delete real.configuration;
+  expect(() => assertPairPlan(binding, real)).toThrow('retained launch');
+  for (const configuration of [null, {}, { ...retained, sha256: hash('other') }, { ...retained, basis: 'other' },
+    { ...retained, unchecked: true }]) {
+    Object.assign(real, { configuration });
+    expect(() => assertPairPlan(binding, real)).toThrow('retained launch');
+  }
+});
+
+const handoffChanges: Record<string, (plan: ReturnType<typeof systemPairHandoffFixture>['raw']) => void> = {
+  'completed handoff marked as staged': plan => { plan.schema = 3; },
+  'absent handoff': plan => { Reflect.deleteProperty(plan.pair, 'handoff'); },
+  'completed and staged together': plan => { Object.assign(plan.pair, { stage: plan.pair.handoff }); },
+  'reused rollout': plan => { plan.pair.fleet.id = plan.pair.handoff.id; },
+  'earlier rollout': plan => { plan.rollout = plan.pair.fleet.id; },
+  'overlapping transitions': plan => { plan.pair.handoff.createdAt = plan.pair.fleet.createdAt; },
+  'previous host version': plan => {
+    plan.host.version = plan.backendPublication.version;
+    plan.host.versions.backend = plan.host.version;
+  },
+  'stale version stamp': plan => { plan.host.versions.backend = plan.backendPublication.version; },
+  'previous backend identity': plan => { plan.pair.restore.backend = plan.baseline.runtime; },
+  'new owner in original pair': plan => { plan.pair.restore.owner = plan.candidate.runtime; },
+  'old guardian in target pair': plan => { plan.pair.target.guardian = plan.ownerBaseline.runtime; },
+  'missing intermediate build': plan => { Reflect.deleteProperty(plan, 'baseline'); },
+  'missing intermediate runtime review': plan => { plan.pair.stackReviews.runtimes.splice(1, 1); },
+  'different intermediate intent': plan => { plan.pair.stackReviews.runtimes[1]!.intent = hash('changed'); },
+  'absent qualification': plan => { Reflect.deleteProperty(plan, 'backendQualification'); },
+  'unproven project': plan => { plan.pair.projects = []; },
+  'empty applications': plan => { plan.host.apps = []; },
+  'missing stack reviews': plan => { plan.pair.stackReviews.stacks = []; },
+  'unauthorized activation': plan => { plan.activationAuthorized = true; },
+};
+it.each(Object.keys(handoffChanges))('refuses a rehashed post-handoff plan with %s', key => {
+  const { raw } = systemPairHandoffFixture();
+  handoffChanges[key]!(raw);
+  expect(() => parsePairPlan(raw, hash(raw))).toThrow();
 });
 
 it('does not accept the CLI envelope or permit a stale digest over a newer plan', () => {
@@ -115,10 +181,11 @@ const internalChanges: Record<string, (plan: RuntimeUpdatePlan) => void> = {
   'intent': plan => { plan.infrastructure.digest = hash('other'); },
 };
 it.each(Object.keys(internalChanges))('refuses an internal observation with changed %s', key => {
-  const { raw, real } = fixture();
-  const binding = parsePairPlan(raw, hash(raw));
-  internalChanges[key]!(real);
-  expect(() => assertPairPlan(binding, real)).toThrow();
+  for (const { raw, real } of [fixture(), systemPairHandoffFixture()]) {
+    const binding = parsePairPlan(raw, hash(raw));
+    internalChanges[key]!(real);
+    expect(() => assertPairPlan(binding, real)).toThrow();
+  }
 });
 
 it('binds an independent project only to a complete native working-tree stack and its original definition', () => {

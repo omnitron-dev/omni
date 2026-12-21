@@ -5,6 +5,34 @@ import type { SystemPairProject } from '../../src/shared/dto/runtime-update.js';
 import { inventory } from '../../../../.xec/host-update/inventory.js';
 import { compareStackReviews } from '../../../../.xec/host-update/stack-reviews.js';
 
+const phases = ['draining', 'stopping', 'starting', 'verifying', 'failed', 'accepted',
+  'stopping-candidate', 'restoring', 'rolled-back', 'aborted', 'recovery-required'];
+const reasons = new Map([
+  ['System restart configuration changed since review', 'restart-intent'],
+  ['The private review differs from the reviewed execution inventory', 'inventory'],
+  ['System stack definitions, selection or launch inventory changed', 'stack-definition'],
+  ['The system pair did not start the reviewed owner and backend', 'roles'],
+  ['The serving system pair changed or cannot attest its roles', 'identity'],
+  ['The registered startup ecosystem differs from the serving watch configuration', 'startup-config'],
+  ['Release declarations or infrastructure changed on startup', 'start-review'],
+  ['Preservation policy changed during system pair update', 'preservation'],
+  ['Retained infrastructure changed during replacement', 'infrastructure'],
+  ['Retained release or launch inventory changed', 'release'],
+  ['A reviewed application failed on startup', 'application'],
+  ['Unconfirmed system pair observation', 'observation'],
+]);
+
+/** An isolated failure must not expose free-form messages or the private plan. */
+export function receiptSummary(raw: string, digest: string) {
+  const record = JSON.parse(raw);
+  if (!/^[a-f0-9]{64}$/.test(digest) || record?.digest !== digest || record.protocol !== 1 ||
+      !phases.includes(record.phase)) throw Error('Missing current transition receipt');
+  const reason = (message: unknown) => typeof message === 'string' ? reasons.get(message) ?? 'other' : null;
+  return { phase: record.phase, entered: phases.filter(name => Object.hasOwn(record.phaseEnteredAt ?? {}, name)),
+    original: reason(record.error), recovery: reason(record.recoveryError),
+    restoreAttempted: record.restoreAttempted === true, retirementRecorded: !!record.rollbackOwner };
+}
+
 export interface Native {
   runtime: string;
   commit: string;
@@ -45,25 +73,37 @@ export function assertChangedSite(before: Status, after: Status) {
   }
 }
 
-export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native) {
+export function assertHotHandoff(before: Status, after: Status) {
+  assert.equal(after.ownerId, before.ownerId);
+  assert.equal(after.pids.guardian, before.pids.guardian);
+  assert.equal(after.pids.owner, before.pids.owner);
+  assert.notEqual(after.pids.backend, before.pids.backend);
+  assert(after.epoch > before.epoch);
+  assert.deepEqual(after.stacks, before.stacks);
+  assert.deepEqual(after.apps, before.apps);
+}
+
+export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native, imported = false) {
   assert.equal(b.commit, prior.commit);
   assert.equal(c.commit, next.commit);
   const nodeId = randomUUID();
-  const read = async (onTarget: boolean) => {
+  const read = async (onTarget: boolean, fixedBackend = imported) => {
     // The fixture has no remote controller. Bind its local status sample to one
     // run-scoped node ID, keeping every real native and application identity.
     const status = await site.run(['status']) as { target: string; nodeId: string; via: string };
     assert.equal(status.nodeId, 'local');
     assert.equal(status.via, 'unix');
-    const host = inventory({ ...status, nodeId }, nodeId, onTarget ? c.commit : a.commit, onTarget ? undefined : prior);
-    assert.equal(host.apps.length, 2);
-    assert.equal(host.stacks.length, 2);
+    const host = inventory({ ...status, nodeId }, nodeId, onTarget ? c.commit : a.commit,
+      onTarget ? undefined : fixedBackend ? next : prior);
+    assert.equal(host.apps.length, imported ? 3 : 2);
+    assert.equal(host.stacks.length, imported ? 3 : 2);
     const installed = await site.run(['backend', 'installation']) as {
-      activation: unknown; selection: { current: string; bootstrap: string; revision: number };
+      activation: unknown; selection: { current: string; bootstrap: string; revision: number; previous: string };
     };
     assert.equal(installed.activation, null);
-    assert.equal(installed.selection.current, onTarget ? c.runtime : b.runtime);
-    assert.equal(installed.selection.bootstrap, b.runtime, 'The installed launcher must stay bound to the initial backend');
+    assert.equal(installed.selection.current, onTarget || fixedBackend ? c.runtime : b.runtime);
+    assert.equal(installed.selection.bootstrap, fixedBackend ? c.runtime : b.runtime);
+    if (fixedBackend) assert.equal(installed.selection.previous, b.runtime);
     assert(Number.isSafeInteger(installed.selection.revision) && installed.selection.revision > 0);
     return { host, revision: installed.selection.revision };
   };
@@ -78,10 +118,11 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
       }
       const { host, revision } = observed;
       const now = new Date().toISOString();
+      const second = { id: randomUUID(), createdAt: now, updatedAt: now };
       const pair = {
         fleet: { id: randomUUID(), createdAt: started, updatedAt: now },
-        stage: { id: randomUUID(), createdAt: now, updatedAt: now },
-        restore: { owner: a.runtime, guardian: a.runtime, backend: b.runtime },
+        ...(imported ? { handoff: second } : { stage: second }),
+        restore: { owner: a.runtime, guardian: a.runtime, backend: imported ? c.runtime : b.runtime },
         target: { owner: c.runtime, guardian: c.runtime, backend: c.runtime },
         selectionVerified: false, recoveryVerified: false,
       };
@@ -90,16 +131,16 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
         reports.push(await site.run(['stack', 'stop', ...stack.split('/'), '--keep-infrastructure',
           '--for-runtime', build.runtime, '--dry-run']));
       }
-      const stackReviews = await compareStackReviews(host, pair, reports);
-      assert.deepEqual(await read(false), observed, 'The process inventory moved during six stack reviews');
+      const stackReviews = await compareStackReviews(host, pair, reports, b.runtime);
+      assert.deepEqual(await read(false), observed, 'The process inventory moved during stack reviews');
       const bindings = projects.map(project => {
         const review = stackReviews.stacks.find((row: { stack: string }) => row.stack === project.stack);
         assert(review?.definitionSha256);
         return { ...project, definitionSha256: review.definitionSha256 };
       });
       const plan = {
-        schema: 3, kind: 'linux-host-readiness', requestedScope: 'system', activationAuthorized: false,
-        ownerBaseline: a, baseline: b, candidate: c, host, rollout: pair.stage.id,
+        schema: imported ? 4 : 3, kind: 'linux-host-readiness', requestedScope: 'system', activationAuthorized: false,
+        ownerBaseline: a, baseline: b, candidate: c, host, rollout: second.id,
         backendPublication: prior, publication: next,
         backendQualification: { workflowCommit: b.commit, sourceRun: 50630114063, sourceAttempt: 1 },
         qualification: { workflowCommit: c.commit, sourceRun: 50670453497, sourceAttempt: 2 },

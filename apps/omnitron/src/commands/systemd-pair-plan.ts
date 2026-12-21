@@ -57,8 +57,8 @@ const resourceSchema = z.strictObject({
   schemaScope: z.enum(['node', 'enrolled-node', 'all']), database: sha.nullable(),
   containers: z.array(z.strictObject({ name, id: sha })),
 });
-const schema = z.strictObject({
-  schema: z.literal(3), kind: z.literal('linux-host-readiness'), requestedScope: z.literal('system'),
+const hostFields = {
+  kind: z.literal('linux-host-readiness'), requestedScope: z.literal('system'),
   activationAuthorized: z.literal(false), rollout: id,
   ownerBaseline: build, baseline: build, candidate: build, backendPublication: publication, publication,
   backendQualification: qualification, qualification,
@@ -68,16 +68,20 @@ const schema = z.strictObject({
     versions: z.strictObject({ backend: version, owner: version, guardian: version }),
     stacks: z.array(scope).min(1).max(1000), apps: z.array(application).min(1),
   }),
-  pair: z.strictObject({
-    fleet, stage: fleet, restore: roles, target: roles, selectionVerified: z.literal(false), recoveryVerified: z.literal(false),
-    projects: z.array(project).min(1).max(1000).optional(),
-    stackReviews: z.strictObject({
-      windowMinutes: positive.max(60), resources: resourceSchema,
-      runtimes: z.array(z.strictObject({ runtime: sha, intent: sha })).length(3),
-      stacks: z.array(z.strictObject({ stack: scope, revision: count, digest: sha, definitionSha256: sha })).min(1),
-    }),
+};
+const pairFields = {
+  fleet, restore: roles, target: roles, selectionVerified: z.literal(false), recoveryVerified: z.literal(false),
+  projects: z.array(project).min(1).max(1000).optional(),
+  stackReviews: z.strictObject({
+    windowMinutes: positive.max(60), resources: resourceSchema,
+    runtimes: z.array(z.strictObject({ runtime: sha, intent: sha })).length(3),
+    stacks: z.array(z.strictObject({ stack: scope, revision: count, digest: sha, definitionSha256: sha })).min(1),
   }),
-});
+};
+const schema = z.discriminatedUnion('schema', [
+  z.strictObject({ schema: z.literal(3), ...hostFields, pair: z.strictObject({ ...pairFields, stage: fleet }) }),
+  z.strictObject({ schema: z.literal(4), ...hostFields, pair: z.strictObject({ ...pairFields, handoff: fleet }) }),
+]);
 
 interface PairApplication {
   handleKey: string;
@@ -88,6 +92,8 @@ interface PairApplication {
 
 export interface PairPlan {
   request: { owner: string; guardian: string; backend: string; target: string };
+  /** After the second Fleet handoff the cold return keeps C selected. B is the prior backend. */
+  previousBackend?: string;
   hostReview: string;
   nodeId: string;
   ownerId: string;
@@ -120,21 +126,25 @@ export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
   requirePlan(sha.safeParse(hostReview).success && json && createHash('sha256').update(json).digest('hex') === hostReview,
     'host review digest changed');
   const parsed = schema.safeParse(JSON.parse(json));
-  requirePlan(parsed.success, 'expected a complete schema 3 assessment and exact application origins');
+  requirePlan(parsed.success, 'expected a complete schema 3 or 4 assessment and exact application origins');
   const { ownerBaseline: a, baseline: b, candidate: c, pair, host, rollout, publication: current, backendPublication: previous,
     qualification: ci, backendQualification: prior } = parsed.data;
   const builds = [a, b, c];
+  const handedOff = parsed.data.schema === 4;
+  const liveBackend = handedOff ? c : b;
+  const second = parsed.data.schema === 4 ? parsed.data.pair.handoff : parsed.data.pair.stage;
   requirePlan(builds.every(item => item.commit !== item.previous && item.node === a.node && item.arch === a.arch) &&
     b.previous === a.commit && c.previous === b.commit && unique(builds.map(item => item.commit)) &&
     unique(builds.map(item => item.runtime)) && unique(builds.map(item => item.runId)) &&
     unique(builds.map(item => item.archive)) && current.commit === c.commit && previous.commit === b.commit &&
-    host.version === previous.version && host.versions.backend === host.version && host.versions.owner === host.versions.guardian &&
+    host.version === (handedOff ? current : previous).version &&
+    host.versions.backend === host.version && host.versions.owner === host.versions.guardian &&
     prior.sourceRun !== ci.sourceRun && (!ci.verifiedJob || ci.intent), 'broken build or publication chain');
-  const { stage, fleet: completed, restore, target, stackReviews } = pair;
-  requirePlan(rollout === stage.id && completed.id !== stage.id &&
+  const { fleet: completed, restore, target, stackReviews } = pair;
+  requirePlan(rollout === second.id && completed.id !== second.id &&
     Date.parse(completed.createdAt) <= Date.parse(completed.updatedAt) &&
-    Date.parse(completed.updatedAt) <= Date.parse(stage.createdAt) && Date.parse(stage.createdAt) <= Date.parse(stage.updatedAt) &&
-    restore.owner === a.runtime && restore.guardian === a.runtime && restore.backend === b.runtime &&
+    Date.parse(completed.updatedAt) <= Date.parse(second.createdAt) && Date.parse(second.createdAt) <= Date.parse(second.updatedAt) &&
+    restore.owner === a.runtime && restore.guardian === a.runtime && restore.backend === liveBackend.runtime &&
     Object.values(target).every(value => value === c.runtime), 'inconsistent Fleet transitions or role bindings');
   const { containers, database } = stackReviews.resources;
   requirePlan(unique(containers.map(item => item.name)) && unique([database, ...containers.map(item => item.id)]) &&
@@ -178,7 +188,8 @@ export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
   return {
     request: { ...restore, target: c.runtime }, hostReview, nodeId: host.nodeId, ownerId: host.ownerId, epoch: host.epoch,
     ownerPid: host.pids.owner, guardianPid: host.pids.guardian, backendPid: host.pids.backend,
-    ownerCommit: a.commit, backendCommit: b.commit, targetCommit: c.commit, stackReviews: stackReviews.stacks,
+    ownerCommit: a.commit, backendCommit: liveBackend.commit, targetCommit: c.commit, stackReviews: stackReviews.stacks,
+    ...(handedOff && { previousBackend: b.runtime }),
     ...(pair.projects && { projects: pair.projects }),
     apps, pids, additionalWorkers, stacks: host.stacks, resources: stackReviews.resources, infrastructureDigest: stackReviews.runtimes[2]!.intent,
   };
@@ -187,12 +198,20 @@ export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
 /** Compare the original admission, including the saved return image, before either native direction. */
 export function assertPairPlan(binding: PairPlan, plan: RuntimeUpdatePlan): void {
   const { before, target, infrastructure, systemPair } = plan;
-  const { request, hostReview, resources } = binding;
+  const { request, hostReview, resources, previousBackend } = binding;
   const hash = (value: unknown) => sha.safeParse(value).success;
+  // A retained launch always starts the target backend, including on rollback.
+  // Only the completed second handoff permits this in both directions.
+  requirePlan(previousBackend === undefined
+    ? request.backend !== request.target && plan.configuration === undefined
+    : hash(previousBackend) && unique([request.owner, previousBackend, request.target]) &&
+      request.backend === request.target && binding.backendCommit === binding.targetCommit &&
+      isDeepStrictEqual(plan.configuration, { basis: 'retained-next-start', sha256: systemPair?.restartSha256 }),
+  'the retained launch does not match the reviewed backend handoff');
   requirePlan(plan.protocol === 1 && plan.stackAdmissionProtocol === 1 && systemPair?.hostReview === hostReview &&
     isDeepStrictEqual(systemPair.projects, binding.projects) &&
     [systemPair.nativeReview, systemPair.residentReview, systemPair.restartSha256, systemPair.intentSha256].every(hash) &&
-    !plan.configuration && !plan.consolePublication && !plan.consoleReservation && before.console === null && before.consoleCommit === null &&
+    !plan.consolePublication && !plan.consoleReservation && before.console === null && before.consoleCommit === null &&
     !plan.watches.length && !plan.backupOperations.length && before.scope === 'system' &&
     positive.safeParse(before.revision).success && before.ownerLifetime && before.ownerId === binding.ownerId &&
     before.ownerPid === binding.ownerPid && before.guardianPid === binding.guardianPid && before.backendPid === binding.backendPid &&

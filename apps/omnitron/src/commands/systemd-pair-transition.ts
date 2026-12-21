@@ -133,7 +133,8 @@ export async function systemTransitionCommand(operation: string, options: Transi
     const binding = parsePairPlan(raw, hostReview);
     const { uid, gid, group } = systemPairHost.identity(account);
     const site = { account, home: instance, state };
-    const task: PairTask = { operation, uid, gid, instance, request: { ...binding.request, revision: Number(revision) },
+    const task: PairTask = { operation, uid, gid, instance, request: { ...binding.request, revision: Number(revision),
+      ...(binding.previousBackend && { previousBackend: binding.previousBackend }) },
       hostReview, stackReviews: binding.stackReviews, ...(review && { review }),
       ...(binding.projects && { projects: binding.projects }) };
     const properties = workerProperties(site, task.request, group);

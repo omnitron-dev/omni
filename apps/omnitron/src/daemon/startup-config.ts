@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { loadDaemonBootConfig, loadEcosystemConfigFile } from '../config/loader.js';
 import { DEFAULT_DAEMON_CONFIG } from '../config/defaults.js';
 import { ProjectRegistry } from '../project/registry.js';
@@ -16,7 +17,11 @@ export async function loadStartupEcosystem(cwd: string) {
 }
 
 /** The input an older resident owner reads before accepting its controller. */
-export async function loadRegisteredStartupEcosystem(cwd: string) {
+export async function loadRegisteredStartupEcosystem(cwd: string, review?: { home: string; digest: string }) {
+  if (review) {
+    const project = ProjectRegistry.readStartupProject(path.join(review.home, 'data/daemon-state.db'), cwd, review.digest);
+    return { ...await loadEcosystemConfigFile(project.configPath), project: project.name };
+  }
   const registry = ProjectRegistry.open();
   const detected = registry.autoDetect(cwd);
   const projectName = detected?.name ?? registry.list()[0]?.name;

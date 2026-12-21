@@ -1,5 +1,15 @@
 import { it, expect } from 'vitest';
-import { assertChangedSite } from './transition-evidence.js';
+import { assertChangedSite, assertHotHandoff, receiptSummary } from './transition-evidence.js';
+
+it('separates original and rollback failures without echoing the instance journal', () => {
+  const digest = 'a'.repeat(64);
+  const raw = JSON.stringify({ protocol: 1, digest, phase: 'recovery-required', restoreAttempted: true,
+    phaseEnteredAt: { restoring: 'private', verifying: 'private', private: true },
+    error: 'System restart configuration changed since review', recoveryError: 'private', plan: { private: true } });
+  expect(receiptSummary(raw, digest)).toEqual({ phase: 'recovery-required', entered: ['verifying', 'restoring'],
+    original: 'restart-intent', recovery: 'other', restoreAttempted: true, retirementRecorded: false });
+  expect(() => receiptSummary(raw, 'b'.repeat(64))).toThrow('Missing current');
+});
 
 function sample(offset: number) {
   return {
@@ -18,6 +28,15 @@ it('requires fresh service and application identities on both legs and after ret
   assertChangedSite(initial, returned);
   returned.apps[0]!.pid = initial.pids.backend;
   expect(() => assertChangedSite(initial, returned)).toThrow('survived');
+});
+
+it('checks controller replacement without process or generation changes on each hot handoff', () => {
+  const source = sample(100);
+  const after = { ...source, epoch: 101, pids: { ...source.pids, backend: 200 } };
+  assertHotHandoff(source, after);
+  for (const change of [{ epoch: 100 }, { ownerId: 'other' }, { pids: source.pids },
+    { pids: { ...after.pids, guardian: 201 } }, { apps: sample(200).apps }, { stacks: [] }])
+    expect(() => assertHotHandoff(source, { ...after, ...change })).toThrow();
 });
 
 it.each(['owner', 'backend', 'guardian'] as const)('rejects a retained %s process', role => {

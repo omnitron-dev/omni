@@ -107,9 +107,23 @@ export class ProjectRegistry {
     return this.withRecoveryCatalogue(file, {}, value => value.registryDigest);
   }
 
+  /** Match autoDetect/list without initializing the store, adding a project or importing legacy state. */
+  static readStartupProject(file: string, cwd: string, digest: string) {
+    return this.withRecoveryCatalogue(file, {}, ({ registryDigest }, projects) => {
+      if (registryDigest !== digest) throw Error('Startup project catalogue changed since the controller review');
+      const detect = !isControlPlaneWorkspace(cwd) && fs.existsSync(path.join(cwd, 'omnitron.config.ts'));
+      const project = detect ? projects.find(item => item.path === cwd) : projects.find(item => !item.configuration);
+      if (!project) throw Error('No registered startup project for the system transition');
+      const configPath = findProjectConfig(project.path);
+      if (!configPath) throw Error('Registered startup configuration is missing');
+      return { name: project.name, configPath };
+    });
+  }
+
   /** Synchronous callback keeps the catalogue stable while recording a cold recovery decision. */
   static withRecoveryCatalogue<Result>(file: string, options: { lifecycle?: boolean; lockWriters?: boolean; operationsCertifiedAt?: string; unclaimedBatch?: string },
-    observe: (value: { registryDigest: string; lifecycleDigest?: string; operationDigest?: string }) => Result): Result {
+    observe: (value: { registryDigest: string; lifecycleDigest?: string; operationDigest?: string },
+      registrations: readonly ISeedProject[]) => Result): Result {
     for (const suffix of ['', '-wal', '-shm', '-journal']) {
       try {
         const stat = fs.lstatSync(file + suffix);
@@ -127,12 +141,13 @@ export class ProjectRegistry {
             return row ? JSON.parse(row.value) as T : null;
           },
         };
-        const registryDigest = createHash('sha256').update(normalizedRecoveryRegistrations(recoveryRegistrations(reader))).digest('hex');
+        const registrations = recoveryRegistrations(reader);
+        const registryDigest = createHash('sha256').update(normalizedRecoveryRegistrations(registrations)).digest('hex');
         const operations = options.operationsCertifiedAt === undefined ? {} : { operationDigest: certifiedIdleOperationDigest(
           db.prepare("SELECT key, value FROM state_kv WHERE key GLOB 'execution.operation.*' ORDER BY key").iterate() as Iterable<{ key: string; value: string }>,
           options.operationsCertifiedAt,
         ) };
-        if (!options.lifecycle && options.unclaimedBatch === undefined) return observe({ registryDigest, ...operations });
+        if (!options.lifecycle && options.unclaimedBatch === undefined) return observe({ registryDigest, ...operations }, registrations);
         const intent = db.prepare("SELECT key, value FROM state_kv WHERE key GLOB 'lifecycle:*' ORDER BY key").all() as { key: string; value: string }[];
         if (options.unclaimedBatch !== undefined) {
           if (!/^[0-9a-f]{64}$/.test(options.unclaimedBatch)) throw Error('Invalid cold start batch identity');
@@ -143,7 +158,7 @@ export class ProjectRegistry {
               throw Error('Cannot establish that the cold start batch is unclaimed');
           }
         }
-        return observe({ registryDigest, ...operations, lifecycleDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex') });
+        return observe({ registryDigest, ...operations, lifecycleDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex') }, registrations);
       });
       return options.lockWriters ? observation.immediate() : observation.deferred();
     } finally { db.close(); }

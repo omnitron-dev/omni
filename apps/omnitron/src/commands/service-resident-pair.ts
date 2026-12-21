@@ -30,6 +30,8 @@ export interface ResidentPairRequest {
   backend: string;
   target: string;
   revision: number;
+  /** The reviewed immediate predecessor when Fleet already selected the target. */
+  previousBackend?: string;
 }
 
 interface PairBinding {
@@ -202,6 +204,10 @@ export async function residentPairCommand(action: string, request: ResidentPairR
     const initial = saved?.initial ?? observed;
     if (initial.revision !== revision || initial.current !== backend || !digest(initial.bootstrap))
       throw Error('The resident pair backend selection or revision changed');
+    if (request.previousBackend !== undefined && (backend !== target || !digest(request.previousBackend) ||
+        request.previousBackend === owner || request.previousBackend === target ||
+        initial.previous !== request.previousBackend || initial.bootstrap !== target))
+      throw Error('The completed backend handoff does not match the previous or bootstrap release');
     const config = { ...DEFAULT_DAEMON_CONFIG, ...savedDaemonOverrides(readSavedDaemonConfig()) };
     const bytes = read(saved ? retained(saved.review) : activeFile);
     const source = parse(bytes);

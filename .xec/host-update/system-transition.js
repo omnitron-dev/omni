@@ -27,7 +27,15 @@ export function reviewInputs(builds, operator, node) {
 }
 
 export function checkRoundTrip(result, builds, operatorDigest) {
-  if (result?.schema !== 1 || result.applied !== true || result.restored !== true ||
+  const proof = (record, count, step) => record?.stacks === count && record.applications === count &&
+    digest(record.hostReview) && digest(record.review) &&
+    Array.isArray(record.revisions) && record.revisions.length === 3 &&
+    record.revisions.every((value, i) => Number.isSafeInteger(value) && value > 0 && value === record.revisions[0] + i * step);
+  if (result?.schema !== 2 || result.applied !== true || result.restored !== true ||
+      !proof(result.mixed, 2, 1) || !proof(result.retained, 3, 0) ||
+      new Set([result.mixed.hostReview, result.mixed.review, result.retained.hostReview, result.retained.review]).size !== 4 ||
+      result.retained.revisions[0] !== result.mixed.revisions[2] + 1 ||
+      !Number.isSafeInteger(result.finalRevision) || result.finalRevision !== result.retained.revisions[2] + 1 ||
       result.owner !== builds[0].runtime || result.backend !== builds[1].runtime ||
       result.target !== builds[2].runtime || !digest(operatorDigest) || result.operator !== operatorDigest)
     throw Error('Expected a verified system transition and return with the same four builds');
@@ -85,7 +93,8 @@ export async function qualifySystemTransition(operation, env = process.env) {
   const bytes = await fs.readFile(file);
   const result = JSON.parse(bytes.toString('utf8'));
   checkRoundTrip(result, builds, reader.sha256);
-  const summary = { schema: 1, intent, workflow: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
+  const summary = { schema: 2, intent, workflow: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
+    mixed: result.mixed, retained: result.retained, finalRevision: result.finalRevision,
     operator, operatorDigest: reader.sha256, builds, applied: true, restored: true,
     resultSha256: createHash('sha256').update(bytes).digest('hex') };
   await fs.writeFile(path.join(temp, 'system-transition-proof.json'), JSON.stringify(summary, null, 2) + '\n',

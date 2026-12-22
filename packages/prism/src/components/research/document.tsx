@@ -29,6 +29,7 @@ export function defineResearchWidget<P>(
   };
 }
 export interface ResearchLabels {
+  diagram?: string;
   metadata: string;
   contents: string;
   source: string;

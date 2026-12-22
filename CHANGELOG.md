@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Wide Mermaid diagrams in Lumen now have a **Fit diagram** control and a **Readable size** control. Accessible labels, source controls and loading and error messages follow the page language in eight locales.
+- Fleet can prepare a passive Linux receiver and deliver an independently qualified operator with a reviewed host plan. Recovery checks verify both the selected and return releases, including replay of a write whose response was lost.
+- The CLI, Console and daemon health check report PostgreSQL metric sweeps that remain incomplete for an entire cleanup interval.
+
+### Changed
+
+- Release builds can reuse verified registry inputs offline. A return build refused for insufficient space can be retried after verification that the previous build never started.
+- PostgreSQL metrics cleanup resumes when the writer clears its queue. Fast, full pages can run more frequently while slow commits and vacuum activity still give writes priority. Log and receipt cleanup also yield during index maintenance.
+
+### Fixed
+
+- Prism and Lumen center small diagrams at their natural size and preserve readable labels on large diagrams. Keyboard users can reach both edges. Lumen remeasures labels when their fonts load.
+- Lumen search recognizes word boundaries next to supplementary Unicode letters on Node 26.
+- Docker inventory checks cancel outstanding operations when their health deadline expires.
+- Updated mysql2 to 3.25.0 and aligned the generated MySQL starter with that version.
+
 ## [0.4.30] - 2026-12-20
 
 ### Added

@@ -3,6 +3,110 @@ import { createBrowserTest } from './browser-fixture.js';
 
 const test = createBrowserTest('diagrams.html');
 
+for (const consumer of ['lumen', 'prism']) {
+  test(`${consumer} preserves small diagrams and keeps both edges of wide diagrams reachable`, async ({ page, url }) => {
+    const prism = consumer === 'prism';
+    const port = page.locator(prism ? '.prism-research__diagram-viewport' : '.lumen-diagram-content');
+    const media = port.locator(prism ? 'img' : ':scope > svg');
+    for (const example of ['narrow', 'wide']) {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(`${url}?consumer=${consumer}&example=${example}&locale=ru-RU`);
+      await page.addStyleTag({ content: `
+        figure { max-width: 864px; }
+        .lumen-diagram-content > svg, .prism-research__diagram-image { min-width: 24rem; max-width:100%; width:100% }
+      ` });
+      await expect(media).toBeVisible();
+      const box = await media.evaluate(element => {
+        const svg = element.tagName === 'IMG'
+          ? new DOMParser().parseFromString(decodeURIComponent(element.src.split(',')[1]), 'image/svg+xml').documentElement
+          : element;
+        return svg.getAttribute('viewBox').trim().split(/[\s,]+/).map(Number);
+      });
+      const [, , width, height] = box;
+      expect(example === 'narrow' ? width < 384 : width > 1200).toBe(true);
+      if (!prism) {
+        await expect(port).toHaveAccessibleName('Диаграмма');
+        await expect(page.locator('.lumen-diagram-source summary')).toHaveText('Исходный код диаграммы');
+      }
+      for (const screenWidth of [1440, 320]) {
+        await page.setViewportSize({ width: screenWidth, height: 900 });
+        await port.evaluate(element => { element.scrollLeft = 0; });
+        const rect = await media.boundingBox();
+        const area = await port.boundingBox();
+        const expected = Math.min(width, Math.max(width * 0.75, area.width));
+        expect(Math.abs(rect.width - expected)).toBeLessThan(1);
+        expect(Math.abs(rect.height - expected * height / width)).toBeLessThan(1);
+        expect(Math.abs(rect.x - area.x - Math.max(0, (area.width - expected) / 2))).toBeLessThan(1);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(screenWidth);
+        if (example === 'narrow') {
+          await expect(page.locator('.lumen-diagram-fit')).toHaveCount(0);
+          continue;
+        }
+        await port.focus();
+        // Wait for the keyboard scroll animation to finish before positioning
+        // the opposite edge or resizing the viewport for the next measurement.
+        await port.evaluate(element => {
+          element.dataset.scrolled = 'no';
+          element.addEventListener('scrollend', () => { element.dataset.scrolled = 'yes'; }, { once: true });
+        });
+        await page.keyboard.press('ArrowRight');
+        await expect(port).toHaveAttribute('data-scrolled', 'yes');
+        expect(await port.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+        await port.evaluate(element => { element.scrollLeft = element.scrollWidth; });
+        const end = await media.boundingBox();
+        expect(Math.abs(end.x + end.width - area.x - area.width)).toBeLessThan(1);
+        if (!prism) {
+          const toggle = page.getByRole('button', { name: 'Вписать целиком' });
+          await toggle.focus();
+          await page.keyboard.press('Enter');
+          await expect(port).toHaveJSProperty('scrollWidth', Math.round(area.width));
+          const restore = page.getByRole('button', { name: 'Читаемый размер' });
+          await expect(restore).toBeFocused();
+          await page.keyboard.press('Space');
+          await expect(toggle).toBeFocused();
+          await expect.poll(() => port.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+          expect(await media.getAttribute('viewBox')).toBeTruthy();
+        }
+      }
+    }
+  });
+}
+
+test('localized errors expose the source and a later island recovers with the current theme', async ({ page, url }) => {
+  await page.goto(url + '?locale=ja-JP&example=invalid');
+  await expect(page.getByRole('alert')).toContainText('図を表示できません');
+  await expect(page.locator('summary')).toHaveText('図のソースコード');
+  await expect(page.locator('details pre')).toBeVisible();
+  await page.getByRole('button', { name: 'Change theme' }).click();
+  await page.getByRole('button', { name: 'Valid diagram' }).click();
+  await expect(page.getByRole('group', { name: '図', exact: true }).locator('svg')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('late label fonts update the layout without losing scroll or keyboard focus', async ({ page, url }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto(url + '?example=wide');
+  const port = page.locator('.lumen-diagram-content');
+  const svg = port.locator(':scope > svg');
+  await expect(svg).toBeVisible();
+  const original = await svg.getAttribute('id');
+  await port.focus();
+  const left = await port.evaluate(el => { el.scrollLeft = 130; return el.scrollLeft; });
+  expect(left).toBeGreaterThan(0);
+  const loaded = family => page.evaluate(name => {
+    const font = new FontFace(name, 'local(Arial)');
+    document.fonts.dispatchEvent(new FontFaceSetLoadEvent('loadingdone', { fontfaces: [font] }));
+  }, family);
+  await loaded('Unrelated Icon Font');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(svg).toHaveAttribute('id', original);
+  await loaded('Roboto');
+  await expect.poll(() => svg.getAttribute('id')).not.toBe(original);
+  await expect(port).toBeFocused();
+  await expect(port).toHaveJSProperty('scrollLeft', left);
+  await expect(svg).toBeVisible();
+});
+
 async function imageSvg(image) {
   return image.evaluate(element => {
     const source = decodeURIComponent(element.src.slice(element.src.indexOf(',') + 1));

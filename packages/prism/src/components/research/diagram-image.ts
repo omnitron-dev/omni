@@ -1,4 +1,5 @@
 import type { Config, DOMPurify } from 'dompurify';
+import { diagramMediaStyle } from '../doc-layout/diagram-layout.js';
 
 const textTags = ['p', 'br', 'b', 'i', 'em', 'strong', 'code', 'del', 's', 'sub', 'sup'];
 
@@ -83,7 +84,8 @@ export function diagramImage(source: string, purify: DOMPurify) {
     RETURN_DOM_FRAGMENT: true,
   });
   const svg = fragment?.querySelector('svg');
-  if (!svg || svg.namespaceURI !== svgNamespace || !svg.getAttribute('viewBox')) throw new Error('invalid_diagram_svg');
+  const style = diagramMediaStyle(svg?.getAttribute('viewBox') ?? null);
+  if (!svg || svg.namespaceURI !== svgNamespace || !style) throw new Error('invalid_diagram_svg');
   for (const label of svg.querySelectorAll('foreignObject')) sanitizeLabel(label);
   const title = svg.querySelector('title')?.textContent?.trim();
   const labels = [...svg.querySelectorAll('text,foreignObject')].map((node) => node.textContent?.trim()).filter(Boolean);
@@ -91,5 +93,6 @@ export function diagramImage(source: string, purify: DOMPurify) {
   return {
     src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg)),
     description: description.slice(0, 2000),
+    style,
   };
 }

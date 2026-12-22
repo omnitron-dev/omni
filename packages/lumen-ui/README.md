@@ -12,6 +12,8 @@ React components for Lumen documentation: navigation, document blocks, search an
 - Recorded playground output uses an expanded Prism disclosure, so the static result remains readable before hydration.
 - Mermaid diagrams and host-controlled API or Netron playgrounds.
 
+Mermaid diagrams use the width of the SVG viewBox and center in the available space. Wide diagrams keep at least 75% of their natural size. Use Tab and the arrow keys to pan, or choose **Fit diagram** for an overview and **Readable size** to return. A change in the label font updates the layout. The diagram controls follow the shell locale. Standalone components inherit the page language. Pass `locale` or partial `messages` to `MermaidDiagram` to override these defaults.
+
 ## Quick start
 
 ```sh

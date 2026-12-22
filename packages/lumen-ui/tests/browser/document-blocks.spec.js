@@ -279,7 +279,7 @@ test('touch and forced-colors keep visible native scrollbar indications', async 
 
 test('Tab reaches native code, table and diagram scrollports and arrow keys scroll their content', async ({ page, cliSiteUrl }) => {
   await prepareScrollports(page, cliSiteUrl);
-  await page.addStyleTag({ content: '.lumen-doc td{white-space:nowrap}.lumen-diagram-content>svg{min-width:600px}.client-code{overflow:auto}' });
+  await page.addStyleTag({ content: '.lumen-doc td{white-space:nowrap}.client-code{overflow:auto}' });
   const selector = '.lumen-code-block,.lumen-doc table,.lumen-diagram-content';
   const blocks = page.locator(selector);
   await expect(blocks).toHaveCount(6); // SSR code, diagram source, example source, client CodeBlock, table, diagram.

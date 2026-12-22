@@ -3,7 +3,7 @@ import { useOverlayFocusReturn } from '@omnitron-dev/prism/core';
 import { Alert, Box, Dialog, DialogContent, IconButton, List, ListItem, ListItemButton, ListItemText, Stack, Tab, Tabs, TextField, Typography } from '@omnitron-dev/prism/ui';
 import { CloseIcon } from '@omnitron-dev/prism/icons';
 import { Scrollbar } from '@omnitron-dev/prism/components';
-import { useLumen, defaultLumenContextValue } from '../hydration/context.js';
+import { useLumenLocale } from '../hydration/context.js';
 import { getLumenSearchMessages, type LumenSearchMessages } from './messages.js';
 import { PagefindAdapter } from './pagefind-adapter.js';
 import { NetronAdapter, type NetronSearchClient } from './netron-adapter.js';
@@ -227,13 +227,6 @@ export function parseSearchSnippet(snippet: string): React.ReactNode[] {
   return nodes;
 }
 
-function useSearchLocale(locale?: string) {
-  const context = useLumen();
-  const page = context === defaultLumenContextValue && typeof document !== 'undefined'
-    ? document.documentElement.lang : context.locale;
-  return Intl.getCanonicalLocales(locale || page || 'en')[0];
-}
-
 export function LumenSearchDialogContent({
   onClose,
   initialQuery = '',
@@ -247,7 +240,7 @@ export function LumenSearchDialogContent({
   debounceMs = 100,
   onSelectResult,
 }: Omit<LumenSearchDialogProps, 'open' | 'className' | 'returnFocusRef'>): React.JSX.Element {
-  const language = useSearchLocale(locale);
+  const language = useLumenLocale(locale);
   const text = useMemo(() => getLumenSearchMessages(language, messages), [language, messages]);
   const indexLanguage = pagefindLanguage ?? language;
   const [query, setQuery] = useState(initialQuery);
@@ -416,7 +409,7 @@ export function LumenSearchDialog({
   onSelectResult,
   className,
 }: LumenSearchDialogProps): React.JSX.Element | null {
-  const language = useSearchLocale(locale);
+  const language = useLumenLocale(locale);
   useOverlayFocusReturn(open, { fallbackFocusRef: returnFocusRef });
   if (!open) return null;
 

@@ -105,11 +105,13 @@ function foldPhrase(text: string, language?: string): string {
 }
 
 function containsWords(body: string, phrase: string): boolean {
+  const word = /^[\p{L}\p{M}\p{N}_]/u;
   for (let at = body.indexOf(phrase); at !== -1; at = body.indexOf(phrase, at + 1)) {
     const end = at + phrase.length;
-    // Inspect up to two code units on each side to include astral letters.
-    if (!/[\p{L}\p{M}\p{N}_]$/u.test(body.slice(Math.max(0, at - 2), at)) &&
-        !/^[\p{L}\p{M}\p{N}_]/u.test(body.slice(end, end + 2))) return true;
+    // Read the preceding code point explicitly. An end-anchored Unicode
+    // property test can miss a final surrogate pair on Node 26.
+    const before = Array.from(body.slice(Math.max(0, at - 2), at)).at(-1) ?? '';
+    if (!word.test(before) && !word.test(body.slice(end, end + 2))) return true;
   }
   return false;
 }

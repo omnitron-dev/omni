@@ -87,8 +87,10 @@ test('the native CLI preserves lazy client imports after rendering a custom SSR 
   const svg = page.locator('.lumen-diagram-content svg');
   await expect(svg).toBeVisible();
   await expect(svg).toContainText('CLI input');
+  await expect(svg).toContainText('Transform the document');
+  await expect(svg).toContainText('Render the diagram');
   await expect(svg).toContainText('Browser output');
-  await expect(svg.locator('.node')).toHaveCount(2);
+  await expect(svg.locator('.node')).toHaveCount(4);
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(errors).toEqual([]);
 });

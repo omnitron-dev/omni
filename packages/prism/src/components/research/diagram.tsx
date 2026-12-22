@@ -111,14 +111,17 @@ export function ResearchDiagram({
   return (
     <figure className="prism-research__diagram">
       {state !== 'ready' && <p role="status">{state === 'error' ? labels.invalid : labels.loading}</p>}
-      <div ref={container} aria-hidden="true" />
-      {picture && (
-        <img
-          className="prism-research__diagram-image"
-          src={picture.src}
-          alt={picture.description}
-          onError={() => setState('error')}
-        />
+      <div ref={container} aria-hidden="true" style={{ position: 'relative', overflow: 'hidden' }} />
+      {state === 'ready' && picture && (
+        <div className="prism-research__diagram-viewport" role="group" aria-label={labels.diagram ?? 'Diagram'} tabIndex={0}>
+          <img
+            className="prism-research__diagram-image"
+            style={picture.style}
+            src={picture.src}
+            alt={picture.description}
+            onError={() => setState('error')}
+          />
+        </div>
       )}
       <details open={state === 'error'}>
         <summary>

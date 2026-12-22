@@ -21,13 +21,11 @@
 }
 .prism-research__diagram {
   margin: 1.5rem 0;
+  min-width: 0;
 }
-.prism-research__diagram-image {
-  width: 100%;
+.prism-research__diagram-viewport {
+  overflow-x: auto;
   max-width: 100%;
-  height: auto;
-  display: block;
-  margin: auto;
 }
 .prism-research__diagram details,
 .prism-research__diagnostics {

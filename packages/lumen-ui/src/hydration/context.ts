@@ -33,3 +33,12 @@ export const defaultLumenContextValue: LumenContextValue = {
 export const LumenContext = createContext<LumenContextValue>(defaultLumenContextValue);
 
 export const useLumen = (): LumenContextValue => useContext(LumenContext);
+
+/** Standalone controls inherit the document language when there is no shell. */
+export function useLumenLocale(locale?: string): string {
+  const context = useLumen();
+  const page = context === defaultLumenContextValue && typeof document !== 'undefined'
+    ? document.documentElement.lang : context.locale;
+  try { return new Intl.Locale(locale || page || 'en').toString(); }
+  catch { return 'en'; }
+}

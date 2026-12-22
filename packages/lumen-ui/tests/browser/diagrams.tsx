@@ -6,6 +6,8 @@ import { ResearchDocument } from '@omnitron-dev/prism/components/research';
 import '@omnitron-dev/prism/components/research/styles.css';
 
 const examples: Record<string, string> = {
+  narrow: 'flowchart TB\nA[Input] --> B[Processing] --> C[Output]',
+  wide: 'flowchart LR\n' + Array.from({ length: 10 }, (_, index) => `N${index}[Processing stage ${index + 1}]`).join(' --> '),
   flow: '---\nconfig:\n  layout: elk\n---\nflowchart LR\nsubgraph Input\nA[Parser] --> B{Valid?}\nend\nB -->|yes| C[Commit]\nB -.->|no| D[Reject]',
   sequence: 'sequenceDiagram\nparticipant Client\nparticipant Server\nalt authenticated\nClient->>Server: Save\nloop retry\nServer-->>Client: Retry\nend\nelse denied\nServer-->>Client: Denied\nend\nNote over Client,Server: Complete contract',
   classes: 'classDiagram\nclass Document {\n+String title\n+save() Boolean\n}\nclass Revision\nDocument "1" --> "many" Revision : history',
@@ -30,7 +32,7 @@ if (parameters.has('documentTypography')) {
 if (!research) document.getElementById('islands')!.innerHTML = renderDiagramHtml(source, 0, 'acceptance');
 function Fixture() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
-  return <LumenShell theme={theme} islands={{ MermaidDiagram }}>
+  return <LumenShell theme={theme} locale={parameters.get('locale') ?? 'en'} islands={{ MermaidDiagram }}>
     <button onClick={() => setTheme(value => value === 'light' ? 'dark' : 'light')}>Change theme</button>
     <button onClick={() => { document.getElementById('islands')!.innerHTML = renderDiagramHtml(examples.flow!, 1, 'recovered'); }}>Valid diagram</button>
     {research && <ResearchDocument source={'```mermaid\n' + source + '\n```'} contents={false} />}

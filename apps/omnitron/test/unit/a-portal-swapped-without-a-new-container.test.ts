@@ -1,6 +1,6 @@
 /** Exercise the actual receiver lock and filesystem on both macOS and Linux. */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 function root(): string {
-  const r = mkdtempSync(join(tmpdir(), 'gw-link-'));
+  const r = realpathSync(mkdtempSync(join(tmpdir(), 'gw-link-')));
   roots.push(r);
   return r;
 }
@@ -39,6 +39,55 @@ const GNU = ['/opt/homebrew/opt/coreutils/libexec/gnubin', '/usr/local/opt/coreu
 
 describe('direct publication through the installed gateway command', () => {
   const link = gatewayStaticLinkName('sample', 'test');
+
+  it('reviews a first publication and an immutable build without writing to the gateway', async () => {
+    const r = join(root(), 'gateway');
+    await expect(selectDirectGatewayBuild(r, link)).resolves.toEqual({ link, mode: 'direct' });
+    expect(existsSync(r)).toBe(false);
+    mkdirSync(r, { mode: 0o755 });
+    const served = build(r, 1);
+    symlinkSync(hex(1), join(r, link));
+    chmodSync(served, 0o555);
+    try {
+      await expect(selectDirectGatewayBuild(r, link)).resolves.toEqual({ link, mode: 'direct' });
+      expect(readdirSync(r).sort()).toEqual([hex(1), link]);
+      expect(readlinkSync(join(r, link))).toBe(hex(1));
+    } finally { chmodSync(served, 0o755); }
+  });
+
+  it.skipIf(!process.getuid?.())('refuses a readable gateway that the service cannot publish into before a stop', async () => {
+    const r = root();
+    build(r, 1);
+    symlinkSync(hex(1), join(r, link));
+    chmodSync(r, 0o555);
+    try {
+      await expect(selectDirectGatewayBuild(r, link)).rejects.toMatchObject({ code: 'EACCES' });
+      expect(readlinkSync(join(r, link))).toBe(hex(1));
+      expect(existsSync(join(r, '.gateway-locks'))).toBe(false);
+    } finally { chmodSync(r, 0o700); }
+  });
+
+  it.skipIf(!process.getuid?.())('checks creation and reopening of the selector lock without repairing permissions', async () => {
+    const r = root(), locks = join(r, '.gateway-locks'), file = join(locks, 'live-sample-test.lock');
+    mkdirSync(locks, { mode: 0o500 });
+    try {
+      await expect(selectDirectGatewayBuild(r, link)).rejects.toMatchObject({ code: 'EACCES' });
+      expect(existsSync(file)).toBe(false);
+    } finally { chmodSync(locks, 0o700); }
+    writeFileSync(file, '', { mode: 0o400 });
+    await expect(selectDirectGatewayBuild(r, link)).rejects.toMatchObject({ code: 'EACCES' });
+    expect(lstatSync(file).mode & 0o777).toBe(0o400);
+  });
+
+  it('refuses a redirected lock directory or file during review', async () => {
+    const r = root(), locks = join(r, '.gateway-locks');
+    symlinkSync(root(), locks);
+    await expect(selectDirectGatewayBuild(r, link)).rejects.toThrow(/Unsafe gateway lock directory/);
+    unlinkSync(locks);
+    mkdirSync(locks, { mode: 0o700 });
+    symlinkSync(join(r, 'missing'), join(locks, 'live-sample-test.lock'));
+    await expect(selectDirectGatewayBuild(r, link)).rejects.toThrow(/Unsafe gateway lock file/);
+  });
 
   it('publishes relatively and swaps atomically without leaving temporaries', async () => {
     const r = root();

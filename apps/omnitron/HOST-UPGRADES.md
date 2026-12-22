@@ -312,6 +312,18 @@ return. A confirmed rollback blocks repeated rollout of the same commit. Uncerta
 ownership, conflicting receipts, a manually stopped stack or an unverified return
 stop automation. Inspect the original Deployments and Files records in that case.
 
+After a full stop, a failed frontend delivery or incomplete installation can
+leave the selected release with no application processes. The controller
+records a typed refusal only before dispatching application migrations or
+launch. Xec sends `observeRefusal` on automatic submissions so a lost reply
+cannot trigger another installation after that refusal. The controller checks
+the original completed stop, the recipient's stopped revision, inventory,
+selected manifest and prepared return. When the forward review required
+migration recovery it reopens the same proof before admitting the return.
+Xec checks the refusal again before saving the reverse review. A timeout,
+an empty process list or error text alone never grants this authority.
+Use a matching controller and Xec version for this operation.
+
 ### Qualify migration recovery
 
 For schema changes, retain the previous issuer receipt as SERVING.json.

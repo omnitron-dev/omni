@@ -4297,6 +4297,45 @@ export class ProjectService extends EventEmitter {
         target.inventorySha256, next.admitted.ownerFingerprint, candidate, incumbent);
     }
     let recoveryOf: string | undefined;
+    if (runtime.phase === 'stopped' && !preserve && !recovery && !previousDeclarationCommit &&
+        !placement.activated && !placement.confirmation && !placement.receipt.preservation) {
+      const stopKey = 'stack:' + scopeKey + ':last-stop';
+      const last = this.daemonStateStore.kvGetSync<StackStopProgress>(stopKey, { strict: true });
+      const parent = last?.deploymentReview && this.recordedDeployment(project, stack, last.deploymentReview);
+      // A stopped owner also occurs during an ordinary start, or after a lost reply.
+      // Only a local pre-launch refusal can authorize the exact inverse of this selection.
+      if (parent && parent.startRefusal) {
+        const prior = parent.review, original = placement.sourceStop;
+        const refusal = (parent.phase === 'starting' && parent.startRefusal === 'frontend') ||
+          (parent.phase === 'selected' && parent.startRefusal === 'installation');
+        if (!refusal || prior.preservation || prior.recoveryOf || !last || last.phase !== 'stopped' ||
+            !last.intentCommitted || last.supersededAt || last.keepInfrastructure || !last.completedAt ||
+            last.id !== original.id || last.id !== parent.stopId || last.completedAt !== original.completedAt ||
+            last.nodes.length !== 1 || last.nodes[0]?.outcome !== 'stopped' ||
+            last.nodes[0].operationId !== original.nodes[0]?.operationId ||
+            last.nodes[0].node !== original.nodes[0]?.node || last.nodes[0].observedAt !== original.nodes[0]?.observedAt ||
+            (last.nodes[0].nodeId !== undefined && last.nodes[0].nodeId !== selected.nodeId) ||
+            !isDeepStrictEqual(last.nodes[0].execution, { project: runtime.project, stack: runtime.stack, revision: runtime.revision }) ||
+            last.nodes[0].definition !== target.definitionSha256 ||
+            parent.selectionDigest !== placement.receipt.digest || prior.nodeId !== selected.nodeId ||
+            prior.prepared !== selected.prepared || prior.release !== selected.release ||
+            previous.receipt.digest !== prior.prepared || prior.rollback.release !== release || prior.rollback.prepared !== next.receipt.digest ||
+            !isDeepStrictEqual(prior.stop.applications, target.applications))
+          throw Error('The stopped deployment does not match its reviewed return');
+        await this.verifyPlacementDonor(scope, placement);
+        const proof = prior.postWriteRecovery;
+        if (proof) {
+          const incumbent = await this.preparedRemoteRelease(project, stack, proof.incumbent.release, proof.incumbent.prepared);
+          const verified = await this.inspectRecoveryHistory(scope, parent.priorSelection, incumbent, previous, next,
+            { release, runId: proof.runId, probeCommit: proof.probeCommit });
+          if (verified.proofDigest !== proof.proofDigest) throw Error('The original recovery qualification evidence changed');
+        }
+        if (!isDeepStrictEqual(this.daemonStateStore.kvGetSync(stopKey, { strict: true }), last) ||
+            !isDeepStrictEqual(this.recordedDeployment(project, stack, prior.digest), parent))
+          throw Error('The original stop or deployment changed during return review');
+        recoveryOf = prior.digest;
+      }
+    }
     if (runtime.phase === 'running') {
       const info = await this.withRemoteAppStatuses(project, this.getStack(project, stack));
       const identity = { id: selected.release, manifestSha256: selected.manifestSha256 };
@@ -4305,7 +4344,7 @@ export class ProjectService extends EventEmitter {
         const lastStop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + scopeKey + ':last-stop', { strict: true });
         const parent = lastStop?.deploymentReview && this.daemonStateStore.kvGetSync<RemoteDeploymentOperation>(
           'release:deployment:' + scopeKey + ':' + lastStop.deploymentReview, { strict: true });
-        if (!parent || !['starting', 'confirmed'].includes(parent.phase) || parent.stopId !== lastStop?.id ||
+        if (!parent || parent.startRefusal || !['starting', 'confirmed'].includes(parent.phase) || parent.stopId !== lastStop?.id ||
             parent.stopId !== placement.sourceStop.id || parent.selectionDigest !== placement.receipt.digest ||
             parent.review.project !== project || parent.review.stack !== stack || parent.review.digest !== lastStop?.deploymentReview ||
             parent.review.nodeId !== selected.nodeId || parent.review.prepared !== selected.prepared ||
@@ -4635,6 +4674,7 @@ export class ProjectService extends EventEmitter {
       ...(currentStop && { stopId: currentStop.id }),
       ...(currentStop?.phase === 'failed' && currentStop.error && { error: currentStop.error }),
       ...(op.review.postWriteRecovery && { recoveryRunId: op.review.postWriteRecovery.runId }),
+      ...(targetSelected && op.startRefusal && { startRefusal: op.startRefusal }),
       ...(targetSelected && { manifestSha256: selected.manifestSha256 }),
     };
   }
@@ -4696,7 +4736,7 @@ export class ProjectService extends EventEmitter {
 
   @RecoveryMutation()
   async deployReviewedRelease(project: string, stack: string, release: string, digest: string, recovery?: DeploymentRecoveryInput,
-    infrastructure?: ReleaseTransition): Promise<IStackInfo> {
+    infrastructure?: ReleaseTransition, observeRefusal?: true): Promise<IStackInfo> {
     const scope = { project, stack }, key = stackExecutionKey(scope);
     if (infrastructure !== undefined && ((infrastructure !== 'preserve' && infrastructure !== 'seamless') || recovery !== undefined))
       throw Error('Invalid preserved deployment options');
@@ -4712,7 +4752,7 @@ export class ProjectService extends EventEmitter {
     }
     const result = (infrastructure === 'seamless'
       ? this.runReviewedHandoff(scope, release, digest)
-      : this.runReviewedRelease(scope, release, digest, recovery, infrastructure)).finally(() => inFlight.delete(key));
+      : this.runReviewedRelease(scope, release, digest, recovery, infrastructure, observeRefusal)).finally(() => inFlight.delete(key));
     inFlight.set(key, { release, digest, ...(recovery && { recovery }), ...(infrastructure && { infrastructure }), result });
     return result;
   }
@@ -4798,7 +4838,7 @@ export class ProjectService extends EventEmitter {
   }
 
   private async runReviewedRelease(scope: StackExecutionScope, release: string, digest: string, recovery?: DeploymentRecoveryInput,
-    infrastructure?: 'preserve'): Promise<IStackInfo> {
+    infrastructure?: 'preserve', observeRefusal?: true): Promise<IStackInfo> {
     await this.requireNoColdBatch();
     const { project, stack } = scope, scopeKey = stackExecutionKey(scope);
     if (this.pendingHandoff(scope)) throw Error('A live handoff cannot continue through the stop and start path');
@@ -4824,10 +4864,14 @@ export class ProjectService extends EventEmitter {
       throw Error('Infrastructure mode differs from the reviewed deployment');
     const originalRecovery = recoveryFromDeployment(plan);
     if (recovery && !isDeepStrictEqual(recovery, originalRecovery)) throw Error('Recovery does not match the original deployment review');
+    // A prior request may have settled after the caller's last observation.
+    if (observeRefusal && op.startRefusal) throw Error('The release failed before launch. Review its recorded return');
     const advance = (change: Partial<RemoteDeploymentOperation>) => {
       op = this.daemonStateStore.kvUpdateSync<RemoteDeploymentOperation>(key, prior => {
         if (!prior || !isDeepStrictEqual(prior, op)) throw Error('Concurrent deployment progress changed; inspect the original operation');
-        return { ...prior, ...change };
+        const updated = { ...prior, ...change };
+        if (prior.phase === 'selected' && change.phase === 'starting') delete updated.startRefusal;
+        return updated;
       });
     };
     const request: PlacementRequest = { ...scope, fromNodeId: plan.nodeId, destination: { release, prepared: plan.prepared },
@@ -4886,13 +4930,17 @@ export class ProjectService extends EventEmitter {
         // explicit submission. Lost replies must still go through confirmation.
         if (error instanceof InstallationIncomplete) {
           currentDeployment('starting');
-          advance({ phase: 'selected' });
+          advance({ phase: 'selected', ...(!plan.preservation && { startRefusal: 'installation' as const }) });
+        } else if (!plan.preservation && error instanceof FrontendNotDeliveredError) {
+          currentDeployment('starting');
+          advance({ startRefusal: 'frontend' });
         }
         throw error;
       }
     }
     // Re-read the same infrastructure and installed owner even if the first
     // confirmation was lost. A launch receipt cannot attest a later observation.
+    if (op.startRefusal) throw Error('The release failed before launch. Review its recorded return');
     if (plan.preservation) {
       const remoteSource = await this.preparedRemoteRelease(project, stack, release, selected.prepared);
       const checked = await this.reviewStackStartIntent(project, stack, { release, infrastructure: 'preserve' }, { remoteSource });

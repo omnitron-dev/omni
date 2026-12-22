@@ -416,8 +416,78 @@ async function postWrite(t, sample) {
     select(serving(next, { ...operation(proof, 'confirmed'), recoveryRunId: r.recovery?.runId }));
     throw Error('lost response');
   };
-  return { starts, probes, reverse, run: () => f.run({ head: async () => second.commit }) };
+  return { ...f, forward, probes, reverse, recovery, run: () => f.run({ head: async () => second.commit }) };
 }
+
+for (const [phase, startRefusal] of [['starting', 'frontend'], ['selected', 'installation']]) {
+  test('a settled ' + startRefusal + ' refusal returns once after a full stop, including across a lost reply', async t => {
+    const f = await postWrite(t);
+    const { projects, starts, forward, reverse, run, select, serving, second, operation, recovery } = f;
+    reverse.recoveryOf = forward.digest;
+    const deploy = projects.deployReviewedRelease;
+    let paused = true;
+    const check = projects.checkRelease;
+    projects.checkRelease = async request => {
+      if (request.release === 'back' && paused) throw Error('controller disconnected');
+      return check(request);
+    };
+    projects.deployReviewedRelease = async request => {
+      if (request.release === 'back') return deploy(request);
+      assert.equal(request.observeRefusal, true);
+      starts.push(request.release);
+      select({ ...serving(second), apps: [{ name: app, status: 'stopped' }], launchConfirmation: null,
+        stopOperation: { id: 'fenced', phase: 'stopped', deploymentReview: forward.digest,
+          intentCommitted: true, completedAt: '2026-01-01T00:00:05.000Z' },
+        deploymentOperation: { ...operation(forward, phase), recoveryRunId: recovery.runId, stopId: 'fenced', startRefusal } });
+      throw Error('RPC response lost');
+    };
+    await assert.rejects(run(), /controller disconnected/);
+    assert.deepEqual(starts, ['two']);
+    paused = false;
+    await assert.rejects(run(), /rollback confirmed: back/);
+    await assert.rejects(run(), /already rolled back/);
+    assert.deepEqual(starts, ['two', 'back']);
+  });
+}
+
+for (const change of ['superseded stop', 'withdrawn refusal']) {
+  test('a ' + change + ' during review invalidates the stopped return', async t => {
+    const { projects, starts, forward, reverse, run, select, serving, second, operation, recovery } = await postWrite(t);
+    reverse.recoveryOf = forward.digest;
+    const stopped = { ...serving(second), apps: [], launchConfirmation: null,
+      stopOperation: { id: 'fenced', phase: 'stopped', deploymentReview: forward.digest,
+        intentCommitted: true, completedAt: '2026-01-01T00:00:05.000Z' },
+      deploymentOperation: { ...operation(forward, 'selected'), recoveryRunId: recovery.runId,
+        stopId: 'fenced', startRefusal: 'installation' } };
+    projects.deployReviewedRelease = async request => {
+      starts.push(request.release);
+      select(stopped);
+      throw Error('reply lost');
+    };
+    const check = projects.checkRelease;
+    projects.checkRelease = async request => {
+      if (request.release === 'back') {
+        if (change === 'superseded stop') stopped.stopOperation.supersededAt = '2026-01-01T00:00:06.000Z';
+        else delete stopped.deploymentOperation.startRefusal;
+      }
+      return check(request);
+    };
+    await assert.rejects(run(), /Conflicting pre-launch refusal|recorded refusal changed/);
+    assert.deepEqual(starts, ['two']);
+  });
+}
+
+test('stopped apps and a plausible error alone do not authorize a return', async t => {
+  const { projects, starts, forward, run, select, serving, second, operation, recovery } = await postWrite(t);
+  projects.deployReviewedRelease = async request => {
+    starts.push(request.release);
+    select({ ...serving(second), apps: [], launchConfirmation: null,
+      deploymentOperation: { ...operation(forward, 'starting'), recoveryRunId: recovery.runId, stopId: 'fenced' } });
+    throw Error('The frontend could not be delivered');
+  };
+  await assert.rejects(run(), /No verified return/);
+  assert.ok(starts.length && starts.every(value => value === 'two'));
+});
 
 test('post-write recovery observes a late failure and verifies the qualified return exactly once', async t => {
   const { run, starts, probes } = await postWrite(t, (info, i) =>

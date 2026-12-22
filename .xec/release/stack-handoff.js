@@ -88,6 +88,22 @@ function owns(op, intent, profile) {
     op.rollbackRelease === intent.fallback.release;
 }
 
+function refusedBeforeLaunch(info, intent, profile, target) {
+  const op = info.deploymentOperation;
+  if (!owns(op, intent, profile) || !op.startRefusal) return false;
+  const stop = info.stopOperation;
+  if (intent.transition || intent.returnOf || !op.stopId || info.launchConfirmation ||
+      stop?.id !== op.stopId || stop.phase !== 'stopped' || stop.deploymentReview !== intent.review ||
+      !stop.intentCommitted || !stop.completedAt || stop.keepInfrastructure || stop.supersededAt ||
+      op.manifestSha256 !== target.manifestSha256 || info.selectedRelease?.id !== target.release ||
+      info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
+      op.recoveryRunId !== intent.recovery?.runId ||
+      !(op.phase === 'starting' && op.startRefusal === 'frontend' ||
+        op.phase === 'selected' && op.startRefusal === 'installation'))
+    throw Error('Conflicting pre-launch refusal. Inspect the recorded deployment');
+  return { stopId: op.stopId, reason: op.startRefusal, completedAt: stop.completedAt };
+}
+
 function completeObservation(info, launch, target) {
   if (!info.apps.length || info.apps.length !== launch.apps.length ||
       new Set(info.apps.map(app => app.name)).size !== info.apps.length ||
@@ -166,12 +182,15 @@ export async function handoff(profile, projects, intent, save, progress, options
     signal?.throwIfAborted();
     progress({ phase: intent.returnOf ? 'rollback' : 'deploy', release: target.release, review: intent.review });
     await projects.deployReviewedRelease({ ...scope, release: target.release, review: intent.review,
+      ...(!intent.transition && { observeRefusal: true }),
       ...(intent.transition && { infrastructure: intent.transition }),
       ...(intent.recovery && { recovery: intent.recovery }) });
   };
-  let lastError, failure;
+  let lastError, failure, refusal;
   for (let attempt = 0; attempt < 4; attempt++) {
     const info = await projects.getStack(scope);
+    refusal = refusedBeforeLaunch(info, intent, profile, target);
+    if (refusal) break;
     if (owns(info.deploymentOperation, intent, profile) && info.deploymentOperation.phase === 'confirmed') {
       const result = await settle(projects, profile, intent, target, info, wait);
       const { running } = result;
@@ -200,6 +219,8 @@ export async function handoff(profile, projects, intent, save, progress, options
     const after = await projects.getStack(scope);
     const op = after.deploymentOperation;
     if (!owns(op, intent, profile)) throw lastError ?? Error('Another operation owns this placement');
+    refusal = refusedBeforeLaunch(after, intent, profile, target);
+    if (refusal) break;
     if (op.phase === 'confirmed') {
       const result = await settle(projects, profile, intent, target, after, wait);
       const { running } = result;
@@ -212,14 +233,18 @@ export async function handoff(profile, projects, intent, save, progress, options
   const latest = await projects.getStack(scope);
   const op = latest.deploymentOperation;
   if (intent.returnOf) throw lastError ?? Error('Cannot reverse a return');
+  const observed = refusedBeforeLaunch(latest, intent, profile, target);
+  if (refusal && !isDeepStrictEqual(refusal, observed)) throw Error('The recorded refusal changed before return');
   if (failure) requireFailedLaunch(latest, failure, intent, profile, target);
-  else if (!owns(op, intent, profile) || op.phase !== 'starting' || op.manifestSha256 !== target.manifestSha256 ||
-      latest.selectedRelease?.id !== target.release || latest.selectedRelease.manifestSha256 !== target.manifestSha256)
+  else if (!observed &&
+      (!owns(op, intent, profile) || op.phase !== 'starting' || op.manifestSha256 !== target.manifestSha256 ||
+       op.recoveryRunId !== intent.recovery?.runId ||
+       latest.selectedRelease?.id !== target.release || latest.selectedRelease.manifestSha256 !== target.manifestSha256))
     throw lastError ?? Error('Cannot prove a failed launch owned by this operation');
   const fallback = await pinnedSource(projects, profile, intent.fallback);
   const { plan, phase } = await admittedDeployment(projects, profile, fallback, undefined, intent.transition);
   if (phase !== 'planned' || (plan.recoveryOf !== intent.review && (!failure || plan.recoveryOf !== undefined)) || !matches(target, plan.rollback) ||
-      plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this partial launch');
+      plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this failed launch');
   const reverseProof = preservationFor(plan, intent.transition);
   const previous = intent.preservation, back = reverseProof.preservation;
   if (previous && (previous.owner !== back.owner || previous.inventory !== back.inventory ||
@@ -228,6 +253,8 @@ export async function handoff(profile, projects, intent, save, progress, options
     throw Error('The return no longer matches the reviewed owner, infrastructure or release pair');
   // A fresh review can outlast a transient incident.
   if (failure && intent.recovery) requireFailedLaunch(await projects.getStack(scope), failure, intent, profile, target);
+  if (observed && !isDeepStrictEqual(observed, refusedBeforeLaunch(await projects.getStack(scope), intent, profile, target)))
+    throw Error('The recorded refusal changed during return review');
   // Carry the observation policy through a restart without submitting the
   // forward migration authority as part of the return request.
   const reverse = { review: plan.digest, stop: plan.stop.digest, target: intent.fallback,

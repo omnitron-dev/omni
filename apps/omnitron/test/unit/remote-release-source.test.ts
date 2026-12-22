@@ -14,7 +14,7 @@ import { topologyRevision } from '../../src/project/topology-plan.js';
 import type { HandoffRequest, HandoffExecution } from '../../src/project/release-handoff.js';
 import { BootstrapMetadataStore, readBootstrapMetadata } from '../../src/project/bootstrap-metadata.js';
 import { InstallationIncomplete, verifyDeploymentMigrations, verifyRegisteredDeploymentMigrations } from '../../src/project/remote-release-deployment.js';
-import { ProjectService } from '../../src/services/project.service.js';
+import { FrontendNotDeliveredError, ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { validateAccessRequirements } from '@omnitron-dev/titan/netron/auth';
@@ -794,6 +794,7 @@ describe('prepared source of one registered remote release', () => {
     const f = fixture();
     const service = f.service;
     const handoff = registrationMode === 'seamless';
+    const qualified = registrationMode === 'qualified' || registrationMode === 'cold-refusal';
     const retainedDeployment = registrationMode === 'retained' || handoff;
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     const store = new DaemonStateStore(log as never, path.join(root, 'placement-' + registrationMode + '.db'));
@@ -845,6 +846,7 @@ describe('prepared source of one registered remote release', () => {
     let unhealthyRelease: string | null = null;
     let loseLaunchReply = false;
     let failInstallation = false;
+    let failFrontend = false;
     let retained: StoppedReleaseEvidence | undefined;
     let receiverMode: 'reconcile' | 'preserve' = 'reconcile';
     let nativeReview = 'd'.repeat(64);
@@ -854,7 +856,7 @@ describe('prepared source of one registered remote release', () => {
     let attempts = 0;
     const expiresAt = Date.now() + 120_000;
     const read = vi.fn(async (method: string, body?: { operationId: string; stoppedReleaseFor?: string; keepInfrastructure?: boolean }) => {
-      if ((handoff || registrationMode === 'qualified') && method === 'getHealth') {
+      if ((handoff || qualified) && method === 'getHealth') {
         const unhealthy = inv.execution.stack === 'deployed-b' || launched?.id === unhealthyRelease;
         return { apps: Object.fromEntries(inv.execution.apps.map(app =>
           [app.name, { generation: app.generation, status: unhealthy ? 'unhealthy' : 'healthy', checks: [] }])) };
@@ -906,7 +908,7 @@ describe('prepared source of one registered remote release', () => {
       const hold = body?.keepInfrastructure ? { keepInfrastructure: true } : {};
       if (method === 'inspectNodeStackStop') return { ...structuredClone(inv), ...hold, ...(body?.stoppedReleaseFor && retained && { stoppedRelease: retained }) };
       if (method === 'prepareNodeStackStop') return { ...structuredClone(inv),
-        ...hold, operationId: ['deployment', 'qualified', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
+        ...hold, operationId: qualified || ['deployment', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
       if (method === 'executeNodeStackStop') {
         if (body?.keepInfrastructure) receiverMode = 'preserve';
         inv.execution.revision++;
@@ -964,8 +966,9 @@ describe('prepared source of one registered remote release', () => {
       ) => {
         await release.placement.recheck();
         if (retainedDeployment && receiverMode === 'preserve') expect(inv.execution.phase).toBe('stopped');
+        if (failFrontend) throw new FrontendNotDeliveredError(candidateNode.host, 'EACCES');
         if (failInstallation) throw new InstallationIncomplete('Artifact installation incomplete');
-        if (['deployment', 'migration', 'legacy', 'qualified', 'unacknowledged', 'retained', 'seamless'].includes(registrationMode)) {
+        if (qualified || ['deployment', 'migration', 'legacy', 'unacknowledged', 'retained', 'seamless'].includes(registrationMode)) {
           inv.execution.phase = 'running';
           inv.execution.revision++;
           inv.execution.apps[0]!.generation = 'launch-' + inv.execution.revision;
@@ -1005,12 +1008,12 @@ describe('prepared source of one registered remote release', () => {
     });
     const stopKey = 'stack:sample/test:last-stop';
     async function qualifiedSource(name: string, dir: string) {
-      const published = name === id ? f.input.storeRoot : path.join(root, 'store-' + name);
+      const published = name === id ? f.input.storeRoot : path.join(root, registrationMode + '-store-' + name);
       const target = path.join(published, name);
       fs.cpSync(path.join(storeRoot, id), target, { recursive: true });
       const file = path.join(target, 'manifest.json'), manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
       const commit = git(dir, 'rev-parse', 'HEAD');
-      const built = path.join(root, 'packed-' + name), program = 'export const migrate = () => 220;';
+      const built = path.join(root, registrationMode + '-packed-' + name), program = 'export const migrate = () => 220;';
       fs.cpSync(path.join(root, 'built'), built, { recursive: true });
       fs.mkdirSync(path.join(built, 'dist'));
       fs.writeFileSync(path.join(built, 'dist/bootstrap.js'), 'export const build = ' + JSON.stringify(name) + ';');
@@ -1053,9 +1056,9 @@ describe('prepared source of one registered remote release', () => {
       Object.assign(service, { stackEnvFor: async () => ({}), resolveOverrideSecrets: async () => ({}) });
     }
     const before = fs.readFileSync(marker, 'utf8');
-    if (registrationMode === 'qualified') {
-      f.input.storeRoot = path.join(root, 'qualified-release-store');
-      const dir = path.join(root, 'qualified-incumbent');
+    if (qualified) {
+      f.input.storeRoot = path.join(root, registrationMode + '-release-store');
+      const dir = path.join(root, registrationMode + '-incumbent');
       git(root, 'clone', '-q', '--no-local', source, dir);
       fs.writeFileSync(path.join(dir, 'apps/main/package.json'), '{"name":"main","version":"0.0.1"}');
       git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'attribute package');
@@ -1166,7 +1169,7 @@ describe('prepared source of one registered remote release', () => {
         expect(launches[1]).toMatchObject({ root: registeredSource, commit: manifest.project.commit, host: oldNode.host });
         return;
       }
-      if (registrationMode === 'qualified') {
+      if (qualified) {
         const scope = { project: 'sample', stack: 'test' }, rpc = new ProjectRpcService(service);
         const history = vi.fn(async (action: string) =>
           audit.mock.calls.map(([row]) => row).filter(row => row.action === action).reverse().slice(0, 1));
@@ -1177,7 +1180,7 @@ describe('prepared source of one registered remote release', () => {
         });
         await service.startStack(scope.project, scope.stack, { source: 'operator', infrastructure: 'reconcile' });
         const name = 'schema-220', fallback = 'schema-220-return', added = ['apps/main/migrations/219.sql', 'apps/main/migrations/220.sql'];
-        const dir = path.join(root, 'qualified-migrated');
+        const dir = path.join(root, registrationMode + '-migrated');
         git(root, 'clone', '-q', '--no-local', f.input.sourceRoot, dir);
         fs.mkdirSync(path.dirname(path.join(dir, added[0]!)), { recursive: true });
         for (const file of added) fs.writeFileSync(path.join(dir, file), 'SELECT 1;');
@@ -1231,10 +1234,59 @@ describe('prepared source of one registered remote release', () => {
         await expect(rpc.selectRemotePlacement({ ...change, review: confirm.review })).rejects.toThrow();
         expect(journal.inspect(scope).placement?.selected?.release).toBe(id);
         expireAfterStop = false;
+        if (registrationMode === 'cold-refusal') {
+          failFrontend = true;
+          await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(FrontendNotDeliveredError);
+          failFrontend = false;
+          const after = await rpc.getStack(scope);
+          expect(after.deploymentOperation).toMatchObject({ phase: 'starting', startRefusal: 'frontend',
+            review: confirm.review, recoveryRunId: runId, rollbackRelease: fallback });
+          expect(after.launchConfirmation).toBeFalsy();
+          expect(inv.execution.phase).toBe('stopped');
+          await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/failed before launch/);
+          expect(launches).toHaveLength(1);
+          const returning = { ...scope, release: fallback };
+          await expect(rpc.checkRelease({ ...scope, release: id })).resolves.toMatchObject({ ok: false });
+          const accepted = await rpc.checkRelease(returning);
+          expect(accepted, accepted.because).toMatchObject({ ok: true, deployment: {
+            recoveryOf: confirm.review, prepared: back.digest, rollback: { release: name, prepared: next.digest },
+          } });
+          const reverse = { ...returning, review: accepted.deployment!.digest };
+          expireAfterStop = true;
+          await expect(rpc.deployReviewedRelease(reverse)).rejects.toThrow(/qualification evidence changed/);
+          expireAfterStop = false;
+          inv.execution.revision++;
+          await expect(rpc.deployReviewedRelease(reverse)).rejects.toThrow(/stopped deployment/);
+          inv.execution.revision--;
+          inv.containers.push({ name: 'unknown', id: 'f'.repeat(64) });
+          await expect(rpc.deployReviewedRelease(reverse)).rejects.toThrow(/inventory/);
+          inv.containers.pop();
+          const stop = after.stopOperation!;
+          store.kvSetSync(stopKey, { ...stop, supersededAt: new Date().toISOString() });
+          await expect(rpc.deployReviewedRelease(reverse)).rejects.toThrow(/stopped deployment/);
+          store.kvSetSync(stopKey, stop);
+          expect(stopCount()).toBe(1);
+          expect(launches).toHaveLength(1);
+          loseLaunchReply = true;
+          await expect(rpc.deployReviewedRelease(reverse)).rejects.toThrow(/lost the reply/);
+          await expect(rpc.deployReviewedRelease(reverse)).resolves.toMatchObject({
+            selectedRelease: { id: fallback }, deploymentOperation: { phase: 'confirmed', review: reverse.review },
+          });
+          await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/superseded/);
+          expect(launches).toHaveLength(2);
+          expect(stopCount()).toBe(2);
+          return;
+        }
         // A conclusive install refusal is different from a lost launch reply.
         // The next explicit submission must keep the original stop and recovery.
         failInstallation = true;
         await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/installation incomplete/i);
+        expect((await rpc.getStack(scope)).deploymentOperation).toMatchObject({ phase: 'selected', startRefusal: 'installation' });
+        failInstallation = false;
+        await expect(rpc.deployReviewedRelease({ ...confirm, observeRefusal: true })).rejects.toThrow(/failed before launch/);
+        await expect(rpc.checkRelease({ ...scope, release: fallback })).resolves.toMatchObject({
+          ok: true, deployment: { recoveryOf: confirm.review },
+        });
         expect(launches).toHaveLength(1);
         expect(stopCount()).toBe(1);
         await expect(rpc.checkRelease(request)).resolves.toMatchObject({
@@ -1244,6 +1296,7 @@ describe('prepared source of one registered remote release', () => {
         failInstallation = false;
         loseLaunchReply = true;
         await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/reply/);
+        expect((await rpc.getStack(scope)).deploymentOperation?.startRefusal).toBeUndefined();
         expect(launches).toHaveLength(2);
         await expect(rpc.deployReviewedRelease(confirm)).resolves.toMatchObject({ selectedRelease: { id: name } });
         expect(stopCount()).toBe(1);
@@ -1776,7 +1829,7 @@ describe('prepared source of one registered remote release', () => {
   }
 
   // Every placement verifies real Git checkouts and launches isolated declaration readers.
-  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'retained', 'seamless'])(
+  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'cold-refusal', 'retained', 'seamless'])(
     'routes a selected placement with a %s registered declaration', exercisePlacement, 120_000);
 
   it('refuses a source digest on the mutating public start before resolving the incumbent stack', async () => {

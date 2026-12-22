@@ -15,6 +15,8 @@ export interface RemoteDeploymentOperation {
   phase: RemoteDeploymentPhase | 'confirmed';
   stopId?: string;
   selectionDigest?: string;
+  /** A settled failure before application migrations or launch. Absence is inconclusive. */
+  startRefusal?: 'frontend' | 'installation';
 }
 
 /** Every transfer settled before the migration and launch phases were entered. */

@@ -454,6 +454,8 @@ export interface StackDeploymentProgress {
   rollbackRelease: string;
   recoveryRunId?: string;
   stopId?: string;
+  /** The selected recipient has not been asked to run application migrations or processes. */
+  startRefusal?: 'frontend' | 'installation';
   /** Available once the target release has a matching selection receipt. */
   manifestSha256?: string;
   /** An error recorded by the stop associated with this deployment. */
@@ -505,6 +507,8 @@ export interface ReviewedReleaseRequest extends RuntimeStackScope {
   infrastructure?: ReleaseTransition;
   review: string;
   recovery?: DeploymentRecoveryInput;
+  /** An automatic replay must observe any settled refusal, never retry installation. */
+  observeRefusal?: true;
 }
 
 /** Same allocation, exact live inventory, two independently verified immutable starts.

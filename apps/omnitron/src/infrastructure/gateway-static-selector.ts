@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readlink, realpath, rename, symlink, unlink } from 'node:fs/promises';
+import { access, constants, lstat, mkdir, open, readlink, realpath, rename, symlink, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 
@@ -20,6 +20,21 @@ async function directory(path: string) {
       await realpath(path) !== path) throw Error('Unsafe gateway build directory');
 }
 
+// The publisher must be able to replace the link and open its parent for fsync.
+// Check the receiver's actual access without creating a probe or taking the lock.
+async function reviewPublicationAccess(root: string, locks: string, file: string) {
+  await access(root, constants.R_OK | constants.W_OK | constants.X_OK);
+  const parent = await optional(() => lstat(locks));
+  if (!parent) return;
+  if (!parent.isDirectory() || (parent.mode & 0o077) || parent.uid !== process.getuid?.())
+    throw Error('Unsafe gateway lock directory');
+  const lock = await optional(() => lstat(file));
+  if (!lock) return access(locks, constants.W_OK | constants.X_OK);
+  if (!lock.isFile() || lock.nlink !== 1 || (lock.mode & 0o022) || lock.uid !== process.getuid?.())
+    throw Error('Unsafe gateway lock file');
+  await access(file, constants.R_OK | constants.W_OK);
+}
+
 /** The same lock as GatewayHandoff.adopt. A partial adoption owns the link too:
  * seeing the old direct symlink is insufficient when the live slot is already published. */
 export async function selectDirectGatewayBuild(root: string, link: string, digest?: string) {
@@ -27,6 +42,7 @@ export async function selectDirectGatewayBuild(root: string, link: string, diges
     throw Error('Invalid gateway selector or build');
   const suffix = link.slice('current-'.length);
   const live = 'live-' + suffix, path = join(root, link);
+  const locks = join(root, '.gateway-locks'), file = join(locks, live + '.lock');
   const inspect = async () => {
     const previous = await optional(() => readlink(path));
     if ((previous !== undefined && !build.test(previous)) ||
@@ -35,13 +51,16 @@ export async function selectDirectGatewayBuild(root: string, link: string, diges
     return previous;
   };
   if (digest === undefined) {
-    if (await optional(() => lstat(root))) { await directory(root); await inspect(); }
+    if (await optional(() => lstat(root))) {
+      await directory(root);
+      await inspect();
+      await reviewPublicationAccess(root, locks, file);
+    }
     return { link, mode: 'direct' as const };
   }
   await directory(root);
-  const locks = join(root, '.gateway-locks');
   await mkdir(locks, { recursive: true, mode: 0o700 });
-  return withKernelFileLock(join(locks, live + '.lock'), async () => {
+  return withKernelFileLock(file, async () => {
     await directory(root);
     const previous = await inspect();
     await directory(join(root, digest));

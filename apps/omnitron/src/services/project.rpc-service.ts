@@ -581,10 +581,13 @@ export class ProjectRpcService {
   @Public({ auth: { roles: ADMIN_ROLES } })
   async deployReviewedRelease(data: ReviewedReleaseRequest): Promise<IStackInfo> {
     checkPreservation(data);
-    checkRecoveryOptions(data, ['review']);
+    checkRecoveryOptions(data, ['review', 'observeRefusal']);
+    if (data.observeRefusal !== undefined && (data.observeRefusal !== true || data.infrastructure !== undefined))
+      throw Errors.badRequest('Refusal observation requires a full-stop deployment');
     const scope = await this.projectService.resolveProjectStack(data);
-    const info = await this.projectService.deployReviewedRelease(scope.project, scope.stack, data.release, data.review,
-      ...deploymentOptions(data));
+    const args: [recovery?: ReviewedReleaseRequest['recovery'], infrastructure?: ReviewedReleaseRequest['infrastructure'], observeRefusal?: true] =
+      data.observeRefusal ? [data.recovery, undefined, true] : deploymentOptions(data);
+    const info = await this.projectService.deployReviewedRelease(scope.project, scope.stack, data.release, data.review, ...args);
     return { ...publicStack(info), name: data.stack, runtimeScope: { project: scope.project, stack: scope.stack } };
   }
 

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.31] - 2026-12-22
+
 ### Added
 
 - Wide Mermaid diagrams in Lumen now have a **Fit diagram** control and a **Readable size** control. Accessible labels, source controls and loading and error messages follow the page language in eight locales.

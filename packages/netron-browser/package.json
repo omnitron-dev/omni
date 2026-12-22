@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/netron-browser",
-  "version": "0.4.30",
+  "version": "0.4.31",
   "description": "Browser-optimized Netron RPC client for seamless backend communication",
   "type": "module",
   "main": "./dist/index.js",

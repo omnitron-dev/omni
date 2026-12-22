@@ -19,7 +19,7 @@ const databaseDrivers = {
     options: "{ database: new Database(fileURLToPath(new URL('./starter.sqlite', import.meta.url))) }" },
   postgresql: { dependency: 'pg', version: '8.23.1', dialect: 'PostgresDialect',
     imports: "import pg from 'pg';", options: '{ pool: new pg.Pool({ connectionString: databaseUrl }) }' },
-  mysql: { dependency: 'mysql2', version: '3.24.6', dialect: 'MysqlDialect',
+  mysql: { dependency: 'mysql2', version: '3.25.0', dialect: 'MysqlDialect',
     imports: "import mysql from 'mysql2';", options: '{ pool: mysql.createPool(databaseUrl) }' },
 } as const;
 

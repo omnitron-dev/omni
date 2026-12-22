@@ -189,6 +189,33 @@ describe('PostgreSQL retention under replication load', () => {
     await db.destroy();
   });
 
+  it('continues from the committed edge between replication receipts without a 30 second pause', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const { db, storage, service, entered, commit, plan, pages } = fixture();
+    const receipt = storage.withReceiptTransaction(db, async () => {});
+    try {
+      await entered.promise;
+      plan.fullPage = true;
+      service.start();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(service.getStorageStatus()).toMatchObject({ writing: true, lastCleanup: { removed: 1_000, batches: 1, more: true } });
+      commit.resolve();
+      await receipt;
+      await vi.advanceTimersByTimeAsync(999);
+      expect(pages).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const cutoff = pages[0]!.parameters[0];
+      expect(pages[1]!.parameters).toEqual([cutoff, '1234', 1_000, cutoff]);
+      expect(service.getStorageStatus().lastCleanup?.more).toBe(false);
+    } finally {
+      commit.resolve();
+      await receipt;
+      await service.stop();
+      await db.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it('permits one page during a fast write and clears only the writer that finished', async () => {
     const { db, storage, service, entered, commit, timing } = fixture();
     const receipt = storage.withReceiptTransaction(db, async () => {});

@@ -42,7 +42,7 @@ function armedIntervals(run: () => void): number[] {
 describe('MetricsService interval options', () => {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
-  it('defers scheduled PostgreSQL retention while a full batch is waiting for storage', async () => {
+  it('advances deferred PostgreSQL retention once when the queue drains', async () => {
     vi.useFakeTimers();
     const write = vi.fn<IMetricsStorage['write']>().mockRejectedValue(new Error('database busy'));
     const cleanup = vi.fn<IMetricsStorage['cleanup']>().mockResolvedValue({ removed: 0, batches: 1, more: false });
@@ -55,8 +55,107 @@ describe('MetricsService interval options', () => {
     expect(cleanup).not.toHaveBeenCalled();
     write.mockResolvedValue(undefined);
     await service.flush();
+    await vi.advanceTimersByTimeAsync(500);
+    service.record({ name: 'cpu', value: 2, timestamp: Date.now(), labels: {} });
+    await service.flush();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(cleanup).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cleanup).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(cleanup).toHaveBeenCalledTimes(1);
+    await service.stop();
+  });
+
+  it('rechecks a refilled queue on early wakeup and cancels the next wakeup on stop', async () => {
+    vi.useFakeTimers();
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const write = vi.fn<IMetricsStorage['write']>().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>();
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false }, storage: { type: 'postgres', batchSize: 1 } },
+      { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup, write });
+    service.start();
+    service.record({ name: 'cpu', value: 1, timestamp: Date.now(), labels: {} });
+    await vi.advanceTimersByTimeAsync(30_000);
+    first.resolve();
+    await service.flush();
+    service.record({ name: 'cpu', value: 2, timestamp: Date.now(), labels: {} });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(cleanup).not.toHaveBeenCalled();
+    second.resolve();
+    await service.flush();
+    await vi.advanceTimersByTimeAsync(999);
+    await service.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(cleanup).not.toHaveBeenCalled();
+  });
+
+  const full = { removed: 1_000, batches: 1, more: true };
+  it('tracks an overdue sweep from the first blocked timer until the entire range is clear', async () => {
+    vi.useFakeTimers();
+    const commit = Promise.withResolvers<void>();
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>().mockResolvedValueOnce(full)
+      .mockResolvedValue({ removed: 10, batches: 1, more: false });
+    const service = new MetricsService({
+      appName: 'test', collection: { enabled: false }, retention: { cleanupInterval: 5_000 },
+      storage: { type: 'postgres', batchSize: 1 },
+    }, { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, write: () => commit.promise, cleanup });
+    service.start();
+    service.record({ name: 'cpu', value: 1, timestamp: Date.now(), labels: {} });
+    const due = new Date(Date.now() + 5_000).toISOString();
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(service.getStorageStatus().overdueSweepDueAt).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(service.getStorageStatus().overdueSweepDueAt).toBe(due);
+    expect(cleanup).not.toHaveBeenCalled();
+    commit.resolve();
+    await service.flush();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(service.getStorageStatus()).toMatchObject({ overdueSweepDueAt: due, lastCleanup: full });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(service.getStorageStatus().overdueSweepDueAt).toBeUndefined();
+    expect(service.getStorageStatus().lastCleanup?.more).toBe(false);
+    await service.stop();
+  });
+
+  const deferrals = ['index-vacuum', 'vacuum-wal', 'slow-write', 'time-budget'] as const;
+  it.each([
+    { result: full, commitMs: 10, delay: 1_000 },
+    { result: { ...full, removed: 4_000, batches: 4 }, commitMs: 10, delay: 4_000 },
+    { result: { ...full, removed: 32_000, batches: 32 }, commitMs: 10, delay: 30_000 },
+    { result: { ...full, removed: 2_000, batches: 2 }, commitMs: 2_499, delay: 4_998 },
+    { result: full, commitMs: 2_500, delay: 30_000 },
+    { result: { ...full, removed: 1_999, batches: 2 }, commitMs: 10, delay: 30_000 },
+    { result: { ...full, removed: 0, batches: 0 }, commitMs: 10, delay: 30_000 },
+    { result: { ...full, more: false }, commitMs: 10, delay: 3_600_000 },
+    ...deferrals.map(deferred => ({ result: { ...full, deferred }, commitMs: 10, delay: 30_000 })),
+  ])('paces PostgreSQL cleanup after $result and a $commitMs ms commit', async ({ result, commitMs, delay }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>().mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => setTimeout(resolve, commitMs));
+      return result;
+    }).mockResolvedValue({ removed: 0, batches: 1, more: false });
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false } },
+      { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, cleanup });
+    service.start();
+    await vi.advanceTimersByTimeAsync(30_000 + commitMs + delay - 1);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cleanup).toHaveBeenCalledTimes(2);
+    await service.stop();
+  });
+
+  it.each([{ type: 'postgres', delay: 600 }, { type: 'sqlite', delay: 250 }] as const)('keeps the shorter $type backlog interval', async ({ type, delay }) => {
+    vi.useFakeTimers();
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>().mockResolvedValue(full);
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false }, retention: { cleanupInterval: 600 } },
+      { ...storage, capabilities: { type, durability: 'persistent' }, cleanup });
+    service.start();
+    await vi.advanceTimersByTimeAsync(600 + delay - 1);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cleanup).toHaveBeenCalledTimes(2);
     await service.stop();
   });
 
@@ -81,7 +180,7 @@ describe('MetricsService interval options', () => {
     await service.stop();
   });
 
-  it.each(['index-vacuum', 'vacuum-wal', 'slow-write', 'time-budget'] as const)('backs off during %s and keeps the prior error until a real page succeeds', async deferred => {
+  it.each(deferrals)('backs off during %s and keeps the prior error until a real page succeeds', async deferred => {
     vi.useFakeTimers();
     const cleanup = vi.fn<IMetricsStorage['cleanup']>()
       .mockRejectedValueOnce(new Error('retention failed'))

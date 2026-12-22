@@ -10,6 +10,7 @@ export function metricsStorageReading(status: MetricsStorageStatus | null | unde
   if (status.syncError) issues.push(`Post-write callback failed: ${status.syncError}`);
   if (status.droppedSamples > 0) issues.push(`${status.droppedSamples} samples lost before persistence in this process`);
   const retention = status.lastCleanup;
+  if (status.overdueSweepDueAt) issues.push(`Retention sweep due at ${status.overdueSweepDueAt} is still incomplete`);
   if (retention?.more && retention.removed === 0) {
     if (retention.deferred === 'index-vacuum') issues.push('Retention deferred during PostgreSQL index maintenance');
     else if (retention.deferred === 'vacuum-wal') issues.push('Retention deferred while PostgreSQL vacuum waits for WAL');

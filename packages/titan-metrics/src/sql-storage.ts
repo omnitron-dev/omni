@@ -8,6 +8,8 @@ import type {
 import { buildSnapshot, normaliseAppScope, parseIntervalMs } from './storage.js';
 import { orderedLabels } from './labels.js';
 
+export const POSTGRES_RETENTION_PAGE_ROWS = 1_000;
+
 /** Owned by Titan; consumers register this DDL with their migration runner. */
 export const METRICS_POSTGRES_SCHEMA_V1 = [
   `CREATE TABLE metrics_samples (
@@ -115,7 +117,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
 
   constructor(db: Kysely<DB>, private readonly dialect: 'postgres' | 'sqlite', private readonly options: SqlMetricsStorageOptions = {}) {
     this.db = db as unknown as Kysely<MetricsDatabase>;
-    this.cleanupRows = dialect === 'sqlite' ? 64 : 1_000;
+    this.cleanupRows = dialect === 'sqlite' ? 64 : POSTGRES_RETENTION_PAGE_ROWS;
     this.capabilities = { type: dialect, durability: dialect === 'postgres' ? 'persistent' : 'unknown' };
     this.batchSize = options.batchSize ?? 500;
     this.local = { window: { rows: this.batchSize } };
@@ -474,7 +476,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
       range = range.reverse ? { ...range, upper: edge } : { ...range, lower: edge };
       this.expiryWindow = range;
       if (performance.now() - started < this.statementTimeoutMs / 4) {
-        this.cleanupRows = Math.min(1_000, limit * 2);
+        this.cleanupRows = Math.min(POSTGRES_RETENTION_PAGE_ROWS, limit * 2);
       }
     } while (!this.writing && batches < 32 && performance.now() < until);
     return { removed, batches, more: true };

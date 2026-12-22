@@ -311,6 +311,8 @@ export interface MetricsStorageStatus extends MetricsStorageCapabilities {
   lastWriteAt: string | null;
   lastError: string | null;
   cleanupError: string | null;
+  /** Original due time when PostgreSQL has not confirmed a complete sweep for a full cleanup interval. */
+  overdueSweepDueAt?: string;
   lastCleanup?: MetricsCleanupResult & { completedAt: string; maxAgeMs: number };
   syncError: string | null;
 }

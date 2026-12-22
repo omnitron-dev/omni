@@ -23,7 +23,7 @@ import type {
 import { MetricsRegistry } from './registry.js';
 import { MetricsCollector } from './collector.js';
 import { parseMaxAge } from './storage.js';
-import { prepareMetricSample } from './sql-storage.js';
+import { POSTGRES_RETENTION_PAGE_ROWS, prepareMetricSample } from './sql-storage.js';
 
 // ---------------------------------------------------------------------------
 // Defaults
@@ -42,6 +42,8 @@ const DEFAULT_MAX_AGE = '7d';
 const DEFAULT_CLEANUP_INTERVAL = 3_600_000; // 1h
 const DEFAULT_FLUSH_INTERVAL = 5_000;
 const DEFAULT_BATCH_SIZE = 200;
+const POSTGRES_RETENTION_PAUSE_MS = 1_000;
+const POSTGRES_FAST_SWEEP_MS = 2_500;
 
 // ---------------------------------------------------------------------------
 // MetricsService
@@ -94,6 +96,8 @@ export class MetricsService implements IMetricsService {
   private cleanupError: string | null = null;
   private lastCleanup: MetricsStorageStatus['lastCleanup'];
   private retentionWakeup: ReturnType<typeof setTimeout> | null = null;
+  private retentionWaitingForDrain = false;
+  private retentionDueSince: number | null = null;
   private syncError: string | null = null;
   private started = false;
 
@@ -251,19 +255,25 @@ export class MetricsService implements IMetricsService {
     }
   }
 
-  private scheduleRetention(reason: 'initial' | 'retry' | 'backlog' | 'complete'): void {
+  private get storageBacklogged(): boolean {
+    return this.storageBuffer.length >= Math.min(this.batchSize, this.capacity);
+  }
+
+  private scheduleRetention(reason: 'initial' | 'retry' | 'backlog' | 'complete', retryMs = this.retentionRetryMs): void {
     const type = this.storage.capabilities?.type;
     if (!this.started || (type !== 'postgres' && type !== 'sqlite')) return;
     if (this.retentionWakeup) clearTimeout(this.retentionWakeup);
-    const retry = type === 'sqlite' && reason === 'backlog' ? 250 : this.retentionRetryMs;
+    const retry = type === 'sqlite' && reason === 'backlog' ? 250 : retryMs;
     const delay = reason === 'complete' ? this.cleanupIntervalMs : Math.min(this.cleanupIntervalMs, retry);
     this.retentionWakeup = setTimeout(() => {
       this.retentionWakeup = null;
       // PostgreSQL deletes also contend with the writer for WAL. Defer a
       // scheduled sweep while there's a backlog, but let ordinary short
       // writes overlap. SQLite additionally has just one writer.
-      const backlogged = this.storageBuffer.length >= Math.min(this.batchSize, this.capacity);
-      if (backlogged || (type === 'sqlite' && (this.flushing || this.durableWrites.size))) {
+      if (this.storageBacklogged || (type === 'sqlite' && (this.flushing || this.durableWrites.size))) {
+        // Keep a fallback, but avoid sampling the same phase of every flush.
+        this.retentionWaitingForDrain = type === 'postgres';
+        if (type === 'postgres') this.retentionDueSince ??= Date.now();
         this.scheduleRetention('backlog');
         return;
       }
@@ -274,6 +284,7 @@ export class MetricsService implements IMetricsService {
 
   async stop(): Promise<void> {
     this.started = false;
+    this.retentionWaitingForDrain = false;
     if (this.retentionWakeup) {
       clearTimeout(this.retentionWakeup);
       this.retentionWakeup = null;
@@ -328,8 +339,13 @@ export class MetricsService implements IMetricsService {
   }
 
   private async runCleanup(): Promise<void> {
+    this.retentionWaitingForDrain = false;
+    const postgres = this.storage.capabilities?.type === 'postgres';
+    if (postgres) this.retentionDueSince ??= Date.now();
+    const started = performance.now();
     try {
       const result = await this.storage.cleanup(this.maxAgeMs);
+      const elapsedMs = performance.now() - started;
       if (result) this.lastCleanup = { ...result, completedAt: new Date().toISOString(), maxAgeMs: this.maxAgeMs };
       if (result?.deferred) {
         // A pause is not evidence that the last failed DELETE recovered.
@@ -339,7 +355,19 @@ export class MetricsService implements IMetricsService {
       }
       this.cleanupError = null;
       this.retentionRetryMs = 30_000;
-      this.scheduleRetention(result?.more ? 'backlog' : 'complete');
+      if (result?.more === false) this.retentionDueSince = null;
+      // A concurrent writer can end the pass after just one page. Only
+      // accelerate full-size pages with a fast commit. Short pages can
+      // mean locked rows, and a resized page is still recovering from a timeout.
+      if (postgres && result?.more && result.batches > 0
+        && result.removed === result.batches * POSTGRES_RETENTION_PAGE_ROWS && elapsedMs < POSTGRES_FAST_SWEEP_MS) {
+        // Pace by volume as well as time. A full 32-page pass must not
+        // become a 32,000-row burst every second once the writer recovers.
+        const pause = Math.max(POSTGRES_RETENTION_PAUSE_MS * result.batches, Math.ceil(elapsedMs * 2));
+        this.scheduleRetention('backlog', Math.min(this.retentionRetryMs, pause));
+      } else {
+        this.scheduleRetention(result?.more ? 'backlog' : 'complete');
+      }
     } catch (error) {
       this.scheduleRetention('retry');
       // During sustained disk pressure leave progressively more time for
@@ -386,6 +414,8 @@ export class MetricsService implements IMetricsService {
       writtenSamples: this.writtenSamples, droppedSamples: this.dropped + (this.collector?.totalDropped ?? 0),
       failedWrites: this.failedWrites, lastWriteAt: this.lastWriteAt, lastError: this.lastError,
       cleanupError: this.cleanupError, syncError: this.syncError,
+      ...(this.retentionDueSince !== null && Date.now() - this.retentionDueSince >= this.cleanupIntervalMs
+        && { overdueSweepDueAt: new Date(this.retentionDueSince).toISOString() }),
       ...(this.lastCleanup && { lastCleanup: { ...this.lastCleanup } }),
     };
   }
@@ -428,6 +458,10 @@ export class MetricsService implements IMetricsService {
       this.queuedMetadata.delete(sample);
     }
     this.completed += batch.length;
+    if (this.retentionWaitingForDrain && !this.storageBacklogged) {
+      this.retentionWaitingForDrain = false;
+      this.scheduleRetention('backlog', POSTGRES_RETENTION_PAUSE_MS);
+    }
     this.writtenSamples += batch.length;
     this.lastWriteAt = new Date().toISOString();
     this.lastError = null;

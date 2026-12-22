@@ -30,6 +30,10 @@ describe('the same persistence reading for health, CLI and Console', () => {
     expect(progress.severity).toBe('success');
     expect(progress.detail).toContain('Retention removed 1000');
     expect(progress.detail).toContain('Further cleanup pending');
+    const overdue = metricsStorageReading({ ...status, lastCleanup, overdueSweepDueAt: new Date(now - 3_600_000).toISOString() });
+    expect(overdue.severity).toBe('warning');
+    expect(overdue.detail).toContain('is still incomplete');
+    expect(overdue.detail).toContain('Retention removed 1000');
     const stalled = metricsStorageReading({ ...status, lastCleanup: { ...lastCleanup, removed: 0 } });
     expect(stalled.severity).toBe('warning');
     expect(stalled.detail).toContain('without progress');

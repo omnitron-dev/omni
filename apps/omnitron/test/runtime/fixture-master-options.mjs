@@ -30,6 +30,30 @@ export function initialRuntimeDirectories(argv, ownerDist, candidateDist) {
   return { initialBackendDist: initial('--initial-backend'), initialGuardianDist: initial('--initial-guardian') };
 }
 
+/** A paired user service rehearsal keeps the already selected backend throughout. */
+export function userOwnerRoundtrip(argv, env = process.env) {
+  if (!argv.includes('--systemd-user') || !argv.includes('--owner-roundtrip')) return false;
+  const [owner, candidate] = argv;
+  for (const directory of [owner, candidate]) {
+    absolute(directory, 'User service runtime');
+    assert.ok(directory.includes('omnitron-handoff-') && directory.endsWith('/packages/0/dist'),
+      'Specify the dist directories of two disposable sealed runtimes');
+  }
+  const allowed = new Set(['--systemd-user', '--owner-roundtrip', '--initial-backend', '--initial-guardian']);
+  for (let i = 2; i < argv.length; i++) {
+    const option = argv[i];
+    assert.ok(allowed.delete(option), 'Unexpected or duplicate user roundtrip option');
+    if (option.startsWith('--initial-')) absolute(argv[++i], option);
+  }
+  const { initialBackendDist, initialGuardianDist } = initialRuntimeDirectories(argv, owner, candidate);
+  assert.ok(owner !== candidate && initialGuardianDist === owner && initialBackendDist === candidate,
+    'User roundtrip requires owner and guardian A with --initial-backend set to B');
+  for (const name of ['OMNITRON_HOME', 'OMNITRON_SOCKET', 'OMNITRON_DATABASE_URL']) {
+    assert.ok(env[name] === undefined, `${name} must not override the private user fixture`);
+  }
+  return true;
+}
+
 export async function readMasterFixture(argv, env) {
   const options = ['--master-scenario', '--fixture-root', '--master-config'];
   if (!argv.includes(options[0])) {

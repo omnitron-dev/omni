@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { stopPrivateFixtureStack, upgradePrivateFixtureBackend } from './managed-owner-roundtrip.mjs';
+import { checkFixedSelection, checkUserPairStatus, stopPrivateFixtureStack, upgradePrivateFixtureBackend } from './managed-owner-roundtrip.mjs';
 import { capturePrivateRestartConfiguration, assertRetainedFixtureLaunches } from './managed-local-sync-roundtrip.mjs';
 import { applicationSdkOption } from './managed-project-runtime.mjs';
 import { preparationOption, prepareFixture, claimPreparedFixture, verifyPreparedFixture,
@@ -16,6 +16,67 @@ import { preparationOption, prepareFixture, claimPreparedFixture, verifyPrepared
 const managementDist = fileURLToPath(new URL('../../dist/', import.meta.url));
 const execute = promisify(execFile);
 const fixtureDirectory = fileURLToPath(new URL('.', import.meta.url));
+
+test('user pair roundtrip derives a mixed selection only in private preparation and rejects any subsequent change', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'omni-user-review-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const inputs = {}, sources = new Map();
+  for (const id of ['a', 'b']) {
+    const source = path.join(root, 'omnitron-handoff-' + id);
+    await fs.mkdir(source);
+    sources.set(source, { runtimeHash: id.repeat(64), build: { commit: id.repeat(40), dirty: false } });
+    if (id === 'a') inputs.owner = inputs.guardian = source;
+    else inputs.backend = inputs.candidate = source;
+  }
+  const calls = [];
+  let selected = null, observed, closed = 0;
+  const fixture = { async open() { return {
+    exclusive: run => run(), selection: () => selected, activation: () => null,
+    install: source => sources.get(source), writeLauncher() {}, close() {},
+    select(current, revision, promote) {
+      calls.push({ current, revision, promote });
+      selected = { revision: revision + 1, previous: selected?.current ?? null, current,
+        bootstrap: promote || !selected ? current : selected.bootstrap };
+      return selected;
+    },
+  }; },
+  async openReadOnly(instance) {
+    assert.equal(instance, path.join(root, 'i'));
+    return { settledSelection: () => observed, close() { closed++; } };
+  } };
+  const prepared = await prepareFixture({ root, id: randomUUID(), inputs, RuntimeInstallation: fixture,
+    scenario: 'user-owner-roundtrip', fixtureDirectory });
+  const a = sources.get(inputs.owner).runtimeHash, b = sources.get(inputs.backend).runtimeHash;
+  assert.deepEqual(prepared.receipt.selection, { revision: 2, previous: a, current: b, bootstrap: b });
+  observed = structuredClone(selected);
+  const check = () => checkFixedSelection(fixture, path.join(root, 'i'), prepared.receipt.selection);
+  await check();
+  for (const drift of [{ revision: 3 }, { current: a }, { previous: null }, { bootstrap: a }]) {
+    observed = { ...selected, ...drift };
+    await assert.rejects(check(), /selected backend changed/);
+  }
+  assert.equal(closed, 5);
+  assert.deepEqual(calls, [{ current: a, revision: 0, promote: undefined }, { current: b, revision: 1, promote: true }]);
+});
+
+test('user pair roundtrip binds all three builds and a fresh child to its owner', () => {
+  const a = { commit: 'a'.repeat(40), dirty: false }, b = { commit: 'b'.repeat(40), dirty: false };
+  const worker = { pid: 23, parent: 20 }, app = { pid: 23, generation: 'g1', status: 'online' };
+  const current = { pid: 22, build: b, execution: { owner: { id: 'owner-id', pid: 20 }, ownerBuild: a,
+    supervision: { type: 'independent', guardianPid: 21, guardianBuild: a } } };
+  const check = (value, child = app) => checkUserPairStatus(value, { build: a }, { build: b }, worker, child);
+  assert.deepEqual(check(current), { ownerId: 'owner-id', ownerPid: 20, guardianPid: 21, backendPid: 22,
+    applicationPid: 23, applicationGeneration: 'g1' });
+  for (const change of [x => x.execution.ownerBuild = b, x => x.execution.supervision.guardianBuild = b,
+    x => x.build = a, x => x.build.dirty = true, x => x.execution.supervision.guardianPid = x.pid,
+    x => x.execution.owner.pid = 28]) {
+    const changed = structuredClone(current); change(changed);
+    assert.throws(() => check(changed));
+  }
+  for (const change of [{ pid: 24 }, { generation: undefined }, { status: 'starting' }]) {
+    assert.throws(() => check(current, { ...app, ...change }));
+  }
+});
 
 test('backend replacement passes the installed dist to both CLI phases for rollback and restore', async () => {
   for (const commit of ['b'.repeat(40), 'c'.repeat(40)]) {

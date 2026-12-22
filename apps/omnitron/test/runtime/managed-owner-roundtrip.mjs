@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { checkNodeJournal, nodeJournalTransition } from './fixture-node-journal.mjs';
 import { verifyFixtureLogs } from './fixture-log-evidence.mjs';
+import { assertFixtureUnitFilesOwned } from './fixture-unit-files.mjs';
 
 /** This counter fixture owns no containers. Prove that footprint and use the
  * ordinary reviewed stop on every backend version; it does not qualify the
  * separate keepInfrastructure extension or silently fall back from it. */
-export async function stopPrivateFixtureStack(project) {
+export async function stopPrivateFixtureStack(project, checkIdentity) {
   const scope = { project: 'probe', stack: 'local' };
   const review = await project.reviewStackStop(scope);
   assert.equal(review.project, scope.project); assert.equal(review.stack, scope.stack);
@@ -24,6 +27,7 @@ export async function stopPrivateFixtureStack(project) {
   }
   assert.deepEqual(target.applications, ['probe/local/counter']);
   assert.deepEqual(target.containers, [], 'Counter fixture must own no infrastructure');
+  await checkIdentity?.();
   const stopped = await project.stopStack({ ...scope, review: review.digest });
   assert.equal(stopped.status, 'stopped'); assert.equal(stopped.stopOperation.phase, 'stopped');
 }
@@ -41,10 +45,42 @@ export async function upgradePrivateFixtureBackend({ cli, runtimeRoot, commit, s
   return { before, changed };
 }
 
+/** Check a complete selector, including the revision and fallback, without
+ * taking the installation lease or publishing a new launcher. */
+export async function checkFixedSelection(RuntimeInstallation, instance, expected) {
+  const registry = await RuntimeInstallation.openReadOnly(instance);
+  assert.ok(registry, 'Missing private installation');
+  try {
+    assert.deepEqual(registry.settledSelection(), expected, 'The selected backend changed during the pair transition');
+  } finally { await registry.close(); }
+}
+
+function checkUserRoles(current, pair, backend) {
+  const { owner, ownerBuild, supervision } = current.execution;
+  assert.equal(supervision.type, 'independent');
+  for (const [stamp, expected] of [[ownerBuild, pair], [supervision.guardianBuild, pair], [current.build, backend]]) {
+    assert.equal(stamp.dirty, false);
+    assert.equal(stamp.commit, expected.build.commit);
+  }
+  assert.ok(typeof owner.id === 'string' && owner.id);
+  return { ownerId: owner.id, ownerPid: owner.pid, guardianPid: supervision.guardianPid, backendPid: current.pid };
+}
+
+export function checkUserPairStatus(current, pair, backend, worker, app) {
+  const roles = checkUserRoles(current, pair, backend);
+  const pids = [roles.ownerPid, roles.guardianPid, roles.backendPid, app.pid];
+  assert.ok(pids.every(pid => Number.isSafeInteger(pid) && pid > 1) && new Set(pids).size === 4);
+  assert.equal(app.status, 'online');
+  assert.equal(app.pid, worker.pid);
+  assert.equal(roles.ownerPid, worker.parent);
+  assert.ok(typeof app.generation === 'string' && app.generation);
+  return { ...roles, applicationPid: app.pid, applicationGeneration: app.generation };
+}
+
 /** Cold owner qualification shares the managed-backend fixture and its private OS jobs. */
 export async function managedOwnerRoundtrip(context) {
   const { root, projectDirectory, instance, execution, config, units, first, artifact, initialBackend, initialGuardian, managementDist, fixtureId,
-    applicationSdk, run, native, domain, linux, until, status, assertActive, render, track, mark, authorizeUnitWrite } = context;
+    applicationSdk, run, native, domain, linux, until, status, assertActive, render, track, mark, authorizeUnitWrite, fixedSelection } = context;
   assert.ok(managementDist, 'An independent candidate runtime is required');
   const candidateRoot = path.resolve(managementDist, '../../..');
   const load = name => import(pathToFileURL(path.join(managementDist, name + '.js')).href);
@@ -73,12 +109,18 @@ export async function managedOwnerRoundtrip(context) {
     assert.ok(envelope.data, result.stdout);
     return envelope.data;
   };
-  const candidate = await cli('backend', 'install', candidateRoot);
+  const candidate = fixedSelection ? { id: initialBackend.runtimeHash, build: initialBackend.build }
+    : await cli('backend', 'install', candidateRoot);
   assert.equal(candidate.build.dirty, false);
   assert.equal(first.build.commit, initialBackend.build.commit, 'Initial status does not identify the selected backend');
   const previous = { owner: artifact.runtimeHash, guardian: initialGuardian.runtimeHash,
     backend: initialBackend.runtimeHash, commit: initialBackend.build.commit };
   const installed = hash => path.join(instance, 'runtime/releases', hash);
+  const nativeStop = context.localSyncRoundtrip || Boolean(fixedSelection);
+  const checkSelection = async () => {
+    const { RuntimeInstallation } = await load('daemon/runtime-installation');
+    await checkFixedSelection(RuntimeInstallation, instance, fixedSelection);
+  };
   const probe = async () => {
     const address = JSON.parse(await fs.readFile(path.join(root, 'address.json'), 'utf8'));
     const response = await fetch(`http://127.0.0.1:${address.port}/health`, { signal: AbortSignal.timeout(1500) });
@@ -107,11 +149,16 @@ export async function managedOwnerRoundtrip(context) {
   const retireNative = async (before, priorGuardian) => {
     const priorOwner = before.execution.owner.pid;
     const guardianUnit = units.find(u => u.mode === 'backend');
+    if (fixedSelection) {
+      assert.equal(await jobPid('owner'), priorOwner);
+      assert.equal(await jobPid('backend'), priorGuardian);
+    }
     await native(linux ? ['stop', guardianUnit.job] : ['bootout', guardianUnit.job]);
     await until(() => !PidManager.isProcessAlive(before.pid) && !PidManager.isProcessAlive(priorGuardian), 'Guardian or backend survived retirement');
     const ownerUnit = units.find(u => u.mode === 'owner');
-    if (context.localSyncRoundtrip) {
+    if (nativeStop) {
       // Same native SIGTERM authority as serviceBootout(), restricted to the UUID jobs.
+      if (fixedSelection) assert.equal(await jobPid('owner'), priorOwner);
       await native(linux ? ['stop', ownerUnit.job] : ['bootout', ownerUnit.job]);
     } else {
       const owner = new ExecutionClient(path.join(execution, 'owner.sock'), quiet);
@@ -120,12 +167,17 @@ export async function managedOwnerRoundtrip(context) {
     await until(() => !PidManager.isProcessAlive(priorOwner), 'Previous owner did not stop cleanly');
     const receipt = JSON.parse(await fs.readFile(path.join(execution, 'managed-owner.json'), 'utf8'));
     assert.equal(receipt.clean, true); assert.equal(receipt.pid, priorOwner);
-    if (!context.localSyncRoundtrip) await native(linux ? ['stop', ownerUnit.job] : ['bootout', ownerUnit.job]);
+    if (!nativeStop) await native(linux ? ['stop', ownerUnit.job] : ['bootout', ownerUnit.job]);
   };
   const launchNative = async target => {
-    // The public cold-selection command owns compatibility and the installation lease.
-    const selected = await cli('backend', 'select', target.backend);
-    assert.equal(selected.selection.current, target.backend);
+    if (fixedSelection) {
+      assert.equal(target.backend, fixedSelection.current);
+      await checkSelection();
+    } else {
+      // The public cold-selection command owns compatibility and the installation lease.
+      const selected = await cli('backend', 'select', target.backend);
+      assert.equal(selected.selection.current, target.backend);
+    }
     config.owner.artifact = target.owner;
     config.backend.artifact = target.guardian;
     // Service installation uses the sealed package as its cwd. Qualify that
@@ -138,12 +190,14 @@ export async function managedOwnerRoundtrip(context) {
       const runtime = installed(config[unit.mode].artifact);
       const contents = render({ scope: config.scope, execPath: path.join(runtime, 'node'),
         entryPath: path.join(runtime, 'packages/0/dist/daemon/managed-entry.js'), args: [unit.mode], label: config[unit.mode].label,
-        nodeArgs: [], restart: unit.mode === 'backend', ...(context.localSyncRoundtrip && unit.mode === 'owner' && { forceKill: false }), workdir: path.join(runtime, 'packages/0'), path: process.env.PATH,
-        identity: linux ? { user: 'root', home: process.env.HOME } : undefined,
-        environment: { OMNITRON_HOME: instance }, stderrLog: path.join(root, `${unit.mode}.log`) });
+        nodeArgs: [], restart: unit.mode === 'backend', ...(nativeStop && unit.mode === 'owner' && { forceKill: false }), workdir: path.join(runtime, 'packages/0'), path: process.env.PATH,
+        identity: linux && !fixedSelection ? { user: 'root', home: process.env.HOME } : undefined,
+        environment: { OMNITRON_HOME: instance, ...(fixedSelection && { TMPDIR: config.environment.TMPDIR }) },
+        stderrLog: path.join(root, `${unit.mode}.log`) });
       await authorizeUnitWrite(unit, contents);
       await fs.writeFile(unit.file, contents);
-      await run(linux ? 'systemd-analyze' : '/usr/bin/plutil', linux ? ['verify', unit.file] : ['-lint', unit.file]);
+      await run(linux ? 'systemd-analyze' : '/usr/bin/plutil',
+        linux ? [...(fixedSelection ? ['--user'] : []), 'verify', unit.file] : ['-lint', unit.file]);
     }
     if (linux) await native(['daemon-reload']);
     for (const unit of units) {
@@ -247,25 +301,73 @@ export async function managedOwnerRoundtrip(context) {
     return managedLocalSyncRoundtrip({ ...context, candidate, previous, installed, ready, probe, cli, jobPid, certificate, api,
       retireNative, launchNative, worker, history, originalHistory, addition, load, candidateRoot, lifecycleBudget: LONG_REQUEST_TIMEOUT });
   }
+  const originalUnits = fixedSelection && units.map(unit => unit.expectedContents);
+  const supervisionFile = path.join(instance, 'runtime/supervision.json');
+  const originalRecord = fixedSelection && await fs.readFile(supervisionFile);
+  const observeUserPair = async (pair, running = true) => {
+    const { readManagedRuntime, verifyManagedIsolation } = await load('daemon/managed-runtime');
+    // An independent guardian publishes its build asynchronously after cold startup.
+    const current = await until(async () => {
+      const value = await status();
+      return value.execution?.recovery?.status === 'ready' && value.execution.supervision?.guardianBuild && value;
+    }, 'The private user guardian and backend did not become ready');
+    let observed;
+    if (running) {
+      const app = await until(async () => {
+        const value = await api(client => client.getApp({ name: 'probe/local/counter' }));
+        return value.status === 'online' && value.pid === worker.pid && value;
+      }, 'The owner did not report the serving application');
+      const live = await probe();
+      assert.equal(live.fixture, fixtureId);
+      observed = checkUserPairStatus(current, pair, initialBackend, live, app);
+    } else {
+      const stopped = await api(async client => (await client.service('OmnitronProject')).getStack({ project: 'probe', stack: 'local' }));
+      assert.equal(stopped.status, 'stopped');
+      assert.equal(stopped.apps.length, 1);
+      assert.ok(stopped.apps.every(value => value.status === 'stopped' && !value.pid));
+      assert.ok(!PidManager.isProcessAlive(worker.pid));
+      observed = checkUserRoles(current, pair, initialBackend);
+    }
+    assert.equal(config.scope, 'user');
+    assert.equal(config.owner.artifact, pair.runtimeHash);
+    assert.equal(config.backend.artifact, pair.runtimeHash);
+    assert.equal(current.execution.supervision.ownerUnit, config.owner.unit);
+    assert.equal(current.execution.supervision.backendUnit, config.backend.unit);
+    assert.ok(isDeepStrictEqual(await readManagedRuntime(instance), config), 'Private supervision record changed');
+    await assertFixtureUnitFilesOwned(units);
+    await verifyManagedIsolation(config, observed.ownerPid, observed.guardianPid, observed.backendPid);
+    for (const [pid, runtime] of [[observed.ownerPid, pair], [observed.guardianPid, pair], [observed.backendPid, initialBackend]]) {
+      assert.equal(await fs.readlink(`/proc/${pid}/exe`), runtime.execPath, 'A service started outside its sealed runtime');
+    }
+    await checkSelection();
+    return { ...observed, ownerCommit: pair.build.commit, guardianCommit: pair.build.commit,
+      backendCommit: initialBackend.build.commit, selectionRevision: fixedSelection.revision };
+  };
+  const baseline = fixedSelection && await observeUserPair(artifact);
   let expectedHistory = originalHistory;
   const rounds = [];
-  let projects, sourceRefresh;
-  for (const target of [
-    { phase: 'owner-forward', owner: candidate.id, guardian: candidate.id, backend: candidate.id, commit: candidate.build.commit },
-    ...(applicationSdk ? [{ phase: 'owner-cold-restart', owner: candidate.id, guardian: candidate.id,
-      backend: candidate.id, commit: candidate.build.commit }] : []),
-    { phase: 'owner-rollback', ...previous },
-  ]) {
-    const before = await status(), priorOwner = before.execution.owner.pid, priorGuardian = await jobPid('backend');
+  let projects, sourceRefresh, automaticRollback;
+  const forward = { phase: 'owner-forward', owner: candidate.id, guardian: candidate.id, backend: candidate.id, commit: candidate.build.commit };
+  const rollback = { phase: 'owner-rollback', ...previous };
+  const stopApps = async (target, before, priorGuardian, checkIdentity) => {
+    const priorOwner = before.execution.owner.pid;
     const priorWorker = worker.pid;
     track(priorOwner, priorGuardian, priorWorker, before.pid);
     const checked = await cli('backend', 'select', target.backend, '--check');
     assert.equal(checked.checked, true);
+    if (fixedSelection) {
+      assert.equal(checked.current, fixedSelection.current);
+      assert.equal(checked.candidate, fixedSelection.current);
+      await checkSelection();
+    }
     assert.equal((await status()).execution.owner.pid, priorOwner, 'Read-only compatibility changed ownership');
     await projects?.stop();
-    await api(async client => stopPrivateFixtureStack(await client.service('OmnitronProject')));
+    await api(async client => stopPrivateFixtureStack(await client.service('OmnitronProject'), checkIdentity));
     await until(() => !PidManager.isProcessAlive(priorWorker), 'Reviewed application did not stop');
     await certificate();
+  };
+  const replacePair = async (target, before, priorGuardian) => {
+    const priorOwner = before.execution.owner.pid;
     await retireNative(before, priorGuardian);
     await launchNative(target);
     const after = await until(async () => {
@@ -280,9 +382,105 @@ export async function managedOwnerRoundtrip(context) {
     assert.ok(!stopped.apps.some(a => a.status === 'online'), 'A stopped stack restarted without explicit intent');
     if (target.phase === 'owner-forward') assertExecutionCapabilities(after.execution.ownerCapabilities, {
       applicationRuntimeResolution: 2, executionScopes: 1, stoppedStackReconciliation: 1,
+      ...(fixedSelection && { installedStandby: 2, rollbackFacts: 1 }),
     }, 'Owner upgrade qualification');
+    return after;
+  };
+  const startApps = async owner => {
+    const priorWorker = worker.pid;
     await api(async client => (await client.service('OmnitronProject')).startStack({ project: 'probe', stack: 'local', workingTree: true }));
-    worker = await ready(after.execution.owner.pid, priorWorker); track(worker.pid);
+    worker = await ready(owner, priorWorker); track(worker.pid);
+  };
+  const recordRound = async (target, ownerPid, observed) => {
+    rounds.push({ ...target, ...(observed && { observed }), cwd: config.cwd, ownerPid,
+      guardianPid: observed?.guardianPid ?? await jobPid('backend'), backendPid: observed?.backendPid ?? (await status()).pid,
+      applicationPid: worker.pid, previousOwnerCleanExit: true, stoppedIntentPreserved: true,
+      reviewedInfrastructureEmpty: true, preservedMigrationHistoryRows: originalHistory.length });
+    mark({ stage: target.phase, ...rounds.at(-1) });
+  };
+  if (fixedSelection) {
+    // Load the controller's exact coordinator only for the isolated user rehearsal.
+    const { reviewColdOwnerUpdate, runColdOwnerUpdate } = await import('../../../../.xec/host-update/cold-owner-update.js');
+    const stateOf = observed => ({
+      scope: fixtureId, owner: config.owner.artifact, guardian: config.backend.artifact,
+      backend: fixedSelection.current, revision: fixedSelection.revision, ownerId: observed.ownerId,
+      ownerPid: observed.ownerPid, guardianPid: observed.guardianPid, backendPid: observed.backendPid,
+      applications: observed.applicationGeneration ? createHash('sha256').update(JSON.stringify([
+        'probe/local/counter', observed.applicationGeneration, observed.applicationPid,
+      ])).digest('hex') : null,
+    });
+    const plan = { scope: fixtureId, before: stateOf(baseline), target: candidate.id };
+    let pair = artifact, running = true;
+    const live = async () => stateOf(await observeUserPair(pair, running));
+    const check = async command => assert.deepEqual(await live(), command.expected);
+    const receiptFile = command => path.join(root, 'owner-operation-' + command.id + '.json');
+    const acknowledge = async command => {
+      const receipt = { id: command.id, outcome: 'applied', state: await live() };
+      await fs.writeFile(receiptFile(command), JSON.stringify(receipt), { flag: 'wx', mode: 0o600, flush: true });
+      if (command.action === 'restore') throw Error('Simulated lost reply after native restoration');
+      return receipt;
+    };
+    const replace = async command => {
+      const returning = command.direction === 'rollback';
+      const target = returning ? rollback : forward;
+      assert.equal(target.owner, command.target);
+      await check(command);
+      const before = await status();
+      assert.equal(before.execution.owner.id, command.expected.ownerId);
+      assert.equal(before.pid, command.expected.backendPid);
+      await replacePair(target, before, command.expected.guardianPid);
+      pair = returning ? artifact : initialBackend;
+      return acknowledge(command);
+    };
+    automaticRollback = await runColdOwnerUpdate(plan, reviewColdOwnerUpdate(plan), {
+      async read(lost) {
+        let receipt;
+        if (lost) {
+          try { receipt = JSON.parse(await fs.readFile(receiptFile(lost), 'utf8')); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        }
+        return { state: await live(), receipt };
+      },
+      async stop(command) {
+        await stopApps(command.direction === 'forward' ? forward : rollback, await status(),
+          command.expected.guardianPid, () => check(command));
+        running = false;
+        return acknowledge(command);
+      },
+      replace, restore: replace,
+      async start(command) {
+        await check(command);
+        await startApps(command.expected.ownerPid);
+        running = true;
+        return acknowledge(command);
+      },
+      async verify(command) {
+        const observed = await observeUserPair(pair);
+        assert.deepEqual(stateOf(observed), command.expected);
+        const returning = command.direction === 'rollback';
+        await recordRound(returning ? rollback : forward, observed.ownerPid, observed);
+        if (!returning) {
+          mark({ stage: 'injected-negative-owner-verification', review: command.review });
+          return false;
+        }
+        assert.ok(originalRecord.equals(await fs.readFile(supervisionFile)), 'Original supervision bytes were not restored');
+        assert.deepEqual(units.map(unit => unit.expectedContents), originalUnits);
+        return true;
+      },
+    });
+    assert.equal(automaticRollback.status, 'rolled-back');
+    assert.equal(automaticRollback.reason, 'verification-failed');
+    assert.deepEqual(automaticRollback.reconciled, ['rollback:restore']);
+    assert.deepEqual(rounds.map(round => round.phase), ['owner-forward', 'owner-rollback']);
+  } else for (const target of [
+    forward,
+    ...(applicationSdk ? [{ ...forward, phase: 'owner-cold-restart' }] : []),
+    rollback,
+  ]) {
+    const before = await status(), priorGuardian = await jobPid('backend');
+    await stopApps(target, before, priorGuardian);
+    const after = await replacePair(target, before, priorGuardian);
+    await startApps(after.execution.owner.pid);
     if (target.phase === 'owner-forward') {
       const refreshed = await qualifySourceRefresh(after.execution.owner.pid, worker);
       worker = refreshed.worker;
@@ -296,14 +494,16 @@ export async function managedOwnerRoundtrip(context) {
     } else if (target.phase === 'owner-cold-restart') {
       await projects.start(after.execution.owner.pid, true);
     }
-    rounds.push({ ...target, cwd: config.cwd, ownerPid: after.execution.owner.pid, guardianPid: await jobPid('backend'), backendPid: (await status()).pid,
-      applicationPid: worker.pid, previousOwnerCleanExit: true, stoppedIntentPreserved: true,
-      reviewedInfrastructureEmpty: true, preservedMigrationHistoryRows: originalHistory.length });
-    mark({ stage: target.phase, ...rounds.at(-1) });
+    await recordRound(target, after.execution.owner.pid);
   }
   const applicationRuntime = await projects?.finish();
   const verifiedLogs = await verifyFixtureLogs({ root, instance, runtime: candidateRoot, fixtureId, until });
-  const result = { test: 'managed-owner-roundtrip', platform: process.platform, root, previous, candidate: candidate.build,
+  if (fixedSelection) {
+    assert.deepEqual(await observeUserPair(artifact), rounds.at(-1).observed);
+    assert.deepEqual(await history(), originalHistory);
+  }
+  const result = { test: fixedSelection ? 'systemd-user-owner-roundtrip' : 'managed-owner-roundtrip',
+    ...(fixedSelection && { baseline, selection: fixedSelection, restoredUnitBytes: true, automaticRollback }), platform: process.platform, root, previous, candidate: candidate.build,
     rounds, sourceRefresh, verifiedLogs, ...(applicationRuntime && { applicationRuntime }), liveMutation: false, success: true };
   await fs.writeFile(path.join(root, 'owner-roundtrip.json'), JSON.stringify(result, null, 2) + '\n');
   return result;

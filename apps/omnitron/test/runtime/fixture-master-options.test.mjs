@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { initialRuntimeDirectories, readMasterFixture, removeOwnedFixtureRoot } from './fixture-master-options.mjs';
+import { initialRuntimeDirectories, readMasterFixture, removeOwnedFixtureRoot, userOwnerRoundtrip } from './fixture-master-options.mjs';
 import { reserveDaemonPorts } from './fixture-ports.mjs';
 import { preparationOption } from './fixture-preparation.mjs';
 const db = 'postgresql://fixture:synthetic-test-secret@127.0.0.1:45509/fixture';
@@ -29,6 +29,25 @@ test('master inputs preserve store/auth, pin private execution and do not create
 test('default and legacy roundtrip modes remain unselected', async () => {
   assert.equal(await readMasterFixture(['/a', '/b', '--owner-roundtrip'], {}), undefined);
   assert.equal(await readMasterFixture(['/a', '/b', '--backend-only'], {}), undefined);
+});
+test('user pair roundtrip admits only explicit A/A/B with two private release roots', () => {
+  const [a, b, c] = ['a', 'b', 'c'].map(id => '/sealed/omnitron-handoff-' + id + '/packages/0/dist');
+  const mode = [a, b, '--systemd-user', '--owner-roundtrip'];
+  const exact = [...mode, '--initial-backend', b];
+  assert.equal(userOwnerRoundtrip(exact, {}), true);
+  assert.equal(userOwnerRoundtrip([...exact, '--initial-guardian', a], {}), true);
+  assert.equal(userOwnerRoundtrip([a, b, '--owner-roundtrip'], {}), false);
+  assert.equal(userOwnerRoundtrip([a, b, '--systemd-user', '--reviewed-recovery', '--writer-exit'], {}), false);
+  for (const bad of [mode, [...mode, '--initial-backend', c], [...exact, '--initial-guardian', b],
+    [b, ...exact.slice(1)], ['relative', ...exact.slice(1)], [...exact, '--initial-backend', b],
+    ...['--writer-exit', '--systemd-user', '--owner-roundtrip', '--local-sync-roundtrip', '--prepare-only',
+      '--reviewed-recovery', '--unknown'].map(flag => [...exact, flag])]) {
+    assert.throws(() => userOwnerRoundtrip(bad, {}));
+  }
+  for (const variable of ['OMNITRON_HOME', 'OMNITRON_DATABASE_URL', 'OMNITRON_SOCKET']) {
+    assert.throws(() => userOwnerRoundtrip(exact, { [variable]: 'private-value' }),
+      error => error.message.includes(variable) && !error.message.includes('private-value'));
+  }
 });
 test('ordinary guardian/backend qualification preserves independently selected initial roles', () => {
   const owner = '/sealed/omnitron-handoff-owner/packages/0/dist';

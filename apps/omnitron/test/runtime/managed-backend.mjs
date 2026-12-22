@@ -5,7 +5,7 @@ import os from 'node:os';
 import http from 'node:http';
 import { reserveDaemonPorts } from './fixture-ports.mjs';
 import { applicationSdkOption } from './managed-project-runtime.mjs';
-import { initialRuntimeDirectories, readMasterFixture, removeOwnedFixtureRoot } from './fixture-master-options.mjs';
+import { initialRuntimeDirectories, readMasterFixture, removeOwnedFixtureRoot, userOwnerRoundtrip } from './fixture-master-options.mjs';
 import { preparationOption, prepareFixture, claimPreparedFixture, consumeFixture, verifyPreparedFixture,
   assertPreparedFixtureIdle } from './fixture-preparation.mjs';
 import { verifyFixtureLogs } from './fixture-log-evidence.mjs';
@@ -22,8 +22,10 @@ import { prepareRecoveryTopology, managedReviewedRecovery, qualifyColdUserRecove
 assert.ok(['darwin', 'linux'].includes(process.platform), 'This fixture requires native service supervision');
 const linux = process.platform === 'linux';
 const systemdUser = process.argv.includes('--systemd-user');
-if (systemdUser) assert.ok(linux && process.getuid() !== 0 && process.argv.includes('--writer-exit'),
-  'Use a separate non-root user manager for the admitted-writer exit scenario');
+const fixedUserPair = userOwnerRoundtrip(process.argv.slice(2));
+if (systemdUser) assert.ok(linux && process.getuid() !== 0 &&
+  (fixedUserPair ? process.geteuid() === process.getuid() : process.argv.includes('--writer-exit')),
+  'Use an isolated non-root user manager for a supported fixture');
 else if (linux) assert.equal(process.getuid(), 0, 'Linux system fixture needs an isolated system service');
 const preparation = preparationOption(process.argv.slice(2));
 const masterFixture = await readMasterFixture(process.argv.slice(2), process.env);
@@ -69,13 +71,15 @@ const load = file => import(pathToFileURL(path.join(dist, file)).href);
 const { RuntimeInstallation } = await load('daemon/runtime-installation.js');
 const execute = promisify(execFile);
 const reportPreparation = event => console.log(JSON.stringify({ ...event, at: new Date().toISOString() }));
-let artifacts;
+let artifacts, fixedSelection;
 if (prepared) {
   await assertPreparedFixtureIdle(prepared, execute);
   artifacts = await verifyPreparedFixture(prepared, RuntimeInstallation, reportPreparation);
 } else {
   const result = await prepareFixture({ root, id, inputs, RuntimeInstallation, fixtureDirectory, mark: reportPreparation,
-    scenario: masterFixture ? 'master' : ownerRoundtrip ? 'owner-roundtrip' : backendOnly ? 'backend-only' : reviewedRecovery ? reviewedScenario : 'ordinary' });
+    scenario: masterFixture ? 'master' : fixedUserPair ? 'user-owner-roundtrip' : ownerRoundtrip ? 'owner-roundtrip' :
+      backendOnly ? 'backend-only' : reviewedRecovery ? reviewedScenario : 'ordinary' });
+  if (fixedUserPair) fixedSelection = result.receipt.selection;
   if (preparation?.mode === 'prepare') {
     reportPreparation({ stage: 'fixture-prepared', root, receipt: result.file, elapsedMs: result.receipt.elapsedMs,
       inputs: result.receipt.inputs, servicesStarted: false });
@@ -130,7 +134,7 @@ const config = { protocol: 1, instanceHome: instance, directory: execution, scop
 // on a private Unix socket. Any mutation is a test failure and never reaches the host.
 let privateDocker;
 const dockerMutations = [];
-if (localSyncRoundtrip) {
+if (localSyncRoundtrip || fixedUserPair) {
   const socket = path.join(root, 'docker.sock');
   privateDocker = http.createServer((request, response) => {
     const route = new URL(request.url, 'http://localhost').pathname.replace(/^\/v[\d.]+(?=\/)/, '');
@@ -271,7 +275,7 @@ if (process.argv[2] === '--backend-handoff' && path.dirname(target) === ${JSON.s
       const contents = render({ scope: config.scope, execPath: serviceArtifact.execPath,
         entryPath: path.join(serviceArtifact.directory, 'daemon/managed-entry.js'), args: [mode], label: config[mode].label,
         nodeArgs: [],
-        restart: mode === 'backend', ...(localSyncRoundtrip && mode === 'owner' && { forceKill: false }), workdir: path.dirname(serviceArtifact.directory), path: process.env.PATH,
+        restart: mode === 'backend', ...((localSyncRoundtrip || fixedUserPair) && mode === 'owner' && { forceKill: false }), workdir: path.dirname(serviceArtifact.directory), path: process.env.PATH,
         identity: config.scope === 'system' ? { user: 'root', home: os.homedir() } : undefined,
         environment: { OMNITRON_HOME: instance, TMPDIR: applicationTemporary }, stderrLog: path.join(root, `${mode}.log`) });
       definitions.push({ mode, file, job: linux ? config[mode].unit : `${domain}/${config[mode].label}`, contents });
@@ -331,7 +335,7 @@ if (process.argv[2] === '--backend-handoff' && path.dirname(target) === ${JSON.s
   } else if (ownerRoundtrip) {
     const { managedOwnerRoundtrip } = await import('./managed-owner-roundtrip.mjs');
     const result = await managedOwnerRoundtrip({ root, projectDirectory, instance, execution, config, units, first, artifact, initialBackend, initialGuardian, fixtureId: id,
-      managementDist, applicationSdk, localSyncRoundtrip, run, native, domain, linux, until, status, assertActive, render: linux ? renderSystemdUnit : renderLaunchdPlist,
+      managementDist, applicationSdk, localSyncRoundtrip, fixedSelection, run, native, domain, linux, until, status, assertActive, render: linux ? renderSystemdUnit : renderLaunchdPlist,
       track: (...pids) => { for (const pid of pids) { assert.ok(Number.isSafeInteger(pid) && pid > 0); ownerRoundtripPids.add(pid); } }, mark, authorizeUnitWrite: authorizeFixtureUnitWrite });
     ownerPid = result.rounds.at(-1).ownerPid;
     applicationPid = result.rounds.at(-1).applicationPid;

@@ -62,6 +62,35 @@ The HTTP/RPC, readiness and child preflight deadlines are unchanged. Preparation
 safe to run without native lifecycle authority; execution deliberately performs private
 service transitions and crash recovery and requires that authority separately.
 
+### Replace a user owner and guardian while keeping the selected backend
+
+Use a disposable Linux VM and a separate non-root account with a working
+`systemctl --user` session and a private `$HOME/.config/systemd/user` directory.
+Run with the Node version sealed in both artifacts. Use absolute paths to two
+distinct clean `omnitron-handoff-*` runtime roots. Leave `OMNITRON_HOME`,
+`OMNITRON_SOCKET` and `OMNITRON_DATABASE_URL` unset. Choose a short physical
+temporary parent so the private Unix sockets fit.
+
+```sh
+TMPDIR="$PRIVATE_TMP" node apps/omnitron/test/runtime/managed-backend.mjs \
+  "$A/packages/0/dist" "$B/packages/0/dist" \
+  --systemd-user --owner-roundtrip --initial-backend "$B/packages/0/dist"
+```
+
+The fixture selects A then B in a fresh registry. It runs owner, guardian
+and backend as A/A/B, B/B/B and A/A/B under unique user units. Each cold
+transition stops the private counter through a reviewed stack stop and
+checks its stopped intent before starting a new generation. The
+`systemd-user-owner-roundtrip` result records actual roles and the unchanged
+selection. Keep `.xec/host-update/cold-owner-update.js` at the repository's
+relative path. After the real B application is serving, a simulated failed
+verification triggers the shared coordinator's automatic rollback. It loses
+the restore reply after writing the private receipt and checks the receipt
+against live identities before starting the counter once on A. Success
+requires `automaticRollback.status` equal to `rolled-back`, restored unit
+and supervision bytes, an unchanged migration journal and exact log delivery.
+The fixture uses an empty private Docker inventory and exercises no payments.
+
 To qualify the retained-configuration runtime update, use the final candidate's
 fixture source and independently sealed role artifacts:
 

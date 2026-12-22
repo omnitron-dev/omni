@@ -121,9 +121,24 @@ export async function prepareFixture({ root, id, inputs, RuntimeInstallation, fi
         const timing = { role, sha256: artifact.runtimeHash, reused, elapsedMs: Math.round(performance.now() - began) };
         roles.push(timing); mark({ stage: 'runtime-install-complete', ...timing });
       }
-      await installation.select(artifacts.backend.runtimeHash, 0);
+      if (scenario === 'user-owner-roundtrip') {
+        const { owner, guardian, backend, candidate } = artifacts;
+        assert.ok(owner === guardian && backend === candidate && owner.runtimeHash !== backend.runtimeHash &&
+          owner.build.dirty === false && backend.build.dirty === false && owner.build.commit !== backend.build.commit,
+          'Expected two different clean builds for the private user pair');
+        for (const artifact of [owner, backend]) assert.match(artifact.build.commit, /^[a-f0-9]{40}$/);
+        // Seed the same nonempty predecessor and promoted CLI as a completed backend handoff.
+        const baseline = await installation.select(owner.runtimeHash, 0);
+        await installation.select(backend.runtimeHash, baseline.revision, true);
+      } else await installation.select(artifacts.backend.runtimeHash, 0);
       await installation.writeLauncher();
       selection = installation.selection();
+      if (scenario === 'user-owner-roundtrip') {
+        assert.equal(selection.revision, 2);
+        assert.equal(selection.current, artifacts.backend.runtimeHash);
+        assert.equal(selection.previous, artifacts.owner.runtimeHash);
+        assert.equal(selection.bootstrap, selection.current);
+      }
     });
   } finally { await installation.close(); }
   const receipt = { protocol: 1, kind: 'omnitron-native-preparation', scenario, id,

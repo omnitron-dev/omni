@@ -144,6 +144,10 @@ minimumReleaseAgeExclude:
   - "@xec-sh/ssh@0.13.2"
   # Exact reviewed PDF glyph-validation dependency; no install scripts.
   - fontkit@3.0.0
+  # Verdaccio dates these archives by import. The locked SHA-512 values match
+  # the upstream releases of 2026-11-29 and 2026-12-12. Neither has install scripts.
+  - mysql2@3.25.0
+  - sql-escaper@1.10.5
   - "@xec-sh/cli@0.13.2"
 # SQON ships JavaScript and declarations without a Compiler API dependency.
 # Its types compile with our TypeScript 7 build; the tooling alias is API 6.

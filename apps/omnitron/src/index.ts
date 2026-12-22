@@ -15,6 +15,7 @@ export type {
   AppHealthAnswer,
   AppHealthHook,
   IProcessEntry,
+  ProcessRateLimit,
   /** @deprecated Use IProcessEntry instead */
   IProcessTopologyEntry,
   IEcosystemConfig,

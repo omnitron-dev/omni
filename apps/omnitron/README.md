@@ -407,6 +407,32 @@ Installed bootstrap applications repeat release and runtime verification before 
 
 Application entries do not replicate a whole application with `instances`. Author configuration and activation targets containing a value other than `1` are refused before infrastructure changes, owner stop fences or launch. This includes imported releases. Historical process observations remain readable. Configure `process.instances` in `defineSystem()` and resize a declared pool with `omnitron scale <app> <count> --process <pool>`. The application's instance count remains `1`; process observations report the actual worker counts.
 
+### Limit requests to a managed process
+
+Set `rateLimit` on an entry in `defineSystem().processes`. HTTP and WebSocket listeners in the same worker share one `TransportRequestLimiter`. Each worker instance maintains its own counters. Use an upstream gateway for a shared limit across replicas.
+
+```ts
+import { defineSystem } from '@omnitron-dev/omnitron';
+
+export default defineSystem({
+  name: 'example',
+  version: '1.0.0',
+  processes: [{
+    name: 'api',
+    module: './api.js',
+    transports: {
+      http: { port: 8100 },
+      websocket: { port: 8101, path: '/ws' },
+    },
+    rateLimit: { windowMs: 60_000, maxRequests: 120, globalMaxRequests: 2_000 },
+  }],
+});
+```
+
+Omitting the policy preserves the existing behavior. Supplying it enables the limiter unless `enabled` is explicitly false. A zero request limit denies admission. The policy accepts only serializable options. Keep `trustProxy` disabled unless a trusted proxy overwrites client forwarding headers and direct access to the listeners is blocked.
+
+HTTP reserves one unit before reading the body. A batch reserves the remaining units after parsing and before any item runs. WebSocket upgrades and incoming calls use the same budget. A refusal returns HTTP 429 on a request or upgrade. Public HTTP health and metrics requests also count. Process manager health checks use an independent management channel. Admission limits do not replace session validation or authorization on custom routes.
+
 ### Require a framework source for project releases
 
 Set `omnitron.release.frameworkInput` in the workspace root’s committed `package.json` to require a delivery channel for the SDK. Use `registry` for published packages with SHA-512 integrity in the frozen lockfile. Use `vendored` for SDK archives committed alongside the project. Omitting the setting lets the build select the channel from the lockfile.

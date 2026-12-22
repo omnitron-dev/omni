@@ -19,6 +19,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Application } from '@omnitron-dev/titan';
 import { createToken } from '@omnitron-dev/titan/nexus';
 import { Errors } from '@omnitron-dev/titan/errors';
+import { TransportRequestLimiter } from '@omnitron-dev/titan/netron';
 import { HttpTransport, type HttpTrafficSnapshot } from '@omnitron-dev/titan/netron/transport/http';
 import { WebSocketTransport } from '@omnitron-dev/titan/netron/transport/websocket';
 import { loadBootstrapConfig } from './bootstrap-loader.js';
@@ -332,6 +333,7 @@ class BootstrapProcess {
   private entry: IProcessEntry | null = null;
   private app: Application | null = null;
   private port: number | null = null;
+  #requestLimiter?: TransportRequestLimiter;
   #standby?: StandbyActivation;
   #rollback?: RollbackFacts;
   #initialized = false;
@@ -570,6 +572,12 @@ class BootstrapProcess {
       ? (this.entry.auth === false ? undefined : this.entry.auth)
       : this.definition.auth;
 
+    // Both listeners must debit the same worker budget. Supervisor health uses its own channel.
+    const policy = this.entry.rateLimit;
+    if (policy) {
+      this.#requestLimiter = new TransportRequestLimiter({ ...policy, enabled: policy.enabled ?? true });
+    }
+
     // Register HTTP transport if configured on this process entry
     if (this.entry.transports?.http && this.app.netron) {
       this.app.netron.registerTransport('http', () => new HttpTransport());
@@ -579,6 +587,7 @@ class BootstrapProcess {
       this.port = resolvedPortOffset ? basePort + resolvedPortOffset : basePort;
 
       const transportOptions: Record<string, unknown> = {
+        ...(this.#requestLimiter && { requestLimiter: this.#requestLimiter }),
         port: this.port,
         host: standby ? '127.0.0.1' : httpConfig.host ?? '0.0.0.0',
         cors: httpConfig.cors ?? true,
@@ -615,6 +624,7 @@ class BootstrapProcess {
       const wsPort = resolvedPortOffset ? wsConfig.port + resolvedPortOffset : wsConfig.port;
 
       const wsOptions: Record<string, unknown> = {
+        ...(this.#requestLimiter && { requestLimiter: this.#requestLimiter }),
         port: wsPort,
         host: standby ? '127.0.0.1' : wsConfig.host ?? '0.0.0.0',
         ...(wsConfig.path && { pathPrefix: wsConfig.path }),
@@ -711,6 +721,7 @@ class BootstrapProcess {
       }
     }
 
+    this.#requestLimiter?.destroy();
     if (hooks?.afterStop) {
       try {
         await hooks.afterStop();

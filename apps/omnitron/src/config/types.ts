@@ -5,7 +5,7 @@
  */
 
 import type { IRestartPolicy, IBackoffOptions } from '@omnitron-dev/titan-pm';
-import type { CorsOptions } from '@omnitron-dev/titan/netron';
+import type { CorsOptions, TransportRateLimitConfig } from '@omnitron-dev/titan/netron';
 import type { DiagnosticEvent } from '@omnitron-dev/titan/diagnostics';
 
 // ============================================================================
@@ -429,6 +429,9 @@ export interface IProjectRegistry {
 // Process Entry — Unified process definition (new topology model)
 // =============================================================================
 
+/** The bootstrap reader transports policy data. Listener callbacks stay private to Titan. */
+export type ProcessRateLimit = Omit<TransportRateLimitConfig, 'keyGenerator'>;
+
 /**
  * Unified process entry — every process in a topology is equal.
  * Each is a Titan @Module running in its own OS process.
@@ -483,6 +486,13 @@ export interface IProcessEntry {
     /** Netron service names to inject into DI as topology proxies */
     access?: string[];
   };
+
+  /**
+   * One budget per worker shared by HTTP and WebSocket, enabled when supplied.
+   * Leave trustProxy off unless a trusted proxy replaces forwarded addresses.
+   * The supervisor's health channel is independent of these public listeners.
+   */
+  rateLimit?: ProcessRateLimit;
 
   /** Transport listeners for this process */
   transports?: {

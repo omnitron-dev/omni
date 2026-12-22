@@ -5,7 +5,8 @@
  * Each process is a Titan @Module running in its own OS process.
  */
 
-import type { IAppDefinition, IHttpTransportConfig, IWebSocketTransportConfig } from './types.js';
+import { z } from 'zod';
+import type { IAppDefinition, IHttpTransportConfig, IWebSocketTransportConfig, ProcessRateLimit } from './types.js';
 
 // ---------------------------------------------------------------------------
 // Validation
@@ -15,6 +16,54 @@ class DefineSystemError extends Error {
   constructor(appName: string, message: string) {
     super(`defineSystem('${appName}'): ${message}`);
     this.name = 'DefineSystemError';
+  }
+}
+
+const rateLimitPolicy = z.strictObject({
+  enabled: z.boolean().optional(),
+  windowMs: z.int().positive().optional(),
+  maxRequests: z.int().nonnegative().optional(),
+  globalMaxRequests: z.int().nonnegative().optional(),
+  trustProxy: z.boolean().optional(),
+  whitelist: z.array(z.string().min(1)).optional(),
+  message: z.string().optional(),
+  skipSuccessfulRequests: z.boolean().optional(),
+  skipFailedRequests: z.boolean().optional(),
+} satisfies Record<keyof ProcessRateLimit, z.ZodType>);
+
+function misplacedPolicy(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && ('rateLimit' in value || 'requestLimiter' in value);
+}
+
+function isPolicyData(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== null && proto !== Object.prototype) return false;
+  // A hidden field or accessor could give the worker a different budget from the reader.
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (typeof key !== 'string' || !field?.enumerable || !('value' in field)) return false;
+  }
+  return rateLimitPolicy.safeParse(value).success;
+}
+
+/** Check raw bootstrap exports too, before the metadata reader drops executable values. */
+export function validateRateLimits(definition: Pick<IAppDefinition, 'name' | 'processes'>): void {
+  const { name, processes } = definition;
+  if (misplacedPolicy(definition)) throw new DefineSystemError(name, 'Declare rateLimit on each listening process');
+  for (const proc of processes) {
+    const { transports } = proc;
+    if ('requestLimiter' in proc || [transports, transports?.http, transports?.websocket].some(misplacedPolicy)) {
+      throw new DefineSystemError(name, `Declare rateLimit on process '${proc.name}'`);
+    }
+    if (!('rateLimit' in proc)) continue;
+    const field = Object.getOwnPropertyDescriptor(proc, 'rateLimit');
+    if (!field?.enumerable || !('value' in field) || !isPolicyData(field.value)) {
+      throw new DefineSystemError(name, `Process '${proc.name}' has an invalid rateLimit. Supply a serializable transport policy`);
+    }
+    if (!transports?.http && !transports?.websocket) {
+      throw new DefineSystemError(name, `Process '${proc.name}' rateLimit requires HTTP or WebSocket`);
+    }
   }
 }
 
@@ -91,6 +140,8 @@ function applyWsDefaults(config: IWebSocketTransportConfig): IWebSocketTransport
 // ---------------------------------------------------------------------------
 
 export function defineSystem(definition: IAppDefinition): IAppDefinition {
+  validate(definition);
+  validateRateLimits(definition);
   // Apply top-level defaults
   const result: IAppDefinition = {
     ...definition,
@@ -114,9 +165,6 @@ export function defineSystem(definition: IAppDefinition): IAppDefinition {
     }
     return patched;
   });
-
-  // Validate
-  validate(result);
 
   return result;
 }

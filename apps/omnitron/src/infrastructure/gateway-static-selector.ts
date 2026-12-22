@@ -29,7 +29,10 @@ async function reviewPublicationAccess(root: string, locks: string, file: string
   if (!parent.isDirectory() || (parent.mode & 0o077) || parent.uid !== process.getuid?.())
     throw Error('Unsafe gateway lock directory');
   const lock = await optional(() => lstat(file));
-  if (!lock) return access(locks, constants.W_OK | constants.X_OK);
+  if (!lock) {
+    await access(locks, constants.W_OK | constants.X_OK);
+    return;
+  }
   if (!lock.isFile() || lock.nlink !== 1 || (lock.mode & 0o022) || lock.uid !== process.getuid?.())
     throw Error('Unsafe gateway lock file');
   await access(file, constants.R_OK | constants.W_OK);

@@ -60,6 +60,64 @@ test('tracks long and short sections in both directions and the final short sect
   expect(errors).toEqual([]);
 });
 
+const railGeometry = page => current(page).evaluate(link => {
+  const rail = link.closest('#toc');
+  const top = rail.getBoundingClientRect().top + rail.clientTop;
+  const row = link.getBoundingClientRect();
+  return { visible: row.top >= top && row.bottom <= top + rail.clientHeight, offset: rail.scrollTop };
+});
+
+test('a clipped outline follows the section in both directions without moving the reader or stealing focus', async ({ page, url }) => {
+  await page.goto(url);
+  await expectCurrent(page, 'First long section');
+  const rail = page.locator('#toc');
+  await rail.evaluate(node => {
+    node.style.cssText = 'overflow:auto;height:114px;border:3px solid;padding:9px;width:156px;top:110.5px';
+  });
+  const article = page.locator('#article');
+  await article.evaluate(node => { node.tabIndex = -1; node.focus({ preventScroll: true }); });
+  const historyLength = await page.evaluate(() => history.length);
+  const end = await page.evaluate(() => { scrollTo(0, document.documentElement.scrollHeight); return scrollY; });
+  await expectCurrent(page, 'Last short section');
+  await expect.poll(async () => (await railGeometry(page)).visible).toBe(true);
+  expect((await railGeometry(page)).offset).toBeGreaterThan(0);
+  expect(await page.evaluate(() => scrollY)).toBe(end);
+  await expect(article).toBeFocused();
+  await scrollHeading(page, 'first');
+  await expectCurrent(page, 'First long section');
+  await expect.poll(async () => (await railGeometry(page)).visible).toBe(true);
+  await expect(article).toBeFocused();
+  expect(await page.evaluate(() => history.length)).toBe(historyLength);
+  await expect(page).toHaveURL(url);
+
+  // Scanning the outline manually must work until the next section change.
+  const manual = await rail.evaluate(node => { node.scrollTop = node.scrollHeight; return node.scrollTop; });
+  await page.evaluate(() => scrollBy(0, 200));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(await railGeometry(page)).toEqual({ visible: false, offset: manual });
+  await scrollHeading(page, 'short');
+  await expectCurrent(page, 'Short section');
+  await expect.poll(async () => (await railGeometry(page)).visible).toBe(true);
+});
+
+test('the initial fragment stays in view as the outline shrinks, without overriding keyboard navigation', async ({ page, url }) => {
+  const fragment = '#' + encodeURIComponent('Раздел #2');
+  await page.goto(url + fragment);
+  await expectCurrent(page, 'Second long section');
+  const y = await page.evaluate(() => scrollY);
+  await page.locator('#toc').evaluate(node => { node.style.height = '74px'; });
+  await expect.poll(async () => (await railGeometry(page)).visible).toBe(true);
+  expect((await railGeometry(page)).offset).toBeGreaterThan(0);
+  expect(await page.evaluate(() => scrollY)).toBe(y);
+  await expect(page).toHaveURL(url + fragment);
+  const first = page.locator('#toc a').first();
+  await first.focus();
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await expectCurrent(page, 'Last short section');
+  await expect(first).toBeFocused();
+  await expect(first).toBeInViewport({ ratio: 1 });
+});
+
 test('native keyboard anchors preserve offsets, encoded fragments and history with reduced motion', async ({ page, url }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto(url);

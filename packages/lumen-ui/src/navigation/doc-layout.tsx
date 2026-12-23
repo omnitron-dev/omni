@@ -13,7 +13,7 @@ export function DocLayout({ sidebar, sectionNav, children, className }: DocLayou
     <div className={clsx('lumen-doc-layout', className)}>
       {sidebar && <aside className="lumen-doc-sidebar">{sidebar}</aside>}
       <main className="lumen-doc-main">{children}</main>
-      {sectionNav && <div className="lumen-doc-toc">{sectionNav}</div>}
+      {sectionNav && <div className="lumen-doc-toc" data-prism-section-rail="">{sectionNav}</div>}
     </div>
   );
 }

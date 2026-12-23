@@ -111,6 +111,12 @@ Each heading has `{ id, title, level }` and must refer to a real document anchor
 
 The shared Prism scrollspy tracks the last section start above the reading line, including long sections and the final short section at the bottom. CSS `scroll-padding-top` on the scrolling element and `scroll-margin-top` on headings account for fixed headers; an explicit `offset` overrides the reading-line padding. Native links retain keyboard behavior and browser history, with no forced smooth scrolling. An explicit anchor destination near the bottom remains selected until the reader scrolls. Supplying `activeId` instead makes the indicator controlled by the host; `null` clears it. An empty heading list omits the navigation landmark. Prism also exposes `title` (`null` omits the visible heading) and uses `{ id, text, level }` for its heading input.
 
+In a scrollable `DocLayout` outline, a section change brings a clipped link back into view.
+The article, URL and focus stay in place. Readers can scroll the outline independently
+between section changes and use the keyboard to explore other links. Custom layouts can
+put `overflow-y: auto` on the navigation element or mark its scroll container with
+`data-prism-section-rail`. The component never uses the document as the outline's scroll container.
+
 ## Copying code
 
 `LumenShell` adds a compact copy button to highlighted Markdown, tab panels and

@@ -3,6 +3,8 @@
 import Box from '@mui/material/Box';
 import Link from '@mui/material/Link';
 import Typography from '@mui/material/Typography';
+import useEnhancedEffect from '@mui/utils/useEnhancedEffect';
+import { useRef } from 'react';
 import { semanticTextColor } from '../../theme/semantic-surface.js';
 import { useScrollSpy } from '../scroll-spy/index.js';
 
@@ -24,6 +26,30 @@ export interface DocSectionNavProps {
   className?: string;
 }
 
+// Only the outline owns this movement. scrollIntoView would also move the
+// article, including after native fragment navigation and scroll restoration.
+function sectionRail(nav: HTMLElement) {
+  if (nav.closest('dialog, [role="dialog"], [aria-modal="true"]')) return null;
+  const rail = nav.parentElement?.closest<HTMLElement>('aside, nav, [data-prism-section-rail], [role="complementary"], [role="navigation"]');
+  const scrollable = (node: HTMLElement) => ['auto', 'scroll', 'overlay'].includes(getComputedStyle(node).overflowY);
+  if (scrollable(nav)) return nav;
+  return rail && scrollable(rail) ? rail : null;
+}
+
+function revealSection(rail: HTMLElement, link: HTMLElement) {
+  if (!rail.clientHeight || rail.scrollHeight <= rail.clientHeight) return;
+  const focused = rail.ownerDocument.activeElement;
+  if (focused && focused !== link && rail.contains(focused) && focused.matches(':focus-visible')) return;
+  const top = rail.getBoundingClientRect().top + rail.clientTop;
+  const bottom = top + rail.clientHeight;
+  const row = link.getBoundingClientRect();
+  if (!row.height || (row.top >= top && row.bottom <= bottom) || (row.top <= top && row.bottom >= bottom)) return;
+  // Leave a little context on the leading edge, even for wrapped headings.
+  const gap = Math.max(0, Math.min(32, (rail.clientHeight - row.height) / 2));
+  const delta = row.top < top ? Math.floor(row.top - top - gap) : Math.ceil(row.bottom - bottom + gap);
+  rail.scrollBy({ top: delta, behavior: 'instant' });
+}
+
 /**
  * Right-side table of contents connected to ScrollSpy.
  * Native document anchors with a current-section indicator.
@@ -31,11 +57,29 @@ export interface DocSectionNavProps {
 export function DocSectionNav({ headings, title = 'On this page', ariaLabel, activeId, focusKeyAttribute, className }: DocSectionNavProps) {
   const { activeId: observedId } = useScrollSpy();
   const current = activeId === undefined ? observedId : activeId;
+  const navRef = useRef<HTMLElement>(null);
+  const activeIndex = headings.findIndex(heading => heading.id === current);
+
+  useEnhancedEffect(() => {
+    const nav = navRef.current;
+    const link = nav?.querySelector<HTMLElement>('a[aria-current="location"]');
+    if (!nav || !link) return undefined;
+    const rail = sectionRail(nav);
+    if (!rail) return undefined;
+    const reveal = () => revealSection(rail, link);
+    reveal();
+    // A responsive rail may be hidden on mount. Observe layout, never the
+    // rail's scroll event, so readers can explore it independently.
+    const observer = new ResizeObserver(reveal);
+    observer.observe(rail);
+    if (nav !== rail) observer.observe(nav);
+    return () => observer.disconnect();
+  }, [current, activeIndex]);
 
   if (headings.length === 0) return null;
 
   return (
-    <Box component="nav" className={className} aria-label={ariaLabel ?? title ?? 'Table of contents'}>
+    <Box ref={navRef} component="nav" className={className} aria-label={ariaLabel ?? title ?? 'Table of contents'}>
       {title && <Typography
         variant="overline"
         sx={{
@@ -61,8 +105,8 @@ export function DocSectionNav({ headings, title = 'On this page', ariaLabel, act
           borderColor: 'divider',
         }}
       >
-        {headings.map((heading) => {
-          const isActive = current === heading.id;
+        {headings.map((heading, index) => {
+          const isActive = index === activeIndex;
           const indent = Math.max(0, Math.min(4, heading.level - 2));
           return (
             <Box key={heading.id} component="li" sx={{ m: 0, p: 0 }}>

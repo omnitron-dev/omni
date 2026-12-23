@@ -8,7 +8,7 @@
  * so the infinite query stays reachable by its public key.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { QueryCache } from '../../src/cache/query-cache.js';
 
 interface InfiniteShape {
@@ -47,6 +47,71 @@ describe('QueryCache infinite/regular namespacing (NR-3b)', () => {
 
     expect(cache.getQuery(['k'])?.state.isInvalidated).toBe(true);
     expect(cache.getQuery(['k'], true)?.state.isInvalidated).toBe(true);
+  });
+
+  it('preserves a refresh started by the same focus event on the other variant', async () => {
+    const cache = new QueryCache({ gcEnabled: false });
+    cache.set(['k'], 1, 0);
+    cache.set(['k'], { pages: [1], pageParams: [0] }, 0, true);
+    const refresh = cache.getOrCreateFetch(['k'], async () => 2, Infinity);
+
+    expect(cache.invalidateAll({ stale: true, fetching: false })).toBe(1);
+    expect(cache.isStale(['k'], Infinity, true)).toBe(true);
+    await refresh;
+    expect(cache.get(['k'])).toBe(2);
+    expect(cache.isStale(['k'], Infinity)).toBe(false);
+  });
+
+  it('rejects a late page write across two invalidations of the same key', async () => {
+    const cache = new QueryCache({ gcEnabled: false });
+    const old = { pages: [1], pageParams: [0] };
+    cache.set(['k'], old, Infinity, true);
+    cache.invalidate(['k']);
+    const obsolete = cache.getOrCreateFetch(['k'], async () => ({ pages: [2], pageParams: [0] }), Infinity, true);
+    cache.invalidate(['k']);
+    await obsolete;
+    expect(cache.get(['k'], true)).toBe(old);
+    expect(cache.isStale(['k'], Infinity, true)).toBe(true);
+    expect(cache.isFetching(['k'], true)).toBe(false);
+  });
+
+  it('enforces capacity when regular and infinite reads settle', async () => {
+    const cache = new QueryCache({ gcEnabled: false, maxEntries: 1 });
+    const unsubscribe = cache.subscribe(['a'], () => {});
+    await cache.getOrCreateFetch(['a'], async () => 'old');
+    unsubscribe();
+    await cache.getOrCreateFetch(['b'], async () => ({ pages: [2], pageParams: [0] }), Infinity, true);
+    expect(cache.getStats().size).toBe(1);
+    expect(cache.get(['a'])).toBeUndefined();
+    expect(cache.get(['b'], true)).toEqual({ pages: [2], pageParams: [0] });
+  });
+
+  it('retains a just-settled suspense read while the only other entry is still observed', async () => {
+    const cache = new QueryCache({ gcEnabled: false, maxEntries: 1 });
+    const unsubscribe = cache.subscribe(['mounted'], () => {});
+    cache.set(['mounted'], 1);
+    await cache.getOrCreateFetch(['incoming'], async () => 2);
+    expect(cache.get(['incoming'])).toBe(2);
+    expect(cache.get(['mounted'])).toBe(1);
+    unsubscribe();
+    cache.set(['third'], 3);
+    expect(cache.getStats().size).toBe(1);
+  });
+
+  it('honours an infinite cache lifetime after an observed page is detached', async () => {
+    vi.useFakeTimers();
+    const cache = new QueryCache({ defaultCacheTime: 10, gcInterval: 20 });
+    try {
+      const unsubscribe = cache.subscribe(['k'], () => {}, Infinity, true);
+      cache.set(['k'], { pages: [1], pageParams: [0] }, 0, true);
+      unsubscribe();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(cache.get(['k'], true)).toEqual({ pages: [1], pageParams: [0] });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      cache.destroy();
+      vi.useRealTimers();
+    }
   });
 
   it('remove(key) removes BOTH the regular and the infinite entry', () => {

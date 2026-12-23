@@ -4,35 +4,19 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { NetronError } from '@omnitron-dev/netron-browser';
-import { useCommittedCallback } from './useCommittedCallback.js';
+import { useActiveObserver, useCommittedCallback } from './useCommittedCallback.js';
+import { fetchWithRetry } from './fetchWithRetry.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
 import type {
-  RetryConfig,
   InfiniteData,
-  InfiniteQueryFunctionContext,
   InfiniteQueryOptions,
   InfiniteQueryResult,
 } from '../core/types.js';
-import { hashQueryKey, calculateRetryDelay, timeUtils } from '../cache/utils.js';
+import { hashQueryKey } from '../cache/utils.js';
 
 // Infinite-query types (InfiniteQueryOptions/Result/Data + the page-param
 // context) are the canonical definitions in ../core/types.js — imported above.
 // They previously lived here as a duplicate that shadowed the core ones.
-
-// ============================================================================
-// Default Retry Configuration
-// ============================================================================
-
-const DEFAULT_RETRY: RetryConfig = {
-  attempts: 3,
-  initialDelay: 1000,
-  maxDelay: 30000,
-  backoff: 'exponential',
-};
-
-// ============================================================================
-// Hook Implementation
-// ============================================================================
 
 /**
  * useInfiniteQuery hook
@@ -92,7 +76,7 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
 
   // State — initialised from the shared QueryCache so a remount
   // inside the `staleTime` window hydrates synchronously
-  // (`data` + `dataUpdatedAt` + `status='success'`) without
+  // (cached pages and status='success') without
   // refetching. See useQuery for the full rationale.
   const cachedQueryOnInit = client.getQueryCache().getQuery<InfiniteData<TData>, TError>(queryKey, true);
 
@@ -111,15 +95,11 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   const [isFetching, setIsFetching] = useState(false);
   const [isFetchingNextPage, setIsFetchingNextPage] = useState(false);
   const [isFetchingPreviousPage, setIsFetchingPreviousPage] = useState(false);
-  const [dataUpdatedAt, setDataUpdatedAt] = useState(
-    cachedQueryOnInit?.state.dataUpdatedAt ?? 0,
-  );
 
   // Refs for stable callbacks and preventing race conditions
   const queryKeyHash = useMemo(() => hashQueryKey(queryKey), [queryKey]);
-  const isMounted = useRef(true);
+  const isActive = useActiveObserver(client, queryKeyHash);
   const fetchCount = useRef(0);
-  const abortControllerRef = useRef<AbortController | null>(null);
   // keepPreviousData: which queryKeyHash the current `data` belongs to. When it
   // lags `queryKeyHash` (a key change is in flight) the carried-over pages are
   // "previous data": we keep rendering them and flag isPreviousData. Also lets
@@ -127,9 +107,6 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   // so a changed key actually refetches. Initialised to the mount key (any
   // initial `data` came from that key's cache entry).
   const dataKeyRef = useRef(queryKeyHash);
-  // suspense: the in-flight initial-page prime promise thrown to a <Suspense>
-  // boundary. Cleared when it settles so a fresh mount can re-prime.
-  const suspendPromiseRef = useRef<Promise<void> | null>(null);
 
   const [observed, setObserved] = useState({ client, key: queryKeyHash });
   if (observed.client !== client || observed.key !== queryKeyHash) {
@@ -142,32 +119,9 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
     setIsFetching(false);
     setIsFetchingNextPage(false);
     setIsFetchingPreviousPage(false);
-    setDataUpdatedAt(cached?.dataUpdatedAt ?? 0);
     if (cached?.data !== undefined || previous === undefined) dataKeyRef.current = queryKeyHash;
-    suspendPromiseRef.current = null;
   }
-  useEffect(() => () => {
-    fetchCount.current++;
-    abortControllerRef.current?.abort();
-  }, [client, queryKeyHash]);
-
-  // Get retry configuration
-  const retryConfig = useMemo(() => {
-    if (typeof retry === 'number') {
-      return { ...DEFAULT_RETRY, attempts: retry };
-    }
-    if (typeof retry === 'boolean') {
-      return retry ? DEFAULT_RETRY : { ...DEFAULT_RETRY, attempts: 0 };
-    }
-    return { ...DEFAULT_RETRY, ...retry };
-  }, [retry]);
-
-  // Determine if data is stale
-  const isStale = useMemo(() => {
-    if (staleTime === Infinity) return false;
-    if (staleTime === 0) return true;
-    return timeUtils.isExpired(dataUpdatedAt, staleTime);
-  }, [dataUpdatedAt, staleTime]);
+  useEffect(() => () => { fetchCount.current++; }, [client, queryKeyHash]);
 
   // Calculate hasNextPage and hasPreviousPage
   const hasNextPage = useMemo(() => {
@@ -182,348 +136,86 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
     return getPreviousPageParam(firstPage, data.pages) !== undefined;
   }, [data, getPreviousPageParam]);
 
-  // Execute fetch with retry logic
-  const executeFetchPage = useCallback(
-    async (pageParam: TPageParam, signal: AbortSignal): Promise<TData> => {
-      let lastError: TError | null = null;
+  // Use only the pages for this key. A previous key may still be visible
+  // through keepPreviousData while its replacement is loading.
+  const fetchPages = useCallback(async (direction: 'refresh' | 'next' | 'previous'): Promise<void> => {
+    if (!isActive()) return;
+    const cache = client.getQueryCache();
+    const cached = cache.get<InfiniteData<TData>>(queryKey, true);
+    let params = cached?.pageParams.length ? cached.pageParams : [initialPageParam];
+    if (direction !== 'refresh') {
+      if (!cached?.pages.length || cache.isFetching(queryKey, true)) return;
+      const pages = cached.pages;
+      const cursor = direction === 'next'
+        ? getNextPageParam(pages[pages.length - 1]!, pages)
+        : getPreviousPageParam?.(pages[0]!, pages);
+      if (cursor === undefined) return;
+      params = [cursor];
+    }
 
-      for (let attempt = 0; attempt <= retryConfig.attempts; attempt++) {
-        try {
-          if (signal.aborted) {
-            throw new Error('Query was cancelled');
-          }
-
-          const context: InfiniteQueryFunctionContext<TPageParam> = {
-            queryKey,
-            signal,
-            pageParam,
-          };
-
-          return await queryFn(context);
-        } catch (err) {
-          lastError = err as TError;
-
-          const shouldRetry =
-            attempt < retryConfig.attempts && (retryConfig.retryCondition?.(err as Error, attempt) ?? true);
-
-          if (!shouldRetry) break;
-
-          const delay = calculateRetryDelay(attempt, retryConfig);
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        }
-      }
-
-      throw lastError;
-    },
-    [queryKey, queryFn, retryConfig]
-  );
-
-  // Fetch initial page
-  const fetchInitialPage = useCallback(async (): Promise<void> => {
     const currentFetch = ++fetchCount.current;
-    const queryCache = client.getQueryCache();
-
-    // Abort any existing fetch
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
     setIsFetching(true);
+    setIsFetchingNextPage(direction === 'next');
+    setIsFetchingPreviousPage(direction === 'previous');
     if (status === 'idle') setStatus('loading');
 
-    try {
-      const result = await executeFetchPage(initialPageParam, controller.signal);
+    const request = cache.observeFetch(queryKey, async signal => {
+      // Refresh the whole retained window in order and commit once, so a
+      // failed or superseded page never leaves a mix of old and new pages.
+      const pages: TData[] = [];
+      for (const param of params) {
+        const pageParam = param as TPageParam;
+        pages.push(await fetchWithRetry(() => queryFn({ queryKey, pageParam, signal }), signal, retry));
+      }
+      if (!cached || direction === 'refresh') return { pages, pageParams: params };
 
-      if (!isMounted.current || currentFetch !== fetchCount.current) return;
-
-      const infiniteData: InfiniteData<TData> = {
-        pages: [result],
-        pageParams: [initialPageParam],
+      const append = direction === 'next';
+      const allPages = append ? [...cached.pages, ...pages] : [...pages, ...cached.pages];
+      const pageParams = append ? [...cached.pageParams, ...params] : [...params, ...cached.pageParams];
+      if (!maxPages || allPages.length <= maxPages) return { pages: allPages, pageParams };
+      return {
+        pages: append ? allPages.slice(-maxPages) : allPages.slice(0, maxPages),
+        pageParams: append ? pageParams.slice(-maxPages) : pageParams.slice(0, maxPages),
       };
-
-      setData(infiniteData);
-      dataKeyRef.current = queryKeyHash; // these pages now belong to the current key
-      setError(null);
-      setStatus('success');
-      setDataUpdatedAt(timeUtils.now());
-
-      // Update cache
-      queryCache.set(queryKey, infiniteData, staleTime, true); // NR-13: staleTime; NR-3b: isInfinite
-
-      onSuccess?.(infiniteData);
-    } catch (err) {
-      if (!isMounted.current || currentFetch !== fetchCount.current) return;
-
-      const typedError = err as TError;
-      setError(typedError);
-      setStatus('error');
-
-      onError?.(typedError);
-    } finally {
-      if (isMounted.current && currentFetch === fetchCount.current) {
-        setIsFetching(false);
-      }
-    }
-  }, [client, executeFetchPage, initialPageParam, onError, onSuccess, queryKey, queryKeyHash, status, staleTime]);
-
-  // suspense: fetch the initial page and write it to the shared cache WITHOUT
-  // touching component state (this runs during render, in the throw path). On
-  // the post-resolve retry the cache-seeded initial state renders normally —
-  // mirrors useQuery's getOrCreateFetch-on-suspend, adapted to the infinite
-  // cache entry.
-  const suspendInitialFetch = useCallback((): Promise<void> => {
-    const queryCache = client.getQueryCache();
-    const controller = new AbortController();
-    return executeFetchPage(initialPageParam, controller.signal).then((result) => {
-      const infiniteData: InfiniteData<TData> = { pages: [result], pageParams: [initialPageParam] };
-      queryCache.set(queryKey, infiniteData, staleTime, true);
-    });
-  }, [client, executeFetchPage, initialPageParam, queryKey, staleTime]);
-
-  // Fetch next page
-  const fetchNextPage = useCallback(async (): Promise<void> => {
-    if (!data || data.pages.length === 0 || !hasNextPage || isFetchingNextPage) return;
-
-    const currentFetch = ++fetchCount.current;
-    const queryCache = client.getQueryCache();
-
-    // Abort any existing fetch
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setIsFetching(true);
-    setIsFetchingNextPage(true);
-
+    }, staleTime, direction === 'refresh' ? 'infinite' : 'page');
+    const isCurrent = () => isActive() && currentFetch === fetchCount.current && request.isCurrent();
     try {
-      const lastPage = data.pages[data.pages.length - 1]!;
-      const nextPageParam = getNextPageParam(lastPage, data.pages);
-
-      if (nextPageParam === undefined) {
-        return;
-      }
-
-      const result = await executeFetchPage(nextPageParam as TPageParam, controller.signal);
-
-      if (!isMounted.current || currentFetch !== fetchCount.current) return;
-
-      let newPages = [...data.pages, result];
-      let newPageParams = [...data.pageParams, nextPageParam];
-
-      // Enforce maxPages limit (remove from front)
-      if (maxPages && newPages.length > maxPages) {
-        newPages = newPages.slice(-maxPages);
-        newPageParams = newPageParams.slice(-maxPages);
-      }
-
-      const infiniteData: InfiniteData<TData> = {
-        pages: newPages,
-        pageParams: newPageParams,
-      };
-
-      setData(infiniteData);
-      setError(null);
-      setDataUpdatedAt(timeUtils.now());
-
-      // Update cache
-      queryCache.set(queryKey, infiniteData, staleTime, true); // NR-13: staleTime; NR-3b: isInfinite
-
-      onSuccess?.(infiniteData);
+      const result = await request.promise;
+      if (!isCurrent()) return;
+      onSuccess?.(result);
     } catch (err) {
-      if (!isMounted.current || currentFetch !== fetchCount.current) return;
-
-      const typedError = err as TError;
-      setError(typedError);
-
-      onError?.(typedError);
+      if (!isCurrent()) return;
+      onError?.(err as TError);
     } finally {
-      if (isMounted.current && currentFetch === fetchCount.current) {
-        setIsFetching(false);
+      if (isActive() && currentFetch === fetchCount.current) {
+        setIsFetching(cache.isFetching(queryKey, true));
         setIsFetchingNextPage(false);
-      }
-    }
-  }, [
-    staleTime,
-    client,
-    data,
-    executeFetchPage,
-    getNextPageParam,
-    hasNextPage,
-    isFetchingNextPage,
-    maxPages,
-    onError,
-    onSuccess,
-    queryKey,
-  ]);
-
-  // Fetch previous page
-  const fetchPreviousPage = useCallback(async (): Promise<void> => {
-    if (!data || data.pages.length === 0 || !hasPreviousPage || !getPreviousPageParam || isFetchingPreviousPage) {
-      return;
-    }
-
-    const currentFetch = ++fetchCount.current;
-    const queryCache = client.getQueryCache();
-
-    // Abort any existing fetch
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setIsFetching(true);
-    setIsFetchingPreviousPage(true);
-
-    try {
-      const firstPage = data.pages[0]!;
-      const previousPageParam = getPreviousPageParam(firstPage, data.pages);
-
-      if (previousPageParam === undefined) {
-        return;
-      }
-
-      const result = await executeFetchPage(previousPageParam as TPageParam, controller.signal);
-
-      if (!isMounted.current || currentFetch !== fetchCount.current) return;
-
-      let newPages = [result, ...data.pages];
-      let newPageParams = [previousPageParam, ...data.pageParams];
-
-      // Enforce maxPages limit (remove from back)
-      if (maxPages && newPages.length > maxPages) {
-        newPages = newPages.slice(0, maxPages);
-        newPageParams = newPageParams.slice(0, maxPages);
-      }
-
-      const infiniteData: InfiniteData<TData> = {
-        pages: newPages,
-        pageParams: newPageParams,
-      };
-
-      setData(infiniteData);
-      setError(null);
-      setDataUpdatedAt(timeUtils.now());
-
-      // Update cache
-      queryCache.set(queryKey, infiniteData, staleTime, true); // NR-13: staleTime; NR-3b: isInfinite
-
-      onSuccess?.(infiniteData);
-    } catch (err) {
-      if (!isMounted.current || currentFetch !== fetchCount.current) return;
-
-      const typedError = err as TError;
-      setError(typedError);
-
-      onError?.(typedError);
-    } finally {
-      if (isMounted.current && currentFetch === fetchCount.current) {
-        setIsFetching(false);
         setIsFetchingPreviousPage(false);
       }
     }
   }, [
-    staleTime,
-    client,
-    data,
-    executeFetchPage,
-    getPreviousPageParam,
-    hasPreviousPage,
-    isFetchingPreviousPage,
-    maxPages,
-    onError,
-    onSuccess,
-    queryKey,
+    isActive, client, queryKey, queryFn, retry, initialPageParam, getNextPageParam,
+    getPreviousPageParam, staleTime, maxPages, onSuccess, onError, status,
   ]);
 
-  // Refetch all pages
-  const refetch = useCallback(async (): Promise<void> => {
-    if (!data || data.pages.length === 0) {
-      // No data yet, fetch initial page
-      await fetchInitialPage();
-      return;
-    }
+  const fetchNextPage = useCallback(() => fetchPages('next'), [fetchPages]);
+  const fetchPreviousPage = useCallback(() => fetchPages('previous'), [fetchPages]);
+  const refetch = useCallback(() => fetchPages('refresh'), [fetchPages]);
 
-    const currentFetch = ++fetchCount.current;
-    const queryCache = client.getQueryCache();
-
-    // Abort any existing fetch
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setIsFetching(true);
-
-    try {
-      // Refetch all pages sequentially to preserve order
-      const newPages: TData[] = [];
-      const newPageParams: unknown[] = [];
-
-      for (let i = 0; i < data.pageParams.length; i++) {
-        if (controller.signal.aborted) {
-          throw new Error('Query was cancelled');
-        }
-
-        const pageParam = data.pageParams[i] as TPageParam;
-        const result = await executeFetchPage(pageParam, controller.signal);
-
-        newPages.push(result);
-        newPageParams.push(pageParam);
-      }
-
-      if (!isMounted.current || currentFetch !== fetchCount.current) return;
-
-      const infiniteData: InfiniteData<TData> = {
-        pages: newPages,
-        pageParams: newPageParams,
-      };
-
-      setData(infiniteData);
-      setError(null);
-      setStatus('success');
-      setDataUpdatedAt(timeUtils.now());
-
-      // Update cache
-      queryCache.set(queryKey, infiniteData, staleTime, true); // NR-13: staleTime; NR-3b: isInfinite
-
-      onSuccess?.(infiniteData);
-    } catch (err) {
-      if (!isMounted.current || currentFetch !== fetchCount.current) return;
-
-      const typedError = err as TError;
-      setError(typedError);
-      setStatus('error');
-
-      onError?.(typedError);
-    } finally {
-      if (isMounted.current && currentFetch === fetchCount.current) {
-        setIsFetching(false);
-      }
-    }
-  }, [client, data, executeFetchPage, fetchInitialPage, onError, onSuccess, queryKey, staleTime]);
-
-  // Initial fetch effect
+  // Check freshness only when this observer activates. A re-render or a failed
+  // refresh must not trigger an unbounded loop, even with staleTime zero.
   const activateObserver = useCommittedCallback(() => {
     if (!enabled || isHydrating) return;
-
-    // Check if we need to fetch
-    const cached = client.getQueryCache().get<InfiniteData<TData>>(queryKey, true);
-    const needsFetch = cached === undefined || isStale;
-    // A key change leaves `data` holding the PREVIOUS key's pages (carried over
-    // for keepPreviousData). Treat that the same as "no data for this key" so the
-    // new key actually loads — the bare `!data` guard would skip the fetch.
-    const hasDataForThisKey = dataKeyRef.current === queryKeyHash && data !== undefined;
-
-    if (needsFetch && !hasDataForThisKey) {
-      fetchInitialPage().catch(() => {
-        // Error already handled in fetchInitialPage
-      });
-    } else if (cached !== undefined && !hasDataForThisKey) {
-      // Sync from cache (e.g. the new key was already cached)
+    const cache = client.getQueryCache();
+    const cached = cache.get<InfiniteData<TData>>(queryKey, true);
+    if (!cached?.pages.length || cache.isStale(queryKey, staleTime, true)) {
+      void refetch();
+    } else if (cached !== data || dataKeyRef.current !== queryKeyHash) {
       setData(cached);
       setStatus('success');
       dataKeyRef.current = queryKeyHash;
     }
   });
-  useEffect(activateObserver, [client, queryKeyHash, enabled, isHydrating, activateObserver]);
 
   // Cache subscription — keep local mirror in lockstep with the
   // shared store on every mutation (write/error/invalidate/evict)
@@ -533,18 +225,33 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
     const unsubscribe = cache.subscribe(
       queryKey,
       () => {
+        if (!isActive()) return;
         const query = cache.getQuery<InfiniteData<TData>, TError>(queryKey, true);
         if (!query) {
+          dataKeyRef.current = queryKeyHash;
           setData(undefined);
+          setError(null);
           setStatus('idle');
-          setDataUpdatedAt(0);
+          setIsFetching(false);
+          setIsFetchingNextPage(false);
+          setIsFetchingPreviousPage(false);
           return;
         }
         const s = query.state;
+        if (s.status === 'loading' && s.data === undefined) {
+          // Retain placeholder or previous-key data until this read settles.
+          setIsFetching(true);
+          return;
+        }
         setData(s.data);
         setError(s.error);
         setStatus(s.status === 'loading' ? (s.data !== undefined ? 'success' : 'loading') : s.status);
-        setDataUpdatedAt(s.dataUpdatedAt);
+        const fetching = cache.isFetching(queryKey, true);
+        setIsFetching(fetching);
+        if (!fetching) {
+          setIsFetchingNextPage(false);
+          setIsFetchingPreviousPage(false);
+        }
         if (s.data !== undefined) dataKeyRef.current = queryKeyHash; // mirror belongs to current key
       },
       cacheTime,
@@ -554,18 +261,8 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
     return unsubscribe;
   });
   useEffect(subscribeObserver, [client, queryKeyHash, cacheTime, subscribeObserver]);
-
-  // Mount/unmount tracking. See useQuery for the StrictMode
-  // rationale — without explicit `isMounted.current = true` on
-  // the mount path the ref stays `false` after the dev double-
-  // mount cleanup and every subsequent state update is dropped.
-  useEffect(() => {
-    isMounted.current = true;
-    return () => {
-      isMounted.current = false;
-      abortControllerRef.current?.abort();
-    };
-  }, []);
+  // Subscribe first so a synchronous write inside queryFn is also observed.
+  useEffect(activateObserver, [client, queryKeyHash, enabled, isHydrating, activateObserver]);
 
   // keepPreviousData: while a key change is in flight the carried-over pages
   // (still in `data`) belong to the PREVIOUS key. Surface that via isPreviousData;
@@ -615,12 +312,12 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   // the option (default off). keepPreviousData keeps `data` defined across a key
   // change, so this only fires for a genuine cold load, never a key swap.
   if (suspense && error === null && data === undefined && enabled && !isHydrating) {
-    if (!suspendPromiseRef.current) {
-      suspendPromiseRef.current = suspendInitialFetch().finally(() => {
-        suspendPromiseRef.current = null;
-      });
-    }
-    throw suspendPromiseRef.current;
+    throw client.getQueryCache().getOrCreateFetch(queryKey, async signal => {
+      const page = await fetchWithRetry(
+        () => queryFn({ queryKey, pageParam: initialPageParam, signal }), signal, retry,
+      );
+      return { pages: [page], pageParams: [initialPageParam] };
+    }, staleTime, true);
   }
 
   // useErrorBoundary: re-throw a query error (boolean or predicate) to the

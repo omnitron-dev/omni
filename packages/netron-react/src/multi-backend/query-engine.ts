@@ -87,16 +87,22 @@ export class MultiBackendQueryEngine<T extends BackendSchema = BackendSchema> {
   }
 
   /**
-   * Mark queries stale + drop their cached data so the next
-   * mount fires a fresh fetch. Used by `useMutation`'s
-   * `invalidateQueries` option and by callers that need to flush
-   * data after an external write.
+   * Keep cached data visible but mark it stale. The next enabled mount or
+   * explicit refetch reads a fresh value, even with an infinite stale time.
    */
   async invalidateQueries(filters?: QueryFilters): Promise<void> {
-    const queries = this.queryCache.findAll(filters);
-    for (const query of queries) {
-      this.queryCache.invalidate(query.queryKey);
-    }
+    this.queryCache.invalidateAll(filters);
+  }
+
+  /** Remove matching results and detach their requests while keeping mounted observers. */
+  removeQueries(filters?: QueryFilters): void {
+    this.queryCache.removeAll(filters);
+  }
+
+  /** Clear this provider's query and mutation caches without touching the transport. */
+  clear(): void {
+    this.queryCache.clear();
+    this.mutationCache.clear();
   }
 
   /**

@@ -176,7 +176,8 @@ export function NetronProvider({
 
     const handleFocus = () => {
       if (client.isConnected()) {
-        client.invalidateQueries({ stale: true });
+        // A hook listening to the same event may already be fetching.
+        client.invalidateQueries({ stale: true, fetching: false });
       }
     };
 

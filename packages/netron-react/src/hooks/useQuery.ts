@@ -4,20 +4,11 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { NetronError } from '@omnitron-dev/netron-browser';
-import { useCommittedCallback } from './useCommittedCallback.js';
+import { useActiveObserver, useCommittedCallback } from './useCommittedCallback.js';
+import { fetchWithRetry } from './fetchWithRetry.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
-import type { QueryOptions, QueryResult, QueryFunctionContext, RetryConfig } from '../core/types.js';
-import { hashQueryKey, calculateRetryDelay, timeUtils, replaceEqualDeep } from '../cache/utils.js';
-
-/**
- * Default retry configuration
- */
-const DEFAULT_RETRY: RetryConfig = {
-  attempts: 3,
-  initialDelay: 1000,
-  maxDelay: 30000,
-  backoff: 'exponential',
-};
+import type { QueryOptions, QueryResult } from '../core/types.js';
+import { hashQueryKey, projectQueryData, timeUtils, replaceEqualDeep } from '../cache/utils.js';
 
 /**
  * useQuery hook
@@ -45,11 +36,9 @@ export function useQuery<TData = unknown, TError = NetronError>(
     queryKey,
     queryFn,
     staleTime = defaults.staleTime,
-    // Reserved for future cache implementation
     cacheTime = defaults.cacheTime,
     enabled = true,
     refetchOnWindowFocus = defaults.refetchOnWindowFocus,
-    // Reserved for future reconnect handling
     refetchOnReconnect = defaults.refetchOnReconnect,
     refetchInterval = false,
     retry = defaults.retry,
@@ -68,21 +57,9 @@ export function useQuery<TData = unknown, TError = NetronError>(
     keepPreviousData = false,
   } = options;
 
-  // NR-3: `select` is a PER-OBSERVER projection — it must NOT be baked into the
-  // SHARED QueryCache. Two observers of the same queryKey with different
-  // `select`s would otherwise poison each other (the cache would hold whichever
-  // observer fetched first), and a cache read would double-apply `select`. So we
-  // cache RAW query data and project it for THIS observer at every read. A ref
-  // keeps the projector stable so the cache-subscription effect never
-  // re-subscribes when an inline `select` changes identity, while always using
-  // the latest `select`.
-  const selectRef = useRef(select);
-  selectRef.current = select;
-  const projectData = useCallback(
-    (raw: TData | undefined): TData | undefined =>
-      raw !== undefined && selectRef.current ? (selectRef.current(raw) as TData) : raw,
-    [],
-  );
+  // Project a raw cache result for this observer using its latest committed selector.
+  const projectData = useCommittedCallback((raw: TData | undefined) =>
+    projectQueryData<TData, TError>(raw, select));
 
   // Note: per-query `cacheTime` is wired through the subscribe
   // call below as a per-observer hint (see QueryCache.subscribe).
@@ -95,34 +72,32 @@ export function useQuery<TData = unknown, TError = NetronError>(
   // round-tripped to the network even when the cache was warm.
   const cachedQueryOnInit = client.getQueryCache().getQuery<TData, TError>(queryKey);
   const readInitialData = () => {
-    // NR-3: the shared cache holds RAW data — project it through this observer's select.
-    if (cachedQueryOnInit?.state.data !== undefined) return projectData(cachedQueryOnInit.state.data);
-
-    if (initialData !== undefined) {
-      return typeof initialData === 'function' ? (initialData as () => TData)() : initialData;
+    const cached = cachedQueryOnInit?.state;
+    const selected = projectQueryData<TData, TError>(cached?.data, select);
+    let seed = selected.data;
+    if (cached?.data === undefined) {
+      if (initialData !== undefined) {
+        seed = typeof initialData === 'function' ? (initialData as () => TData)() : initialData;
+      } else if (placeholderData !== undefined) {
+        seed = typeof placeholderData === 'function'
+          ? (placeholderData as () => TData | undefined)()
+          : placeholderData;
+      }
     }
-
-    if (placeholderData !== undefined) {
-      return typeof placeholderData === 'function' ? (placeholderData as () => TData | undefined)() : placeholderData;
-    }
-
-    return undefined;
+    return { data: seed, error: selected.error ?? cached?.error ?? null };
   };
-  const [data, setData] = useState<TData | undefined>(readInitialData);
-
-  const [error, setError] = useState<TError | null>(
-    cachedQueryOnInit?.state.error ?? null,
-  );
+  const [{ data, error }, setValue] = useState<{ data: TData | undefined; error: TError | null }>(readInitialData);
   const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>(() => {
     // Cache hit → success. `placeholderData` / `initialData` also
     // mean we have data to show before fetching, so status='success'
     // mirrors TanStack's semantics (consumers branch on isLoading vs
     // isFetching, not on raw status).
     if (data !== undefined) return 'success';
-    if (cachedQueryOnInit?.state.status === 'error') return 'error';
+    if (error !== null) return 'error';
     return 'idle';
   });
   const [isFetching, setIsFetching] = useState(false);
+  const [invalidated, setInvalidated] = useState(cachedQueryOnInit?.state.isInvalidated ?? false);
   const [dataUpdatedAt, setDataUpdatedAt] = useState(
     cachedQueryOnInit?.state.dataUpdatedAt ?? initialDataUpdatedAt ?? 0,
   );
@@ -140,7 +115,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
 
   // Refs for stable callbacks
   const queryKeyHash = useMemo(() => hashQueryKey(queryKey), [queryKey]);
-  const isMounted = useRef(true);
+  const isActive = useActiveObserver(client, queryKeyHash);
   const fetchCount = useRef(0);
   // NR-5: mirror `status` into a ref so `fetchData` can read the latest value
   // (for the idle→loading guard) WITHOUT listing `status` as a dependency.
@@ -160,192 +135,96 @@ export function useQuery<TData = unknown, TError = NetronError>(
     const seed = readInitialData();
     const cached = cachedQueryOnInit?.state;
     setObserved({ client, key: queryKeyHash });
-    setData(seed);
-    setError(cached?.error ?? null);
-    setStatus(seed !== undefined ? 'success' : cached?.status === 'error' ? 'error' : 'idle');
+    setValue(seed);
+    setStatus(seed.data !== undefined ? 'success' : seed.error !== null ? 'error' : 'idle');
     setIsFetching(false);
+    setInvalidated(cached?.isInvalidated ?? false);
     setDataUpdatedAt(cached?.dataUpdatedAt ?? initialDataUpdatedAt ?? 0);
     setErrorUpdatedAt(cached?.errorUpdatedAt ?? 0);
-    if (seed !== undefined || observed.client !== client) dataKeyRef.current = queryKeyHash;
+    if (seed.data !== undefined || observed.client !== client) dataKeyRef.current = queryKeyHash;
     if (observed.client !== client) previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
   }
   useEffect(() => () => { fetchCount.current++; }, [client, queryKeyHash]);
 
-  // Determine if data is stale
-  const isStale = useMemo(() => {
-    if (staleTime === Infinity) return false;
-    if (staleTime === 0) return true;
-    return timeUtils.isExpired(dataUpdatedAt, staleTime);
-  }, [dataUpdatedAt, staleTime]);
+  const isStale = invalidated || staleTime === 0 || timeUtils.isExpired(dataUpdatedAt, staleTime);
 
-  // Core fetch function with retry logic (used by deduplication)
   const executeFetch = useCallback(
-    async (signal: AbortSignal): Promise<TData> => {
-      // Execute with retry
-      let result: TData;
-      let lastError: TError | null = null;
-      const retryConfig =
-        typeof retry === 'number'
-          ? { ...DEFAULT_RETRY, attempts: retry }
-          : typeof retry === 'boolean'
-            ? retry
-              ? DEFAULT_RETRY
-              : { attempts: 0 }
-            : { ...DEFAULT_RETRY, ...retry };
-
-      for (let attempt = 0; attempt <= retryConfig.attempts; attempt++) {
-        try {
-          // Check if aborted
-          if (signal.aborted) {
-            throw new Error('Query was cancelled');
-          }
-
-          // Create context
-          const context: QueryFunctionContext = {
-            queryKey,
-            signal,
-          };
-
-          // NR-3: return RAW data. `select` is a per-observer projection applied
-          // via projectData, NOT here — so the deduped/cached value stays raw and
-          // cannot poison observers that use a different `select`.
-          result = await queryFn(context);
-          return result;
-        } catch (err) {
-          lastError = err as TError;
-
-          // Check if should retry
-          const shouldRetry =
-            attempt < retryConfig.attempts && (retryConfig.retryCondition?.(err as Error, attempt) ?? true);
-
-          if (!shouldRetry) break;
-
-          // Calculate delay
-          const delay =
-            typeof retryDelay === 'function'
-              ? retryDelay(attempt, lastError)
-              : typeof retryDelay === 'number'
-                ? retryDelay
-                : calculateRetryDelay(attempt, retryConfig);
-
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        }
-      }
-
-      // All retries failed
-      throw lastError;
-    },
-    // NR-3: `select` intentionally removed — executeFetch produces raw data only.
+    (signal: AbortSignal) => fetchWithRetry(() => queryFn({ queryKey, signal }), signal, retry, retryDelay),
     [queryKey, queryFn, retry, retryDelay]
   );
 
-  // Fetch function using deduplication
-  const fetchData = useCallback(async (): Promise<TData> => {
+  // The transport may resolve or reject after a write, invalidation, or key
+  // change. Only the observer of the current cache request owns its callbacks.
+  const fetchData = useCallback(async (): Promise<void> => {
+    if (!isActive()) return;
     const currentFetch = ++fetchCount.current;
-    const queryCache = client.getQueryCache();
-
+    const cache = client.getQueryCache();
     setIsFetching(true);
     if (statusRef.current === 'idle') setStatus('loading');
 
+    const request = cache.observeFetch(queryKey, executeFetch, staleTime);
+    const isCurrent = () => isActive() && currentFetch === fetchCount.current && request.isCurrent();
     try {
-      // Use getOrCreateFetch for deduplication
-      // This ensures multiple components with the same queryKey share one network request
-      const raw = await queryCache.getOrCreateFetch<TData>(queryKey, executeFetch, staleTime);
-      // NR-3: the shared dedup/cache holds RAW data; project for THIS observer.
-      const result = projectData(raw) as TData;
-
-      // Update local state if still mounted and current fetch
-      if (isMounted.current && currentFetch === fetchCount.current) {
-        setData(result);
-        setError(null);
-        setStatus('success');
-        setDataUpdatedAt(timeUtils.now());
-        dataKeyRef.current = queryKeyHash; // data now belongs to this key
-        onSuccess?.(result);
-        onSettled?.(result, null);
-      }
-
-      return result;
+      const raw = await request.promise;
+      if (!isCurrent()) return;
+      const result = projectData(raw);
+      if (result.error !== null) throw result.error;
+      onSuccess?.(result.data as TData);
+      onSettled?.(result.data, null);
     } catch (err) {
+      if (!isCurrent()) return;
       const typedError = err as TError;
-
-      if (isMounted.current && currentFetch === fetchCount.current) {
-        setError(typedError);
-        setStatus('error');
-        setErrorUpdatedAt(timeUtils.now());
-        onError?.(typedError);
-        onSettled?.(undefined, typedError);
-      }
-
-      throw typedError;
+      onError?.(typedError);
+      onSettled?.(undefined, typedError);
     } finally {
-      if (isMounted.current && currentFetch === fetchCount.current) {
-        setIsFetching(false);
+      if (isActive() && currentFetch === fetchCount.current) {
+        setIsFetching(cache.isFetching(queryKey));
       }
     }
-    // NR-5: `status` intentionally omitted — read via statusRef so this callback
-    // is stable across status transitions.
-  }, [queryKey, executeFetch, onSuccess, onError, onSettled, client, projectData, staleTime, queryKeyHash]);
+  }, [isActive, queryKey, executeFetch, onSuccess, onError, onSettled, client, projectData, staleTime]);
 
   // Remove function
   const remove = useCallback(() => {
-    client.getQueryCache().remove(queryKey);
-    setData(undefined);
-    setError(null);
-    setStatus('idle');
-    setDataUpdatedAt(0);
-    setErrorUpdatedAt(0);
-  }, [client, queryKey]);
+    if (isActive()) client.getQueryCache().remove(queryKey);
+  }, [isActive, client, queryKey]);
 
-  // Refetch function
+  // A newer write can win even between promise resolution and this continuation.
+  // Return the committed snapshot, including this observer's projection.
   const refetch = useCallback(async (): Promise<QueryResult<TData, TError>> => {
-    try {
-      const result = await fetchData();
-      return {
-        data: result,
-        error: null,
-        status: 'success',
-        isLoading: false,
-        isError: false,
-        isSuccess: true,
-        isIdle: false,
-        isFetching: false,
-        isRefetching: false,
-        isStale: false,
-        isPreviousData: false,
-        dataUpdatedAt: timeUtils.now(),
-        errorUpdatedAt: 0,
-        refetch,
-        remove,
-      };
-    } catch (err) {
-      return {
-        data: undefined,
-        error: err as TError,
-        status: 'error',
-        isLoading: false,
-        isError: true,
-        isSuccess: false,
-        isIdle: false,
-        isFetching: false,
-        isRefetching: false,
-        isStale: true,
-        isPreviousData: false,
-        dataUpdatedAt,
-        errorUpdatedAt: timeUtils.now(),
-        refetch,
-        remove,
-      };
-    }
-  }, [fetchData, dataUpdatedAt, remove]);
+    await fetchData();
+    const cache = client.getQueryCache();
+    const state = cache.getQuery<TData, TError>(queryKey)?.state;
+    // A late refetch belongs to the original key and its original selector.
+    const selected = projectQueryData<TData, TError>(state?.data, select);
+    const currentStatus = selected.error !== null ? 'error' : state?.status ?? 'idle';
+    const fetching = cache.isFetching(queryKey);
+    return {
+      data: selected.data,
+      error: selected.error ?? state?.error ?? null,
+      status: currentStatus,
+      isLoading: currentStatus === 'loading',
+      isError: currentStatus === 'error',
+      isSuccess: currentStatus === 'success',
+      isIdle: currentStatus === 'idle',
+      isFetching: fetching,
+      isRefetching: fetching && currentStatus !== 'loading',
+      isStale: cache.isStale(queryKey, staleTime),
+      isPreviousData: false,
+      dataUpdatedAt: state?.dataUpdatedAt ?? 0,
+      errorUpdatedAt: selected.error !== null ? Date.now() : state?.errorUpdatedAt ?? 0,
+      refetch,
+      remove,
+    };
+  }, [client, fetchData, queryKey, remove, select, staleTime]);
 
   // Initial fetch effect
   const activateObserver = useCommittedCallback(() => {
     if (!enabled || isHydrating) return;
 
     // Check if we need to fetch
-    const cached = client.getQueryCache().get<TData>(queryKey);
-    const needsFetch = cached === undefined || isStale;
+    const cache = client.getQueryCache();
+    const cached = cache.get<TData>(queryKey);
+    const needsFetch = cached === undefined || cache.isStale(queryKey, staleTime);
 
     if (needsFetch) {
       fetchData().catch(() => {
@@ -353,50 +232,52 @@ export function useQuery<TData = unknown, TError = NetronError>(
       });
     } else if (cached !== undefined && data === undefined) {
       // Sync from cache (NR-3: project the raw shared entry through this observer's select).
-      setData(projectData(cached));
-      setStatus('success');
+      const selected = projectData(cached);
+      setValue(selected);
+      setStatus(selected.error !== null ? 'error' : 'success');
       dataKeyRef.current = queryKeyHash;
     }
   });
-  useEffect(activateObserver, [client, queryKeyHash, enabled, isHydrating, activateObserver]);
 
-  // Cache subscription. Observers see every cache mutation
-  // (write, error, invalidate, evict) and must keep all of local
-  // {data, status, error, dataUpdatedAt} in lockstep with the
-  // shared store — not just `data`. Without the full sync, an
-  // `invalidateQueries` call from elsewhere only updates one
-  // mounted observer's data while leaving its `status` /
-  // `dataUpdatedAt` frozen at the values from the original fetch,
-  // making isStale lie. Pass per-observer `cacheTime` so the
-  // shared GC respects the most-permissive caller's preference.
+  // Cache notifications are the sole source of committed network results.
   const subscribeObserver = useCommittedCallback(() => {
     const cache = client.getQueryCache();
     const unsubscribe = cache.subscribe(
       queryKey,
       () => {
+        if (!isActive()) return;
         const query = cache.getQuery<TData, TError>(queryKey);
         if (!query) {
-          // Entry GC'd while we were still mounted (rare race);
-          // clear local mirror so isStale re-evaluates correctly.
-          setData(undefined);
+          dataKeyRef.current = queryKeyHash;
+          previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
+          setValue({ data: undefined, error: null });
+          setIsFetching(false);
+          setInvalidated(false);
           setStatus('idle');
           setDataUpdatedAt(0);
+          setErrorUpdatedAt(0);
           return;
         }
         const s = query.state;
-        // NR-3: project the raw shared entry per-observer.
-        // NR-4: structural sharing — every cache notify (incl. ones triggered by
-        // OTHER observers of this key) ran this resync, and `projectData` mints a
-        // fresh reference each time, so React always re-rendered even when the
-        // data was deeply unchanged. replaceEqualDeep returns the PREVIOUS
-        // reference when deeply equal, letting React bail out of the update.
-        setData((prev) => replaceEqualDeep(prev, projectData(s.data) as TData | undefined));
+        if (s.status === 'loading' && s.data === undefined) {
+          // Retain placeholder or previous-key data until this read settles.
+          setIsFetching(true);
+          return;
+        }
+        const selected = projectData(s.data);
+        const nextError = selected.error ?? s.error;
+        // Retain the existing projection when the visible data is unchanged.
+        setValue(prev => {
+          const nextData = replaceEqualDeep(prev.data, selected.data);
+          return Object.is(nextData, prev.data) && nextError === prev.error ? prev : { data: nextData, error: nextError };
+        });
         // Fresh data for THIS key clears the keepPreviousData carry-over flag.
         if (s.data !== undefined) dataKeyRef.current = queryKeyHash;
-        setError(s.error);
-        setStatus(s.status === 'loading' ? (s.data !== undefined ? 'success' : 'loading') : s.status);
+        setInvalidated(s.isInvalidated);
+        setIsFetching(cache.isFetching(queryKey));
+        setStatus(selected.error !== null ? 'error' : s.status);
         setDataUpdatedAt(s.dataUpdatedAt);
-        setErrorUpdatedAt(s.errorUpdatedAt);
+        setErrorUpdatedAt(selected.error !== null ? Date.now() : s.errorUpdatedAt);
       },
       cacheTime,
     );
@@ -404,6 +285,8 @@ export function useQuery<TData = unknown, TError = NetronError>(
     return unsubscribe;
   });
   useEffect(subscribeObserver, [client, queryKeyHash, cacheTime, subscribeObserver]);
+  // Subscribe first so a synchronous write inside queryFn is also observed.
+  useEffect(activateObserver, [client, queryKeyHash, enabled, isHydrating, activateObserver]);
 
   // Refetch interval
   useEffect(() => {
@@ -424,7 +307,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
     if (!enabled || !refetchOnWindowFocus) return undefined;
 
     const handleFocus = () => {
-      if (isStale) {
+      if (client.getQueryCache().isStale(queryKey, staleTime)) {
         // Swallowed here only: `fetchData` records the failure as
         // `status: 'error'` on the query state, which is where a consumer
         // reads it. This guards the floating promise, nothing else.
@@ -434,7 +317,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
 
     window.addEventListener('focus', handleFocus);
     return () => window.removeEventListener('focus', handleFocus);
-  }, [enabled, refetchOnWindowFocus, isStale, fetchData]);
+  }, [enabled, refetchOnWindowFocus, client, queryKey, staleTime, fetchData]);
 
   // Refetch on reconnect
   useEffect(() => {
@@ -443,7 +326,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
     // Subscribe to client reconnect events
     const unsubscribe = client.on('reconnect', () => {
       // Refetch if data is stale after reconnection
-      if (isStale) {
+      if (client.getQueryCache().isStale(queryKey, staleTime)) {
         // Swallowed here only: `fetchData` records the failure as
         // `status: 'error'` on the query state, which is where a consumer
         // reads it. This guards the floating promise, nothing else.
@@ -452,22 +335,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
     });
 
     return unsubscribe;
-  }, [enabled, refetchOnReconnect, isStale, fetchData, client]);
-
-  // Cleanup
-  // Mount/unmount tracking. React.StrictMode in dev runs every
-  // effect mount→cleanup→remount; without the explicit
-  // `isMounted.current = true` on the mount path, the ref stays
-  // `false` after the first cleanup and every subsequent
-  // `setStatus('success')` / `setData()` call in `fetchData` is
-  // silently dropped — the query never finalises and consumers
-  // stay stuck on `isLoading: true` indefinitely.
-  useEffect(() => {
-    isMounted.current = true;
-    return () => {
-      isMounted.current = false;
-    };
-  }, []);
+  }, [enabled, refetchOnReconnect, client, queryKey, staleTime, fetchData]);
 
   // keepPreviousData: keep the snapshot current with the latest success so a
   // future queryKey change can carry it over.

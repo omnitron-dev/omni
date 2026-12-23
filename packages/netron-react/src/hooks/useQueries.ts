@@ -5,19 +5,10 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { NetronError } from '@omnitron-dev/netron-browser';
 import { useCommittedCallback } from './useCommittedCallback.js';
+import { fetchWithRetry } from './fetchWithRetry.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
-import type { QueryOptions, QueryResult, QueryFunctionContext, RetryConfig } from '../core/types.js';
-import { hashQueryKey, calculateRetryDelay, timeUtils } from '../cache/utils.js';
-
-/**
- * Default retry configuration
- */
-const DEFAULT_RETRY: RetryConfig = {
-  attempts: 3,
-  initialDelay: 1000,
-  maxDelay: 30000,
-  backoff: 'exponential',
-};
+import type { QueryOptions, QueryResult } from '../core/types.js';
+import { hashQueryKey, projectQueryData } from '../cache/utils.js';
 
 /**
  * Query observer result type (same as QueryResult)
@@ -54,16 +45,6 @@ interface QueryState<TData, TError> {
 }
 
 /**
- * NR-3: `select` is a PER-QUERY projection — the SHARED QueryCache must hold RAW
- * data so two observers of the same key with different `select`s don't poison
- * each other (and a cache read doesn't double-apply `select`). Project the raw
- * cache/fetch value for THIS query here; the cache itself always stores raw.
- */
-function projectQueryData(query: QueriesOptions<any, any>, raw: unknown): unknown {
-  return raw !== undefined && query.select ? query.select(raw as never) : raw;
-}
-
-/**
  * Create initial state for a query
  */
 function createInitialState<TData, TError>(
@@ -71,9 +52,17 @@ function createInitialState<TData, TError>(
   cached: TData | undefined,
   cachedError: TError | null = null,
   cachedErrorUpdatedAt = 0,
+  cachedDataUpdatedAt?: number,
 ): QueryState<TData, TError> {
   // NR-3: the shared cache holds RAW data — project it for this query.
-  let initialData = projectQueryData(query, cached) as TData | undefined;
+  const selected = projectQueryData<TData, TError>(cached, query.select);
+  if (selected.error !== null) {
+    return {
+      ...selected, status: 'error', isFetching: false,
+      dataUpdatedAt: cachedDataUpdatedAt ?? 0, errorUpdatedAt: Date.now(),
+    };
+  }
+  let initialData = selected.data;
   if (initialData === undefined && query.initialData !== undefined) {
     initialData = typeof query.initialData === 'function' ? (query.initialData as () => TData)() : query.initialData;
   }
@@ -94,7 +83,7 @@ function createInitialState<TData, TError>(
     error: hasError ? cachedError : null,
     status: initialData !== undefined ? 'success' : hasError ? 'error' : 'idle',
     isFetching: false,
-    dataUpdatedAt: query.initialDataUpdatedAt ?? 0,
+    dataUpdatedAt: cachedDataUpdatedAt ?? query.initialDataUpdatedAt ?? 0,
     errorUpdatedAt: hasError ? cachedErrorUpdatedAt : 0,
   };
 }
@@ -149,13 +138,23 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   const readInitialState = (index: number) => {
     const query = queries[index]!;
     const cached = client.getQueryCache().getQuery<unknown, NonNullable<TResults[number]['error']>>(query.queryKey)?.state;
-    return createInitialState(query, cached?.data, cached?.error ?? null, cached?.errorUpdatedAt);
+    return createInitialState(query, cached?.data, cached?.error ?? null, cached?.errorUpdatedAt, cached?.dataUpdatedAt);
   };
-  const [observed, setObserved] = useState({ client, hashes: queryKeyHashes });
+  // A recycled slot may have the same key and client as a removed observer.
+  // Retain an identity only for a continuously mounted key at this index.
+  const [observed, setObserved] = useState(() => ({
+    client, hashes: queryKeyHashes, slots: queryKeyHashes.map(() => Symbol()),
+  }));
+  const { slots } = observed;
   const [states, setStates] = useState<QueryState<unknown, unknown>[]>(() => queries.map((_, i) => readInitialState(i)));
   if (observed.client !== client || observed.hashes.length !== queryKeyHashes.length ||
       observed.hashes.some((hash, i) => hash !== queryKeyHashes[i])) {
-    setObserved({ client, hashes: queryKeyHashes });
+    setObserved({
+      client,
+      hashes: queryKeyHashes,
+      slots: queryKeyHashes.map((hash, index) =>
+        client === observed.client && observed.hashes[index] === hash ? slots[index]! : Symbol()),
+    });
     setStates(queries.map((query, i) => {
       if (client === observed.client && observed.hashes[i] === queryKeyHashes[i]) return states[i]!;
       const next = readInitialState(i);
@@ -167,8 +166,8 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   }
   const activeKeys = useRef<{ client: typeof client; keys: (string | null)[] } | null>(null);
   const activation = JSON.stringify(queries.map((query, index) => [queryKeyHashes[index], query.enabled ?? true]));
-  const isCurrentKey = useCommittedCallback((source: typeof client, index: number, hash: string) =>
-    source === client && queryKeyHashes[index] === hash);
+  const currentQuery = useCommittedCallback((index: number, slot: symbol) =>
+    slots[index] === slot ? queries[index] : undefined);
 
   useEffect(() => {
     isMounted.current = true;
@@ -191,143 +190,60 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   // Fetch function for a single query
   const fetchQuery = useCallback(
     async (index: number): Promise<void> => {
-      const query = queries[index];
-      if (!query) return;
+      const query = currentQuery(index, slots[index]!);
+      if (!query || !isMounted.current) return;
 
       fetchCounts.current[index] = (fetchCounts.current[index] ?? 0) + 1;
       const currentFetch = fetchCounts.current[index];
       const queryCache = client.getQueryCache();
 
-      // Start fetch
-      const abortController = queryCache.startFetch(query.queryKey);
-
-      const currentState = states[index];
-      const currentStatus = currentState?.status ?? 'idle';
+      const currentStatus = states[index]?.status ?? 'idle';
       updateState(index, {
         isFetching: true,
         status: currentStatus === 'idle' ? 'loading' : currentStatus,
       });
 
+      // Share the same raw fetch as useQuery, including its write ordering.
+      const request = queryCache.observeFetch(
+        query.queryKey,
+        signal => fetchWithRetry(
+          () => query.queryFn({ queryKey: query.queryKey, signal }),
+          signal,
+          query.retry ?? defaults.retry,
+          query.retryDelay,
+        ),
+        query.staleTime ?? defaults.staleTime,
+      );
+      const observer = () => isMounted.current && currentFetch === fetchCounts.current[index] && request.isCurrent()
+        ? currentQuery(index, slots[index]!)
+        : undefined;
+      // The cache subscription publishes the result using the latest selector.
+      // A callback from an older render must not write its projection over it.
       try {
-        // Create context
-        const context: QueryFunctionContext = {
-          queryKey: query.queryKey,
-          signal: abortController.signal,
-        };
-
-        // Retry configuration
-        const retryConfig =
-          typeof query.retry === 'number'
-            ? { ...DEFAULT_RETRY, attempts: query.retry }
-            : typeof query.retry === 'boolean'
-              ? query.retry
-                ? DEFAULT_RETRY
-                : { attempts: 0 }
-              : query.retry
-                ? { ...DEFAULT_RETRY, ...query.retry }
-                : typeof defaults.retry === 'number'
-                  ? { ...DEFAULT_RETRY, attempts: defaults.retry }
-                  : typeof defaults.retry === 'object'
-                    ? { ...DEFAULT_RETRY, ...defaults.retry }
-                    : DEFAULT_RETRY;
-
-        let result: unknown;
-        let lastError: unknown = null;
-
-        for (let attempt = 0; attempt <= retryConfig.attempts; attempt++) {
-          try {
-            if (abortController.signal.aborted) {
-              throw new Error('Query was cancelled');
-            }
-
-            const raw = await query.queryFn(context);
-            // NR-3: project for THIS query; the SHARED cache keeps RAW data so
-            // observers with a different `select` aren't poisoned.
-            result = projectQueryData(query, raw);
-
-            // Update state if still mounted and current fetch
-            if (isMounted.current && isCurrentKey(client, index, queryKeyHashes[index]!) && currentFetch === fetchCounts.current[index]) {
-              const now = timeUtils.now();
-              updateState(index, {
-                data: result,
-                error: null,
-                status: 'success',
-                dataUpdatedAt: now,
-                isFetching: false,
-              });
-
-              // Update cache with RAW data (NR-3) + the writer's staleTime (NR-13).
-              queryCache.set(query.queryKey, raw, query.staleTime ?? defaults.staleTime);
-              dataKeyRefs.current[index] = queryKeyHashes[index]!; // data now belongs to this key
-            }
-
-            // Callbacks
-            query.onSuccess?.(result as never);
-            query.onSettled?.(result as never, null);
-
-            return;
-          } catch (err) {
-            lastError = err;
-
-            // Check if should retry
-            const shouldRetry =
-              attempt < retryConfig.attempts && (retryConfig.retryCondition?.(err as Error, attempt) ?? true);
-
-            if (!shouldRetry) break;
-
-            // Calculate delay
-            const delay =
-              typeof query.retryDelay === 'function'
-                ? query.retryDelay(attempt, lastError as never)
-                : typeof query.retryDelay === 'number'
-                  ? query.retryDelay
-                  : calculateRetryDelay(attempt, retryConfig);
-
-            await new Promise((resolve) => setTimeout(resolve, delay));
-          }
-        }
-
-        // All retries failed
-        throw lastError;
+        const raw = await request.promise;
+        const active = observer();
+        if (!active) return;
+        const { data, error } = projectQueryData(raw, active.select);
+        if (error !== null) throw error;
+        active.onSuccess?.(data as never);
+        active.onSettled?.(data as never, null);
       } catch (err) {
-        if (isMounted.current && isCurrentKey(client, index, queryKeyHashes[index]!) && currentFetch === fetchCounts.current[index]) {
-          const now = timeUtils.now();
-          updateState(index, {
-            error: err as never,
-            status: 'error',
-            errorUpdatedAt: now,
-            isFetching: false,
-          });
-
-          // Update cache
-          queryCache.setError(query.queryKey, err);
-        }
-
-        // Callbacks
-        query.onError?.(err as never);
-        query.onSettled?.(undefined, err as never);
-      } finally {
-        queryCache.endFetch(query.queryKey);
+        const active = observer();
+        if (!active) return;
+        active.onError?.(err as never);
+        active.onSettled?.(undefined, err as never);
       }
     },
-    [queries, client, defaults.retry, defaults.staleTime, queryKeyHashes, states, updateState, isCurrentKey]
+    [client, defaults.retry, defaults.staleTime, slots, states, updateState, currentQuery]
   );
 
   // Remove function for a single query
   const createRemove = useCallback(
     (index: number) => () => {
-      const query = queries[index];
-      if (!query) return;
-      client.getQueryCache().remove(query.queryKey);
-      updateState(index, {
-        data: undefined,
-        error: null,
-        status: 'idle',
-        dataUpdatedAt: 0,
-        errorUpdatedAt: 0,
-      });
+      const query = isMounted.current && currentQuery(index, slots[index]!);
+      if (query) client.getQueryCache().remove(query.queryKey);
     },
-    [queries, client, updateState]
+    [client, currentQuery, slots]
   );
 
   // Refetch function for a single query - defined after createRemove to avoid circular dependency
@@ -341,11 +257,14 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
       const query = queries[index];
       const cached = query ? client.getQueryCache().getQuery(query.queryKey) : undefined;
       const s = cached?.state;
-      const stateStatus = s?.status ?? 'idle';
-      const stateData = query && s ? projectQueryData(query, s.data) : undefined; // NR-3: project raw
-      const stateError = s?.error ?? null;
+      const selected = projectQueryData(s?.data, query?.select);
+      const stateStatus = selected.error !== null ? 'error' : s?.status ?? 'idle';
+      const stateData = selected.data;
+      const stateError = selected.error ?? s?.error ?? null;
       const stateDataUpdatedAt = s?.dataUpdatedAt ?? 0;
-      const stateErrorUpdatedAt = s?.errorUpdatedAt ?? 0;
+      const stateErrorUpdatedAt = selected.error !== null ? Date.now() : s?.errorUpdatedAt ?? 0;
+      const cache = client.getQueryCache();
+      const fetching = query !== undefined && cache.isFetching(query.queryKey);
 
       return {
         data: stateData,
@@ -355,10 +274,9 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
         isError: stateStatus === 'error',
         isSuccess: stateStatus === 'success',
         isIdle: stateStatus === 'idle',
-        // The refetch awaited above has completed, so the query is no longer fetching.
-        isFetching: false,
-        isRefetching: false,
-        isStale: true,
+        isFetching: fetching,
+        isRefetching: fetching && stateStatus !== 'loading',
+        isStale: !query || cache.isStale(query.queryKey, query.staleTime ?? defaults.staleTime),
         isPreviousData: false,
         dataUpdatedAt: stateDataUpdatedAt,
         errorUpdatedAt: stateErrorUpdatedAt,
@@ -366,7 +284,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
         remove: createRemove(index),
       };
     },
-    [fetchQuery, queries, client, createRemove]
+    [fetchQuery, queries, client, createRemove, defaults.staleTime]
   );
 
   // suspense: a render-safe cold-load fetch for a single query. Writes the
@@ -379,14 +297,13 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
       const query = queries[index];
       if (!query) return;
       const queryCache = client.getQueryCache();
-      const controller = new AbortController();
-      const context: QueryFunctionContext = { queryKey: query.queryKey, signal: controller.signal };
-      try {
-        const raw = await query.queryFn(context);
-        queryCache.set(query.queryKey, raw, query.staleTime ?? defaults.staleTime);
-      } catch (err) {
-        queryCache.setError(query.queryKey, err);
-      }
+      await queryCache.getOrCreateFetch(
+        query.queryKey,
+        async signal => query.queryFn({ queryKey: query.queryKey, signal }),
+        query.staleTime ?? defaults.staleTime,
+      ).catch(() => {
+        // The next render reads the committed error and escalates it.
+      });
     },
     [queries, client, defaults.staleTime]
   );
@@ -404,18 +321,18 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
       if (keys[index] === null || (previous?.client === client && previous.keys[index] === keys[index])) return;
 
       const staleTime = query.staleTime ?? defaults.staleTime;
-      const cached = client.getQueryCache().get(query.queryKey);
-      const stateDataUpdatedAt = states[index]?.dataUpdatedAt ?? 0;
-      const isStale = staleTime === 0 || (staleTime !== Infinity && timeUtils.isExpired(stateDataUpdatedAt, staleTime));
-      const needsFetch = cached === undefined || isStale;
+      const cache = client.getQueryCache();
+      const cached = cache.get(query.queryKey);
+      const needsFetch = cached === undefined || cache.isStale(query.queryKey, staleTime);
 
       if (needsFetch) {
         fetchPromises.push(fetchQuery(index));
       } else if (cached !== undefined && states[index]?.data === undefined) {
         // Sync from cache (NR-3: project the raw shared entry for this query).
+        const selected = projectQueryData(cached, query.select);
         updateState(index, {
-          data: projectQueryData(query, cached),
-          status: 'success',
+          ...selected,
+          status: selected.error !== null ? 'error' : 'success',
         });
         dataKeyRefs.current[index] = queryKeyHashes[index]!;
       }
@@ -428,26 +345,45 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
       });
     }
   });
-  useEffect(activateObservers, [client, activation, isHydrating, activateObservers]);
 
   // Cache subscriptions for all queries
-  const syncObserver = useCommittedCallback((index: number, hash: string) => {
-    const query = queries[index];
-    if (!query || queryKeyHashes[index] !== hash) return;
-    const cached = client.getQueryCache().get(query.queryKey);
-    if (cached !== undefined) {
-      updateState(index, { data: projectQueryData(query, cached) });
+  const syncObserver = useCommittedCallback((index: number, slot: symbol) => {
+    const query = currentQuery(index, slot);
+    if (!query) return;
+    const hash = queryKeyHashes[index]!;
+    const cache = client.getQueryCache();
+    const state = cache.getQuery(query.queryKey)?.state;
+    if (!state) {
       dataKeyRefs.current[index] = hash;
+      updateState(index, {
+        data: undefined, error: null, status: 'idle', isFetching: false, dataUpdatedAt: 0, errorUpdatedAt: 0,
+      });
+      return;
     }
+    if (state.status === 'loading' && state.data === undefined) {
+      updateState(index, { isFetching: true });
+      return;
+    }
+    if (state.data !== undefined) dataKeyRefs.current[index] = hash;
+    const selected = projectQueryData(state.data, query.select);
+    updateState(index, {
+      data: selected.data,
+      status: selected.error !== null ? 'error' : state.status,
+      error: selected.error ?? state.error,
+      dataUpdatedAt: state.dataUpdatedAt,
+      errorUpdatedAt: selected.error !== null ? Date.now() : state.errorUpdatedAt,
+      isFetching: cache.isFetching(query.queryKey),
+    });
   });
   const subscribeObservers = useCommittedCallback(() => {
     const unsubscribers = queries.map((query, index) => {
-      const hash = queryKeyHashes[index]!;
-      return client.getQueryCache().subscribe(query.queryKey, () => syncObserver(index, hash));
+      const slot = slots[index]!;
+      return client.getQueryCache().subscribe(query.queryKey, () => syncObserver(index, slot), query.cacheTime);
     });
     return () => { unsubscribers.forEach(unsubscribe => unsubscribe()); };
   });
   useEffect(subscribeObservers, [client, activation, subscribeObservers]);
+  useEffect(activateObservers, [client, activation, isHydrating, activateObservers]);
 
   // Refetch intervals
   useEffect(() => {
@@ -480,9 +416,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
         const enabled = query.enabled ?? true;
         const refetchOnWindowFocus = query.refetchOnWindowFocus ?? defaults.refetchOnWindowFocus;
         const staleTime = query.staleTime ?? defaults.staleTime;
-        const stateDataUpdatedAt = states[index]?.dataUpdatedAt ?? 0;
-        const isStale =
-          staleTime === 0 || (staleTime !== Infinity && timeUtils.isExpired(stateDataUpdatedAt, staleTime));
+        const isStale = client.getQueryCache().isStale(query.queryKey, staleTime);
 
         if (enabled && refetchOnWindowFocus && isStale) {
           // Swallowed here only: `fetchQuery` records the failure as
@@ -495,7 +429,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
 
     window.addEventListener('focus', handleFocus);
     return () => window.removeEventListener('focus', handleFocus);
-  }, [queries, defaults.refetchOnWindowFocus, defaults.staleTime, states, fetchQuery]);
+  }, [client, queries, defaults.refetchOnWindowFocus, defaults.staleTime, fetchQuery]);
 
   // Build results array
   const results = useMemo(
@@ -503,9 +437,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
       states.map((state, index) => {
         const query = queries[index];
         const staleTime = query?.staleTime ?? defaults.staleTime;
-        const stateDataUpdatedAt = state?.dataUpdatedAt ?? 0;
-        const isStale =
-          staleTime === 0 || (staleTime !== Infinity && timeUtils.isExpired(stateDataUpdatedAt, staleTime));
+        const isStale = !query || client.getQueryCache().isStale(query.queryKey, staleTime);
 
         const stateStatus = state?.status ?? 'idle';
         const stateIsFetching = state?.isFetching ?? false;
@@ -529,13 +461,13 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
           isRefetching: stateIsFetching && stateStatus !== 'loading',
           isStale,
           isPreviousData,
-          dataUpdatedAt: stateDataUpdatedAt,
+          dataUpdatedAt: state.dataUpdatedAt,
           errorUpdatedAt: state?.errorUpdatedAt ?? 0,
           refetch: createRefetch(index),
           remove: createRemove(index),
         } as QueryObserverResult;
       }) as unknown as TResults,
-    [states, queries, queryKeyHashes, defaults.staleTime, createRefetch, createRemove]
+    [client, states, queries, queryKeyHashes, defaults.staleTime, createRefetch, createRemove]
   );
 
   // Apply combine function if provided, otherwise return results array

@@ -4,6 +4,18 @@
 
 import type { QueryKey, QueryFilters, Query } from '../core/types.js';
 
+/** A selector failure belongs to one observer, while the shared read can succeed. */
+export function projectQueryData<TData, TError = unknown>(
+  raw: TData | undefined,
+  select?: (data: TData) => unknown,
+): { data: TData | undefined; error: TError | null } {
+  try {
+    return { data: raw !== undefined && select ? select(raw) as TData : raw, error: null };
+  } catch (err) {
+    return { data: undefined, error: err as TError };
+  }
+}
+
 /**
  * Generate a stable hash for a query key
  */

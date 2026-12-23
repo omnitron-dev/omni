@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 
 const useCommitEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
@@ -7,4 +7,15 @@ export function useCommittedCallback<Args extends unknown[], Result>(callback: (
   const current = useRef(callback);
   useCommitEffect(() => { current.current = callback; }, [callback]);
   return useCallback((...args: Args) => current.current(...args), []);
+}
+
+/** Old event handlers must not start work on a newly committed client or key. */
+export function useActiveObserver(client: object, key: string) {
+  const identity = useMemo(() => ({ client, key }), [client, key]);
+  const active = useRef<typeof identity | null>(null);
+  useCommitEffect(() => {
+    active.current = identity;
+    return () => { active.current = null; };
+  }, [identity]);
+  return useCallback(() => active.current === identity, [identity]);
 }

@@ -264,21 +264,15 @@ export class NetronReactClient {
    * Invalidate queries
    */
   async invalidateQueries(filters?: QueryFilters): Promise<void> {
-    const queries = this.queryCache.findAll(filters);
-    for (const query of queries) {
-      this.queryCache.invalidate(query.queryKey);
-    }
-    this.emit('queriesInvalidated', { filters, count: queries.length });
+    const count = this.queryCache.invalidateAll(filters);
+    this.emit('queriesInvalidated', { filters, count });
   }
 
   /**
    * Remove queries from cache
    */
   removeQueries(filters?: QueryFilters): void {
-    const queries = this.queryCache.findAll(filters);
-    for (const query of queries) {
-      this.queryCache.remove(query.queryKey);
-    }
+    this.queryCache.removeAll(filters);
   }
 
   /**
@@ -310,7 +304,7 @@ export class NetronReactClient {
 
     try {
       // Use deduplication - the fetcher doesn't use signal for prefetch
-      await this.queryCache.getOrCreateFetch(queryKey, async () => fetcher());
+      await this.queryCache.getOrCreateFetch(queryKey, async () => fetcher(), options?.staleTime);
     } catch (error) {
       // Prefetch errors are silent
       console.warn('Prefetch failed:', error);
@@ -493,9 +487,9 @@ export class NetronReactClient {
       this.setConnectionState(ConnectionState.CONNECTED);
       this.emit('reconnect');
 
-      // Re-fetch stale queries on reconnect
+      // Reconnect listeners may already have started the refresh.
       if (this.config.defaults.refetchOnReconnect) {
-        this.invalidateQueries({ stale: true });
+        this.invalidateQueries({ stale: true, fetching: false });
       }
     });
 

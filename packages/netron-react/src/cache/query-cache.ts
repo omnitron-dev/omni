@@ -39,16 +39,18 @@ interface QueryState<TData = unknown, TError = unknown> {
    *  `Infinity` ⇒ never stale. Undefined (legacy/SSR entries) ⇒ treated as 0. */
   staleTime?: number;
   fetchStatus: 'idle' | 'fetching' | 'paused';
-  observers: Set<() => void>;
-  /** Per-observer cacheTime hints. The cache's effective GC delay
-   *  is `max(values)` so the most-permissive observer's preference
-   *  wins, with `config.defaultCacheTime` as the floor. Removing
-   *  an observer drops its entry; this prevents a long-lived
-   *  cache hint from outliving the component that asked for it. */
-  observerCacheTimes?: Map<() => void, number>;
   gcTimeout?: ReturnType<typeof setTimeout>;
-  promise?: Promise<TData>;
+  retainIndefinitely?: boolean;
+  pending?: QueryFetch<TData>;
+  fetchId?: symbol;
   abortController?: AbortController;
+}
+
+/** The same transport request can be observed by several mounted hooks. */
+interface QueryFetch<TData> {
+  promise: Promise<TData>;
+  partial: boolean;
+  isCurrent(): boolean;
 }
 
 /**
@@ -84,7 +86,9 @@ const INFINITE_MARKER = '\u0000infinite';
  */
 export class QueryCache {
   private config: Required<QueryCacheConfig>;
-  private cache = new Map<string, QueryState>();
+  private readonly cache = new Map<string, QueryState>();
+  // Removing data must leave mounted subscribers attached to future writes.
+  private readonly observers = new Map<string, Set<() => void>>();
   private gcTimer?: ReturnType<typeof setTimeout>;
 
   constructor(config?: QueryCacheConfig) {
@@ -165,10 +169,11 @@ export class QueryCache {
       // known value) so the stale-filter can evaluate freshness correctly.
       staleTime: staleTime ?? existing?.staleTime,
       fetchStatus: 'idle',
-      observers: existing?.observers ?? new Set(),
     };
 
     this.cache.set(hash, state as QueryState);
+    if (existing?.gcTimeout) clearTimeout(existing.gcTimeout);
+    existing?.abortController?.abort();
     this.notifyObservers(hash);
     this.enforceMaxEntries();
     this.ensureGcScheduled(); // NR-2: lazy-start periodic GC now that an entry exists
@@ -191,10 +196,11 @@ export class QueryCache {
       errorUpdatedAt: timeUtils.now(),
       isInvalidated: false,
       fetchStatus: 'idle',
-      observers: existing?.observers ?? new Set(),
     };
 
     this.cache.set(hash, state);
+    if (existing?.gcTimeout) clearTimeout(existing.gcTimeout);
+    existing?.abortController?.abort();
     this.notifyObservers(hash);
     this.ensureGcScheduled(); // NR-2: lazy-start periodic GC now that an entry exists
   }
@@ -215,8 +221,8 @@ export class QueryCache {
   /**
    * Check if data is stale
    */
-  isStale(queryKey: QueryKey, staleTime?: number): boolean {
-    const hash = hashQueryKey(queryKey);
+  isStale(queryKey: QueryKey, staleTime?: number, isInfinite = false): boolean {
+    const hash = this.resolveHash(queryKey, isInfinite);
     const state = this.cache.get(hash);
 
     if (!state) return true;
@@ -235,46 +241,65 @@ export class QueryCache {
     // NR-3b: a public key may have a regular AND an infinite entry — invalidate
     // both so `invalidate(['k'])` still reaches an infinite query stored at ['k'].
     const base = hashQueryKey(queryKey);
-    for (const hash of [base, base + INFINITE_MARKER]) {
-      const state = this.cache.get(hash);
-      if (state) {
-        state.isInvalidated = true;
-        this.notifyObservers(hash);
-      }
-    }
+    for (const hash of [base, base + INFINITE_MARKER]) this.invalidateEntry(hash);
+  }
+
+  /** Apply filters once per matching variant, even when both share a public key. */
+  invalidateAll(filters?: QueryFilters): number {
+    const queries = this.findAll(filters);
+    for (const query of queries) this.invalidateEntry(query.queryHash);
+    return queries.length;
+  }
+
+  private invalidateEntry(hash: string): void {
+    const state = this.cache.get(hash);
+    if (!state) return;
+
+    state.isInvalidated = true;
+    this.detachFetch(state);
+    this.notifyObservers(hash);
+  }
+
+  // Release ownership before aborting. A new observer can start a fresh read
+  // immediately even when the previous transport ignores cancellation.
+  private detachFetch(state: QueryState): void {
+    const controller = state.abortController;
+    state.pending = undefined;
+    state.fetchId = undefined;
+    state.abortController = undefined;
+    state.fetchStatus = 'idle';
+    if (state.status === 'loading') state.status = 'idle';
+    controller?.abort();
   }
 
   /**
    * Remove query from cache
    */
   remove(queryKey: QueryKey): void {
-    // NR-3b: remove both the regular and infinite variant under this key.
     const base = hashQueryKey(queryKey);
-    for (const hash of [base, base + INFINITE_MARKER]) {
-      const state = this.cache.get(hash);
-      if (state) {
-        state.abortController?.abort();
-        if (state.gcTimeout) clearTimeout(state.gcTimeout);
-        this.cache.delete(hash);
-      }
-    }
+    for (const hash of [base, base + INFINITE_MARKER]) this.removeEntry(hash);
   }
 
-  /**
-   * Clear entire cache
-   */
+  removeAll(filters?: QueryFilters): void {
+    for (const query of this.findAll(filters)) this.removeEntry(query.queryHash);
+  }
+
+  private removeEntry(hash: string): void {
+    const state = this.cache.get(hash);
+    if (!state) return;
+    this.cache.delete(hash);
+    if (state.gcTimeout) clearTimeout(state.gcTimeout);
+    state.abortController?.abort();
+    this.notifyObservers(hash);
+  }
+
+  /** Clear data and pending requests. Mounted observers can receive later writes. */
   clear(): void {
-    for (const state of this.cache.values()) {
-      state.abortController?.abort();
-      if (state.gcTimeout) clearTimeout(state.gcTimeout);
-    }
-    this.cache.clear();
-    // NR-2: cache is now empty — cancel any pending periodic GC pass; it re-arms
-    // automatically on the next insert via ensureGcScheduled().
     if (this.gcTimer !== undefined) {
       clearTimeout(this.gcTimer);
       this.gcTimer = undefined;
     }
+    for (const hash of [...this.cache.keys()]) this.removeEntry(hash);
   }
 
   // ============================================================================
@@ -288,6 +313,7 @@ export class QueryCache {
     const results: Query[] = [];
 
     for (const state of this.cache.values()) {
+      if (filters?.fetching !== undefined && filters.fetching !== (state.fetchStatus === 'fetching')) continue;
       const query: Query = {
         queryKey: state.queryKey,
         queryHash: state.queryHash,
@@ -317,7 +343,10 @@ export class QueryCache {
     const queries = this.findAll(filters);
     for (const query of queries) {
       const state = this.cache.get(query.queryHash);
-      state?.abortController?.abort();
+      if (state?.abortController) {
+        this.detachFetch(state);
+        this.notifyObservers(query.queryHash);
+      }
     }
   }
 
@@ -325,51 +354,31 @@ export class QueryCache {
   // Observer Management
   // ============================================================================
 
-  /**
-   * Subscribe to query changes
-   *
-   * @param cacheTime - Optional GC hint. Each observer may declare
-   *   how long the entry should survive after it unsubscribes; the
-   *   effective GC delay is the max across observers (floor =
-   *   `config.defaultCacheTime`).
-   */
+  /** Subscribe independently of the cached data, including before SSR hydration. */
   subscribe(queryKey: QueryKey, observer: () => void, cacheTime?: number, isInfinite = false): () => void {
     const hash = this.resolveHash(queryKey, isInfinite);
-    let state = this.cache.get(hash);
+    const listeners = this.observers.get(hash) ?? new Set<() => void>();
+    listeners.add(observer);
+    this.observers.set(hash, listeners);
 
-    if (!state) {
-      // Create placeholder state for subscription
-      state = {
-        queryKey,
-        queryHash: hash,
-        data: undefined,
-        error: null,
-        status: 'idle',
-        dataUpdatedAt: 0,
-        errorUpdatedAt: 0,
-        isInvalidated: false,
-        fetchStatus: 'idle',
-        observers: new Set(),
-      };
-      this.cache.set(hash, state);
-    }
-
-    state.observers.add(observer);
-    if (cacheTime !== undefined) {
-      if (!state.observerCacheTimes) state.observerCacheTimes = new Map();
-      state.observerCacheTimes.set(observer, cacheTime);
-    }
-
-    // Cancel GC timer when observers exist
-    if (state.gcTimeout) {
-      clearTimeout(state.gcTimeout);
+    const state = this.cache.get(hash);
+    if (state) {
+      state.retainIndefinitely = false;
+      if (state.gcTimeout) clearTimeout(state.gcTimeout);
       state.gcTimeout = undefined;
     }
 
     return () => {
-      state!.observers.delete(observer);
-      state!.observerCacheTimes?.delete(observer);
-      this.scheduleGC(hash);
+      if (!listeners.delete(observer) || listeners.size || this.observers.get(hash) !== listeners) return;
+      this.observers.delete(hash);
+      // Give StrictMode a chance to re-subscribe before cancelling the last
+      // observer's page read. Other mounted observers still own a shared read.
+      const pending = isInfinite && this.cache.get(hash)?.pending;
+      if (pending) queueMicrotask(() => {
+        const current = this.cache.get(hash);
+        if (current?.pending === pending && !this.observers.has(hash)) this.detachFetch(current);
+      });
+      this.scheduleGC(hash, cacheTime);
     };
   }
 
@@ -377,8 +386,7 @@ export class QueryCache {
    * Notify all observers of a query
    */
   private notifyObservers(hash: string): void {
-    const state = this.cache.get(hash);
-    state?.observers.forEach((observer) => {
+    this.observers.get(hash)?.forEach((observer) => {
       try {
         observer();
       } catch (error) {
@@ -404,6 +412,8 @@ export class QueryCache {
     const controller = new AbortController();
 
     if (state) {
+      state.pending = undefined;
+      state.fetchId = undefined;
       state.fetchStatus = 'fetching';
       state.abortController = controller;
       if (state.status === 'idle') {
@@ -424,6 +434,8 @@ export class QueryCache {
 
     if (state) {
       state.fetchStatus = 'idle';
+      state.pending = undefined;
+      state.fetchId = undefined;
       state.abortController = undefined;
       this.notifyObservers(hash);
     }
@@ -432,8 +444,8 @@ export class QueryCache {
   /**
    * Check if query is currently fetching
    */
-  isFetching(queryKey: QueryKey): boolean {
-    const hash = hashQueryKey(queryKey);
+  isFetching(queryKey: QueryKey, isInfinite = false): boolean {
+    const hash = this.resolveHash(queryKey, isInfinite);
     const state = this.cache.get(hash);
     return state?.fetchStatus === 'fetching';
   }
@@ -448,14 +460,28 @@ export class QueryCache {
   getOrCreateFetch<T>(
     queryKey: QueryKey,
     fetchFn: (signal: AbortSignal) => Promise<T>,
-    staleTime?: number
+    staleTime?: number,
+    isInfinite = false
   ): Promise<T> {
-    const hash = hashQueryKey(queryKey);
-    let state = this.cache.get(hash);
+    return this.observeFetch(queryKey, fetchFn, staleTime, isInfinite ? 'infinite' : 'query').promise;
+  }
 
-    // If there's an existing in-flight promise, return it
-    if (state?.promise && state.fetchStatus === 'fetching') {
-      return state.promise as Promise<T>;
+  /**
+   * @internal A hook may publish callbacks only while the cache still owns
+   * this request. A timestamp cannot distinguish writes in the same tick.
+   */
+  observeFetch<T>(
+    queryKey: QueryKey,
+    fetchFn: (signal: AbortSignal) => Promise<T>,
+    staleTime?: number,
+    kind: 'query' | 'infinite' | 'page' = 'query'
+  ): QueryFetch<T> {
+    const hash = this.resolveHash(queryKey, kind !== 'query');
+    let state = this.cache.get(hash);
+    if (state?.pending) {
+      // A page append cannot satisfy a refresh of the whole retained window.
+      if (kind !== 'infinite' || !state.pending.partial) return state.pending as QueryFetch<T>;
+      this.detachFetch(state);
     }
 
     // Create state if it doesn't exist
@@ -470,7 +496,6 @@ export class QueryCache {
         errorUpdatedAt: 0,
         isInvalidated: false,
         fetchStatus: 'fetching',
-        observers: new Set(),
       };
       this.cache.set(hash, state);
     } else {
@@ -481,49 +506,66 @@ export class QueryCache {
       }
     }
 
+    if (state.gcTimeout) {
+      clearTimeout(state.gcTimeout);
+      state.gcTimeout = undefined;
+    }
     // Create abort controller for this fetch
     state.abortController?.abort();
     const controller = new AbortController();
     state.abortController = controller;
 
-    // Create the promise and store it
-    const promise = fetchFn(controller.signal)
+    const fetchId = Symbol();
+    state.fetchId = fetchId;
+    const isCurrent = () => this.cache.get(hash)?.fetchId === fetchId;
+    // Convert synchronous throws to rejections without delaying the request.
+    const invoke = async () => fetchFn(controller.signal);
+    const promise = invoke()
       .then((data) => {
         // Only update if this is still the current fetch (not aborted/replaced)
         const currentState = this.cache.get(hash);
-        if (currentState?.promise === promise) {
+        if (currentState?.fetchId === fetchId) {
           currentState.data = data;
           currentState.error = null;
           currentState.status = 'success';
           currentState.dataUpdatedAt = timeUtils.now();
-          currentState.isInvalidated = false;
+          // Extending an invalidated page window does not refresh earlier pages.
+          if (kind !== 'page') currentState.isInvalidated = false;
           if (staleTime !== undefined) currentState.staleTime = staleTime; // NR-13
-          currentState.fetchStatus = 'idle';
-          currentState.promise = undefined;
-          currentState.abortController = undefined;
-          this.notifyObservers(hash);
+          this.finishFetch(currentState);
         }
         return data;
       })
       .catch((error) => {
         // Only update if this is still the current fetch
         const currentState = this.cache.get(hash);
-        if (currentState?.promise === promise) {
+        if (currentState?.fetchId === fetchId) {
           currentState.error = error;
           currentState.status = 'error';
           currentState.errorUpdatedAt = timeUtils.now();
-          currentState.fetchStatus = 'idle';
-          currentState.promise = undefined;
-          currentState.abortController = undefined;
-          this.notifyObservers(hash);
+          this.finishFetch(currentState);
         }
         throw error;
       });
 
-    state.promise = promise as Promise<unknown>;
-    this.notifyObservers(hash);
+    const request = { promise, isCurrent, partial: kind === 'page' };
+    if (isCurrent()) {
+      state.pending = request;
+      this.notifyObservers(hash);
+    }
+    return request;
+  }
 
-    return promise;
+  private finishFetch(state: QueryState): void {
+    const hash = state.queryHash;
+    state.fetchStatus = 'idle';
+    state.pending = undefined;
+    state.abortController = undefined;
+    this.notifyObservers(hash);
+    // Keep the just-settled entry for the Suspense retry. Evicting it before
+    // React can subscribe would cause another cold read on every render.
+    this.enforceMaxEntries(hash);
+    if (!this.observers.has(hash)) this.ensureGcScheduled();
   }
 
   /**
@@ -532,55 +574,28 @@ export class QueryCache {
   getInFlightPromise<T>(queryKey: QueryKey): Promise<T> | undefined {
     const hash = hashQueryKey(queryKey);
     const state = this.cache.get(hash);
-    if (state?.promise && state.fetchStatus === 'fetching') {
-      return state.promise as Promise<T>;
-    }
-    return undefined;
+    return state?.pending?.promise as Promise<T> | undefined;
   }
 
   // ============================================================================
   // Garbage Collection
   // ============================================================================
 
-  /**
-   * Schedule GC for a query. Effective delay is the max
-   * cacheTime declared by any observer that ever subscribed,
-   * falling back to `config.defaultCacheTime`. Per-observer
-   * hints are dropped on unsubscribe so the GC window doesn't
-   * outlive the components that requested it.
-   */
-  private scheduleGC(hash: string): void {
+  /** Keep a detached entry for at least the last observer's requested lifetime. */
+  private scheduleGC(hash: string, cacheTime?: number): void {
     if (!this.config.gcEnabled) return;
-
     const state = this.cache.get(hash);
-    if (!state || state.observers.size > 0) return;
-
-    // Clear existing timer
-    if (state.gcTimeout) {
-      clearTimeout(state.gcTimeout);
+    if (!state || this.observers.has(hash)) return;
+    if (state.gcTimeout) clearTimeout(state.gcTimeout);
+    const delay = Math.max(this.config.defaultCacheTime, cacheTime ?? 0);
+    // Browsers and Node clamp infinite timeouts to a short delay.
+    if (delay === Infinity) {
+      state.retainIndefinitely = true;
+      return;
     }
-
-    // Schedule GC
     state.gcTimeout = setTimeout(() => {
-      // Double-check no observers before removing
-      if (state.observers.size === 0) {
-        this.cache.delete(hash);
-      }
-    }, this.resolveCacheTime(state));
-  }
-
-  /**
-   * Compute the effective cacheTime for a state entry — the max
-   * across all observers' hints, floored at the cache's default.
-   */
-  private resolveCacheTime(state: QueryState): number {
-    const hints = state.observerCacheTimes;
-    if (!hints || hints.size === 0) return this.config.defaultCacheTime;
-    let max = this.config.defaultCacheTime;
-    for (const value of hints.values()) {
-      if (value > max) max = value;
-    }
-    return max;
+      if (!this.observers.has(hash) && this.cache.get(hash) === state) this.cache.delete(hash);
+    }, delay);
   }
 
   /**
@@ -594,13 +609,18 @@ export class QueryCache {
   private ensureGcScheduled(): void {
     if (!this.config.gcEnabled) return;
     if (this.gcTimer !== undefined) return;
-    if (this.cache.size === 0) return;
+    if (this.config.defaultCacheTime === Infinity || this.cache.size === 0) return;
 
     this.gcTimer = setTimeout(() => {
       this.gcTimer = undefined;
       this.runGarbageCollection();
-      // Re-arm only while there is still something left to collect.
-      this.ensureGcScheduled();
+      // Observed entries get their own GC timer at unsubscribe.
+      for (const [hash, state] of this.cache) {
+        if (!this.observers.has(hash) && !state.retainIndefinitely && !state.gcTimeout && !state.pending) {
+          this.ensureGcScheduled();
+          break;
+        }
+      }
     }, this.config.gcInterval);
   }
 
@@ -610,7 +630,7 @@ export class QueryCache {
   private runGarbageCollection(): void {
     for (const [hash, state] of this.cache.entries()) {
       // Skip if has observers
-      if (state.observers.size > 0) continue;
+      if (this.observers.has(hash) || state.pending || state.gcTimeout || state.retainIndefinitely) continue;
 
       // Remove if cache time expired
       const lastUpdate = Math.max(state.dataUpdatedAt, state.errorUpdatedAt);
@@ -623,12 +643,12 @@ export class QueryCache {
   /**
    * Enforce maximum entries limit
    */
-  private enforceMaxEntries(): void {
+  private enforceMaxEntries(protectedHash?: string): void {
     if (this.cache.size <= this.config.maxEntries) return;
 
     // Find oldest entries without observers
     const entries = Array.from(this.cache.entries())
-      .filter(([_, state]) => state.observers.size === 0)
+      .filter(([hash, state]) => hash !== protectedHash && !this.observers.has(hash) && !state.pending)
       .sort((a, b) => {
         const aTime = Math.max(a[1].dataUpdatedAt, a[1].errorUpdatedAt);
         const bTime = Math.max(b[1].dataUpdatedAt, b[1].errorUpdatedAt);
@@ -673,7 +693,7 @@ export class QueryCache {
    */
   hydrate(queries: Array<{ queryKey: QueryKey; queryHash: string; state: Query['state'] }>): void {
     for (const { queryKey, queryHash, state } of queries) {
-      // Don't overwrite existing data
+      // Never overwrite a client-side result or a pending request.
       if (this.cache.has(queryHash)) continue;
 
       this.cache.set(queryHash, {
@@ -686,8 +706,8 @@ export class QueryCache {
         errorUpdatedAt: state.errorUpdatedAt,
         isInvalidated: state.isInvalidated,
         fetchStatus: 'idle',
-        observers: new Set(),
       });
+      this.notifyObservers(queryHash);
     }
     this.ensureGcScheduled(); // NR-2: lazy-start periodic GC for hydrated (SSR) entries
   }
@@ -700,10 +720,7 @@ export class QueryCache {
    * Destroy the cache
    */
   destroy(): void {
-    if (this.gcTimer !== undefined) {
-      clearTimeout(this.gcTimer);
-      this.gcTimer = undefined;
-    }
+    this.observers.clear();
     this.clear();
   }
 
@@ -719,8 +736,8 @@ export class QueryCache {
     let observerCount = 0;
     let fetchingCount = 0;
 
+    for (const listeners of this.observers.values()) observerCount += listeners.size;
     for (const state of this.cache.values()) {
-      observerCount += state.observers.size;
       if (state.fetchStatus === 'fetching') fetchingCount++;
     }
 

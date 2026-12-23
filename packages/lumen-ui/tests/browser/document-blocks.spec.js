@@ -104,17 +104,23 @@ test('diagram source keeps its own keyboard scroll area before and after activat
       await page.goto(cliSiteUrl);
       const diagram = page.locator('.lumen-diagram');
       const source = diagram.locator('pre');
+      const copy = diagram.getByRole('button', { name: 'Copy code', exact: true });
       if (javaScriptEnabled) {
-        await expect(diagram.locator('svg')).toBeVisible();
+        await expect(diagram.locator('.lumen-diagram-content > svg')).toBeVisible();
         const summary = diagram.locator('summary');
         await expect(source).toBeHidden();
+        await expect(copy).toBeHidden();
         await summary.focus();
         await page.keyboard.press('Tab');
         await expect(page.locator('.lumen-file-tree summary').first()).toBeFocused();
         await summary.focus();
         await page.keyboard.press('Enter');
         await page.keyboard.press('Tab');
+        await expect(copy).toBeFocused();
+        await page.keyboard.press('Tab');
         await expect(source).toBeFocused();
+      } else {
+        await expect(copy).toHaveCount(0);
       }
       await expect(source).toBeVisible();
       await expect(source).toHaveCSS('overflow-x', 'auto');

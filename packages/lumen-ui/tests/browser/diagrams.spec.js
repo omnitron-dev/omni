@@ -67,8 +67,16 @@ for (const consumer of ['lumen', 'prism']) {
         // the opposite edge or resizing the viewport for the next measurement.
         await port.evaluate(element => {
           element.dataset.scrolled = 'no';
-          element.addEventListener('scrollend', () => { element.dataset.scrolled = 'yes'; }, { once: true });
+          // The reset to the left edge after resizing may still have a
+          // scrollend queued. Only the rightward movement finishes this step.
+          function onRightwardScrollEnd() {
+            if (element.scrollLeft <= 0) return;
+            element.removeEventListener('scrollend', onRightwardScrollEnd);
+            element.dataset.scrolled = 'yes';
+          }
+          element.addEventListener('scrollend', onRightwardScrollEnd);
         });
+        await expect(port).toHaveJSProperty('scrollLeft', 0);
         await page.keyboard.press('ArrowRight');
         await expect(port).toHaveAttribute('data-scrolled', 'yes');
         expect(await port.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);

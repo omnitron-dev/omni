@@ -42,6 +42,8 @@ it('loads one title file on demand, promotes exact headings before slicing and c
   const api = await import(/* @vite-ignore */ url);
   const fetch = vi.fn(async () => ({ ok: true, json: async () => [
     ['/ja/31', 'Document', '同期処理'], ['/ja/0', 'Title', '見出し'], ['/ja/1', 'Ｆｉｌｅｓ'],
+    ['/ja/public', '公開（ＡＰＩ）', '概要 (API)'], ['/ja/web', 'Reference', 'Web (API)'],
+    ['/ja/direct', 'API'], ['/ja/text', '符号化 (UTF8)'], ['/ja/draft', 'Notes (draft) (2025)'],
   ] }));
   vi.stubGlobal('fetch', fetch);
   const adapter = new PagefindAdapter(url, 'ja-JP');
@@ -56,6 +58,14 @@ it('loads one title file on demand, promotes exact headings before slicing and c
   expect((await new PagefindAdapter(url, 'ja').search('files', 1))[0]?.url).toBe('/ja/1');
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(api.reads).toHaveLength(17);
+  const aliases = await adapter.search('api', 3);
+  expect(aliases.map(row => row.url)).toEqual(['/ja/direct', '/ja/public', '/ja/web']);
+  expect(aliases[1]?.title).toBe('公開（ＡＰＩ）');
+  expect((await adapter.search('ＵＴＦ８', 1))[0]?.url).toBe('/ja/text');
+  expect(api.reads).toHaveLength(17);
+  expect((await adapter.search('draft', 1))[0]?.url).toBe('/ja/0');
+  expect((await adapter.search('2025', 1))[0]?.url).toBe('/ja/0');
+  expect(fetch).toHaveBeenCalledTimes(1);
   expect(await new PagefindAdapter(url, 'fr').search('files')).toEqual([]);
 });
 

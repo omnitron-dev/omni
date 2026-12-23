@@ -160,3 +160,34 @@ Both optimizations are opt-in. External styles share fingerprinted CSS between p
 Open Graph uses `website` on the root page, the document locale's root page, and pages with `layout: home`. Other pages use `article`. Set `ogType: website` or `ogType: article` in frontmatter to choose a type. The first explicit `og:type` meta element in the head or layout takes precedence.
 
 React 19 layout links, metadata and resource hints are rendered in the document head. Search generates a language facet and a compact title and first-level heading index for each projected locale. Rebuild and deploy the UI and index together. Link lookups use a lazy route and source index. Call `addDocument` with the updated document to invalidate those indexes after changing a path, slug or route.
+
+## Document indexes in Markdown
+
+A layout can render a list of links from the visible corpus. Supply `documentIndex` to include
+the same destinations in Markdown mirrors and `llms-full.txt`. The callback runs after audience
+projection and receives the current document and the visible documents. Return an ordered list of
+distinct document IDs, or `undefined` to leave the document unchanged.
+
+```ts
+import { defineLumenConfig } from '@omnitron-dev/lumen';
+import { orderArticles } from '@omnitron-dev/lumen-ui/blocks';
+
+export default defineLumenConfig({
+  title: 'Journal',
+  documentIndex({ document, documents }) {
+    if (document.frontmatter?.['kind'] !== 'index') return undefined;
+    const entries = documents.filter(doc =>
+      doc.locale === document.locale && doc.frontmatter?.['kind'] === 'article' &&
+      doc.frontmatter?.['status'] === 'published');
+    return orderArticles(entries.map(doc => ({
+      id: doc.id,
+      href: doc.routePath!,
+      publishedAt: String(doc.frontmatter?.['publishedAt']),
+    }))).map(item => item.id);
+  },
+});
+```
+
+Lumen uses each target's title and public route, including the site base and trailing slash policy.
+Missing, inaccessible, duplicate and self-referential destinations fail the build. No links are
+inserted into the HTML body or the dependency graph. Render the HTML list in `theme.layout`.

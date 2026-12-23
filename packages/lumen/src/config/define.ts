@@ -45,6 +45,7 @@ export function defineLumenConfig(input: LumenUserConfig): LumenConfig {
     publicDir: userConfig.publicDir,
     pagesDir: userConfig.pagesDir,
     clientEntry: userConfig.clientEntry,
+    documentIndex: userConfig.documentIndex,
     islands: userConfig.islands,
     examples: userConfig.examples,
     stylesheets: userConfig.stylesheets ?? [],

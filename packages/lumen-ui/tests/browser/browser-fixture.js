@@ -113,6 +113,7 @@ export async function importConsumer(specifier, workspaceManifest = new URL('../
 
 export const createBrowserTest = (entry, {
   source = false,
+  clientEntry = true,
   plugins = [],
   contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
 } = {}) => base.extend({
@@ -127,7 +128,7 @@ export const createBrowserTest = (entry, {
       if (consumer) {
         // Moving just the fixture into the consumer makes ordinary bare imports
         // use its node_modules. No aliases or workspace dependency links are added.
-        for (const file of [entry, entry.replace(/\.html$/, '.tsx')])
+        for (const file of clientEntry ? [entry, entry.replace(/\.html$/, '.tsx')] : [entry])
           await cp(path.join(import.meta.dirname, file), path.join(root, file));
       }
       const config = {

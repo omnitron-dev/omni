@@ -146,3 +146,34 @@ When candidates exceed the limit, an unquoted phrase gets one extra metadata loo
 For unquoted queries containing Chinese, Japanese or Korean text, Lumen uses consecutive matching word positions to select candidates before fetching any fragments. The initial selection reserves up to two places for leading Pagefind results. When enough documents have runs as long as the query to fill the window, one additional phrase lookup in the same language prioritizes matching IDs from the original results. This step reads no fragments. Only a continuous match in the actual text moves a result ahead of partial matches. Each group retains Pagefind order. For mixed scripts, long Latin or Cyrillic words need prefix evidence in the title or body when the full phrase is absent. The adapter cannot recover a document missing from the original Pagefind response.
 
 If a single quoted CJK phrase gets no hits, the adapter requests candidates without quotes in the same language. It keeps only continuous matches in the first `maxResults` fragments, ignoring Pagefind's zero-width word separators. Real spaces and punctuation must match. Candidates beyond that window remain unexamined.
+
+## Article feeds
+
+`ArticleFeed`, `ArticleCover` and `orderArticles` are available from `@omnitron-dev/lumen-ui/blocks`.
+Select published documents for the current audience and locale in the host layout. Use the same selection
+in the Lumen `documentIndex` option for Markdown exports.
+
+```tsx
+import { ArticleFeed } from '@omnitron-dev/lumen-ui/blocks';
+
+<ArticleFeed locale="en" featured="latest" items={[
+  {
+    id: 'field-notes', href: '/journal/field-notes/', title: 'Field notes',
+    publishedAt: '2026-02-18', authors: ['Ira Lee'], tags: ['Fieldwork'],
+    description: 'The first results from the river survey.',
+    cover: { src: '/river.jpg', alt: 'Sampling sites on the east bank', width: 1600, height: 900 },
+  },
+]} />
+```
+
+Dates accept `YYYY-MM-DD` or an ISO timestamp with an explicit `Z` or `±HH:MM` and up to three
+fractional second digits. The feed formats dates in UTC. `orderArticles` returns a new array ordered
+by descending instant and then by ascending href in UTF-16 code unit order. Invalid dates, duplicate
+links and duplicate heading IDs fail at render time. Use relative or HTTP(S) links and image sources.
+
+Each title is the card's only link. An optional `id` anchors its `h2`. Image dimensions reserve
+space while files load. Supply the actual dimensions and `alt=""` for decoration. The latest cover
+loads eagerly when featured. Other images load lazily unless `cover.loading` overrides the choice.
+The page language supplies defaults for `labels.feed`, `labels.featured`, `labels.authors` and
+`labels.tags` in English, German, Spanish, French, Japanese, Russian, Ukrainian and Chinese.
+The feed works in static HTML without hydration.

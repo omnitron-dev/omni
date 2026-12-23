@@ -1,32 +1,24 @@
-import { toCleanMarkdown } from '@omnitron-dev/lumen-ast';
 import type { CorpusGraph } from '../corpus/graph.js';
-import { projectCorpus, type CorpusProjectionOptions } from '../corpus/projection.js';
+import type { CorpusProjectionOptions } from '../corpus/projection.js';
 import type { LumenConfig } from '../config/schema.js';
+import { renderCorpusMarkdown, type CorpusMarkdown } from './corpus-markdown.js';
 
 export function generateLlmsFullTxt(
   corpus: CorpusGraph,
-  _config: LumenConfig,
+  config: LumenConfig,
   options?: CorpusProjectionOptions
 ): string {
-  const projectedCorpus = projectCorpus(corpus, options);
-  const topoOrder = projectedCorpus.getTopologicalOrder();
+  return llmsFullFromMarkdown(renderCorpusMarkdown(corpus, config, options));
+}
+
+export function llmsFullFromMarkdown({ corpus, sections }: CorpusMarkdown): string {
   const documentSections: string[] = [];
-
-  for (const docId of topoOrder) {
-    const doc = projectedCorpus.getDocument(docId);
+  for (const id of corpus.getTopologicalOrder()) {
+    const doc = corpus.getDocument(id);
     if (!doc) continue;
-
-    if (doc.ast) {
-      const clean = toCleanMarkdown(doc.ast, { includeFrontmatter: true });
-      if (clean.trim()) {
-        documentSections.push(clean.trim());
-      }
-    } else {
-      const title = doc.title || docId;
-      documentSections.push(`# ${title}`.trim());
-    }
+    const section = (sections.get(id) ?? `# ${doc.title || id}`).trim();
+    if (section) documentSections.push(section);
   }
-
   const body = documentSections.join('\n\n---\n\n');
   return `# Complete Knowledge Graph Corpus\n\n${body}`.trim();
 }

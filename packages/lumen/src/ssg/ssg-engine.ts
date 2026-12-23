@@ -14,9 +14,10 @@ import { FILE_TREE_CSS } from './file-tree-styles.js';
 import { escapeHtml } from './assemble-html.js';
 import { renderDocumentHtml, type RenderDocumentHtmlOptions } from './render-html.js';
 import { generateLlmsTxt } from '../ai/llms-txt.js';
-import { generateLlmsFullTxt } from '../ai/llms-full.js';
-import { generateRouteMirrors } from '../ai/route-mirrors.js';
-import { canonicalRoutePath, corpusDocumentRoute, markdownMirrorPath } from '../corpus/routes.js';
+import { renderCorpusMarkdown } from '../ai/corpus-markdown.js';
+import { llmsFullFromMarkdown } from '../ai/llms-full.js';
+import { mirrorsFromMarkdown } from '../ai/route-mirrors.js';
+import { canonicalRoutePath, corpusDocumentRoute, markdownMirrorPath, normalizeBaseUrl } from '../corpus/routes.js';
 import { buildSearchIndex } from '../search/index-builder.js';
 import { generateAssetManifest } from '../manifest/generator.js';
 import { computeContentHash, computeSriHash } from '../manifest/hashing.js';
@@ -50,20 +51,6 @@ export interface SsgBuildResult {
   assets: Map<string, string | Uint8Array>;
   outDir?: string;
   writtenFiles?: string[];
-}
-
-function normalizeBaseUrl(baseUrl?: string): string {
-  if (!baseUrl || !baseUrl.trim()) {
-    return '/';
-  }
-  let normalized = baseUrl.trim();
-  if (!normalized.startsWith('/')) {
-    normalized = `/${normalized}`;
-  }
-  if (!normalized.endsWith('/')) {
-    normalized = `${normalized}/`;
-  }
-  return normalized;
 }
 
 function htmlOutputPath(route: string, trailingSlash?: boolean): string {
@@ -295,8 +282,9 @@ export async function buildStaticSite(
 
   // 3. Generate AI Agent endpoints strictly from projected public corpus
   const llmsTxt = generateLlmsTxt(projectedCorpus, config, audience);
-  const llmsFullTxt = generateLlmsFullTxt(projectedCorpus, config, audience);
-  const mirrors = generateRouteMirrors(projectedCorpus, config, audience);
+  const markdown = renderCorpusMarkdown(projectedCorpus, config, audience);
+  const llmsFullTxt = llmsFullFromMarkdown(markdown);
+  const mirrors = mirrorsFromMarkdown(markdown);
 
   currentAssets['llms.txt'] = 'llms.txt';
   currentAssets['llms-full.txt'] = 'llms-full.txt';

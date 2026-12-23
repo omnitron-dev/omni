@@ -1,6 +1,20 @@
 import { posix } from 'node:path';
 import type { CorpusDocument } from './types.js';
 
+export function normalizeBaseUrl(baseUrl?: string): string {
+  if (!baseUrl || !baseUrl.trim()) {
+    return '/';
+  }
+  let normalized = baseUrl.trim();
+  if (!normalized.startsWith('/')) {
+    normalized = `/${normalized}`;
+  }
+  if (!normalized.endsWith('/')) {
+    normalized = `${normalized}/`;
+  }
+  return normalized;
+}
+
 /** Match CLI-loaded pages when the document was added to a graph directly. */
 export function corpusDocumentRoute(doc: CorpusDocument): string {
   if (doc.routePath === undefined) return documentRoute(doc.path, doc.frontmatter ?? doc.ast?.frontmatter ?? {});

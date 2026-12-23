@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import React from 'react';
 import { defineLumenConfig } from '../config/define.js';
 import { loadCorpusFromDirectory, runLumenCli } from '../cli/index.js';
+import { generateLlmsFullTxt } from '../ai/llms-full.js';
+import { generateRouteMirrors } from '../ai/route-mirrors.js';
 import { buildStaticSite } from './ssg-engine.js';
 import { linksGate } from '../gates/builtins/links.js';
 
@@ -43,6 +45,46 @@ describe('ordinary site build', () => {
     expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toContain('<link rel="canonical" href="https://docs.example.test/product/"');
     expect(readFileSync(join(outDir, 'landing.html'), 'utf8')).toContain('<link rel="canonical" href="https://docs.example.test/product/landing.html"');
     expect(result.manifest['routes/landing.html.html']).toMatchObject({ path: 'landing.html' });
+  });
+
+  it('uses an audience-projected document index once for both Markdown outputs without duplicating layout links', async () => {
+    const root = fixture();
+    const seen: string[] = [];
+    const config = defineLumenConfig({
+      title: 'Library', pagesDir: 'pages', baseUrl: '/books', trailingSlash: true,
+      documentIndex: ({ document, documents }) => {
+        expect(documents.some(doc => doc.title === 'Secret')).toBe(false);
+        seen.push(document.id);
+        if (document.title !== 'Home') return;
+        return ['Next', 'Start'].map(title => documents.find(doc => doc.title === title)!.id);
+      },
+    });
+    const { graph } = await loadCorpusFromDirectory(root, config);
+    const original = JSON.stringify(graph.getAllDocuments());
+    const result = await buildStaticSite(graph, config, { rootDir: root });
+    expect(seen).toHaveLength(3);
+    expect(new Set(seen).size).toBe(3);
+    const index = result.mirrors.get('/index.md')!;
+    expect(index).toBe(result.mirrors.get('/'));
+    expect(index).toContain('[Next](/books/docs/guide/)');
+    expect(index.lastIndexOf('[Start](/books/manual/start/)')).toBeGreaterThan(index.indexOf('[Next]'));
+    expect(result.llmsFullTxt).toContain(index.trim());
+    expect(result.llmsFullTxt).not.toContain('Secret');
+    expect(result.pages.get('/')).not.toContain('/books/docs/guide/');
+    expect(JSON.stringify(graph.getAllDocuments())).toBe(original);
+  });
+
+  it('rejects missing, restricted, repeated or self-referencing index entries', async () => {
+    const root = fixture();
+    const config = defineLumenConfig({ title: 'Library', pagesDir: 'pages' });
+    const { graph } = await loadCorpusFromDirectory(root, config);
+    const id = (title: string) => graph.getAllDocuments().find(doc => doc.title === title)!.id;
+    for (const ids of [['missing'], [id('Secret')], [id('Next'), id('Next')], [id('Home')]]) {
+      const options = { ...config, documentIndex: ({ document }: { document: { title: string } }) =>
+        document.title === 'Home' ? ids : undefined };
+      expect(() => generateRouteMirrors(graph, options)).toThrow(/distinct, visible/);
+      expect(() => generateLlmsFullTxt(graph, options)).toThrow(/distinct, visible/);
+    }
   });
 
   it('distinguishes source links from the public Markdown mirrors of custom and root routes', async () => {

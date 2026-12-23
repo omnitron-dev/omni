@@ -13,6 +13,11 @@ export interface LumenPageLayoutProps {
   config: LumenConfig;
 }
 
+/** Ordered IDs of visible documents to append to a Markdown export. */
+export type LumenDocumentIndex = (
+  context: Pick<LumenPageLayoutProps, 'document' | 'documents'>
+) => readonly string[] | undefined;
+
 export const LumenSidebarDocItemSchema = z.object({
   type: z.literal('doc'),
   id: z.string(),
@@ -96,6 +101,7 @@ export const LumenUserConfigSchema = z.object({
   publicDir: z.string().optional(),
   pagesDir: z.string().optional(),
   clientEntry: z.string().optional(),
+  documentIndex: z.custom<LumenDocumentIndex>(value => typeof value === 'function', 'Expected a document index function').optional(),
   islands: z.record(z.string().min(1).max(256), islandComponent).optional(),
   examples: z.record(z.string().min(1), exampleGroup).optional(),
   stylesheets: z.array(z.string()).optional(),
@@ -134,6 +140,7 @@ export interface LumenConfig {
   /** Additional pages directory. When configured, it must exist. */
   pagesDir?: string;
   clientEntry?: string;
+  documentIndex?: LumenDocumentIndex;
   /** Explicit server components; share the same registry with the client LumenShell. */
   islands?: IslandRegistry;
   examples?: Record<string, z.output<typeof exampleGroup>>;

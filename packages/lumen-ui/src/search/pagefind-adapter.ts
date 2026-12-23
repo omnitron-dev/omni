@@ -187,11 +187,13 @@ function loadTitles(pagefind: PagefindModule, path: string, language: string): P
     const rows: unknown = await response.json();
     if (!Array.isArray(rows)) throw new Error('Invalid local title index');
     const index: TitleIndex = new Map();
+    const pendingAliases: [string, PagefindSearchResult][] = [];
     for (const row of rows) {
       if (!Array.isArray(row) || row.length < 2 || !row.every(v => typeof v === 'string') ||
           !/^\/(?![\\/])/.test(row[0])) throw new Error('Invalid local title entry');
       const [route, ...labels] = row as string[];
       const seen = new Set<string>();
+      const aliases = new Map<string, string>();
       for (const label of labels) {
         const key = normalizedTitle(label, language);
         if (!key || seen.has(key)) continue;
@@ -199,7 +201,21 @@ function loadTitles(pagefind: PagefindModule, path: string, language: string): P
         const matches = index.get(key) ?? [];
         matches.push({ id: 'title:' + route, url: route, title: label, excerpt: '' });
         index.set(key, matches);
+        // Use the original casing before folding. NFKC also handles full-width parentheses.
+        for (const match of label.normalize('NFKC').matchAll(/\(\s*(\p{Lu}[\p{Lu}\p{Nd}]{1,15})\s*\)/gu)) {
+          const alias = normalizedTitle(match[1]!, language);
+          if (!aliases.has(alias)) aliases.set(alias, label);
+        }
       }
+      for (const [key, label] of aliases) {
+        if (!seen.has(key)) pendingAliases.push([key, { id: 'title:' + route, url: route, title: label, excerpt: '' }]);
+      }
+    }
+    // Literal title or H1 matches always precede aliases, even when their route appears later.
+    for (const [key, aliasResult] of pendingAliases) {
+      const matches = index.get(key) ?? [];
+      matches.push(aliasResult);
+      index.set(key, matches);
     }
     return index;
   })();

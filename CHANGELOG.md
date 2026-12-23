@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.32] - 2026-12-23
+
 ### Added
 
 - Lumen UI provides `ArticleFeed`, `ArticleCover` and `orderArticles`. Static cards show the newest articles first, preserve heading anchors, reserve image space and format publication dates in UTC. Eight languages include localized labels.

@@ -35,6 +35,42 @@ closes the reader session before building approved dependencies. After
 editing manifests, run it first with `--lockfile-only`, inspect the lockfile
 diff, then repeat without that option to install.
 
+### Verify the original Xec archives
+
+Use the repository's Xec commands to prepare an offline review for one
+pnpm importer. Supply an independently reviewed SHA-256 of the lockfile
+and an existing private output directory owned by the operator. Preparation
+uses the managed reader for `https://registry.omnitron.dev/` only when
+archives are missing.
+
+```sh
+pnpm exec xec prepare-xec-archives --managed-registry \
+  --lockfile "$LOCK" --lock-sha256 "$LOCK_SHA256" --importer . --output "$ARCHIVES"
+```
+
+Retain the returned `receiptSha256` separately from the directory. Each
+receipt binds the registry, importer, lockfile digest and sorted archive
+list with exact names, versions and SHA-512 integrity values. To cover a
+second lockfile, pass the earlier digest with `--reuse-sha256`. Repeat this
+option for each trusted receipt that supplies existing archives.
+An interrupted or unverified directory cannot authorize reuse.
+
+```sh
+pnpm exec xec verify-xec-archives --lockfile "$LOCK" --importer . \
+  --receipt "$ARCHIVES/$RECEIPT_SHA256.json" --receipt-sha256 "$RECEIPT_SHA256" \
+  --archives "$ARCHIVES"
+```
+
+Verification works offline. It follows direct and transitive `@xec-sh`
+dependencies through workspace links and exact peer snapshots, then
+requires the original compressed bytes for their complete dependency graphs,
+including optional platform packages. Each file is named with its lowercase
+hexadecimal SHA-512 and the extension `.tgz`. The verifier checks the
+embedded package name, version and dependency coverage without installing
+packages or running their scripts. An extracted pnpm store cannot replace
+an archive. An independently retained receipt establishes what was checked
+at collection time. It cannot establish current registry availability.
+
 `pnpm check:scans` runs the reviewed source gates and both worklists. The
 destructive-site report separates detected file/function keys that match a
 recorded review, new keys awaiting review and historical keys absent from

@@ -321,6 +321,7 @@
     "jsdom": "^31.2.0",
     "micromark-extension-math": "^3.1.0",
     "react-apexcharts": "^2.2.1",
+    "react-router": "7.18.7",
     "react-router-dom": "7.18.7",
     "sonner": "^2.0.8",
     "tsup": "^9.0.0",

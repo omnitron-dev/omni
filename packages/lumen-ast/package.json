@@ -65,7 +65,7 @@
   "dependencies": {
     "@omnitron-dev/common": "workspace:*",
     "katex": "^0.19.1",
-    "mdast-util-directive": "^3.2.0",
+    "mdast-util-directive": "^3.2.1",
     "mdast-util-from-markdown": "^2.1.0",
     "mdast-util-gfm": "^3.1.0",
     "mdast-util-math": "^3.0.0",
@@ -82,7 +82,7 @@
     "hast-util-sanitize": "^5.0.2",
     "hast-util-to-html": "^9.0.6",
     "@types/hast": "^3.0.5",
-    "mdast-util-to-hast": "^13.2.1",
+    "mdast-util-to-hast": "^13.2.2",
     "quickjs-emscripten-core": "0.32.0",
     "@jitl/quickjs-singlefile-browser-release-sync": "0.32.0",
     "@myriaddreamin/typst-ts-web-compiler": "0.7.0",
@@ -94,7 +94,7 @@
     "micromark-extension-math": "^3.1.0",
     "tsup": "^9.0.0",
     "@types/katex": "^0.16.7",
-    "@types/node": "26.6.6",
+    "@types/node": "^26.6.12",
     "@typescript/native": "npm:typescript@^7.0.2",
     "vitest": "^5.0.5",
     "pdfjs-dist": "6.5.438"

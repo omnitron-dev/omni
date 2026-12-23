@@ -7,7 +7,8 @@ import { gzipSync } from 'node:zlib';
 import { Header } from 'tar';
 import { afterAll, describe, expect, it } from 'vitest';
 import { recoveryHistory } from '../../data/operations/recovery-observations.js';
-import { reviewPostWriteRecovery } from '../../src/recovery-review.js';
+import { reviewHistoricalMigrationScope, reviewPostWriteRecovery } from '../../src/recovery-review.js';
+import { releaseTreeDigest } from '../../src/release/runtime-provenance.js';
 import { recoveryInventory } from '../../src/project/recovery-inventory.js';
 import { verifyPostWriteRecoveryMigrations } from '../../src/project/remote-release-deployment.js';
 import type { ReleaseManifest, ReleasePackageSource } from '../../src/release/manifest.js';
@@ -28,7 +29,7 @@ const omni = { commit: '1'.repeat(40), repo: 'sdk', registry: { packages: [sdk] 
 const lock = JSON.stringify({ lockfileVersion: '9.0', importers: { '.': {} },
   packages: { [sdk.name + '@' + sdk.version]: { resolution: { integrity: sdk.integrity } } } });
 const base = { builtBy: 'fixture', builtAt: new Date(0).toISOString(), gates: [{ name: 'test', status: 'passed' as const }],
-  builtWith: { omnitron: sdk.version, packages: [], target }, omni };
+  builtWith: { omnitron: '0.4.30 from omni@8632fdf3b8fd014e27e063ab5a2f1a30125ce3f7', packages: [], target }, omni };
 const hash = (raw: string | Buffer) => createHash('sha256').update(raw).digest('hex');
 const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=Fixture',
   '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', ...args],
@@ -44,11 +45,17 @@ function commit(message: string) {
 }
 
 const names = ['engine', 'service', 'mail', 'site', 'unused'];
-const closure = JSON.stringify({ protocol: 1, runtime: target });
+const payload = path.join(temp, 'payload');
+put(path.join(payload, 'dist/register.js'), 'compiled');
+const closure = JSON.stringify({ protocol: 1, runtime: target, nodeOptions: '',
+  payloadSha256: await releaseTreeDigest(payload, true, false) });
 function archive(app: string, id: string) {
   const blocks: Buffer[] = [];
-  const members = [['.omnitron-closure.json', closure], ['dist/build.txt', id + '/' + app]];
-  if (app === 'service') members.push(['dist/register.js', 'compiled']);
+  const dir = Buffer.alloc(512);
+  new Header({ path: 'dist/', size: 0, mode: 0o755, type: 'Directory' }).encode(dir);
+  blocks.push(dir);
+  const members = [['.omnitron-closure.json', closure],
+    app === 'service' ? ['dist/register.js', 'compiled'] : ['dist/build.txt', id + '/' + app]];
   for (const [file, text] of members) {
     const header = Buffer.alloc(512), bytes = Buffer.from(text!);
     new Header({ path: file!, size: bytes.length, mode: 0o644, type: 'File' }).encode(header);
@@ -180,7 +187,29 @@ describe('post-write source proof for nested consumers', () => {
         recovery: { observed: 3, recorded: 2, changed: 0, unrecorded: 1, absent: 0 },
       },
     });
+    const historical = await reviewHistoricalMigrationScope(request);
+    expect(historical).toMatchObject({ kind: 'historical-migration-scope', deploymentAuthorized: false,
+      roles: { incumbent: { recorded: 1, programs: 1, outside: 0, unresolved: null },
+        candidate: { recorded: 2, programs: 1, outside: 0 },
+        recovery: { recorded: 2, programs: 1, outside: 1, unresolved: 'migration-graph-unavailable' } } });
+    expect(historical.roles.recovery.outsideSha256).toBe(hash(JSON.stringify({
+      'checks/migrations/example.test.ts': hash('export const example = 1'),
+    })));
+    expect(JSON.stringify(historical)).not.toContain('example.test');
+    await expect(reviewPostWriteRecovery(request)).rejects.toMatchObject({ reason: 'producer-history' });
     git('switch', 'return');
+  }, 30_000);
+
+  it('rejects a dirty packer and a compiled entry differing from a reissued program digest', async () => {
+    const review = (producer: ReleaseManifest, id: string) => {
+      const changed = issue(id, producer);
+      return reviewHistoricalMigrationScope({ registeredRoot, apps, incumbent: changed.input, candidate: next.input, recovery: back.input });
+    };
+    await expect(review({ ...first, builtWith: { ...first.builtWith, omnitron: first.builtWith.omnitron + '+dirty' } }, 'dirty'))
+      .rejects.toMatchObject({ role: 'incumbent', reason: 'builder-identity' });
+    const artifacts = first.artifacts.map(a => a.app === 'service' ? { ...a, packageSource: { ...a.packageSource,
+      migrationPrograms: a.packageSource.migrationPrograms!.map(p => ({ ...p, releaseSha256: hash('different') })) } } : a);
+    await expect(review({ ...first, artifacts }, 'different')).rejects.toMatchObject({ role: 'incumbent', reason: 'program-bytes' });
   }, 30_000);
 
   it('rejects aligned histories with different native selections or unrelated consumer edits', async () => {
@@ -189,6 +218,15 @@ describe('post-write source proof for nested consumers', () => {
     put(path.join(repo, 'unrelated.txt'), 'must not change');
     await expect(verify(issue('other', second))).rejects.toThrow('consumer source: unrelated.txt');
   }, 60_000);
+
+  it('keeps test-like files under the original application boundary in the issued inventory', async () => {
+    git('switch', '-qc', 'unreported-app', second.project.commit);
+    put(path.join(repo, 'suite/apps/service/tests/migrations/example.test.ts'), 'export default 1');
+    const other = issue('unreported-app-source', { ...third, project: { ...third.project, commit: commit('application migration') } });
+    await expect(reviewHistoricalMigrationScope({ registeredRoot, apps, incumbent: before.input, candidate: next.input,
+      recovery: other.input })).rejects.toMatchObject({ role: 'recovery', reason: 'producer-history' });
+    git('switch', 'return');
+  }, 30_000);
 
   it('rejects a changed producer handler even when the consumer later restores the file', async () => {
     git('switch', '-qc', 'changed-handler', second.project.commit);

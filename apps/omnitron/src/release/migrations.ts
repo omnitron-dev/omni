@@ -128,14 +128,15 @@ export async function releaseMigrationSources(workspace: string, commit: string,
 /** A pinned producer can precede the consumer checkout. Read its immutable tree
  * without switching revisions or substituting files from the current checkout. */
 export async function committedMigrationSources(repositoryRoot: string, workspace: string, commit: string,
-  packageDirectories: readonly string[], programs: readonly Program[] = []): Promise<Inventory> {
+  packageDirectories: readonly string[], programs: readonly Program[] = [],
+  scope: 'release' | 'whole-workspace' = 'whole-workspace'): Promise<Inventory> {
   if (typeof commit !== 'string' || !SHA.test(commit)) throw Error('Expected the full release source commit');
   const root = await repositoryAt(repositoryRoot);
   if (root !== fs.realpathSync(repositoryRoot) ||
       utf8.decode(await localGit(root, ['rev-parse', '--verify', commit + '^{commit}'])) !== commit + '\n')
     throw Error('Expected a repository root and an exact producer commit');
   if (new Set(packageDirectories).size !== packageDirectories.length) throw Error('Ambiguous application package ownership');
-  return migrationSources(root, workspace === '.' ? '' : workspace, commit, packageDirectories, programs, 'whole-workspace', 'objects');
+  return migrationSources(root, workspace === '.' ? '' : workspace, commit, packageDirectories, programs, scope, 'objects');
 }
 
 async function migrationSources(root: string, prefix: string, commit: string, packageDirectories: readonly string[],

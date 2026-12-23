@@ -1,7 +1,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { parseStrict, recoveryHistory } from '../../data/operations/recovery-observations.js';
+import { digest, encoded, parseStrict, recoveryHistory } from '../../data/operations/recovery-observations.js';
 import { readFrameworkLayout } from '../release/layout.js';
 import type { ReleaseManifest } from '../release/manifest.js';
 import { committedMigrationSources, releaseMigrationSources } from '../release/migrations.js';
@@ -65,7 +65,8 @@ async function scope(repository: string, manifest: ReleaseManifest, imported: bo
   return { dir, prefix };
 }
 
-async function verifyPackages(repository: string, manifest: ReleaseManifest, historical: boolean, imported: boolean) {
+async function verifyPackages(repository: string, manifest: ReleaseManifest, historical: boolean, imported: boolean,
+  scopeAtIssue: 'whole-workspace' | 'release' = 'whole-workspace') {
   if (!manifest.migrations || manifest.artifactFailures?.length)
     throw Error('Incomplete release inventory: ' + manifest.id);
   const { prefix } = await scope(repository, manifest, imported, historical);
@@ -79,7 +80,7 @@ async function verifyPackages(repository: string, manifest: ReleaseManifest, his
   const programs = packages.flatMap(({ source, directory }) =>
     (source.migrationPrograms ?? []).map(program => ({ ...program, directory })));
   const actual = historical
-    ? await checkRecoveryProof('producer-files', () => committedMigrationSources(repository, prefix, manifest.project.commit, directories, programs))
+    ? await checkRecoveryProof('producer-files', () => committedMigrationSources(repository, prefix, manifest.project.commit, directories, programs, scopeAtIssue))
     : await releaseMigrationSources(path.join(repository, prefix), manifest.project.commit, directories, programs, 'whole-workspace');
   const recorded = manifest.migrations;
   if (!isDeepStrictEqual(actual.migrations, recorded)) {
@@ -105,6 +106,14 @@ async function verifyPackages(repository: string, manifest: ReleaseManifest, his
   if (Object.keys(actual.migrations).some(file => !owned.has(file)))
     throw new RecoveryProofFailure(historical ? 'producer-ownership' : 'consumer-inventory',
       Error('Migration history contains files outside the accounted application packages'));
+  if (historical && scopeAtIssue === 'release') {
+    const all = await committedMigrationSources(repository, prefix, manifest.project.commit, directories, programs);
+    const extras = Object.fromEntries(Object.entries(all.migrations).filter(([key]) => !Object.hasOwn(recorded, key)));
+    if (!isDeepStrictEqual(all.packages, actual.packages) || !isDeepStrictEqual(all.migrations, { ...recorded, ...extras }))
+      throw new RecoveryProofFailure('producer-files', Error('Inconsistent historical migration inventories'));
+    return { recorded: Object.keys(recorded).length, outside: Object.keys(extras).length, outsideSha256: digest(encoded(extras)) };
+  }
+  return undefined;
 }
 
 /** Neither an embedded manifest nor a local URL can supply a history. Require
@@ -153,7 +162,7 @@ async function verifiedPin(repository: string, consumer: ReleaseManifest, produc
   return { file, value, nativeRevision };
 }
 
-export async function recoveryInventory(source: Source, apps: string[], registeredRoot?: string) {
+async function readContext(source: Source, apps: string[], registeredRoot?: string) {
   const { manifest } = source;
   if (!apps.length || new Set(apps).size !== apps.length ||
       !isDeepStrictEqual(manifest.artifacts.map(a => a.app).sort(), [...apps].sort()))
@@ -185,10 +194,32 @@ export async function recoveryInventory(source: Source, apps: string[], register
   }
   await checkRecoveryProof('release-target', () => assertReleaseTarget(producer.builtWith.target, manifest.builtWith.target));
   await checkRecoveryProof('producer-lineage', () => confirmLineage(registeredRoot, root, manifest, producer));
-  await checkRecoveryProof('producer-inventory', () => verifyPackages(root, producer, true, true));
-  const pin = await checkRecoveryProof('producer-selection', () => verifiedPin(root, manifest, producer));
   return { source, shape: { ...shape, target: manifest.builtWith.target }, migrations,
-    imported: { source: { manifest: producer, root }, pin } };
+    imported: { source: { manifest: producer, root } } };
+}
+
+/** This path is shared by deployment and QA. A historical comparison must
+ * never substitute a smaller history for the whole-workspace check. */
+export async function recoveryInventory(source: Source, apps: string[], registeredRoot?: string) {
+  const context = await readContext(source, apps, registeredRoot);
+  const { imported, ...rest } = context;
+  if (!imported) return { ...rest, imported: undefined };
+  const { root, manifest } = imported.source;
+  await checkRecoveryProof('producer-inventory', () => verifyPackages(root, manifest, true, true));
+  const pin = await checkRecoveryProof('producer-selection', () => verifiedPin(root, source.manifest, manifest));
+  return { ...rest, imported: { ...imported, pin } };
+}
+
+/** Diagnostics only. Never return an inventory usable for deployment here. */
+export async function historicalProducerScope(source: Source, apps: string[], registeredRoot: string) {
+  const context = await readContext(source, apps, registeredRoot);
+  if (!context.imported) throw new RecoveryProofFailure('import-evidence', Error('Expected an imported release'));
+  const { root, manifest } = context.imported.source;
+  const comparison = await checkRecoveryProof('producer-inventory', () => verifyPackages(root, manifest, true, true, 'release'));
+  if (!comparison) throw Error('Missing producer comparison');
+  await checkRecoveryProof('producer-selection', () => verifiedPin(root, source.manifest, manifest));
+  return { ...comparison, producer: manifest.id, commit: manifest.project.commit,
+    manifestSha256: source.manifest.imports![0]!.sha256, builder: manifest.builtWith.omnitron };
 }
 
 type Inventory = Awaited<ReturnType<typeof recoveryInventory>>;

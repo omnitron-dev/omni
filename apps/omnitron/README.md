@@ -828,6 +828,71 @@ workspace, including conventionally named migration files in test directories.
 Moving those files later cannot repair an earlier manifest. Keep historical
 evidence intact and treat any unresolved discrepancy as a refusal.
 
+#### Reconstruct the scope of an earlier producer
+
+`reviewHistoricalMigrationScope(request)` takes the same three pinned
+inputs as `reviewPostWriteRecovery`. Use it to explain a discrepancy in a
+directly imported release packed by clean Omnitron 0.4.30 at
+`8632fdf3b8fd014e27e063ab5a2f1a30125ce3f7`. The packer's identity comes
+from `builtWith.omnitron`. The application SDK has its own lockfile and
+registry evidence. An unknown, abbreviated or dirty packer fails the check.
+
+The comparison rebuilds the packer's list from the exact Git objects.
+It includes migration files owned by the selected packages and those
+under the workspace's `apps/*` convention. It also computes the complete
+workspace inventory. A test filename never exempts an in-scope file.
+For each role, `recorded` and `outside` count the two disjoint sets.
+`outsideSha256` covers the canonical map of extra relative paths to file
+digests. The method verifies migration source entries and the compiled
+members of their sealed archives without executing them. Use a private
+`TMPDIR` with space for one archive and its expanded payload.
+
+An exact reconstruction can still report `migration-graph-unavailable`.
+The 0.4.30 closure binds the payload and entry bytes but does not record
+all transitive imports of a migration program. It cannot prove that an
+extra source never contributed to the executable. A null `unresolved`
+means that there were no extra files for that role. This diagnostic
+compares roles independently and always returns `deploymentAuthorized: false`.
+The ordinary whole-workspace and application source checks still apply.
+
+#### Audit a captured replay locally
+
+Use `verifyRecoveryTranscript` from the same SDK export with an independently
+retained native Xec qualification request and its evidence.
+
+```ts
+import { verifyRecoveryTranscript } from '@omnitron-dev/omnitron/recovery-review';
+
+const audit = verifyRecoveryTranscript({
+  expected, priorMigrations, verifier, challenge,
+  transcript, transcriptSha256, receiptSha256,
+});
+```
+
+- `expected` is the exact `RecoveryQualificationExpected` sent to the worker.
+  Use the committed protocol 3 policy with a protected replay record set.
+  Supply the original incumbent source inventory as `priorMigrations`.
+  Compiled database checksums are compared across observations.
+- Supply the installed verifier digest and the original run challenge from
+  the independently retained run. Pin `receiptSha256` to SHA-256 of the
+  canonical JSON of its `output.data` object (protocol 2, recursive UTF-8
+  key order and no whitespace). Do not derive trusted pins from the input
+  being audited.
+- `transcript` contains at most 6 MiB of UTF-8 JSON bytes. Its fields are
+  `protocol: 1`, `receipt` (the same data object) and `observations` (ten
+  ordered pairs of the original `request` and raw `observation`). Pin the
+  exact bytes with `transcriptSha256`. The standard receipt carries only
+  phase digests. Missing observations cannot be reconstructed from it.
+
+The verifier checks candidate write and return retry, return write and
+retry, persistence across restart and the separate interrupted migration
+trial. A successful result establishes consistency of the supplied evidence
+only. It does not run code, establish who executed a probe, qualify a new
+application handler or authorize a deployment. A changed application still
+requires a separately authorized rehearsal and a supported admission policy.
+
+#### Eligibility for the native QA Pipeline
+
 The incumbent history must be preserved, with at least one new migration
 and identical resulting histories for the candidate and return. When
 nothing was added, use the ordinary bidirectional history check. In the

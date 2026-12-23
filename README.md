@@ -35,6 +35,20 @@ closes the reader session before building approved dependencies. After
 editing manifests, run it first with `--lockfile-only`, inspect the lockfile
 diff, then repeat without that option to install.
 
+### Check UI package versions
+
+Use `pnpm exec xec check-ui-versions --offline` to inventory the five Lumen
+and Prism packages, their direct dependencies and workspace Xec declarations.
+On a controller, `pnpm exec xec check-ui-versions --managed-registry` also
+checks each distinct package once against `registry.omnitron.dev` with the reader.
+Neither mode installs dependencies or modifies the lockfile.
+
+The JSON report includes the lockfile SHA-256, each resolved version, the latest
+stable version and the latest version allowed by both the declaration and lock
+specifier. Inspect `local-ahead`, `outside-range`, unpublished pins and packages
+without stable versions separately. Review patches and test consumers before
+upgrading. Registry errors and missing lock entries make the check incomplete.
+
 ### Verify the original Xec archives
 
 Use the repository's Xec commands to prepare an offline review for one

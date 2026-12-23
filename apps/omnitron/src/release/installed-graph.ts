@@ -74,7 +74,7 @@ export async function installedGraph(source: string | readonly string[], overlay
 }
 
 const excluded = new Set(['node_modules', '.git', '.npmrc', '.DS_Store', '.codex', '.agents', '.turbo', '.cache', 'coverage']);
-const reserved = new Set(['.omnitron-closure.json', '.omnitron-release.json', '.artifact-sha256']);
+const reserved = new Set(['.omnitron-closure.json', '.omnitron-release.json', '.omnitron-esbuild-recovery.json', '.artifact-sha256']);
 
 /** Copy only published files for workspaces. Registry packages and previously
  * verified sealed packages are already packed. Never follow a link outside a package. */
@@ -105,7 +105,7 @@ export async function materializeGraph(
       await fs.cp(from, to, { recursive: true, mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true, filter: async file => {
         const base = path.basename(file);
         if (file !== item.root && (excluded.has(base) || base === '.env' || base.startsWith('.env.'))) return false;
-        if (reserved.has(base)) throw Error('Reserved release metadata in package ' + item.metadata.name);
+        if (reserved.has(base.toLowerCase())) throw Error('Reserved release metadata in package ' + item.metadata.name);
         const stat = await fs.lstat(file);
         if (stat.isSymbolicLink()) {
           const link = await fs.readlink(file), resolved = await fs.realpath(file);

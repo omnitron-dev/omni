@@ -119,6 +119,32 @@ describe('independent release artifact provenance', () => {
     expect(artifactReleaseContext(consumer(upstream),'collector').artifact.packageSource?.migrationPrograms).toEqual(programs);
     expect(artifactReleaseContext(consumer(),'collector').artifact.packageSource?.migrationPrograms).toBeUndefined();
   });
+  it('keeps esbuild evidence pinned across a real artifact import and rejects omissions and substitutions', async () => {
+    const upstream = producer(), artifact = upstream.artifacts[0]!, pin = hash('proof');
+    const migration = { mode: 'config', source: 'src/registry.ts', sourceBlob: '1'.repeat(40),
+      sourceSha256: hash('source'), release: 'dist/registry.js', releaseSha256: hash('output') };
+    Object.assign(artifact, { esbuildRecoverySha256: pin });
+    Object.assign(artifact.packageSource!, { migrationPrograms: [migration] });
+    const f = await store(upstream);
+    const imported = await importReleaseArtifacts([{ name: 'collector', releaseFrom: f.ref }], f.destination, f.root);
+    const release = { ...consumer(upstream), ...imported };
+    expect(artifactReleaseContext(release, 'collector').artifact.esbuildRecoverySha256).toBe(pin);
+    for (const substitute of [hash('other'), undefined]) {
+      Object.assign(release.artifacts[0]!, { esbuildRecoverySha256: substitute });
+      expect(() => validateReleaseOrigins(release)).toThrow(/differs from its producer/);
+    }
+    for (const change of [{ esbuildRecoverySha256: '' }, { esbuildRecoverySha256: ['1'.repeat(64)] },
+      { requestOnlyLaunch: { ...artifact.launch, file: 'dist/alternate.js' } },
+      { launch: undefined }, { launch: { ...artifact.launch, mode: 'script' } }, { closureSha256: hash('other') },
+      { packageSource: undefined }, { packageSource: { ...artifact.packageSource, migrationPrograms: [] } },
+      { packageSource: { ...artifact.packageSource, migrationPrograms: [{ ...migration, mode: 'script' }] } }]) {
+      const bad = structuredClone(upstream);
+      Object.assign(bad.artifacts[0]!, change);
+      expect(() => validateReleaseOrigins(bad)).toThrow(/esbuild recovery/);
+      expect(() => validateReleaseOrigins(consumer(bad))).toThrow(/esbuild recovery/);
+    }
+  });
+
   it.each(['source','sourceBlob','sourceSha256','release','releaseSha256','mode','duplicate'] as const)(
     'refuses malformed declared migration provenance: %s', field => {
       const upstream = producer();

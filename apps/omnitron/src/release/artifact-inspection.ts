@@ -200,6 +200,24 @@ async function inspectSubtree(payload: string, directory: string) {
 export async function inspectReleaseArtifact(
   releaseId: string, app: string, options: InspectReleaseArtifactOptions = {},
 ): Promise<ReleaseArtifactInspection> {
+  return inspect(releaseId, app, options);
+}
+
+/** Internal only. Recompute the seal inside the same checked extraction.
+ * The public inspection options never accept a callback or expose a path. */
+export async function inspectEsbuildArtifact(releaseId: string, app: string, releasesRoot: string,
+  entries: import('./esbuild-inputs.js').EsbuildEntries, expected: string) {
+  const { verifyEsbuildSeal } = await import('./esbuild-recovery.js');
+  let proof: Awaited<ReturnType<typeof verifyEsbuildSeal>> | undefined;
+  const inspection = await inspect(releaseId, app, { releasesRoot }, async payload => {
+    proof = await verifyEsbuildSeal(payload, entries, expected);
+  });
+  if (!proof) throw Error('Missing esbuild archive proof');
+  return { inspection, proof };
+}
+
+async function inspect(releaseId: string, app: string, options: InspectReleaseArtifactOptions,
+  verifyProfile?: (payload: string) => Promise<void>): Promise<ReleaseArtifactInspection> {
   const input = options.files ?? [];
   if (!Array.isArray(input) || input.length > 64) throw Error('Expected at most 64 distinct release file requests');
   // Snapshot primitives before the first await; callers retain ownership of their arrays/objects.
@@ -277,6 +295,7 @@ export async function inspectReleaseArtifact(
     }
     const inventory = subtree && await inspectSubtree(payload, subtree.directory);
     const sourceStamp = stamp && await inspectStamp(payload, stamp.path, producer.manifest.project.commit, raw, closure.payloadSha256);
+    await verifyProfile?.(payload);
     // Detect any change during requested reads, including private dependency bytes.
     await verify();
     return { manifest: release.manifest, manifestSha256: release.manifestSha256, artifact,

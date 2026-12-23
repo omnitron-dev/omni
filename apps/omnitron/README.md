@@ -963,7 +963,7 @@ re-exports within a package are supported. Type-only syntax is stripped for
 parsing when Node supports it. The original bytes are always hashed.
 
 An unsupported graph is recorded as `null`. Older releases may omit it.
-Neither qualifies for changed-handler rehearsal. External packages,
+Neither qualifies for protocol 1 changed-handler rehearsal. External packages,
 cross-package imports, dynamic loading and direct use of `process` fall
 outside this profile. A connection factory using an SDK, environment
 variables or a database driver needs additional evidence. Static graphs
@@ -1008,6 +1008,82 @@ SDK call contacts a node or runs that command. Review reopens the sources
 and archives and checks the native receipt, all ten phases and both replay
 pairs against the prepared inputs. Both results carry
 `deploymentAuthorized: false`. The deployed post-write policy is unchanged.
+
+#### Replaying a bundled bootstrap and config migrators
+
+For new releases, the esbuild profile accepts a shared bootstrap or a
+literal process module selected by the default `defineSystem` export.
+Use the offline `reviewEsbuildInputs` API to check feasibility before
+issuing three new releases. It reads Git objects, runs the verifier's own
+compiler in memory and never executes the application, SDK imports or
+drivers. Its result always has `archivesVerified: false` and
+`deploymentAuthorized: false`.
+
+```ts
+import { reviewEsbuildInputs } from '@omnitron-dev/omnitron/recovery-review'
+
+const profile = {
+  bootstrap: 'src/bootstrap.ts',
+  handler: { process: 'http', entry: 'src/app.module.ts' },
+  externals: ['@omnitron-dev/omnitron', '@omnitron-dev/omnitron/migration', 'pg'],
+}
+const report = await reviewEsbuildInputs({
+  repository, commit, comparisonCommit, workspace: 'workspace', directory: 'apps/server',
+  ...profile, migrations: ['src/database/registry.ts'], changes: ['src/http/handler.ts'],
+})
+```
+
+Use a physical Git root and full commit IDs. Omit both `comparisonCommit`
+and `changes` for one revision. Use `.` for a root workspace or package.
+Omit `handler` for a change bundled directly into the bootstrap. Keep
+the bootstrap source fixed and declare no alternate launch. For a
+separate entry, the selected process must have exactly one literal name
+and the corresponding relative JavaScript module path. The external list
+is the exact union for these entries and the config migrators, including
+subpaths and Node builtins. Other packaged outputs must remain identical
+between candidate and return.
+
+Before issuing the incumbent, candidate and return, commit
+`omnitronEsbuildRecovery` in the ESM application package.json. Copy the
+fields from `profile` above and include `"protocol": 1` in that object.
+Pin `devDependencies.esbuild` exactly to the verifier's version. Declare
+runtime packages in `dependencies` with stable versions or three-part
+caret or tilde ranges. Commit the pnpm v9 lock and a self-contained
+workspace tsconfig.json. Use explicit relative TypeScript or JSON
+imports inside the workspace. The recipe for all entries is
+`esbuild --bundle --packages=external --platform=node --format=esm --target=node24 --outbase=src --outdir=dist`.
+Declare one to sixteen config migrators with matching `src/*.ts` and
+`dist/*.js` paths in the normal migration configuration. Each graph
+allows 512 inputs, 1 MiB per input, 16 MiB total and 4,096 import edges.
+The verifier rejects dynamic loading, ambiguous paths, unaccounted
+imports and erased migration files. Config code may read named
+`process.env.NAME` values. No environment values go into the receipt.
+
+The checked builder writes `.omnitron-esbuild-recovery.json` before it
+seals the payload. Use `inspectReleaseArtifact` with
+`files: [{ path: '.omnitron-esbuild-recovery.json', includeContents: true }]`
+and compare the file SHA-256 with the artifact's `esbuildRecoverySha256`.
+The receipt records the Git graph, lock bindings, emitted bytes by hash,
+runtime resolutions and compiler identity. The lock identifies the
+package archives by SRI. The verifier separately hashes the installed
+files and links. Repacking those files cannot prove the original archive
+bytes. Review the toolchain and the complete physical dependency tree
+independently. Pin their approved
+digests in the approval described above, changing its protocol to 2 and
+adding `esbuild: { app, toolchainSha256, dependenciesSha256 }`. Use one
+consumer alias, at most 32 changed TypeScript files, the same compiler,
+Node executable, platform and dependencies on all three sides. Use the
+same clean stamped development build for issuance and review on 0.4.32.
+Previously issued archives cannot acquire this evidence retroactively.
+
+Preparation and final review each reconstruct all three receipts.
+Each approved source file must contribute to the selected output when
+individually exchanged in both directions. The combined exchange must
+reproduce the other output exactly. The import graph, exports, migration
+inputs and all sibling files stay protected. The existing Git, archive,
+independent replay and ten-phase transcript requirements still apply.
+This profile establishes build provenance. It cannot by itself prove
+that application behavior is safe for a changed schema.
 
 #### Eligibility for the native QA Pipeline
 

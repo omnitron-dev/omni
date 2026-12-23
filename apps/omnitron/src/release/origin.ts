@@ -168,6 +168,20 @@ function validMigrationPrograms(value: unknown): boolean {
   });
 }
 
+function assertEsbuildRecovery(artifact: ReleaseArtifact) {
+  const { esbuildRecoverySha256, launch, closureSha256, packageSource } = artifact;
+  if (esbuildRecoverySha256 === undefined) return;
+  const programs = packageSource?.migrationPrograms;
+  if (!sha256(esbuildRecoverySha256) || artifact.requestOnlyLaunch !== undefined ||
+      launch?.mode !== 'bootstrap' || !sha256(launch.closureSha256) ||
+      !relative(launch.file) || !/^dist\/.+\.js$/.test(launch.file) || launch.file.split('/').includes('node_modules') ||
+      (closureSha256 !== undefined && closureSha256 !== launch.closureSha256) ||
+      !commit(packageSource?.manifestBlob) || !validMigrationPrograms(programs) || !programs?.length || programs.length > 16 ||
+      programs.some(p => p.mode !== 'config' || !/^src\/.+\.ts$/.test(p.source) || p.source.endsWith('.d.ts') ||
+        p.release !== p.source.replace(/^src\//, 'dist/').replace(/\.ts$/, '.js') || p.release === launch.file))
+    throw Error('Invalid esbuild recovery provenance for ' + artifact.app);
+}
+
 export function validRequestOnlyEntry(file: unknown, main: unknown): file is string {
   return typeof file === 'string' && file.length <= 4096 && /^dist\/(?:[\w-]+\/)*[\w-]+\.m?js$/.test(file) &&
     !file.split('/').includes('node_modules') && typeof main === 'string' && file.toLowerCase() !== main.toLowerCase();
@@ -189,6 +203,7 @@ export function assertRequestOnlyLaunch(artifact: Pick<ReleaseArtifact, 'app' | 
 /** An import is an independently portable application, not a claim inferred from a legacy tar. */
 export function assertImportableArtifact(manifest: ReleaseManifest, artifact: ReleaseArtifact): void {
   assertRequestOnlyLaunch(artifact);
+  assertEsbuildRecovery(artifact);
   const launch = artifact.launch, source = artifact.packageSource, target = manifest.builtWith?.target;
   if (!object(source) || !object(target) || (!object(launch) && !sha256(artifact.closureSha256)))
     throw Error('Imported application needs a recorded package source, frozen entry or payload closure, and execution target: ' + artifact.app);
@@ -207,6 +222,7 @@ function context(
 ): ArtifactReleaseContext {
   const artifact = oneArtifact(manifest, app);
   assertRequestOnlyLaunch(artifact);
+  assertEsbuildRecovery(artifact);
   if (!validMigrationPrograms(artifact.packageSource?.migrationPrograms)) throw Error('Invalid declared migration provenance for ' + app);
   if (!artifact.origin) return { manifest, artifact, chain };
   assertReleaseArtifactReference(artifact.origin);
@@ -306,6 +322,7 @@ export function importedReleaseRefusal(manifest: ReleaseManifest, apps: readonly
     const artifact = oneArtifact(source, app);
     if (!artifact.origin) {
       assertRequestOnlyLaunch(artifact);
+      assertEsbuildRecovery(artifact);
       if (requiredProducerGates !== undefined) {
         if (source === manifest) return 'requiredProducerGates requires a verified producer for ' + app;
         assertProducerGates(source, requiredProducerGates);

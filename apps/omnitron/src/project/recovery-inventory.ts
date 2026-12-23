@@ -21,7 +21,7 @@ type ProofStage = 'consumer-inventory' | 'import-history' | 'producer-lineage' |
   'consumer-location' | 'artifact-membership' | 'import-evidence' | 'release-target' | 'producer-sdk-changed' |
   'consumer-sdk-changed' | 'producer-tree' | 'consumer-tree' | 'repository-identity' |
   'producer-selection' | 'release-lineage' | 'producer-gates' | 'application-binding' | 'no-added-migrations' |
-  'migration-graph-unavailable' | 'handler-changes' | 'handler-archives';
+  'migration-graph-unavailable' | 'handler-changes' | 'handler-archives' | 'esbuild-recovery';
 
 export interface HistoryComparison {
   recorded: number;

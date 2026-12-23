@@ -822,7 +822,8 @@ async function buildRelease(
   const imported = await importReleaseArtifacts(apps.filter(app => app.releaseFrom), path.join(releaseRoot, 'artifacts'),
     undefined, producerGateRequirements(config, options.forStack));
   const releaseCheckouts = [plan.repositoryDir, ...(plan.omniDir ? [plan.omniDir] : [])];
-  const packed = await builder.buildAll(apps.filter(app => !app.releaseFrom), { releaseCheckouts, freshRelease: true, env, migrationPrograms,
+  const packed = await builder.buildAll(apps.filter(app => !app.releaseFrom), {
+    releaseCheckouts, projectCommit: projectSha, freshRelease: true, env, migrationPrograms,
     ...(registry && { verifyFrameworkPackage: async (name, directory) => {
       try { await registry.verifyPackage(name, directory); }
       catch (error) { integrityFailure = error; throw error; }
@@ -859,20 +860,29 @@ async function buildRelease(
 
   // 7. The manifest — with the migrations the release carries, from the clone
   // of its commit, so admission can refuse one that ran and changed.
-  const { releaseMigrationSources } = await import('./migrations.js');
-  const packageDirectories = packed.built.map(artifact => {
-    if (artifact.sourceDirectory === undefined) throw Error('Missing checked package directory for ' + artifact.app);
-    return artifact.sourceDirectory;
-  });
-  const programs = packed.built.flatMap((artifact, i) => (artifact.migrationPrograms ?? [])
-    .map(program => ({ ...program, directory: packageDirectories[i]! })));
-  const { migrations, packages } = await releaseMigrationSources(plan.projectDir, projectSha, packageDirectories, programs);
+  const sources = await releaseArtifactSources(plan.projectDir, projectSha, packed.built);
   return finish({
-    artifacts: packed.built.map((artifact, i) => ({ ...artifact, packageSource: packages.get(packageDirectories[i]!)! })),
+    ...sources,
     artifactFailures: packed.failed,
     importedArtifacts: imported.artifacts,
     imports: imported.imports,
     ...(statics ? { statics } : {}),
-    migrations,
   });
+}
+
+/** Attach the committed migration inventory without losing any staged proof. */
+export async function releaseArtifactSources(workspace: string, commit: string,
+  built: readonly import('../project/artifact-builder.js').ArtifactInfo[]) {
+  const { releaseMigrationSources } = await import('./migrations.js');
+  const packageDirectories = built.map(artifact => {
+    if (artifact.sourceDirectory === undefined) throw Error('Missing checked package directory for ' + artifact.app);
+    return artifact.sourceDirectory;
+  });
+  const programs = built.flatMap((artifact, i) => (artifact.migrationPrograms ?? [])
+    .map(program => ({ ...program, directory: packageDirectories[i]! })));
+  const { migrations, packages } = await releaseMigrationSources(workspace, commit, packageDirectories, programs);
+  return {
+    artifacts: built.map((artifact, i) => ({ ...artifact, packageSource: packages.get(packageDirectories[i]!)! })),
+    migrations,
+  };
 }

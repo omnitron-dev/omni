@@ -65,6 +65,7 @@ export interface ArtifactInfo {
   launch?: import('../release/manifest.js').ReleaseLaunch;
   requestOnlyLaunch?: import('../release/manifest.js').ReleaseLaunch;
   closureSha256?: string;
+  esbuildRecoverySha256?: string;
   /** Workspace-relative physical package whose build and closure produced this checked archive. */
   sourceDirectory?: string;
   migrationPrograms?: readonly import('../release/migration-programs.js').PackedMigrationProgram[];
@@ -77,6 +78,8 @@ export interface BuildOptions {
   skipBuild?: boolean;
   /** For a checked release, ship the installed production closure of these isolated checkouts. */
   readonly releaseCheckouts?: readonly string[];
+  /** Exact issuer-selected Git commit, independent of the post-build checkout. */
+  readonly projectCommit?: string;
   /** A newly cloned release tree with no prior development build records. */
   readonly freshRelease?: boolean;
   readonly verifyFrameworkPackage?: import('../release/registry-framework.js').RegistryFramework['verifyPackage'];
@@ -278,11 +281,9 @@ export class ArtifactBuilder {
 
     // The checked release is identified by delivered bytes. Development builds
     // keep their input checksum for the existing redeployment decision.
-    const sourceDirectory = options?.releaseCheckouts
-      ? path.relative(fs.realpathSync(this.projectRoot), fs.realpathSync(appDir)) || '.' : undefined;
     const frozen = options?.releaseCheckouts
       ? await this.createFrozenTarball(appDir, artifactPath, entry, options.releaseCheckouts,
-        options.verifyFrameworkPackage, options.migrationPrograms?.get(entry.name), pipeline)
+        options.verifyFrameworkPackage, options.migrationPrograms?.get(entry.name), pipeline, options.projectCommit)
       : undefined;
     const checksum = frozen?.sha256 ?? await this.createTarball(appDir, artifactPath, entry.name, session);
 
@@ -322,10 +323,11 @@ export class ArtifactBuilder {
       builtAt: new Date().toISOString(),
       checksum,
       tarballSha256,
-      ...(sourceDirectory && { sourceDirectory }),
+      ...(frozen && { sourceDirectory: frozen.sourceDirectory }),
       ...(frozen?.launch && { launch: frozen.launch }),
       ...(frozen?.requestOnlyLaunch && { requestOnlyLaunch: frozen.requestOnlyLaunch }),
       ...(frozen && { closureSha256: frozen.closureSha256 }),
+      ...(frozen?.esbuildRecoverySha256 && { esbuildRecoverySha256: frozen.esbuildRecoverySha256 }),
       ...(frozen?.migrationPrograms.length && { migrationPrograms: frozen.migrationPrograms }),
     };
   }
@@ -580,30 +582,41 @@ export class ArtifactBuilder {
   /** A checked release ships all production packages from its clean, target-specific install. */
   private async createFrozenTarball(appDir: string, artifactPath: string, entry: IEcosystemAppEntry, roots: readonly string[],
     verifyPackage?: import('../release/registry-framework.js').RegistryFramework['verifyPackage'],
-    programs: readonly import('../release/migration-programs.js').MigrationProgramInput[] = [], pipeline?: ReleasePipeline) {
+    programs: readonly import('../release/migration-programs.js').MigrationProgramInput[] = [], pipeline?: ReleasePipeline,
+    projectCommit?: string) {
     const io = await import('node:fs/promises');
     const { stageApplicationClosure } = await import('../release/application-closure.js');
     const { archiveBundle } = await import('../services/bundle-builder.js');
     const staging = await io.mkdtemp(path.join(os.tmpdir(), 'omnitron-closure-'));
     try {
       const relativeScript = entry.script && path.relative(appDir, resolveAppPath(this.projectRoot, entry, entry.script));
-      await stageApplicationClosure(appDir, staging, entry, roots, verifyPackage, pipeline?.copied);
+      const workspace = await io.realpath(this.projectRoot), source = await io.realpath(appDir);
+      const sourceDirectory = path.relative(workspace, source) || '.';
+      const directory = sourceDirectory.split(path.sep).join('/');
+      const recovery = await stageApplicationClosure(source, staging, entry, roots, verifyPackage, pipeline?.copied,
+        projectCommit === undefined ? undefined : { workspace, directory, commit: projectCommit, programs });
       const { describeReleaseLaunch } = await import('../release/local-installation.js');
       const launch = await describeReleaseLaunch(staging, entry, relativeScript);
+      if (recovery && (launch?.mode !== 'bootstrap' || launch.file !== recovery.bootstrap))
+        throw Error('Esbuild recovery proof does not match the release bootstrap');
       const requestOnlyLaunch = entry.requestOnlyEntry === undefined ? undefined :
         await (await import('../release/request-only-launch.js')).describeRequestOnlyLaunch(staging, entry, launch);
       const { packedMigrationPrograms } = await import('../release/migration-programs.js');
-      const migrationPrograms = await packedMigrationPrograms(staging, programs, await io.realpath(appDir));
+      const migrationPrograms = await packedMigrationPrograms(staging, programs, source);
       await pipeline?.beforeArchive();
       const start = performance.now();
       await archiveBundle(staging, artifactPath);
       const packedAt = performance.now();
       const sha256 = await sha256File(artifactPath);
       const closureSha256 = await sha256File(path.join(staging, '.omnitron-closure.json'));
+      if (recovery && (closureSha256 !== launch?.closureSha256 ||
+          await sha256File(path.join(staging, '.omnitron-esbuild-recovery.json')) !== recovery.sha256))
+        throw Error('Esbuild recovery proof or closure changed during packaging');
       if (requestOnlyLaunch && closureSha256 !== requestOnlyLaunch.closureSha256)
         throw Error('Request-only launch closure changed during packaging');
       this.logger?.info(`${entry.name}: archive packed in ${Math.round(packedAt - start)} ms, hashed in ${Math.round(performance.now() - packedAt)} ms`);
-      return { sha256, closureSha256, launch, requestOnlyLaunch, migrationPrograms };
+      return { sha256, closureSha256, launch, requestOnlyLaunch, migrationPrograms, sourceDirectory,
+        ...(recovery && { esbuildRecoverySha256: recovery.sha256 }) };
     } finally {
       const cleanup = performance.now();
       await io.rm(staging, { recursive: true, force: true });

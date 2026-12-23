@@ -139,10 +139,11 @@ async function comparePostWrite(incumbent: ReleaseSource, candidate: ReleaseSour
 
 export async function verifyHandlerRehearsalSources(incumbent: ReleaseSource, candidate: ReleaseSource,
   recovery: ReleaseSource, apps: string[], registeredRoot: string, changes: readonly import('./recovery-handlers.js').HandlerChange[],
-  stamps: readonly import('./recovery-handlers.js').HandlerChange[]) {
+  stamps: readonly import('./recovery-handlers.js').HandlerChange[],
+  esbuild?: import('./recovery-esbuild.js').EsbuildReview) {
   const { verifyHandlerInputs } = await import('./recovery-handlers.js');
   return comparePostWrite(incumbent, candidate, recovery, apps, registeredRoot, (a, b, c) =>
-    verifyHandlerInputs(a, b, c, registeredRoot, changes, stamps));
+    verifyHandlerInputs(a, b, c, registeredRoot, changes, stamps, esbuild));
 }
 
 export function confirmsRelease(info: IStackInfo, selection: SelectedRelease): boolean {

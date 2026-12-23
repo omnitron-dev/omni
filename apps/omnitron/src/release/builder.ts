@@ -105,7 +105,7 @@ export interface ManifestInput {
   readonly omni: ReleaseSource;
   readonly artifacts: ReadonlyArray<{ app: string; version: string; tarballSha256?: string; size: number; checksum?: string;
     launch?: ReleaseArtifact['launch']; requestOnlyLaunch?: ReleaseArtifact['requestOnlyLaunch'];
-    closureSha256?: string; packageSource?: ReleaseArtifact['packageSource'] }>;
+    closureSha256?: string; esbuildRecoverySha256?: string; packageSource?: ReleaseArtifact['packageSource'] }>;
   readonly artifactFailures: ReadonlyArray<{ app: string; error: string }>;
   readonly importedArtifacts?: readonly ReleaseArtifact[];
   readonly imports?: ReleaseManifest['imports'];
@@ -137,6 +137,7 @@ export function assembleManifest(input: ManifestInput): ReleaseManifest {
     ...(a.launch ? { launch: a.launch } : {}),
     ...(a.requestOnlyLaunch !== undefined && { requestOnlyLaunch: a.requestOnlyLaunch }),
     ...(a.closureSha256 ? { closureSha256: a.closureSha256 } : {}),
+    ...(a.esbuildRecoverySha256 !== undefined && { esbuildRecoverySha256: a.esbuildRecoverySha256 }),
     ...(a.packageSource ? { packageSource: a.packageSource } : {}),
     ...(a.checksum ? { inputs: a.checksum } : {}),
   }));

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
 import type { IEcosystemAppEntry } from '../config/types.js';
 import { installedGraph, materializeGraph } from './installed-graph.js';
 import { verifyPublishedImports } from './published-imports.js';
@@ -18,8 +19,39 @@ interface ApplicationClosure {
   payloadSha256: string;
 }
 
+type RecoverySource = Omit<Parameters<typeof import('./esbuild-recovery.js').sealEsbuildRecovery>[0], 'payload'>;
+
+/** A build script may change the staged manifest. Neither adding nor removing
+ * the recovery declaration there may change the policy selected by Git. */
+async function sealRecovery(payload: string, entry: IEcosystemAppEntry, source?: RecoverySource) {
+  const staged = JSON.parse(await fs.readFile(path.join(payload, 'package.json'), 'utf8'));
+  const declared = Object.hasOwn(staged, 'omnitronEsbuildRecovery');
+  if (!source) {
+    if (declared) throw Error('Esbuild recovery requires a pinned release commit');
+    return undefined;
+  }
+  const { commit, workspace, directory, programs } = source;
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) ||
+      (directory !== '.' && directory.split('/').some(part => !part || part === '.' || part === '..')))
+    throw Error('Invalid checked release source');
+  const { readLocalGit } = await import('./workspace-source.js');
+  const name = path.posix.join(directory, 'package.json');
+  const tracked = JSON.parse(await readLocalGit(workspace, ['cat-file', 'blob', commit + ':./' + name]));
+  if (!declared && !Object.hasOwn(tracked, 'omnitronEsbuildRecovery')) return undefined;
+  if (!declared || !isDeepStrictEqual(staged.omnitronEsbuildRecovery, tracked.omnitronEsbuildRecovery))
+    throw Error('Esbuild recovery declaration differs from Git');
+  if (!entry.bootstrap || entry.requestOnlyEntry !== undefined)
+    throw Error('Esbuild recovery requires one bootstrap without an alternate launch');
+  if (!programs.length) throw Error('Esbuild recovery requires declared migration programs');
+  const { sealEsbuildRecovery } = await import('./esbuild-recovery.js');
+  const proof = await sealEsbuildRecovery({ ...source, payload: await fs.realpath(payload) });
+  if (!proof) throw Error('Missing esbuild recovery proof');
+  return proof;
+}
+
 export async function stageApplicationClosure(source: string, directory: string, entry: IEcosystemAppEntry, checkouts: readonly string[],
-  verifyPackage?: import('./registry-framework.js').RegistryFramework['verifyPackage'], copied?: () => void): Promise<void> {
+  verifyPackage?: import('./registry-framework.js').RegistryFramework['verifyPackage'], copied?: () => void,
+  recovery?: RecoverySource) {
   const nodeOptions = releaseOptionsForEnv(entry.env);
   const packages = await installedGraph(source, new Map(), await Promise.all(checkouts.map(root => fs.realpath(root))));
   const destinations = packages.map((_, index) => index === 0 ? directory : path.join(directory, 'node_modules/.omnitron', String(index)));
@@ -64,8 +96,10 @@ export async function stageApplicationClosure(source: string, directory: string,
     roots[name] = destinations[child]!;
     (bindings[name] ??= []).push(path.relative(directory, path.join(destinations[index]!, 'node_modules', name)).split(path.sep).join('/'));
   }
+  const proof = await sealRecovery(directory, entry, recovery);
   const closure: ApplicationClosure = { protocol: 1, runtime: await targetRuntime(), nodeOptions,
     bindings, frameworkSha256: await frameworkDependencyDigest(directory, roots),
     payloadSha256: await releaseTreeDigest(directory, true, false, [CLOSURE_FILE]) };
   await fs.writeFile(path.join(directory, CLOSURE_FILE), JSON.stringify(closure, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  return proof;
 }

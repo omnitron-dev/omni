@@ -27,11 +27,13 @@ function stampFields(artifact: ReleaseArtifact) {
   return result;
 }
 
-function migrationInputs(inventory: RecoveryInventory) {
-  const result = new Set<string>();
+function migrationInputs(inventory: RecoveryInventory, app?: string, protectedFiles?: readonly string[]) {
+  const result = new Set<string>(protectedFiles);
   for (const artifact of inventory.source.manifest.artifacts) {
     const source = artifact.packageSource;
     if (!artifact.origin || !source) throw Error('A direct producer is required for each artifact');
+    if (artifact.app === app && protectedFiles?.length) continue;
+    if (artifact.esbuildRecoverySha256 !== undefined) throw Error('Explicit esbuild approval required');
     const members = new Set<string>();
     for (const program of source.migrationPrograms ?? []) {
       if (!program.graph) throw Error('No verified graph for this migrator');
@@ -63,10 +65,16 @@ function migrationInputs(inventory: RecoveryInventory) {
 /** Strictly local rehearsal. Changes must be present on both sides of the
  * releaseFrom boundary, in both full Git comparisons, with exact source pins. */
 export async function verifyHandlerInputs(before: RecoveryInventory, candidate: RecoveryInventory,
-  recovery: RecoveryInventory, root: string, changes: readonly HandlerChange[], stamps: readonly HandlerChange[]) {
+  recovery: RecoveryInventory, root: string, changes: readonly HandlerChange[], stamps: readonly HandlerChange[],
+  esbuild?: import('./recovery-esbuild.js').EsbuildReview) {
   const { left, right } = await verifyImportedLineage(before, candidate, recovery, root);
+  const inventories = [before, candidate, recovery];
+  const protectedFiles = esbuild && await checkRecoveryProof('esbuild-recovery', async () => {
+    const { verifyEsbuildTriple } = await import('./recovery-esbuild.js');
+    return verifyEsbuildTriple(inventories, esbuild, changes);
+  });
   const forbidden = await checkRecoveryProof('migration-graph-unavailable', () => {
-    const files = new Set([before, candidate, recovery].flatMap(item => [...migrationInputs(item)]));
+    const files = new Set(inventories.flatMap((item, i) => [...migrationInputs(item, esbuild?.pins.app, protectedFiles?.[i])]));
     for (const artifact of candidate.source.manifest.artifacts) {
       const back = recovery.source.manifest.artifacts.find(a => a.app === artifact.app)!;
       if (!isDeepStrictEqual(artifact.packageSource, back.packageSource))

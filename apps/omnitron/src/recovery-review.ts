@@ -15,6 +15,8 @@ import type { RecoveryReleaseStore } from './shared/dto/project.js';
 export { verifyRecoveryTranscript, type RecoveryTranscriptInput, type RecoveryTranscriptReview } from './project/recovery-transcript.js';
 export type { RecoveryQualificationExpected } from './services/recovery-qualification.js';
 export type { HandlerChange } from './project/recovery-handlers.js';
+export { reviewEsbuildInputs, type EsbuildInputsRequest, type EsbuildInputsReview, type EsbuildProfile } from './release/esbuild-inputs.js';
+export type { EsbuildPins } from './project/recovery-esbuild.js';
 
 /** Physical store and separate source checkout pinned by the exact issued manifest. */
 export interface RecoveryReviewInput extends RecoveryReleaseStore {
@@ -157,8 +159,7 @@ export async function reviewHistoricalMigrationScope(request: RecoveryReviewRequ
 
 /** Independently reviewed JSON. The three release pins are manifest SHA-256
  * values, never mutable names. The approval is not read from an application. */
-export interface HandlerApproval {
-  readonly protocol: 1;
+export type HandlerApproval = {
   readonly project: string;
   readonly stack: string;
   readonly nodeId: string;
@@ -169,7 +170,8 @@ export interface HandlerApproval {
   readonly changes: readonly HandlerChange[];
   /** Separate application, one physical asset.json, both original file digests. */
   readonly sourceStamps?: readonly HandlerChange[];
-}
+} & ({ readonly protocol: 1; readonly esbuild?: never } |
+  { readonly protocol: 2; readonly esbuild: import('./project/recovery-esbuild.js').EsbuildPins });
 
 export interface HandlerRecoveryRequest extends RecoveryReviewRequest {
   readonly approval: Uint8Array;
@@ -187,8 +189,8 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
     const bytes = Buffer.from(approval);
     if (digest(bytes) !== approvalSha256) throw Error('Unexpected approval bytes');
     const record = parseStrict(bytes) as HandlerApproval;
-    const fields = 'candidate,changes,incumbent,nodeId,probeCommit,project,protocol,recovery,';
-    if (record.protocol !== 1 || Object.keys(record).sort().join(',') !==
+    const fields = 'candidate,changes,' + (record.protocol === 2 ? 'esbuild,' : '') + 'incumbent,nodeId,probeCommit,project,protocol,recovery,';
+    if ((record.protocol !== 1 && record.protocol !== 2) || Object.keys(record).sort().join(',') !==
         fields + (record.sourceStamps === undefined ? 'stack' : 'sourceStamps,stack'))
       throw Error('Unexpected approval fields');
     stage = 'release-stores';
@@ -198,6 +200,11 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
     if (record.incumbent !== a.release.manifestSha256 || record.candidate !== b.release.manifestSha256 ||
         record.recovery !== c.release.manifestSha256) throw Error('Approval for different releases');
     const stamps = record.sourceStamps === undefined ? [] : record.sourceStamps;
+    const pins = record.esbuild;
+    if (record.protocol === 2 && (!pins || Object.keys(pins).sort().join(',') !== 'app,dependenciesSha256,toolchainSha256' ||
+        typeof pins.app !== 'string' || !apps.includes(pins.app) ||
+        ![pins.toolchainSha256, pins.dependenciesSha256].every(pin => typeof pin === 'string' && /^[a-f0-9]{64}$/.test(pin))))
+      throw Error('Invalid esbuild pins');
     if (!Array.isArray(stamps) || stamps.length > apps.length || new Set(stamps.map(s => s.app)).size !== stamps.length ||
         stamps.some(s => !apps.includes(s.app) || Object.keys(s).sort().join(',') !== 'app,candidateSha256,file,recoverySha256' ||
           typeof s.file !== 'string' || !s.file || s.candidateSha256 === s.recoverySha256 ||
@@ -205,7 +212,11 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
       throw Error('Invalid source stamp review');
     const source = (s: typeof a) => ({ root: s.root, manifest: s.release.manifest });
     stage = 'handler-sources';
-    const addedMigrations = await verifyHandlerRehearsalSources(source(a), source(b), source(c), apps, registeredRoot, record.changes, stamps);
+    const esbuild = pins && { pins, stores: releases.map(({ release }) => ({
+      root: path.dirname(release.root), manifestSha256: release.manifestSha256,
+    })) };
+    const addedMigrations = await verifyHandlerRehearsalSources(source(a), source(b), source(c), apps, registeredRoot,
+      record.changes, stamps, esbuild);
     stage = 'replay-policy';
     const probe = await readRecoveryQualificationProbe(registeredRoot, b.release.manifest.project.commit, record.probeCommit);
     if (probe.runner !== 'xec' || !probe.replayRecordSet) throw Error('Protocol 3 required');
@@ -214,6 +225,8 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
     const stamped = new Map<string, string>();
     for (const { release } of releases) {
       for (const item of release.manifest.artifacts) {
+        // Already inspected in the full replay against these exact three stores.
+        if (item.app === pins?.app) continue;
         const files = release === a.release ? [] : record.changes.filter(change => change.app === item.app)
           .map(change => ({ path: handlerOutput(change.file) }));
         const stamp = release === a.release ? undefined : stamps.find(s => s.app === item.app);

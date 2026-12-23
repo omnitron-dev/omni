@@ -4,9 +4,15 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { build, version } from 'esbuild';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { IEcosystemConfig } from '../../src/config/types.js';
 import { ArtifactBuilder } from '../../src/project/artifact-builder.js';
+import { releaseArtifactSources } from '../../src/release/build-run.js';
+import { assembleManifest } from '../../src/release/builder.js';
+import { extractFrozenArchive } from '../../src/release/frozen-installation.js';
+import { validateReleaseOrigins } from '../../src/release/origin.js';
+import { releaseTreeDigest } from '../../src/release/runtime-provenance.js';
 import { releaseBuildEntries } from '../../src/release/artifact-volumes.js';
 import { declaredMigrationPrograms, packedMigrationPrograms } from '../../src/release/migration-programs.js';
 import { changedReleasedMigrations, committedMigrationSources, releaseMigrationSources } from '../../src/release/migrations.js';
@@ -98,13 +104,67 @@ describe('declared migration program provenance', () => {
   it('packs the declared modules through ArtifactBuilder and fingerprints the delivered copy', async () => {
     const f = fixture(), builder = new ArtifactBuilder(f.workspace,path.join(f.root,'artifacts'));
     const artifact = await builder.buildApp({ name:'api', cwd:'apps/api', script:'dist/main.mjs' },
-      { skipBuild:true, releaseCheckouts:[f.root], migrationPrograms:declaredMigrationPrograms(config(),'test') });
+      { skipBuild:true, releaseCheckouts:[f.root], projectCommit:f.commit, migrationPrograms:declaredMigrationPrograms(config(),'test') });
     expect(artifact.migrationPrograms).toMatchObject([{ ...program,
       releaseSha256:sha('throw Error("Migration must not execute during provenance inspection");'),
       graph: { source: { entry:program.source }, release: { entry:program.release } } }]);
     expect(artifact.launch?.closureSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(artifact.sourceDirectory).toBe('apps/api');
+    expect(artifact).not.toHaveProperty('esbuildRecoverySha256');
   });
+
+  it('seals an opted-in bootstrap before the closure and carries its digest into the final manifest', async () => {
+    const f = fixture(), dir = 'apps/api', pkg = path.join(f.workspace, dir);
+    const entry = { name: 'api', cwd: dir, bootstrap: 'dist/bootstrap.js' };
+    const builder = new ArtifactBuilder(f.workspace, path.join(f.root, 'artifacts'));
+    const pkgName = 'portal/' + dir + '/package.json';
+    const metadata = { name: 'api', type: 'module', version: '1.0.0', dependencies: { '@omnitron-dev/titan': '1.0.0' },
+      devDependencies: { esbuild: version }, files: ['dist'] };
+    const profile = { protocol: 1, bootstrap: 'src/bootstrap.ts', externals: ['node:crypto'] };
+    f.write('portal/.gitignore', 'node_modules/\n');
+    const integrity = 'sha512-' + Buffer.alloc(64, 1).toString('base64');
+    f.write('portal/pnpm-lock.yaml', JSON.stringify({ lockfileVersion: '9.0', importers: { '.': {}, [dir]: {
+      dependencies: { '@omnitron-dev/titan': { specifier: '1.0.0', version: '1.0.0' } },
+      devDependencies: { esbuild: { specifier: version, version } },
+    } }, packages: { ['esbuild@' + version]: { resolution: { integrity } },
+      '@omnitron-dev/titan@1.0.0': { resolution: { integrity } } } }));
+    f.write('portal/tsconfig.json', '{}');
+    f.write(pkgName, JSON.stringify({ ...metadata, omnitronEsbuildRecovery: profile }));
+    f.write('portal/apps/api/src/bootstrap.ts', "export { randomUUID } from 'node:crypto';");
+    f.write('portal/apps/api/node_modules/@omnitron-dev/titan/package.json',
+      JSON.stringify({ name: '@omnitron-dev/titan', version: '1.0.0', main: 'index.js' }));
+    f.write('portal/apps/api/node_modules/@omnitron-dev/titan/index.js', 'throw Error("Do not execute dependencies");');
+    f.git('add', '.'); f.git('commit', '-qm', 'select esbuild');
+    const commit = f.git('rev-parse', 'HEAD');
+    await build({ absWorkingDir: pkg, entryPoints: [profile.bootstrap, program.source], platform: 'node', target: 'node24',
+      format: 'esm', bundle: true, packages: 'external', outbase: 'src', outdir: 'dist' });
+    const options = { skipBuild: true, freshRelease: true, releaseCheckouts: [f.root], projectCommit: commit,
+      migrationPrograms: declaredMigrationPrograms(config(), 'test') };
+    const { built, failed } = await builder.buildAll([entry], options);
+    expect(failed).toEqual([]);
+    const unpacked = fs.mkdtempSync(path.join(f.root, 'payload-'));
+    await extractFrozenArchive(built[0]!.path, unpacked);
+    const proof = fs.readFileSync(path.join(unpacked, '.omnitron-esbuild-recovery.json'), 'utf8');
+    expect(JSON.parse(proof)).toMatchObject({ commit, profile, workspace: 'portal', directory: dir });
+    const closure = fs.readFileSync(path.join(unpacked, '.omnitron-closure.json'), 'utf8');
+    expect(JSON.parse(closure).payloadSha256).toEqual(await releaseTreeDigest(unpacked, true, false, ['.omnitron-closure.json']));
+    const products = await releaseArtifactSources(f.workspace, commit, built);
+    const manifest = assembleManifest({ ...products, artifactFailures: failed, id: 'release', project: { repo: 'sample', commit },
+      omni: { repo: 'platform', commit: '1'.repeat(40) }, builtBy: 'test', builtAt: new Date(0), omnitron: 'fixture',
+      gates: [], packages: [] });
+    validateReleaseOrigins(manifest);
+    expect(manifest.artifacts).toMatchObject([{ esbuildRecoverySha256: sha(proof), closureSha256: sha(closure),
+      packageSource: { migrationPrograms: [program] }, launch: { mode: 'bootstrap', file: entry.bootstrap } }]);
+    await expect(builder.buildApp({ ...entry, releaseEntry: program.release }, options)).rejects.toThrow(/bootstrap/);
+    await expect(builder.buildApp({ ...entry, requestOnlyEntry: 'dist/alternate.js' }, options)).rejects.toThrow(/alternate launch/);
+    await expect(builder.buildApp(entry, { ...options, migrationPrograms: new Map() })).rejects.toThrow(/declared migration/);
+    await expect(builder.buildApp(entry, { ...options, projectCommit: f.commit })).rejects.toThrow(/differs from Git/);
+    await expect(builder.buildApp(entry, { skipBuild: true, releaseCheckouts: [f.root] })).rejects.toThrow(/pinned release commit/);
+    f.write(pkgName, JSON.stringify(metadata));
+    await expect(builder.buildApp(entry, options)).rejects.toThrow(/differs from Git/);
+    f.write('portal/apps/api/dist/.omnitron-esbuild-recovery.json', '{}');
+    await expect(builder.buildApp(entry, options)).rejects.toThrow(/Reserved release metadata/);
+  }, 30_000);
 
   it('binds the entire local ESM registry to immutable Git blobs and its independently staged release', async () => {
     const f = fixture(), dir = 'apps/api', pkg = path.join(f.workspace, dir);

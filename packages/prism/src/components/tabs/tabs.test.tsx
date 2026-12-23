@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { TabPanel, Tabs } from './tabs.js';
 
 describe('Tabs', () => {
@@ -76,6 +77,83 @@ describe('Tabs', () => {
     });
   });
   describe('panel rendering', () => {
+    it('keeps inactive targets mounted but releases their content and tab stop', async () => {
+      const user = userEvent.setup();
+      render(
+        <Tabs aria-label="Sections">
+          <TabPanel value="guide" label="Guide">Read this first</TabPanel>
+          <TabPanel value="editor" label="Editor" tabIndex={-1}>
+            <input aria-label="Title" />
+          </TabPanel>
+        </Tabs>
+      );
+      const guide = screen.getByRole('tab', { name: 'Guide' });
+      const editor = screen.getByRole('tab', { name: 'Editor' });
+      const readingPanel = screen.getByRole('tabpanel', { name: 'Guide' });
+      const editingPanel = document.getElementById(editor.getAttribute('aria-controls')!);
+      expect(editingPanel).toHaveAttribute('hidden');
+      expect(editingPanel).toBeEmptyDOMElement();
+      await user.click(guide);
+      await user.tab();
+      expect(readingPanel).toHaveFocus();
+
+      await user.click(editor);
+      expect(screen.getByRole('tabpanel', { name: 'Editor' })).toBe(editingPanel);
+      expect(readingPanel).toHaveAttribute('hidden');
+      expect(readingPanel).toHaveAttribute('tabindex', '-1');
+      expect(readingPanel).toBeEmptyDOMElement();
+      await user.tab();
+      expect(screen.getByRole('textbox', { name: 'Title' })).toHaveFocus();
+    });
+
+    it('preserves hidden state with keepMounted and honors an item override of the group tab stop', () => {
+      render(
+        <Tabs
+          keepMounted
+          panelTabIndex={-1}
+          tabs={[
+            { value: 'edit', label: 'Edit', content: <input aria-label="Draft" /> },
+            { value: 'read', label: 'Read', content: 'Preview', panelTabIndex: 0 },
+          ]}
+        />
+      );
+      expect(screen.getByRole('tabpanel')).toHaveAttribute('tabindex', '-1');
+      const draft = screen.getByRole('textbox');
+      fireEvent.change(draft, { target: { value: 'Unfinished' } });
+      fireEvent.click(screen.getByRole('tab', { name: 'Read' }));
+      expect(screen.getByRole('tabpanel')).toHaveAttribute('tabindex', '0');
+      expect(draft).not.toBeVisible();
+      fireEvent.click(screen.getByRole('tab', { name: 'Edit' }));
+      expect(screen.getByRole('textbox')).toHaveValue('Unfinished');
+    });
+
+    it('keeps unique reciprocal IDs across strips and reordering with whitespace in values', () => {
+      const items = [
+        { value: 'a b', label: 'First', content: 'One' },
+        { value: 'a%20b', label: 'Second', content: 'Two' },
+      ];
+      const draw = (tabs: typeof items) => (
+        <>
+          <Tabs tabs={tabs} aria-label="Left" />
+          <Tabs tabs={items} aria-label="Right" />
+        </>
+      );
+      const { rerender } = render(draw(items));
+      const tabs = screen.getAllByRole('tab');
+      const ids = tabs.map((tab) => tab.getAttribute('aria-controls')!);
+      expect(new Set(ids).size).toBe(4);
+      rerender(draw([...items].reverse()));
+      tabs.forEach((tab, index) => {
+        expect(tab).toBeInTheDocument();
+        expect(tab).toHaveAttribute('aria-controls', ids[index]);
+        expect(ids[index]).toMatch(/^\S+$/);
+        expect(tab.id).toMatch(/^\S+$/);
+        const panel = document.getElementById(ids[index]);
+        expect(panel).toHaveAttribute('role', 'tabpanel');
+        expect(panel).toHaveAttribute('aria-labelledby', tab.id);
+      });
+    });
+
     it('selects the first enabled TabPanel when the caller omits a default', () => {
       render(<Tabs aria-label="Manual">
         <TabPanel value="future" disabled>Coming soon</TabPanel>
@@ -131,6 +209,7 @@ describe('Tabs', () => {
         />
       );
       expect(container.querySelectorAll('[role="tabpanel"]')).toHaveLength(0);
+      for (const tab of screen.getAllByRole('tab')) expect(tab).not.toHaveAttribute('aria-controls');
     });
   });
 

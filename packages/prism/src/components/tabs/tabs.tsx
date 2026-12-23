@@ -28,6 +28,8 @@ export interface TabItem {
   icon?: ReactElement;
   /** Tab content */
   content?: ReactNode;
+  /** Override Tabs.panelTabIndex for this panel. */
+  panelTabIndex?: 0 | -1;
   /** Disabled state */
   disabled?: boolean;
   /** Show an individual close control. Requires Tabs.onClose. */
@@ -57,8 +59,10 @@ export interface TabsProps extends Omit<ComponentProps<typeof MuiTabs>, 'onChang
   onClose?: (value: string) => void;
   /** Tab panel children (alternative to tabs prop) */
   children?: ReactNode;
-  /** Keep unmounted tabs in DOM */
+  /** Keep the contents of hidden panels mounted. The panel elements always exist for aria-controls. */
   keepMounted?: boolean;
+  /** Active panel tab stop. Defaults to 0. Use -1 when the first content is already focusable. */
+  panelTabIndex?: 0 | -1;
   /**
    * Optional actions area rendered to the right of the tab strip
    * (e.g. a primary "Create" button). Mirrors the action slot on
@@ -103,6 +107,7 @@ export function Tabs({
   onClose,
   children,
   keepMounted = false,
+  panelTabIndex = 0,
   action,
   sx,
   ...muiProps
@@ -120,6 +125,7 @@ export function Tabs({
           label: props.label ?? props.value,
           icon: props.icon,
           content: props.children,
+          panelTabIndex: props.tabIndex,
           disabled: props.disabled,
           closable: props.closable,
           closeDisabled: props.closeDisabled,
@@ -135,6 +141,10 @@ export function Tabs({
   const currentAvailable = tabItems.some((item) => item.value === internalValue && !item.disabled);
   const value = controlledValue ?? (currentAvailable ? internalValue : firstEnabled);
   const id = useId();
+  // ARIA references are whitespace-separated. Preserve identity across reordering
+  // even when values include spaces or repeat in a different Tabs instance.
+  const tabId = (key: string) => `${id}-tab-${encodeURIComponent(key)}`;
+  const panelId = (key: string) => `${id}-panel-${encodeURIComponent(key)}`;
   const tabRefs = useRef(new Map<string, HTMLElement>());
   const closing = useRef<{ value: string; next?: string } | null>(null);
 
@@ -208,8 +218,8 @@ export function Tabs({
                   else tabRefs.current.delete(tab.value);
                 }}
                 component={closable ? 'div' : 'button'}
-                id={`${id}-tab-${tab.value}`}
-                aria-controls={tab.content === undefined ? undefined : `${id}-panel-${tab.value}`}
+                id={tabId(tab.value)}
+                aria-controls={tab.content === undefined ? undefined : panelId(tab.value)}
                 aria-label={tab.label}
                 aria-keyshortcuts={closable && !tab.closeDisabled ? 'Delete' : undefined}
                 value={tab.value}
@@ -277,7 +287,6 @@ export function Tabs({
       </Box>
       {tabItems.map((tab) => {
         const isActive = tab.value === value;
-        if (!isActive && !keepMounted) return null;
         // Strip-only usage (`tabs` entries without `content`):
         // the page renders its own content below the tabs and
         // just needs the navigation strip. Skipping the panel
@@ -289,11 +298,15 @@ export function Tabs({
             key={tab.value}
             role="tabpanel"
             hidden={!isActive}
-            id={`${id}-panel-${tab.value}`}
-            aria-labelledby={`${id}-tab-${tab.value}`}
-            sx={{ pt: 2 }}
+            id={panelId(tab.value)}
+            aria-labelledby={tabId(tab.value)}
+            tabIndex={isActive ? (tab.panelTabIndex ?? panelTabIndex) : -1}
+            sx={{
+              pt: 2,
+              '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 },
+            }}
           >
-            {tab.content}
+            {isActive || keepMounted ? tab.content : null}
           </Box>
         );
       })}
@@ -313,6 +326,8 @@ export interface TabPanelProps {
   icon?: ReactElement;
   /** Panel content */
   children?: ReactNode;
+  /** Override Tabs.panelTabIndex for this panel. */
+  tabIndex?: 0 | -1;
   /** Disabled state */
   disabled?: boolean;
   closable?: boolean;

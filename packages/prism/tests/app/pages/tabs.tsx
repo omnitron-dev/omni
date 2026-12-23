@@ -11,41 +11,10 @@ import MuiTabs from '@mui/material/Tabs';
 import Tab from '@mui/material/Tab';
 import Button from '@mui/material/Button';
 import { ThemeProvider, useTheme } from '@mui/material/styles';
-
-interface TabPanelProps {
-  children?: React.ReactNode;
-  index: number;
-  value: number;
-}
-
-function TabPanel({ children, value, index }: TabPanelProps) {
-  return (
-    <div
-      role="tabpanel"
-      hidden={value !== index}
-      id={`tabpanel-${index}`}
-      aria-labelledby={`tab-${index}`}
-      data-testid={`tabpanel-${index}`}
-    >
-      {value === index && <Box sx={{ p: 3 }}>{children}</Box>}
-    </div>
-  );
-}
-
-function a11yProps(index: number) {
-  return {
-    id: `tab-${index}`,
-    'aria-controls': `tabpanel-${index}`,
-  };
-}
+import { TabPanel, Tabs } from '../../../src/components/tabs';
 
 export function TabsTestPage() {
-  const [value, setValue] = useState(0);
   const [verticalValue, setVerticalValue] = useState(0);
-
-  const handleChange = (_event: React.SyntheticEvent, newValue: number) => {
-    setValue(newValue);
-  };
 
   const handleVerticalChange = (_event: React.SyntheticEvent, newValue: number) => {
     setVerticalValue(newValue);
@@ -64,32 +33,20 @@ export function TabsTestPage() {
         Horizontal Tabs
       </Typography>
       <Box sx={{ width: '100%', border: 1, borderColor: 'divider', borderRadius: 1 }}>
-        <Box sx={{ borderBottom: 1, borderColor: 'divider' }}>
-          <MuiTabs value={value} onChange={handleChange} aria-label="Demo tabs" data-testid="horizontal-tabs">
-            <Tab label="Overview" {...a11yProps(0)} data-testid="tab-overview" />
-            <Tab label="Details" {...a11yProps(1)} data-testid="tab-details" />
-            <Tab label="Settings" {...a11yProps(2)} data-testid="tab-settings" />
-            <Tab label="History" {...a11yProps(3)} data-testid="tab-history" />
-          </MuiTabs>
-        </Box>
-        <TabPanel value={value} index={0}>
-          <Typography data-testid="content-overview">
-            Overview content - This is the main dashboard view with summary information.
-          </Typography>
-        </TabPanel>
-        <TabPanel value={value} index={1}>
-          <Typography data-testid="content-details">
-            Details content - Detailed information about the selected item.
-          </Typography>
-        </TabPanel>
-        <TabPanel value={value} index={2}>
-          <Typography data-testid="content-settings">
-            Settings content - Configure your preferences and options here.
-          </Typography>
-        </TabPanel>
-        <TabPanel value={value} index={3}>
-          <Typography data-testid="content-history">History content - View past activities and changes.</Typography>
-        </TabPanel>
+        <Tabs aria-label="Demo tabs" data-testid="horizontal-tabs">
+          <TabPanel value="overview" label="Overview">
+            <Typography data-testid="content-overview">Overview content</Typography>
+          </TabPanel>
+          <TabPanel value="item details" label="Details">
+            <Typography data-testid="content-details">Details content</Typography>
+          </TabPanel>
+          <TabPanel value="settings" label="Settings" tabIndex={-1}>
+            <Button data-testid="content-settings">Edit preferences</Button>
+          </TabPanel>
+          <TabPanel value="history" label="History">
+            <Typography data-testid="content-history">History content</Typography>
+          </TabPanel>
+        </Tabs>
       </Box>
 
       {/* Vertical Tabs */}

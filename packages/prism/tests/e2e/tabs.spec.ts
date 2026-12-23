@@ -105,18 +105,20 @@ test.describe('Horizontal Tabs', () => {
     await expect(page.getByRole('tab', { name: 'Settings' })).toBeFocused();
   });
 
-  test('should have proper ARIA attributes', async ({ page }) => {
+  test('keeps a reciprocal ARIA target for each tab even before its content mounts', async ({ page }) => {
     const tablist = page.getByRole('tablist', { name: 'Demo tabs' });
-    await expect(tablist).toBeVisible();
-
-    // Check tab-panel association
-    const overviewTab = page.getByRole('tab', { name: 'Overview' });
-    const tabId = await overviewTab.getAttribute('id');
-    const ariaControls = await overviewTab.getAttribute('aria-controls');
-
-    // Panel should reference the tab
-    const panel = page.locator(`#${ariaControls}`);
-    await expect(panel).toHaveAttribute('aria-labelledby', tabId!);
+    const tabs = tablist.getByRole('tab');
+    await expect(tabs).toHaveCount(4);
+    for (const tab of await tabs.all()) {
+      const target = await tab.getAttribute('aria-controls');
+      expect(target).toMatch(/^\S+$/);
+      const panel = page.locator(`[role="tabpanel"][id="${target}"]`);
+      await expect(panel).toHaveAttribute('aria-labelledby', (await tab.getAttribute('id'))!);
+      if ((await tab.getAttribute('aria-selected')) === 'false') {
+        await expect(panel).toBeHidden();
+        await expect(panel).toBeEmpty();
+      }
+    }
   });
 });
 
@@ -217,15 +219,21 @@ test.describe('Tab Focus Management', () => {
     await expect(detailsTab).toBeFocused();
   });
 
-  test('should be able to tab into tab panel content', async ({ page }) => {
-    // Click Details tab
-    await page.getByRole('tab', { name: 'Details' }).click();
-
-    // Tab into panel
+  test('Tab reaches static text, Shift+Tab returns to the selected tab', async ({ page }) => {
+    await page.getByRole('tab', { name: 'Overview' }).focus();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
     await page.keyboard.press('Tab');
+    const panel = page.getByRole('tabpanel', { name: 'Details' });
+    await expect(panel).toBeFocused();
+    await expect(panel).toHaveCSS('outline-style', 'solid');
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.getByRole('tab', { name: 'Details' })).toBeFocused();
+  });
 
-    // Content should be reachable (focus should move into panel area)
-    const panel = page.getByTestId('tabpanel-1');
-    await expect(panel).toBeVisible();
+  test('a panel can hand focus directly to its first control', async ({ page }) => {
+    await page.getByRole('tab', { name: 'Settings' }).press('Enter');
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('button', { name: 'Edit preferences' })).toBeFocused();
   });
 });

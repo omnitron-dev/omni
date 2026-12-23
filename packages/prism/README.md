@@ -61,6 +61,8 @@ Use `ThemeModeIcon` from `@omnitron-dev/prism/icons` for the selected `light`, `
 
 `Tabs` accepts a `tabs` array or `TabPanel` children. An uncontrolled strip starts on the first enabled tab or the supplied `defaultValue`. If its selected tab disappears or becomes disabled, the strip selects an available panel. Pass `value` and `onChange` when the surrounding application owns selection.
 
+The active panel is a keyboard tab stop by default, so readers can reach static text with Tab. For panels that start with a link or control, set `panelTabIndex={-1}` on `Tabs` to move directly to that control. Override this per panel with `TabItem.panelTabIndex` or `<TabPanel tabIndex={0}>`. Each tab with content keeps its `aria-controls` target while hidden. Set `keepMounted` to preserve the contents and their state across switches. Omit `content` for a navigation strip with externally rendered content.
+
 The map entry includes its matching MapLibre worker. Consumers can use `@omnitron-dev/prism/components/map` without configuring a separate worker asset. An explicit `workerUrl` selects a consumer-managed worker when deployment policy requires one.
 
 The documentation catalog pairs rendered examples with their checked-in TypeScript modules. Examples use the public package entries and cover forms, navigation, tables, charts, maps, editors and research documents.

@@ -98,7 +98,7 @@ async function standbyFixture(provider: boolean, register = true) {
   // Keep the fixture's package links outside its signed tree. The module
   // records its top-level import separately from its application startup.
   await fs.unlink(path.join(root, '.omnitron-release.json'));
-  await linkFixtureDependencies(root, ['@omnitron-dev/titan', 'reflect-metadata']);
+  await linkFixtureDependencies(root);
   const directory = path.join(root, 'installed'), dist = path.join(directory, 'dist');
   const log = path.join(root, 'calls');
   await fs.mkdir(dist, { recursive: true });

@@ -1,36 +1,28 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { BuildService } from '../../src/orchestrator/build-service.js';
 import type { IAppDefinition } from '../../src/config/types.js';
+import { linkFixtureDependencies } from '../helpers/installed-dependencies.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-definition-workspace-'));
 const runtime = path.join(root, 'runtime');
-const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src/orchestrator');
+const source = path.resolve(import.meta.dirname, '../../src/orchestrator');
 const builders: BuildService[] = [];
 let sequence = 0;
 
 beforeAll(async () => {
-  fs.mkdirSync(runtime);
-  fs.mkdirSync(path.join(root, 'node_modules'));
-  fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
-  // The child is a compiled reader with no TypeScript preload or Vitest.
-  const require = createRequire(import.meta.url);
-  fs.symlinkSync(path.dirname(require.resolve('esbuild/package.json')), path.join(root, 'node_modules/esbuild'), 'dir');
-  fs.mkdirSync(path.join(root, 'node_modules/@omnitron-dev'));
-  fs.symlinkSync(path.resolve(path.dirname(require.resolve('@omnitron-dev/titan')), '..'), path.join(root, 'node_modules/@omnitron-dev/titan'), 'dir');
-  await build({ entryPoints: [path.join(source, '../shared/fresh-module-reader.ts')], outdir: path.join(root, 'shared'),
-    platform: 'node', target: 'node22', format: 'esm', bundle: false });
-  await build({ entryPoints: [path.join(source, '../release/closure-library-path.ts')], outdir: path.join(root, 'release'),
-    platform: 'node', target: 'node22', format: 'esm', bundle: true, packages: 'external' });
+  // Follow the reader's relative imports, keeping its installed dependencies
+  // out of the application workspace's module search path.
+  await linkFixtureDependencies(runtime);
+  fs.writeFileSync(path.join(runtime, 'package.json'), '{"type":"module"}');
   await build({
-    entryPoints: ['bootstrap-loader', 'bootstrap-loader-child', 'ts-compiler', 'runtime-package-resolution'].map(name => path.join(source, name + '.ts')),
-    outdir: runtime, platform: 'node', target: 'node22', format: 'esm', bundle: false,
+    entryPoints: ['bootstrap-loader', 'bootstrap-loader-child'].map(name => path.join(source, name + '.ts')),
+    outdir: runtime, platform: 'node', target: 'node22', format: 'esm', bundle: true, packages: 'external',
   });
 });
 afterEach(async () => {
@@ -67,20 +59,35 @@ export default { name: current.value + '-' + marker, processes: [{ name: 'worker
   return { project, app, kit, bootstrap, change };
 }
 
-function plainRead(bootstrap: string, fresh: boolean) {
+function runReader(bootstrap: string, fresh: boolean) {
   const script = fresh
     ? `const { loadBootstrapConfig } = await import(${JSON.stringify(pathToFileURL(path.join(runtime, 'bootstrap-loader.js')).href)}); console.log(JSON.stringify(await loadBootstrapConfig(${JSON.stringify(bootstrap)}, { devMode: true, freshModuleGraph: true })));`
     : `console.log(JSON.stringify((await import(${JSON.stringify(pathToFileURL(bootstrap).href)})).default));`;
   const env = { ...process.env };
   delete env['NODE_OPTIONS'];
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: root, env, encoding: 'utf8', timeout: 20_000,
   });
+}
+
+function plainRead(bootstrap: string, fresh: boolean) {
+  const result = runReader(bootstrap, fresh);
   expect(result.status, result.stderr || result.error?.message).toBe(0);
   return JSON.parse(result.stdout.trim()) as IAppDefinition;
 }
 
 describe('one workspace source policy for definitions and worker builds', () => {
+  it('checks executable rate limit options in the compiled child before projecting data', () => {
+    const { bootstrap } = fixture();
+    fs.writeFileSync(bootstrap, `export default { name: 'example', processes: [
+      { name: 'api', module: './worker.ts', transports: { http: { port: 8080 } },
+        rateLimit: { keyGenerator: () => 'shared' } }
+    ] };`);
+    const result = runReader(bootstrap, true);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('has an invalid rateLimit');
+  });
+
   it.each([false, true])('reads .js specifiers and decorators with a plain Node fresh reader (import-only=%s)', (importOnly) => {
     const f = fixture(importOnly);
     expect(plainRead(f.bootstrap, true).name).toBe('first-prebuilt-runtime-value');

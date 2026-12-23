@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Lumen UI provides `ArticleFeed`, `ArticleCover` and `orderArticles`. Static cards show the newest articles first, preserve heading anchors, reserve image space and format publication dates in UTC. Eight languages include localized labels.
+- The Lumen `documentIndex` callback can include the same ordered list of visible articles in Markdown mirrors and `llms-full.txt`. It resolves the published routes and respects audience restrictions.
+- Managed processes can set `rateLimit` in `defineSystem`. HTTP requests, batch entries and WebSocket traffic share a budget in each worker. The process manager retains a separate health channel.
+- Netron React's multi-backend client exposes `removeQueries()` and `clear()`. Mounted views reset their results and stay subscribed to later writes.
+
+### Changed
+
+- Lumen reuses one Markdown rendering per visible document for both static exports. Search recognizes uppercase abbreviations in parentheses in titles and first-level headings, including full-width forms. Literal matches remain first.
+- Prism tab panels accept an explicit tab order. By default the selected panel is keyboard accessible, including when it contains only text. Inactive panels keep stable accessibility targets while their content can still unmount.
+
+### Fixed
+
+- Netron React honors invalidation on remount, including queries with infinite freshness and cached paginated results. Superseded responses and errors no longer overwrite newer cache writes.
+- Titan and the process manager coordinate shutdown so that a managed worker handles signals once and reports a failing exit on fatal errors.
+- Full-stop deployments can recover from a confirmed refusal before launch. Recovery rechecks the pinned return release before restoring it. Linux service tests cover automatic owner and guardian recovery with a fixed backend.
+- Updated the locked dependency graph to domutils 4.1.1 and es-toolkit 1.53.2.
+
 ## [0.4.31] - 2026-12-22
 
 ### Added

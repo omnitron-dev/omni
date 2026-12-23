@@ -11,6 +11,7 @@ import Collapse from '@mui/material/Collapse';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { alpha } from '@mui/material/styles';
+import { preventCurrentPageNavigation } from './current-page-navigation.js';
 
 export interface DocSidebarItem {
   id: string;
@@ -21,10 +22,12 @@ export interface DocSidebarItem {
   children?: DocSidebarItem[];
 }
 
-interface DocSidebarProps {
+export interface DocSidebarProps {
   items: DocSidebarItem[];
   activeId?: string;
   onItemClick?: (item: DocSidebarItem) => void;
+  /** Called after cancelling a redundant native link, e.g. to close a mobile drawer. onItemClick takes precedence. */
+  onCurrentPageClick?: (item: DocSidebarItem) => void;
   title?: string;
   compact?: boolean;
 }
@@ -34,9 +37,13 @@ const MAX_LABEL_LINES = 2;
 function navigateToItem(
   event: React.MouseEvent<HTMLElement>,
   item: DocSidebarItem,
-  onItemClick: DocSidebarProps['onItemClick']
+  onItemClick: DocSidebarProps['onItemClick'],
+  onCurrentPageClick: DocSidebarProps['onCurrentPageClick']
 ) {
-  if (!onItemClick) return;
+  if (!onItemClick) {
+    if (item.href && preventCurrentPageNavigation(event, { trailingSlash: 'ignore' })) onCurrentPageClick?.(item);
+    return;
+  }
   if (item.href) {
     // Let the browser handle modified clicks and opening a link in a new tab.
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -173,7 +180,7 @@ function useSidebarScroll(
   return hasScrollOwner ? () => scheduleReveal.current?.() : undefined;
 }
 
-export function DocSidebar({ items, activeId, onItemClick, title, compact = false }: DocSidebarProps) {
+export function DocSidebar({ items, activeId, onItemClick, onCurrentPageClick, title, compact = false }: DocSidebarProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const hasActivePage = activeId !== undefined && containsPage(items, activeId);
   const revealAfterExpansion = useSidebarScroll(rootRef, { activeId, title, firstItem: items[0]?.id }, compact, hasActivePage);
@@ -195,7 +202,7 @@ export function DocSidebar({ items, activeId, onItemClick, title, compact = fals
                 aria-label={item.label}
                 aria-current={activeId === item.id ? 'page' : undefined}
                 selected={activeId === item.id}
-                onClick={(event: React.MouseEvent<HTMLElement>) => navigateToItem(event, item, onItemClick)}
+                onClick={(event: React.MouseEvent<HTMLElement>) => navigateToItem(event, item, onItemClick, onCurrentPageClick)}
                 sx={{
                   minHeight: 40,
                   width: '100%',
@@ -243,6 +250,7 @@ export function DocSidebar({ items, activeId, onItemClick, title, compact = fals
               item={item}
               activeId={activeId}
               onItemClick={onItemClick}
+              onCurrentPageClick={onCurrentPageClick}
               onReveal={revealAfterExpansion}
               depth={0}
             />
@@ -261,12 +269,14 @@ function SidebarNode({
   item,
   activeId,
   onItemClick,
+  onCurrentPageClick,
   onReveal,
   depth,
 }: {
   item: DocSidebarItem;
   activeId?: string;
   onItemClick?: (item: DocSidebarItem) => void;
+  onCurrentPageClick?: DocSidebarProps['onCurrentPageClick'];
   onReveal?: () => void;
   depth: number;
 }) {
@@ -303,7 +313,7 @@ function SidebarNode({
           {...(isCategory && disclosure)}
           selected={isActive}
           onClick={
-            isCategory ? toggle : (event: React.MouseEvent<HTMLElement>) => navigateToItem(event, item, onItemClick)
+            isCategory ? toggle : (event: React.MouseEvent<HTMLElement>) => navigateToItem(event, item, onItemClick, onCurrentPageClick)
           }
           sx={{
             pl: 1.5 + depth * 1.5,
@@ -373,6 +383,7 @@ function SidebarNode({
                 item={child}
                 activeId={activeId}
                 onItemClick={onItemClick}
+                onCurrentPageClick={onCurrentPageClick}
                 onReveal={onReveal}
                 depth={depth + 1}
               />

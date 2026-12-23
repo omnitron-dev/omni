@@ -71,6 +71,21 @@ The documentation catalog pairs rendered examples with their checked-in TypeScri
 
 ## Navigation and focus
 
+For a native anchor marked `aria-current="page"`, call
+`preventCurrentPageNavigation(event)` from
+`@omnitron-dev/prism/components/doc-layout` in the anchor's own click
+handler. It returns true when it cancelled a repeat selection of the
+current document. The optional `{ trailingSlash: 'ignore' }` treats one
+final slash as an alias. Explicit query and fragment links, downloads,
+non-self targets, modified clicks and section links remain native.
+The helper never writes history, moves focus or scrolls the document.
+
+`DocSidebar` applies this rule to current links in both compact and full
+layouts, treating a single final slash as an alias. Pass
+`onCurrentPageClick` to dismiss a mobile panel after a repeat selection.
+An explicit `onItemClick` owns routing and takes precedence. Ordinary
+Prism buttons and links keep their native behavior.
+
 The `Menu` component accepts `aria-label` or `aria-labelledby` for the menu list. A temporary `Drawer` can receive a `returnFocusRef` to its trigger and a `fallbackFocusRef` to a visible alternative if a layout change hides or removes that trigger. Focus returns after the exit transition without scrolling the page.
 
 For server-rendered links, import `useDocSidebarScroll` from `@omnitron-dev/prism/components/doc-layout`. Call `useDocSidebarScroll(rootRef, { title, firstItem, activeId })` with a ref to the inner navigation, a stable first item ID and the active document ID. Mark the current link with `aria-current="page"` and place the navigation inside its scrolling region. Set `enabled: false` to suspend restoration.

@@ -6,6 +6,7 @@ import { parseIslandProps, parseHydrationTrigger } from '@omnitron-dev/lumen-ast
 import { LumenContext, getIslandComponent, type LumenContextValue, type IslandComponent, type IslandRegistry } from './context.js';
 import { setupTrigger, type HydrationTrigger } from './triggers.js';
 import { DocumentTabs } from './document-tabs.js';
+import { enhanceCurrentPageLinks } from '../navigation/current-page.js';
 import { ISLAND_SELECTOR, IslandGestures, replacePreview } from './portal-handoff.js';
 
 export interface LumenShellProps {
@@ -376,6 +377,7 @@ function LumenShellProvider({
   islands = {},
 }: Omit<LumenShellProps, 'disablePrismProvider'>): React.JSX.Element {
   const [dynamicIslands, setDynamicIslands] = useState<IslandRegistry>({});
+  useEffect(() => typeof document === 'undefined' ? undefined : enhanceCurrentPageLinks(document), [currentPath]);
   const [activeIslands, setActiveIslands] = useState<Set<string>>(() => new Set());
 
   const mergedIslands = useMemo<IslandRegistry>(() => ({ LumenDocumentTabs: DocumentTabs, ...islands, ...dynamicIslands }), [islands, dynamicIslands]);

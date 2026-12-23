@@ -50,6 +50,51 @@ React and React DOM 19 are required. The Lumen builder supplies default layout s
 
 Browser applications can install `@omnitron-dev/lumen-ui` and its React peers directly. The UI uses Lumen AST for island properties, code highlighting, diagrams and playground execution. Its semantic search tab accepts a host-supplied RPC client. The knowledge base and its native SurrealDB driver belong to the server integration. Install `@omnitron-dev/lumen` in the project that builds the static site.
 
+## Re-selecting the current page
+
+For a static header outside the React root, mark each link at render time.
+Use `page` for the document itself, `location` for a section that contains
+it and `undefined` for other links. Include the locale and base path in
+the URL. The same helper works on a brand link to the home page.
+
+```tsx
+import { Button } from '@omnitron-dev/prism/ui'
+import { staticPageLinkProps } from '@omnitron-dev/lumen-ui/layout'
+
+<Button component="a" {...staticPageLinkProps(href, current, {
+  trailingSlash: 'ignore',
+  fallback: 'label',
+})}>{label}</Button>
+```
+
+The default fallback keeps the native `href`. With `fallback: 'label'`,
+the current page alone starts as a disabled link without an `href` or a
+Tab stop. Choose that option for an ordinary same-origin page link when
+no-script readers should stay on the page. Leave downloads and alternate
+targets as native links. `LumenShell` attaches a listener directly to each
+marked anchor before restoring its link and keyboard behavior. For static
+HTML inserted independently, call `enhanceCurrentPageLinks(container)`
+and run the returned cleanup when removing the content.
+
+For React components, attach the handler to the actual link. On mobile,
+let the drawer close and return focus to the opener after a repeat.
+
+```tsx
+import { preventCurrentPageNavigation } from '@omnitron-dev/lumen-ui/layout'
+
+<a href={href} aria-current={current} onClick={event => {
+  if (preventCurrentPageNavigation(event, { trailingSlash: 'ignore' })) closeDrawer()
+}}>{label}</a>
+```
+
+The helper checks the live origin and path, including the document base.
+Its default is exact path matching. Use `ignore` only when the site treats a
+single final slash as an alias. Selecting a plain page link preserves the
+reader's query, fragment, scroll and history. Explicit queries, fragments,
+new tabs, modified clicks and other destinations keep browser behavior.
+`LumenNavbar` applies this to active items and to a logo with `active: true`.
+Its menus close after normal selection even when navigation is cancelled.
+
 ## Current section navigation
 
 `DocSectionNav` from `/layout` renders native anchor links on the server. Mount it as an island to track the current section of an existing document:

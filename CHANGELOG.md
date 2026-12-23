@@ -15,11 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Lumen `documentIndex` callback can include the same ordered list of visible articles in Markdown mirrors and `llms-full.txt`. It resolves the published routes and respects audience restrictions.
 - Managed processes can set `rateLimit` in `defineSystem`. HTTP requests, batch entries and WebSocket traffic share a budget in each worker. The process manager retains a separate health channel.
 - Netron React's multi-backend client exposes `removeQueries()` and `clear()`. Mounted views reset their results and stay subscribed to later writes.
+- The Omnitron recovery SDK checks imported release histories in nested workspaces. Isolated QA can retain the ten protocol 3 observation pairs and review a separately approved change to application handlers. The builder records static migration imports for supported package-local ESM programs. A successful rehearsal grants no deployment authority.
+- Offline archive inspection can inventory a web subtree and compare native outputs across independently verified producer commits. It keeps mount and serving checks separate.
+- The repository's Xec commands `prepare-xec-archives` and `verify-xec-archives` collect original registry archives and verify the reachable Xec dependency graph against workspace locks offline.
 
 ### Changed
 
 - Lumen reuses one Markdown rendering per visible document for both static exports. Search recognizes uppercase abbreviations in parentheses in titles and first-level headings, including full-width forms. Literal matches remain first.
 - Prism tab panels accept an explicit tab order. By default the selected panel is keyboard accessible, including when it contains only text. Inactive panels keep stable accessibility targets while their content can still unmount.
+- Prism document sidebars and active Lumen navigation links preserve the current page on repeat selection. Static headers can opt in with `staticPageLinkProps`. Explicit fragment and query destinations, modified clicks and different pages continue to navigate normally.
+- The native QA verifier identity includes transcript verification and canonical serialization. Use matching controller and qualification worker builds.
 
 ### Fixed
 

@@ -2,6 +2,7 @@ import React, { useId, useState } from 'react';
 import clsx from 'clsx';
 import { Box, Button, IconButton, Link, Menu, MenuItem, Stack, TextField, Typography } from '@omnitron-dev/prism/ui';
 import { ChevronDownIcon, SearchIcon, ThemeModeIcon } from '@omnitron-dev/prism/icons';
+import { preventCurrentPageNavigation, staticPageLinkProps } from './current-page.js';
 
 export interface LumenNavbarItem {
   label: string;
@@ -14,7 +15,7 @@ export interface LumenNavbarItem {
 
 export interface LumenNavbarProps {
   title?: string;
-  logo?: { src: string; alt?: string; href?: string };
+  logo?: { src: string; alt?: string; href?: string; active?: boolean };
   items?: LumenNavbarItem[];
   versions?: string[];
   currentVersion?: string;
@@ -37,7 +38,11 @@ function menuItems(items: LumenNavbarItem[], onClose: () => void, group = ''): R
     ];
     const href = item.to || item.href;
     return <MenuItem key={key} component="a" href={href} disabled={!href} selected={item.active}
-      aria-current={item.active ? 'page' : undefined} onClick={onClose}
+      aria-current={item.active ? 'page' : undefined} onClick={event => {
+        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+        preventCurrentPageNavigation(event, { trailingSlash: 'ignore' });
+        onClose();
+      }}
       target={item.external ? '_blank' : undefined} rel={item.external ? 'noopener noreferrer' : undefined}>
       {item.label}
     </MenuItem>;
@@ -58,7 +63,8 @@ function NavbarItem({ item }: { item: LumenNavbarItem }): React.JSX.Element {
   </>;
   const href = item.to || item.href;
   if (!href) return <Button disabled>{item.label}</Button>;
-  return <Button href={href} color="inherit" aria-current={item.active ? 'page' : undefined}
+  return <Button component="a" {...staticPageLinkProps(href, item.active ? 'page' : undefined, { trailingSlash: 'ignore' })} color="inherit"
+    onClick={event => preventCurrentPageNavigation(event, { trailingSlash: 'ignore' })}
     target={item.external ? '_blank' : undefined} rel={item.external ? 'noopener noreferrer' : undefined}>
     {item.label}
   </Button>;
@@ -83,7 +89,8 @@ export function LumenNavbar({
     <Box component="nav" className={clsx('lumen-navbar', className)} aria-label="Main navigation"
       sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
       <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }} className="lumen-navbar-brand">
-        {logo?.src && <Link href={logo.href || '/'} className="lumen-navbar-logo-link">
+        {logo?.src && <Link {...staticPageLinkProps(logo.href || '/', logo.active ? 'page' : undefined, { trailingSlash: 'ignore' })}
+          onClick={event => preventCurrentPageNavigation(event, { trailingSlash: 'ignore' })} className="lumen-navbar-logo-link">
           <img src={logo.src} alt={logo.alt || title || ''} className="lumen-navbar-logo" />
         </Link>}
         {title !== undefined && <Typography component="span" variant="subtitle1">{title}</Typography>}

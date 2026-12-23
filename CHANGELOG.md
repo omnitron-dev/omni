@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prism writes the MapLibre worker next to its browser chunks when a build selects a custom output directory.
 - Netron React honors invalidation on remount, including queries with infinite freshness and cached paginated results. Superseded responses and errors no longer overwrite newer cache writes.
 - Titan and the process manager coordinate shutdown so that a managed worker handles signals once and reports a failing exit on fatal errors.
 - Full-stop deployments can recover from a confirmed refusal before launch. Recovery rechecks the pinned return release before restoring it. Linux service tests cover automatic owner and guardian recovery with a fixed backend.

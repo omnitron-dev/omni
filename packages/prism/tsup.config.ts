@@ -1,5 +1,5 @@
 import { copyFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'tsup';
 import { reactClientEntries } from '../../scripts/react-client-entries.mjs';
@@ -8,11 +8,6 @@ import manifest from './package.json';
 export default defineConfig([
   // Main library build (React components)
   {
-    // MapLibre derives its module worker URL dynamically. Ship its original distribution
-    // beside the browser chunks so consumer bundlers can fingerprint the real asset.
-    onSuccess: async () => {
-      await copyFile(new URL(import.meta.resolve('maplibre-gl/dist/maplibre-gl-worker.mjs')), 'dist/maplibre-gl-worker.mjs');
-    },
     entry: {
       index: 'src/index.ts',
       'theme/index': 'src/theme/index.ts',
@@ -100,6 +95,7 @@ export default defineConfig([
           if (dirname(importer) === tabsDirectory) {
             return { path: `@mui/material/${path.split('/')[1]}`, external: true };
           }
+          return undefined;
         });
       },
     }],
@@ -126,8 +122,18 @@ export default defineConfig([
     esbuildOptions(options) {
       options.jsx = 'automatic';
     },
-    plugins: [reactClientEntries((entry: string) =>
-      !['http/index', 'registry/index', 'types/index', 'internal/research-parser'].includes(entry))],
+    plugins: [
+      reactClientEntries((entry: string) =>
+        !['http/index', 'registry/index', 'types/index', 'internal/research-parser'].includes(entry)),
+      {
+        name: 'maplibre-module-worker',
+        // The browser chunks use a relative URL, including builds with a custom output directory.
+        async buildEnd() {
+          const worker = 'maplibre-gl-worker.mjs';
+          await copyFile(new URL(import.meta.resolve('maplibre-gl/dist/maplibre-gl-worker.mjs')), join(this.options.outDir, worker));
+        },
+      },
+    ],
   },
   // CLI build (Node.js)
   {

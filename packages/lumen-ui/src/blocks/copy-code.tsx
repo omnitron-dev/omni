@@ -71,8 +71,9 @@ export function CopyCode({ code, labels, locale, staticSlot }: CopyCodeProps): R
     <Tooltip title={message || text.copy}>
       <IconButton type="button" size="small" aria-label={text.copy} onClick={() => { void copy(code); }}
         color={state === 'error' ? 'error' : state === 'success' ? 'success' : 'default'}
-        sx={{ width: 32, height: 32, displayPrint: 'none',
-          '&.Mui-focusVisible, &:focus-visible': { outline: '2px solid currentColor', outlineOffset: 2 } }}>
+        sx={theme => ({ width: 32, height: 32, displayPrint: 'none',
+          ...(state === 'idle' && { color: `var(--lumen-muted, ${(theme.vars ?? theme).palette.action.active})` }),
+          '&.Mui-focusVisible, &:focus-visible': { outline: '2px solid currentColor', outlineOffset: 2 } })}>
         <Icon sx={{ fontSize: 18 }} />
       </IconButton>
     </Tooltip>

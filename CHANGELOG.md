@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Lumen reserves space for the copy icon during server rendering so that loading JavaScript after a reader scrolls keeps the same lines in view. Code labels and icons follow the page theme.
 - Prism writes the MapLibre worker next to its browser chunks when a build selects a custom output directory.
 - Netron React honors invalidation on remount, including queries with infinite freshness and cached paginated results. Superseded responses and errors no longer overwrite newer cache writes.
 - Titan and the process manager coordinate shutdown so that a managed worker handles signals once and reports a failing exit on fatal errors.

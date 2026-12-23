@@ -38,8 +38,9 @@ export function CodeBlock({ code = '', language = 'ts', locale, copyable = true,
   return <Box className="lumen-code-frame" sx={{
     position: 'relative', minWidth: 0, maxWidth: '100%', border: 1, borderColor: 'divider', borderRadius: 1, bgcolor: 'background.neutral',
   }}>
-    <Box sx={{ height: 40, display: 'flex', alignItems: 'center', pl: 2, pr: '4px', gap: 1, color: 'text.secondary',
-      fontSize: '0.75rem', fontFamily: 'var(--lumen-font-mono, ui-monospace, monospace)' }}>
+    <Box sx={theme => ({ height: 40, display: 'flex', alignItems: 'center', pl: 2, pr: '4px', gap: 1,
+      color: `var(--lumen-muted, ${(theme.vars ?? theme).palette.text.secondary})`,
+      fontSize: '0.75rem', fontFamily: 'var(--lumen-font-mono, ui-monospace, monospace)' })}>
       <Box component="span" title={language} sx={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{language}</Box>
       {copyable && code && <CopyCode staticSlot code={code} labels={labels} locale={locale} />}
     </Box>
@@ -59,7 +60,8 @@ export function CodeBlock({ code = '', language = 'ts', locale, copyable = true,
           {line.tokens.map((token, tokenIndex) => <span key={tokenIndex} style={token.style}>{token.content}</span>)}{line.ending}
         </React.Fragment>) : code}</code>
     </Box>
-    {active?.failed && <Box component="span" role="status" sx={{ display: 'block', fontSize: '0.75rem', color: 'text.secondary', mt: 0.5 }}>
+    {active?.failed && <Box component="span" role="status" sx={theme => ({ display: 'block', fontSize: '0.75rem', mt: 0.5,
+      color: `var(--lumen-muted, ${(theme.vars ?? theme).palette.text.secondary})` })}>
       {labels?.highlightUnavailable ?? 'Syntax highlighting is unavailable. The complete source is still shown.'}
     </Box>}
   </Box>;

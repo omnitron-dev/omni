@@ -18,6 +18,9 @@ const test = createBrowserTest('code-copy.html', { source: true, plugins: [{
       const { createElement } = await load('react');
       const { renderToStaticMarkup } = await load('react-dom/server');
       const { CodeBlock } = await load('@omnitron-dev/lumen-ui/blocks');
+      const { LumenShell } = await load('@omnitron-dev/lumen-ui/runtime');
+      const header = renderToStaticMarkup(createElement(LumenShell, { disablePrismProvider: true },
+        createElement('header', { dangerouslySetInnerHTML: { __html: renderCodeBlockHtml(hero, 'bash') } })));
       const frame = renderToStaticMarkup(createElement(CodeBlock, { code: expected, locale: 'fr-FR' }));
       const article = toHtmlSsr({ frontmatter: {}, toc: [], diagnostics: [], children: [
         { type: 'codeBlock', lang: 'ts', meta: 'twoslash',
@@ -26,7 +29,7 @@ const test = createBrowserTest('code-copy.html', { source: true, plugins: [{
           type: 'tabItem', label, children: [{ type: 'codeBlock', lang: 'bash', value: 'echo ' + label }],
         })) },
       ] });
-      return html.replace('SSR_FRAME', () => frame).replace('SSR_HERO', renderCodeBlockHtml(hero, 'bash'))
+      return html.replace('SSR_FRAME', () => frame).replace('<header>SSR_HERO</header>', () => header)
         .replace('SSR_ARTICLE', article).replace('SSR_LATE', renderCodeBlockHtml('echo later', 'bash'));
     });
   },
@@ -175,12 +178,75 @@ test('a statically rendered React example uses its header and preserves the exac
   expect(await page.evaluate(() => window.lastCopy)).toBe(expected);
 });
 
+test('the static language label and idle copy icon follow the surrounding theme together', async ({ page, url }) => {
+  await page.goto(url);
+  const frame = page.locator('#layout-block');
+  const label = frame.getByTitle('ts', { exact: true });
+  const button = frame.locator(control);
+  await expect(button).toBeVisible();
+  for (const color of ['rgb(148, 163, 184)', 'rgb(71, 85, 105)']) {
+    await frame.evaluate((node, value) => node.style.setProperty('--lumen-muted', value), color);
+    await expect(label).toHaveCSS('color', color);
+    await expect(button).toHaveCSS('color', color);
+  }
+});
+
+for (const width of [320, 390, 1440]) {
+  test('delayed scripts preserve reading position and code geometry at ' + width + 'px', async ({ page, url }) => {
+    await page.setViewportSize({ width, height: 610 });
+    const client = Promise.withResolvers();
+    await page.route('**/*.js', async route => {
+      await client.promise;
+      await route.continue();
+    });
+    const pre = page.locator('article > pre.lumen-code-block');
+    try {
+      await page.goto(url, { waitUntil: 'commit' });
+      await expect(pre).toBeVisible();
+      await page.addStyleTag({ content: 'header { padding-top: 80vh } main { padding-bottom: 120vh }' });
+      await page.evaluate(() => document.fonts.ready);
+      await pre.focus();
+      await pre.evaluate(element => {
+        element.scrollIntoView({ block: 'center' });
+        element.scrollLeft = element.scrollWidth;
+        const blocks = [document.querySelector('header pre'), element];
+        const snapshot = () => [window.scrollY, element === document.activeElement, ...blocks.flatMap(block => {
+          const box = block.getBoundingClientRect();
+          return [box.top, box.height, block.scrollLeft, block.querySelector('code').getBoundingClientRect().top];
+        })];
+        window.initial = snapshot();
+        window.shifts = [];
+        function measure() {
+          const position = snapshot();
+          if (position.some((value, index) => value !== window.initial[index])) window.shifts.push(position);
+          window.measure = requestAnimationFrame(measure);
+        }
+        measure();
+      });
+      await expect(page.locator(control)).toHaveCount(0);
+      expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+    } finally {
+      client.resolve();
+    }
+    await expect(pre.locator(control)).toBeVisible();
+    await expect(pre).toBeFocused();
+    const shifts = await page.evaluate(async () => {
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      cancelAnimationFrame(window.measure);
+      return window.shifts;
+    });
+    expect(shifts).toEqual([]);
+  });
+}
+
 test.describe('without JavaScript', () => {
   test.use({ javaScriptEnabled: false });
   test('SSR keeps selectable code and readable panels without inert buttons', async ({ page, url }) => {
     await page.goto(url);
     const pre = page.locator('header > pre');
     await expect(pre).toHaveAttribute('tabindex', '0');
+    expect(await pre.evaluate(node => getComputedStyle(node, '::before').content)).toBe('none');
     expect(await pre.locator('code').textContent()).toBe(hero);
     expect(await page.locator('article > pre').getAttribute('data-code')).toBe(expected);
     await expect(page.locator('.lumen-tab-item:visible')).toHaveCount(2);

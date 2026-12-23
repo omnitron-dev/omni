@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Lumen adds localized icon buttons for copying code from Markdown, home page examples, tabs, React blocks and diagram sources. Clipboard feedback is accessible by keyboard and screen reader. The original source remains selectable without JavaScript.
 - Lumen UI provides `ArticleFeed`, `ArticleCover` and `orderArticles`. Static cards show the newest articles first, preserve heading anchors, reserve image space and format publication dates in UTC. Eight languages include localized labels.
 - The Lumen `documentIndex` callback can include the same ordered list of visible articles in Markdown mirrors and `llms-full.txt`. It resolves the published routes and respects audience restrictions.
 - Managed processes can set `rateLimit` in `defineSystem`. HTTP requests, batch entries and WebSocket traffic share a budget in each worker. The process manager retains a separate health channel.

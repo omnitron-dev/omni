@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Копирование кода</title>
+<style>
+  body { margin: 0; padding: 12px; }
+  header { display: grid; grid-template-columns: minmax(0, 1fr); }
+  header > pre.lumen-code-block, article.lumen-doc pre {
+    box-sizing: border-box; min-width: 0; max-width: 100%; padding: 16px;
+    overflow: auto; font: 14px/1.6 monospace; border: 1px solid #bbb;
+  }
+  .lumen-twoslash-popup { display: none; }
+</style></head>
+<body>
+<header>SSR_HERO</header>
+<main>
+  SSR_ARTICLE
+  <section id="excluded">
+    <code>inline</code>
+    <pre class="lumen-code-block" data-lumen-copy="false" data-code="disabled"><code>disabled</code></pre>
+    <pre class="lumen-code-block lumen-diagram-source"><code>graph LR</code></pre>
+  </section>
+  <template id="late">SSR_LATE</template>
+  <section id="inserted"></section>
+  <section id="layout-block">SSR_FRAME</section>
+  <div id="root"></div>
+</main>
+<script type="module" src="./code-copy.tsx"></script>
+</body></html>

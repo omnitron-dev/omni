@@ -3,6 +3,7 @@ import { renderDiagramSvg } from '@omnitron-dev/lumen-ast/diagrams';
 import { diagramMediaStyle, useDiagramFontRevision } from '@omnitron-dev/prism/components/doc-layout';
 import { Button } from '@omnitron-dev/prism/ui';
 import { useTheme } from '@mui/material/styles';
+import { CopyCode } from '../blocks/copy-code.js';
 import { useLumen, useLumenLocale } from '../hydration/context.js';
 import { getLumenDiagramMessages, type LumenDiagramMessages } from './diagram-messages.js';
 
@@ -71,8 +72,11 @@ export function MermaidDiagram({ code, locale, messages }: MermaidDiagramProps):
     {state.status === 'ready' && <div ref={viewport} id={id} className="lumen-diagram-content" tabIndex={0} role="group"
       aria-label={text.diagram} style={{ overflowX: 'auto', minWidth: 0, maxWidth: '100%', scrollMarginBlockStart: '1rem' }}
       dangerouslySetInnerHTML={state.markup} />}
-    <details open={state.status === 'error'} className="lumen-diagram-source">
-      <summary>{text.source}</summary>
+    <details open={state.status === 'error'} className="lumen-diagram-source" style={{ position: 'relative' }}>
+      <summary style={{ minHeight: 40, boxSizing: 'border-box', paddingBlock: 8, paddingInlineEnd: 44 }}>{text.source}</summary>
+      <span style={{ position: 'absolute', insetBlockStart: 4, insetInlineEnd: 4 }}>
+        <CopyCode staticSlot code={code} locale={locale} />
+      </span>
       <pre className="lumen-code-block" tabIndex={0}><code>{code}</code></pre>
     </details>
   </>;

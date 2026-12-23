@@ -17,6 +17,7 @@ document.body.append(host);
 createRoot(host).render(
   React.createElement(LumenShell, {
     theme: document.body.dataset['theme'] ?? 'dark',
+    locale: document.documentElement.lang || 'en',
     currentPath: location.pathname,
     islands: { MermaidDiagram, ApiExplorer, NetronPlayground, Playground: NetronPlayground, DocSectionNav },
   })

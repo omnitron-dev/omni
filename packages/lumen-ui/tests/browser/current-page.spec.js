@@ -82,6 +82,31 @@ for (const method of ['modifier', 'middle']) test(method + ' click opens the res
   await expectReading(page, before);
 });
 
+test('modified clicks and downloads reach the browser without cancellation', async ({ page, url }) => {
+  const before = await startReading(page, url);
+  const link = page.locator('#label');
+  for (const modifier of ['Control', 'Meta', 'Shift']) {
+    await page.evaluate(() => {
+      delete window.alreadyCancelled;
+      // Observe after the shell, then suppress the browser's native popup in this check.
+      window.addEventListener('click', event => {
+        window.alreadyCancelled = event.defaultPrevented;
+        event.preventDefault();
+      }, { once: true });
+    });
+    // macOS maps physical Control-click to the context menu. Exercise the
+    // DOM modifier on that platform alongside the native Cmd-click test.
+    if (modifier === 'Control' && process.platform === 'darwin')
+      await link.dispatchEvent('click', { ctrlKey: true, bubbles: true, cancelable: true });
+    else await link.click({ modifiers: [modifier] });
+    expect(await page.evaluate(() => window.alreadyCancelled)).toBe(false);
+  }
+  await link.evaluate(el => el.setAttribute('download', 'example.html'));
+  const [file] = await Promise.all([page.waitForEvent('download'), link.click()]);
+  expect(file.suggestedFilename()).toBe('example.html');
+  await expectReading(page, before);
+});
+
 test('explicit fragments, queries, unmarked current links and changed paths navigate normally', async ({ page, url }) => {
   const before = await startReading(page, url);
   await page.getByRole('link', { name: 'Details' }).click();

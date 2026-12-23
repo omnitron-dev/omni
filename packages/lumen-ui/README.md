@@ -111,6 +111,24 @@ Each heading has `{ id, title, level }` and must refer to a real document anchor
 
 The shared Prism scrollspy tracks the last section start above the reading line, including long sections and the final short section at the bottom. CSS `scroll-padding-top` on the scrolling element and `scroll-margin-top` on headings account for fixed headers; an explicit `offset` overrides the reading-line padding. Native links retain keyboard behavior and browser history, with no forced smooth scrolling. An explicit anchor destination near the bottom remains selected until the reader scrolls. Supplying `activeId` instead makes the indicator controlled by the host; `null` clears it. An empty heading list omits the navigation landmark. Prism also exposes `title` (`null` omits the visible heading) and uses `{ id, text, level }` for its heading input.
 
+## Copying code
+
+`LumenShell` adds a compact copy button to highlighted Markdown, tab panels and
+home page examples created by `renderCodeBlockHtml`. It also handles plain
+`pre > code` inside `.lumen-doc`. For a custom block outside the document, use
+`<pre data-lumen-copy><code>…</code></pre>`. Use `data-lumen-copy="false"` on
+the static block or its container to opt out. Inline code stays unchanged.
+
+`CodeBlock` enables copying by default. Set `copyable={false}` to omit the
+action. Pass `locale` or override its `labels.copy`, `labels.copied` and
+`labels.copyFailed` messages. Component examples and the expanded Mermaid
+source use the same control. Keyboard users can press Enter or Space.
+
+The button uses the Clipboard API in a secure context. It copies the displayed
+source with indentation and line endings preserved, excluding annotations,
+line numbers and popups. Success and failure are announced in place. If
+JavaScript is disabled or access is denied, the text remains selectable.
+
 ## Live component examples
 
 `ComponentExample` from `@omnitron-dev/lumen-ui/blocks` displays a trusted component and the source used to build it. With Vite, import that module normally for its preview and with `?raw` for its source.

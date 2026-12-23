@@ -1,7 +1,27 @@
 import { expect } from '@playwright/test';
 import { createBrowserTest } from './browser-fixture.js';
 
-const test = createBrowserTest('diagrams.html');
+const test = createBrowserTest('diagrams.html', { source: true });
+
+test('expanded diagram source copies once without toggling the disclosure', async ({ page, url }) => {
+  await page.addInitScript(() => {
+    window.copies = [];
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      async writeText(text) { window.copies.push(text); },
+    } });
+  });
+  await page.goto(url + '?example=narrow&locale=ru-RU&documentTypography');
+  await expect(page.locator('.lumen-diagram-content > svg')).toBeVisible();
+  const source = page.locator('details.lumen-diagram-source');
+  const button = source.getByRole('button', { name: 'Скопировать код' });
+  await expect(button).toBeHidden();
+  await source.locator('summary').click();
+  await expect(button).toBeVisible();
+  await button.press('Enter');
+  await expect(source.getByRole('status')).toHaveText('Код скопирован');
+  await expect(source).toHaveJSProperty('open', true);
+  expect(await page.evaluate(() => window.copies)).toEqual([await source.locator('code').textContent()]);
+});
 
 for (const consumer of ['lumen', 'prism']) {
   test(`${consumer} preserves small diagrams and keeps both edges of wide diagrams reachable`, async ({ page, url }) => {

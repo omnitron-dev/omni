@@ -6,6 +6,7 @@ import { parseIslandProps, parseHydrationTrigger } from '@omnitron-dev/lumen-ast
 import { LumenContext, getIslandComponent, type LumenContextValue, type IslandComponent, type IslandRegistry } from './context.js';
 import { setupTrigger, type HydrationTrigger } from './triggers.js';
 import { DocumentTabs } from './document-tabs.js';
+import { DocumentCode } from './document-code.js';
 import { enhanceCurrentPageLinks } from '../navigation/current-page.js';
 import { ISLAND_SELECTOR, IslandGestures, replacePreview } from './portal-handoff.js';
 
@@ -436,6 +437,7 @@ function LumenShellProvider({
     'div',
     { className: 'lumen-shell', 'data-theme': theme, 'data-locale': locale },
     children,
+    React.createElement(DocumentCode),
     React.createElement(PortalIslandManager, {
       registry: mergedIslands,
       onActiveIslandsChange: handleActiveIslandsChange,

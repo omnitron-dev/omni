@@ -91,7 +91,7 @@ Use `lumen pdf --outDir pdf` for PDF files, `lumen types --outDir generated` for
 
 ## Server-rendered islands
 
-Document tabs (`:::tabs`), diagrams and widgets activate through the default client. The shell loads the modules for its registered widgets when an island activates. With the default layout, plain Markdown pages in the same build omit the client script. A custom `clientEntry` runs on every page so it can activate shared navigation and search.
+Document tabs (`:::tabs`), diagrams, widgets and code block copy controls activate through the default client. The shell loads the modules for its registered widgets when an island activates. The default layout omits the client script on plain Markdown pages, including pages with only inline code or code hidden by access rules. A custom `clientEntry` runs on every page. Mount `LumenShell` there to enable copying on the home page and across the site, and pass the page locale for localized feedback.
 
 Export a registry of trusted React components from a module shared by the site configuration and client entry:
 

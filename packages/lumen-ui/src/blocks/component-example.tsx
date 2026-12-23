@@ -60,7 +60,7 @@ export function ComponentExample({
       '& .lumen-code-block': { maxHeight: '24rem' },
     }}>
       <summary><ChevronDownIcon fontSize="small" /><span>{labels?.source ?? 'Source code'}</span></summary>
-      <CodeBlock code={code} language={language} copyable={interactive} labels={labels} />
+      <CodeBlock code={code} language={language} labels={labels} />
     </Box>
   </Box>;
 }

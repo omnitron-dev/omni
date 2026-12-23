@@ -1,7 +1,7 @@
 import { expect } from '@playwright/test';
 import { createBrowserTest } from './browser-fixture.js';
 
-const test = createBrowserTest('source.html', { plugins: [{
+const test = createBrowserTest('source.html', { source: true, plugins: [{
   name: 'source-client-boundary',
   generateBundle(_options, bundle) {
     const modules = Object.values(bundle).filter(item => item.type === 'chunk').flatMap(chunk => Object.keys(chunk.modules));

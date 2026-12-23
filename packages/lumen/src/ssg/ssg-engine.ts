@@ -11,8 +11,8 @@ import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import type { LumenNode } from '@omnitron-dev/lumen-ast';
 import { BASE_LUMEN_THEME_CSS } from './emotion-extractor.js';
 import { FILE_TREE_CSS } from './file-tree-styles.js';
-import { escapeHtml } from './assemble-html.js';
-import { renderDocumentHtml, type RenderDocumentHtmlOptions } from './render-html.js';
+import { buildHtmlPage, escapeHtml } from './assemble-html.js';
+import { renderDocumentShell, type RenderDocumentHtmlOptions } from './render-html.js';
 import { generateLlmsTxt } from '../ai/llms-txt.js';
 import { renderCorpusMarkdown } from '../ai/corpus-markdown.js';
 import { llmsFullFromMarkdown } from '../ai/llms-full.js';
@@ -57,6 +57,20 @@ function htmlOutputPath(route: string, trailingSlash?: boolean): string {
   if (route === '/') return 'index.html';
   const path = route.replace(/^\/+/, '');
   return path.endsWith('.html') ? path : `${path}${trailingSlash ? '/index.html' : '.html'}`;
+}
+
+/** Match both SSR emitters and explicitly opted-in examples, skipping inert markup. */
+function hasCopyTarget(shell: string): boolean {
+  if (!shell.includes('data-lumen-copy') && !shell.includes('data-code=')) return false;
+  const tags = /<!--[\s\S]*?-->|<(script|style|title|template|textarea|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>|<span data-lumen-copy-slot=""|<pre\s(?:[^"'>]|"[^"]*"|'[^']*')*>/gi;
+  for (const [tag] of shell.matchAll(tags)) {
+    if (tag.startsWith('<span ')) return true;
+    if (!tag.startsWith('<pre ')) continue;
+    if (/\sdata-lumen-copy=(?:"false"|'false'|false\b)/.test(tag)) continue;
+    if (/\sdata-lumen-copy(?=[\s=>])/.test(tag) ||
+        (tag.startsWith('<pre class="lumen-code-block ') && /\sdata-code="[^"]/.test(tag))) return true;
+  }
+  return false;
 }
 
 function createClientStylesheet(): string {
@@ -105,21 +119,34 @@ export async function buildStaticSite(
       (Array.isArray(node.children) && hasIslands(node.children)));
   const islandPages = new Set(documents.filter(doc => hasIslands(doc.ast?.children ?? [])));
   const needsClient = Boolean(config.clientEntry) || islandPages.size > 0;
-  const client =
-    !options?.clientAssets && needsClient
-      ? await buildClientAssets(options?.rootDir ?? process.cwd(), config)
-      : { assets: options?.clientAssets, scripts: options?.clientScripts, styles: options?.clientStyles, preloads: [] };
+  const siteWideClient = Boolean(config.clientEntry || options?.clientScripts || (config.theme.layout && islandPages.size > 0));
+  const pages = new Map<string, string>();
+  const assets = new Map<string, string | Uint8Array>(options?.serverAssets);
+  const addClientAssets = (files: Map<string, string | Uint8Array>) => {
+    for (const [name, content] of files) {
+      const existing = assets.get(name);
+      if (existing === undefined) assets.set(name, content);
+      else if (!options?.serverAssets?.has(name) || !Buffer.from(existing).equals(Buffer.from(content))) {
+        throw new Error(`Conflicting server and client asset: ${name}`);
+      }
+    }
+  };
+  // A layout can introduce copy controls even when the entire corpus is prose.
+  // Concurrent first users must share one build, including any build failure.
+  let bundle: ReturnType<typeof buildClientAssets> | undefined;
+  const loadClient = () => {
+    bundle ??= buildClientAssets(options?.rootDir ?? process.cwd(), config).then(result => {
+      addClientAssets(result.assets);
+      return result;
+    });
+    return bundle;
+  };
+  if (options?.clientAssets) addClientAssets(options.clientAssets);
+  const client = !options?.clientAssets && needsClient
+    ? await loadClient()
+    : { scripts: options?.clientScripts, styles: [], preloads: [] };
   options?.signal?.throwIfAborted();
 
-  const pages = new Map<string, string>();
-  const assets = new Map<string, string | Uint8Array>(client.assets);
-  for (const [name, content] of options?.serverAssets ?? []) {
-    const existing = assets.get(name);
-    if (existing !== undefined && !Buffer.from(existing).equals(Buffer.from(content))) {
-      throw new Error(`Conflicting server and client asset: ${name}`);
-    }
-    assets.set(name, content);
-  }
   const currentAssets: AssetManifest = {};
   const normalizedBase = normalizeBaseUrl(config.baseUrl);
   const assetUrl = (path: string) =>
@@ -192,9 +219,6 @@ export async function buildStaticSite(
     hash: stylesHash,
   };
   const stylesheetLinkTag = `<link rel="stylesheet" href="${escapeHtml(normalizedBase + stylesRelPath)}" />`;
-  const modulePreloads = client.preloads.map(
-    path => `<link rel="modulepreload" href="${escapeHtml(assetUrl(path))}" />`
-  );
   const writeStyle = config.externalSsrStyles ? (css: string) => {
     const name = `assets/lumen-ssr.${computeContentHash(css, 20)}.css`;
     const existing = assets.get(name);
@@ -211,43 +235,49 @@ export async function buildStaticSite(
   const renderPage = async (doc: CorpusDocument) => {
     const route = corpusDocumentRoute(doc);
     const canonicalRoute = canonicalRoutePath(route, config.trailingSlash);
-    // Site layouts and explicitly supplied scripts can own controls outside the document AST.
-    const pageScripts = config.clientEntry || config.theme.layout || options?.clientScripts || islandPages.has(doc)
-      ? client.scripts : undefined;
+    if (!doc.ast) {
+      const html = `<!DOCTYPE html><html><head>${stylesheetLinkTag}</head><body><h1>${escapeHtml(doc.title || doc.id)}</h1></body></html>`;
+      return { route, html };
+    }
 
-    const html = doc.ast
-      ? await renderDocumentHtml(doc.ast, {
-          theme: config.theme?.defaultMode ?? 'dark',
-          macros: config.katexMacros,
-          locale: doc.locale ?? config.defaultLocale,
-          baseUrl: config.baseUrl,
-          currentPath: route,
-          signal: renderSignal,
-          renderTimeoutMs: options?.renderTimeoutMs,
-          writeStyle,
-          themeScope,
-          islands: config.islands,
-          extraHead: [
-            stylesheetLinkTag,
-            ...[...new Set([...(options?.serverStyles ?? []), ...(config.stylesheets ?? []), ...(client.styles ?? [])])].map(
-              (path) => `<link rel="stylesheet" href="${escapeHtml(assetUrl(path))}" />`
-            ),
-            ...(pageScripts?.length ? modulePreloads : []),
-            ...(config.url
-              ? [`<link rel="canonical" href="${escapeHtml(config.url.replace(/\/$/, '') + assetUrl(canonicalRoute))}" />`]
-              : []),
-          ],
-          bodyScripts: [
-            ...(pageScripts ?? []).map(
-              (path) => `<script type="module" src="${escapeHtml(assetUrl(path))}"></script>`
-            ),
-          ],
-          renderLayout: config.theme.layout
-            ? (children) => React.createElement(config.theme.layout!, { children, document: doc, documents, config })
-            : undefined,
-          ...audience,
-        })
-      : `<!DOCTYPE html><html><head>${stylesheetLinkTag}</head><body><h1>${escapeHtml(doc.title || doc.id)}</h1></body></html>`;
+    const shell = await renderDocumentShell(doc.ast, {
+      theme: config.theme?.defaultMode ?? 'dark',
+      macros: config.katexMacros,
+      locale: doc.locale ?? config.defaultLocale,
+      baseUrl: config.baseUrl,
+      currentPath: route,
+      signal: renderSignal,
+      renderTimeoutMs: options?.renderTimeoutMs,
+      writeStyle,
+      themeScope,
+      islands: config.islands,
+      renderLayout: config.theme.layout
+        ? (children) => React.createElement(config.theme.layout!, { children, document: doc, documents, config })
+        : undefined,
+      ...audience,
+    });
+    const active = siteWideClient || islandPages.has(doc) || hasCopyTarget(shell.contentHtml);
+    const pageClient = active && !needsClient && !options?.clientAssets && !options?.clientScripts
+      ? await loadClient() : client;
+    renderSignal.throwIfAborted();
+    const scripts = active ? pageClient.scripts ?? [] : [];
+    const styles = new Set([...(options?.serverStyles ?? []), ...(config.stylesheets ?? []),
+      ...(options?.clientStyles ?? []), ...pageClient.styles]);
+    const html = buildHtmlPage({
+      ...shell,
+      extraHead: [
+        stylesheetLinkTag,
+        ...[...styles].map(path => `<link rel="stylesheet" href="${escapeHtml(assetUrl(path))}" />`),
+        ...(scripts.length ? pageClient.preloads.map(
+          path => `<link rel="modulepreload" href="${escapeHtml(assetUrl(path))}" />`
+        ) : []),
+        ...(config.url
+          ? [`<link rel="canonical" href="${escapeHtml(config.url.replace(/\/$/, '') + assetUrl(canonicalRoute))}" />`]
+          : []),
+        ...(shell.extraHead ?? []),
+      ],
+      bodyScripts: scripts.map(path => `<script type="module" src="${escapeHtml(assetUrl(path))}"></script>`),
+    });
 
     return { route, html };
   };

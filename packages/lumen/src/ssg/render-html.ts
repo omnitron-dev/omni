@@ -13,7 +13,7 @@ import {
 } from '@omnitron-dev/lumen-ast';
 import type { CorpusProjectionOptions } from '../corpus/projection.js';
 import type { ExternalStyleWriter } from './emotion-extractor.js';
-import { buildHtmlPage } from './assemble-html.js';
+import { buildHtmlPage, type HtmlPageOptions } from './assemble-html.js';
 import { renderDocumentContent } from './render-react.js';
 
 export interface RenderDocumentHtmlOptions extends CorpusProjectionOptions {
@@ -77,6 +77,11 @@ async function prerenderDocument(
 }
 
 export async function renderDocumentHtml(ast: LumenDocumentAst, options?: RenderDocumentHtmlOptions): Promise<string> {
+  return buildHtmlPage(await renderDocumentShell(ast, options));
+}
+
+/** SSG can choose client resources from the completed layout before assembling the page. */
+export async function renderDocumentShell(ast: LumenDocumentAst, options?: RenderDocumentHtmlOptions): Promise<HtmlPageOptions> {
   options?.signal?.throwIfAborted();
   const theme = options?.theme ?? 'dark';
   const locale = options?.locale ?? 'en';
@@ -147,7 +152,7 @@ export async function renderDocumentHtml(ast: LumenDocumentAst, options?: Render
     || path === '/' || path === `/${locale}` || path === `/${locale}/`;
   const ogType = effectiveAst.frontmatter?.['ogType'];
 
-  return buildHtmlPage({
+  return {
     title: String(effectiveAst.frontmatter?.title ?? 'Documentation'),
     ogType: ogType === 'website' || ogType === 'article' ? ogType : home ? 'website' : 'article',
     description: effectiveAst.frontmatter?.description ? String(effectiveAst.frontmatter.description) : undefined,
@@ -160,5 +165,5 @@ export async function renderDocumentHtml(ast: LumenDocumentAst, options?: Render
     bodyScripts: options?.bodyScripts,
     shellWrapped: true,
     emotionCache: cache,
-  });
+  };
 }

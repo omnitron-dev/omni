@@ -63,6 +63,12 @@ export interface ReleaseMigrationProgram {
   /** Physical compiled entry inside this artifact's verified closure. */
   readonly release: string;
   readonly releaseSha256: string;
+  /** Static ESM inputs, verified independently on each side. Null means this
+   * packer could not close the graph. Older packers did not supply this field. */
+  readonly graph?: {
+    readonly source: import('./migration-graph.js').MigrationGraph;
+    readonly release: import('./migration-graph.js').MigrationGraph;
+  } | null;
 }
 
 /** A named application from an exact, independently admitted release. */

@@ -1,6 +1,6 @@
 /** Installed qualification worker. Its only input is the admitted JSON document on stdin. */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -22,11 +22,12 @@ async function localSocket() {
 }
 
 /** Docker only receives fixed operations and resource names generated for this run. */
-export async function exercise(spec, roles, probe, docker, signal) {
+export async function exercise(spec, roles, probe, docker, signal, capture) {
   const image = spec.probe.image;
   check(spec.probe.runner === undefined || spec.probe.runner === 'xec', 'Unsupported recovery probe runner');
   const xec = spec.probe.runner === 'xec';
   const replays = replayRequests(spec.probe);
+  const observations = capture && xec && spec.probe.replayRecordSet ? [] : undefined;
   const probeFile = xec ? '/probe.ts' : '/probe.py';
   const invocation = xec ? ['/usr/bin/node', '/opt/xec/bin/xec', '--quiet', 'run', probeFile] : ['/usr/bin/python3', '-I', '-B', probeFile];
   check(typeof image === 'string' && /^sha256:[0-9a-f]{64}$/.test(image), 'Expected pinned QA image digest');
@@ -79,7 +80,9 @@ export async function exercise(spec, roles, probe, docker, signal) {
             ...(xec ? ['--workdir=/tmp'] : []),
             '--env', 'HOME=/tmp', '--entrypoint=/usr/bin/timeout', '-i', image, '--signal=KILL', '155', ...clean, 'HOME=/tmp',
             ...invocation], { request, timeout: 165_000 });
-          const observation = checkObservation(parseStrict(raw), request);
+          const reply = parseStrict(raw);
+          const observation = checkObservation(reply, request);
+          observations?.push({ request, observation: reply });
           values[scenario][phase] = observation;
           summaries.push({ phase: scenario + '/' + phase, sha256: digest(encoded(observation)) });
         } catch (error) { throw Error(scenario + '/' + phase + ': ' + error.message, { cause: error }); }
@@ -91,12 +94,21 @@ export async function exercise(spec, roles, probe, docker, signal) {
     }
   }
   checkObservations(values, spec.addedMigrations, roles.incumbent.history, spec.probe.replayRecordSet);
+  if (observations) {
+    signal.throwIfAborted();
+    const bytes = encoded(observations);
+    check(bytes.length <= 6 * 1024 ** 2, 'Recovery observations exceed the capture limit');
+    await capture(bytes);
+  }
   return { protocol: 1, challenge, phases: summaries };
 }
 
 async function main(signal) {
   check(process.platform === 'linux', 'Linux QA node required');
-  check(process.argv.length === 2, 'Expected one bounded local JSON request');
+  // Only the installed receiver can request this side channel. Neither the
+  // admitted document nor a probe can select a path or see the snapshot.
+  const capture = process.argv.length === 3 && process.argv[2] === '--capture';
+  check(process.argv.length === 2 || capture, 'Expected one bounded local JSON request');
   const chunks = [];
   let bytes = 0;
   for await (const chunk of process.stdin) {
@@ -120,7 +132,10 @@ async function main(signal) {
       check(response.exitCode === 0, 'QA Docker command failed: ' + args[0]);
       return Buffer.from(response.stdout, 'latin1');
     };
-    const receipt = await exercise(spec, roles, probe, docker, signal);
+    const receipt = await exercise(spec, roles, probe, docker, signal, capture ? async data => {
+      await writeFile(new URL('./observations.json', import.meta.url), data, { flag: 'wx', mode: 0o600 })
+        .catch(() => { throw Error('Private recovery capture failed'); });
+    } : undefined);
     process.stdout.write(JSON.stringify({ ...receipt, inputs: digest(Buffer.concat(chunks)) }) + '\n');
   } finally {
     try { await engine.dispose(); } finally { await rm(scratch, { recursive: true, force: true }); }

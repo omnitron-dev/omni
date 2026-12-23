@@ -92,6 +92,14 @@ export async function verifyDeploymentMigrations(previous: ReleaseSource, next: 
  * rehearsal still has to prove that both releases can process each other's records. */
 export async function verifyPostWriteRecoveryMigrations(incumbent: ReleaseSource, candidate: ReleaseSource,
   recovery: ReleaseSource, apps: string[], registeredRoot?: string): Promise<string[]> {
+  return comparePostWrite(incumbent, candidate, recovery, apps, registeredRoot, verifyRecoveryInputs);
+}
+
+/** Shared evidence checks. Only the offline rehearsal planner can select a
+ * different comparison. The live controller always uses verifyRecoveryInputs. */
+async function comparePostWrite(incumbent: ReleaseSource, candidate: ReleaseSource,
+  recovery: ReleaseSource, apps: string[], registeredRoot: string | undefined,
+  compare: typeof verifyRecoveryInputs): Promise<string[]> {
   const inventories: Record<string, HistoryComparison> = {};
   try {
     await checkRecoveryProof('repository-identity', () => verifyRecoveryRepository(registeredRoot, [incumbent, candidate, recovery]));
@@ -118,7 +126,7 @@ export async function verifyPostWriteRecoveryMigrations(incumbent: ReleaseSource
     compareWorkspaceHistory(next.migrations, back.migrations);
     const additions = changedReleasedMigrations(next.migrations, before.migrations);
     if (!additions.length) throw new RecoveryProofFailure('no-added-migrations', Error('A post-write recovery review requires added migration files'));
-    await verifyRecoveryInputs(before, next, back, registeredRoot);
+    await compare(before, next, back, registeredRoot);
     return additions;
   } catch (error) {
     if (error instanceof DeploymentMigrationRefusal) throw error;
@@ -127,6 +135,14 @@ export async function verifyPostWriteRecoveryMigrations(incumbent: ReleaseSource
         ? `${error.role}-source-changed` : error instanceof RecoveryProofFailure ? error.stage : undefined,
       Object.keys(inventories).length ? inventories : undefined);
   }
+}
+
+export async function verifyHandlerRehearsalSources(incumbent: ReleaseSource, candidate: ReleaseSource,
+  recovery: ReleaseSource, apps: string[], registeredRoot: string, changes: readonly import('./recovery-handlers.js').HandlerChange[],
+  stamps: readonly import('./recovery-handlers.js').HandlerChange[]) {
+  const { verifyHandlerInputs } = await import('./recovery-handlers.js');
+  return comparePostWrite(incumbent, candidate, recovery, apps, registeredRoot, (a, b, c) =>
+    verifyHandlerInputs(a, b, c, registeredRoot, changes, stamps));
 }
 
 export function confirmsRelease(info: IStackInfo, selection: SelectedRelease): boolean {

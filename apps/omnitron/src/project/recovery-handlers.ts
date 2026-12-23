@@ -1,0 +1,133 @@
+import { posix } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { digest, parseStrict } from '../../data/operations/recovery-observations.js';
+import { readLocalGit } from '../release/workspace-source.js';
+import type { ReleaseArtifact } from '../release/manifest.js';
+import { verifyRecoveryConsumerSources } from './recovery-consumer-source.js';
+import { checkRecoveryProof, verifyImportedLineage, type RecoveryInventory } from './recovery-inventory.js';
+
+export interface HandlerChange {
+  /** Consumer alias and package-relative path of a reviewed, already tracked module. */
+  readonly app: string;
+  readonly file: string;
+  readonly candidateSha256: string;
+  readonly recoverySha256: string;
+}
+
+export const handlerOutput = (file: string) => file.replace(/^src\//, 'dist/').replace(/ts$/, 'js');
+
+/** Only derived fields that are re-verified against both physical archives
+ * by the rehearsal can differ. Preserve presence of optional evidence. */
+function stampFields(artifact: ReleaseArtifact) {
+  const result = structuredClone({ ...artifact, origin: null, sha256: '', bytes: 0 });
+  if (result.closureSha256) Object.assign(result, { closureSha256: '' });
+  for (const launch of [result.launch, result.requestOnlyLaunch]) {
+    if (launch) Object.assign(launch, { closureSha256: '' });
+  }
+  return result;
+}
+
+function migrationInputs(inventory: RecoveryInventory) {
+  const result = new Set<string>();
+  for (const artifact of inventory.source.manifest.artifacts) {
+    const source = artifact.packageSource;
+    if (!artifact.origin || !source) throw Error('A direct producer is required for each artifact');
+    const members = new Set<string>();
+    for (const program of source.migrationPrograms ?? []) {
+      if (!program.graph) throw Error('No verified graph for this migrator');
+      const { source: original, release } = program.graph;
+      // For this profile require a one-to-one src/ -> dist/ translation with
+      // the same static dependencies. A bundle or erased import is ambiguous.
+      const compiled = handlerOutput;
+      const names = original.modules.map(m => compiled(m.path));
+      if (!original.entry.startsWith('src/') || compiled(original.entry) !== release.entry ||
+          new Set(names).size !== release.modules.length || names.length !== release.modules.length)
+        throw Error('Migration graph inputs and outputs differ');
+      for (const member of original.modules) {
+        const output = release.modules.find(m => m.path === compiled(member.path));
+        if (!member.path.startsWith('src/') || !output || !isDeepStrictEqual(
+          member.imports.map(e => compiled(e.target)).sort(), output.imports.map(e => e.target).sort()))
+          throw Error('Migration module edges differ');
+        members.add(member.path);
+        result.add(posix.join(source.directory, member.path));
+        result.add(posix.join(source.directory, output.path));
+      }
+    }
+    if (Object.keys(source.migrations).some(file => !members.has(file)))
+      throw Error('Unaccounted migration input');
+  }
+  if (!result.size) throw Error('Missing migration graphs');
+  return result;
+}
+
+/** Strictly local rehearsal. Changes must be present on both sides of the
+ * releaseFrom boundary, in both full Git comparisons, with exact source pins. */
+export async function verifyHandlerInputs(before: RecoveryInventory, candidate: RecoveryInventory,
+  recovery: RecoveryInventory, root: string, changes: readonly HandlerChange[], stamps: readonly HandlerChange[]) {
+  const { left, right } = await verifyImportedLineage(before, candidate, recovery, root);
+  const forbidden = await checkRecoveryProof('migration-graph-unavailable', () => {
+    const files = new Set([before, candidate, recovery].flatMap(item => [...migrationInputs(item)]));
+    for (const artifact of candidate.source.manifest.artifacts) {
+      const back = recovery.source.manifest.artifacts.find(a => a.app === artifact.app)!;
+      if (!isDeepStrictEqual(artifact.packageSource, back.packageSource))
+        throw Error('Migration programs or package metadata changed');
+    }
+    return files;
+  });
+  const allowed = new Map<string, HandlerChange>();
+  await checkRecoveryProof('handler-changes', async () => {
+    if (!Array.isArray(changes) || !changes.length || changes.length > 256) throw Error('Expected a bounded change list');
+    const outputs = new Set<string>(), affected = new Set<string>(), boundaries = new Set<string>();
+    for (const change of changes) {
+      const { app, file, candidateSha256, recoverySha256 } = change;
+      const a = candidate.source.manifest.artifacts.find(item => item.app === app);
+      const b = recovery.source.manifest.artifacts.find(item => item.app === app);
+      if (Object.keys(change).sort().join(',') !== 'app,candidateSha256,file,recoverySha256' ||
+          !a?.launch || !b?.launch || a.launch.file !== b.launch.file || a.launch.mode !== b.launch.mode ||
+          a.sha256 === b.sha256 || a.launch.closureSha256 === b.launch.closureSha256 ||
+          typeof file !== 'string' || file.length > 512 || !/^src\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.m?[jt]s$/.test(file) ||
+          /(?:^|\/)(?:migrations|node_modules)\/|\.d\.m?ts$/.test(file) ||
+          ![candidateSha256, recoverySha256].every(sum => typeof sum === 'string' && /^[a-f0-9]{64}$/.test(sum)) ||
+          candidateSha256 === recoverySha256) throw Error('Unsupported handler change');
+      const name = posix.join(a.packageSource!.directory, file);
+      const output = posix.join(a.packageSource!.directory, handlerOutput(file));
+      if (forbidden.has(name) || forbidden.has(output) || allowed.has(name) || outputs.has(output))
+        throw Error('Overlapping recovery inputs');
+      for (let dir = posix.dirname(file); dir !== '.'; dir = posix.dirname(dir))
+        boundaries.add(posix.join(a.packageSource!.directory, dir, 'package.json'));
+      outputs.add(output);
+      affected.add(app);
+      allowed.set(name, change);
+    }
+    if (boundaries.size > 512 || [...boundaries].join('').length > 32 * 1024) throw Error('Oversized path set');
+    for (const s of [left.source, right.source, candidate.source, recovery.source]) {
+      if (await readLocalGit(s.root, ['--literal-pathspecs', 'ls-tree', '--full-tree', '-rz',
+        s.manifest.project.commit, '--', ...boundaries])) throw Error('Nested package boundary');
+    }
+    for (const artifact of candidate.source.manifest.artifacts) {
+      const back = recovery.source.manifest.artifacts.find(a => a.app === artifact.app)!;
+      if (stamps.some(s => s.app === artifact.app)) {
+        if (affected.has(artifact.app) || artifact.sha256 === back.sha256 ||
+            !isDeepStrictEqual(stampFields(artifact), stampFields(back))) throw Error('Changed asset metadata');
+      } else if (!affected.has(artifact.app) && !isDeepStrictEqual({ ...artifact, origin: null }, { ...back, origin: null }))
+        throw Error('Unreviewed application bytes changed');
+    }
+    if (left.pin.nativeRevision !== right.pin.nativeRevision || left.pin.file !== right.pin.file)
+      throw Error('Different producer binding');
+  });
+  for (const role of ['producer', 'consumer'] as const) {
+    const pending = new Map(allowed);
+    const from = role === 'producer' ? left.source : candidate.source;
+    const to = role === 'producer' ? right.source : recovery.source;
+    await verifyRecoveryConsumerSources(from, to, (file, oldText, newText) => {
+      if (role === 'consumer' && file === left.pin.file)
+        return isDeepStrictEqual(parseStrict(oldText), left.pin.value) && isDeepStrictEqual(parseStrict(newText), right.pin.value);
+      const approved = pending.get(file);
+      return !!approved && digest(oldText) === approved.candidateSha256 &&
+        digest(newText) === approved.recoverySha256 && pending.delete(file);
+    }, role);
+    await checkRecoveryProof('handler-changes', () => {
+      if (pending.size) throw Error('Approved changes not present');
+    });
+  }
+}

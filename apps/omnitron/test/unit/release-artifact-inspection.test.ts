@@ -12,7 +12,7 @@ import { rehearsalCopyPlan } from '../../src/project/first-write-inspection.js';
 import { checkMigrationRehearsal } from '../../src/project/rehearse-migrations.js';
 import type { FirstWriteInspection, MigrationRehearsalPlan, MigrationRehearsalResult } from '../../src/shared/dto/first-write.js';
 import { loadRelease } from '../../src/release/load.js';
-import { inspectReleaseArtifact, writePortableArchive } from '../../src/release/archive.js';
+import { inspectReleaseArtifact, releaseFileHashes, writePortableArchive } from '../../src/release/archive.js';
 import { CLOSURE_FILE } from '../../src/release/application-closure.js';
 import { releaseTreeDigest } from '../../src/release/runtime-provenance.js';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
@@ -186,6 +186,7 @@ describe('public read-only release artifact inspection', () => {
     const before = await fs.readFile(f.archive), manifest = await fs.readFile(path.join(f.store, 'fixture/manifest.json'));
     const result = await f.inspect({ files: [{ path: 'dist/native/service' }, { path: 'dist/native/asset.json' }, { path: 'static/index.html' }] });
     expect(result.manifestSha256).toBe(hash(manifest));
+    expect(result).not.toHaveProperty('subtree');
     expect(result.producer).toEqual({ manifest: f.manifest, manifestSha256: hash(manifest), app: 'worker', chain: [] });
     expect(result.closure.target).toEqual(target);
     expect(result.closure.nodeOptions).toBe('--max-old-space-size=512');
@@ -243,6 +244,100 @@ describe('public read-only release artifact inspection', () => {
     expect(result.closure.target).toEqual(target);
     await fs.writeFile(path.join(f.store, 'consumer/manifest.json'), JSON.stringify({ ...consumer, imports: [{ sha256: originalSha, manifestJson: original + ' ' }] }));
     await expect(inspectReleaseArtifact('consumer', 'api', { releasesRoot: f.store })).rejects.toThrow('pinned digest');
+  });
+
+  it('inventories the complete pinned subtree of an imported static alias without returning a mount or requiring a launch', async () => {
+    const f = await fixture();
+    await f.write('static/assets/z.js', 'hello');
+    await f.write('static/assets.json', '{}');
+    await f.write('static/assets/a.bin', Buffer.from([255, 0, 1]));
+    await f.reseal();
+    const { launch, ...source } = f.manifest.artifacts[0]!;
+    const artifact = { ...source, closureSha256: launch!.closureSha256 };
+    const producer = JSON.stringify({ ...f.manifest, artifacts: [artifact] });
+    const consumer = JSON.stringify({ ...f.manifest, id: 'consumer',
+      imports: [{ sha256: hash(producer), manifestJson: producer }], artifacts: [{ ...artifact, app: 'web',
+        origin: { release: 'fixture', manifestSha256: hash(producer), app: artifact.app } }] });
+    await fs.mkdir(path.join(f.store, 'consumer/artifacts'), { recursive: true });
+    await fs.copyFile(f.archive, path.join(f.store, 'consumer/artifacts/web-1.0.0.tar.gz'));
+    await fs.writeFile(path.join(f.store, 'consumer/manifest.json'), consumer);
+    const subtree = { directory: 'static', manifestSha256: hash(consumer), artifactSha256: artifact.sha256 };
+    const cleaned = captureScratch();
+    const pending = inspectReleaseArtifact('consumer', 'web', { releasesRoot: f.store, subtree });
+    subtree.directory = 'dist'; subtree.artifactSha256 = hash('changed');
+    const result = await pending;
+    const hashes = await releaseFileHashes(path.join(f.source, 'static'));
+    const lines = Object.keys(hashes).sort().map(name => JSON.stringify([name, hashes[name]]) + '\n');
+    expect(result.subtree).toEqual({ files: 4, bytes: 10 + Buffer.byteLength('<!doctype html><title>fixture</title>'),
+      sha256: hash(lines.join('')) });
+    expect(result.producer.manifestSha256).toBe(hash(producer));
+    expect(result.files).toEqual([]);
+    expect(result).not.toHaveProperty('preparedArtifactVolumes');
+    expect(await fs.readdir(f.store)).not.toContain('.installed');
+    await missing(f.marker); await cleaned();
+  });
+
+  it('compares every output except a verified producer stamp and its derived payload digest', async () => {
+    const f = await fixture(), file = 'dist/native/asset.json';
+    const read = async (sourceCommit: string, modelRevision = 'same') => {
+      await f.publish({ ...f.manifest, project: { ...f.manifest.project, commit: sourceCommit } });
+      await f.write(file, JSON.stringify({ sourceCommit, modelRevision }));
+      await f.reseal();
+      const sourceStamp = { path: file, manifestSha256: hash(JSON.stringify(f.manifest)), artifactSha256: f.manifest.artifacts[0]!.sha256 };
+      return (await f.inspect({ sourceStamp })).sourceStamp!;
+    };
+    const a = await read('a'.repeat(40)), b = await read('b'.repeat(40));
+    expect(a.sourceCommit).not.toBe(b.sourceCommit);
+    expect(a.sha256).not.toBe(b.sha256);
+    expect(a.outputsSha256).toBe(b.outputsSha256);
+    expect((await read(b.sourceCommit, 'other')).outputsSha256).not.toBe(a.outputsSha256);
+    await f.write('dist/native/service', 'other ELF');
+    const changed = await read(b.sourceCommit);
+    expect(changed.outputsSha256).not.toBe(a.outputsSha256);
+    await fs.chmod(path.join(f.source, 'dist/native/service'), 0o755);
+    expect((await read(b.sourceCommit)).outputsSha256).not.toBe(changed.outputsSha256);
+    await f.write('node_modules/test/index.js', 'another dependency');
+    expect((await read(b.sourceCommit)).outputsSha256).not.toBe(a.outputsSha256);
+    await missing(f.marker);
+  });
+
+  it('refuses foreign, duplicate and ambiguous stamps even with a valid resealed archive', async () => {
+    const f = await fixture(), file = 'dist/native/asset.json', commit = f.manifest.project.commit;
+    for (const raw of ['{"sourceCommit":"' + 'b'.repeat(40) + '"}', '{"sourceCommit":"x","sourceCommit":"' + commit + '"}',
+      JSON.stringify({ sourceCommit: commit, extra: commit })]) {
+      await f.write(file, raw);
+      await f.reseal();
+      const sourceStamp = { path: file, manifestSha256: hash(JSON.stringify(f.manifest)), artifactSha256: f.manifest.artifacts[0]!.sha256 };
+      await expect(f.inspect({ sourceStamp })).rejects.toThrow(/stamp|Duplicate/);
+      await expect(f.inspect({ sourceStamp: { ...sourceStamp, artifactSha256: hash('another') } })).rejects.toThrow('pinned manifest');
+    }
+  });
+
+  it('requires the exact consumer manifest and archive pins before opening a subtree', async () => {
+    const f = await fixture();
+    const pins = { directory: 'static', manifestSha256: hash(JSON.stringify(f.manifest)), artifactSha256: f.manifest.artifacts[0]!.sha256 };
+    const scratch = vi.spyOn(fs, 'mkdtemp');
+    await expect(f.inspect({ subtree: { ...pins, manifestSha256: '' } })).rejects.toThrow('SHA-256 pins');
+    await expect(f.inspect({ subtree: { ...pins, manifestSha256: hash('another') } })).rejects.toThrow('pinned manifest');
+    await expect(f.inspect({ subtree: { ...pins, artifactSha256: hash('another') } })).rejects.toThrow('pinned manifest');
+    expect(scratch).not.toHaveBeenCalled();
+  });
+
+  it('refuses escaping, empty, linked and dependency-bearing subtrees', async () => {
+    const f = await fixture();
+    await fs.mkdir(path.join(f.source, 'empty'));
+    await f.write('unsafe/node_modules/nested.js', 'never served');
+    await fs.symlink('static', path.join(f.source, 'alias'));
+    await fs.symlink('index.html', path.join(f.source, 'static/link.html'));
+    await f.reseal();
+    const inspect = (directory: string) => f.inspect({ subtree: {
+      directory, manifestSha256: hash(JSON.stringify(f.manifest)), artifactSha256: f.manifest.artifacts[0]!.sha256,
+    } });
+    await expect(inspect('../static')).rejects.toThrow('not physical');
+    await expect(inspect('empty')).rejects.toThrow('no regular files');
+    await expect(inspect('alias')).rejects.toThrow('not physical');
+    await expect(inspect('static')).rejects.toThrow('link or special file');
+    await expect(inspect('unsafe')).rejects.toThrow('exposes dependencies');
   });
 
   it.each(['../main.js', '/etc/passwd', 'dist/../dist/main.js', 'dist\\main.js', 'dist//main.js', '', 'dist'])('refuses nonphysical or noncanonical requested member %s', async name => {

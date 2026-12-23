@@ -1,9 +1,12 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { digest, encoded } from '../data/operations/recovery-observations.js';
+import { digest, encoded, parseStrict, recoveryHistory } from '../data/operations/recovery-observations.js';
+import { handlerOutput, type HandlerChange } from './project/recovery-handlers.js';
+import { verifyRecoveryTranscript, type RecoveryTranscriptInput } from './project/recovery-transcript.js';
 import { historicalProducerScope, RecoveryProofFailure } from './project/recovery-inventory.js';
 import { loadIssuedRecoverySources } from './project/recovery-sources.js';
-import { DeploymentMigrationRefusal, verifyPostWriteRecoveryMigrations } from './project/remote-release-deployment.js';
+import { DeploymentMigrationRefusal, verifyHandlerRehearsalSources, verifyPostWriteRecoveryMigrations } from './project/remote-release-deployment.js';
+import { readRecoveryQualificationProbe, readRecoveryQualificationRelease, recoveryWorkerInput } from './services/recovery-qualification.js';
 import { inspectReleaseArtifact } from './release/artifact-inspection.js';
 import { isReleaseId, type LoadedRelease } from './release/load.js';
 import { verifyRecoveryRepository } from './release/source.js';
@@ -11,6 +14,7 @@ import type { RecoveryReleaseStore } from './shared/dto/project.js';
 
 export { verifyRecoveryTranscript, type RecoveryTranscriptInput, type RecoveryTranscriptReview } from './project/recovery-transcript.js';
 export type { RecoveryQualificationExpected } from './services/recovery-qualification.js';
+export type { HandlerChange } from './project/recovery-handlers.js';
 
 /** Physical store and separate source checkout pinned by the exact issued manifest. */
 export interface RecoveryReviewInput extends RecoveryReleaseStore {
@@ -149,4 +153,122 @@ export async function reviewHistoricalMigrationScope(request: RecoveryReviewRequ
     throw Object.assign(Error('Historical migration scope review refused (' + reason + ')'), { reason, role });
   }
   return { kind: 'historical-migration-scope', deploymentAuthorized: false, roles };
+}
+
+/** Independently reviewed JSON. The three release pins are manifest SHA-256
+ * values, never mutable names. The approval is not read from an application. */
+export interface HandlerApproval {
+  readonly protocol: 1;
+  readonly project: string;
+  readonly stack: string;
+  readonly nodeId: string;
+  readonly incumbent: string;
+  readonly candidate: string;
+  readonly recovery: string;
+  readonly probeCommit: string;
+  readonly changes: readonly HandlerChange[];
+  /** Separate application, one physical asset.json, both original file digests. */
+  readonly sourceStamps?: readonly HandlerChange[];
+}
+
+export interface HandlerRecoveryRequest extends RecoveryReviewRequest {
+  readonly approval: Uint8Array;
+  readonly approvalSha256: string;
+}
+
+export type HandlerReplayEvidence = Pick<RecoveryTranscriptInput,
+  'receiptSha256' | 'transcriptSha256' | 'transcript' | 'challenge'>;
+
+async function handlerInputs(request: HandlerRecoveryRequest) {
+  let stage = 'handler-approval';
+  try {
+    const { approval, approvalSha256 } = request;
+    if (!(approval instanceof Uint8Array) || approval.byteLength > 128 * 1024) throw Error('Invalid review');
+    const bytes = Buffer.from(approval);
+    if (digest(bytes) !== approvalSha256) throw Error('Unexpected approval bytes');
+    const record = parseStrict(bytes) as HandlerApproval;
+    const fields = 'candidate,changes,incumbent,nodeId,probeCommit,project,protocol,recovery,';
+    if (record.protocol !== 1 || Object.keys(record).sort().join(',') !==
+        fields + (record.sourceStamps === undefined ? 'stack' : 'sourceStamps,stack'))
+      throw Error('Unexpected approval fields');
+    stage = 'release-stores';
+    const { registeredRoot, apps, releases } = await inputs(request);
+    const [a, b, c] = releases;
+    stage = 'handler-approval';
+    if (record.incumbent !== a.release.manifestSha256 || record.candidate !== b.release.manifestSha256 ||
+        record.recovery !== c.release.manifestSha256) throw Error('Approval for different releases');
+    const stamps = record.sourceStamps === undefined ? [] : record.sourceStamps;
+    if (!Array.isArray(stamps) || stamps.length > apps.length || new Set(stamps.map(s => s.app)).size !== stamps.length ||
+        stamps.some(s => !apps.includes(s.app) || Object.keys(s).sort().join(',') !== 'app,candidateSha256,file,recoverySha256' ||
+          typeof s.file !== 'string' || !s.file || s.candidateSha256 === s.recoverySha256 ||
+          ![s.candidateSha256, s.recoverySha256].every(h => typeof h === 'string' && /^[a-f0-9]{64}$/.test(h))))
+      throw Error('Invalid source stamp review');
+    const source = (s: typeof a) => ({ root: s.root, manifest: s.release.manifest });
+    stage = 'handler-sources';
+    const addedMigrations = await verifyHandlerRehearsalSources(source(a), source(b), source(c), apps, registeredRoot, record.changes, stamps);
+    stage = 'replay-policy';
+    const probe = await readRecoveryQualificationProbe(registeredRoot, b.release.manifest.project.commit, record.probeCommit);
+    if (probe.runner !== 'xec' || !probe.replayRecordSet) throw Error('Protocol 3 required');
+    stage = 'handler-archives';
+    const outputs = new Map<string, string>();
+    const stamped = new Map<string, string>();
+    for (const { release } of releases) {
+      for (const item of release.manifest.artifacts) {
+        const files = release === a.release ? [] : record.changes.filter(change => change.app === item.app)
+          .map(change => ({ path: handlerOutput(change.file) }));
+        const stamp = release === a.release ? undefined : stamps.find(s => s.app === item.app);
+        const inspection = await inspectReleaseArtifact(release.id, item.app, { releasesRoot: path.dirname(release.root), files,
+          ...(stamp && { sourceStamp: { path: stamp.file, manifestSha256: release.manifestSha256, artifactSha256: item.sha256 } }) });
+        if (inspection.manifestSha256 !== release.manifestSha256 || inspection.artifact.sha256 !== item.sha256 ||
+            inspection.producer.manifestSha256 !== item.origin?.manifestSha256) throw Error('Different artifact');
+        if (stamp) {
+          const evidence = inspection.sourceStamp;
+          const candidate = release === b.release;
+          if (!evidence || evidence.sha256 !== (candidate ? stamp.candidateSha256 : stamp.recoverySha256))
+            throw Error('Different asset stamp');
+          if (candidate) stamped.set(stamp.app, evidence.outputsSha256);
+          else if (stamped.get(stamp.app) !== evidence.outputsSha256 || !stamped.delete(stamp.app))
+            throw Error('Different stamped application output');
+        }
+        for (const file of files) {
+          const sum = inspection.files.find(member => member.path === file.path)?.sha256;
+          const key = item.app + '/' + file.path;
+          if (!sum || (release === c.release && (!outputs.has(key) || outputs.get(key) === sum)))
+            throw Error('Missing or unchanged handler output');
+          outputs.set(key, sum);
+        }
+      }
+    }
+    if (stamped.size) throw Error('Unpaired source stamp');
+    const read = (s: typeof a) => readRecoveryQualificationRelease(s.release, s.root);
+    const expected = { project: record.project, stack: record.stack, nodeId: record.nodeId, probe, addedMigrations,
+      incumbent: await read(a), candidate: await read(b), recovery: await read(c) };
+    if (expected.candidate.staticsIndexSha256 !== expected.recovery.staticsIndexSha256)
+      throw Error('Unreviewed static inputs changed');
+    const priorMigrations = recoveryHistory(a.release.manifest);
+    stage = 'worker-identity';
+    const { inputs: input, verifier } = await recoveryWorkerInput(expected);
+    return { approvalSha256, expected, priorMigrations, input, verifier };
+  } catch (error) {
+    const reason = error instanceof DeploymentMigrationRefusal ? error.recoveryIssue ?? error.history.kind : stage;
+    throw Object.assign(Error('Handler rehearsal refused (' + reason + ')'), { reason });
+  }
+}
+
+/** Eligibility to exercise a specific change on an isolated QA host. This
+ * does not start a probe, select a real stack or produce a deployment token. */
+export async function prepareHandlerRecovery(request: HandlerRecoveryRequest) {
+  const { approvalSha256, expected, input, verifier } = await handlerInputs(request);
+  return { kind: 'handler-rehearsal-input' as const, deploymentAuthorized: false as const,
+    approvalSha256, expected, input, verifier };
+}
+
+/** Re-read every store and rebuild the exact worker input. Neither a journal
+ * digest alone nor a transcript's self-reported command can pass this check. */
+export async function reviewHandlerRecovery(request: HandlerRecoveryRequest, proof: HandlerReplayEvidence) {
+  const { approvalSha256, expected, priorMigrations, verifier } = await handlerInputs(request);
+  const result = verifyRecoveryTranscript({ ...proof, expected, priorMigrations, verifier });
+  return { kind: 'handler-rehearsal-reviewed' as const, deploymentAuthorized: false as const,
+    approvalSha256, verifier, transcriptSha256: result.transcriptSha256,
+    phases: result.phases, replayPairs: result.replayPairs };
 }

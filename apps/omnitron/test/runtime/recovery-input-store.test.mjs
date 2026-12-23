@@ -24,6 +24,27 @@ const programs = [{ release: 'app/migrate.js', releaseSha256: digest(code) }];
 const artifact = { packageSource: { migrations: { '001.sql': digest(code) }, migrationPrograms: programs }, closureSha256: digest(closure) };
 const entries = [{ name: 'app/', type: 'Directory' }, { name: 'app/migrate.js', bytes: code }, { name: '.omnitron-closure.json', bytes: closure }];
 
+test('the staged archive covers every declared static dependency of a migration program', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'qa-modules-'));
+  try {
+    const file = path.join(root, 'module.tgz');
+    const leaf = { name: 'app/leaf.js', bytes: Buffer.from('export default 1') };
+    const members = [{ path: programs[0].release, sha256: programs[0].releaseSha256 }, { path: leaf.name, sha256: digest(leaf.bytes) }];
+    const release = { protocol: 1, kind: 'release', entry: programs[0].release, modules: members };
+    const migrationPrograms = [{ ...programs[0], graph: { release } }];
+    const record = { ...artifact, packageSource: { ...artifact.packageSource, migrationPrograms } };
+    const verify = () => verifyPrograms(file, record, runtime, new AbortController().signal);
+    await writeFile(file, archive([...entries, leaf]));
+    await verify();
+    await writeFile(file, archive(entries));
+    await assert.rejects(verify(), /Missing compiled/);
+    await writeFile(file, archive([...entries, { ...leaf, bytes: Buffer.from('export default 2') }]));
+    await assert.rejects(verify(), /Compiled entry differs/);
+    await writeFile(file, archive([...entries, leaf, leaf]));
+    await assert.rejects(verify(), /duplicate compiled/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('streams the admitted program and runtime and refuses aliases, duplicate members, wrong digests and cancellation', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'qa-archive-'));
   try {

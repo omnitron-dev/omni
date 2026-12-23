@@ -33,6 +33,7 @@ import { artifactReleaseContexts } from './origin.js';
 import { migrationEntryPath } from '../services/migration-target.js';
 import type { PackedMigrationProgram } from './migration-programs.js';
 import { matchesGitBlob } from './source-data.js';
+import { migrationGraphLimits, verifyMigrationGraph } from './migration-graph.js';
 
 const exec = promisify(execFile);
 type Program = PackedMigrationProgram & { directory: string };
@@ -164,6 +165,8 @@ async function migrationSources(root: string, prefix: string, commit: string, pa
   const stdout = await localGit(root, ['ls-tree', '-r', '-z', '--full-tree', commit, '--', prefix || '.']);
   if (read === 'objects' && !stdout.length) throw Error('Missing committed producer workspace');
   const files = new Map<string, Entry>();
+  const graphFiles = programs.some(p => p.graph) ? new Map<string, Entry>() : undefined;
+  const graphSpellings = new Map<string, string>();
   for (const record of utf8.decode(stdout).split('\0').filter(Boolean)) {
     const tab = record.indexOf('\t'), [mode, kind, oid] = record.slice(0, tab).split(' ');
     const file = record.slice(tab + 1);
@@ -171,6 +174,11 @@ async function migrationSources(root: string, prefix: string, commit: string, pa
       throw Error('Invalid release Git tree entry');
     if (read === 'objects' && (kind !== 'blob' || (mode === '120000' && path.posix.basename(file) === 'migrations')))
       throw Error('Incomplete producer tree at ' + file);
+    if (graphFiles) {
+      graphFiles.set(file, { mode, oid });
+      const folded = file.normalize('NFC').toLowerCase();
+      graphSpellings.set(folded, graphSpellings.has(folded) ? '' : file);
+    }
     if (path.posix.basename(file) !== 'package.json' && !MIGRATION.test(file) && !declared.has(file)) continue;
     if (kind !== 'blob' || !canonicalPath(file) || files.has(file) || !/^100(?:644|755)$/.test(mode))
       throw Error('Release source must be a unique physical tracked file: ' + file);
@@ -216,8 +224,30 @@ async function migrationSources(root: string, prefix: string, commit: string, pa
     if (!blob || packageOf(file) !== source.directory)
       throw Error('Declared migration source is not tracked by its owning package: ' + file);
     const sourceSha256 = digestFor(file, blob);
+    if (program.graph) {
+      await verifyMigrationGraph('source', program.source, async member => {
+        const name = path.posix.join(source.directory, member);
+        const spelling = graphSpellings.get(name.normalize('NFC').toLowerCase());
+        if (spelling !== undefined && spelling !== name) throw Error('Ambiguous migration graph source');
+        for (let dir = path.posix.dirname(name); dir !== '.'; dir = path.posix.dirname(dir)) {
+          if (graphSpellings.has(dir.normalize('NFC').toLowerCase())) throw Error('Invalid migration graph parent');
+        }
+        const entry = graphFiles!.get(name);
+        if (!entry) return undefined;
+        if (!/^100(?:644|755)$/.test(entry.mode) || packageOf(name) !== source.directory)
+          throw Error('The migration graph leaves its package');
+        const length = Number(utf8.decode(await localGit(root, ['cat-file', '-s', entry.oid])));
+        if (!Number.isSafeInteger(length) || length < 0 || length > migrationGraphLimits.fileBytes)
+          throw Error('Invalid migration graph object size');
+        const bytes = read === 'objects' ? await localGit(root, ['cat-file', 'blob', entry.oid])
+          : checkedBlob(root, name, entry.mode, entry.oid);
+        if (bytes.length !== length || !matchesGitBlob(bytes, entry.oid)) throw Error('Migration graph source changed');
+        return bytes;
+      }, program.graph.source);
+    }
     const entry = { mode: program.mode, source: program.source, sourceBlob: blob.oid, sourceSha256,
-      release: program.release, releaseSha256: program.releaseSha256 };
+      release: program.release, releaseSha256: program.releaseSha256,
+      ...(program.graph !== undefined && { graph: program.graph }) };
     const previous = source.migrationPrograms?.find(p => p.release === entry.release);
     if (previous && JSON.stringify(previous) !== JSON.stringify(entry)) throw Error('Conflicting migration program provenance: ' + file);
     if (!previous) packages.set(program.directory, { ...source, migrationPrograms: [...(source.migrationPrograms ?? []), entry] });

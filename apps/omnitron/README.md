@@ -292,6 +292,46 @@ The policy requires a nonempty list of distinct gate names and verified origins
 for all selected artifacts. Omit it for stacks that build their own applications.
 Use a builder and controller supporting this field before relying on it.
 
+### Inspect a web payload or a native asset offline
+
+Use the manifest and archive SHA-256 values recorded at issuance. For a
+consumer, use the consumer's manifest and the selected artifact's archive
+digest. The SDK verifies the origin chain and frozen payload in a private
+directory. It does not start the application.
+
+```ts
+import { inspectReleaseArtifact } from '@omnitron-dev/omnitron/release-archive'
+
+const web = await inspectReleaseArtifact(release, 'web', {
+  releasesRoot,
+  subtree: { directory: 'dist/public', manifestSha256, artifactSha256 },
+})
+console.log(web.subtree)
+```
+
+`subtree` reports the file count, total bytes and SHA-256 of an inventory.
+To reproduce the digest, sort the slash-separated paths relative to the
+directory in JavaScript string order. For each file append the UTF-8 bytes
+of `JSON.stringify([path, fileSha256]) + '\n'`. The directory must be
+physical, nonempty and free of links and nested dependencies. Disabled
+applications with a sealed payload are supported. This check establishes
+archive contents only. A `preparedArtifactVolumes` receipt still requires
+the execution owner to prepare the release on its host. Mounting, serving
+and HTTP responses need separate checks.
+
+For a native application, request
+`sourceStamp: { path: 'dist/native/asset.json', manifestSha256, artifactSha256 }`.
+Keep the original file digest (`sourceStamp.sha256`) and the producer's full
+`sourceCommit` for each release. Compare `sourceStamp.outputsSha256` across
+the two results. It covers the extracted tree including file modes, links,
+dependencies, executables and model metadata. Only the single literal
+top-level `sourceCommit` verified against that producer and the resulting
+verified `payloadSha256` in the closure are normalized. Other byte changes
+including JSON formatting remain visible. The stamp must be a physical
+`asset.json` of at most 64 KiB, outside dependencies. An ambiguous or
+duplicate field fails inspection. Matching digests establish output
+equivalence under this rule. Check the two Git histories separately.
+
 ### Follow the build
 
 To watch a build on this controller, submit `omnitron release build <project> --for <stack> --detach`.
@@ -890,6 +930,84 @@ trial. A successful result establishes consistency of the supplied evidence
 only. It does not run code, establish who executed a probe, qualify a new
 application handler or authorize a deployment. A changed application still
 requires a separately authorized rehearsal and a supported admission policy.
+
+#### Capture original observations on a private QA host
+
+For an Xec protocol 3 probe, the QA operator can provision the physical
+`~/.omnitron/recovery-transcripts` directory with mode `0700` before
+starting qualification. The QA user must own it, its parent and the home
+directory. Neither parent may be writable by other users. Without this
+directory the worker returns only the normal receipt. Earlier probe
+protocols do not capture pairs.
+
+The worker retains the ten parsed request and observation pairs in order,
+reopens the incumbent from `~/.omnitron/recovery-inputs` and verifies the
+transcript against the receipt before publishing it. It writes a private
+mode `0600` file named `<receiptSha256>.<transcriptSha256>.json` without
+replacing existing evidence. The maximum encoded size is 6 MiB. A failure
+to save a requested capture fails qualification. Raw pairs stay off the
+CLI and RPC responses. Treat the files as sensitive test records. Preserve
+the run challenge, receipt and trusted digests independently. Use matching
+controller and QA builds because the installed verifier identity now binds
+the transcript verifier and canonical serializer as well.
+
+#### Rehearse reviewed handler changes in isolation
+
+The builder records `migrationPrograms[].graph` for supported static ESM
+programs. It derives a source graph and a separate staged graph, with
+package-relative names, original file hashes and import edges. The review
+checks source evidence against Git and emitted modules against the frozen
+archive. Each graph allows up to 256 modules, 256 KiB per file, 4 MiB
+total, 1,024 edges and 512 file probes. Only explicit relative imports and
+re-exports within a package are supported. Type-only syntax is stripped for
+parsing when Node supports it. The original bytes are always hashed.
+
+An unsupported graph is recorded as `null`. Older releases may omit it.
+Neither qualifies for changed-handler rehearsal. External packages,
+cross-package imports, dynamic loading and direct use of `process` fall
+outside this profile. A connection factory using an SDK, environment
+variables or a database driver needs additional evidence. Static graphs
+alone cannot attest arbitrary runtime behavior or bundler transformations.
+
+```ts
+import { prepareHandlerRecovery, reviewHandlerRecovery } from '@omnitron-dev/omnitron/recovery-review'
+
+const request = { registeredRoot, apps, incumbent, candidate, recovery, approval, approvalSha256 }
+const plan = await prepareHandlerRecovery(request)
+// The independent QA operator retains the receipt, challenge and original transcript.
+const result = await reviewHandlerRecovery(request, {
+  receiptSha256, transcriptSha256, transcript, challenge,
+})
+```
+
+Supply the three issued inputs as for `reviewPostWriteRecovery`. An
+independent reviewer supplies `approval` as at most 128 KiB of strict
+UTF-8 JSON and separately pins its exact bytes with `approvalSha256`.
+The document has `protocol: 1`, `project`, `stack`, `nodeId`, `probeCommit`,
+the three consumer manifest digests under `incumbent`, `candidate` and
+`recovery`, and a nonempty `changes` array. Each change names the consumer
+`app`, an existing package-relative `file` under `src/`, and the source
+file hashes `candidateSha256` and `recoverySha256`. List at most 256
+changes and 64 outputs per application. An optional `sourceStamps` array
+uses the same four keys with the path and exact hashes of one `asset.json`
+per otherwise unchanged application. These applications must be distinct
+from the changed handlers and pass the output comparison described above.
+
+Both producer and consumer Git comparisons must account for every reviewed
+edit. Each changed handler needs a changed compiled counterpart under
+`dist/`. All migrations must be covered by the declared program inputs.
+The graphs must retain their edges and one-to-one module layout from
+`src/` to `dist/`. Migration inputs, package boundaries, native revision
+and static inventory remain protected.
+
+Preparation returns the pinned `verifier` and `input` for the existing
+`omnitron pipeline qualify-recovery --json <verifier> <input>` worker.
+An authorized Linux QA operator must independently stage all verified
+objects, the protocol 3 probe and the digest-pinned local image. Neither
+SDK call contacts a node or runs that command. Review reopens the sources
+and archives and checks the native receipt, all ten phases and both replay
+pairs against the prepared inputs. Both results carry
+`deploymentAuthorized: false`. The deployed post-write policy is unchanged.
 
 #### Eligibility for the native QA Pipeline
 

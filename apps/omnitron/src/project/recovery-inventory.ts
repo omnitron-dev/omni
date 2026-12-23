@@ -20,7 +20,8 @@ type ProofStage = 'consumer-inventory' | 'import-history' | 'producer-lineage' |
   'producer-ownership' | 'producer-program' |
   'consumer-location' | 'artifact-membership' | 'import-evidence' | 'release-target' | 'producer-sdk-changed' |
   'consumer-sdk-changed' | 'producer-tree' | 'consumer-tree' | 'repository-identity' |
-  'producer-selection' | 'release-lineage' | 'producer-gates' | 'application-binding' | 'no-added-migrations';
+  'producer-selection' | 'release-lineage' | 'producer-gates' | 'application-binding' | 'no-added-migrations' |
+  'migration-graph-unavailable' | 'handler-changes' | 'handler-archives';
 
 export interface HistoryComparison {
   recorded: number;
@@ -222,16 +223,27 @@ export async function historicalProducerScope(source: Source, apps: string[], re
     manifestSha256: source.manifest.imports![0]!.sha256, builder: manifest.builtWith.omnitron };
 }
 
-type Inventory = Awaited<ReturnType<typeof recoveryInventory>>;
+export type RecoveryInventory = Awaited<ReturnType<typeof recoveryInventory>>;
 
-export async function verifyRecoveryInputs(before: Inventory, candidate: Inventory, recovery: Inventory,
+export async function verifyRecoveryInputs(before: RecoveryInventory, candidate: RecoveryInventory, recovery: RecoveryInventory,
   registeredRoot?: string): Promise<void> {
   const left = candidate.imported, right = recovery.imported;
   if (!left || !right) {
     if (left || right) throw Error('The producer source changed');
     return checkRecoveryProof('consumer-tree', () => verifyRecoveryConsumerSources(candidate.source, recovery.source));
   }
-  if (!before.imported || !registeredRoot) throw Error('Incomplete producer lineage');
+  await verifyImportedLineage(before, candidate, recovery, registeredRoot);
+  await checkRecoveryProof('producer-tree', () => verifyRecoveryConsumerSources(left.source, right.source, undefined, 'producer'));
+  const a = left.pin, b = right.pin;
+  return checkRecoveryProof('consumer-tree', () => verifyRecoveryConsumerSources(candidate.source, recovery.source, (file, oldText, newText) =>
+    file === a.file && file === b.file && a.nativeRevision === b.nativeRevision &&
+    isDeepStrictEqual(parseStrict(oldText), a.value) && isDeepStrictEqual(parseStrict(newText), b.value)));
+}
+
+export async function verifyImportedLineage(before: RecoveryInventory, candidate: RecoveryInventory,
+  recovery: RecoveryInventory, registeredRoot?: string) {
+  const left = candidate.imported, right = recovery.imported;
+  if (!left || !right || !before.imported || !registeredRoot) throw Error('Incomplete producer lineage');
   // The return may be a sibling of the candidate. Both must descend from
   // the incumbent on both sides of the import boundary.
   for (const version of [candidate, recovery]) {
@@ -245,9 +257,5 @@ export async function verifyRecoveryInputs(before: Inventory, candidate: Invento
     throw new RecoveryProofFailure('producer-sdk-changed', Error('Producer SDK evidence differs'));
   if (!isDeepStrictEqual(candidate.source.manifest.omni, recovery.source.manifest.omni))
     throw new RecoveryProofFailure('consumer-sdk-changed', Error('Consumer SDK evidence differs'));
-  await checkRecoveryProof('producer-tree', () => verifyRecoveryConsumerSources(left.source, right.source, undefined, 'producer'));
-  const a = left.pin, b = right.pin;
-  return checkRecoveryProof('consumer-tree', () => verifyRecoveryConsumerSources(candidate.source, recovery.source, (file, oldText, newText) =>
-    file === a.file && file === b.file && a.nativeRevision === b.nativeRevision &&
-    isDeepStrictEqual(parseStrict(oldText), a.value) && isDeepStrictEqual(parseStrict(newText), b.value)));
+  return { left, right };
 }

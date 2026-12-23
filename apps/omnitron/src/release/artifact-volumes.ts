@@ -62,7 +62,8 @@ export function releaseBuildEntries(config: IEcosystemConfig): IEcosystemAppEntr
 }
 
 /** No symlink at any source segment or within the served tree, and no dependency exposure. */
-async function physicalDirectory(root: string, directory: string): Promise<string> {
+export async function physicalArtifactDirectory(root: string, directory: string,
+  inspect?: (file: string, relative: string) => Promise<void>): Promise<string> {
   if (!relative(directory) || !path.isAbsolute(root) || await fs.realpath(root) !== root) throw Error('Artifact volume root is not physical');
   // The ordinary Docker encoder uses colon-delimited -v. A physical
   // installation root must not introduce separators or control characters.
@@ -83,6 +84,7 @@ async function physicalDirectory(root: string, directory: string): Promise<strin
       if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()) || (stat.isFile() && stat.nlink !== 1))
         throw Error('Artifact volume contains a link or special file');
       if (stat.isDirectory()) pending.push(file);
+      else if (inspect) await inspect(file, path.relative(selected, file).split(path.sep).join('/'));
     }
   }
   return selected;
@@ -96,7 +98,7 @@ export async function bindArtifactVolumes(infrastructure: InfrastructureConfig |
   for (const [key, binding] of bindings) {
     const root = roots.get(binding.app);
     if (!root) throw Error('No verified local installation for artifact volume: ' + binding.app);
-    const source = await physicalDirectory(root, binding.directory);
+    const source = await physicalArtifactDirectory(root, binding.directory);
     const service = resolved.services![binding.service]!;
     if ('preset' in service || !service.docker) throw Error('Artifact volume service changed');
     const mount: IVolumeMount = { source, target: binding.target, readonly: true };

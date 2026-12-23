@@ -49,6 +49,22 @@ export async function verifyPrograms(archive, artifact, runtime, signal) {
     for (let parent = path.posix.dirname(name); parent !== '.'; parent = path.posix.dirname(parent)) parents.add(parent);
   };
   for (const program of programs) include(program.release, program.releaseSha256);
+  const entries = new Set(expected.keys());
+  for (const program of programs) {
+    if (program.graph === undefined || program.graph === null) continue;
+    const graph = program.graph.release;
+    check(graph?.protocol === 1 && graph.kind === 'release' && graph.entry === program.release &&
+      Array.isArray(graph.modules) && graph.modules.length > 0 && graph.modules.length <= 256 &&
+      graph.modules.some(item => item.path === program.release && item.sha256 === program.releaseSha256),
+    'Invalid migration module inventory');
+    const seen = new Set();
+    for (const item of graph.modules) {
+      check(!seen.has(item.path) && /\.m?js$/.test(item.path), 'Invalid migration module');
+      seen.add(item.path);
+      if (expected.has(item.path)) check(expected.get(item.path) === item.sha256, 'Conflicting migration module digest');
+      else include(item.path, item.sha256);
+    }
+  }
   const closure = '.omnitron-closure.json';
   include(closure, artifact.closureSha256 ?? artifact.launch?.closureSha256);
   let count = 0, size = 0, tarBytes = 0;
@@ -68,7 +84,7 @@ export async function verifyPrograms(archive, artifact, runtime, signal) {
     if (parents.has(name)) check(entry.type === 'Directory', 'Non-directory on compiled migration path');
     if (!expected.has(name)) return undefined;
     check(!found.has(name) && ['File', 'OldFile', 'ContiguousFile'].includes(entry.type) &&
-      entry.size > 0 && entry.size <= 16 * MiB, 'Unsafe or duplicate compiled entry');
+      (entry.size > 0 || (!entries.has(name) && name !== closure)) && entry.size <= 16 * MiB, 'Unsafe or duplicate compiled entry');
     found.add(name);
     return { retain: name === closure, finish(hash, content) {
       check(hash === expected.get(name), 'Compiled entry differs from its release: ' + name);

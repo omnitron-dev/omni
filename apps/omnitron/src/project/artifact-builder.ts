@@ -593,7 +593,7 @@ export class ArtifactBuilder {
       const requestOnlyLaunch = entry.requestOnlyEntry === undefined ? undefined :
         await (await import('../release/request-only-launch.js')).describeRequestOnlyLaunch(staging, entry, launch);
       const { packedMigrationPrograms } = await import('../release/migration-programs.js');
-      const migrationPrograms = await packedMigrationPrograms(staging, programs);
+      const migrationPrograms = await packedMigrationPrograms(staging, programs, await io.realpath(appDir));
       await pipeline?.beforeArchive();
       const start = performance.now();
       await archiveBundle(staging, artifactPath);

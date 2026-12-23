@@ -5,6 +5,7 @@ import type { ReleaseArtifact, ReleaseArtifactReference, ReleaseLaunch, ReleaseM
 import { validOrigin, type ReleaseArtifactOrigin } from './installed-origin.js';
 import { assertReleaseRepositoryIdentities, isSafeRepositoryIdentity } from './repository-identity.js';
 import { isFrameworkRef } from '../shared/framework-source.js';
+import { validMigrationGraph } from './migration-graph.js';
 
 const SHA = /^[a-f0-9]{64}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -154,6 +155,14 @@ function validMigrationPrograms(value: unknown): boolean {
         !relative(program['source']) || !commit(program['sourceBlob']) || !sha256(program['sourceSha256']) ||
         !relative(program['release']) || !/\.[cm]?js$/.test(program['release'] as string) || !sha256(program['releaseSha256']) ||
         entries.has(program['release'] as string)) return false;
+    const graph = program['graph'];
+    if (graph !== undefined && graph !== null) {
+      if (!object(graph) || Object.keys(graph).sort().join(',') !== 'release,source' ||
+          !validMigrationGraph(graph['source'], 'source', program['source'] as string) ||
+          !validMigrationGraph(graph['release'], 'release', program['release'] as string) ||
+          graph['source'].modules.find(m => m.path === program['source'])?.sha256 !== program['sourceSha256'] ||
+          graph['release'].modules.find(m => m.path === program['release'])?.sha256 !== program['releaseSha256']) return false;
+    }
     entries.add(program['release'] as string);
     return true;
   });

@@ -4,12 +4,16 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { parseStrict } from '../../data/operations/recovery-observations.js';
 import { CLOSURE_FILE } from './application-closure.js';
+import { physicalArtifactDirectory } from './artifact-volumes.js';
 import { assertFrozenDirectory, assertFrozenLaunch, extractFrozenArchive, verifyFrozenApplication, verifyFrozenPayload } from './frozen-installation.js';
 import { loadRelease } from './load.js';
+import { verifyMigrationGraph } from './migration-graph.js';
+import { physicalMigrationReader } from './migration-graph-files.js';
 import type { ReleaseArtifact, ReleaseArtifactReference, ReleaseManifest } from './manifest.js';
 import { artifactReleaseContext, assertImportableArtifact } from './origin.js';
-import { sha256File } from './portable-archive.js';
+import { archiveEntries, sha256File } from './portable-archive.js';
 import { releaseNodeOptions, type TargetRuntime } from './target-runtime.js';
 
 export interface InspectedReleaseFile {
@@ -41,6 +45,10 @@ export interface ReleaseArtifactInspection {
   };
   /** Launch (when present) first, then requested files in request order, each member once. */
   readonly files: readonly InspectedReleaseFile[];
+  /** Offline file inventory only. No paths, mount, publication or serving evidence. */
+  readonly subtree?: { readonly sha256: string; readonly files: number; readonly bytes: number };
+  /** Source stamp and comparison digest for this exact verified tree. */
+  readonly sourceStamp?: { readonly sourceCommit: string; readonly sha256: string; readonly outputsSha256: string };
 }
 
 export interface InspectReleaseFileRequest {
@@ -53,6 +61,9 @@ export interface InspectReleaseArtifactOptions {
   readonly releasesRoot?: string;
   /** At most 64 distinct regular members of any type, in addition to the launch entry. */
   readonly files?: readonly InspectReleaseFileRequest[];
+  /** Physical package-relative directory with independently trusted consumer manifest and archive pins. */
+  readonly subtree?: { readonly directory: string; readonly manifestSha256: string; readonly artifactSha256: string };
+  readonly sourceStamp?: { readonly path: string; readonly manifestSha256: string; readonly artifactSha256: string };
 }
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
@@ -125,6 +136,60 @@ async function inspectPhysical(file: string, includeContents: boolean, limit: nu
   } finally { await handle.close(); }
 }
 
+/** Mask exactly one literal top-level JSON field. Preserve whitespace, ordering and all other bytes. */
+function stampedHash(raw: Buffer, key: 'sourceCommit' | 'payloadSha256', expected: string) {
+  const value = parseStrict(raw) as Record<string, unknown> | null;
+  const original = raw.toString('utf8');
+  const pattern = new RegExp('"' + key + '"\\s*:\\s*"' + expected + '"', 'g');
+  if (value?.[key] !== expected || original.match(pattern)?.length !== 1 ||
+      original.split(expected).length !== 2 || !Buffer.from(original).equals(raw))
+    throw Error('Expected a single literal producer stamp in the verified payload');
+  const masked = original.replace(expected, '-');
+  if ((parseStrict(masked) as Record<string, unknown>)?.[key] !== '-') throw Error('Ambiguous producer stamp');
+  return hash(Buffer.from(masked));
+}
+
+async function inspectStamp(payload: string, name: string, commit: string, closure: Buffer, payloadSha256: string) {
+  if (!/^[a-f0-9]{40}$/.test(commit) || !/^(?:[\w.-]+\/)*asset\.json$/.test(name) ||
+      name.split('/').includes('node_modules')) throw Error('Expected a physical asset.json and full producer commit');
+  const stamp = await readPhysical(await physicalMember(payload, name), 65536);
+  const metadata = stampedHash(stamp, 'sourceCommit', commit);
+  const seal = stampedHash(closure, 'payloadSha256', payloadSha256);
+  const outputs = createHash('sha256');
+  let matched = false, sealed = false;
+  // Keep modes, empty directories, links, dependencies and non-launch members.
+  // Never rewrite a file or change the normal frozen payload verifier.
+  for await (const entry of archiveEntries(payload)) {
+    const relative = entry.relative.split(path.sep).join('/');
+    const mode = (await fs.lstat(entry.file)).mode;
+    let evidence: string;
+    if (entry.link) evidence = await fs.readlink(entry.file);
+    else if (entry.directory) evidence = '';
+    else if (relative === name) { evidence = metadata; matched = true; }
+    else if (relative === CLOSURE_FILE) { evidence = seal; sealed = true; }
+    else evidence = await sha256File(entry.file);
+    outputs.update(JSON.stringify([relative, mode, evidence]) + '\n');
+  }
+  if (!matched || !sealed) throw Error('Missing physical producer stamp or closure');
+  return { sourceCommit: commit, sha256: hash(stamp), outputsSha256: outputs.digest('hex') };
+}
+
+/** Reproducible from releaseFileHashes(directory). Sort the complete relative names, independently of traversal order. */
+async function inspectSubtree(payload: string, directory: string) {
+  const index: [string, string][] = [];
+  let bytes = 0;
+  await physicalArtifactDirectory(payload, directory, async (file, name) => {
+    const entry = await inspectPhysical(file, false, 0);
+    index.push([name, entry.sha256]);
+    bytes += entry.bytes;
+  });
+  if (!index.length) throw Error('Release subtree contains no regular files');
+  const digest = createHash('sha256');
+  for (const pair of index.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+    digest.update(JSON.stringify(pair) + '\n');
+  return { sha256: digest.digest('hex'), files: index.length, bytes };
+}
+
 /**
  * Diagnostic integrity evidence, not deployment admission or execution authorization.
  * Uses the same origin, extractor and closure checks as installation. The manifest's
@@ -147,11 +212,25 @@ export async function inspectReleaseArtifact(
   });
   if (new Set(requested.map(file => file.path)).size !== requested.length)
     throw Error('Expected at most 64 distinct release file requests');
+  const selection = options.subtree;
+  const field = options.sourceStamp;
+  const stamp = field === undefined ? undefined : { ...field };
+  if (stamp && (Object.keys(stamp).length !== 3 || typeof stamp.path !== 'string' || !stamp.path ||
+      ![stamp.manifestSha256, stamp.artifactSha256].every(pin => typeof pin === 'string' && /^[a-f0-9]{64}$/.test(pin))))
+    throw Error('Expected a source stamp path and full manifest and artifact SHA-256 pins');
+  const subtree = selection === undefined ? undefined : { ...selection };
+  if (subtree && (Object.keys(subtree).length !== 3 || typeof subtree.directory !== 'string' || !subtree.directory ||
+      ![subtree.manifestSha256, subtree.artifactSha256].every(pin => typeof pin === 'string' && /^[a-f0-9]{64}$/.test(pin))))
+    throw Error('Expected a release subtree directory and full manifest and artifact SHA-256 pins');
   // loadRelease validates all embedded origins and every archive SHA/size before selection.
   const release = await loadRelease(releaseId, options.releasesRoot);
   const artifact = release.manifest.artifacts.find(value => value.app === app);
   const archive = release.files.find(value => value.app === app);
   if (!artifact || !archive) throw Error('No release artifact for ' + releaseId + '/' + app);
+  if (stamp && (release.manifestSha256 !== stamp.manifestSha256 || archive.sha256 !== stamp.artifactSha256))
+    throw Error('Source stamp differs from the pinned manifest or artifact');
+  if (subtree && (release.manifestSha256 !== subtree.manifestSha256 || archive.sha256 !== subtree.artifactSha256))
+    throw Error('Release subtree differs from the pinned manifest or artifact');
   const producer = artifactReleaseContext(release.manifest, app);
   const launch = producer.artifact.launch;
   if (launch || !producer.artifact.closureSha256) assertFrozenLaunch(launch);
@@ -178,6 +257,10 @@ export async function inspectReleaseArtifact(
     const nodeOptions = releaseNodeOptions(closure.nodeOptions);
     const verify = () => launch ? verifyFrozenApplication(payload, launch, target, nodeOptions) : verifyFrozenPayload(payload, closureSha256, target, nodeOptions);
     await verify();
+    for (const program of producer.artifact.packageSource?.migrationPrograms ?? []) {
+      if (program.graph) await verifyMigrationGraph('release', program.release,
+        physicalMigrationReader(payload), program.graph.release);
+    }
     if (launch && producer.artifact.requestOnlyLaunch) {
       const { verifyRequestOnlyEntry } = await import('./request-only-launch.js');
       await verifyRequestOnlyEntry(payload, launch, producer.artifact.requestOnlyLaunch);
@@ -192,12 +275,15 @@ export async function inspectReleaseArtifact(
       total += evidence.contents?.length ?? 0;
       files.push({ path: request.path, ...evidence });
     }
+    const inventory = subtree && await inspectSubtree(payload, subtree.directory);
+    const sourceStamp = stamp && await inspectStamp(payload, stamp.path, producer.manifest.project.commit, raw, closure.payloadSha256);
     // Detect any change during requested reads, including private dependency bytes.
     await verify();
     return { manifest: release.manifest, manifestSha256: release.manifestSha256, artifact,
       producer: { manifest: producer.manifest,
         manifestSha256: producer.chain.at(-1)?.manifestSha256 ?? release.manifestSha256,
         app: producer.artifact.app, chain: producer.chain },
-      closure: { sha256: closureSha256, payloadSha256: closure.payloadSha256, target, nodeOptions }, files };
+      closure: { sha256: closureSha256, payloadSha256: closure.payloadSha256, target, nodeOptions }, files,
+      ...(inventory && { subtree: inventory }), ...(sourceStamp && { sourceStamp }) };
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 }

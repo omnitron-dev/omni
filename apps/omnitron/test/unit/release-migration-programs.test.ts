@@ -9,7 +9,7 @@ import type { IEcosystemConfig } from '../../src/config/types.js';
 import { ArtifactBuilder } from '../../src/project/artifact-builder.js';
 import { releaseBuildEntries } from '../../src/release/artifact-volumes.js';
 import { declaredMigrationPrograms, packedMigrationPrograms } from '../../src/release/migration-programs.js';
-import { changedReleasedMigrations, releaseMigrationSources } from '../../src/release/migrations.js';
+import { changedReleasedMigrations, committedMigrationSources, releaseMigrationSources } from '../../src/release/migrations.js';
 
 const roots: string[] = [];
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -99,10 +99,36 @@ describe('declared migration program provenance', () => {
     const f = fixture(), builder = new ArtifactBuilder(f.workspace,path.join(f.root,'artifacts'));
     const artifact = await builder.buildApp({ name:'api', cwd:'apps/api', script:'dist/main.mjs' },
       { skipBuild:true, releaseCheckouts:[f.root], migrationPrograms:declaredMigrationPrograms(config(),'test') });
-    expect(artifact.migrationPrograms).toEqual([{ ...program,releaseSha256:sha('throw Error("Migration must not execute during provenance inspection");') }]);
+    expect(artifact.migrationPrograms).toMatchObject([{ ...program,
+      releaseSha256:sha('throw Error("Migration must not execute during provenance inspection");'),
+      graph: { source: { entry:program.source }, release: { entry:program.release } } }]);
     expect(artifact.launch?.closureSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(artifact.sourceDirectory).toBe('apps/api');
   });
+
+  it('binds the entire local ESM registry to immutable Git blobs and its independently staged release', async () => {
+    const f = fixture(), dir = 'apps/api', pkg = path.join(f.workspace, dir);
+    f.write('portal/apps/api/' + program.source, 'export { change } from "./change.js"');
+    f.write('portal/apps/api/src/database/change.ts', 'export const change: number = 2');
+    f.write('portal/apps/api/' + program.release, 'export { change } from "./change.js"');
+    f.write('portal/apps/api/dist/database/change.js', 'export const change = 2');
+    f.git('add', '.'); f.git('commit', '-qm', 'registry');
+    const commit = f.git('rev-parse', 'HEAD');
+    const [packed] = await packedMigrationPrograms(pkg, [program], pkg);
+    expect(packed?.graph?.source.modules.map(m => m.path)).toEqual(['src/database/change.ts', program.source]);
+    expect(packed?.graph?.release.modules.map(m => m.path)).toEqual(['dist/database/change.js', program.release]);
+    const entries = [{ ...packed!, directory: dir }];
+    const original = await releaseMigrationSources(f.workspace, commit, [dir], entries);
+    expect(original.packages.get(dir)?.migrationPrograms?.[0]?.graph).toEqual(packed?.graph);
+    f.write('portal/apps/api/src/database/change.ts', 'export const change: number = 3');
+    await expect(releaseMigrationSources(f.workspace, commit, [dir], entries)).rejects.toThrow('Git commit');
+    expect(await committedMigrationSources(f.root, 'portal', commit, [dir], entries)).toEqual(original);
+    f.git('add', '.'); f.git('commit', '-qm', 'different leaf');
+    await expect(committedMigrationSources(f.root, 'portal', f.git('rev-parse', 'HEAD'), [dir], entries))
+      .rejects.toThrow('graph differs');
+    f.write('portal/apps/api/' + program.source, 'export const change = import("./change.js")');
+    await expect(packedMigrationPrograms(pkg, [program], pkg)).resolves.toMatchObject([{ graph: null }]);
+  }, 30_000);
 
   it.each(['missing','symlink'] as const)('refuses a %s compiled entry before sealing a release', async kind => {
     const f = fixture(), root = path.join(f.workspace,'apps/api'), file = path.join(root,program.release);

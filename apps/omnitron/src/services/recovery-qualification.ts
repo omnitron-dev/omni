@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 import type { LoadedRelease } from '../release/load.js';
 import { isReleaseId } from '../release/load.js';
 import { ExecutionEngine } from '@xec-sh/core';
-import { parseStrict } from '../../data/operations/recovery-observations.js';
+import { encoded as encodeEvidence, parseStrict, recoveryHistory } from '../../data/operations/recovery-observations.js';
 import { stableJson } from '../shared/canonical-json.js';
 import type { Pipeline, PipelineDef, PipelineRun, PipelineStep } from '../shared/dto/pipelines.js';
 import type { SSHTarget } from '../execution/execution.service.js';
@@ -51,11 +51,14 @@ const inputLimit = 96 * 1024;
 async function installedQualifier() {
   const files = await Promise.all(qualifierFiles.map(file => readFile(new URL('../../data/operations/' + file, import.meta.url))));
   const receiver = await readFile(new URL(import.meta.url));
+  const extension = path.extname(fileURLToPath(import.meta.url));
+  const reviewers = await Promise.all(['../project/recovery-transcript', '../shared/canonical-json']
+    .map(async file => hash(await readFile(new URL(file + extension, import.meta.url)))));
   const packages = await Promise.all(qualifierPackages.map(async name => {
     const manifest = fileURLToPath(import.meta.resolve(name + '/package.json'));
     return { name, path: path.dirname(manifest), sha256: hash(await readFile(manifest)) };
   }));
-  const verifier = hash(stableJson({ protocol: 3, receiver: hash(receiver), files: files.map(hash),
+  const verifier = hash(stableJson({ protocol: 4, receiver: hash(receiver), reviewers, files: files.map(hash),
     packages: packages.map(pkg => [pkg.name, pkg.sha256]) }));
   return { files, packages, verifier };
 }
@@ -82,7 +85,9 @@ function physicalPath(name: string) {
 }
 
 async function git(root: string, ...args: string[]): Promise<Buffer> {
-  return (await exec('git', ['--no-replace-objects', ...args], { cwd: root, encoding: 'buffer', maxBuffer: 256 * 1024 })).stdout;
+  return (await exec('git', ['--no-replace-objects', ...args], { cwd: root, encoding: 'buffer', maxBuffer: 256 * 1024,
+    env: { PATH: process.env['PATH'] ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1',
+      GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0' } })).stdout;
 }
 
 /** All data here comes from a registered project's actual Git object store. */
@@ -263,6 +268,98 @@ export async function requireRecoveryQaEndpoint(step: PipelineStep, node: INode,
     'the execution adapter resolved a different QA or production endpoint');
 }
 
+async function captureBytes(file: string, limit: number, privateSnapshot: boolean) {
+  requireProof(await realpath(file) === file, 'expected a physical evidence file');
+  const fd = await open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const stat = await fd.stat();
+    requireProof(stat.isFile() && stat.size > 0 && stat.size <= limit && (!privateSnapshot ||
+      (stat.uid === process.getuid?.() && (stat.mode & 0o7777) === 0o600 && stat.nlink === 1)), 'invalid evidence file');
+    const bytes = Buffer.alloc(stat.size);
+    let read = 0;
+    while (read < bytes.length) {
+      const { bytesRead } = await fd.read(bytes, read, bytes.length - read);
+      requireProof(bytesRead > 0, 'truncated evidence file');
+      read += bytesRead;
+    }
+    requireProof((await fd.stat()).size === bytes.length, 'evidence file changed');
+    return bytes;
+  } finally { await fd.close(); }
+}
+
+/** The local QA account opts in by provisioning the directory before launch.
+ * Never accept a capture switch or a storage location from a Pipeline. */
+export async function prepareRecoveryCapture(home: string, snapshot: string,
+  expected: RecoveryQualificationExpected, verifier: string) {
+  if (expected.probe.runner !== 'xec' || expected.probe.replayRecordSet === undefined) return undefined;
+  const parent = path.join(home, '.omnitron'), root = path.join(parent, 'recovery-transcripts');
+  const failure = 'Recovery qualification: private transcript capture failed';
+  // Only absence at the initial lookup disables capture. A provisioned
+  // directory that vanishes or changes while being checked is a failure.
+  const initial = await lstat(root, { bigint: true }).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw Error(failure);
+  });
+  if (!initial) return undefined;
+  const inspect = async () => {
+    const info = await lstat(root, { bigint: true });
+    requireProof(info.dev === initial.dev && info.ino === initial.ino &&
+      await realpath(root) === root && info.isDirectory() && Number(info.uid) === process.getuid?.() &&
+      (info.mode & 0o7777n) === 0o700n, 'private transcript directory required');
+    for (const folder of [home, parent]) {
+      const stat = await lstat(folder);
+      requireProof(stat.isDirectory() && stat.uid === process.getuid?.() && !(stat.mode & 0o022),
+        'untrusted capture parent');
+    }
+  };
+  await inspect().catch(() => { throw Error(failure); });
+  return async (receipt: { challenge: string }, signal?: AbortSignal) => {
+    try {
+      signal?.throwIfAborted();
+      // Independently reopen the content-addressed incumbent. The transcript
+      // cannot supply its own baseline, command, verifier or receipt.
+      const pin = expected.incumbent.manifestSha256;
+      requireProof(sha(pin), 'invalid incumbent');
+      const manifest = await captureBytes(path.join(parent, 'recovery-inputs', pin), 16 * 1024 ** 2, false);
+      requireProof(hash(manifest) === pin, 'changed incumbent');
+      const priorMigrations = recoveryHistory(parseStrict(manifest));
+      const observations = parseStrict(await captureBytes(path.join(snapshot, 'observations.json'), 6 * 1024 ** 2, true));
+      const transcript = encodeEvidence({ protocol: 1, receipt, observations });
+      const transcriptSha256 = hash(transcript), receiptSha256 = hash(encodeEvidence(receipt));
+      const { verifyRecoveryTranscript } = await import('../project/recovery-transcript.js');
+      verifyRecoveryTranscript({ transcript, transcriptSha256, receiptSha256, expected, priorMigrations,
+        verifier, challenge: receipt.challenge });
+
+      const directory = await open(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      try {
+        const pinned = await directory.stat({ bigint: true });
+        requireProof(initial.dev === pinned.dev && initial.ino === pinned.ino, 'capture directory changed');
+        await inspect();
+        // The native Linux receiver pins both sides of the link to the open
+        // directory, including when /var/tmp and HOME are on different devices.
+        const base = process.platform === 'linux' ? '/proc/self/fd/' + directory.fd : root;
+        const part = path.join(base, '.capture-' + randomUUID());
+        const file = await open(part, 'wx', 0o600);
+        try {
+          try {
+            await file.chmod(0o600);
+            await file.writeFile(transcript);
+            await file.sync();
+          } finally { await file.close(); }
+          await inspect();
+          signal?.throwIfAborted();
+          await link(part, path.join(base, receiptSha256 + '.' + transcriptSha256 + '.json'));
+        } finally { await unlink(part); }
+        await directory.sync();
+        await inspect();
+      } finally { await directory.close(); }
+    } catch {
+      // Keep paths, observations and record identifiers out of the CLI reply.
+      throw Error(failure);
+    }
+  };
+}
+
 /** Only installed, digest-matched files become executable. SSH supplies two data arguments. */
 export async function qualifyRecoveryOnHost(verifier: string, encoded: string, signal?: AbortSignal) {
   const spec = decodeQualificationInput(encoded);
@@ -286,17 +383,30 @@ export async function qualifyRecoveryOnHost(verifier: string, encoded: string, s
       await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
       await symlink(pkg.path, target);
     }
-    const result = await engine.execute({ command: process.execPath, args: ['--no-addons', path.join(dir, qualifierFiles[0])],
-      envMode: 'replace', env: { HOME: homedir(), PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+    const home = homedir(), retain = await prepareRecoveryCapture(home, dir, spec, verifier);
+    const result = await engine.execute({ command: process.execPath,
+      args: ['--no-addons', path.join(dir, qualifierFiles[0]), ...(retain ? ['--capture'] : [])],
+      envMode: 'replace', env: { HOME: home, PATH: '/usr/bin:/bin', LC_ALL: 'C' },
       stdin: stableJson(spec), shell: false, adapter: 'local', timeout: 0, nothrow: true, maxBuffer: 16 * 1024,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(1_800_000)]) : AbortSignal.timeout(1_800_000) });
     requireProof(result.exitCode === 0, result.stderr.trim().slice(0, 500) || 'QA worker failed');
     const receipt = JSON.parse(result.stdout);
     requireProof(receipt.protocol === 1 && receipt.inputs === hash(stableJson(spec)), 'invalid installed worker reply');
-    return { ...receipt, protocol: 2, verifier };
+    const data = { ...receipt, protocol: 2, verifier };
+    await retain?.(data, signal);
+    return data;
   } finally {
     try { await engine.dispose(); } finally { await rm(dir, { recursive: true, force: true }); }
   }
+}
+
+/** Build the same bounded installed worker input without opening any connection. */
+export async function recoveryWorkerInput(spec: RecoveryQualificationExpected) {
+  validateRecoveryQualification(spec);
+  const { verifier } = await installedQualifier();
+  const json = stableJson(spec);
+  requireProof(Buffer.byteLength(json) <= inputLimit - 128, 'qualification input exceeds Pipeline size limit');
+  return { verifier, inputs: Buffer.from(json).toString('base64url') };
 }
 
 export async function recoveryQualificationDefinition(spec: RecoveryQualificationExpected, qaNodeId: string, nodes: Nodes): Promise<PipelineDef> {
@@ -304,10 +414,7 @@ export async function recoveryQualificationDefinition(spec: RecoveryQualificatio
   requireProof(label(qaNodeId) && qaNodeId !== 'local' && qaNodeId !== spec.nodeId, 'separate enrolled QA node required');
   const [source, qa] = await Promise.all([registeredEndpoint(nodes, spec.nodeId), registeredEndpoint(nodes, qaNodeId)]);
   requireSeparateEndpoints(qa, source);
-  const { verifier } = await installedQualifier();
-  const json = stableJson(spec);
-  requireProof(Buffer.byteLength(json) <= inputLimit - 128, 'qualification input exceeds Pipeline size limit');
-  const inputs = Buffer.from(json).toString('base64url');
+  const { verifier, inputs } = await recoveryWorkerInput(spec);
   return { name: 'recovery-qualification-' + hash(stableJson(spec)), description: 'Verify post-write application recovery on isolated synthetic state.',
     triggers: [{ type: 'manual', config: {} }], steps: [{ name: 'qualify-recovery', kind: 'shell', nodeId: qaNodeId, retries: 0, timeout: 1_800_000,
       env: { [qaIdentity]: hash(stableJson(qa)), [liveIdentity]: hash(stableJson(source)) },

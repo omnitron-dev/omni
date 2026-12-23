@@ -148,7 +148,9 @@ describe('native recovery qualification', () => {
         createHash('sha256').update(await readFile(new URL(file, import.meta.url))).digest('hex')));
       const packages = await Promise.all(['@xec-sh/core', 'tar'].map(async name => [name,
         createHash('sha256').update(await readFile(new URL(import.meta.resolve(name + '/package.json')))).digest('hex')]));
-      expect(verifier).toBe(hex(stableJson({ protocol: 3, receiver: packageFiles[0], files: packageFiles.slice(1), packages })));
+      const reviewers = await Promise.all(['../../src/project/recovery-transcript.ts', '../../src/shared/canonical-json.ts']
+        .map(async file => createHash('sha256').update(await readFile(new URL(file, import.meta.url))).digest('hex')));
+      expect(verifier).toBe(hex(stableJson({ protocol: 4, receiver: packageFiles[0], reviewers, files: packageFiles.slice(1), packages })));
       await expect(qualifyRecoveryOnHost('0'.repeat(64), encoded)).rejects.toThrow('verifier differs');
       const unreviewed = Buffer.from(stableJson({ ...spec, command: '/example' })).toString('base64url');
       await expect(qualifyRecoveryOnHost(verifier, unreviewed)).rejects.toThrow('unexpected qualification request fields');

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { create, extract } from 'tar';
 
-async function* archiveEntries(root: string, folder = ''): AsyncGenerator<{ relative: string; file: string; directory: boolean; link: boolean }> {
+export async function* archiveEntries(root: string, folder = ''): AsyncGenerator<{ relative: string; file: string; directory: boolean; link: boolean }> {
   for (const name of (await fs.readdir(path.join(root, folder))).sort()) {
     const relative = path.join(folder, name);
     const file = path.join(root, relative);

@@ -393,5 +393,28 @@ describe('LifecycleController', () => {
       await delay(50);
       expect(seen).toContain('SIGTERM');
     });
+
+    it('joins IPC shutdown on the first signal and forces exit only on a second signal', async () => {
+      controller = makeController();
+      controller.installSignalHandlers();
+      const stopping = controller.shutdown(ShutdownReason.Manual);
+      const terminate = [...registered.get('SIGTERM')!][0]!;
+      terminate('SIGTERM');
+      expect(exitedWith).toBeNull();
+      terminate('SIGTERM');
+      expect(exitedWith).toBe(2);
+      await stopping;
+    });
+
+    it('retains a fatal status if a clean stop already started', async () => {
+      controller = makeController();
+      const dispose = vi.fn();
+      controller.register({ name: 'dispose', handler: dispose });
+      const stopping = controller.shutdown(ShutdownReason.Manual);
+      await controller.shutdown(ShutdownReason.UncaughtException, undefined, 1);
+      await stopping;
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(exitedWith).toBe(1);
+    });
   });
 });

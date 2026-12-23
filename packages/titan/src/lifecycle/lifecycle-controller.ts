@@ -157,6 +157,7 @@ export class LifecycleController {
   private uncaughtListener?: (err: Error) => void;
   private rejectionListener?: (reason: unknown) => void;
   private shutdownPromise: Promise<void> | null = null;
+  private requestedExitCode = 0;
   private forceKillTimer: NodeJS.Timeout | null = null;
 
   constructor(options: LifecycleControllerOptions = {}) {
@@ -226,19 +227,8 @@ export class LifecycleController {
       return () => this.uninstallSignalHandlers();
     }
 
-    // Cross-consumer warning.
-    //
-    // The Titan `Application` class installs its OWN signal +
-    // uncaughtException handlers (see `Application.setupSignalHandlers`
-    // / `setupErrorHandlers`). Application and LifecycleController are
-    // mutually exclusive: when both are wired in the same process,
-    // every signal fires two handlers with subtly different exit
-    // semantics (Application respects `_disableProcessExit`, controller
-    // hard-calls `this.exit(1)`). We can't reliably distinguish "the
-    // intended owner already wired up" from "some unrelated framework
-    // listener exists" (vitest itself registers an unhandledRejection
-    // listener), so we don't auto-skip — but we warn loudly so the
-    // operator can fix the wiring before a real signal arrives.
+    // Hosts must release their startup listeners and explicitly opt embedded
+    // applications out of process handling. Leave other listeners in place and warn.
     if (
       process.listenerCount('uncaughtException') > 0 ||
       process.listenerCount('unhandledRejection') > 0
@@ -253,14 +243,18 @@ export class LifecycleController {
     }
 
     const signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+    let receivedSignal = false;
     for (const signal of signals) {
       const handler = () => {
-        if (this.shutdownPromise) {
+        if (receivedSignal) {
           // Second signal — operator wants force exit.
           this.opts.logger?.warn?.({ signal }, 'second signal during shutdown — force exit');
           this.exit(2);
           return;
         }
+        // A supervisor can ask via IPC before sending SIGTERM. Its first
+        // signal joins that shutdown. A second signal forces exit.
+        receivedSignal = true;
         const reason = signalReason(signal);
         void this.shutdown(reason, { signal });
       };
@@ -318,12 +312,14 @@ export class LifecycleController {
    * shutdown; others await the same promise.
    */
   shutdown(reason: ShutdownReason, details?: unknown, exitCode = 0): Promise<void> {
+    // A fatal error can arrive while a clean stop is already draining.
+    if (this.requestedExitCode === 0) this.requestedExitCode = exitCode;
     if (this.shutdownPromise) return this.shutdownPromise;
-    this.shutdownPromise = this.runShutdown(reason, details, exitCode);
+    this.shutdownPromise = this.runShutdown(reason, details);
     return this.shutdownPromise;
   }
 
-  private async runShutdown(reason: ShutdownReason, details: unknown, exitCode: number): Promise<void> {
+  private async runShutdown(reason: ShutdownReason, details: unknown): Promise<void> {
     // Arm the safety net: even if our own logic hangs, this fires.
     const forceKillAt = this.opts.totalTimeoutMs + this.opts.forceKillBufferMs;
     this.forceKillTimer = setTimeout(() => {
@@ -361,7 +357,7 @@ export class LifecycleController {
     }
 
     // A deadline is incomplete shutdown even for a non-critical task.
-    const finalCode = aggregateError ? 1 : exitCode;
+    const finalCode = aggregateError ? 1 : this.requestedExitCode;
     this.exit(finalCode);
 
     if (aggregateError) throw aggregateError;

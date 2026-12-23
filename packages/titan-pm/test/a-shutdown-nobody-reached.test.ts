@@ -1,36 +1,7 @@
 /**
- * The first listener exited, so the shutdown hooks never ran.
- *
- * `fork-worker.ts` installs its last-resort handlers at module scope, line
- * 149, and imports `worker-runtime.js` at line 195. The two owners of
- * shutdown are built during that import:
- *
- *   titan/application/_internal/process-host.ts:129 — Application's handler,
- *       which calls `onFatalException` and shuts the application down.
- *   titan/lifecycle/lifecycle-controller.ts:293 — the controller
- *       `worker-runtime.ts:696` wires, carrying `service-wrapper-shutdown`
- *       at priority 90, i.e. `serviceWrapper.__shutdown()`.
- *
- * Node calls `uncaughtException` listeners in registration order and stops at
- * the first `process.exit()`. The last-resort handler was first, and for a
- * programming error it exited synchronously — so on every such error the
- * worker died with its connections unclosed and its buffers unflushed, and
- * the two handlers written to prevent exactly that never ran.
- *
- * Every process on the dev stand is a fork: the daemon runs under
- * `--import tsx/esm` and passes `execArgv` down, and `process-spawner.ts:950`
- * requires an empty `execArgv` for worker threads, so all 14 kinds of process
- * took the child-process branch. Checked, not assumed — ohlcv-aggregator
- * pid 1149 and transform pid 2134 both run `dist/fork-worker.js` with the
- * daemon as their parent.
- *
- * The arrangement was even described in a warning, 322 times, always with the
- * same pair `(uncaughtCount 2, rejectionCount 2)`: «existing process
- * error-handlers detected — verify Application+LifecycleController are not
- * BOTH installed». That warning cannot not fire — `Application` always
- * installs through `ProcessHost`, and `worker-runtime` always calls
- * `installSignalHandlers` — so it read as noise about configuration rather
- * than as a defect.
+ * Before the runtime takes ownership, Node must still reach other startup
+ * listeners. A synchronous exit from the fork's first listener would skip
+ * every cleanup handler registered after it.
  */
 
 import { describe, it, expect } from 'vitest';

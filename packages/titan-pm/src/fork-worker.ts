@@ -140,14 +140,9 @@ const heartbeatTimer = setInterval(() => {
 }, HEARTBEAT_INTERVAL_MS);
 heartbeatTimer.unref();
 
-// Diagnostic catch-all, installed before the worker runtime is imported so
-// it covers a failure during that import too. Operational errors (network/db
-// disconnects) are logged at WARN and the worker keeps running — its clients
-// reconnect on their own. Programming errors end the process, but not from
-// here if somebody else owns shutdown: exiting in the FIRST listener stops
-// Node from calling the rest, and the rest is what closes connections and
-// flushes buffers. See `last-resort-handlers.ts`.
-installLastResortErrorHandlers();
+// This callback stays in this fork. The runtime releases exactly these
+// listeners when its shutdown owner takes over, before advertising readiness.
+workerData.releaseStartupHandlers = installLastResortErrorHandlers();
 
 // Now import and run the worker runtime
 import('./worker-runtime.js').catch((error) => {

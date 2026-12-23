@@ -21,6 +21,8 @@ import { lifecycleWindows, childShutdownWindowMs, childDrainMs } from './shutdow
 
 // Worker configuration from parent
 interface WorkerConfig {
+  /** Local to fork-worker. Native worker threads have no startup listeners. */
+  releaseStartupHandlers?: () => void;
   processId: string;
   processPath: string; // Path to the process file
   transport: {
@@ -579,8 +581,9 @@ async function initialize() {
       return combineHealthMethods(answers);
     };
 
-    serviceWrapper.__shutdown = async () => {
+    const disposeWorker = async () => {
       legacyChildCollector.stop();
+      const failures: unknown[] = [];
       // Look for methods decorated with @OnShutdown
       for (const propertyName of propertyNames) {
         const metadata = Reflect.getMetadata(PROCESS_METHOD_METADATA_KEY, prototype, propertyName);
@@ -589,13 +592,30 @@ async function initialize() {
             await (processInstance as any)[propertyName]();
           } catch (error: any) {
             logger?.error({ err: error, method: propertyName }, 'Error during shutdown');
+            failures.push(error);
           }
         }
       }
 
       await netron.stop();
-      process.exit(0);
+      if (failures.length > 0) throw new AggregateError(failures, 'Worker shutdown hooks failed');
     };
+
+    // IPC, signals and fatal errors share the same disposal. Only the
+    // controller exits, so successful cleanup cannot erase a fatal status.
+    const lifecycle = new LifecycleController({
+      ...lifecycleWindows(childShutdownWindowMs(process.env)),
+      logger,
+    });
+    lifecycle.register({
+      name: 'service-wrapper-shutdown',
+      priority: 90,
+      critical: true,
+      handler: disposeWorker,
+    });
+    serviceWrapper.__shutdown = () => lifecycle.shutdown('manual');
+    config.releaseStartupHandlers?.();
+    lifecycle.installSignalHandlers();
 
     // Apply service metadata to wrapper's constructor for Netron.
     // getServiceMetadata reads from instance.constructor, so we need a proper class.
@@ -645,36 +665,6 @@ async function initialize() {
         await serviceWrapper.__shutdown();
       }
     });
-
-    // Process termination is owned by Titan's LifecycleController.
-    // It guarantees process.exit() in every code path (clean / hung /
-    // critical-error) with hard per-phase deadlines — fixing the
-    // zombie-fork-worker leak that previously held DB connections
-    // open after shutdown silently hung.
-    //
-    // The runtime registers ONE dispose-phase hook delegating to the
-    // service wrapper's __shutdown; the controller owns signal wiring,
-    // timeouts, and exit. Signals: SIGTERM/SIGINT/SIGHUP all funnel
-    // through it.
-    // The window the supervisor says we have between SIGTERM and SIGKILL.
-    // It sets this variable from the same split it walks, so the phases
-    // below finish inside the window rather than past it: the previous
-    // arithmetic asked for `shutdownTimeoutMs + 1000` against a default of
-    // 5000 while the ladder killed at 4000, and the comment here promised
-    // the opposite of what it computed.
-    const childWindowMs = childShutdownWindowMs(process.env);
-    const lifecycle = new LifecycleController({
-      ...lifecycleWindows(childWindowMs),
-      logger,
-    });
-    lifecycle.register({
-      name: 'service-wrapper-shutdown',
-      // Last-phase priority — fires after any future hooks the wrapped
-      // service may register internally.
-      priority: 90,
-      handler: () => serviceWrapper.__shutdown(),
-    });
-    lifecycle.installSignalHandlers();
 
     // Log successful initialization
     logger?.info({ processId: config.processId, serviceName, serviceVersion, transportUrl }, 'Process initialized');

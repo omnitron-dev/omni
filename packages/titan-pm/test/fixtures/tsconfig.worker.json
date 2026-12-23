@@ -1,0 +1,10 @@
+{
+  "extends": "../../../../tsconfig.json",
+  "include": ["./*.ts", "../../src/**/*.ts", "../../../titan/src/**/*.ts"],
+  "compilerOptions": {
+    "paths": {
+      "@omnitron-dev/titan/application": ["../../../titan/src/application/index.ts"],
+      "@omnitron-dev/titan/lifecycle": ["../../../titan/src/lifecycle/index.ts"]
+    }
+  }
+}

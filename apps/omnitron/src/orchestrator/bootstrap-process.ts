@@ -548,6 +548,8 @@ class BootstrapProcess {
     const applicationOptions = {
       name: this.definition.name,
       version: this.definition.version,
+      // The worker handles signals and fatal errors. Its @OnShutdown hook stops this app.
+      processHandlers: false,
       providers: [[RUNTIME_CONTEXT, { useValue: runtimeContext }]],
     };
     this.app = await Application.create(ModuleClass, applicationOptions);

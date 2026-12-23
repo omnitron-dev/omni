@@ -36,6 +36,8 @@ await app.stop();
 
 Use a TypeScript configuration with decorator support. `Application.create` registers and initializes providers; `start` enters the running lifecycle. Await `stop` to dispose owned services.
 
+By default, `start()` registers process signal and fatal error handlers. A host that already handles these events can pass `processHandlers: false` to `Application.create`. The host must then await `app.stop()` during teardown. This preserves application shutdown tasks, cleanup handlers and the inbound drain. `disableGracefulShutdown` controls the default tasks separately.
+
 ## Publishing services
 
 Use `@Service` and `@Public` to describe the RPC surface, then expose the service through the application's Netron peer. Shared client contracts use `ServiceDescriptor` from `@omnitron-dev/netron-protocol`. Configure listeners and authentication in the host application.

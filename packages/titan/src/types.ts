@@ -234,7 +234,9 @@ export interface IApplicationOptions {
   debug?: boolean;
   gracefulShutdownTimeout?: number;
   disableCoreModules?: boolean; // Allow disabling automatic core module registration
-  disableGracefulShutdown?: boolean; // Disable automatic graceful shutdown handlers (useful for tests)
+  disableGracefulShutdown?: boolean; // Skip the default shutdown tasks.
+  /** Set to false when an embedding host owns signals and fatal errors and calls stop(). Defaults to true. */
+  processHandlers?: boolean;
   // Additional options for logging (shorthand for config.logging)
   logging?: any;
   [key: string]: any; // Allow other options like config properties at root level

@@ -218,6 +218,7 @@ export class Application implements IApplication {
     });
 
     this._process = new ProcessHost({
+      processHandlers: options.processHandlers,
       disableProcessExit:
         options['environment'] === 'test' ||
         process.env['NODE_ENV'] === 'test' ||
@@ -1142,7 +1143,8 @@ export class Application implements IApplication {
     try {
       await this._shutdown.shutdown(reason, details);
       if (reason !== ShutdownReason.Manual) {
-        this._process.exit(0, { emit: (e, d) => this._events.emit(e, d) });
+        const fatal = reason === ShutdownReason.UncaughtException || reason === ShutdownReason.UnhandledRejection;
+        this._process.exit(fatal ? 1 : 0, { emit: (e, d) => this._events.emit(e, d) });
       }
     } catch (error) {
       // Force-exit safety net (separate from the controller's own).

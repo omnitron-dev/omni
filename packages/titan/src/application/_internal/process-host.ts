@@ -79,7 +79,10 @@ export class ProcessHost {
 
   private logger?: ILogger;
 
-  constructor(options: { disableProcessExit: boolean }) {
+  private readonly processHandlers: boolean;
+
+  constructor(options: { disableProcessExit: boolean; processHandlers?: boolean }) {
+    this.processHandlers = options.processHandlers !== false;
     this.disableProcessExit = options.disableProcessExit;
     // Production behaviour: rejections trigger shutdown. Tests opt out by
     // setting `disableProcessExit`, mirroring the legacy guard.
@@ -97,7 +100,7 @@ export class ProcessHost {
    * `MaxListenersExceededWarning` after 10 cycles.
    */
   install(hooks: ProcessHostHooks): void {
-    if (this.installed) return;
+    if (!this.processHandlers || this.installed) return;
     this.installed = true;
 
     for (const signal of PROCESS_SIGNALS) {

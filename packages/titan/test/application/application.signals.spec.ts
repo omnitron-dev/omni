@@ -81,33 +81,42 @@ describe('Titan Application Signals and Shutdown', () => {
 
       await app.start();
 
-      // Should have registered handlers for common signals
-      // Note: This depends on implementation - checking at least one signal
-      const signalEvents = Array.from(processEventHandlers.keys()).filter((key) =>
-        ['SIGTERM', 'SIGINT', 'SIGHUP'].includes(key)
-      );
-
-      // Should have at least some signal handlers
-      expect(signalEvents.length).toBeGreaterThanOrEqual(0);
+      for (const event of ['SIGTERM', 'SIGINT', 'SIGHUP', 'uncaughtException', 'unhandledRejection']) {
+        expect(processEventHandlers.get(event), event).toHaveLength(1);
+      }
     });
 
-    it('should not register signal handlers when graceful shutdown is disabled', async () => {
-      // Clear any existing handlers
-      processEventHandlers.clear();
-
+    it('leaves process listeners to the host while still running shutdown tasks and cleanup', async () => {
       app = await Application.create({
-        disableGracefulShutdown: true,
+        processHandlers: false,
         disableCoreModules: true,
       });
+      const save = vi.fn();
+      const cleanup = vi.fn();
+      app.on(ApplicationEvent.StateSave, save);
+      app.registerCleanup(cleanup);
 
       await app.start();
+      await app.stop();
 
-      // Should not have registered signal handlers when disabled
-      const signalCount =
-        (processEventHandlers.get('SIGTERM')?.length || 0) + (processEventHandlers.get('SIGINT')?.length || 0);
+      for (const event of ['SIGTERM', 'SIGINT', 'SIGHUP', 'uncaughtException', 'unhandledRejection']) {
+        expect(processEventHandlers.has(event), event).toBe(false);
+      }
+      expect(save).toHaveBeenCalledOnce();
+      expect(cleanup).toHaveBeenCalledOnce();
+    });
 
-      // With disabled graceful shutdown, should have minimal or no handlers
-      expect(signalCount).toBeLessThanOrEqual(2);
+    it.each([
+      [ShutdownReason.SIGTERM, 0],
+      [ShutdownReason.UncaughtException, 1],
+      [ShutdownReason.UnhandledRejection, 1],
+    ] as const)('a standalone app preserves the exit status for %s after cleanup', async (reason, code) => {
+      app = await Application.create({ disableCoreModules: true, disableGracefulShutdown: true, environment: 'test' });
+      const exits: number[] = [];
+      app.on(ApplicationEvent.ProcessExit, (event) => { exits.push(event.code); });
+      await app.start();
+      await app.shutdown(reason);
+      expect(exits).toEqual([code]);
     });
 
     it('should clean up signal handlers on stop', async () => {

@@ -35,6 +35,73 @@ import type { PackedMigrationProgram } from './migration-programs.js';
 import { matchesGitBlob } from './source-data.js';
 
 const exec = promisify(execFile);
+type Program = PackedMigrationProgram & { directory: string };
+type Entry = { mode: string; oid: string };
+type Inventory = { migrations: Record<string, string>; packages: Map<string, ReleasePackageSource> };
+const MAX_BATCH = 64 * 1024 * 1024;
+const MAX_BLOB = 16 * 1024 * 1024;
+const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** Always use the explicit repository, without redirects, replacement objects or lazy fetching. */
+async function localGit(cwd: string, args: string[], input?: string): Promise<Buffer> {
+  const pending = exec('git', ['--no-replace-objects', '--literal-pathspecs', ...args], {
+    cwd, encoding: 'buffer', maxBuffer: MAX_BATCH, timeout: 30_000, shell: false,
+    env: { PATH: process.env['PATH'] ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: '',
+      GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
+  });
+  let inputError: Error | undefined;
+  if (input !== undefined) {
+    pending.child.stdin!.on('error', error => { inputError = error; });
+    pending.child.stdin!.end(input);
+  }
+  const { stdout } = await pending;
+  if (inputError) throw inputError;
+  return stdout;
+}
+
+async function repositoryAt(directory: string): Promise<string> {
+  const root = utf8.decode(await localGit(directory, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, '');
+  return fs.realpathSync(root);
+}
+
+/** Check sizes before expanding historical blobs. The second pass consumes exactly
+ * the advertised byte count, including any embedded NULs or line breaks. */
+async function committedDigests(root: string, files: Map<string, Entry>): Promise<Map<string, string>> {
+  const ids = [...new Set([...files.values()].map(entry => entry.oid))];
+  const sums = new Map<string, string>();
+  if (!ids.length) return sums;
+  const input = ids.join('\n') + '\n';
+  const headers = utf8.decode(await localGit(root, ['cat-file', '--batch-check'], input)).split('\n');
+  if (headers.pop() !== '' || headers.length !== ids.length) throw Error('Incomplete migration object inventory');
+  let total = 0;
+  const sizes = headers.map((header, i) => {
+    const [oid, kind, rawSize] = header.split(' ');
+    const size = Number(rawSize);
+    if (oid !== ids[i] || kind !== 'blob' || !Number.isSafeInteger(size) || size < 0 ||
+        header !== oid + ' blob ' + size) throw Error('Missing or invalid migration source object');
+    total += header.length + 2 + size;
+    if (size > MAX_BLOB || total > MAX_BATCH) throw Error('Committed migration sources exceed the read budget');
+    return size;
+  });
+  const batch = await localGit(root, ['cat-file', '--batch'], input);
+  if (batch.length !== total) throw Error('Incomplete migration object data');
+  let cursor = 0;
+  for (const [i, oid] of ids.entries()) {
+    const start = cursor + headers[i]!.length + 1, end = start + sizes[i]!;
+    const bytes = batch.subarray(start, end);
+    if (batch.toString('utf8', cursor, start) !== headers[i] + '\n' || batch[end] !== 10 || !matchesGitBlob(bytes, oid))
+      throw Error('Migration source differs from the requested Git object');
+    sums.set(oid, createHash('sha256').update(bytes).digest('hex'));
+    cursor = end + 1;
+  }
+  return sums;
+}
+
+function canonicalPath(value: string): boolean {
+  return typeof value === 'string' && value.length <= 4096 && !/[\\:\p{Cc}]/u.test(value) &&
+    value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
+}
 
 /** Migration filenames the existing stack admission policy recognizes. */
 const MIGRATION = /(?:^|\/)migrations\/[^/]+\.(?:ts|mts|js|mjs|sql)$/;
@@ -51,41 +118,74 @@ function checkedBlob(root: string, file: string, mode: string, object: string): 
 }
 
 export async function releaseMigrationSources(workspace: string, commit: string, packageDirectories: readonly string[],
-  programs: readonly (PackedMigrationProgram & { directory: string })[] = [],
-  scope: 'release' | 'whole-workspace' = 'release'): Promise<{
-  migrations: Record<string, string>; packages: Map<string, ReleasePackageSource>;
-}> {
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw Error('Expected the full release source commit');
-  const root = fs.realpathSync((await exec('git', ['rev-parse', '--show-toplevel'], { cwd: workspace })).stdout.trimEnd());
+  programs: readonly Program[] = [], scope: 'release' | 'whole-workspace' = 'release'): Promise<Inventory> {
+  const root = await repositoryAt(workspace);
   const physicalWorkspace = fs.realpathSync(workspace);
   const prefix = path.relative(root, physicalWorkspace).split(path.sep).join('/');
+  return migrationSources(root, prefix, commit, packageDirectories, programs, scope, 'checkout');
+}
+
+/** A pinned producer can precede the consumer checkout. Read its immutable tree
+ * without switching revisions or substituting files from the current checkout. */
+export async function committedMigrationSources(repositoryRoot: string, workspace: string, commit: string,
+  packageDirectories: readonly string[], programs: readonly Program[] = []): Promise<Inventory> {
+  if (typeof commit !== 'string' || !SHA.test(commit)) throw Error('Expected the full release source commit');
+  const root = await repositoryAt(repositoryRoot);
+  if (root !== fs.realpathSync(repositoryRoot) ||
+      utf8.decode(await localGit(root, ['rev-parse', '--verify', commit + '^{commit}'])) !== commit + '\n')
+    throw Error('Expected a repository root and an exact producer commit');
+  if (new Set(packageDirectories).size !== packageDirectories.length) throw Error('Ambiguous application package ownership');
+  return migrationSources(root, workspace === '.' ? '' : workspace, commit, packageDirectories, programs, 'whole-workspace', 'objects');
+}
+
+async function migrationSources(root: string, prefix: string, commit: string, packageDirectories: readonly string[],
+  programs: readonly Program[], scope: 'release' | 'whole-workspace', read: 'checkout' | 'objects'): Promise<Inventory> {
+  if (typeof commit !== 'string' || !SHA.test(commit)) throw Error('Expected the full release source commit');
+  if (prefix !== '' && !canonicalPath(prefix)) throw Error('Invalid release workspace directory');
+  // Builder inputs come from path.relative on this host. Sealed paths always use Git separators.
+  const directories = new Map<string, string>();
+  for (const input of packageDirectories) {
+    const directory = read === 'checkout' ? input.split(path.sep).join('/') : input;
+    if (directory !== '.' && !canonicalPath(directory)) throw Error('Invalid release package directory: ' + input);
+    directories.set(input, directory);
+  }
   const declared = new Set<string>();
   for (const program of programs) {
-    if (!packageDirectories.includes(program.directory) || !['config', 'script'].includes(program.mode) ||
+    const directory = directories.get(program.directory);
+    if (!directory || !['config', 'script'].includes(program.mode) ||
         typeof program.releaseSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(program.releaseSha256))
       throw Error('Invalid packed migration program');
     migrationEntryPath(program.source, 'source'); migrationEntryPath(program.release, 'release');
+    if (!canonicalPath(program.source) || !canonicalPath(program.release)) throw Error('Invalid migration program path');
     if (!/\.[cm]?js$/.test(program.release)) throw Error('A released migration must name a compiled JavaScript module');
-    declared.add(path.posix.join(prefix, program.directory, program.source));
+    declared.add(path.posix.join(prefix, directory, program.source));
   }
-  const { stdout } = await exec('git', ['--no-replace-objects', '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree',
-    commit, '--', prefix || '.'], { cwd: root, maxBuffer: 64 * 1024 * 1024 });
-  const files = new Map<string, { mode: string; oid: string }>();
-  for (const record of stdout.split('\0').filter(Boolean)) {
+  const stdout = await localGit(root, ['ls-tree', '-r', '-z', '--full-tree', commit, '--', prefix || '.']);
+  if (read === 'objects' && !stdout.length) throw Error('Missing committed producer workspace');
+  const files = new Map<string, Entry>();
+  for (const record of utf8.decode(stdout).split('\0').filter(Boolean)) {
     const tab = record.indexOf('\t'), [mode, kind, oid] = record.slice(0, tab).split(' ');
     const file = record.slice(tab + 1);
-    if (kind === 'blob' && (path.posix.basename(file) === 'package.json' || MIGRATION.test(file) || declared.has(file)))
-      files.set(file, { mode: mode!, oid: oid! });
+    if (tab < 0 || !mode || !oid || !SHA.test(oid) || (prefix && !file.startsWith(prefix + '/')))
+      throw Error('Invalid release Git tree entry');
+    if (read === 'objects' && (kind !== 'blob' || (mode === '120000' && path.posix.basename(file) === 'migrations')))
+      throw Error('Incomplete producer tree at ' + file);
+    if (path.posix.basename(file) !== 'package.json' && !MIGRATION.test(file) && !declared.has(file)) continue;
+    if (kind !== 'blob' || !canonicalPath(file) || files.has(file) || !/^100(?:644|755)$/.test(mode))
+      throw Error('Release source must be a unique physical tracked file: ' + file);
+    files.set(file, { mode, oid });
   }
+  const sums = read === 'objects' ? await committedDigests(root, files) : undefined;
+  const digestFor = (file: string, entry: Entry) => {
+    if (sums) return sums.get(entry.oid)!;
+    return createHash('sha256').update(checkedBlob(root, file, entry.mode, entry.oid)).digest('hex');
+  };
   const packages = new Map<string, ReleasePackageSource>();
   const owned = new Map<string, Record<string, string>>();
-  for (const input of new Set(packageDirectories)) {
-    const directory = input.split(path.sep).join('/');
-    if (directory !== '.' && directory.split('/').some(p => !p || p === '.' || p === '..' || /[\\:\0]/.test(p)))
-      throw Error('Invalid release package directory: ' + input);
+  for (const [input, directory] of directories) {
     const pkg = path.posix.join(prefix, directory), file = path.posix.join(pkg, 'package.json'), tracked = files.get(file);
     if (!tracked) throw Error('Compiled package has no tracked package.json: ' + file);
-    checkedBlob(root, file, tracked.mode, tracked.oid);
+    if (!sums) checkedBlob(root, file, tracked.mode, tracked.oid);
     const migrations: Record<string, string> = {};
     owned.set(pkg, migrations);
     packages.set(input, { directory: pkg, manifestBlob: tracked.oid, migrations });
@@ -105,7 +205,7 @@ export async function releaseMigrationSources(workspace: string, commit: string,
     const workspaceFile = prefix ? file.slice(prefix.length + 1) : file;
     const stackFile = /^apps\/[^/]+\/(?:.+\/)?migrations\//.test(workspaceFile);
     if (!scoped && !stackFile && scope === 'release') continue;
-    const digest = createHash('sha256').update(checkedBlob(root, file, blob.mode, blob.oid)).digest('hex');
+    const digest = digestFor(file, blob);
     if (scoped) scoped[path.posix.relative(owner, file)] = digest;
     migrations[workspaceFile] = digest;
   }
@@ -114,7 +214,7 @@ export async function releaseMigrationSources(workspace: string, commit: string,
     const file = path.posix.join(source.directory, program.source), blob = files.get(file);
     if (!blob || packageOf(file) !== source.directory)
       throw Error('Declared migration source is not tracked by its owning package: ' + file);
-    const sourceSha256 = createHash('sha256').update(checkedBlob(root, file, blob.mode, blob.oid)).digest('hex');
+    const sourceSha256 = digestFor(file, blob);
     const entry = { mode: program.mode, source: program.source, sourceBlob: blob.oid, sourceSha256,
       release: program.release, releaseSha256: program.releaseSha256 };
     const previous = source.migrationPrograms?.find(p => p.release === entry.release);
@@ -126,8 +226,8 @@ export async function releaseMigrationSources(workspace: string, commit: string,
 
 /** Existing workspace inventory, also used by release admission for older releases. */
 export async function migrationDigests(dir: string): Promise<Record<string, string>> {
-  const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: dir });
-  return (await releaseMigrationSources(dir, stdout.trim(), [])).migrations;
+  const head = utf8.decode(await localGit(dir, ['rev-parse', 'HEAD'])).trim();
+  return (await releaseMigrationSources(dir, head, [])).migrations;
 }
 
 /**

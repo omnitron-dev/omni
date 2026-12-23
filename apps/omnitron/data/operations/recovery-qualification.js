@@ -90,7 +90,7 @@ export async function exercise(spec, roles, probe, docker, signal) {
       finally { await docker(['volume', 'rm', '--force', volume], { cleanup: true }); }
     }
   }
-  checkObservations(values, spec.addedMigrations, roles.incumbent.manifest.migrations, spec.probe.replayRecordSet);
+  checkObservations(values, spec.addedMigrations, roles.incumbent.history, spec.probe.replayRecordSet);
   return { protocol: 1, challenge, phases: summaries };
 }
 

@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { inspectTarMembers } from './tar-members.js';
-import { check, parseStrict } from './recovery-observations.js';
+import { check, parseStrict, recoveryHistory } from './recovery-observations.js';
 
 const GiB = 1024 ** 3;
 const MiB = 1024 ** 2;
@@ -158,15 +158,14 @@ export async function stageInputs(home, scratch, spec, signal) {
       }
       check(size === data.statics.bytes, 'Static bytes differ from manifest');
     }
-    return { root, manifest: data };
+    return { root, manifest: data, history: recoveryHistory(data) };
   }
 
   try {
     const roles = {};
     for (const role of ['incumbent', 'candidate', 'recovery']) roles[role] = await release(role);
-    const before = roles.incumbent.manifest.migrations, after = roles.candidate.manifest.migrations;
-    check(before && after && !Array.isArray(before) && !Array.isArray(after) &&
-      isDeepStrictEqual(after, roles.recovery.manifest.migrations) &&
+    const before = roles.incumbent.history, after = roles.candidate.history;
+    check(spec.addedMigrations.length > 0 && isDeepStrictEqual(after, roles.recovery.history) &&
       Object.entries(before).every(([k,v]) => Object.hasOwn(after,k) && after[k] === v) &&
       isDeepStrictEqual(Object.keys(after).filter(k => !Object.hasOwn(before,k)).sort(), [...spec.addedMigrations].sort()),
     'Staged migration inventories differ');

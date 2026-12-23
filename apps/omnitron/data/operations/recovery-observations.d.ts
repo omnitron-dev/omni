@@ -15,6 +15,7 @@ export declare function check(ok: unknown, message: string): asserts ok;
 export declare function parseStrict(input: string | Uint8Array): unknown;
 export declare function encoded(value: unknown): Buffer;
 export declare function digest(bytes: string | Uint8Array): string;
+export declare function recoveryHistory(manifest: unknown): Record<string, string>;
 export declare function replayRequests(probe: {
   runner?: string; recordSets: string[]; replayRecordSet?: string;
 }): Record<string, ReplayRequest>;

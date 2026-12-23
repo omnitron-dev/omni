@@ -17,6 +17,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 import { OMNITRON_HOME } from '../config/defaults.js';
+import { parseStrict } from '../../data/operations/recovery-observations.js';
 import type { ReleaseManifest } from './manifest.js';
 import { MAX_RELEASE_MANIFEST_BYTES, isReadableReleaseManifest, validateReleaseOrigins } from './origin.js';
 import { assertReleaseRepositoryIdentities } from './repository-identity.js';
@@ -83,7 +84,7 @@ export async function loadRelease(id: string, root: string = releasesRoot()): Pr
   const manifestBytes = fs.readFileSync(manifestPath);
   if (manifestBytes.length > MAX_RELEASE_MANIFEST_BYTES) throw Error('Release manifest exceeds 8 MiB');
   let manifest: unknown;
-  try { manifest = JSON.parse(manifestBytes.toString('utf8')); }
+  try { manifest = parseStrict(manifestBytes); }
   catch { throw Error('Release manifest is not valid JSON'); }
   assertReleaseRepositoryIdentities(manifest);
   if (!isReadableReleaseManifest(manifest)) throw Error('Invalid or duplicate release artifact or manifest fields');
@@ -135,9 +136,11 @@ export async function treeEqualsCommit(
   commit: string,
   /** Only these paths (relative to `dir`); the whole tree when absent. */
   paths?: readonly string[],
+  /** A source review must use the same restricted Git environment for every read. */
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ equal: true } | { equal: false; files: string[] }> {
   if (paths && paths.length === 0) return { equal: true };
-  const repository = (await exec('git', ['rev-parse', '--show-toplevel'], { cwd: dir })).stdout.trimEnd();
+  const repository = (await exec('git', ['rev-parse', '--show-toplevel'], { cwd: dir, env })).stdout.trimEnd();
   const selected = paths?.map(file => {
     const relative = path.relative(repository, path.resolve(dir, file));
     if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
@@ -145,7 +148,7 @@ export async function treeEqualsCommit(
     return relative || '.';
   });
   const run = async (args: string[]) =>
-    (await exec('git', ['--literal-pathspecs', ...args], { cwd: repository, maxBuffer: 16 * 1024 * 1024 })).stdout.split('\0').filter(Boolean);
+    (await exec('git', ['--literal-pathspecs', ...args], { cwd: repository, env, maxBuffer: 16 * 1024 * 1024 })).stdout.split('\0').filter(Boolean);
   const scope = selected ? ['--', ...selected] : ['--'];
   const [changed, untracked] = await Promise.all([
     run(['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', commit, ...scope]),

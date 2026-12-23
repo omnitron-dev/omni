@@ -2,7 +2,8 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ReleaseManifest } from '../release/manifest.js';
 import { importedMigrationDifferences, changedReleasedMigrations, releaseMigrationSources } from '../release/migrations.js';
-import { verifyRecoveryConsumerSources } from './recovery-consumer-source.js';
+import { checkRecoveryProof, recoveryInventory, RecoveryProofFailure, verifyRecoveryInputs, type HistoryComparison } from './recovery-inventory.js';
+import { RecoveryInputDifference } from './recovery-consumer-source.js';
 import { verifyRecoveryRepository } from '../release/source.js';
 import type { IStackInfo, ReleaseMigrationHistory, RemoteDeploymentPhase, RemoteReleaseDeployment, SelectedRelease, StackLaunchConfirmation } from '../shared/dto/project.js';
 import { readStackRelease, readStackStart } from '../shared/release-reading.js';
@@ -40,7 +41,9 @@ async function migrations(source: ReleaseSource) {
 
 export class DeploymentMigrationRefusal extends Error {
   readonly history: ReleaseMigrationHistory;
-  constructor(kind: ReleaseMigrationHistory['kind'], entries: string[], message: string) {
+  constructor(kind: ReleaseMigrationHistory['kind'], entries: string[], message: string,
+    readonly recoveryIssue?: RecoveryProofFailure['stage'] | 'producer-source-changed' | 'consumer-source-changed',
+    readonly inventories?: Readonly<Record<string, HistoryComparison>>) {
     const distinct = [...new Set(entries)].sort();
     super(message + ': ' + distinct.slice(0, 5).join(', '));
     this.history = { kind, total: distinct.length, entries: distinct.slice(0, 20) };
@@ -85,63 +88,44 @@ export async function verifyDeploymentMigrations(previous: ReleaseSource, next: 
   compareWorkspaceHistory(before, after, imports.map(change => change.detail), returns.map(change => change.detail));
 }
 
-/** The three-release path admits only complete, first-party, repository-root producers.
- * Older or composed manifests still use the ordinary bidirectional comparison. */
-async function recoveryInventory({ manifest, root }: ReleaseSource, apps: string[]) {
-  const project = manifest.project;
-  if ((project.directory ?? '.') !== '.' || (project.workspace ?? '.') !== '.' ||
-      !manifest.migrations || manifest.imports?.length || manifest.artifactFailures?.length ||
-      !apps.length || new Set(apps).size !== apps.length ||
-      !isDeepStrictEqual(manifest.artifacts.map(a => a.app).sort(), [...apps].sort()))
-    throw Error('Incomplete repository-root release inventory: ' + manifest.id);
-  const artifacts = manifest.artifacts.map(artifact => {
-    if (artifact.origin || !artifact.packageSource) throw Error('Unverified migration producer: ' + artifact.app);
-    return { app: artifact.app, source: artifact.packageSource };
-  });
-  const directories = artifacts.map(a => a.source.directory);
-  if (new Set(directories).size !== directories.length) throw Error('Ambiguous application package ownership');
-  const programs = artifacts.flatMap(({ source }) =>
-    (source.migrationPrograms ?? []).map(program => ({ ...program, directory: source.directory })));
-  const actual = await releaseMigrationSources(root, project.commit, directories, programs, 'whole-workspace');
-  if (!isDeepStrictEqual(actual.migrations, manifest.migrations)) throw Error('Git migration inventory differs: ' + manifest.id);
-  const producers = new Map<string, { directory: string; programs: string[] }>();
-  const owned = new Set<string>();
-  for (const { app, source } of artifacts) {
-    if (!isDeepStrictEqual(actual.packages.get(source.directory), source)) throw Error('Git package provenance differs: ' + app);
-    for (const file of Object.keys(source.migrations)) {
-      if (!source.migrationPrograms?.length) throw Error('Missing migration program for ' + app);
-      owned.add(path.posix.join(source.directory, file));
-    }
-    producers.set(app, { directory: source.directory, programs: (source.migrationPrograms ?? [])
-      .map(program => JSON.stringify([program.mode, program.source, program.release])).sort() });
-  }
-  if (Object.keys(actual.migrations).some(file => !owned.has(file)))
-    throw Error('Migration history contains files outside the accounted application packages');
-  return { migrations: actual.migrations, producers };
-}
-
 /** Static eligibility for a separately qualified recovery after writes. The application
  * rehearsal still has to prove that both releases can process each other's records. */
 export async function verifyPostWriteRecoveryMigrations(incumbent: ReleaseSource, candidate: ReleaseSource,
   recovery: ReleaseSource, apps: string[], registeredRoot?: string): Promise<string[]> {
+  const inventories: Record<string, HistoryComparison> = {};
   try {
-    await verifyRecoveryRepository(registeredRoot, [incumbent, candidate, recovery]);
-    const [before, next, back] = await Promise.all([recoveryInventory(incumbent, apps),
-      recoveryInventory(candidate, apps), recoveryInventory(recovery, apps)]);
-    if (!isDeepStrictEqual(before.producers, next.producers) || !isDeepStrictEqual(next.producers, back.producers))
-      throw Error('The declared application package or migration program changed');
+    await checkRecoveryProof('repository-identity', () => verifyRecoveryRepository(registeredRoot, [incumbent, candidate, recovery]));
+    // Finish all local reads before the caller can release the checkouts. Report
+    // refusals in role order even if a different repository responds first.
+    const roles = ['incumbent', 'candidate', 'recovery'] as const;
+    const results = await Promise.allSettled([incumbent, candidate, recovery].map(source =>
+      recoveryInventory(source, apps, registeredRoot)));
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected' && result.reason instanceof RecoveryProofFailure && result.reason.comparison)
+        inventories[roles[index]!] = result.reason.comparison;
+    }
+    const inventory = (index: number) => {
+      const result = results[index]!;
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    };
+    const before = inventory(0), next = inventory(1), back = inventory(2);
+    if (!isDeepStrictEqual(before.shape, next.shape) || !isDeepStrictEqual(next.shape, back.shape))
+      throw new RecoveryProofFailure('application-binding', Error('The declared application package or migration program changed'));
     const changed = [...changedReleasedMigrations(before.migrations, next.migrations),
       ...changedReleasedMigrations(before.migrations, back.migrations)];
     if (changed.length) throw new DeploymentMigrationRefusal('existing-history-changed', changed, 'Applied migration history changed');
     compareWorkspaceHistory(next.migrations, back.migrations);
     const additions = changedReleasedMigrations(next.migrations, before.migrations);
-    if (!additions.length) throw Error('A post-write recovery review requires added migration files');
-    await verifyRecoveryConsumerSources(candidate, recovery);
+    if (!additions.length) throw new RecoveryProofFailure('no-added-migrations', Error('A post-write recovery review requires added migration files'));
+    await verifyRecoveryInputs(before, next, back, registeredRoot);
     return additions;
   } catch (error) {
     if (error instanceof DeploymentMigrationRefusal) throw error;
     throw new DeploymentMigrationRefusal('provenance-unavailable', [(error as Error).message],
-      'Post-write recovery provenance could not be verified');
+      'Post-write recovery provenance could not be verified', error instanceof RecoveryInputDifference
+        ? `${error.role}-source-changed` : error instanceof RecoveryProofFailure ? error.stage : undefined,
+      Object.keys(inventories).length ? inventories : undefined);
   }
 }
 

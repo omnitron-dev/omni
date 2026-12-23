@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { devNull } from 'node:os';
 import fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
@@ -42,8 +43,8 @@ async function physicalDirectory(directory: string): Promise<string> {
   return directory;
 }
 
-async function git(directory: string, args: string[], alternates?: string): Promise<string> {
-  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0',
+async function git(directory: string, args: string[], alternates?: string, base: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const env = { ...base, GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0',
     ...(alternates && { GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates }) };
   return (await exec('git', ['-C', directory, ...args], { env, timeout: 30_000 })).stdout.trimEnd();
 }
@@ -106,18 +107,32 @@ export async function verifyRemoteSourceTree(source: string, registered: string,
   const outside = (relative: string) => relative === '..' || relative.startsWith('..' + path.sep);
   if (!outside(fromOriginal) || !outside(fromSource)) throw Error('A separate source checkout is required');
   if (!/^[a-f0-9]{40}$/.test(commit)) throw Error('Release source checkout or project directory differs from its manifest');
+  // Missing Git objects are missing evidence. Never fetch, refresh the index, run a
+  // filesystem monitor or inherit a developer's Git configuration for these reads.
+  const env = { PATH: process.env['PATH'] ?? '', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0',
+    GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
+    GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: devNull };
+  const read = (root: string, args: string[], alternates?: string) => git(root, args, alternates, env);
   const location = ['rev-parse', '--show-prefix', 'HEAD'];
   const [sourceLocation, originalLocation, objects] = await Promise.all([
-    git(source, location), git(original, location), git(original, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']),
+    read(source, location), read(original, location), read(original, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']),
   ]);
   const prefix = (directory ? directory + '/' : '') + '\n';
   const originalHead = originalLocation.slice(-40);
   if (sourceLocation !== prefix + commit || !/^[a-f0-9]{40}$/.test(originalHead) || originalLocation !== prefix + originalHead)
     throw Error('Release source checkout or project directory differs from its manifest');
   // Do not add refs, git alternates, worktrees or objects to the registered development checkout.
-  try { await git(source, ['merge-base', originalHead, commit], objects); }
+  try { await read(source, ['merge-base', originalHead, commit], objects); }
   catch { throw Error('Release source shares no verified history with the registered project'); }
-  if (!(await treeEqualsCommit(source, commit)).equal) throw Error('The release source checkout differs from its immutable commit');
+  // Even a diff with textconv disabled can run a clean filter or recurse into another repository.
+  const [keys, modes] = await Promise.all([
+    read(source, ['config', '--includes', '--name-only', '--null', '--list']),
+    read(source, ['ls-files', '--format=%(objectmode)', '--', ':/']),
+  ]);
+  if (keys.split('\0').some(key => /^filter\..+\.(?:clean|process)$/i.test(key)) || modes.split('\n').includes('160000'))
+    throw Error('A release source review requires an independent checkout without filter commands or submodules');
+  if (!(await treeEqualsCommit(source, commit, undefined, env)).equal) throw Error('The release source checkout differs from its immutable commit');
 }
 
 export function confirmReleaseRecipient(stack: IStackConfig | undefined, nodeId: string, recipient: ReleaseRecipient): IStackNode {

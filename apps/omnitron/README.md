@@ -779,6 +779,68 @@ Both the deploy dialog and explicit placement changes require a migration histor
 
 On `main` after 0.4.18, prepare a distinct return release when the incumbent predates the candidate schema. An administrator can generate the native qualification Pipeline for the prepared releases, the application probe at its full Git commit, and an enrolled isolated QA node. Run it through the ordinary Pipeline workflow. Retain the successful run ID with the release and probe commit.
 
+### Check three issued releases offline
+
+Use the SDK to check source eligibility before reserving a QA node. The
+review reads local Git objects, manifests and archives without starting an
+application or connecting to a controller.
+
+```ts
+import { reviewPostWriteRecovery } from '@omnitron-dev/omnitron/recovery-review';
+
+const review = await reviewPostWriteRecovery({
+  registeredRoot,
+  apps: ['api', 'worker', 'web'],
+  incumbent, candidate, recovery,
+});
+console.log(review.kind, review.addedMigrations);
+```
+
+Each release input contains `release`, `manifestSha256`, `storeRoot` and
+`sourceRoot`. Use the digest of the exact manifest bytes from issuance.
+The store contains the release directory named by `release`. Supply absolute
+physical paths. Each clean source checkout has the same project configuration
+prefix as `registeredRoot` and is separate from the registered checkout.
+Include every artifact alias in `apps`, including payload-only applications.
+
+For nested `releaseFrom` inputs the review supports one direct producer in
+the same repository. Keep all producer and consumer commits in the registered
+repository, with the recorded origin and full history. Each consumer must
+descend from its pinned producer. Both candidate and return must descend
+from the incumbent on each side of the import. The nearest committed
+`pnpm-lock.yaml` determines each workspace. The registry SDK inventory,
+package manifests, migration files and declared migration programs are
+checked at their own commits, including packages outside the import.
+
+Commit `selected-release.json` beside the consumer configuration. Its fields
+are `producer` (exact `release` and `manifestSha256`), `sourceCommit`,
+`frameworkCommit`, `target` (`platform` and `arch`) and `nativeRevision`.
+Only the verified producer reference and source commit may change between
+the two otherwise equivalent registry consumers. Their native revision
+and framework commit must match. Changing producer application code
+between candidate and return fails with `producer-source-changed`.
+
+For a history mismatch, the rejected promise exposes `reason` and an
+`inventories` object keyed by affected role. Each comparison counts
+`observed` Git files, `recorded` manifest entries, `unrecorded` Git files,
+`absent` sources and `changed` checksums. The review covers the whole
+workspace, including conventionally named migration files in test directories.
+Moving those files later cannot repair an earlier manifest. Keep historical
+evidence intact and treat any unresolved discrepancy as a refusal.
+
+The incumbent history must be preserved, with at least one new migration
+and identical resulting histories for the candidate and return. When
+nothing was added, use the ordinary bidirectional history check. In the
+probe, identify an imported migration by its producer's Git-relative
+package directory followed by its package-relative filename. First-party
+names stay relative to the build workspace.
+
+A `source-review` result covers source eligibility only. The native QA
+Pipeline still checks distinct application closures, compiled programs,
+record compatibility, replay and interrupted migrations. A changed
+verifier requires a fresh qualification. Existing execution-owner and
+remote placement restrictions continue to apply.
+
 For an Xec probe, commit `.xec/rehearse-post-write.ts` and a `.omnitron/recovery-qualification.json` policy with `protocol` set to `2`, the immutable QA `image` digest and the protected `recordSets`. Include the Linux Xec CLI and its frozen dependencies at `/opt/xec` in that image. Omnitron reads the probe from Git, runs it with Xec in each isolated phase, sends one JSON request on standard input and reads one JSON observation on standard output. A separate probe commit can change only the probe and its policy. Protocol 1 selects the historical Python probe.
 
 For a single added migration, the partial scenario must interrupt the packaged migration before its transaction commits. Return the migration path and actual unsuccessful exit code in `verification.interruptedMigration`. Verify the unchanged applied history, write a witness record, then complete the migration with the return release and verify the record again.

@@ -39,6 +39,10 @@
       "types": "./dist/release/archive.d.ts",
       "default": "./dist/release/archive.js"
     },
+    "./recovery-review": {
+      "types": "./dist/recovery-review.d.ts",
+      "default": "./dist/recovery-review.js"
+    },
     "./deployment-target": {
       "types": "./dist/shared/deployment-target.d.ts",
       "default": "./dist/shared/deployment-target.js"

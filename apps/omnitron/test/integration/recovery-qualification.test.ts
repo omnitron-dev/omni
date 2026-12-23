@@ -20,6 +20,7 @@ import { loadIssuedRecoverySources } from '../../src/project/recovery-sources.js
 import { stageRecoveryInputs } from '../../src/services/recovery-inputs.js';
 import { readRecoveryQualificationRelease } from '../../src/services/recovery-qualification.js';
 import { exercise } from '../../data/operations/recovery-qualification.js';
+import { recoveryHistory } from '../../data/operations/recovery-observations.js';
 
 const exec = promisify(execFile);
 const hex = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -37,9 +38,10 @@ describe('native recovery qualification', () => {
       const spec = fixture();
       spec.probe = { ...spec.probe, runner: 'xec', recordSets: ['awards'], replayRecordSet: 'awards' };
       const runtime = { platform: 'linux', arch: 'x64', executableSha256: hex('node') };
-      const roles = Object.fromEntries(['candidate', 'incumbent', 'recovery'].map(role => [role, {
-        root: '/' + role, manifest: { builtWith: { target: runtime }, migrations: { 'main/218.sql': hex('source') } },
-      }]));
+      const roles = Object.fromEntries(['candidate', 'incumbent', 'recovery'].map(role => {
+        const manifest = { builtWith: { target: runtime }, migrations: { 'main/218.sql': hex('source') }, artifacts: [] };
+        return [role, { root: '/' + role, manifest, history: recoveryHistory(manifest) }];
+      }));
       const code = await readFile(new URL('../fixtures/recovery-qualification/app.cjs', import.meta.url), 'utf8');
       const observed = new Map<string, { key: string; recordId: string; size: number }>();
       type Phase = { scenario: string; phase: string; releaseId: string; replay?: { key: string; recordSet: string } };

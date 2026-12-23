@@ -94,6 +94,58 @@ export function digest(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+/** Reconstruct the same inventory on the controller and the isolated worker.
+ * The consumer owns workspace-relative keys. Imported keys start at the Git
+ * root of their attested package, never at a consumer alias or staging path. */
+export function recoveryHistory(manifest) {
+  const relative = name => validText(name, 1024) && !/[\\:\p{C}]/u.test(name) &&
+    name.split('/').every(part => part && part !== '.' && part !== '..');
+  const history = new Map();
+  function add(file, checksum) {
+    check(relative(file) && hash(checksum) && !history.has(file), 'Invalid or overlapping recovery history');
+    history.set(file, checksum);
+  }
+  check(isObject(manifest.migrations), 'Missing consumer history');
+  for (const [file, checksum] of Object.entries(manifest.migrations)) add(file, checksum);
+  const imports = manifest.imports ?? [];
+  check(Array.isArray(imports) && imports.length <= 1, 'Ambiguous imported recovery history');
+  const imported = manifest.artifacts.filter(a => a.origin !== undefined);
+  if (!imported.length) {
+    check(!imports.length, 'Unused producer evidence');
+    return Object.fromEntries(history);
+  }
+  const [record] = imports;
+  check(hash(record?.sha256) && typeof record.manifestJson === 'string' &&
+    digest(record.manifestJson) === record.sha256, 'Missing or changed producer manifest');
+  const producer = parseStrict(record.manifestJson);
+  check(Array.isArray(producer.artifacts) && !producer.imports?.length && isObject(producer.migrations) &&
+    producer.project.repo === manifest.project.repo && isDeepStrictEqual(producer.builtWith.target, manifest.builtWith.target),
+  'Unverified producer context');
+  const workspace = producer.project.workspace ?? producer.project.directory ?? '';
+  const prefix = workspace === '.' || workspace === '' ? '' : workspace + '/';
+  check(!prefix || relative(workspace), 'Invalid producer workspace');
+  const selected = new Set(), files = new Map();
+  for (const { app, origin, ...payload } of imported) {
+    check(relative(app) && origin?.manifestSha256 === record.sha256 && origin.release === producer.id &&
+      !selected.has(origin.app), 'Invalid producer reference');
+    selected.add(origin.app);
+    const matches = producer.artifacts.filter(item => item.app === origin.app);
+    check(matches.length === 1 && !matches[0].origin &&
+      isDeepStrictEqual(matches[0], { ...payload, app: origin.app }), 'Imported package differs from its producer');
+    const source = payload.packageSource;
+    check(isObject(source?.migrations) && (source.directory === '.' || relative(source.directory)) &&
+      (source.directory === workspace || source.directory.startsWith(prefix)), 'Invalid imported package');
+    for (const [name, checksum] of Object.entries(source.migrations)) {
+      check(relative(name), 'Invalid package migration');
+      const key = posix.join(source.directory, name);
+      add(key, checksum);
+      files.set(key.slice(prefix.length), checksum);
+    }
+  }
+  check(isDeepStrictEqual(Object.fromEntries(files), producer.migrations), 'Unaccounted producer migrations');
+  return Object.fromEntries(history);
+}
+
 // Only the worker chooses the keys. Never supply the original response to
 // the recovery probe: it must obtain the record identity from the retry.
 const retries = [['candidate-write', 'recovery-read'], ['recovery-write', 'recovery-replay']];

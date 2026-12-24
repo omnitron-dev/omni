@@ -200,6 +200,8 @@ interface ConnectionInfo {
   pool?: Pool | mysql.Pool | Database;
   connected: boolean;
   connecting: boolean;
+  checkingHealth?: boolean;
+  consecutiveFailures: number;
   lastError?: Error;
   /**
    * Set when the last attempt failed for a reason retrying cannot change — a
@@ -380,10 +382,8 @@ export class DatabaseManager implements IDatabaseManager {
    */
   private readonly healthCheckIntervalMs: number;
 
-  /**
-   * Track consecutive health check failures for circuit breaker pattern.
-   */
-  private healthCheckFailures: Map<string, number> = new Map();
+  /** The driver's query can outlive a caller's deadline. Each new pool gets its own probe. */
+  private readonly healthQueries = new WeakMap<Kysely<unknown>, Promise<unknown>>();
   /** Connections a background recovery is in flight for; the timer does not await a tick. */
   private readonly recovering = new Set<string>();
 
@@ -541,7 +541,6 @@ export class DatabaseManager implements IDatabaseManager {
     this.recovering.add(name);
     try {
       await this.reconnect(name);
-      this.healthCheckFailures.set(name, 0);
       this.logger.info({ connection: name }, 'Connection recovered by the health check loop');
     } catch (error) {
       this.logger.warn(
@@ -553,10 +552,15 @@ export class DatabaseManager implements IDatabaseManager {
     }
   }
 
-  /**
-   * Run health check on a single connection.
-   */
+  private isCurrentConnection(name: string, info: ConnectionInfo): boolean {
+    return this.connections.get(name) === info && info.connected && !info.connecting;
+  }
+
   private async runSingleHealthCheck(name: string, info: ConnectionInfo): Promise<void> {
+    // One periodic observer accounts for each check. Another tick can still
+    // check other pools, including a replacement registered under this name.
+    if (info.checkingHealth) return;
+    info.checkingHealth = true;
     try {
       // Two clocks, because one value cannot answer three questions. The wall
       // clock advances while the process does NOT run — a sleeping machine, a
@@ -567,12 +571,13 @@ export class DatabaseManager implements IDatabaseManager {
       const wallStart = Date.now();
       const monoStart = process.hrtime.bigint();
       const result = await this.validateConnectionHealth(info.instance, info.config.dialect);
+      if (!this.isCurrentConnection(name, info)) return;
       const wallMs = Date.now() - wallStart;
       const monoMs = Math.round(Number(process.hrtime.bigint() - monoStart) / 1e6);
 
       if (result.healthy) {
         // Reset failure counter on success
-        this.healthCheckFailures.set(name, 0);
+        info.consecutiveFailures = 0;
 
         const deadlineMs = healthCheckDeadlineMs(info.config.dialect);
         if (monoMs > deadlineMs) {
@@ -599,7 +604,11 @@ export class DatabaseManager implements IDatabaseManager {
         await this.handleHealthCheckFailure(name, info, result.error);
       }
     } catch (error) {
-      await this.handleHealthCheckFailure(name, info, error as Error);
+      if (this.isCurrentConnection(name, info)) {
+        await this.handleHealthCheckFailure(name, info, error as Error);
+      }
+    } finally {
+      info.checkingHealth = false;
     }
   }
 
@@ -607,8 +616,7 @@ export class DatabaseManager implements IDatabaseManager {
    * Handle a health check failure.
    */
   private async handleHealthCheckFailure(name: string, info: ConnectionInfo, error: Error): Promise<void> {
-    const failures = (this.healthCheckFailures.get(name) || 0) + 1;
-    this.healthCheckFailures.set(name, failures);
+    const failures = ++info.consecutiveFailures;
 
     this.logger.warn(
       { connection: name, failures, maxFailures: this.maxHealthCheckFailures, error: describeError(error) },
@@ -628,14 +636,13 @@ export class DatabaseManager implements IDatabaseManager {
     });
 
     // If too many consecutive failures, attempt reconnection
-    if (failures >= this.maxHealthCheckFailures) {
+    if (failures >= this.maxHealthCheckFailures && this.isCurrentConnection(name, info)) {
       this.logger.error({ connection: name, failures }, 'Connection failed health checks, attempting reconnection');
 
       try {
         // Mark as disconnected and attempt reconnection
         info.connected = false;
         await this.reconnect(name);
-        this.healthCheckFailures.set(name, 0);
         this.logger.info({ connection: name }, 'Connection recovered after health check failures');
       } catch (reconnectError) {
         this.logger.error(
@@ -667,6 +674,9 @@ export class DatabaseManager implements IDatabaseManager {
     try {
       const startTime = Date.now();
       const result = await this.validateConnectionHealth(info.instance, info.config.dialect);
+      if (!this.isCurrentConnection(name, info)) {
+        return { healthy: false, error: 'Connection changed during health check' };
+      }
       const latency = Date.now() - startTime;
 
       return result.healthy
@@ -694,7 +704,7 @@ export class DatabaseManager implements IDatabaseManager {
     for (const [name, info] of this.connections) {
       status.set(name, {
         connected: info.connected,
-        consecutiveFailures: this.healthCheckFailures.get(name) || 0,
+        consecutiveFailures: info.consecutiveFailures,
         lastError: info.lastError ? describeError(info.lastError) : undefined,
         poolMetrics: this.collectPoolMetrics(info),
       });
@@ -818,6 +828,7 @@ export class DatabaseManager implements IDatabaseManager {
       pool: undefined,
       connected: false,
       connecting: true,
+      consecutiveFailures: 0,
       metrics: {
         queryCount: 0,
         errorCount: 0,
@@ -1355,8 +1366,15 @@ export class DatabaseManager implements IDatabaseManager {
     const timer = setTimeout(() => ac.abort(), timeout);
 
     try {
+      // A timeout ends this observation only. Subsequent periods can reach
+      // their own deadlines and trigger recovery even if the driver hangs.
+      let query = this.healthQueries.get(db);
+      if (!query) {
+        query = sql`SELECT 1 AS health_check`.execute(db).finally(() => this.healthQueries.delete(db));
+        this.healthQueries.set(db, query);
+      }
       await Promise.race([
-        sql`SELECT 1 AS health_check`.execute(db),
+        query,
         new Promise<never>((_, reject) => {
           ac.signal.addEventListener('abort', () =>
             reject(new Error(`Health check timed out after ${timeout}ms`))
@@ -1681,7 +1699,7 @@ export class DatabaseManager implements IDatabaseManager {
     // Nothing may start a second rebuild while this one runs: `getConnection`
     // and the recovery sweep both skip an entry that is `connecting`.
     info.connecting = true;
-    this.healthCheckFailures.delete(name);
+    info.consecutiveFailures = 0;
     // The breaker belongs to the connection, not to the name; `createConnection`
     // installs a fresh one at the same key.
     this.circuitBreakers.delete(name);
@@ -1761,7 +1779,6 @@ export class DatabaseManager implements IDatabaseManager {
 
     // Remove from map immediately to prevent double-close
     this.connections.delete(name);
-    this.healthCheckFailures.delete(name);
     // The breaker belongs to the connection, not to the name. It was left
     // behind, so `getCircuitBreaker` answered for a connection that no longer
     // existed; a reconnect overwrote it anyway, which is the behaviour this

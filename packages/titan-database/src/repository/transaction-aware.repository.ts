@@ -394,16 +394,23 @@ export abstract class TransactionAwareRepository<DB, Table extends string> {
     return await query.execute();
   }
 
-  protected async countBy<K extends string>(field: K, value: unknown): Promise<number> {
-    type CEB = { fn: { count(column: string): { as(alias: string): unknown } } };
+  private rowCountQuery(qb: DynamicQueryBuilder) {
+    type Aggregate = { as(alias: string): unknown };
+    type CEB = { fn: { count(column: string): Aggregate; countAll(): Aggregate } };
     type QR = {
       select(fn: (eb: CEB) => unknown): QR;
       where(field: string, op: string, value: unknown): QR;
+      where(fn: (eb: unknown) => unknown): QR;
       executeTakeFirst(): Promise<CountResult | undefined>;
     };
 
-    const result = await (this.dynamicExecutor.selectFrom(this.tableName) as QR)
-      .select((eb: CEB) => eb.fn.count('id').as('count'))
+    return (qb.selectFrom(this.tableName) as QR).select(({ fn }) =>
+      (this.hasIdColumn ? fn.count('id') : fn.countAll()).as('count')
+    );
+  }
+
+  protected async countBy<K extends string>(field: K, value: unknown): Promise<number> {
+    const result = await this.rowCountQuery(this.dynamicExecutor)
       .where(field, '=', value)
       .executeTakeFirst();
 
@@ -585,13 +592,6 @@ export abstract class TransactionAwareRepository<DB, Table extends string> {
     // allowlist over this same input and a comment saying why.
     const includeSoftDeleted = options.includeSoftDeleted ?? false;
 
-    type CEB = { fn: { count(column: string): { as(alias: string): unknown } } };
-    type CountQR = {
-      select(fn: (eb: CEB) => unknown): CountQR;
-      where(field: string, op: string, value: unknown): CountQR;
-      executeTakeFirst(): Promise<{ count: string | number | bigint } | undefined>;
-    };
-
     // includeSoftDeleted must also opt out of the soft-delete plugin's
     // filter; and when the plugin is active it owns the WHERE — adding the
     // native filter again would double it on every query.
@@ -635,9 +635,7 @@ export abstract class TransactionAwareRepository<DB, Table extends string> {
       return { data: probe.slice(0, limit), total: -1, limit, offset, hasMore };
     }
 
-    let countQuery = (qb.selectFrom(this.tableName) as CountQR).select(
-      (eb: CEB) => eb.fn.count('id').as('count')
-    );
+    let countQuery = this.rowCountQuery(qb);
     if (applyNativeSoftDeleteFilter) {
       countQuery = countQuery.where(this.softDeleteColumn, 'is', null);
     }
@@ -676,17 +674,8 @@ export abstract class TransactionAwareRepository<DB, Table extends string> {
   }
 
   async count(includeSoftDeleted = false): Promise<number> {
-    type CEB = { fn: { count(column: string): { as(alias: string): unknown } } };
-    type QR = {
-      select(fn: (eb: CEB) => unknown): QR;
-      where(field: string, op: string, value: unknown): QR;
-      executeTakeFirst(): Promise<{ count: string | number | bigint } | undefined>;
-    };
-
     const qb = includeSoftDeleted ? this.dynamicExecutorIncludingDeleted : this.dynamicExecutor;
-    let query = (qb.selectFrom(this.tableName) as QR).select((eb: CEB) =>
-      eb.fn.count('id').as('count')
-    );
+    let query = this.rowCountQuery(qb);
     if (this.hasSoftDelete && !includeSoftDeleted && !this.softDeletePluginActive) {
       query = query.where(this.softDeleteColumn, 'is', null);
     }
@@ -750,15 +739,7 @@ export abstract class TransactionAwareRepository<DB, Table extends string> {
   }
 
   async countWhere(where: WhereClause<Selectable<DB[Table & keyof DB]>> | Record<string, unknown>): Promise<number> {
-    type CEB = { fn: { count(column: string): { as(alias: string): unknown } } };
-    type QR = {
-      select(fn: (eb: CEB) => unknown): QR;
-      where(fn: (eb: unknown) => unknown): QR;
-      executeTakeFirst(): Promise<{ count: string | number | bigint } | undefined>;
-    };
-
-    const result = await (this.dynamicExecutor.selectFrom(this.tableName) as QR)
-      .select((eb: CEB) => eb.fn.count('id').as('count'))
+    const result = await this.rowCountQuery(this.dynamicExecutor)
       .where((eb: unknown) => applyWhereClause(eb as never, where as Record<string, unknown>))
       .executeTakeFirst();
 

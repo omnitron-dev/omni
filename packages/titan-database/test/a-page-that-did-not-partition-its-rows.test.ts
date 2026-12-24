@@ -52,6 +52,7 @@ interface WidgetsTable {
 }
 interface TestDB {
   widgets: WidgetsTable;
+  links: { name: string; widget: string; createdAt: Date };
 }
 
 function recordingDb(): { db: Kysely<TestDB>; sql: string[] } {
@@ -70,11 +71,7 @@ function recordingDb(): { db: Kysely<TestDB>; sql: string[] } {
   return { db, sql };
 }
 
-class Widgets extends TransactionAwareRepository<TestDB, 'widgets'> {
-  constructor(db: Kysely<TestDB>) {
-    super(db, 'widgets');
-  }
-
+class TestRepository<Table extends keyof TestDB> extends TransactionAwareRepository<TestDB, Table> {
   /** The protected helpers, reachable from a court without loosening them. */
   listMany(options?: FindManyOptions) {
     return this.findAll(options);
@@ -83,11 +80,25 @@ class Widgets extends TransactionAwareRepository<TestDB, 'widgets'> {
   listManyBy(options?: FindManyOptions) {
     return this.findManyBy('name', 'x', options);
   }
+
+  countByName() {
+    return this.countBy('name', 'x');
+  }
+}
+
+class Widgets extends TestRepository<'widgets'> {
+  constructor(db: Kysely<TestDB>) {
+    super(db, 'widgets');
+  }
 }
 
 /** A junction table: keyed on a pair, with no `id` of its own. */
-class Junction extends Widgets {
+class Junction extends TestRepository<'links'> {
   protected override readonly hasIdColumn = false;
+
+  constructor(db: Kysely<TestDB>) {
+    super(db, 'links');
+  }
 }
 
 /** A repository that pages larger on purpose. */
@@ -193,13 +204,46 @@ describe('list() ends its order on something that cannot tie', () => {
     expect(page).toContain('order by "createdAt" desc, "id" desc');
   });
 
-  it('asks for no id on a table that has none', async () => {
-    // A compiled order proves the SQL, not the column: `order by "id"` on a
-    // junction table compiles perfectly and fails in Postgres. `hasIdColumn` is
-    // the door, and it is closed here.
-    const page = await pageOf((db) => new Junction(db).list());
-    expect(page).toContain('order by "createdAt" desc');
-    expect(page).not.toContain('"id"');
+  it('asks for no id in either the total or the page on a junction table', async () => {
+    const { db, sql } = recordingDb();
+    await new Junction(db).list();
+    expect(sql).toEqual([
+      'select count(*) as "count" from "links"',
+      expect.stringContaining('order by "createdAt" desc limit'),
+    ]);
+    expect(sql.join('\n')).not.toContain('"id"');
+  });
+
+  it('skips the total entirely when only the junction page is requested', async () => {
+    const { db, sql } = recordingDb();
+    await new Junction(db).list({ withTotal: false });
+    expect(sql).toEqual([expect.stringContaining('order by "createdAt" desc limit')]);
+    expect(sql[0]).not.toContain('"id"');
+  });
+});
+
+describe('row counts use the repository key contract', () => {
+  it.each([
+    { Repository: Widgets, table: 'widgets', aggregate: 'count("id")' },
+    { Repository: Junction, table: 'links', aggregate: 'count(*)' },
+  ])('uses $aggregate for every count on $table', async ({ Repository, table, aggregate }) => {
+    const { db, sql } = recordingDb();
+    const repo = new Repository(db);
+    await repo.list();
+    await repo.count();
+    await repo.countByName();
+    await repo.countWhere({ name: 'x' });
+
+    const count = `select ${aggregate} as "count" from "${table}"`;
+    expect(sql).toEqual([
+      count,
+      expect.stringContaining(`select * from "${table}" order by`),
+      count,
+      expect.stringContaining(`${count} where`),
+      expect.stringContaining(`${count} where`),
+    ]);
+    for (const filtered of sql.slice(3)) expect(filtered).toContain('"name" =');
+    if (table === 'links') expect(sql.join('\n')).not.toContain('"id"');
   });
 });
 

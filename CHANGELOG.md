@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.33] - 2026-12-24
+
 ### Added
 
 - The Omnitron recovery SDK can review esbuild inputs for migration programs and changed handlers, then stage reviewed inputs for isolated QA without constructing a pipeline by hand. Staging grants no deployment authority.

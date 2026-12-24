@@ -5,7 +5,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
 import { releaseCommand, releaseTag } from '@xec-sh/ops/release';
 import { readCommandResult } from '../../apps/omnitron/src/shared/command-result.ts';
-import { receiverQualification } from '../commands/update.js';
 import { baselineInput } from '../native-baseline.js';
 import { saveEvidence } from '../evidence.js';
 import { controllerEnvironment } from '../controller-cli.js';
@@ -97,6 +96,45 @@ function completedHandoff(status, stage, host, baseline, candidate) {
     recoveryVerified: false,
   };
   return { host, context, pair };
+}
+
+export function receiverQualification(status, baseline, release) {
+  const { node, previous, commit, runId, runtime } = baseline;
+  const owner = status.execution?.ownerRuntime;
+  if (baseline.schema !== 1 || baseline.platform !== 'linux' || baseline.platform !== owner?.platform ||
+      owner.node !== node || owner.arch !== baseline.arch || !Number.isSafeInteger(runId) ||
+      status.execution.phase !== 'active' || !status.nodeId || status.build?.commit !== commit ||
+      status.build.dirty !== false || !['backend', 'owner', 'guardian'].every(key => {
+        const role = status.roles?.[key];
+        return role?.commit === commit && role.dirty === false && Number.isSafeInteger(role.pid) && role.pid > 0;
+      })) throw Error('Native baseline does not describe the active receiver and its three roles');
+  const previousQualification = [runId, previous, runtime].join(':');
+  const version = node.slice(1);
+  baselineInput({ PREVIOUS: commit, CANDIDATE: release.commit, TARGET_NODE: version, PREVIOUS_QUALIFICATION: previousQualification });
+  return { commit: release.commit, previous: commit, node: version, previousQualification, name: 'Native handoff' };
+}
+
+export async function qualificationSample(root, values, release, call) {
+  const { node, baseline: file, ownerBaseline: ownerFile, backendRollout } = values;
+  const chained = ownerFile !== undefined || backendRollout !== undefined;
+  if (chained && (!uuid(backendRollout) || typeof ownerFile !== 'string' ||
+      path.basename(ownerFile) !== 'NATIVE.json' || path.basename(file) !== 'NATIVE.json'))
+    throw Error('Supply both --owner-baseline NATIVE.json and --backend-rollout for a previous backend handoff');
+  const baseline = chained ? await native(path.dirname(path.resolve(root, file))) : await evidence(path.resolve(root, file));
+  const status = await call(['remote', 'status', node]);
+  if (!chained) {
+    const context = receiverQualification(status, baseline, release);
+    return { context, baseline, nodeId: status.nodeId };
+  }
+  const owner = await native(path.dirname(path.resolve(root, ownerFile)));
+  if (baseline.previous !== owner.commit || owner.commit === release.commit || baseline.commit === release.commit ||
+      owner.node !== baseline.node || owner.arch !== baseline.arch || owner.runtime === baseline.runtime ||
+      owner.runId === baseline.runId) throw Error('Expected distinct owner, serving backend and next release in handoff order');
+  const host = inventory(status, node, owner.commit, { version: status.version, commit: baseline.commit });
+  const fleet = await call(['fleet', 'rollout', 'status', backendRollout]);
+  verifyStage(fleet, backendRollout, host, owner, baseline, true);
+  const { pair } = completedHandoff(status, fleet, host, owner, baseline);
+  return { context: transition(baseline, release), baseline, nodeId: host.nodeId, host, owner, pair };
 }
 
 export async function hostPlan(version, values, options = {}) {

@@ -25,6 +25,19 @@ pnpm exec xec update plan "$VERSION" --node "$NODE" --runtime "$RUNTIME" --manag
 # Set ROLLOUT to the returned plan ID.
 ```
 
+If a previous handoff already updated the backend and the original pair
+is still running, qualify from that serving backend. Use its retained
+`NATIVE.json` as `BASELINE`, the original pair's receipt as `OWNER_BASELINE`
+and the successful single-node Fleet ID as `BACKEND_ROLLOUT`.
+
+```sh
+pnpm exec xec update qualify "$VERSION" --node "$NODE" --baseline "$BASELINE" \
+  --owner-baseline "$OWNER_BASELINE" --backend-rollout "$BACKEND_ROLLOUT" --managed-registry
+```
+
+Xec rechecks the pair, Fleet hashes, serving generations and receipts after
+qualification. Stage once, then use the three-release review below.
+
 For a lost Fleet reply, inspect the existing run with
 `pnpm exec xec update status "$ROLLOUT"`. A blocked or uncertain stage requires
 its own [Fleet recovery](../../apps/omnitron/HOST-UPGRADES.md) before proceeding.

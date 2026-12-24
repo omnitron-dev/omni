@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The Omnitron recovery SDK can review esbuild inputs for migration programs and changed handlers, then stage reviewed inputs for isolated QA without constructing a pipeline by hand. Staging grants no deployment authority.
+- `xec update qualify` can prepare the next Linux release while a previous backend handoff is serving. It checks both retained receipts, the completed Fleet handoff and live role identities before and after qualification.
+
 ### Changed
 
+- Project release builds in the CLI, Console and release service default to no optional tests. Choose `--tests affected` or `--tests all` to run them. Required checks, deployment health and recovery rules still apply.
+- The managed Xec toolchain now uses 0.13.4. Titan Notifications no longer declares an unused optional Twilio dependency.
 - `xec check-ui-versions` checks the full Omnitron release set, verifies exact patch references in the lockfile and reports direct peer conflicts for candidate updates.
 
 ### Fixed

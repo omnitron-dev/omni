@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { command } from '../../.xec/commands/host-update.js';
+import { qualificationSample } from '../../.xec/host-update/plan.js';
 import { publicationMarker } from '../../.xec/release/published.js';
 import policy from '../../.xec/release-policy.mjs';
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
@@ -174,6 +175,29 @@ async function projectInputs(root, status, stage, preview) {
   return { args: ['--project-review', file, '--project-acceptance', accepted, '--project-archive', archive],
     file, report, receipt, accepted, archive };
 }
+
+test('qualification for an already upgraded backend requires the exact completed Fleet handoff', async t => {
+  const { root, status, owner, baseline, candidate, fleet } = await chainFixture(t);
+  const options = { node: status.target, baseline: path.join(baseline.dir, 'NATIVE.json'),
+    ownerBaseline: path.join(owner.dir, 'NATIVE.json'), backendRollout: fleet.id };
+  const observe = (change = {}, stage = fleet) => qualificationSample(root, { ...options, ...change }, candidate, async args => {
+    if (args[0] === 'remote') return status;
+    assert.deepEqual(args, ['fleet', 'rollout', 'status', fleet.id]);
+    return stage;
+  });
+  const sample = await observe();
+  assert.equal(sample.context.previous, baseline.commit);
+  assert.equal(sample.context.previousQualification, [baseline.runId, owner.commit, baseline.runtime].join(':'));
+  assert.equal(sample.pair.restore.owner, owner.runtime);
+  assert.equal(sample.pair.restore.backend, baseline.runtime);
+  await assert.rejects(observe({ ownerBaseline: undefined }), /Supply both/);
+  await assert.rejects(observe({ backendRollout: undefined }), /Supply both/);
+  await assert.rejects(observe({ ownerBaseline: options.baseline }), /distinct owner/);
+  await assert.rejects(observe({}, { ...fleet, state: 'planned' }), /successful Fleet/);
+  await assert.rejects(observe({}, { ...fleet, targets: [{ ...fleet.targets[0], candidate: owner.runtime }] }), /hashes/);
+  status.execution.supervision.guardianBuild = { commit: baseline.commit, dirty: false };
+  await assert.rejects(observe(), /Independent owner/);
+});
 
 test('three retained releases bind the original pair, serving backend and next stage to one passive plan', async t => {
   const { args, invoke, fleet, stage, owner, baseline, candidate, history, fleetSamples, status, samples } = await chainFixture(t);

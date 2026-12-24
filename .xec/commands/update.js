@@ -17,25 +17,12 @@ import { CommandResultError, readCommandResult } from '../../apps/omnitron/src/s
 import { withRuntimeUpdateProgress } from '../../apps/omnitron/src/shared/runtime-update-progress.ts';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
-import { baselineInput } from '../native-baseline.js';
+import { isDeepStrictEqual } from 'node:util';
+import { qualificationSample } from '../host-update/plan.js';
 import { localAuto } from '../local-auto.js';
 import { controllerEnvironment } from '../controller-cli.js';
 
-export function receiverQualification(status, baseline, release) {
-  const { node, previous, commit, runId, runtime } = baseline;
-  const owner = status.execution?.ownerRuntime;
-  if (baseline.schema !== 1 || baseline.platform !== 'linux' || baseline.platform !== owner?.platform ||
-      owner.node !== node || owner.arch !== baseline.arch || !Number.isSafeInteger(runId) ||
-      status.execution.phase !== 'active' || !status.nodeId || status.build?.commit !== commit ||
-      status.build.dirty !== false || !['backend', 'owner', 'guardian'].every(key => {
-        const role = status.roles?.[key];
-        return role?.commit === commit && role.dirty === false && Number.isSafeInteger(role.pid) && role.pid > 0;
-      })) throw Error('Native baseline does not describe the active receiver and its three roles');
-  const previousQualification = [runId, previous, runtime].join(':');
-  const version = node.slice(1);
-  baselineInput({ PREVIOUS: commit, CANDIDATE: release.commit, TARGET_NODE: version, PREVIOUS_QUALIFICATION: previousQualification });
-  return { commit: release.commit, previous: commit, node: version, previousQualification, name: 'Native handoff' };
-}
+export { receiverQualification } from '../host-update/plan.js';
 
 async function retain(base, reader, provider, context, evidence) {
   const directory = path.join(base, 'native-' + context.commit + '-' + evidence.id + '-' + evidence.attempt);
@@ -166,10 +153,10 @@ async function runUpdate(operation, target, values, options) {
       if (!values.node || values.node.startsWith('-') || values.node.trim() !== values.node)
         throw Error('Use an exact registered node name or ID');
       const release = await published(target);
-      const baseline = await fs.readJson(path.resolve(root, values.baseline));
-      const observe = () => call(['remote', 'status', values.node]);
+      const observe = () => qualificationSample(root, values, release, call);
       const receiver = await observe();
-      const context = { ...receiverQualification(receiver, baseline, release), publication: release, signal: getExecutionSignal() };
+      const { baseline } = receiver;
+      const context = { ...receiver.context, publication: release, signal: getExecutionSignal() };
       const reader = values.readerCommit ?? context.previous;
       if (!/^[a-f0-9]{40}$/.test(reader)) throw Error('Expected the exact local archive reader revision');
       const base = await physicalCache(developmentCacheDirectory(cache), true);
@@ -182,8 +169,7 @@ async function runUpdate(operation, target, values, options) {
       });
       const result = await retain(base, reader, provider, context, evidence);
       const current = await observe();
-      receiverQualification(current, baseline, release);
-      if (current.nodeId !== receiver.nodeId) throw Error('Registered receiver changed during qualification');
+      if (!isDeepStrictEqual(current, receiver)) throw Error('Registered receiver changed during qualification');
       return { ...result, nodeId: current.nodeId, publication: release };
     }
     if (operation === 'plan') {
@@ -337,7 +323,9 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .action((commit, values) => runUpdate('fetch', commit, values, options));
   operation('qualify <version>', 'Verify a published release, rehearse a Linux transition and return, and retain the runtime')
     .requiredOption('--node <name-or-id>', 'Read all three roles and the runtime version on this enrolled node')
-    .requiredOption('--baseline <file>', 'NATIVE.json of the deployed Linux receiver')
+    .requiredOption('--baseline <file>', 'NATIVE.json of the serving Linux backend')
+    .option('--owner-baseline <file>', 'NATIVE.json of the existing Linux owner and guardian')
+    .option('--backend-rollout <id>', 'Completed single-node handoff from the owner build to the serving backend')
     .option('--managed-registry', 'Read publication evidence through the controller registry reader')
     .option('--reader-commit <commit>', 'Sealed local reader revision (default: receiver revision)')
     .action((version, values) => runUpdate('qualify', version, values, options));

@@ -59,7 +59,14 @@ function lockedVersion(graph, manifests, importer, slot, dependency, edge) {
   const current = ref.split('(', 1)[0];
   if ((slot !== name && raw === ref) || !exact(current) || !record(graph.packages[name + '@' + current]) ||
       !record(graph.snapshots[name + '@' + ref])) throw Error('Invalid locked package identity for ' + slot);
-  return { current, lockRange: effective.range };
+  // Only the package's own context belongs here. Nested peers can have
+  // independent patches in the same snapshot identifier.
+  const patchHash = graph.patchedDependencies?.[name + '@' + current];
+  if (patchHash === undefined ? ref.startsWith(current + '(patch_hash=') :
+      typeof patchHash !== 'string' || !/^[a-f0-9]{64}$/.test(patchHash) ||
+      !ref.startsWith(current + '(patch_hash=' + patchHash + ')'))
+    throw Error('Invalid locked patch context for ' + slot);
+  return { current, lockRange: effective.range, ...(patchHash && { patchHash }) };
 }
 
 async function inventory(root, signal) {
@@ -76,8 +83,15 @@ async function inventory(root, signal) {
   const rows = [];
   for (const pkg of packages) {
     const importer = 'packages/' + pkg, manifest = manifests.get(importer);
-    if (manifest?.name !== '@omnitron-dev/' + pkg || !exact(manifest.version))
+    if (manifest?.name !== '@omnitron-dev/' + pkg || manifest.private === true || !exact(manifest.version))
       throw Error('Missing or invalid workspace package ' + pkg);
+  }
+  const published = new Set();
+  for (const [importer, manifest] of manifests) {
+    if (manifest.private === true || !manifest.name?.startsWith('@omnitron-dev/')) continue;
+    if (!packageName.test(manifest.name) || !exact(manifest.version) || published.has(manifest.name))
+      throw Error('Invalid release package identity for ' + importer);
+    published.add(manifest.name);
     rows.push({ importer, section: 'package', name: manifest.name, current: manifest.version, source: 'workspace' });
   }
   for (const [importer, manifest] of manifests) {
@@ -128,7 +142,7 @@ async function metadata(name, token, request, signal) {
     if (versions.some(v => !exact(v)) || (latestTag !== null && (!exact(latestTag) || !versions.includes(latestTag))))
       throw Error();
     const stable = versions.filter(v => !semver.prerelease(v)).sort(semver.rcompare);
-    return { versions, stable, latestTag };
+    return { versions, stable, latestTag, details: data.versions };
   } catch {
     // Neither HTTP diagnostics nor response bodies are safe to put in a daily report.
     signal.throwIfAborted();
@@ -138,7 +152,7 @@ async function metadata(name, token, request, signal) {
   }
 }
 
-function compare(row, info) {
+function compare(row, info, rows) {
   if (!row.current) return { ...row, status: 'lock-missing' };
   if (info.status) return { ...row, status: info.status };
   const { versions, stable, latestTag } = info;
@@ -149,8 +163,21 @@ function compare(row, info) {
     : semver.gt(row.current, latestStable) ? (row.source === 'workspace' ? 'local-ahead' : 'locked-ahead')
     : row.current === latestStable ? 'current'
     : allowed(latestStable) ? 'new-stable' : 'outside-range';
+  const latestAllowed = stable.find(allowed) ?? null;
+  const peerConflicts = [];
+  if (row.source === 'registry' && latestAllowed && semver.gt(latestAllowed, row.current)) {
+    const peers = info.details[latestAllowed]?.peerDependencies;
+    // Compare against the importer's existing graph without requesting any
+    // additional package names supplied by registry metadata.
+    for (const [name, required] of Object.entries(record(peers) ? peers : {})) {
+      const peer = rows.find(other => other.importer === row.importer && other.slot === name);
+      if (peer?.current && typeof required === 'string' && semver.validRange(required) &&
+          !semver.satisfies(peer.current, required))
+        peerConflicts.push({ name, current: peer.current, required });
+    }
+  }
   return { ...row, status, currentPublished: versions.includes(row.current), latestStable, latestTag,
-    latestInRange: stable.find(matches) ?? null, latestAllowed: stable.find(allowed) ?? null };
+    latestInRange: stable.find(matches) ?? null, latestAllowed, ...(peerConflicts.length && { peerConflicts }) };
 }
 
 export async function checkUiVersions({ managedRegistry, offline }, {
@@ -177,10 +204,13 @@ export async function checkUiVersions({ managedRegistry, offline }, {
     }
     for (const name of names) {
       signal.throwIfAborted();
-      results.set(name, await metadata(name, token, request, signal));
+      const info = await metadata(name, token, request, signal);
+      for (const row of rows) {
+        if (row.name === name) results.set(row, compare(row, info, rows));
+      }
     }
   }
-  const entries = rows.map(row => compare(row, offline ? { status: 'offline' } : results.get(row.name)));
+  const entries = rows.map(row => offline ? compare(row, { status: 'offline' }, rows) : results.get(row));
   const counts = {};
   for (const { status } of entries) counts[status] = (counts[status] ?? 0) + 1;
   return { mode: offline ? 'offline' : 'managed-registry', registry, lockSha256, packages: names.length,

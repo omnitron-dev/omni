@@ -37,15 +37,19 @@ diff, then repeat without that option to install.
 
 ### Check UI package versions
 
-Use `pnpm exec xec check-ui-versions --offline` to inventory the five Lumen
-and Prism packages, their direct dependencies and workspace Xec declarations.
+Use `pnpm exec xec check-ui-versions --offline` to inventory public Omnitron
+workspace packages, direct dependencies of Lumen and Prism, and workspace Xec declarations.
 On a controller, `pnpm exec xec check-ui-versions --managed-registry` also
 checks each distinct package once against `registry.omnitron.dev` with the reader.
 Neither mode installs dependencies or modifies the lockfile.
 
 The JSON report includes the lockfile SHA-256, each resolved version, the latest
 stable version and the latest version allowed by both the declaration and lock
-specifier. Inspect `local-ahead`, `outside-range`, unpublished pins and packages
+specifier. For exact patches, `patchHash` records the lockfile hash after checking
+the package snapshot. For possible upgrades, `peerConflicts` lists unmet peer
+ranges against the same workspace's inventoried direct dependencies. A version
+within range may still require a patch port or coordinated peer upgrades.
+Inspect `local-ahead`, `outside-range`, unpublished pins and packages
 without stable versions separately. Review patches and test consumers before
 upgrading. Registry errors and missing lock entries make the check incomplete.
 

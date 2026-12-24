@@ -185,7 +185,9 @@ The `/runtime`, `/layout`, `/blocks` and `/search` entries expose their correspo
 
 ## Localized search
 
-While a new request is pending the list is inert and contains no links from earlier queries. Exact page and heading matches keep priority. Pagefind can match a short indexed word at the beginning of a much longer query. For a single Latin or Cyrillic word of six or more characters (including digits), Lumen checks the first half of the word, rounded down, against the title and marked excerpt. If the excerpt has no marks, the hit is retained. This heuristic can hide heavily inflected forms. Filtering never fetches extra fragments to fill the list.
+While a new request is pending the list is inert and contains no links from earlier queries. Exact title and H1 matches come first. Uppercase abbreviations in titles and H1s also match, including `Domain Name System (DNS)`, `ＤＮＳ（名前解決）` and `DNS — Domain Name System`. A page matching both its title and H1 appears once.
+
+Pagefind can match a short indexed word at the beginning of a much longer query. For a single Latin or Cyrillic word of six or more characters (including digits), Lumen checks the first half of the word, rounded down, against the title and marked excerpt. If the excerpt has no marks, the hit is retained. This heuristic can hide heavily inflected forms. Filtering never fetches extra fragments to fill the list.
 
 ```tsx
 import { LumenSearchDialog } from '@omnitron-dev/lumen-ui/search'

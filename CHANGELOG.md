@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `xec check-ui-versions` checks the full Omnitron release set, verifies exact patch references in the lockfile and reports direct peer conflicts for candidate updates.
+
+### Fixed
+
+- Lumen search recognizes leading abbreviations in titles and first headings such as `DNS（名前解決）` and `DNS — Domain Name System`. Exact titles still rank first.
+
 ## [0.4.32] - 2026-12-23
 
 ### Added

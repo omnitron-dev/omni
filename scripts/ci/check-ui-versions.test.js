@@ -19,7 +19,10 @@ async function fixture(t) {
   const root = await fs.mkdtemp(path.join(tmpdir(), 'ui-versions-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const manifests = { '.': { devDependencies: { '@xec-sh/cli': '^0.13.2', unrelated: '*' } } };
-  const graph = { lockfileVersion: '9.0', importers: {}, packages: {}, snapshots: {} };
+  const patch = 'c'.repeat(64);
+  const compiler = '@tools/compiler@2.0.1(patch_hash=' + patch + ')(view@3.1.0)';
+  const graph = { lockfileVersion: '9.0', importers: {}, packages: {}, snapshots: {},
+    patchedDependencies: { '@tools/compiler@2.0.1': patch } };
   for (const pkg of ['lumen', 'lumen-ast', 'lumen-migrate', 'lumen-ui', 'prism']) {
     manifests['packages/' + pkg] = { name: '@omnitron-dev/' + pkg, version: '1.1.0' };
     graph.importers['packages/' + pkg] = {};
@@ -30,13 +33,13 @@ async function fixture(t) {
   graph.importers['.'] = { devDependencies: { '@xec-sh/cli': edge('0.13.2', '0.13.2') } };
   graph.importers[lumen].dependencies = {
     '@omnitron-dev/prism': edge('workspace:*', 'link:../prism'),
-    compiler: edge('npm:@tools/compiler@^2.0.0', '@tools/compiler@2.0.1(patch_hash=abc)(view@3.1.0)'),
+    compiler: edge('npm:@tools/compiler@^2.0.0', compiler),
   };
   graph.importers[prism] = {
     dependencies: { view: edge('^3.0.0', '3.1.0') },
     optionalDependencies: { extra: edge('^1.0.0', '1.0.0-beta.2') },
   };
-  for (const id of ['@xec-sh/cli@0.13.2', '@tools/compiler@2.0.1(patch_hash=abc)(view@3.1.0)', 'view@3.1.0', 'extra@1.0.0-beta.2']) {
+  for (const id of ['@xec-sh/cli@0.13.2', compiler, 'view@3.1.0', 'extra@1.0.0-beta.2']) {
     graph.packages[id.split('(', 1)[0]] = {};
     graph.snapshots[id] = {};
   }
@@ -128,6 +131,50 @@ test('one sequential reader pass separates stable releases, tags, local candidat
   assert.deepEqual(calls.names, [...new Set(result.rows.map(item => item.name))].sort());
   assert.equal(JSON.stringify(result).includes(sample), false);
   assert.deepEqual(await fs.readFile(lock), before);
+});
+
+test('tracks release siblings without reading their unrelated dependencies or private workspaces', async t => {
+  const { adapter, manifests, graph, save, calls } = await fixture(t);
+  manifests['apps/example'] = { name: '@omnitron-dev/example', version: '1.0.0', dependencies: { unrelated: '*' } };
+  manifests['tools/local'] = { name: '@omnitron-dev/local', version: '1.0.0', private: true };
+  graph.importers['apps/example'] = {};
+  graph.importers['tools/local'] = {};
+  await save();
+  const report = await checkUiVersions(online, adapter);
+  assert.equal(report.rows.filter(r => r.section === 'package').length, 6);
+  assert.equal(report.rows.find(r => r.name === '@omnitron-dev/example').status, 'current');
+  assert(!calls.names.includes('unrelated'));
+  assert(!calls.names.includes('@omnitron-dev/local'));
+});
+
+test('flags exact lock patches and a candidate requiring a different direct peer', async t => {
+  const { adapter, graph, manifests, save, calls } = await fixture(t);
+  const hash = 'a'.repeat(64);
+  graph.patchedDependencies['view@3.1.0'] = hash;
+  const ref = '3.1.0(patch_hash=' + hash + ')';
+  graph.importers[prism].dependencies.view.version = ref;
+  graph.snapshots['view@' + ref] = {};
+  manifests[prism].devDependencies = { runner: '2.0.0' };
+  graph.importers[prism].devDependencies = { runner: edge('2.0.0', '2.0.0') };
+  graph.packages['runner@2.0.0'] = {};
+  graph.snapshots['runner@2.0.0'] = {};
+  await save();
+  const result = await checkUiVersions(online, { ...adapter, request: (url, options) => {
+    if (url.pathname !== '/view') return adapter.request(url, options);
+    return response(url, JSON.stringify({ name: 'view', versions: {
+      '3.1.0': {}, '3.2.0': { peerDependencies: { runner: '2.1.0', unrelated: '^1' } },
+    } }));
+  } });
+  const view = result.rows.find(r => r.name === 'view');
+  assert.equal(view.patchHash, hash);
+  assert.deepEqual(view.peerConflicts, [{ name: 'runner', current: '2.0.0', required: '2.1.0' }]);
+  assert(!calls.names.includes('unrelated'));
+  graph.patchedDependencies['view@3.1.0'] = 'b'.repeat(64);
+  await save();
+  await assert.rejects(checkUiVersions({ offline: true }, adapter), /patch context/);
+  delete graph.patchedDependencies['view@3.1.0'];
+  await save();
+  await assert.rejects(checkUiVersions({ offline: true }, adapter), /patch context/);
 });
 
 test('absent packages differ from failed, redirected, oversized or invalid responses and no secrets escape', async t => {

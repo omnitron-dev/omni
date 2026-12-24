@@ -44,6 +44,11 @@ it('loads one title file on demand, promotes exact headings before slicing and c
     ['/ja/31', 'Document', '同期処理'], ['/ja/0', 'Title', '見出し'], ['/ja/1', 'Ｆｉｌｅｓ'],
     ['/ja/public', '公開（ＡＰＩ）', '概要 (API)'], ['/ja/web', 'Reference', 'Web (API)'],
     ['/ja/direct', 'API'], ['/ja/text', '符号化 (UTF8)'], ['/ja/draft', 'Notes (draft) (2025)'],
+    ['/ja/lookup', 'ＤＮＳ（名前解決）', 'DNS — 名前解決'],
+    ['/ja/fallback', 'Guide', 'DNS (Domain Name System)'],
+    ['/ja/encoding', 'Unicode', 'UTF16 – 符号化方式'],
+    ['/ja/intro', 'API（概要）'],
+    ['/ja/invalid', 'draft（下書き）', '2025 (年)', 'URL (  )', 'TLS-like', 'Notes on RPC (概要)'],
   ] }));
   vi.stubGlobal('fetch', fetch);
   const adapter = new PagefindAdapter(url, 'ja-JP');
@@ -62,7 +67,14 @@ it('loads one title file on demand, promotes exact headings before slicing and c
   expect(aliases.map(row => row.url)).toEqual(['/ja/direct', '/ja/public', '/ja/web']);
   expect(aliases[1]?.title).toBe('公開（ＡＰＩ）');
   expect((await adapter.search('ＵＴＦ８', 1))[0]?.url).toBe('/ja/text');
+  // Neither of these pages occurs in the native window. A title and its H1
+  // may use different separators for the same abbreviation.
+  expect((await adapter.search('dns', 1))[0]).toMatchObject({ url: '/ja/lookup', title: 'ＤＮＳ（名前解決）' });
+  expect((await adapter.search('ＤＮＳ', 2)).map(row => row.url)).toEqual(['/ja/lookup', '/ja/fallback']);
+  expect((await adapter.search('utf16', 1))[0]?.url).toBe('/ja/encoding');
+  expect((await adapter.search('api', 4)).map(row => row.url)).toEqual(['/ja/direct', '/ja/public', '/ja/web', '/ja/intro']);
   expect(api.reads).toHaveLength(17);
+  for (const term of ['URL', 'TLS', 'RPC']) expect((await adapter.search(term, 1))[0]?.url).toBe('/ja/0');
   expect((await adapter.search('draft', 1))[0]?.url).toBe('/ja/0');
   expect((await adapter.search('2025', 1))[0]?.url).toBe('/ja/0');
   expect(fetch).toHaveBeenCalledTimes(1);

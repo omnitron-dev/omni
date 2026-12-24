@@ -146,6 +146,15 @@ function normalizedTitle(text: string, locale: string): string {
   return text.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase(locale);
 }
 
+// Check casing before folding. NFKC covers full-width letters and parentheses.
+// An abbreviation can precede its expansion in the title or in the first H1.
+function* titleAbbreviations(label: string): Iterable<string> {
+  const text = label.normalize('NFKC').trim();
+  const leading = /^(\p{Lu}[\p{Lu}\p{Nd}]{1,15})(?:\s*\(([^()]+)\)|\s+[–—]\s+(.+))$/u.exec(text);
+  if (leading && /\p{L}/u.test(leading[2] ?? leading[3]!)) yield leading[1]!;
+  for (const match of text.matchAll(/\(\s*(\p{Lu}[\p{Lu}\p{Nd}]{1,15})\s*\)/gu)) yield match[1]!;
+}
+
 const foldWord = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
 
 // Pagefind can fall back to an indexed prefix of the query, down to a single
@@ -201,9 +210,8 @@ function loadTitles(pagefind: PagefindModule, path: string, language: string): P
         const matches = index.get(key) ?? [];
         matches.push({ id: 'title:' + route, url: route, title: label, excerpt: '' });
         index.set(key, matches);
-        // Use the original casing before folding. NFKC also handles full-width parentheses.
-        for (const match of label.normalize('NFKC').matchAll(/\(\s*(\p{Lu}[\p{Lu}\p{Nd}]{1,15})\s*\)/gu)) {
-          const alias = normalizedTitle(match[1]!, language);
+        for (const abbreviation of titleAbbreviations(label)) {
+          const alias = normalizedTitle(abbreviation, language);
           if (!aliases.has(alias)) aliases.set(alias, label);
         }
       }

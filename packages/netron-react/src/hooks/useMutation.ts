@@ -61,8 +61,9 @@ export function useMutation<TData = unknown, TError = NetronError, TVariables = 
   const [context, setContext] = useState<TContext | undefined>(undefined);
   const [status, setStatus] = useState<MutationStatus>('idle');
 
-  // Refs
-  const mutationId = useRef<string | null>(null);
+  // Only the latest invocation owns the UI. Each write still owns its own
+  // cache record, callbacks and query invalidations, even after another starts.
+  const latest = useRef<{ id: string; reset: boolean } | null>(null);
   const isMounted = useRef(true);
 
   // Mount/unmount tracking — required so `setState` calls inside
@@ -83,24 +84,38 @@ export function useMutation<TData = unknown, TError = NetronError, TVariables = 
     async (vars: TVariables): Promise<TData> => {
       const mutationCache = client.getMutationCache();
 
-      // Create mutation entry
-      mutationId.current = mutationCache.create({ mutationKey, variables: vars });
+      const id = mutationCache.create({ mutationKey, variables: vars });
+      const invocation = { id, reset: false };
+      latest.current = invocation;
+      const isCurrent = () => isMounted.current && latest.current === invocation;
 
-      setVariables(vars);
+      setVariables(() => vars);
+      setContext(undefined);
       setStatus('loading');
       setError(null);
 
       let mutationContext: TContext | undefined;
+      let result: TData;
+      // Finish all notifications in order. A callback cannot roll back a
+      // successful write or replace a rejection from the write itself.
+      const callbackErrors: unknown[] = [];
+      const notify = async (action: () => void | Promise<void>) => {
+        try {
+          await action();
+        } catch (observerError) {
+          callbackErrors.push(observerError);
+        }
+      };
 
       try {
         // Call onMutate for optimistic updates
         if (onMutate) {
           mutationContext = await onMutate(vars);
-          setContext(mutationContext);
+          if (isCurrent()) setContext(() => mutationContext);
         }
 
         // Start mutation in cache
-        mutationCache.start(mutationId.current, vars);
+        if (!invocation.reset) mutationCache.start(id, vars);
 
         // Execute with retry
         const retryConfig =
@@ -112,47 +127,21 @@ export function useMutation<TData = unknown, TError = NetronError, TVariables = 
                 : { attempts: 0 }
               : { ...DEFAULT_RETRY, ...retry };
 
-        let result: TData;
-        let lastError: TError | null = null;
-
-        for (let attempt = 0; attempt <= retryConfig.attempts; attempt++) {
+        for (let attempt = 0; ; attempt++) {
           try {
             result = await mutationFn(vars);
-
-            // Update state
-            if (isMounted.current) {
-              setData(result);
-              setStatus('success');
-            }
-
-            // Update cache
-            mutationCache.success(mutationId.current, result, mutationContext);
-
-            // Invalidate queries
-            if (invalidateQueries?.length) {
-              for (const queryKey of invalidateQueries) {
-                await client.invalidateQueries({ queryKey });
-              }
-            }
-
-            // Callbacks
-            await onSuccess?.(result, vars, mutationContext as TContext);
-            await onSettled?.(result, null, vars, mutationContext);
-
-            return result;
+            break;
           } catch (err) {
-            lastError = err as TError;
-
             // Check if should retry
             const shouldRetry =
               attempt < retryConfig.attempts && (retryConfig.retryCondition?.(err as Error, attempt) ?? true);
 
-            if (!shouldRetry) break;
+            if (!shouldRetry) throw err;
 
             // Calculate delay
             const delay =
               typeof retryDelay === 'function'
-                ? retryDelay(attempt, lastError)
+                ? retryDelay(attempt, err as TError)
                 : typeof retryDelay === 'number'
                   ? retryDelay
                   : calculateRetryDelay(attempt, retryConfig);
@@ -160,29 +149,32 @@ export function useMutation<TData = unknown, TError = NetronError, TVariables = 
             await new Promise((resolve) => setTimeout(resolve, delay));
           }
         }
-
-        // All retries failed
-        throw lastError;
       } catch (err) {
         const typedError = err as TError;
-
-        // Update state
-        if (isMounted.current) {
-          setError(typedError);
+        if (isCurrent()) {
+          setError(() => typedError);
           setStatus('error');
         }
+        if (!invocation.reset) mutationCache.failure(id, typedError);
 
-        // Update cache
-        if (mutationId.current) {
-          mutationCache.failure(mutationId.current, typedError);
-        }
-
-        // Callbacks
-        await onError?.(typedError, vars, mutationContext);
-        await onSettled?.(undefined, typedError, vars, mutationContext);
-
+        await notify(() => onError?.(typedError, vars, mutationContext));
+        await notify(() => onSettled?.(undefined, typedError, vars, mutationContext));
         throw typedError;
       }
+
+      if (isCurrent()) {
+        setData(() => result);
+        setStatus('success');
+      }
+      if (!invocation.reset) mutationCache.success(id, result, mutationContext);
+
+      for (const queryKey of invalidateQueries ?? []) {
+        await notify(() => client.invalidateQueries({ queryKey }));
+      }
+      await notify(() => onSuccess?.(result, vars, mutationContext as TContext));
+      await notify(() => onSettled?.(result, null, vars, mutationContext));
+      if (callbackErrors.length) throw callbackErrors[0];
+      return result;
     },
     [mutationFn, mutationKey, onMutate, onSuccess, onError, onSettled, retry, retryDelay, invalidateQueries, client]
   );
@@ -202,16 +194,18 @@ export function useMutation<TData = unknown, TError = NetronError, TVariables = 
 
   // Reset mutation state
   const reset = useCallback(() => {
-    if (mutationId.current) {
-      client.getMutationCache().reset(mutationId.current);
-    }
+    const invocation = latest.current;
+    latest.current = null;
 
     setData(undefined);
     setError(null);
     setVariables(undefined);
     setContext(undefined);
     setStatus('idle');
-    mutationId.current = null;
+    if (invocation) {
+      invocation.reset = true;
+      client.getMutationCache().reset(invocation.id);
+    }
   }, [client]);
 
   // Cleanup

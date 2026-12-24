@@ -518,29 +518,28 @@ describeOrSkip('Redis Decorators with Real Redis', () => {
       expect(ttl2).toBeLessThanOrEqual(ttl1);
     });
 
-    it('should handle errors gracefully', async () => {
-
+    it('surfaces the original Redis error for a failed sliding-window command', async () => {
+      const keyPrefix = 'rate-error:' + Date.now();
+      const key = keyPrefix + ':default';
       class TestService {
         private redisManager = manager;
 
-        @RedisRateLimit({ key: 'error', limit: 5, window: 60 })
+        @RedisRateLimit({ keyPrefix, points: 5, duration: 60_000 })
         async call(): Promise<string> {
           return 'success';
         }
       }
 
       const service = new TestService();
-
-      // Break incr temporarily
-      const originalIncr = client.incr;
-      client.incr = vi.fn().mockRejectedValue(new Error('Redis error'));
-
-      // Should fall back to allowing request
-      const result = await service.call();
-      expect(result).toBe('success');
-
-      // Restore
-      client.incr = originalIncr;
+      const rateClient = manager.getClient();
+      await rateClient.set(key, 'a string');
+      try {
+        await expect(service.call()).rejects.toMatchObject({
+          cause: expect.objectContaining({ message: expect.stringContaining('WRONGTYPE') }),
+        });
+      } finally {
+        await rateClient.del(key);
+      }
     });
 
     it('should track rate limits per key', async () => {

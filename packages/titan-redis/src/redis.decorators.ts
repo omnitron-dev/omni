@@ -1,6 +1,7 @@
 import { getRedisClientToken, REDIS_MANAGER } from './redis.constants.js';
 import { LockOptions, CacheOptions, RateLimitOptions } from './redis.types.js';
 import type { IRedisClient } from './redis.interfaces.js';
+import { assertRedisPipelineResults } from './redis.commands.js';
 import { Errors } from '@omnitron-dev/titan/errors';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { generateLockValue } from '@omnitron-dev/titan/utils';
@@ -275,37 +276,20 @@ export function RedisRateLimit(options: RateLimitOptions): MethodDecorator {
     const originalMethod = descriptor.value;
 
     descriptor.value = async function rateLimitMethod(this: IRedisAware, ...args: any[]) {
-      // Try to find redis client - support multiple naming conventions
-      const { redisManager, redisService, redis } = this;
-
-      // Get client from manager or service
-      let client: any;
-      const namespace = options?.namespace || 'default';
-
-      try {
-        if (redisManager) {
-          client = redisManager.getClient?.(namespace) || redisManager.client || redisManager;
-        } else if (redisService) {
-          client = redisService.getClient?.(namespace) || redisService.client || redisService;
-        } else if (redis) {
-          client = redis;
-        }
-
-        if (!client) {
-          getInstanceLogger(this)?.warn(
-            { method: String(propertyKey) },
-            '@RedisRateLimit: No Redis client found. Falling back to unthrottled execution.'
-          );
-          return originalMethod.apply(this, args);
-        }
-      } catch (error) {
-        // If client not found, fall back to original method
-        getInstanceLogger(this)?.error(
-          { err: error, method: String(propertyKey) },
-          '@RedisRateLimit: Error getting Redis client'
+      const provider = this.redisManager ?? this.redisService ?? this.redis;
+      if (!provider) {
+        getInstanceLogger(this)?.warn(
+          { method: String(propertyKey) },
+          '@RedisRateLimit: No Redis client found. Falling back to unthrottled execution.'
         );
         return originalMethod.apply(this, args);
       }
+      // An optional provider can be absent. Once configured, its errors must
+      // reach the caller before the protected operation can run.
+      const client = 'getClient' in provider && provider.getClient
+        ? provider.getClient(options.namespace || 'default')
+        : 'pipeline' in provider ? provider : provider.client;
+      if (!client || typeof client.pipeline !== 'function') throw Errors.unavailable('Redis rate limiter');
 
       // Support custom key function or static key/keyPrefix
       let key: string;
@@ -330,12 +314,12 @@ export function RedisRateLimit(options: RateLimitOptions): MethodDecorator {
       pipeline.expire(key, Math.ceil(duration / 1000));
 
       const results = await pipeline.exec();
-
-      if (!results) {
-        return originalMethod.apply(this, args);
+      assertRedisPipelineResults(results, 4);
+      const count = results[2]![1];
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 ||
+          results[1]![1] !== 1 || results[3]![1] !== 1) {
+        throw Errors.unavailable('Redis rate limiter');
       }
-
-      const count = results[2]?.[1] as number;
       // Support both 'limit' and 'points' for backward compatibility
       const limit = (options as any).limit || options.points;
 

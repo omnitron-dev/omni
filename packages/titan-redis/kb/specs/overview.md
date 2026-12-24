@@ -9,7 +9,7 @@ depends_on: ["@omnitron-dev/titan/nexus", "ioredis"]
 # TitanRedisModule
 
 Package: `@omnitron-dev/titan-redis`
-Import: `@omnitron-dev/titan/module/redis`
+Import: `@omnitron-dev/titan-redis`
 
 Redis integration built on ioredis. Provides connection management with multi-namespace support, clustering, health monitoring, and method decorators for caching, distributed locking, and rate limiting.
 
@@ -18,7 +18,7 @@ Redis integration built on ioredis. Provides connection management with multi-na
 ### forRoot (Single Connection)
 
 ```typescript
-import { RedisModule } from '@omnitron-dev/titan/module/redis';
+import { RedisModule } from '@omnitron-dev/titan-redis';
 
 @Module({
   imports: [
@@ -88,7 +88,7 @@ import {
   REDIS_MODULE_OPTIONS,     // Module options
   REDIS_DEFAULT_NAMESPACE,  // 'default'
   getRedisClientToken,      // Get token for named client
-} from '@omnitron-dev/titan/module/redis';
+} from '@omnitron-dev/titan-redis';
 ```
 
 ## Injection Decorators
@@ -98,7 +98,7 @@ import {
 Inject an `IRedisClient` for a specific namespace.
 
 ```typescript
-import { InjectRedis, InjectRedisManager } from '@omnitron-dev/titan/module/redis';
+import { InjectRedis, InjectRedisManager } from '@omnitron-dev/titan-redis';
 
 @Injectable()
 class CacheService {
@@ -139,7 +139,7 @@ class MultiDbService {
 High-level service wrapping RedisManager. Injected by class reference.
 
 ```typescript
-import { RedisService } from '@omnitron-dev/titan/module/redis';
+import { RedisService } from '@omnitron-dev/titan-redis';
 
 @Injectable()
 class MyService {
@@ -156,7 +156,8 @@ class MyService {
 
   // Convenience operations
   async get(key: string, namespace?: string): Promise<string | null>
-  async set(key: string, value: string, namespace?: string): Promise<void>
+  async set(key: string, value: string | number, ttl?: number, namespace?: string): Promise<'OK' | null>
+  async scan(cursor: string | number, pattern?: string, count?: number, namespace?: string): Promise<IRedisScanResult>
 
   // Lua scripts
   async loadScript(name: string, content: string, namespace?: string): Promise<string>
@@ -172,14 +173,44 @@ class MyService {
 }
 ```
 
+### Cursor scans
+
+Use `IRedisClient.scan(cursor, 'MATCH', pattern, 'COUNT', count)` or `RedisService.scan` for a single page. Start at `'0'`, keep the returned cursor as a string and stop only after processing the page whose next cursor is `'0'`. The count is a hint. Pages can be empty, keys can repeat and concurrent writes can affect the results.
+
+```typescript
+import { escapeRedisGlob, scanRedisKeys } from '@omnitron-dev/titan-redis';
+
+const pattern = escapeRedisGlob(tenantPrefix) + '*';
+for await (const keys of scanRedisKeys(client, pattern, 100)) {
+  await inspectKeys(keys);
+}
+```
+
+`scanRedisKeys` yields nonempty pages and fetches each page on demand. Patterns and replies use physical Redis keys, including any client prefix. With Redis Cluster, scan each primary separately. The service method and iterator reject a cluster connection because each cursor belongs to one node.
+
+### Checking pipeline replies
+
+An `exec()` promise can resolve with failures in individual commands. Each entry is an `[error, value]` pair in submission order. A transaction can also abort with `null`. To require every reply, pass the number of commands queued before execution.
+
+```typescript
+import { assertRedisPipelineResults } from '@omnitron-dev/titan-redis';
+
+const batch = client.pipeline().get(firstKey).get(secondKey);
+const expected = batch.length;
+const replies = await batch.exec();
+assertRedisPipelineResults(replies, expected);
+```
+
+The assertion rejects missing or malformed replies and identifies the first failed command by its one-based position. The original error is available as `cause`. Check command-specific results such as the integer returned by `EXPIRE` separately. Other commands may have succeeded, so replaying the entire pipeline can duplicate writes.
+
 ## Method Decorators
 
-All decorators gracefully fall back to uncached/unlocked/unlimited execution if no Redis client is found. They auto-discover the Redis client from `this.redisManager`, `this.redisService`, or `this.redis`.
+Decorators discover the Redis client from `this.redisManager`, `this.redisService`, or `this.redis`. When all three are absent they run the method without Redis. With a configured provider, `@RedisRateLimit` rejects client lookup failures, failed or incomplete pipeline replies and unconfirmed counter or expiry updates before invoking the method.
 
 ### @RedisCache(options?)
 
 ```typescript
-import { RedisCache } from '@omnitron-dev/titan/module/redis';
+import { RedisCache } from '@omnitron-dev/titan-redis';
 
 @Injectable()
 class UserService {
@@ -289,14 +320,7 @@ Titan modules (scheduler, cache) use the app-level `RedisModule` config -- no ha
 
 ## Health Indicator
 
-```typescript
-import { RedisHealthIndicator } from '@omnitron-dev/titan/module/redis';
-
-// Auto-registered when using forRoot
-// Prefer importing from '@omnitron-dev/titan/module/health' for new code
-```
-
-> **Deprecation**: `RedisHealthIndicator` and `HealthIndicator` from the redis module are deprecated. Use the versions from `@omnitron-dev/titan/module/health` instead.
+Import `RedisHealthIndicator` from `@omnitron-dev/titan-health` for health reporting.
 
 ## Type Guards
 
@@ -305,7 +329,7 @@ import {
   isRedisClientReady,       // status === 'ready'
   isRedisClientAlive,       // connected or ready
   isRedisClientConnecting,  // status === 'connecting'
-} from '@omnitron-dev/titan/module/redis';
+} from '@omnitron-dev/titan-redis';
 
 if (isRedisClientReady(client)) {
   await client.ping();
@@ -356,7 +380,7 @@ RedisModule.forRoot({
 ## Utilities
 
 ```typescript
-import { createRetryStrategy, getClientNamespace } from '@omnitron-dev/titan/module/redis';
+import { createRetryStrategy, getClientNamespace } from '@omnitron-dev/titan-redis';
 
 // Custom retry strategy for connection failures
 const retryStrategy = createRetryStrategy({ maxRetries: 10, baseDelay: 100 });

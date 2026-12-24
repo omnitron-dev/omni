@@ -12,6 +12,7 @@ import { Redis } from 'ioredis';
 import { TitanRedisModule } from '../src/redis.module.js';
 import { RedisManager } from '../src/redis.manager.js';
 import { RedisService } from '../src/redis.service.js';
+import { scanRedisKeys } from '../src/redis.commands.js';
 import { REDIS_MANAGER } from '../src/redis.constants.js';
 import { RedisCache, RedisLock, RedisRateLimit } from '../src/redis.decorators.js';
 import { TestApplication } from '@omnitron-dev/testing/titan';
@@ -719,18 +720,11 @@ describeIntegration('Redis Module Integration Tests (Docker Redis)', () => {
         await redisService.set(`scan-key-${i}`, `value-${i}`);
       }
 
-      const client = redisManager.getClient() as Redis;
-      const keys: string[] = [];
-      let cursor = '0';
-
-      // Scan through all keys
-      do {
-        const [newCursor, batch] = await client.scan(cursor, 'MATCH', 'scan-key-*', 'COUNT', 10);
-        cursor = newCursor;
-        keys.push(...batch);
-      } while (cursor !== '0');
-
-      expect(keys).toHaveLength(keyCount);
+      const keys = new Set<string>();
+      for await (const batch of scanRedisKeys(redisManager.getClient(), 'scan-key-*', 10)) {
+        for (const key of batch) keys.add(key);
+      }
+      expect(keys).toEqual(new Set(Array.from({ length: keyCount }, (_, i) => `scan-key-${i}`)));
     });
   });
 

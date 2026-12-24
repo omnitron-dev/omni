@@ -493,30 +493,28 @@ describeOrSkip('Redis Decorators', () => {
       await expect(service.userApi(2)).rejects.toThrow('Too many requests');
     });
 
-    it('should fall back on Redis error', async () => {
+    it('rejects a rate key of the wrong type before invoking the method', async () => {
+      const keyPrefix = namespace + ':rate-error';
+      const key = keyPrefix + ':default';
       class TestService {
-        @RedisRateLimit({ key: 'fallback', limit: 10, window: 60 })
-        async fallbackApi(): Promise<string> {
-          return 'fallback-result';
+        calls = 0;
+        @RedisRateLimit({ keyPrefix, points: 10, duration: 60_000 })
+        async call(): Promise<void> {
+          this.calls++;
         }
 
         redisManager = redisManager;
       }
 
       const service = new TestService();
-      const client = redisManager.getClient() as Redis;
-
-      // Mock incr to throw error
-      const originalIncr = client.incr.bind(client);
-      client.incr = async () => {
-        throw new Error('Redis error');
-      };
-
-      const result = await service.fallbackApi();
-      expect(result).toBe('fallback-result'); // Should fall back to method execution
-
-      // Restore
-      client.incr = originalIncr;
+      const client = redisManager.getClient();
+      await client.set(key, 'a string');
+      try {
+        await expect(service.call()).rejects.toThrow('Redis pipeline command 1 failed');
+        expect(service.calls).toBe(0);
+      } finally {
+        await client.del(key);
+      }
     });
   });
 

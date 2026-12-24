@@ -87,6 +87,7 @@ export type {
   IRedisTlsOptions,
   IRedisPipeline,
   IRedisPipelineResult,
+  IRedisScanResult,
   IRedisClientEvents,
 } from './redis.interfaces.js';
 
@@ -114,6 +115,7 @@ export { isRedisClientReady, isRedisClientAlive, isRedisClientConnecting } from 
 // ============================================================================
 
 export { getClientNamespace, createRetryStrategy } from './redis.utils.js';
+export { assertRedisPipelineResults, escapeRedisGlob, scanRedisKeys } from './redis.commands.js';
 
 export type { RetryStrategyOptions } from './redis.utils.js';
 

@@ -263,13 +263,17 @@ export interface IRedisClientOptions {
 
 /**
  * Result of a pipeline or multi/transaction execution.
- * Each element is [error, result] where error is null on success.
+ * Each element is [error, result] in command order. A fulfilled exec()
+ * can contain individual failures alongside successful commands.
  */
 export type IRedisPipelineResult = Array<[Error | null, unknown]>;
 
+/** Redis cursors are opaque decimal strings and can exceed Number.MAX_SAFE_INTEGER. */
+export type IRedisScanResult = [nextCursor: string, keys: string[]];
+
 /**
  * Redis pipeline/transaction interface.
- * Allows batching multiple commands for atomic execution.
+ * pipeline() batches commands. Use multi() for a transaction.
  */
 export interface IRedisPipeline {
   // String operations
@@ -317,6 +321,7 @@ export interface IRedisPipeline {
   lrange(key: string, start: number, stop: number): IRedisPipeline;
   llen(key: string): IRedisPipeline;
   ltrim(key: string, start: number, stop: number): IRedisPipeline;
+  lrem(key: string, count: number, value: string): IRedisPipeline;
 
   // Sorted set operations
   zadd(key: string, ...args: (string | number | Buffer)[]): IRedisPipeline;
@@ -356,7 +361,8 @@ export interface IRedisPipeline {
   // Execution
   /**
    * Execute all queued commands
-   * @returns Array of [error, result] tuples for each command
+   * @returns One [error, result] per command, or null for an aborted transaction.
+   * Check all tuples before assuming the batch succeeded.
    */
   exec(): Promise<IRedisPipelineResult | null>;
 
@@ -1010,7 +1016,18 @@ export interface IRedisClient {
   dbsize(): Promise<number>;
 
   /**
-   * Find all keys matching the pattern
+   * Read one node-local SCAN page. Start at '0' and pass the returned cursor
+   * unchanged until it is '0', including when a page contains no matches.
+   * COUNT is a hint. Keys may repeat across pages.
+   */
+  scan(cursor: string | number): Promise<IRedisScanResult>;
+  scan(cursor: string | number, match: 'MATCH', pattern: string): Promise<IRedisScanResult>;
+  scan(cursor: string | number, count: 'COUNT', size: number): Promise<IRedisScanResult>;
+  scan(cursor: string | number, count: 'COUNT', size: number, match: 'MATCH', pattern: string): Promise<IRedisScanResult>;
+  scan(cursor: string | number, match: 'MATCH', pattern: string, count: 'COUNT', size: number): Promise<IRedisScanResult>;
+
+  /**
+   * Find all keys matching the pattern. Prefer SCAN for unbounded keyspaces.
    */
   keys(pattern: string): Promise<string[]>;
 

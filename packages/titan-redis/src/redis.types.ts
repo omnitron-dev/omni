@@ -12,6 +12,7 @@ export type {
   IRedisTlsOptions,
   IRedisPipeline,
   IRedisPipelineResult,
+  IRedisScanResult,
   IRedisClientEvents,
 } from './redis.interfaces.js';
 

@@ -1,6 +1,8 @@
 import { Redis, Cluster } from 'ioredis';
 
 import { RedisManager } from '../../src/redis.manager.js';
+import { scanRedisKeys } from '../../src/redis.commands.js';
+import type { IRedisScanResult } from '../../src/redis.interfaces.js';
 import { RedisService } from '../../src/redis.service.js';
 import { RedisModuleOptions } from '../../src/redis.types.js';
 import { createMockLogger, resolveTestRedisEndpoint } from '@omnitron-dev/testing/titan';
@@ -133,7 +135,7 @@ export class RedisTestHelper {
   /**
    * Get a client by namespace
    */
-  getClient(namespace = 'default'): Redis | undefined {
+  getClient(namespace = 'default'): Redis | MockRedisClient | undefined {
     return this.clients.get(namespace);
   }
 
@@ -238,7 +240,11 @@ export class RedisTestHelper {
    * Get all keys matching pattern
    */
   async getKeys(client: Redis, pattern = '*'): Promise<string[]> {
-    return client.keys(pattern);
+    const keys = new Set<string>();
+    for await (const page of scanRedisKeys(client, pattern)) {
+      for (const key of page) keys.add(key);
+    }
+    return [...keys];
   }
 
   /**
@@ -455,8 +461,35 @@ export class MockRedisClient {
   }
 
   async keys(pattern: string): Promise<string[]> {
-    const regex = new RegExp('^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
-    return Array.from(this.data.keys()).filter((key) => {
+    return this.matchKeys([...this.data.keys()], pattern);
+  }
+
+  async scan(cursor: string | number, ...args: (string | number)[]): Promise<IRedisScanResult> {
+    let pattern = '*';
+    let count = 10;
+    for (let i = 0; i < args.length; i += 2) {
+      if (args[i] === 'MATCH') pattern = String(args[i + 1]);
+      else if (args[i] === 'COUNT') count = Number(args[i + 1]);
+      else throw new Error('Unexpected mock SCAN argument');
+    }
+    const from = Number(cursor);
+    if (!Number.isSafeInteger(from) || from < 0 || !Number.isSafeInteger(count) || count < 1) {
+      throw new Error('Invalid mock SCAN cursor or count');
+    }
+    // Scan a slice before MATCH so a nonterminal page can be empty.
+    const keys = [...this.data.keys()];
+    const end = from + count;
+    return [end >= keys.length ? '0' : String(end), this.matchKeys(keys.slice(from, end), pattern)];
+  }
+
+  private matchKeys(keys: string[], pattern: string): string[] {
+    const expression = pattern.replace(/\\.|./gs, (token) => {
+      if (token === '*') return '.*';
+      if (token === '?') return '.';
+      return token.slice(-1).replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+    });
+    const regex = new RegExp('^' + expression + '$', 's');
+    return keys.filter((key) => {
       this.checkExpiry(key);
       return regex.test(key) && this.data.has(key);
     });

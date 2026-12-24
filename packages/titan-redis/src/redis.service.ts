@@ -1,7 +1,8 @@
 import { Redis } from 'ioredis';
 import { isCluster } from './redis.utils.js';
 import { Errors } from '@omnitron-dev/titan/errors';
-import type { IRedisClient, IRedisPipeline, XAddTrim } from './redis.interfaces.js';
+import type { IRedisClient, IRedisPipeline, IRedisScanResult, XAddTrim } from './redis.interfaces.js';
+import { scanRedisPage } from './redis.commands.js';
 import { RedisManager } from './redis.manager.js';
 
 export class RedisService {
@@ -142,6 +143,11 @@ export class RedisService {
     // Note: multi is not fully supported in cluster mode for cross-slot operations
     // but we allow it for single-slot operations
     return client.multi();
+  }
+
+  /** Read one page from a standalone Redis namespace. Only cursor '0' ends a scan. */
+  async scan(cursor: string | number, pattern = '*', count = 100, namespace?: string): Promise<IRedisScanResult> {
+    return scanRedisPage(this.getClient(namespace), cursor, pattern, count);
   }
 
   /**

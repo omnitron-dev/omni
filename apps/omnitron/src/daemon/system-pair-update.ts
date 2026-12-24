@@ -420,3 +420,11 @@ export async function runSystemPairUpdate(options: SystemPairUpdateOptions): Pro
   return runRuntimeUpdate({ operation, directory: path.join(instance, 'runtime/local-updates'),
     ...(digest !== undefined && { digest }), actions: actionsFor(options) });
 }
+
+/** An independently reviewed boot must pass every retained target observation.
+ * This exposes no stop, rollback or native publication operation. */
+export async function observeForwardBoot(options: SystemPairUpdateOptions, plan: RuntimeUpdatePlan) {
+  if (!plan.systemPair?.forwardBoot || options.operation !== 'reconcile' || options.digest !== runtimeUpdatePlanDigest(plan))
+    throw Error('Forward boot acceptance requires its exact independent review');
+  return actionsFor(options).accept(plan, 'target', false);
+}

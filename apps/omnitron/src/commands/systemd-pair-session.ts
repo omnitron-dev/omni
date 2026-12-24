@@ -7,12 +7,13 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { RuntimeApplicationChild, RuntimeUpdateIdentity, RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import { runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
+import { checkForwardReceipt, forwardHash, forwardPlan } from '../daemon/system-pair-forward.js';
 import { readOwnedServiceBytes } from './service-record.js';
-import { inspectTransition, nativePairDigest, pairDriver, type NativePairSite, type PairJournal } from './systemd-pair-driver.js';
+import { assertTargetGeneration, inspectTransition, nativePairDigest, pairDriver, type NativePairSite, type PairJournal } from './systemd-pair-driver.js';
 import { assertPairPlan, checkApplicationChildren, type PairPlan } from './systemd-pair-plan.js';
 import { readPairReceipt, systemPairHost } from './systemd-pair.js';
 import type { ResidentPairReview } from './service-resident-pair.js';
-import type { NativeRequest, PairTask } from './systemd-pair-worker.js';
+import type { IdleEvidence, NativeRequest, PairTask } from './systemd-pair-worker.js';
 
 const root = '/var/lib/omnitron-system-pair';
 const hash = (id: string) => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id);
@@ -46,6 +47,25 @@ export function recordPairRefusal(hostReview: string, revision: number, location
   const file = path.join(root, 'refusal-' + hostReview + '-' + randomUUID() + '.json');
   const data = JSON.stringify({ operation: 'prepare', hostReview, revision, location });
   fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600, flush: true });
+}
+
+/** Separate append-only administrator journal. Never replace or amend a native effect. */
+export function forwardMarker(digest: string, stage: 'prepared' | 'authorized' | 'accepted', body: string, write: boolean) {
+  if (!hash(digest) || !hash(body)) throw Error('Invalid forward journal identity');
+  requirePairDirectory();
+  const file = path.join(root, digest + '.forward-' + stage + '.json');
+  const bytes = JSON.stringify({ protocol: 1, digest, stage, body });
+  if (write) {
+    try {
+      fs.writeFileSync(file, bytes, { flag: 'wx', mode: 0o600, flush: true });
+      const dir = fs.openSync(root, 'r');
+      try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || stage === 'authorized') throw error;
+    }
+  }
+  if (readOwnedServiceBytes(file, 0, 1024, true).toString('utf8') !== bytes)
+    throw Error('The administrator forward journal does not match the observed evidence');
 }
 
 export function pairStore() {
@@ -155,11 +175,16 @@ function confirmReconciliation(prior: RuntimeUpdateReceipt, result: RuntimeUpdat
   const accepted = result.acceptance;
   const expected = prior.phase === 'accepted' ? prior : { ...previous, phase: 'accepted', acceptance: accepted,
     updatedAt: result.updatedAt, phaseEnteredAt: { ...prior.phaseEnteredAt, accepted: result.updatedAt } };
-  if (!isDeepStrictEqual(expected, result) || !accepted || accepted.ownerId !== live.ownerId ||
-      accepted.stacks.length !== prior.plan.stacks.length || accepted.watches.length ||
+  if (!isDeepStrictEqual(expected, result)) throw Error('The replacement acceptance does not match the original system pair receipt');
+  confirmMembers(prior.plan, accepted, live);
+}
+
+function confirmMembers(plan: RuntimeUpdatePlan, accepted: RuntimeUpdateReceipt['acceptance'], live: RuntimeUpdateIdentity) {
+  if (!accepted || accepted.ownerId !== live.ownerId ||
+      accepted.stacks.length !== plan.stacks.length || accepted.watches.length ||
       !isDeepStrictEqual(accepted.console, { artifact: null, commit: null }))
     throw Error('The replacement acceptance does not match the observed transition');
-  for (const [index, stack] of prior.plan.stacks.entries()) {
+  for (const [index, stack] of plan.stacks.entries()) {
     const current = accepted.stacks[index]!;
     if (current.project !== stack.project || current.stack !== stack.stack ||
         !isDeepStrictEqual(current.selection, stack.selection) || current.apps.length !== stack.apps.length ||
@@ -184,7 +209,7 @@ export interface TransitionResult {
 }
 
 export function transitionSession(binding: PairPlan, site: NativePairSite, task: PairTask, store = pairStore(),
-  lifetime = readProcessLifetime) {
+  lifetime = readProcessLifetime, marker = forwardMarker) {
   const { hostReview, review, operation } = task;
   const entry = review && hash(review) ? store.load(review) : undefined;
   if (operation !== 'prepare') {
@@ -194,7 +219,10 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
     task.resident = entry.resident;
   }
   const reconcile = operation === 'reconcile';
-  const replacement = reconcile ? completedReplacement(entry!) : undefined;
+  const forward = operation === 'review-forward' || operation === 'resume-forward' || operation === 'verify-forward';
+  const replacement = reconcile || forward ? completedReplacement(entry!) : undefined;
+  let idle: IdleEvidence | undefined;
+  let successor: RuntimeUpdatePlan | undefined;
   let initial: RuntimeUpdateReceipt | undefined;
   let live: RuntimeUpdateIdentity | undefined;
   let observations = 0;
@@ -213,15 +241,15 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         plan.systemPair.residentReview !== original.review || review && runtimeUpdatePlanDigest(plan) !== review)
       throw Error('The active plan, service selection or native binding changed');
   };
-  const readActive = () => readPairReceipt({ ...site, record: original.to.record,
+  const readActive = (archive?: string) => readPairReceipt({ ...site, record: original.to.record,
     from: { owner: original.from.owner, backend: original.from.guardian },
-    to: { owner: original.to.owner, backend: original.to.guardian } }, task.uid) as RuntimeUpdateReceipt;
+    to: { owner: original.to.owner, backend: original.to.guardian } }, task.uid, archive) as RuntimeUpdateReceipt;
   const unchanged = () => {
     if (!initial || !isDeepStrictEqual(initial, readActive()) || !isDeepStrictEqual(store.load(review!), entry))
       throw Error('Original reconciliation records changed during observation');
   };
   const admitted = (phase: RuntimeUpdateReceipt['phase'] | 'incomplete-start') => {
-    if (!entry || !review || !checked || operation === 'prepare' || reconcile ||
+    if (!entry || !review || !checked || operation === 'prepare' || reconcile || forward ||
         operation === 'recover' && ['stopping', 'starting'].includes(phase)) throw Error('Missing live system pair admission');
     const observed = readActive();
     if (phase === 'incomplete-start' && !['failed', 'recovery-required', 'starting'].includes(observed?.phase))
@@ -245,6 +273,10 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
   };
   const handle = (request: NativeRequest) => {
     if (outcome) throw Error('The system pair operation is complete');
+    if (forward && request.method !== (!driver ? 'bind' : !successor
+      ? !idle && operation !== 'verify-forward' ? 'idle' : 'forward'
+      : operation === 'review-forward' || request.method === 'result' ? 'result' : 'attest'))
+      throw Error('Forward recovery cannot dispatch a native effect');
     if (reconcile && request.method !== (!driver ? 'bind' : !checked ? 'validate' : observations < 2 ? 'attest' : 'result'))
       throw Error('Reconciliation only permits validating and observing the replacement');
     if (request.method === 'bind') {
@@ -252,7 +284,7 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
       checkResident(request.resident, task);
       original = request.resident;
       if (entry && !isDeepStrictEqual(entry.resident, original)) throw Error('Different resident receipt');
-      token = operation === 'recover' || reconcile ? entry!.token : inspectTransition(site, original).token;
+      token = operation === 'recover' || reconcile || forward ? entry!.token : inspectTransition(site, original).token;
       if (entry && token !== entry.token) throw Error('Unit definitions, mount policy or physical instance changed');
       nativeReview = nativePairDigest(token, original, hostReview);
       driver = pairDriver(site, original, token, (effect, done) => {
@@ -266,6 +298,49 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
     }
     if (!driver) throw Error('No resident binding');
     switch (request.method) {
+      case 'idle': {
+        if (!forward || !entry || !replacement || !review || operation === 'verify-forward' || idle)
+          throw Error('No authority for empty pair inspection');
+        initial = checkActiveReceipt(readActive(), review, 'recovery-required');
+        checkReconciliationReceipt(initial);
+        validate(initial.plan);
+        unchanged();
+        idle = { ...driver.idleTarget(replacement), replaced: replacement, operatorSha256: forwardHash(entry) };
+        return idle;
+      }
+      case 'forward': {
+        const proof = request.plan.systemPair?.forwardBoot;
+        if (!forward || !entry || !replacement || !review || !proof || successor ||
+            !isDeepStrictEqual(store.load(review), entry) || forwardHash(entry) !== proof.operatorSha256 ||
+            proof.priorOwner.ownerPid !== replacement.pid || proof.priorOwner.ownerLifetime !== replacement.lifetime)
+          throw Error('Missing original forward evidence');
+        const verify = operation === 'verify-forward';
+        const source = checkActiveReceipt(readActive(verify ? review : undefined), review, 'recovery-required');
+        checkReconciliationReceipt(source);
+        validate(source.plan);
+        const next = forwardPlan(source, proof);
+        const digest = runtimeUpdatePlanDigest(next);
+        if (!isDeepStrictEqual(next, request.plan) || digest !== runtimeUpdatePlanDigest(request.plan) ||
+            (operation === 'review-forward' ? task.recoveryReview !== undefined : task.recoveryReview !== digest))
+          throw Error('Forward boot is not the reviewed successor');
+        if (verify) checkForwardReceipt(readActive(), next);
+        else {
+          unchanged();
+          const now = driver.idleTarget(replacement);
+          if (!idle || !isDeepStrictEqual({ ...now, replaced: replacement, operatorSha256: forwardHash(entry) }, idle) ||
+              Object.entries(now).some(([key, value]) => proof[key as keyof typeof now] !== value))
+            throw Error('The empty service pair changed before admission');
+        }
+        const body = forwardHash([site, review, nativeReview, digest, proof]);
+        marker(digest, 'prepared', body, operation === 'review-forward');
+        if (operation !== 'review-forward') {
+          if (!isDeepStrictEqual(readActive(review), source)) throw Error('Unconfirmed archived predecessor');
+          marker(digest, 'authorized', body, !verify);
+        }
+        initial = source;
+        successor = next;
+        return digest;
+      }
       case 'validate':
         validate(request.plan);
         if (reconcile) {
@@ -282,7 +357,17 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         // Only observation can wait out an extra process. Stop intents and
         // native operations are never part of a retry.
         const { ownerPid, guardianPid, backendPid, retiredPids } = request.current;
-        if (replacement) {
+        if (forward) {
+          const proof = successor?.systemPair?.forwardBoot;
+          if (!proof || !successor || request.current.ownerId !== proof.ownerId ||
+              request.current.processInventory?.epoch !== proof.unclaimedEpoch + 1 ||
+              request.current.revision !== original.revision || request.current.owner !== original.to.owner ||
+              request.current.ownerCommit !== binding.targetCommit || request.current.backendCommit !== binding.targetCommit ||
+              !isDeepStrictEqual(initial, readActive(review)) || !isDeepStrictEqual(entry, store.load(review!)))
+            throw Error('Different replacement generation or predecessor');
+          checkForwardReceipt(readActive(), successor);
+          assertTargetGeneration(proof, request.current);
+        } else if (replacement) {
           unchanged();
           const current = request.current;
           if (current.ownerPid !== replacement.pid || current.ownerLifetime !== replacement.lifetime ||
@@ -302,6 +387,11 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         const pids = [ownerPid, ...retiredPids, ...pairCompilers(request.current).map(item => item.pid),
           ...(children ?? []).map(item => item.pid)];
         return observeServiceFence(pids, () => inspect(request.current)).then(() => {
+          if (forward) {
+            assertTargetGeneration(successor!.systemPair!.forwardBoot!, request.current);
+            observations = live && isDeepStrictEqual(live, request.current) ? observations + 1 : 1;
+            live = request.current;
+          }
           if (reconcile) {
             unchanged();
             live = request.current;
@@ -365,6 +455,36 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
       }
       case 'result': {
         const { digest, phase, plan } = request;
+        if (forward) {
+          if (!successor || !initial || !isDeepStrictEqual(successor, plan) || runtimeUpdatePlanDigest(successor) !== digest ||
+              runtimeUpdatePlanDigest(plan) !== digest || !isDeepStrictEqual(store.load(review!), entry))
+            throw Error('Unexpected forward recovery result');
+          if (operation === 'review-forward') {
+            if (phase !== 'forward-prepared') throw Error('A review cannot authorize a boot');
+            unchanged();
+          } else {
+            const record = readActive();
+            checkForwardReceipt(record, successor);
+            if (!live || observations < 2 || phase !== 'accepted' || record.phase !== phase ||
+                (live.applicationChildren?.length ?? 0) !== (entry?.applicationChildren?.length ?? 0) ||
+                !isDeepStrictEqual(initial, readActive(review!)) || record.acceptance?.owner !== original.to.owner ||
+                record.acceptance.guardian !== original.to.guardian || record.acceptance.backend !== original.to.backend)
+              throw Error('Forward recovery has not established healthy, stable membership');
+            assertTargetGeneration(successor.systemPair!.forwardBoot!, live);
+            confirmMembers(successor, record.acceptance, live);
+            for (const child of live.applicationChildren ?? []) {
+              const members = record.acceptance.stacks.flatMap(stack => stack.apps).filter(app => app.handleKey === child.handleKey);
+              if (members.length !== 1 || members[0]!.generation !== child.generation)
+                throw Error('Attested child does not belong to the accepted generation');
+            }
+            marker(digest, 'accepted', forwardHash(record), true);
+          }
+          outcome = { review: digest, hostReview, nativeReview, residentReview: original.review, phase,
+            stacks: plan.stacks.map(stack => stack.project + '/' + stack.stack),
+            applications: plan.stacks.reduce((sum, stack) => sum + stack.apps.length, 0),
+            containers: plan.infrastructure.containers.length };
+          return true;
+        }
         validate(plan);
         if (!hash(digest) || digest !== runtimeUpdatePlanDigest(plan) ||
             (operation === 'prepare' ? phase !== 'prepared' || !checked :

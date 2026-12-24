@@ -4,26 +4,32 @@ import { OMNITRON_HOME } from '../config/defaults.js';
 import { RuntimeObservationUnconfirmed } from '../daemon/runtime-observation.js';
 import { verifyRuntimeUpdateTarget } from '../daemon/runtime-update-host.js';
 import { runSystemPairUpdate, type SystemPairOperator } from '../daemon/system-pair-update.js';
+import { runForwardBoot } from '../daemon/system-pair-forward.js';
+import type { IdleTarget } from './systemd-pair-driver.js';
 import { readPreparedRuntimeUpdate, readRuntimeUpdateReceipt, runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
 import type { RuntimeUpdateIdentity, RuntimeUpdatePlan, SystemPairProject } from '../shared/dto/runtime-update.js';
 import type { PairPlan } from './systemd-pair-plan.js';
 import { callRuntime } from './runtime-update.js';
 import { confirmUnclaimedOwner, residentPairCommand, type ResidentPairRequest, type ResidentPairReview } from './service-resident-pair.js';
 
+export type ForwardOperation = 'review-forward' | 'resume-forward' | 'verify-forward';
 export type PairTask = {
-  operation: 'prepare' | 'apply' | 'recover' | 'reconcile';
+  operation: 'prepare' | 'apply' | 'recover' | 'reconcile' | ForwardOperation;
   request: Omit<ResidentPairRequest, 'hostReview'>;
   instance: string;
   uid: number;
   gid: number;
   hostReview: string;
   review?: string;
+  recoveryReview?: string;
   resident?: ResidentPairReview;
   projects?: SystemPairProject[];
   classicParents?: string[];
   stackReviews: PairPlan['stackReviews'];
 };
 export type NativeRequest =
+  | { method: 'idle' }
+  | { method: 'forward'; plan: RuntimeUpdatePlan }
   | { method: 'bind'; resident: ResidentPairReview }
   | { method: 'validate'; plan: RuntimeUpdatePlan }
   | { method: 'attest' | 'stop' | 'stopped'; current: RuntimeUpdateIdentity }
@@ -33,7 +39,8 @@ export type NativeRequest =
   | { method: 'result'; digest: string; phase: string; plan: RuntimeUpdatePlan };
 
 const sha = /^[0-9a-f]{64}$/;
-export type PairReply = string | boolean | number | { pid: number; lifetime: string; retired: boolean };
+export type IdleEvidence = IdleTarget & { replaced: { pid: number; lifetime: string }; operatorSha256: string };
+export type PairReply = string | boolean | number | IdleEvidence | { pid: number; lifetime: string; retired: boolean };
 type Invoke = (request: NativeRequest) => Promise<PairReply>;
 
 /** A dedicated system service runs this side with the instance account and the same private mount view.
@@ -44,10 +51,13 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
   if (process.platform !== 'linux' || task.uid !== process.getuid?.() || task.gid !== process.getgid?.() ||
       !task.uid || !task.gid || instance !== OMNITRON_HOME || !sha.test(hostReview) ||
       (request.backend === request.target) !== (request.previousBackend !== undefined) ||
-      !['prepare', 'apply', 'recover', 'reconcile'].includes(operation) ||
+      !['prepare', 'apply', 'recover', 'reconcile', 'review-forward', 'resume-forward', 'verify-forward'].includes(operation) ||
+      (operation === 'resume-forward' || operation === 'verify-forward'
+        ? !sha.test(task.recoveryReview ?? '') || task.recoveryReview === review : task.recoveryReview !== undefined) ||
       (operation === 'prepare' ? review !== undefined || task.resident : !sha.test(review ?? '') || !task.resident))
     throw Error('Unbound system pair task');
-  const reconcile = operation === 'reconcile';
+  const forward = operation === 'review-forward' || operation === 'resume-forward' || operation === 'verify-forward';
+  const reconcile = operation === 'reconcile' || forward;
   const resident = operation === 'recover' || reconcile ? task.resident! : await residentPairCommand('review', request);
   if (task.resident && !isDeepStrictEqual(resident, task.resident)) throw Error('The resident review changed');
   const nativeReview = await invoke({ method: 'bind', resident });
@@ -84,7 +94,7 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
     async retireUnclaimed(current) {
       if (reconcile) throw Error('Reconciliation cannot retire an owner');
       const proof = await invoke({ method: 'unclaimed' });
-      if (!proof || typeof proof !== 'object') return null;
+      if (!proof || typeof proof !== 'object' || !('retired' in proof)) return null;
       const { pid, lifetime, retired } = proof;
       if (!retired) {
         await check('target');
@@ -115,6 +125,29 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
       await invoke({ method: 'startGuardian', direction });
     },
   };
+  if (forward) {
+    if (!request.previousBackend || !review) throw Error('Forward boot requires the retained backend handoff');
+    const plan = await runForwardBoot(operation, review, task.recoveryReview, {
+      operation: 'reconcile', instance, target: request.target, hostReview, nativeReview, residentReview: resident.review,
+      native, previousBackend: request.previousBackend, stackReviews: task.stackReviews,
+      ...(task.classicParents && { classicParents: task.classicParents }), ...(task.projects && { projects: task.projects }),
+      call: (args, options) => callRuntime(runtime, args, options?.timeoutMs, options?.signal),
+    }, {
+      async idle() {
+        await check('target');
+        const result = await invoke({ method: 'idle' });
+        if (!result || typeof result !== 'object' || !('replaced' in result)) throw Error('Missing idle system pair evidence');
+        return result;
+      },
+      async authorize(candidate) {
+        if (await invoke({ method: 'forward', plan: candidate }) !== runtimeUpdatePlanDigest(candidate))
+          throw Error('Forward boot has no independent operator confirmation');
+      },
+    });
+    await invoke({ method: 'result', digest: runtimeUpdatePlanDigest(plan), plan,
+      phase: operation === 'review-forward' ? 'forward-prepared' : 'accepted' });
+    return;
+  }
   if (reconcile) {
     // A renewed resident review would describe the replacement. Bind both
     // original instance records to the administrator's journal before observing it.

@@ -33,7 +33,8 @@ const [a, b, c, operator, outfile] = args;
 assert(a && b && c && operator && outfile && args.length === 5);
 const tmp = env['RUNNER_TEMP'];
 assert(tmp && path.isAbsolute(tmp) && await fs.realpath(tmp) === tmp);
-assert.equal(outfile, path.join(tmp, 'system-transition.json'));
+const forward = env['CHECK_FORWARD'] === 'true';
+assert.equal(outfile, path.join(tmp, forward ? 'forward-result.json' : 'system-transition.json'));
 assert(!await fs.pathExists(outfile));
 const base = '/var/lib/omnitron-transition';
 // Hosted images may grant the runner group write access to tool directories.
@@ -164,11 +165,20 @@ const started = new Date().toISOString();
 mark('install-source-pair-and-handoff');
 const site = await setupTransitionSite(builds, registerTransitionProjects);
 let delivery: string | undefined;
-try {
+const exercise = async () => {
   mark('start-two-independent-projects');
   const projects = await installTransitionProjects(site, site.registration);
   const { installTransitionRelease, verifyTransitionRelease } =
     await source('./transition-release.ts') as typeof import('./transition-release.js');
+  if (forward) {
+    assert.deepEqual(confirmations, ['source']);
+    await installTransitionRelease(site, builds);
+    const { exerciseForward } = await source('./transition-forward.ts') as typeof import('./transition-forward.js');
+    const result = await exerciseForward(site, projects, started, pins,
+      sharedNode, builds.operator + '/packages/0/dist/cli/omnitron.js', verifyTransitionRelease);
+    await fs.writeFile(outfile, JSON.stringify(result), { mode: 0o600, flag: 'wx' });
+    return;
+  }
   const consumed = new Set<string>();
   const roundTrip = async (observer: ReturnType<typeof observeTransitionSite>,
     prefix: 'mixed' | 'retained' | 'repeat' | 'delivered') => {
@@ -347,6 +357,9 @@ try {
     delivery, receiverReview, additional, confirmations }),
   { mode: 0o600, flag: 'wx' });
   mark('verified-return');
+};
+try {
+  await exercise();
 } finally {
   await site.close();
 }

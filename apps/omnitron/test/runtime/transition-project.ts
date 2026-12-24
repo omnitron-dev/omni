@@ -9,6 +9,7 @@ import { releaseFileHashes, sha256File, writePortableArchive } from '../../src/r
 import { readBuildStamp } from '../../src/shared/build-stamp.js';
 import type { IProjectInfo, IStackInfo, StackStartReview } from '../../src/shared/dto/project.js';
 import type { SystemPairProject } from '../../src/shared/dto/runtime-update.js';
+import { forwardHost, fixtureInfrastructure, checkFixtureInfrastructure } from './transition-owned.js';
 
 type Site = { account: string; instance: string; state: string; run(args: string[]): Promise<any> };
 type Builds = { a: string; b: string; c: string; operator: string };
@@ -64,7 +65,7 @@ async function stage(site: Site, name: string, temp: string, revision: string, i
   await fs.mkdir(service, { recursive: true });
   const config = {
     project: name,
-    stacks: { local: { type: 'local', apps: ['worker'], infrastructureOwnership: 'external', watch: false } },
+    stacks: { local: { type: 'local', apps: ['worker'], ...fixtureInfrastructure(name), watch: false } },
     apps: [{ name: 'worker', cwd: '.', script: './worker.js', enabled: true, watch: false, restartPolicy: { enabled: false },
       readiness: { intervalMs: 1000, probes: [{ name: 'cycle', type: 'heartbeat',
         file: path.join(site.instance, name + '.heartbeat.json'), maxAgeMs: 15_000 }] } }],
@@ -104,12 +105,9 @@ async function observation(site: Site, project: string) {
   assert.equal(info.name, 'local');
   assert.equal(info.type, 'local');
   assert.equal(info.status, 'running');
-  assert.equal(info.config.infrastructureOwnership, 'external');
+  checkFixtureInfrastructure(info);
   assert.equal(info.config.watch, false);
-  assert.equal(info.infrastructureMode, 'preserve');
-  assert.match(info.infrastructureReview ?? '', /^[a-f0-9]{64}$/);
   assert.ok(!Object.hasOwn(info, 'selectedRelease'));
-  assert.deepEqual(info.infrastructure.services, {});
   assert.equal(info.apps.length, 1);
   const app = info.apps[0]!;
   assert.equal(app.handleKey, project + '/local/worker');
@@ -125,8 +123,7 @@ async function observation(site: Site, project: string) {
     observedAt: health.observedAt };
 }
 
-/** The external stack has no infrastructure owner. Observe two fresh,
- * generation-bound worker heartbeats without requiring a container readiness flag. */
+/** Observe two fresh, generation-bound worker heartbeats. */
 export async function verifyTransitionProjects(site: Site) {
   await assertGuest(site);
   const first = [];
@@ -186,11 +183,30 @@ export async function installTransitionProjects(site: Site, registration: Awaite
       const registered = initial.find(item => item.name === name);
       assert.equal(registered?.path, staged.get(name)!.path);
       assert.deepEqual(registered?.enabledStacks, []);
+      if (forwardHost()) {
+        // Provision in the ordinary stack owner, then bind the verified
+        // preservation policy. Only the imported third stack keeps reconciliation.
+        const result = await site.run(['stack', 'start', name, 'local', '--working-tree',
+          '--infrastructure', 'reconcile']);
+        assert.equal(result.outcome, 'confirmed');
+        assert.equal(result.online, 1);
+        assert.equal(result.infrastructureMode, 'reconcile');
+        assert.equal(result.infrastructure.ready, true);
+        const stop = ['stack', 'stop', name, 'local', '--keep-infrastructure'];
+        const preview = await site.run([...stop, '--dry-run']);
+        assert.equal(preview.keepInfrastructure, true);
+        assert.match(preview.digest, /^[a-f0-9]{64}$/);
+        assert.equal(preview.targets.length, 1);
+        assert.equal(preview.targets[0].containers.length, 1);
+        const stopped = await site.run([...stop, '--review', preview.digest]);
+        assert.equal(stopped.action, 'stopped');
+        assert.equal(stopped.operation.keepInfrastructure, true);
+      }
       const start = ['stack', 'start', name, 'local', '--working-tree', '--infrastructure', 'preserve'];
       const review: StackStartReview = await site.run([...start, '--dry-run']);
       assert.deepEqual(review.selection, { workingTree: true });
       assert.equal(review.targets.length, 1);
-      assert.deepEqual(review.targets[0]?.infrastructure?.containers, []);
+      assert.equal(review.targets[0]?.infrastructure?.containers.length, forwardHost() ? 1 : 0);
       assert.ok(review.digest && /^[a-f0-9]{64}$/.test(review.digest));
       reviews.set(name, review.digest);
       const result = await site.run([...start, '--review', review.digest]);

@@ -11,6 +11,7 @@ import { verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-ar
 import { digest, uuid } from './inventory.js';
 import { readInventory, stageInventory } from './receiver-rehearsal.js';
 import { readInput, sha256 } from './tree-verifier.js';
+import { forwardProof } from './forward-proof.js';
 
 const revision = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -139,6 +140,19 @@ export async function qualifySystemTransition(operation, env = process.env) {
     if (!isDeepStrictEqual(await read(runtime + '.json'), pin)) throw Error('Retained runtime receipt changed');
   }
   if (operation === 'inventory') return stageInventory(temp, operatorRoot, operator, reader.sha256);
+  if (env.CHECK_FORWARD === 'true') {
+    if (env.GITHUB_SHA !== operator || env.CHECK_DELIVERY !== 'false')
+      throw Error('Use an independent forward host at the exact operator revision');
+    await readInventory(temp, operator, reader.sha256, env.RECEIVER_REVIEW);
+    const raw = await readInput(path.join(temp, 'forward-result.json'), 16_384);
+    const outcome = JSON.parse(raw.toString('utf8'));
+    const proof = forwardProof(outcome, { workflow: env.GITHUB_SHA, operator, operatorDigest: reader.sha256,
+      builds, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, intent });
+    if (sha256(raw) !== proof.resultSha256) throw Error('Unexpected forward recovery result bytes');
+    await fs.writeFile(path.join(temp, 'forward-proof.json'), JSON.stringify(proof, null, 2) + '\n',
+      { flag: 'wx', mode: 0o600 });
+    return;
+  }
   const file = path.join(temp, 'system-transition.json');
   const stat = await fs.lstat(file);
   if (!stat.isFile() || stat.size > 1024 * 1024) throw Error('Invalid system transition result file');

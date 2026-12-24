@@ -19,6 +19,7 @@ interface TransitionOptions {
   plan: string;
   hostReview: string;
   review?: string;
+  recoveryReview?: string;
 }
 
 const plain = (value: string) => typeof value === 'string' && /^\/[a-zA-Z0-9._/-]+$/.test(value) && path.resolve(value) === value;
@@ -27,11 +28,12 @@ const plain = (value: string) => typeof value === 'string' && /^\/[a-zA-Z0-9._/-
 // Retain only a known source location for a failed operation. Never echo an
 // exception, command, argument, path or response from the service account.
 const methods = new Set(['bind', 'validate', 'attest', 'stop', 'stopped', 'cold', 'startOwner',
-  'startGuardian', 'unclaimed', 'retireEmpty', 'result', 'stdin']);
+  'startGuardian', 'unclaimed', 'retireEmpty', 'idle', 'forward', 'result', 'stdin']);
 const modules = new Set(['systemd-pair', 'systemd-pair-session', 'systemd-pair-transition', 'systemd-pair-worker',
   'systemd-pair-driver', 'systemd-pair-plan', 'service-resident-pair', 'service-record', 'system-guardian-unit',
   'system-guardian-cgroup', 'system-pair-update', 'system-pair-admission', 'system-pair-update-observation', 'system-pair-preservation',
   'system-pair-projects', 'system-pair-handoff', 'systemd-pair-compiler', 'system-pair-compiler', 'runtime-update', 'runtime-update-host',
+  'system-pair-forward', 'system-pair-claims', 'system-pair-releases', 'stack-installation',
   'runtime-observation', 'runtime-installation', 'system-pair-children', 'system-pair-compilers',
   'runtime-update-processes', 'runtime-update-cold-controller', 'runtime-restart', 'service-resident-pair-worker']);
 export function pairFailureSite(step: unknown, stack: string) {
@@ -133,11 +135,14 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
 
 export async function systemTransitionCommand(operation: string, options: TransitionOptions) {
   const { account, instance, state, revision, hostReview, review } = options;
-  if ((operation !== 'prepare' && operation !== 'apply' && operation !== 'recover' && operation !== 'reconcile') ||
+  if ((operation !== 'prepare' && operation !== 'apply' && operation !== 'recover' && operation !== 'reconcile' &&
+        operation !== 'review-forward' && operation !== 'resume-forward' && operation !== 'verify-forward') ||
+      (operation === 'resume-forward' || operation === 'verify-forward'
+        ? !/^[0-9a-f]{64}$/.test(options.recoveryReview ?? '') || options.recoveryReview === review : options.recoveryReview !== undefined) ||
       !/^[1-9]\d*$/.test(revision) || !Number.isSafeInteger(Number(revision)) ||
       (operation === 'prepare' ? review !== undefined : !/^[0-9a-f]{64}$/.test(review ?? '')) ||
       !plain(instance) || !plain(state) || !plain(options.plan))
-    throw Error('Use prepare, then apply, reconcile or recover with the exact review, instance and selection revision');
+    throw Error('Use the exact review, instance and selection revision. Forward boot requires a separate review');
   const release = lockSystemPair(account);
   try {
     const bytes = readOwnedServiceBytes(options.plan, 0, 4 * 1024 * 1024);
@@ -151,6 +156,7 @@ export async function systemTransitionCommand(operation: string, options: Transi
       ...(binding.previousBackend && { previousBackend: binding.previousBackend }) },
       classicParents: binding.apps.filter(app => app.native).map(app => app.handleKey).sort(),
       hostReview, stackReviews: binding.stackReviews, ...(review && { review }),
+      ...(options.recoveryReview && { recoveryReview: options.recoveryReview }),
       ...(binding.projects && { projects: binding.projects }) };
     const properties = workerProperties(site, task.request, group);
     return await supervise(task, properties, transitionSession(binding, site, task));

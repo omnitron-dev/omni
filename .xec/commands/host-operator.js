@@ -6,6 +6,7 @@ export function command(program, options = {}) {
     .allowExcessArguments(false)
     .requiredOption('--native-run <id>', 'Successful native handoff for the operator commit')
     .requiredOption('--proof-run <id>', 'Successful system transition at the same commit')
+    .option('--require-forward', 'Also require a new-generation recovery on a separate isolated host in this run')
     .requiredOption('--output <directory>', 'New private absolute directory on the controller')
     .action(async (commit, values) => {
       const result = await prepareOperator(commit, values, options);

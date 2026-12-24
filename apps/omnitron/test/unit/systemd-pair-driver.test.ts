@@ -6,7 +6,7 @@ import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT, renderSystemdUnit } from '../../src/commands/service-units.js';
 import type { ResidentPairReview } from '../../src/commands/service-resident-pair.js';
-import { inspectTransition, nativePairDigest, pairDriver, type NativeFence, type PairHost, type PairJournal } from '../../src/commands/systemd-pair-driver.js';
+import { assertTargetGeneration, inspectTransition, nativePairDigest, pairDriver, type NativeFence, type PairHost, type PairJournal } from '../../src/commands/systemd-pair-driver.js';
 import { guardianStopProperties } from '../../src/daemon/system-guardian-unit.js';
 import type { RuntimeUpdateIdentity } from '../../src/shared/dto/runtime-update.js';
 
@@ -69,6 +69,7 @@ function fixture() {
       NeedDaemonReload: unit[role] === render(role, loaded[role]) ? 'no' : 'yes', LoadState: 'loaded',
       KillMode: 'control-group', Id: names[role], FragmentPath: '/etc/systemd/system/' + names[role], User: site.account,
       Group: 'workers', WorkingDirectory: base(loaded[role]) + '/packages/0', Job: '',
+      Delegate: 'no', ControlGroup: '/system.slice/' + names[role],
       ActiveState: pid[role] ? 'active' : 'inactive', SubState: pid[role] ? 'running' : 'dead', MainPID: String(pid[role]) }),
     property(role, name) {
       if (name === 'BindReadOnlyPaths') return [['/var/lib/reviewed/sample', '/opt/services/sample', false, 16_384]];
@@ -111,12 +112,115 @@ function fixture() {
     if (pid[name === SYSTEMD_UNIT ? 'backend' : 'owner']) throw Error('live native members');
   });
   const { token } = inspectTransition(site, review, host);
-  const driver = pairDriver(site, review, token, journal, host, fence, empty);
-  return { driver, state, host, identity, effects, receipts, token, pid, unit, loaded, empty };
+  const singleton = vi.fn((group: string, member: number) => group + ':' + member);
+  const driver = pairDriver(site, review, token, journal, host, fence, empty, singleton);
+  return { driver, state, host, identity, effects, receipts, token, pid, unit, loaded, empty, singleton };
 }
 
 const stopping = ['stop backend', 'stop owner'];
 const starting = ['replace owner', 'replace backend', 'reload owner', 'start owner', 'start backend'];
+
+const boot = '11111111-1111-4111-8111-111111111111:';
+const previous = { pid: 41, lifetime: boot + '100' };
+
+function idleFixture() {
+  const f = fixture();
+  f.state.active = to;
+  for (const role of ['owner', 'backend'] as const) {
+    f.unit[role] = render(role, to.owner);
+    f.loaded[role] = to.owner;
+  }
+  f.pid.owner = 51;
+  f.pid.backend = 52;
+  const lifetimes = new Map([[51, boot + '202'], [52, boot + '201']]);
+  vi.mocked(readProcessLifetime).mockImplementation(pid => {
+    const identity = lifetimes.get(pid);
+    return identity ? { state: 'alive', identity } : { state: 'dead' };
+  });
+  return { ...f, lifetimes };
+}
+
+it('binds both later native lifetimes and the two singleton cgroups without dispatching a job', () => {
+  const f = idleFixture();
+  const observed = f.driver.idleTarget(previous);
+  expect(observed).toEqual({ ownerPid: 51, ownerLifetime: boot + '202', guardianPid: 52,
+    guardianLifetime: boot + '201', fenceSha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  const expected = [
+    ['/system.slice/' + names.owner, 51], ['/system.slice/' + names.backend, 52],
+  ];
+  expect(f.singleton.mock.calls).toEqual([...expected, ...expected]);
+  expect(f.driver.idleTarget(previous)).toEqual(observed);
+  f.singleton.mockReturnValue('another-directory');
+  expect(f.driver.idleTarget(previous).fenceSha256).not.toBe(observed.fenceSha256);
+  assertTargetGeneration(observed, { ...f.identity(), ownerLifetime: observed.ownerLifetime });
+  expect(f.effects).toEqual([]);
+  expect(f.receipts).toEqual([]);
+});
+
+it.each(['owner', 'backend'] as const)('requires a singleton %s cgroup including descendant processes', role => {
+  const f = idleFixture();
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'idle-pair-')));
+  try {
+    const createGroup = (dir: string, descendants: number, pid: number) => {
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'cgroup.type'), 'domain\n');
+      fs.writeFileSync(path.join(dir, 'cgroup.events'), 'populated 1\nfrozen 0\n');
+      fs.writeFileSync(path.join(dir, 'cgroup.stat'), 'nr_descendants ' + descendants + '\nnr_dying_descendants 0\n');
+      fs.writeFileSync(path.join(dir, 'cgroup.procs'), pid + '\n');
+    };
+    for (const service of ['owner', 'backend'] as const)
+      createGroup(path.join(root, names[service]), 0, f.pid[service]);
+    f.singleton.mockImplementation((group, pid) => guardianGroupIdentity(path.join(root, path.basename(group)), [pid]));
+    f.driver.idleTarget(previous);
+    const group = path.join(root, names[role]);
+    fs.writeFileSync(path.join(group, 'cgroup.stat'), 'nr_descendants 1\nnr_dying_descendants 0\n');
+    createGroup(path.join(group, 'nested'), 0, 100);
+    expect(() => f.driver.idleTarget(previous)).toThrow('nested process');
+    expect(f.effects).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+it.each(['active predecessor', 'unknown predecessor', 'same owner', 'same guardian', 'earlier', 'reboot',
+  'invalid lifetime', 'owner missing', 'guardian missing', 'shared PID', 'process changed', 'stale unit',
+  'different mount', 'extra member', 'group changed', 'PID reuse'])('refuses an idle target with %s', fault => {
+  const f = idleFixture();
+  switch (fault) {
+    case 'active predecessor': f.lifetimes.set(previous.pid, previous.lifetime); break;
+    case 'unknown predecessor': vi.mocked(readProcessLifetime).mockReturnValue({ state: 'unknown' }); break;
+    case 'same owner': f.lifetimes.set(51, previous.lifetime); break;
+    case 'same guardian': f.lifetimes.set(52, previous.lifetime); break;
+    case 'earlier': f.lifetimes.set(52, boot + '99'); break;
+    case 'reboot': f.lifetimes.set(51, boot.replace('1', '2') + '300'); break;
+    case 'invalid lifetime': f.lifetimes.set(51, boot + 'unknown'); break;
+    case 'owner missing': f.pid.owner = 0; break;
+    case 'guardian missing': f.pid.backend = 0; break;
+    case 'shared PID': f.pid.owner = f.pid.backend; break;
+    case 'process changed': f.host.attest = () => { throw Error('wrong executable'); }; break;
+    case 'stale unit': f.unit.backend = render('backend', from.owner); f.loaded.backend = from.owner; break;
+    case 'different mount': f.state.mount = '1:9'; break;
+    case 'extra member': f.singleton.mockImplementationOnce(() => { throw Error('not alone'); }); break;
+    case 'group changed': f.singleton.mockReturnValueOnce('different'); break;
+    case 'PID reuse': f.singleton.mockImplementationOnce(() => { f.lifetimes.set(52, boot + '203'); return 'group'; }); break;
+    default: throw Error('Unknown native observation case');
+  }
+  expect(() => f.driver.idleTarget(previous)).toThrow();
+  expect(f.effects).toEqual([]);
+  expect(f.receipts).toEqual([]);
+});
+
+it.each(['owner PID', 'guardian PID', 'owner claim', 'owner reuse', 'guardian reuse', 'exited'])(
+  'rechecks both native identities at acceptance after %s drift', fault => {
+    const f = idleFixture();
+    const idle = f.driver.idleTarget(previous);
+    const current = { ...f.identity(), ownerLifetime: idle.ownerLifetime };
+    if (fault === 'owner PID') current.ownerPid++;
+    if (fault === 'guardian PID') current.guardianPid++;
+    if (fault === 'owner claim') current.ownerLifetime = boot + '205';
+    if (fault === 'owner reuse') f.lifetimes.set(51, boot + '205');
+    if (fault === 'guardian reuse') f.lifetimes.set(52, boot + '205');
+    if (fault === 'exited') f.lifetimes.delete(52);
+    expect(() => assertTargetGeneration(idle, current)).toThrow();
+  });
 
 it('stops guardian before owner, starts owner first, then restores the exact original mixed service definitions', async () => {
   const f = fixture(), initial = { ...f.unit };

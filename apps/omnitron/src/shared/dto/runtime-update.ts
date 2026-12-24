@@ -209,6 +209,21 @@ export interface SystemPairProject {
   acceptanceSha256: string;
 }
 
+/** A distinct, once-only boot following an externally replaced, empty system pair.
+ * The predecessor remains a refusal. Its original launch inputs never change. */
+export interface ForwardBoot extends RuntimeUpdateOwner {
+  predecessor: string;
+  receiptSha256: string;
+  operatorSha256: string;
+  lifecycleSha256: string;
+  registrySha256: string;
+  priorOwner: RuntimeUpdateOwner;
+  guardianPid: number;
+  guardianLifetime: string;
+  fenceSha256: string;
+  unclaimedEpoch: number;
+}
+
 export interface RuntimeUpdatePlan {
   protocol: 1;
   /** Linux verifies both original release declarations. The rollback boots the original backend directly. */
@@ -218,6 +233,7 @@ export interface RuntimeUpdatePlan {
     residentReview: string;
     restartSha256: string;
     intentSha256: string;
+    forwardBoot?: ForwardBoot;
     projects?: SystemPairProject[];
   };
   /** A former create can arrive late. A new attempt must have its own immutable Docker name. */

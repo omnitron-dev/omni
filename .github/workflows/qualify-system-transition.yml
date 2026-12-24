@@ -16,6 +16,10 @@ on:
         description: Exercise passive receipt of the independently rehearsed administrator build and the retained plan
         type: boolean
         default: false
+      forward:
+        description: Also reproduce loss of the new pair on a second disposable host and verify forward recovery
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,6 +28,11 @@ permissions:
 jobs:
   systemd:
     if: github.ref == 'refs/heads/main'
+    name: ${{ matrix.exercise }}
+    strategy:
+      fail-fast: false
+      matrix:
+        exercise: ${{ fromJSON(inputs.forward && '["systemd","forward"]' || '["systemd"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -34,6 +43,8 @@ jobs:
       TURBO_TELEMETRY_DISABLED: '1'
       TURBO_FORCE: 'true'
       TURBO_CONCURRENCY: '2'
+      CHECK_FORWARD: ${{ matrix.exercise == 'forward' }}
+      CHECK_DELIVERY: ${{ inputs.delivery && matrix.exercise == 'systemd' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,7 +108,7 @@ jobs:
           pnpm exec xec run .xec/qualify-system-transition.mjs inventory
           echo "RECEIVER_REVIEW=$(sha256sum "$RUNNER_TEMP/receiver-input/receiver.json" | cut -d' ' -f1)" >> "$GITHUB_ENV"
       - name: Fetch the independent operator and compare both qualification receipts
-        if: inputs.delivery
+        if: inputs.delivery && matrix.exercise == 'systemd'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -116,8 +127,7 @@ jobs:
           jq -e --slurpfile pin "$pin" '.operator == $pin[0].commit and .operatorDigest == $pin[0].artifact' \
             "$RUNNER_TEMP/delivery-source/operator.json"
       - name: Exercise the installed operator and return to the mixed service pair
-        env:
-          CHECK_DELIVERY: ${{ inputs.delivery }}
+        if: matrix.exercise == 'systemd'
         run: |
           pnpm exec xec run apps/omnitron/test/runtime/system-transition.ts \
             "$A" "$B" "$C" "$OPERATOR_ROOT" "$RUNNER_TEMP/system-transition.json"
@@ -126,17 +136,40 @@ jobs:
               '.delivery == $pin[0].review' "$RUNNER_TEMP/system-transition.json"
           fi
       - name: Recheck native trees and the transition result
-        env:
-          CHECK_DELIVERY: ${{ inputs.delivery }}
+        if: matrix.exercise == 'systemd'
         run: pnpm exec xec run .xec/qualify-system-transition.mjs verify
+      - name: Exercise forward recovery after both service generations change
+        if: matrix.exercise == 'forward'
+        run: |
+          set -euo pipefail
+          test "$OPERATOR" = "$GITHUB_SHA"
+          existing="$(docker ps -aq)"
+          test -z "$existing"
+          test "$(docker info --format '{{.OSType}}')" = linux
+          docker pull redis:7-alpine
+          pnpm exec xec run apps/omnitron/test/runtime/system-transition.ts \
+            "$A" "$B" "$C" "$OPERATOR_ROOT" "$RUNNER_TEMP/forward-result.json"
+      - name: Recheck native trees and forward recovery evidence
+        if: matrix.exercise == 'forward'
+        run: pnpm exec xec run .xec/qualify-system-transition.mjs verify
+      - name: Preserve independent forward recovery evidence
+        if: matrix.exercise == 'forward'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: forward-recovery-${{ inputs.qualification }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/forward-proof.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Preserve the independently verified receiver identity
+        if: matrix.exercise == 'systemd'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: receiver-inventory-${{ inputs.qualification }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/receiver-proof.json
           if-no-files-found: error
           retention-days: 14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: matrix.exercise == 'systemd'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: system-transition-${{ inputs.qualification }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/system-transition-proof.json

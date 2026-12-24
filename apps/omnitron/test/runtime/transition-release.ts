@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { forwardHost, checkFixtureInfrastructure } from './transition-owned.js';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -121,11 +122,8 @@ async function observation(site: Site, proof: Proof) {
   const info: IStackInfo = await site.run(['stack', 'status', project, 'local']);
   assert.equal(info.type, 'local');
   assert.equal(info.status, 'running');
-  assert.equal(info.config.infrastructureOwnership, 'external');
+  checkFixtureInfrastructure(info, true);
   assert.equal(info.config.watch, false);
-  assert.equal(info.infrastructureMode, 'preserve');
-  assert.match(info.infrastructureReview ?? '', /^[0-9a-f]{64}$/);
-  assert.deepEqual(info.infrastructure.services, {});
   assert.deepEqual(info.selectedRelease, proof.consumer);
   assert.equal(info.apps.length, 1);
   const app = info.apps[0]!;
@@ -184,6 +182,14 @@ export async function installTransitionRelease(site: Site, builds: Builds) {
     const result = await site.run(['stack', action, project, 'local', proof.consumer.id]);
     assert.equal(result.ok, true);
     if (action === 'prepare-release') assert.equal(result.prepared, true);
+  }
+  if (forwardHost()) {
+    const result = await site.run(['stack', 'start', project, 'local', '--release', proof.consumer.id,
+      '--infrastructure', 'reconcile']);
+    assert.equal(result.outcome, 'confirmed');
+    assert.equal(result.online, 1);
+    installed.set(site, proof);
+    return verifyTransitionRelease(site);
   }
   const start = ['stack', 'start', project, 'local', '--release', proof.consumer.id, '--infrastructure', 'preserve'];
   const review: StackStartReview = await site.run([...start, '--dry-run']);

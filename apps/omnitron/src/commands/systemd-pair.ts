@@ -131,13 +131,14 @@ export function systemInstanceAnchor(state: string, uid: number): string {
   return readPrivateRuntime({ state }, uid, (_directory, anchor) => anchor);
 }
 
-export function readPairReceipt(request: SystemPairRequest, uid: number): unknown {
+export function readPairReceipt(request: SystemPairRequest, uid: number, archive?: string): unknown {
+  if (archive !== undefined && !/^[a-f0-9]{64}$/.test(archive)) throw Error('Invalid archived review');
   return readPrivateRuntime(request, uid, directory => {
     const updates = fs.openSync(directory + '/local-updates', serviceReadFlags | fs.constants.O_DIRECTORY);
     try {
       const stat = fs.fstatSync(updates);
       if (stat.uid !== uid || (stat.mode & 0o077)) throw Error('Invalid instance update directory');
-      const bytes = readOwnedServiceBytes('/proc/self/fd/' + updates + '/current.json', uid, 4 * 1024 * 1024, true);
+      const bytes = readOwnedServiceBytes('/proc/self/fd/' + updates + '/' + (archive ?? 'current') + '.json', uid, 4 * 1024 * 1024, true);
       try { return JSON.parse(bytes.toString('utf8')); }
       catch { throw Error('Malformed instance update receipt'); }
     } finally { fs.closeSync(updates); }

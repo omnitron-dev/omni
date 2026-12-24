@@ -46,7 +46,8 @@ import { stackExecutionKey, type StackExecutionPlan, type StackExecutionScope } 
 import { publicStack } from '../project/public-stack.js';
 import { TopologyStateStore } from '../project/topology-state.js';
 import { TopologyControl } from '../project/topology-control.js';
-import { artifactVolumeBindings, artifactVolumeEntries, bindArtifactVolumes } from '../release/artifact-volumes.js';
+import { artifactVolumeBindings, artifactVolumeEntries } from '../release/artifact-volumes.js';
+import { inspectStackInstallation, releaseInstallationEntries, resolveStackApps } from '../release/stack-installation.js';
 import { needsHostGatewayRule } from '../infrastructure/gateway-reachability.js';
 import { mergeInfrastructure, mergeInferredInfrastructure } from '../infrastructure/merge-config.js';
 export { mergeInfrastructure } from '../infrastructure/merge-config.js';
@@ -8391,37 +8392,19 @@ export class ProjectService extends EventEmitter {
   private async installedRelease(project: string, stack: string, definition: IStackConfig, config: IEcosystemConfig, release: LoadedRelease, prepare = false, requiredApps?: readonly string[], requiredFiles?: MigrationRequiredFiles, admittedOwner?: ApplicationRuntime, retained?: RuntimeRestartStack) {
     const root = this.registry.get(project)?.path;
     if (!root) throw new Error('Project is not registered');
-    const { inspectLocalReleaseInstallation, inspectLocalReleasePayloads } = await import('../release/local-installation.js');
     const stackEntries = this.resolveStackApps(definition, config);
     // Validate the complete stack before narrowing executable verification to
     // requested executable owners. Other applications still own their declared environment.
     const env = retained?.environment ?? await this.stackEnvFor(project, stack, definition, stackEntries.map(entry => entry.name));
     const configured = stackEntries.filter(entry => !requiredApps || requiredApps.includes(entry.name));
-    const entries = configured.map(entry => ({
-      ...entry, env: { ...entry.env, ...env[entry.name] },
-      ...(!entry.releaseFrom || entry.cwd !== undefined ? { cwd: resolveAppPath(root, entry) } : {}),
-      ...(entry.bootstrap && { bootstrap: resolveAppPath(root, entry, entry.bootstrap) }),
-    }));
+    const entries = releaseInstallationEntries(root, configured, env);
     const owner = admittedOwner ?? await this.orchestrator.getExecutionOwnerRuntime?.();
     assertResidentApplicationRuntime(owner);
     assertReleaseTarget(owner.target, owner.target);
-    const infrastructure = mergeInfrastructure(config, definition);
-    const payloads = artifactVolumeEntries(infrastructure, config.apps);
-    const roots = await inspectLocalReleasePayloads(release, payloads, prepare);
-    const resolved = await bindArtifactVolumes(infrastructure, roots);
-    const installed = await inspectLocalReleaseInstallation(release, stack, entries, { prepare,
+    return inspectStackInstallation(release, stack, definition, config, entries, { prepare,
       ownerPid: owner.execution!.pid, ownerPackage: owner.root, runtime: owner.target!,
       ...(requiredApps && { requiredFiles: requiredFiles ?? Object.fromEntries(requiredApps.map(app => [app, [COMPILED_MIGRATION_ENTRY]])) }),
     });
-    const preparedArtifactVolumes: import('../shared/dto/project.js').PreparedArtifactVolume[] = artifactVolumeBindings(infrastructure).map(([binding, value]) => {
-      const service = resolved?.services?.[value.service];
-      const mount = service && !('preset' in service) ? service.docker?.volumes?.[binding] : undefined;
-      const artifact = release.manifest.artifacts.find(item => item.app === value.app);
-      if (!mount || typeof mount === 'string' || mount.readonly !== true || !artifact) throw Error('Verified artifact volume result is unavailable');
-      return { binding, ...value, source: mount.source, target: mount.target, readonly: true,
-        releaseId: release.id, manifestSha256: release.manifestSha256, artifactSha256: artifact.sha256 };
-    });
-    return { entries: installed, infrastructure: resolved, preparedArtifactVolumes };
   }
 
   /** Native remote deployment, preserving the exact reviewed infrastructure and release. */
@@ -8615,13 +8598,7 @@ export class ProjectService extends EventEmitter {
     stackConfig: IStackConfig,
     ecosystemConfig: IEcosystemConfig,
   ) {
-    const allApps = ecosystemConfig.apps.filter((a) => a.enabled !== false);
-
-    if (!stackConfig.apps || stackConfig.apps === 'all') {
-      return allApps;
-    }
-
-    return allApps.filter((a) => Array.isArray(stackConfig.apps) ? stackConfig.apps.includes(a.name) : true);
+    return resolveStackApps(stackConfig, ecosystemConfig);
   }
 
   private markPriorStopSuperseded(project: string, stack: string, expectedStopId?: string): void {

@@ -9,6 +9,7 @@ import policy from '../release-policy.mjs';
 import { githubQualification } from '../github-qualification.mjs';
 import { digest, uuid } from './inventory.js';
 import { checkRoundTrip, reviewInputs } from './system-transition.js';
+import { checkForwardProof } from './forward-proof.js';
 import builds from './system-transition-builds.json' with { type: 'json' };
 
 const proofName = 'system-transition-proof.json';
@@ -94,20 +95,30 @@ export async function prepareOperator(operator, values, options = {}) {
       status.status !== 'completed' || status.conclusion !== 'success')
     throw Error('Expected a successful isolated system transition at the exact operator revision');
   const jobs = await api('/attempts/' + attempt + '/jobs?per_page=100');
-  const job = jobs.jobs?.[0];
-  if (jobs.total_count !== 1 || jobs.jobs?.length !== 1 || job?.name !== 'systemd' || job.run_id !== runId ||
-      job.run_attempt !== attempt || job.head_sha !== operator || job.status !== 'completed' || job.conclusion !== 'success' ||
-      !['Exercise the installed operator and return to the mixed service pair', 'Recheck native trees and the transition result']
-        .every(name => job.steps?.filter(step => step.name === name && step.conclusion === 'success').length === 1))
+  const forward = values.requireForward === true;
+  const required = forward ? 2 : 1;
+  const successful = (name, steps) => {
+    const matching = jobs.jobs?.filter(item => item.name === name);
+    const job = matching?.[0];
+    return matching?.length === 1 && job?.run_id === runId && job.run_attempt === attempt && job.head_sha === operator &&
+      job.status === 'completed' && job.conclusion === 'success' &&
+      steps.every(label => job.steps?.filter(step => step.name === label && step.conclusion === 'success').length === 1);
+  };
+  if (jobs.total_count !== required || jobs.jobs?.length !== required ||
+      !successful('systemd', ['Exercise the installed operator and return to the mixed service pair',
+        'Recheck native trees and the transition result']) ||
+      forward && !successful('forward', ['Exercise forward recovery after both service generations change',
+        'Recheck native trees and forward recovery evidence', 'Preserve independent forward recovery evidence']))
     throw Error('Missing successful systemd rehearsal and independent verification');
   await provider.ci({ ...context, name: 'Source CI' });
   const evidence = await provider.native(context, { runId: nativeRun, workflowCommit: operator });
   if (evidence.id !== nativeRun || !natural(evidence.attempt) || evidence.commit !== operator || evidence.workflowCommit !== operator)
     throw Error('Native handoff differs from the requested operator');
   const name = 'system-transition-' + intent + '-' + attempt;
-  const artifact = async () => {
+  const forwardName = 'forward-recovery-' + intent + '-' + attempt;
+  const artifact = async (expectedName = name) => {
     const list = await api('/artifacts?per_page=100');
-    const rows = list.artifacts?.filter(row => row.name === name);
+    const rows = list.artifacts?.filter(row => row.name === expectedName);
     const row = rows?.[0];
     if (list.total_count !== list.artifacts?.length || rows?.length !== 1 || !natural(row.id) || row.expired !== false ||
         row.workflow_run?.head_sha !== operator || row.workflow_run.id !== runId ||
@@ -116,14 +127,27 @@ export async function prepareOperator(operator, values, options = {}) {
     return { id: row.id, digest: row.digest };
   };
   const reviewed = await artifact();
+  const recovered = forward && await artifact(forwardName);
+  if (recovered && (recovered.digest === reviewed.digest || recovered.id === reviewed.id))
+    throw Error('Expected separate artifact identities');
   const expected = { operator, runId, attempt, intent, nativeRun, nativeAttempt: evidence.attempt };
   await fs.mkdir(output, { mode: 0o700 });
   try {
     await run(root, 'gh', ['run', 'download', String(runId), '--repo', policy.repository, '--name', name, '--dir', output],
       { timeoutMs: 60_000, signal });
     const proof = await readFile(path.join(output, proofName));
-    transitionProof(proof, operator, runId, attempt, intent);
+    const binding = transitionProof(proof, operator, runId, attempt, intent);
     if (!isDeepStrictEqual(await fs.readdir(output), [proofName])) throw Error('Unexpected transition proof files');
+    let extra;
+    if (recovered) {
+      const scratch = await fs.mkdtemp(path.join(output, 'forward-'));
+      await run(root, 'gh', ['run', 'download', String(runId), '--repo', policy.repository, '--name', forwardName, '--dir', scratch],
+        { timeoutMs: 60_000, signal });
+      if (!isDeepStrictEqual(await fs.readdir(scratch), ['forward-proof.json'])) throw Error('Unexpected forward proof files');
+      extra = await readFile(path.join(scratch, 'forward-proof.json'), false, signal);
+      checkForwardProof(extra, binding);
+      await fs.rm(scratch, { recursive: true });
+    }
     await provider.downloadNative(context, evidence, output);
     if (!isDeepStrictEqual((await fs.readdir(output)).sort(), ['NATIVE.json', 'runtime.tgz', proofName]) ||
         !(await readFile(path.join(output, proofName))).equals(proof)) throw Error('Operator file inventory changed');
@@ -133,12 +157,19 @@ export async function prepareOperator(operator, values, options = {}) {
         latest.attempt !== evidence.attempt) throw Error('Native qualification changed during preparation');
     const current = await api('');
     if (['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'display_title', 'path', 'event', 'head_branch']
-      .some(key => current[key] !== status[key]) || !isDeepStrictEqual(reviewed, await artifact()))
+      .some(key => current[key] !== status[key]) || !isDeepStrictEqual(reviewed, await artifact()) ||
+        recovered && !isDeepStrictEqual(recovered, await artifact(forwardName)))
       throw Error('Transition proof changed during preparation');
     signal?.throwIfAborted();
     const bytes = JSON.stringify(descriptor);
     await fs.writeFile(path.join(output, 'operator.json'), bytes, { mode: 0o600, flag: 'wx' });
-    return { directory: output, sha256: hash(bytes), descriptor, rehearsal: { runId, attempt, ...reviewed } };
+    const result = { directory: output, sha256: hash(bytes), descriptor, rehearsal: { runId, attempt, ...reviewed } };
+    if (!extra) return result;
+    // The base installer requires exactly four files. Keep the additional
+    // receipt beside that directory, with its own non-overwriting publication.
+    const file = output + '.forward.json';
+    await fs.writeFile(file, extra, { mode: 0o600, flag: 'wx', flush: true });
+    return { ...result, forward: { file, sha256: hash(extra), ...recovered } };
   } catch (error) {
     await fs.rm(output, { recursive: true, force: true });
     throw error;

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { reviewPreservedInventory } from '../infrastructure/existing-containers.js';
+import { reviewExistingContainers, reviewPreservedInventory } from '../infrastructure/existing-containers.js';
 import type { InfrastructureHandoffState } from '../infrastructure/infrastructure.service.js';
 import { ownsStackInfrastructure } from '../project/infrastructure-ownership.js';
 import { provisionedInventory } from '../project/node-stack-stop.js';
@@ -8,7 +8,7 @@ import type { ExistingInfrastructureReview } from '../shared/dto/project.js';
 import type { ReviewedRuntimeUpdateStack, RuntimeRestartConfiguration, RuntimeRestartStack, RuntimeUpdatePlan } from '../shared/dto/runtime-update.js';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 import { infrastructureIntent } from './backend-handoff-types.js';
-import { backendInfrastructureIntentDigest } from './backend-infrastructure-preflight.js';
+import { backendInfrastructureDigest, backendInfrastructureIntentDigest, previewColdInfrastructure } from './backend-infrastructure-preflight.js';
 import { RuntimeObservationConflict } from './runtime-observation.js';
 
 function requireEvidence(condition: unknown, reason: string): asserts condition {
@@ -93,11 +93,9 @@ function observations(snapshot: InfrastructureHandoffState, review: ExistingInfr
   return infrastructureIntent(snapshot)!;
 }
 
-/** Prove precisely one reviewed, read-only cold start from reconcile. The
- * caller still verifies the live preview, boot receipts and installed payloads.
+/** Both pre-start admission and live acceptance use the same private source.
  * No post-start data is used to reconstruct the original intent hash. */
-export function assertReviewedPreservation(before: string, after: string, plan: RuntimeUpdatePlan,
-  original: RuntimeRestartConfiguration): void {
+function reviewedSources(before: string, plan: RuntimeUpdatePlan, original: RuntimeRestartConfiguration) {
   try {
     const { infrastructure, systemPair, configuration } = plan;
     requireEvidence(plan.protocol === 1 && plan.before.scope === 'system' && plan.stackAdmissionProtocol === 1 &&
@@ -113,22 +111,19 @@ export function assertReviewedPreservation(before: string, after: string, plan: 
       (infrastructure.schemaScope === 'node' || infrastructure.schemaScope === 'enrolled-node') &&
       infrastructure.database === null && hash(infrastructure.digest), 'missing retained system pair review');
     const prior = groups(before, plan.stacks.length, infrastructure.digest);
-    const current = groups(after, plan.stacks.length);
-    requireEvidence(prior.global === current.global && prior.owners.size === plan.stacks.length &&
-      current.owners.size === prior.owners.size && original.stacks.length === prior.owners.size,
-    'daemon intent or local ownership changed');
+    requireEvidence(prior.owners.size === plan.stacks.length && original.stacks.length === prior.owners.size,
+      'local ownership changed');
 
     const all: Array<{ name: string; id: string }> = [];
     let transitions = 0;
-    for (const [index, stack] of plan.stacks.entries()) {
+    const sources = plan.stacks.map((stack, index) => {
       const key = stackExecutionKey(stack);
-      const old = prior.owners.get(key), next = current.owners.get(key);
-      requireEvidence(old && next, 'missing or repeated stack owner');
+      const old = prior.owners.get(key);
+      requireEvidence(old, 'missing or repeated stack owner');
       prior.owners.delete(key);
       const native = approved(stack, original.stacks[index]!, old);
       all.push(...native.containers);
       const previous = observations(old, native);
-      const observed = observations(next, native);
       if (stack.infrastructureMode === 'reconcile') {
         transitions++;
         const network = stack.project + '-' + stack.stack + '_default';
@@ -145,15 +140,54 @@ export function assertReviewedPreservation(before: string, after: string, plan: 
       // preserve stops the janitor. Every other declaration byte stays fixed.
       const retained = stack.infrastructureMode === 'reconcile'
         ? { preservation: native, ...previous, janitorNetworks: [] } : previous;
-      const expected = { ...retained, containersObserved: observed.containersObserved };
-      requireEvidence(JSON.stringify(expected) === JSON.stringify(observed), 'the reviewed declaration changed');
-    }
+      return { key, old, native, retained };
+    });
     const inventory = provisionedInventory(all);
     requireEvidence(transitions === 1 && inventory && inventory === provisionedInventory(infrastructure.containers),
       'expected one transition covering the exact plan inventory');
+    return { sources, inventory, global: prior.global };
   } catch (error) {
     if (error instanceof RuntimeObservationConflict) throw error;
     // Parsing and validation errors can include private configuration bytes.
+    throw new RuntimeObservationConflict('Retained infrastructure: invalid private evidence');
+  }
+}
+
+/** Inspect existing resources only. A retain preview alone permits a new
+ * generation under the same ID. Prove its original physical fingerprint too. */
+export async function verifyPreservedSources(before: string, plan: RuntimeUpdatePlan, original: RuntimeRestartConfiguration) {
+  const { sources, inventory } = reviewedSources(before, plan, original);
+  const preview = await previewColdInfrastructure(Buffer.from(before));
+  requireEvidence(preview.protocol === 1 && preview.digest === backendInfrastructureDigest(before) &&
+    !Object.hasOwn(preview, 'controlPlaneDatabase') && preview.containers.every(item => item.action === 'retain') &&
+    provisionedInventory(preview.containers.map(({ name, id }) => ({ name, id: id ?? '' }))) === inventory,
+  'cold preview does not retain the exact native inventory');
+  for (const { old, native } of sources) {
+    const scope = native.scope!;
+    const current = await reviewExistingContainers(old.containers, undefined, scope);
+    reviewPreservedInventory(scope, old.containers, native, current);
+    requireEvidence(!current.gateway && !current.hostServices && current.digest === native.digest,
+      'native preservation fingerprint changed');
+  }
+}
+
+/** Prove precisely one reviewed, read-only cold start from reconcile. The
+ * caller still verifies the live preview, boot receipts and installed payloads. */
+export function assertReviewedPreservation(before: string, after: string, plan: RuntimeUpdatePlan,
+  original: RuntimeRestartConfiguration): void {
+  try {
+    const { sources, global } = reviewedSources(before, plan, original);
+    const current = groups(after, plan.stacks.length);
+    requireEvidence(global === current.global && current.owners.size === sources.length, 'daemon intent or local ownership changed');
+    for (const { key, native, retained } of sources) {
+      const next = current.owners.get(key);
+      requireEvidence(next, 'missing or repeated stack owner');
+      const observed = observations(next, native);
+      const expected = { ...retained, containersObserved: observed.containersObserved };
+      requireEvidence(JSON.stringify(expected) === JSON.stringify(observed), 'the reviewed declaration changed');
+    }
+  } catch (error) {
+    if (error instanceof RuntimeObservationConflict) throw error;
     throw new RuntimeObservationConflict('Retained infrastructure: invalid private evidence');
   }
 }

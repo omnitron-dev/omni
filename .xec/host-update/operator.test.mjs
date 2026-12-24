@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { prepareOperator, describePlan, savePlanDescriptor } from './operator.js';
+import { forwardProof } from './forward-proof.js';
 import { command } from '../commands/host-operator.js';
 import { command as hostCommand } from '../commands/host-update.js';
 import builds from './system-transition-builds.json' with { type: 'json' };
@@ -39,6 +40,12 @@ async function setup(t) {
     assert.equal(command, 'gh');
     if (args[0] === 'run') {
       assert.deepEqual(args.slice(0, 3), ['run', 'download', '13']);
+      if (state.forward && args.at(-3) === state.receipt.name) {
+        assert.equal(path.dirname(args.at(-1)), output);
+        await fs.writeFile(path.join(args.at(-1), 'forward-proof.json'), encode(state.forward));
+        if (state.moved) state.receipt.id++;
+        return '';
+      }
       assert.equal(args.at(-1), output);
       assert.equal(args.at(-3), artifact.name);
       await fs.writeFile(path.join(output, 'system-transition-proof.json'), encode(proof));
@@ -47,9 +54,13 @@ async function setup(t) {
     }
     assert.equal(args[0], 'api');
     if (args[1].endsWith('/runs/13')) return JSON.stringify(workflow);
-    if (args[1].endsWith('/attempts/2/jobs?per_page=100')) return JSON.stringify({ total_count: 1, jobs: [job] });
+    if (args[1].endsWith('/attempts/2/jobs?per_page=100')) {
+      const jobs = [job, state.second].filter(Boolean);
+      return JSON.stringify({ total_count: jobs.length, jobs });
+    }
     assert.ok(args[1].endsWith('/runs/13/artifacts?per_page=100'));
-    return JSON.stringify({ total_count: 1, artifacts: [artifact] });
+    const artifacts = [artifact, state.receipt].filter(Boolean);
+    return JSON.stringify({ total_count: artifacts.length, artifacts });
   };
   const provider = {
     async ci(ctx) { assert.equal(ctx.observeOnly, true); assert.equal(ctx.commit, operator); },
@@ -71,6 +82,57 @@ async function setup(t) {
   state.options = { root, run, provider };
   return state;
 }
+
+async function forwardHost(t) {
+  const f = await setup(t);
+  const marks = 'hostReview original successor native held accepted selector resources image payload before replacement blocked serving';
+  const outcome = { ...Object.fromEntries(marks.split(' ').map(name => [name, sha(name)])),
+    revision: 3, stacks: 3, applications: 3, containers: 3, effects: 7,
+    originalRefused: true, bothReplaced: true, startupHeld: true, staleReviewDenied: true,
+    acceptedTwice: true, nativeUnchanged: true };
+  f.forward = forwardProof(outcome, f.proof);
+  f.receipt = { ...f.artifact, id: 32, name: 'forward-recovery-' + intent + '-2', digest: 'sha256:' + sha('second') };
+  f.second = { ...f.job, name: 'forward', steps: ['Exercise forward recovery after both service generations change',
+    'Recheck native trees and forward recovery evidence', 'Preserve independent forward recovery evidence']
+    .map(name => ({ name, conclusion: 'success' })) };
+  return f;
+}
+
+test('forward opt-in binds a separate proof to the same attempt without changing the passive archive', async t => {
+  const f = await forwardHost(t);
+  const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+  const cli = new Command().exitOverride();
+  let result;
+  command(cli, { ...f.options, progress: line => { result = JSON.parse(line); } });
+  await cli.parseAsync(['host-operator', operator, '--native-run', '11', '--proof-run', '13',
+    '--require-forward', '--output', f.output], { from: 'user' });
+  assert.equal(f.downloaded, 1);
+  assert.deepEqual(result.forward, { file: f.output + '.forward.json', sha256: sha(encode(f.forward)),
+    digest: f.receipt.digest, id: f.receipt.id });
+  assert.equal(await fs.readFile(result.forward.file, 'utf8'), encode(f.forward));
+  assert.equal((await fs.stat(result.forward.file)).mode & 0o777, 0o600);
+  assert.equal(result.descriptor.activationAuthorized, false);
+  assert.deepEqual((await fs.readdir(f.output)).sort(),
+    ['NATIVE.json', 'operator.json', 'runtime.tgz', 'system-transition-proof.json']);
+});
+
+test('a successful ordinary rehearsal cannot stand in for new generations or an unchanged native receipt', async t => {
+  for (const change of [
+    f => { delete f.second; }, f => { f.second.steps.pop(); }, f => { f.second.run_attempt++; },
+    f => { delete f.receipt; }, f => { f.receipt.digest = f.artifact.digest; }, f => { f.moved = true; },
+    f => { f.forward.attempt = '1'; }, f => { f.forward.operatorDigest = sha('other'); },
+    f => { f.forward.evidence.successor = f.forward.evidence.original; },
+    f => { f.forward.evidence.nativeUnchanged = false; }, f => { f.forward.evidence.stacks = 2; },
+    f => { f.forward.evidence.staleReviewDenied = false; }, f => { f.forward.evidence.resources = sha('other'); },
+    f => { f.forward.evidence.extra = 'unexpected'; }, f => { f.forward.activationAuthorized = true; },
+  ]) {
+    const f = await forwardHost(t);
+    change(f);
+    await assert.rejects(prepareOperator(operator, { nativeRun: '11', proofRun: '13', output: f.output,
+      requireForward: true }, f.options), /successful|artifact|changed|forward recovery|Forward recovery/);
+    assert.deepEqual(await fs.readdir(f.root), []);
+  }
+});
 
 test('the controller can collect the archive before any host request and refuses an unbound plan', async t => {
   const f = await setup(t);

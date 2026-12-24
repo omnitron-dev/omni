@@ -5,6 +5,7 @@ import type { IEcosystemAppEntry } from '../../src/config/types.js';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
 import { sha256File } from '../../src/release/portable-archive.js';
 import type { TargetRuntime } from '../../src/release/target-runtime.js';
+import { fixtureInfrastructure } from './transition-owned.js';
 
 type BuildTools = {
   ArtifactBuilder: typeof import('../../src/project/artifact-builder.js').ArtifactBuilder;
@@ -74,7 +75,7 @@ export async function buildTransitionPayload(tools: BuildTools, inputs: PayloadI
     readiness: { intervalMs: 1000, probes: [{ name: 'cycle', type: 'heartbeat',
       file: path.join(instance, project + '.heartbeat.json'), maxAgeMs: 15_000 }] } };
   const requirements = ['frozen-worker'];
-  const config = { project, stacks: { local: { type: 'local', apps: ['worker'], infrastructureOwnership: 'external',
+  const config = { project, stacks: { local: { type: 'local', apps: ['worker'], ...fixtureInfrastructure(project),
     watch: false, release: { mode: 'required', requiredProducerGates: requirements } } }, apps: [entry] };
   const tree = path.join(temp, 'consumer');
   await fs.mkdir(tree, { mode: 0o700 });

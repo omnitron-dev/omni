@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Readable } from 'node:stream';
+import { randomUUID } from 'node:crypto';
+import { forwardHash, forwardPlan } from '../../src/daemon/system-pair-forward.js';
 import { runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
 import * as journal from '../../src/daemon/runtime-update.js';
 import * as runtime from '../../src/daemon/runtime-update-host.js';
@@ -60,9 +62,10 @@ function fixture(project: boolean | 'retained' = false) {
     save: (entry: Parameters<typeof recordPairEffect>[0]) => { saved.set(entry.review, structuredClone(entry)); },
   };
   const effects: string[] = [];
+  const idleTarget = vi.fn<ReturnType<typeof native.pairDriver>['idleTarget']>();
   vi.spyOn(native, 'inspectTransition').mockReturnValue({ token } as ReturnType<typeof native.inspectTransition>);
   vi.spyOn(native, 'pairDriver').mockImplementation((_site, _resident, _token, journal) => ({
-    stopped: () => true, attest: vi.fn(),
+    stopped: () => true, attest: vi.fn(), idleTarget,
     stop(current, revalidate) {
       const intent = { action: 'stop', role: 'backend', direction: current.owner === source.owner ? 'previous' : 'target' } as const;
       journal(intent, false);
@@ -113,7 +116,7 @@ function fixture(project: boolean | 'retained' = false) {
     expect(session.result()).toMatchObject({ phase: 'prepared', review: digest, applications: 2 });
     expect(effects).toEqual([]);
   };
-  return { bind, open, task, phase, real, prepare, effects, store, digest, resident, plan };
+  return { bind, open, task, phase, real, prepare, effects, store, digest, resident, plan, idleTarget };
 }
 
 function completedFixture() {
@@ -149,6 +152,95 @@ function completedFixture() {
   f.phase('recovery-required', before);
   return { ...f, journal, before, after, result, attest };
 }
+
+describe('Independent review of a subsequent forward boot', () => {
+  const setup = () => {
+    const f = completedFixture();
+    const generation = { ownerPid: 831, ownerLifetime: 'life-831', guardianPid: 832, guardianLifetime: 'life-832',
+      fenceSha256: 'a'.repeat(64) };
+    f.idleTarget.mockReturnValue(generation);
+    vi.spyOn(native, 'assertTargetGeneration').mockImplementation(() => {});
+    const original = { protocol: 1 as const, digest: f.digest, plan: f.real, phase: 'recovery-required' as const, ...f.before };
+    const ownerId = randomUUID();
+    const plan = forwardPlan(original, { ...generation, ownerId, predecessor: f.digest,
+      operatorSha256: forwardHash(f.journal), receiptSha256: forwardHash(original),
+      unclaimedEpoch: f.real.before.processInventory!.epoch + 3, lifecycleSha256: token, registrySha256: token,
+      priorOwner: { ownerId: randomUUID(), ownerPid: 821, ownerLifetime: 'life-821' } });
+    const digest = runtimeUpdatePlanDigest(plan);
+    const records = new Map<string, string>();
+    const marker = vi.fn((id: string, stage: string, value: string, write: boolean) => {
+      const key = id + '/' + stage;
+      if (write && records.has(key) && stage === 'authorized') throw Error('Already issued');
+      if (write && !records.has(key)) records.set(key, value);
+      if (records.get(key) !== value) throw Error('Missing administrator record');
+    });
+    let currentRecord: unknown = original;
+    vi.mocked(platform.readPairReceipt).mockImplementation((_request, _uid, archive) =>
+      archive === f.digest ? original : currentRecord);
+    const session = (operation: 'review-forward' | 'resume-forward' | 'verify-forward', expected = digest) => {
+      const task = { ...f.task(operation), ...(operation === 'review-forward' ? {} : { recoveryReview: expected }) };
+      const opened = transitionSession(f.plan, site, task, f.store, undefined, marker);
+      opened.handle({ method: 'bind', resident: f.resident });
+      if (operation !== 'verify-forward') opened.handle({ method: 'idle' });
+      return opened;
+    };
+    const prepare = () => {
+      const review = session('review-forward');
+      expect(review.handle({ method: 'forward', plan })).toBe(digest);
+      review.handle({ method: 'result', phase: 'forward-prepared', digest, plan });
+      expect(review.result()?.review).toBe(digest);
+    };
+    const serving = { ...f.attest.current, ownerId, ownerPid: 831, ownerLifetime: 'life-831', guardianPid: 832,
+      retiredPids: [832, ...f.attest.current.retiredPids.filter(pid => pid !== f.attest.current.guardianPid)],
+      processInventory: { epoch: plan.systemPair!.forwardBoot!.unclaimedEpoch + 1, digest: token } };
+    const starting = new Date(7000).toISOString();
+    const accepted = new Date(8000).toISOString();
+    const publish = (done: boolean) => {
+      currentRecord = { protocol: 1, digest, plan, phase: done ? 'accepted' : 'starting', updatedAt: done ? accepted : starting,
+        phaseEnteredAt: { starting, ...(done && { accepted }) }, ...(done && { acceptance: { ...f.after.acceptance, ownerId } }) };
+    };
+    return { ...f, session, prepare, records, publish, generation, serving, next: plan, nextDigest: digest };
+  };
+
+  it('authorizes one successor, keeps the original and verifies the live generation without another start', async () => {
+    const f = setup();
+    f.prepare();
+    const request = { method: 'forward', plan: f.next } as const;
+    const resume = f.session('resume-forward');
+    expect(resume.handle(request)).toBe(f.nextDigest);
+    expect(() => f.session('resume-forward').handle(request)).toThrow('Already issued');
+    f.publish(false);
+    for (const session of [resume, f.session('verify-forward')]) {
+      if (session !== resume) session.handle(request);
+      const finish = { method: 'result', phase: 'accepted', digest: f.nextDigest, plan: f.next } as const;
+      const attest = { method: 'attest', current: f.serving } as const;
+      await session.handle(attest);
+      expect(() => session.handle(finish)).toThrow('stable membership');
+      await session.handle(attest);
+      f.publish(true);
+      session.handle(finish);
+      expect(session.result()).toMatchObject({ review: f.nextDigest, phase: 'accepted' });
+    }
+    expect(f.store.load(f.digest)).toEqual(f.journal);
+    expect(f.effects).toEqual([]);
+    expect(f.records.size).toBe(3);
+  });
+
+  it('rejects forged or missing authorization, changed intent and changed empty pair', () => {
+    const f = setup();
+    const request = { method: 'forward', plan: f.next } as const;
+    expect(() => f.session('resume-forward').handle(request)).toThrow('administrator record');
+    f.prepare();
+    expect(() => f.session('resume-forward', token).handle(request)).toThrow('reviewed successor');
+    const start = f.session('resume-forward');
+    expect(() => start.handle({ method: 'startOwner', direction: 'target' })).toThrow('native effect');
+    expect(() => start.handle({ ...request, plan: { ...f.next, stacks: [] } })).toThrow('reviewed successor');
+    f.idleTarget.mockReturnValue({ ...f.generation, guardianLifetime: 'different' });
+    expect(() => start.handle(request)).toThrow('empty service pair');
+    expect(f.records.size).toBe(1);
+    expect(f.effects).toEqual([]);
+  });
+});
 
 describe('Observation of a completed retained transition', () => {
   it.each(['confirmed', 'changed plan', 'changed selection'])('checks the original resident through the worker (%s)', async variant => {

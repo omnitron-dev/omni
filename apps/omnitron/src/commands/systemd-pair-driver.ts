@@ -1,8 +1,9 @@
 import { pairCompilers } from '../shared/system-pair-compilers.js';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
+import { compareProcessLifetimes, readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { observeServiceFence, guardianControlGroup, guardianGroupIdentity, checkGuardianStopFence, checkPairBackendFence,
   verifyStoppedServiceGroup } from '../daemon/system-guardian-cgroup.js';
 import type { RuntimeUpdateIdentity } from '../shared/dto/runtime-update.js';
@@ -68,6 +69,37 @@ type Effect = { action: NativeAction; role: Role; direction: Direction };
 export type PairJournal = (intent: Effect, completed: boolean) => void;
 export type CheckEmpty = typeof verifyStoppedServiceGroup;
 
+export interface IdleTarget {
+  ownerPid: number;
+  ownerLifetime: string;
+  guardianPid: number;
+  guardianLifetime: string;
+  fenceSha256: string;
+}
+
+function liveBirth(pid: number): string {
+  if (!Number.isSafeInteger(pid) || pid < 2) throw Error('Invalid native service PID');
+  const value = readProcessLifetime(pid);
+  if (value.state !== 'alive' || value.identity[36] !== ':' || compareProcessLifetimes(value.identity, value.identity) !== 'same')
+    throw Error('Unconfirmed Linux service lifetime');
+  return value.identity;
+}
+
+/** A new controller may appear, but neither of its two reviewed native services may change. */
+export function assertTargetGeneration(idle: Omit<IdleTarget, 'fenceSha256'>, current: RuntimeUpdateIdentity) {
+  if (current.scope !== 'system' || current.ownerPid === current.guardianPid ||
+      current.ownerPid !== idle.ownerPid || current.guardianPid !== idle.guardianPid ||
+      current.ownerLifetime !== idle.ownerLifetime || liveBirth(current.ownerPid) !== idle.ownerLifetime ||
+      liveBirth(current.guardianPid) !== idle.guardianLifetime)
+    throw Error('The reviewed system pair generation changed');
+}
+
+function singletonGroup(group: string, pid: number) {
+  const directory = path.join('/sys/fs/cgroup', group);
+  if (fs.statfsSync(directory).type !== 0x63677270) throw Error('The idle system pair requires cgroup v2');
+  return guardianGroupIdentity(directory, [pid]);
+}
+
 const active = (roles: ResidentPairReview['from']) => ({ record: roles.record, pair: { owner: roles.owner, backend: roles.guardian } });
 
 export function inspectTransition(site: NativePairSite, resident: ResidentPairReview, os: PairHost = systemPairHost) {
@@ -88,7 +120,8 @@ export function nativePairDigest(token: string, resident: ResidentPairReview, ho
 }
 
 export function pairDriver(site: NativePairSite, resident: ResidentPairReview, token: string, journal: PairJournal,
-  os: PairHost = systemPairHost, fence: NativeFence = kernelFence, empty: CheckEmpty = verifyStoppedServiceGroup) {
+  os: PairHost = systemPairHost, fence: NativeFence = kernelFence, empty: CheckEmpty = verifyStoppedServiceGroup,
+  singleton = singletonGroup) {
   const source = active(resident.from), target = active(resident.to);
   const request: SystemPairRequest = { ...site, from: source.pair, to: target.pair, record: target.record };
   if (!/^[0-9a-f]{64}$/.test(token)) throw Error('Missing physical system pair binding');
@@ -135,6 +168,37 @@ export function pairDriver(site: NativePairSite, resident: ResidentPairReview, t
   };
   return {
     attest,
+    /** Observe a later, empty pair on the same boot without replaying a native effect. */
+    idleTarget(previous: { pid: number; lifetime: string }): IdleTarget {
+      const sample = () => {
+        const seen = inspect('target');
+        requireExact(seen, 'target');
+        const ownerPid = seen.jobs[0]!.pid, guardianPid = seen.jobs[1]!.pid;
+        if (!ownerPid || !guardianPid || !Number.isSafeInteger(previous.pid) || previous.pid < 2 ||
+            new Set([ownerPid, guardianPid, previous.pid]).size !== 3 || readProcessLifetime(previous.pid).state !== 'dead')
+          throw Error('Unconfirmed retirement of the original replacement owner');
+        const ownerLifetime = liveBirth(ownerPid), guardianLifetime = liveBirth(guardianPid);
+        for (const current of [ownerLifetime, guardianLifetime]) {
+          if (typeof previous.lifetime !== 'string' || previous.lifetime.slice(0, 37) !== current.slice(0, 37) ||
+              compareProcessLifetimes(previous.lifetime, current) !== 'different' ||
+              BigInt(previous.lifetime.slice(37)) >= BigInt(current.slice(37)))
+            throw Error('Expected a later system pair on the reviewed boot');
+        }
+        const groups = seen.jobs.map(({ role }) => {
+          const pid = role === 'owner' ? ownerPid : guardianPid;
+          const group = guardianControlGroup(names[role], pid, os.facts(role));
+          return [role, group, singleton(group, pid)];
+        });
+        if (liveBirth(ownerPid) !== ownerLifetime || liveBirth(guardianPid) !== guardianLifetime)
+          throw Error('Native service lifetime changed during idle observation');
+        const generation = { ownerPid, ownerLifetime, guardianPid, guardianLifetime };
+        const fenceSha256 = createHash('sha256').update(JSON.stringify([1, token, generation, groups])).digest('hex');
+        return { ...generation, fenceSha256 };
+      };
+      const first = sample();
+      if (!isDeepStrictEqual(first, sample())) throw Error('The idle system pair changed during observation');
+      return first;
+    },
     stopped() {
       const facts = (['owner', 'backend'] as const).map(role => os.facts(role));
       if (facts.some(f => f['ActiveState'] !== 'inactive')) return false;

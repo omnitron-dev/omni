@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { forwardHost } from './transition-owned.js';
 
 type Runtimes = { a: string; b: string; c: string; operator: string };
 const dist = (root: string) => path.join(root, 'packages/0/dist');
@@ -139,8 +140,7 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
   await assert.rejects(fs.lstat(home), { code: 'ENOENT' });
   const ports = await reserveDaemonPorts(1);
   try {
-    // The service must read Docker's inventory even for externally owned,
-    // empty infrastructure. This fixture creates no containers or networks.
+    // The service must read Docker's inventory on either disposable guest.
     await root('/usr/sbin/useradd', '--system', '--user-group', '--create-home', '--home-dir', home,
       '--no-log-init', '--shell', '/usr/sbin/nologin', '--groups', 'docker', account);
     uid = (await root('/usr/bin/id', '-u', account)).trim();
@@ -287,7 +287,66 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
       if (!/^[a-f0-9]{64}$/.test(review)) throw Error('Invalid native transition review');
       return root('/usr/bin/head', '-c', '1048577', '/var/lib/omnitron-system-pair/' + review + '.json');
     };
-    return { account, instance, state: instance, run, close, switchBackend, registration, receipt, nativeReceipt };
+    async function losePair(review: string, previous: { owner: number; guardian: number }) {
+      assert(forwardHost() && started && uid && /^[a-f0-9]{64}$/.test(review));
+      for (const [unit, expected] of [[units.owner, previous.owner], [units.backend, previous.guardian]] as const) {
+        assert.equal(await property(unit, 'User'), account);
+        assert.equal(await property(unit, 'MainPID'), String(expected));
+        assert.equal(await fs.readFile(unitDirectory + '/' + unit, 'utf8'), installed.get(unit)?.[1]);
+      }
+      // Reproduce a separate service restart while the original refusal is
+      // still present. Never edit a journal, policy, PID file or selector.
+      for (const unit of [units.backend, units.owner]) {
+        await manager('stop', unit);
+        assert.equal(await property(unit, 'MainPID'), '0');
+      }
+      await manager('start', units.owner);
+      await socket(execution + '/owner.sock');
+      await manager('start', units.backend);
+      const owner = Number(await property(units.owner, 'MainPID'));
+      const guardian = Number(await property(units.backend, 'MainPID'));
+      assert([owner, guardian].every(pid => Number.isSafeInteger(pid) && pid > 1));
+      assert.equal(new Set([previous.owner, previous.guardian, owner, guardian]).size, 4);
+      await socket(execution + '/supervisor.sock');
+      const attempts = new Set<string>();
+      // The retained guardian retries on its own. Wait for an observed idle
+      // interval, including the full startup backoff, before each review.
+      // No lifecycle request or application start is retried by the harness.
+      const waitIdle = () => observe('cold startup holds on the original digest', async () => {
+        const state = JSON.parse(await user('/usr/bin/cat', execution + '/supervisor-state.json'));
+        if (state.state !== 'blocked' || state.pid !== guardian || state.ownerPid !== owner || state.backendPid !== null) return null;
+        const elapsed = Date.now() - Date.parse(state.at);
+        if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > 1500 || attempts.has(state.at)) return null;
+        const tail = await user('/usr/bin/tail', '-c', '65536', execution + '/backend-startup.log');
+        if (!tail.includes('Cold startup is held by local update ' + review)) return null;
+        await user('/usr/bin/test', '!', '-S', instance + '/daemon.sock');
+        attempts.add(state.at);
+        return attempts.size >= 5 ? true : null;
+      });
+      await waitIdle();
+      return { blocked: { owner, guardian }, waitIdle };
+    }
+    const forwardMarker = async (review: string, stage: 'prepared' | 'authorized' | 'accepted', present: boolean) => {
+      assert(forwardHost() && digest.test(review));
+      const file = '/var/lib/omnitron-system-pair/' + review + '.forward-' + stage + '.json';
+      if (!present) {
+        await root('/usr/bin/test', '!', '-e', file);
+        return null;
+      }
+      assert.equal((await root('/usr/bin/stat', '-c', '%u:%a:%h', file)).trim(), '0:600:1');
+      const raw = await root('/usr/bin/head', '-c', '1025', file);
+      assert(Buffer.byteLength(raw) <= 1024);
+      const record = JSON.parse(raw);
+      assert.match(record.body, digest);
+      assert.equal(raw, JSON.stringify({ protocol: 1, digest: review, stage, body: record.body }));
+      return record.body as string;
+    };
+    const historicReceipt = (digest: string) => {
+      assert(forwardHost() && /^[a-f0-9]{64}$/.test(digest));
+      return user('/usr/bin/head', '-c', '4194304', runtime + '/local-updates/' + digest + '.json');
+    };
+    return { account, instance, state: instance, run, close, switchBackend, registration, receipt, nativeReceipt,
+      losePair, historicReceipt, forwardMarker };
   } catch (error) {
     try { await close(); } catch (cleanup) { throw new AggregateError([error, cleanup], 'CI setup and cleanup failed'); }
     throw error;

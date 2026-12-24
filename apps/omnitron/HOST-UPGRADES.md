@@ -1253,6 +1253,74 @@ Unknown ownership, a pending native job, an unconfirmed guardian start,
 an unclean owner exit or mismatched receipts can leave recovery pending.
 Keep the evidence intact. Never infer an empty instance from a missing reply.
 
+##### Restore the selected target after an external service restart
+
+Use this procedure only for an independently reviewed Linux system pair.
+The original operation must have completed all seven forward effects and
+stopped at the two documented infrastructure refusals. Both services must
+now belong to a later generation on the same boot. The new execution owner
+must be empty and unclaimed, and the guardian must be blocked without a
+backend. A live replacement still belongs to the original reconciliation
+procedure. A partial publication, another boot, an unverified process or a
+rollback requires separate investigation.
+
+Qualify the exact administrator build on main using the isolated system
+transition workflow with `forward=true` and delivery disabled. Require both
+jobs in the same attempt. Use `xec host-operator` with `--require-forward`
+and retain the additional `.forward.json` next to the unchanged delivery
+directory. The second job must reproduce the refusal, replace both native
+processes, reject a stale review and recover with the same selected runtime,
+projects, releases and live container identities. It writes and reads back
+test data on an isolated runner. Its proof confers no host authority.
+
+Keep the original readiness file, operator journal, retained handoff,
+selection revision and transition digest. From the qualified operator use
+the same `site` arguments as for the original transition.
+
+```sh
+"$admin_omnitron" --json service system-transition review-forward "${site[@]}" \
+  --review "$transition_digest"
+```
+
+Review the new digest, applications, stacks, excluded members and retained
+infrastructure before authorizing a boot. The review checks both systemd
+cgroups and process lifetimes, the first target's claims, the controller
+epoch, idle operation journal, immutable project paths, installed payloads
+and their original archives. Existing containers must still pass their
+original physical preservation review. The administrator stores a separate
+review. No service action or new boot is issued at this point.
+
+```sh
+"$admin_omnitron" --json service system-transition resume-forward "${site[@]}" \
+  --review "$transition_digest" --recovery-review "$boot_digest"
+```
+
+The operator rechecks the evidence and records a single authorization.
+The instance archives the predecessor in its original refused state. Under
+the update, policy, selection and catalogue locks, it atomically publishes
+the successor in `starting`. The resident guardian performs its next ordinary
+cold start. The operator has no service stop, install, rollback or restart
+action in this protocol. The retained controller enforces its existing
+one-claim-per-stack rules. The administrator checks the new process pair
+before publication and during acceptance. Older controllers do not themselves
+enforce the new generation fields. Keep other service maintenance paused
+throughout the operation.
+
+If the response is lost, inspect both journals. Never repeat the authorization.
+If the administrator recorded authorization while the predecessor is still
+current, leave the hold intact for investigation. With the exact successor
+already current, use the following observation to finish or confirm acceptance.
+
+```sh
+"$admin_omnitron" --json service system-transition verify-forward "${site[@]}" \
+  --review "$transition_digest" --recovery-review "$boot_digest"
+```
+
+Require the same new owner, guardian and first controller, every reviewed
+stack with healthy new generations, the exact infrastructure, unchanged
+archives and a matching administrator acceptance. A failed observation
+does not authorize another boot. Retain the original Fleet history separately.
+
 #### Cold maintenance of a registered dedicated system pair
 
 Use a root-owned CLI installation and Node executable for the administrative

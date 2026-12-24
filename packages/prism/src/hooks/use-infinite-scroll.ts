@@ -9,6 +9,7 @@
  */
 
 import { useState, useCallback, useRef, useEffect } from 'react';
+import { defaultRetryDelay, runWithRetry } from './async-operation.js';
 
 /**
  * Page info returned from fetch function.
@@ -119,8 +120,6 @@ export type InfiniteFetchFn<TData> = (params: {
   cursor?: string | number;
   pageSize: number;
 }) => Promise<InfinitePage<TData>>;
-
-const defaultRetryDelay = (attempt: number) => Math.min(1000 * 2 ** attempt, 30000);
 
 /**
  * Hook for infinite scrolling with paginated data.
@@ -280,104 +279,87 @@ export function useInfiniteScroll<TData = unknown, TError = Error>(
 
   // Refs for tracking
   const fetchIdRef = useRef(0);
+  const pending = useRef<Promise<void> | null>(null);
+  const hasNext = useRef(true);
   const cursorRef = useRef<string | number | undefined>(initialCursor);
   const observerRef = useRef<IntersectionObserver | null>(null);
-  const sentinelElementRef = useRef<HTMLElement | null>(null);
   const isMountedRef = useRef(true);
 
   // Cleanup on unmount
   useEffect(() => {
     isMountedRef.current = true;
+    const generation = fetchIdRef;
     return () => {
       isMountedRef.current = false;
+      generation.current++;
+      pending.current = null;
       if (observerRef.current) {
         observerRef.current.disconnect();
       }
     };
   }, []);
 
-  // Fetch a page with retry logic
+  // The observer and the first effect can fire before React publishes loading
+  // state. Reserve the request synchronously so both await the same page.
   const fetchPage = useCallback(
-    async (cursor: string | number | undefined, isRefresh = false) => {
-      const currentId = ++fetchIdRef.current;
+    (cursor: string | number | undefined, isRefresh = false) => {
+      if (!isMountedRef.current) return Promise.resolve();
+      if (!isRefresh) {
+        if (pending.current) return pending.current;
+        if (!hasNext.current) return Promise.resolve();
+      }
+      const id = ++fetchIdRef.current;
+      const current = () => isMountedRef.current && fetchIdRef.current === id;
+      setState(prev => ({
+        ...prev,
+        isLoading: prev.pages.length === 0,
+        isFetchingMore: prev.pages.length > 0,
+        error: undefined,
+      }));
 
-      const executeWithRetry = async (attempt: number): Promise<void> => {
-        if (!isMountedRef.current) return;
-
-        setState((prev) => ({
-          ...prev,
-          isLoading: isRefresh && prev.pages.length === 0,
-          isFetchingMore: !isRefresh || prev.pages.length > 0,
-          error: undefined,
-        }));
-
+      const work = Promise.resolve().then(async () => {
+        if (!current()) return;
         try {
-          const page = await fetchFnRef.current({ cursor, pageSize });
-
-          // Check if this fetch was superseded
-          if (fetchIdRef.current !== currentId || !isMountedRef.current) return;
-
-          setState((prev) => {
-            const newPages = isRefresh ? [page] : [...prev.pages, page];
-            const newItems = newPages.flatMap((p) => p.items);
+          const page = await runWithRetry(() => fetchFnRef.current({ cursor, pageSize }), current, retry, retryDelay);
+          if (!current()) return;
+          cursorRef.current = page.pageInfo.endCursor;
+          hasNext.current = page.pageInfo.hasNextPage;
+          setState(prev => {
+            const pages = isRefresh ? [page] : [...prev.pages, page];
+            const items = pages.flatMap(p => p.items);
             return {
-              items: newItems,
-              pages: newPages,
-              error: undefined,
-              isLoading: false,
-              isFetchingMore: false,
-              hasNextPage: page.pageInfo.hasNextPage,
-              isEmpty: newItems.length === 0,
-              totalCount: page.pageInfo.totalCount,
+              items, pages, error: undefined, isLoading: false, isFetchingMore: false,
+              hasNextPage: page.pageInfo.hasNextPage, isEmpty: items.length === 0, totalCount: page.pageInfo.totalCount,
             };
           });
-
-          cursorRef.current = page.pageInfo.endCursor;
+          pending.current = null;
           await onSuccessRef.current?.(page);
         } catch (err) {
-          if (fetchIdRef.current !== currentId || !isMountedRef.current) return;
-
+          if (!current()) return;
+          pending.current = null;
           const error = err as TError;
-          const maxRetries = typeof retry === 'boolean' ? (retry ? 3 : 0) : retry;
-
-          if (attempt < maxRetries) {
-            const delay = typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay;
-            await new Promise((resolve) => setTimeout(resolve, delay));
-            await executeWithRetry(attempt + 1);
-            return;
-          }
-
-          setState((prev) => ({
-            ...prev,
-            error,
-            isLoading: false,
-            isFetchingMore: false,
-          }));
-
+          setState(prev => ({ ...prev, error, isLoading: false, isFetchingMore: false }));
           await onErrorRef.current?.(error);
         }
-      };
-
-      return executeWithRetry(0);
+      });
+      pending.current = work;
+      return work;
     },
     [pageSize, retry, retryDelay]
   );
 
-  // Fetch next page
-  const fetchNextPage = useCallback(async () => {
-    if (state.isFetchingMore || state.isLoading || !state.hasNextPage) return;
-    await fetchPage(cursorRef.current);
-  }, [fetchPage, state.isFetchingMore, state.isLoading, state.hasNextPage]);
+  const fetchNextPage = useCallback(() => fetchPage(cursorRef.current), [fetchPage]);
 
   // Refresh (fetch first page)
   const refresh = useCallback(async () => {
-    cursorRef.current = initialCursor;
     await fetchPage(initialCursor, true);
   }, [fetchPage, initialCursor]);
 
   // Reset to initial state
   const reset = useCallback(() => {
     fetchIdRef.current++;
+    pending.current = null;
+    hasNext.current = true;
     cursorRef.current = initialCursor;
     setState({
       items: [],
@@ -446,25 +428,23 @@ export function useInfiniteScroll<TData = unknown, TError = Error>(
         observerRef.current.disconnect();
       }
 
-      sentinelElementRef.current = element;
-
-      if (!element) return;
+      if (!element || !state.hasNextPage || state.isLoading || state.isFetchingMore || state.error !== undefined) return;
 
       // Create new observer
       observerRef.current = new IntersectionObserver((entries) => {
         if (entries[0]?.isIntersecting) {
-          fetchNextPage();
+          void fetchNextPage().catch(() => undefined);
         }
       }, observerOptionsRef.current);
 
       observerRef.current.observe(element);
     },
-    [fetchNextPage]
+    [fetchNextPage, state.hasNextPage, state.isLoading, state.isFetchingMore, state.error]
   );
 
   // Initial fetch on mount
   useEffect(() => {
-    fetchPage(initialCursor, true);
+    if (!pending.current) void fetchPage(initialCursor, true).catch(() => undefined);
     // Only run on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

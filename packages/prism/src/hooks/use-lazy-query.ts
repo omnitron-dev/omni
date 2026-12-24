@@ -9,6 +9,7 @@
  */
 
 import { useState, useCallback, useRef } from 'react';
+import { defaultRetryDelay, notify, runWithRetry } from './async-operation.js';
 
 /**
  * State for a lazy query.
@@ -80,10 +81,7 @@ export interface UseLazyQueryReturn<TData, TError, TVariables> {
 interface CacheEntry<TData> {
   data: TData;
   timestamp: number;
-  variables: unknown;
 }
-
-const defaultRetryDelay = (attempt: number) => Math.min(1000 * 2 ** attempt, 30000);
 
 /**
  * Hook for manual query execution with caching support.
@@ -170,9 +168,9 @@ export function useLazyQuery<TData = unknown, TError = Error, TVariables = void>
     data: initialData,
     error: undefined,
     isLoading: false,
-    isSuccess: !!initialData,
+    isSuccess: initialData !== undefined,
     isError: false,
-    isCalled: !!initialData,
+    isCalled: initialData !== undefined,
     isFetching: false,
     isRefetching: false,
   });
@@ -182,54 +180,27 @@ export function useLazyQuery<TData = unknown, TError = Error, TVariables = void>
   const lastVariablesRef = useRef<TVariables | null>(null);
   const cacheRef = useRef<Map<string, CacheEntry<TData>>>(new Map());
 
-  // Generate cache key from variables
-  const getCacheKey = useCallback((variables: TVariables): string => JSON.stringify(variables), []);
-
-  // Check if cache entry is valid
-  const isCacheValid = useCallback(
-    (entry: CacheEntry<TData> | undefined): boolean => {
-      if (!entry || cacheTime === 0) return false;
-      const age = Date.now() - entry.timestamp;
-      return age < cacheTime;
-    },
-    [cacheTime]
-  );
-
-  // Check if cache entry is fresh (not stale)
-  const isCacheFresh = useCallback(
-    (entry: CacheEntry<TData> | undefined): boolean => {
-      if (!entry || staleTime === 0) return false;
-      const age = Date.now() - entry.timestamp;
-      return age < staleTime;
-    },
-    [staleTime]
-  );
-
   // Execute query
   const query = useCallback(
     async (variables: TVariables): Promise<TData> => {
+      // A query without a cache can accept non-JSON values such as bigint.
+      const key = cacheTime > 0 ? JSON.stringify(variables) ?? 'undefined' : undefined;
       const currentId = ++queryIdRef.current;
       lastVariablesRef.current = variables;
-
-      // Check cache
-      const cacheKey = getCacheKey(variables);
-      const cached = cacheRef.current.get(cacheKey);
-
-      if (isCacheFresh(cached)) {
-        // Return fresh cached data immediately
-        setState((prev) => ({
-          ...prev,
-          data: cached!.data,
-          isSuccess: true,
-          isCalled: true,
-        }));
-        return cached!.data;
+      const cached = key === undefined ? undefined : cacheRef.current.get(key);
+      const age = cached ? Date.now() - cached.timestamp : Infinity;
+      if (cached && age < cacheTime && age < staleTime) {
+        setState({
+          data: cached.data, error: undefined, isLoading: false, isSuccess: true, isError: false,
+          isCalled: true, isFetching: false, isRefetching: false,
+        });
+        return cached.data;
       }
 
       // If cache is valid but stale, update state with cached data while fetching
-      if (isCacheValid(cached)) {
+      if (cached && age < cacheTime) {
         setState({
-          data: cached!.data,
+          data: cached.data,
           error: undefined,
           isLoading: false,
           isSuccess: true,
@@ -251,76 +222,48 @@ export function useLazyQuery<TData = unknown, TError = Error, TVariables = void>
         });
       }
 
-      const executeWithRetry = async (attempt: number): Promise<TData> => {
-        try {
-          const data = await queryFn(variables);
-
-          // Check if this query was superseded
-          if (queryIdRef.current !== currentId) {
-            return data;
-          }
-
-          // Update cache
-          cacheRef.current.set(cacheKey, {
-            data,
-            timestamp: Date.now(),
-            variables,
-          });
-
+      const current = () => queryIdRef.current === currentId;
+      let data: TData;
+      try {
+        data = await runWithRetry(() => queryFn(variables), current, retry, retryDelay);
+      } catch (failure) {
+        if (current()) {
+          const error = failure as TError;
           setState({
-            data,
-            error: undefined,
-            isLoading: false,
-            isSuccess: true,
-            isError: false,
-            isCalled: true,
-            isFetching: false,
-            isRefetching: false,
+            data: undefined, error, isLoading: false, isSuccess: false, isError: true,
+            isCalled: true, isFetching: false, isRefetching: false,
           });
-
-          // Call success callbacks
-          await onSuccess?.(data, variables);
-          await onSettled?.(data, undefined, variables);
-
-          return data;
-        } catch (err) {
-          // Check if this query was superseded
-          if (queryIdRef.current !== currentId) {
-            throw err;
-          }
-
-          const error = err as TError;
-          const maxRetries = typeof retry === 'boolean' ? (retry ? 3 : 0) : retry;
-
-          // Retry if configured
-          if (attempt < maxRetries) {
-            const delay = typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay;
-            await new Promise((resolve) => setTimeout(resolve, delay));
-            return executeWithRetry(attempt + 1);
-          }
-
-          setState({
-            data: undefined,
-            error,
-            isLoading: false,
-            isSuccess: false,
-            isError: true,
-            isCalled: true,
-            isFetching: false,
-            isRefetching: false,
-          });
-
-          // Call error callbacks
-          await onError?.(error, variables);
-          await onSettled?.(undefined, error, variables);
-
-          throw error;
+          await notify([
+            () => onError?.(error, variables),
+            () => onSettled?.(undefined, error, variables),
+          ]).catch(() => undefined);
         }
-      };
+        throw failure;
+      }
 
-      return executeWithRetry(0);
+      if (current()) {
+        if (key !== undefined) {
+          const now = Date.now();
+          // Insertion order follows completion time, so only scan expired entries.
+          for (const [oldKey, entry] of cacheRef.current) {
+            if (now - entry.timestamp < cacheTime) break;
+            cacheRef.current.delete(oldKey);
+          }
+          cacheRef.current.delete(key);
+          cacheRef.current.set(key, { data, timestamp: now });
+        }
+        setState({
+          data, error: undefined, isLoading: false, isSuccess: true, isError: false,
+          isCalled: true, isFetching: false, isRefetching: false,
+        });
+        await notify([
+          () => onSuccess?.(data, variables),
+          () => onSettled?.(data, undefined, variables),
+        ]);
+      }
+      return data;
     },
-    [queryFn, getCacheKey, isCacheFresh, isCacheValid, onSuccess, onError, onSettled, retry, retryDelay]
+    [queryFn, cacheTime, staleTime, onSuccess, onError, onSettled, retry, retryDelay]
   );
 
   // Refetch with last variables
@@ -340,9 +283,9 @@ export function useLazyQuery<TData = unknown, TError = Error, TVariables = void>
       data: initialData,
       error: undefined,
       isLoading: false,
-      isSuccess: !!initialData,
+      isSuccess: initialData !== undefined,
       isError: false,
-      isCalled: !!initialData,
+      isCalled: initialData !== undefined,
       isFetching: false,
       isRefetching: false,
     });

@@ -55,12 +55,12 @@ afterEach(() => {
 });
 
 /** A host that writes its callbacks inline, as every real caller does. */
-function Host({ onPage }: { onPage?: () => void }) {
+function Host({ onPage, onFetch }: { onPage?: () => void; onFetch?: () => void }) {
   const { sentinelRef, items, isLoading } = useInfiniteScroll(
-    async ({ cursor }) => ({
-      items: [`item-${cursor ?? 0}`],
-      pageInfo: { hasNextPage: false },
-    }),
+    async ({ cursor }) => {
+      onFetch?.();
+      return { items: [`item-${cursor ?? 0}`], pageInfo: { hasNextPage: false } };
+    },
     {
       onSuccess: () => onPage?.(),
       onError: () => {},
@@ -114,7 +114,8 @@ describe('useInfiniteScroll', () => {
 
   it('loads the first page and settles', async () => {
     const onPage = vi.fn();
-    render(<Host onPage={onPage} />);
+    const onFetch = vi.fn();
+    render(<Host onPage={onPage} onFetch={onFetch} />);
 
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -123,6 +124,8 @@ describe('useInfiniteScroll', () => {
     expect(screen.getByTestId('count')).toHaveTextContent('1');
     expect(screen.getByTestId('loading')).toHaveTextContent('idle');
 
+    expect(onFetch).toHaveBeenCalledTimes(1);
+    expect(onPage).toHaveBeenCalledTimes(1);
     const settled = observersCreated;
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));

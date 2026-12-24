@@ -10,6 +10,7 @@
  */
 
 import { useState, useCallback, useRef } from 'react';
+import { defaultRetryDelay, notify, runWithRetry } from './async-operation.js';
 
 /**
  * State for a mutation.
@@ -43,7 +44,7 @@ export interface UseMutationOptions<TData, TError, TVariables> {
   onError?: (error: TError, variables: TVariables) => void | Promise<void>;
   /** Called after mutation settles (success or error) */
   onSettled?: (data: TData | undefined, error: TError | undefined, variables: TVariables) => void | Promise<void>;
-  /** Retry count on failure */
+  /** Additional attempts for a failed mutationFn only. Defaults to zero. */
   retry?: number | boolean;
   /** Delay between retries in ms */
   retryDelay?: number | ((attempt: number) => number);
@@ -70,13 +71,12 @@ export interface UseMutationReturn<TData, TError, TVariables> {
       onSettled?: (data: TData | undefined, error: TError | undefined) => void;
     }
   ) => void;
-  /** Execute the mutation and return a promise */
+  /** Each call settles independently. A rejected success callback rejects this
+   * promise but leaves the successful write in state. */
   mutateAsync: (variables: TVariables) => Promise<TData>;
   /** Reset mutation state */
   reset: () => void;
 }
-
-const defaultRetryDelay = (attempt: number) => Math.min(1000 * 2 ** attempt, 30000);
 
 /**
  * Hook for handling async mutations with loading/error states.
@@ -177,105 +177,53 @@ export function useMutation<TData = unknown, TError = Error, TVariables = void>(
   // Track mutation ID to handle race conditions
   const mutationIdRef = useRef(0);
 
-  // Execute mutation with optional per-call callbacks
-  const mutate = useCallback(
-    (
-      variables: TVariables,
-      callOptions?: {
-        onSuccess?: (data: TData) => void;
-        onError?: (error: TError) => void;
-        onSettled?: (data: TData | undefined, error: TError | undefined) => void;
-      }
-    ) => {
-      const currentId = ++mutationIdRef.current;
+  const execute = useCallback(
+    async (variables: TVariables, callbacks?: Parameters<UseMutationReturn<TData, TError, TVariables>['mutate']>[1]): Promise<TData> => {
+      const id = ++mutationIdRef.current;
+      const current = () => mutationIdRef.current === id;
+      setState({
+        data: undefined, error: undefined, isLoading: true, isSuccess: false, isError: false, isIdle: false, status: 'loading',
+      });
 
-      const executeWithRetry = async (attempt: number): Promise<void> => {
-        // Check if this mutation was superseded
-        if (mutationIdRef.current !== currentId) return;
-
+      let data: TData;
+      try {
+        await onMutate?.(variables);
+        data = await runWithRetry(() => mutationFn(variables), current, retry, retryDelay);
+      } catch (failure) {
+        if (!current()) throw failure;
+        const error = failure as TError;
         setState({
-          data: undefined,
-          error: undefined,
-          isLoading: true,
-          isSuccess: false,
-          isError: false,
-          isIdle: false,
-          status: 'loading',
+          data: undefined, error, isLoading: false, isSuccess: false, isError: true, isIdle: false, status: 'error',
         });
+        // Retain the original failure even if an error observer also throws.
+        await notify([
+          () => onError?.(error, variables),
+          () => callbacks?.onError?.(error),
+          () => onSettled?.(undefined, error, variables),
+          () => callbacks?.onSettled?.(undefined, error),
+        ]).catch(() => undefined);
+        throw failure;
+      }
 
-        try {
-          // Call onMutate
-          await onMutate?.(variables);
-
-          // Execute mutation
-          const data = await mutationFn(variables);
-
-          // Check if this mutation was superseded
-          if (mutationIdRef.current !== currentId) return;
-
-          setState({
-            data,
-            error: undefined,
-            isLoading: false,
-            isSuccess: true,
-            isError: false,
-            isIdle: false,
-            status: 'success',
-          });
-
-          // Call success callbacks
-          await onSuccess?.(data, variables);
-          await callOptions?.onSuccess?.(data);
-          await onSettled?.(data, undefined, variables);
-          await callOptions?.onSettled?.(data, undefined);
-        } catch (err) {
-          // Check if this mutation was superseded
-          if (mutationIdRef.current !== currentId) return;
-
-          const error = err as TError;
-          const maxRetries = typeof retry === 'boolean' ? (retry ? 3 : 0) : retry;
-
-          // Retry if configured
-          if (attempt < maxRetries) {
-            const delay = typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay;
-            await new Promise((resolve) => setTimeout(resolve, delay));
-            await executeWithRetry(attempt + 1);
-            return;
-          }
-
-          setState({
-            data: undefined,
-            error,
-            isLoading: false,
-            isSuccess: false,
-            isError: true,
-            isIdle: false,
-            status: 'error',
-          });
-
-          // Call error callbacks
-          await onError?.(error, variables);
-          await callOptions?.onError?.(error);
-          await onSettled?.(undefined, error, variables);
-          await callOptions?.onSettled?.(undefined, error);
-        }
-      };
-
-      executeWithRetry(0);
+      if (current()) {
+        setState({
+          data, error: undefined, isLoading: false, isSuccess: true, isError: false, isIdle: false, status: 'success',
+        });
+        await notify([
+          () => onSuccess?.(data, variables),
+          () => callbacks?.onSuccess?.(data),
+          () => onSettled?.(data, undefined, variables),
+          () => callbacks?.onSettled?.(data, undefined),
+        ]);
+      }
+      return data;
     },
     [mutationFn, onMutate, onSuccess, onError, onSettled, retry, retryDelay]
   );
 
-  // Execute mutation and return promise
-  const mutateAsync = useCallback(
-    (variables: TVariables): Promise<TData> =>
-      new Promise((resolve, reject) => {
-        mutate(variables, {
-          onSuccess: resolve,
-          onError: reject,
-        });
-      }),
-    [mutate]
+  const mutate = useCallback<UseMutationReturn<TData, TError, TVariables>['mutate']>(
+    (variables, callbacks) => { void execute(variables, callbacks).catch(() => undefined); },
+    [execute]
   );
 
   // Reset mutation state
@@ -295,7 +243,7 @@ export function useMutation<TData = unknown, TError = Error, TVariables = void>(
   return {
     ...state,
     mutate,
-    mutateAsync,
+    mutateAsync: execute,
     reset,
   };
 }

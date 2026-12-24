@@ -107,7 +107,7 @@ test('release prepare refuses an incompatible runtime dependency before Git, bui
   await fs.mkdir(app, { recursive: true });
   const manifest = JSON.stringify({ name: '@omnitron-dev/omnitron', version: '0.4.10', dependencies: { '@xec-sh/core': '^0.12.0' } });
   await fs.writeFile(path.join(app, 'package.json'), manifest);
-  await assert.rejects(releaseProgram({ root }).parseAsync(['release', '0.4.11', '--prepare'], { from: 'user' }), /requires @xec-sh\/core \^0\.13\.2/);
+  await assert.rejects(releaseProgram({ root }).parseAsync(['release', '0.4.11', '--prepare'], { from: 'user' }), /requires @xec-sh\/core \^0\.13\.4/);
   assert.deepEqual(await fs.readdir(root), ['apps']);
   assert.equal(await fs.readFile(path.join(app, 'package.json'), 'utf8'), manifest);
 });

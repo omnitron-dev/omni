@@ -1095,15 +1095,34 @@ install that operator. Qualify the installed command in an isolated systemd
 environment for the actual three artifacts before scheduling an interruption.
 The command is for cold maintenance. It interrupts all included applications.
 
-The owner and the selected backend can each keep one compiler service.
-Loading a release definition during a new review can start the backend
-compiler. The review binds it before publishing the plan. The service
+The owner and the selected backend can each keep up to 16 compiler services.
+A new release review may start the first set of backend compilers. Each role
+must use a single verified version and image. The reviewer binds the entire
+ordered PID set before publishing the plan. The service
 account checks each compiler against its parent's sealed package graph.
 The administrator verifies the direct parent, process lifetimes, executable,
 arguments, account, mount namespace and service cgroup. A compiler parented
 by the guardian or any other unclaimed process blocks the transition.
-The operator verifies that both original compiler processes have exited
-before starting a replacement.
+The operator verifies that all original compiler processes and application
+children have exited before starting a replacement.
+
+For a classic application with one instance and no managed children, review
+the optional direct native child in the administrator's prepared receipt
+`/var/lib/omnitron-system-pair/<review>.json`. Confirm `applicationChildren`
+against independent evidence of the parent, generation, executable and command
+hashes before applying the exact digest. Raw arguments stay on the machine.
+Both processes must share the application's session, process group, mount view,
+credentials and service cgroup. Each application may have one such child, up
+to 16 per operation. Its executable must belong to the selected release under
+`dist/native` or the administrator-owned, versioned `native` directory beside
+an accepted project's `releases` directory. A replacement must launch the same
+bytes and arguments. A release can change only its owner-specific installation
+suffix. Unaccounted processes block the stop.
+
+If the controller loses the prepare reply, an administrator can inspect
+`refusal-<host-review>-<uuid>.json` in that directory for the failed step and
+source location. This optional diagnostic cannot authorize an operation or
+prove that a request was never issued. Check both journals before proceeding.
 
 Use the Xec host readiness workflow to save and independently recheck the
 plan, including the stack evidence for all three releases. Keep the original

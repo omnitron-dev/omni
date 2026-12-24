@@ -133,16 +133,20 @@ export function checkGuardianStopFence(
 
 type BackendCompiler = { pid: number; lifetime: string; attest(): void };
 
-/** Only the independent system pair operator has a reviewed compiler and
- * can verify its executable in the live backend's mount namespace. */
-export function checkPairBackendFence(group: string, guardianPid: number, backendPid: number, compiler: BackendCompiler) {
-  if (!Number.isSafeInteger(compiler.pid) || compiler.pid <= 1 || [guardianPid, backendPid].includes(compiler.pid))
-    throw Error('Invalid backend compiler PID');
-  return inspectFence(group, guardianPid, backendPid, undefined, false, compiler);
+/** Only the independent system pair operator has reviewed compilers and
+ * can verify their executables in the live backend's mount namespace. */
+export function checkPairBackendFence(group: string, guardianPid: number, backendPid: number, compilers: readonly BackendCompiler[]) {
+  const seen = new Set([guardianPid, backendPid]);
+  if (!compilers.length) throw Error('Expected a reviewed backend compiler');
+  for (const { pid } of compilers) {
+    if (!Number.isSafeInteger(pid) || pid <= 1 || seen.has(pid)) throw Error('Invalid backend compiler PID');
+    seen.add(pid);
+  }
+  return inspectFence(group, guardianPid, backendPid, undefined, false, compilers);
 }
 
 function inspectFence(group: string, guardianPid: number, backendPid: number, expected: GuardianStopFence | undefined,
-  retired: boolean, compiler?: BackendCompiler): GuardianStopFence {
+  retired: boolean, compilers: readonly BackendCompiler[] = []): GuardianStopFence {
   requireUnifiedHierarchy();
   const directory = path.join(cgroupRoot, group);
   if (fs.statfsSync(directory).type !== 0x63677270) throw Error('Guardian directory does not belong to a Linux cgroup v2 mount');
@@ -154,7 +158,7 @@ function inspectFence(group: string, guardianPid: number, backendPid: number, ex
       throw Error('Cannot verify the native guardian and backend process lifetimes');
     }
     const pids = backend.state === 'alive' ? [guardianPid, backendPid] : [guardianPid];
-    if (compiler) {
+    for (const compiler of compilers) {
       compiler.attest();
       const process = readProcessLifetime(compiler.pid);
       if (process.state !== 'alive' || process.identity !== compiler.lifetime)

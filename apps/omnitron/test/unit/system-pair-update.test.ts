@@ -207,29 +207,30 @@ it('binds a newly started backend compiler on the first release review, never af
     lifetime: '01234567-0000-0000-0000-000000000001:2244' };
   host.options.call = async <T>(args: readonly string[]) => {
     const result = await call<T>(args);
-    if (args[0] === 'stack' && args[1] === 'start') host.live.backendCompiler = compiler;
+    if (args[0] === 'stack' && args[1] === 'start') host.live.backendCompilers = [compiler];
     return result;
   };
   const review = await host.prepare();
-  expect(review.plan.before.backendCompiler).toEqual(compiler);
-  delete host.live.backendCompiler;
+  expect(review.plan.before.backendCompilers).toEqual([compiler]);
+  delete host.live.backendCompilers;
   await expect(host.execute('apply', review.digest)).rejects.toThrow(/inventory changed/);
   expect(host.trace).toEqual([]);
 });
 
-for (const role of ['ownerCompiler', 'backendCompiler'] as const) {
+for (const role of ['ownerCompilers', 'backendCompilers'] as const) {
   it.each(['changed', 'missing', 'reused'])('refuses a %s ' + role + ' before any service retirement', async fault => {
     const host = system();
     const original = { pid: 989, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
       lifetime: '01234567-0000-0000-0000-000000000001:2244' };
-    host.live[role] = original;
+    const sibling = { ...original, pid: 988 };
+    host.live[role] = [sibling, original];
     const review = await host.prepare();
-    expect(review.plan.before[role]).toEqual(original);
+    expect(review.plan.before[role]).toEqual([sibling, original]);
     expect(review.plan.before.retiredPids).not.toContain(original.pid);
-    if (fault === 'missing') delete host.live[role];
-    else host.live[role] = fault === 'changed' ? { ...original, sha256: sha('7') }
-      : { ...original, lifetime: '01234567-0000-0000-0000-000000000001:2245' };
-    await expect(host.execute('apply', review.digest)).rejects.toThrow(/plan changed/);
+    if (fault === 'missing') host.live[role] = [sibling];
+    else host.live[role] = [sibling, fault === 'changed' ? { ...original, version: '1.2.4' }
+      : { ...original, lifetime: '01234567-0000-0000-0000-000000000001:2245' }];
+    await expect(host.execute('apply', review.digest)).rejects.toThrow(/plan changed|compiler/);
     expect(host.trace).toEqual([]);
   });
 
@@ -237,7 +238,8 @@ for (const role of ['ownerCompiler', 'backendCompiler'] as const) {
     const host = system();
     const original = { pid: 989, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
       lifetime: '01234567-0000-0000-0000-000000000001:2244' };
-    host.live[role] = original;
+    const sibling = { ...original, pid: 988 };
+    host.live[role] = [sibling, original];
     const review = await host.prepare();
     live.lifetime.mockImplementation((pid: number) => {
       if (pid !== original.pid || state === 'dead') return { state: 'dead' };
@@ -258,8 +260,8 @@ for (const role of ['ownerCompiler', 'backendCompiler'] as const) {
 
 it('does not account for a missing application with the loader PID', async () => {
   const host = system();
-  host.live.ownerCompiler = { pid: 31, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
-    lifetime: '01234567-0000-0000-0000-000000000001:2244' };
+  host.live.ownerCompilers = [{ pid: 31, version: '1.2.3', packageIndex: 17, sha256: sha('8'),
+    lifetime: '01234567-0000-0000-0000-000000000001:2244' }];
   await expect(host.prepare()).rejects.toThrow('compiler');
   expect(host.trace).toEqual([]);
 });

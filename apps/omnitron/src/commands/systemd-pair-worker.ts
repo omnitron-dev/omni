@@ -20,6 +20,7 @@ export type PairTask = {
   review?: string;
   resident?: ResidentPairReview;
   projects?: SystemPairProject[];
+  classicParents?: string[];
   stackReviews: PairPlan['stackReviews'];
 };
 export type NativeRequest =
@@ -109,6 +110,7 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
   const result = await runSystemPairUpdate({ operation, ...(review && { digest: review }), instance,
     target: request.target, hostReview, nativeReview, residentReview: resident.review, native,
     ...(request.previousBackend && { previousBackend: request.previousBackend }),
+    ...(task.classicParents && { classicParents: task.classicParents }),
     stackReviews: task.stackReviews, ...(task.projects && { projects: task.projects }),
     call: (args, options) => callRuntime(runtime, args, options?.timeoutMs, options?.signal) }).catch(async error => {
     // The shared transaction intentionally throws after automatic rollback. Preserve that terminal

@@ -80,19 +80,27 @@ function mountFixture() {
 it('requires both independent checks of the sole compiler and keeps the ordinary guardian fence strict', () => {
   mountFixture();
   const proof = { pid: 103, lifetime: 'boot:103', attest: vi.fn() };
-  const inspect = () => checkPairBackendFence(group, guardian, backend, proof);
+  const inspect = () => checkPairBackendFence(group, guardian, backend, [proof]);
   expect(inspect).toThrow(/expected PIDs/);
   write(root, 'cgroup.procs', '101\n102\n103');
   proof.attest.mockClear();
   expect(inspect().group).toBe(group);
   expect(proof.attest).toHaveBeenCalledTimes(2);
   expect(() => checkGuardianStopFence(group, guardian, backend)).toThrow(/expected PIDs/);
-  expect(() => checkPairBackendFence(group, guardian, backend, { ...proof, pid: guardian })).toThrow(/compiler PID/);
-  expect(() => checkPairBackendFence(group, guardian, backend, { ...proof, lifetime: 'other' })).toThrow(/lifetime/);
+  expect(() => checkPairBackendFence(group, guardian, backend, [{ ...proof, pid: guardian }])).toThrow(/compiler PID/);
+  expect(() => checkPairBackendFence(group, guardian, backend, [{ ...proof, lifetime: 'other' }])).toThrow(/lifetime/);
   proof.attest.mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw Error('compiler changed'); });
   expect(inspect).toThrow(/compiler changed/);
   write(root, 'cgroup.procs', '101\n102\n103\n104');
   expect(inspect).toThrow(/expected PIDs/);
+  const other = { pid: 104, lifetime: 'boot:104', attest: vi.fn() };
+  const pair = () => checkPairBackendFence(group, guardian, backend, [proof, other]);
+  expect(pair().group).toBe(group);
+  expect(other.attest).toHaveBeenCalledTimes(2);
+  expect(() => checkPairBackendFence(group, guardian, backend, [proof, proof])).toThrow(/compiler PID/);
+  other.attest.mockImplementationOnce(() => { throw Error('second compiler changed'); });
+  expect(pair).toThrow(/second compiler changed/);
+  expect(() => checkGuardianStopFence(group, guardian, backend)).toThrow(/expected PIDs/);
 });
 
 it('rejects PID reuse after preparation, and a PID replaced between two observations', () => {

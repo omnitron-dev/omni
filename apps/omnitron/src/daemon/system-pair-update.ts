@@ -1,3 +1,5 @@
+import { observeApplicationChildren } from './system-pair-children.js';
+import { pairCompilers } from '../shared/system-pair-compilers.js';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { compareProcessLifetimes, readProcessLifetime } from '@omnitron-dev/common/process-identity';
@@ -46,6 +48,7 @@ export interface SystemPairUpdateOptions {
   residentReview: string;
   nativeReview: string;
   projects?: SystemPairProject[];
+  classicParents?: string[];
   stackReviews: Array<{ stack: string; revision: number; digest: string; definitionSha256: string }>;
   call: RuntimeUpdateCall;
   native: SystemPairOperator;
@@ -63,8 +66,9 @@ function sameIdentity(reviewed: RuntimeUpdateIdentity, current: RuntimeUpdateIde
   const roles = ['owner', 'ownerCommit', 'guardian', 'backend', 'backendCommit', 'scope', 'revision', 'ownerId',
     'ownerLifetime', 'ownerPid', 'guardianPid', 'backendPid'] as const;
   if (roles.some(field => reviewed[field] !== current[field]) || !isDeepStrictEqual(reviewed.processInventory, current.processInventory) ||
-      !isDeepStrictEqual(reviewed.ownerCompiler, current.ownerCompiler) ||
-      !isDeepStrictEqual(reviewed.backendCompiler, current.backendCompiler) ||
+      !isDeepStrictEqual(reviewed.applicationChildren, current.applicationChildren) ||
+      !isDeepStrictEqual(reviewed.ownerCompilers, current.ownerCompilers) ||
+      !isDeepStrictEqual(reviewed.backendCompilers, current.backendCompilers) ||
       !isDeepStrictEqual(reviewed.retiredPids, current.retiredPids)) throw new RuntimeObservationConflict('The system pair or its inventory changed');
 }
 
@@ -114,7 +118,9 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   // retiring inventory. Acceptance already has its own observation budget.
   const read = async (mode: 'prepare' | 'verify', invoke: RuntimeUpdateCall = call) => {
     const status = await observeStartingController(() => invoke<RuntimeUpdateStatusObservation>(['status']));
-    const current = await observeSystemPair(home, status, invoke, mode);
+    const current: RuntimeUpdateIdentity = await observeSystemPair(home, status, invoke, mode);
+    const children = observeApplicationChildren(status.apps, options.classicParents ?? []);
+    if (children.length) current.applicationChildren = children;
     await native.attest(current);
     return { current, status };
   };
@@ -160,12 +166,11 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     const config = await readManagedRuntime(home);
     if (!config || config.scope !== 'system') throw Error('Lost system pair supervision');
     assertRetiringOwnerExited(retiring, readProcessLifetime(retiring.ownerPid));
-    for (const service of [retiring.ownerCompiler, retiring.backendCompiler]) {
-      if (!service) continue;
+    for (const service of [...pairCompilers(retiring), ...(retiring.applicationChildren ?? [])]) {
       const { pid, lifetime } = service;
       const compiler = readProcessLifetime(pid);
       if (compiler.state !== 'dead' && (compiler.state !== 'alive' || compareProcessLifetimes(lifetime, compiler.identity) !== 'different'))
-        throw new RuntimeObservationUnconfirmed('The reviewed loader service has not verifiably exited');
+        throw new RuntimeObservationUnconfirmed('The reviewed loader service or application child has not verifiably exited');
     }
     if (unclaimed) {
       assertRetiringOwnerExited({ ownerPid: unclaimed.pid, ownerLifetime: unclaimed.lifetime }, readProcessLifetime(unclaimed.pid));
@@ -203,6 +208,8 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       stacks.push({ project: stack.project, stack: stack.stack, selection: stack.selection,
         apps: stack.apps.map(({ handleKey, generation, health, release }) => ({ handleKey, generation, health, release })) });
     }
+    if ((plan.before.applicationChildren?.length ?? 0) !== (current.applicationChildren?.length ?? 0))
+      throw new RuntimeObservationPending('applications', 'Waiting for reviewed application children');
     await assertNoSystemPairConsole(home);
     if (!isDeepStrictEqual(await cold(current.backend, current.backend, invoke), plan.infrastructure))
       throw new RuntimeObservationConflict('Retained infrastructure changed during replacement');
@@ -236,15 +243,15 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         path.join(releases, before.backend, 'packages/0/dist'), infrastructure.schemaScope);
       const stacks: RuntimeUpdatePlan['stacks'] = [];
       for (const stack of inventory.targets) stacks.push(await reviewStack(stack, infrastructure, call, true));
-      // Reading the definition inputs of a release can start a persistent
-      // compiler. Only a new, unsigned review may acquire that child. Bind the
-      // independently attested process before assembling the plan and repeat
+      // Reading the definition inputs of a release can start persistent
+      // compilers. Only a new, unsigned review may acquire those children. Bind the
+      // independently attested processes before assembling the plan and repeat
       // the complete comparison after the private launch review.
       let baseline = before;
-      if (options.operation === 'prepare' && !reviewed && !before.backendCompiler &&
+      if (options.operation === 'prepare' && !reviewed && !before.backendCompilers &&
           stacks.some(stack => stack.selection.kind === 'release')) {
         baseline = (await read('prepare')).current;
-        sameIdentity(baseline.backendCompiler ? { ...before, backendCompiler: baseline.backendCompiler } : before, baseline);
+        sameIdentity(baseline.backendCompilers ? { ...before, backendCompilers: baseline.backendCompilers } : before, baseline);
         assertSystemPairMembers(baseline, inventory.targets);
       }
       const plan = await withSystemPairControl(home, before.backendPid, control => createSystemPairAdmission(control).review({

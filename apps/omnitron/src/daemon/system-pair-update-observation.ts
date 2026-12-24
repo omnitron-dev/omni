@@ -1,3 +1,4 @@
+import { pairCompilers } from '../shared/system-pair-compilers.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -6,7 +7,7 @@ import { OMNITRON_HOME } from '../config/defaults.js';
 import { readSavedDaemonConfig } from '../config/saved.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../commands/service-units.js';
 import { localStackInventory } from '../project/local-stack-inventory.js';
-import { observePairCompiler } from './system-pair-compiler.js';
+import { observePairCompilers } from './system-pair-compiler.js';
 import { stackStopReview } from '../project/stack-stop-review.js';
 import { EXECUTION_INVENTORY } from '../orchestrator/execution-contract.js';
 import { readBuildStamp } from '../shared/build-stamp.js';
@@ -62,13 +63,8 @@ export async function withSystemPairControl<T>(home: string, pid: number, body: 
 }
 
 function assertCompilerPids(current: RuntimeUpdateIdentity) {
-  const seen = new Set([current.ownerPid, current.guardianPid, current.backendPid, ...current.retiredPids]);
-  for (const compiler of [current.ownerCompiler, current.backendCompiler]) {
-    if (compiler === undefined) continue;
-    if (!compiler || !Number.isSafeInteger(compiler.pid) || compiler.pid <= 1 || seen.has(compiler.pid))
-      throw new RuntimeObservationConflict('Each compiler must have a distinct PID outside the supervised application and service inventory');
-    seen.add(compiler.pid);
-  }
+  try { pairCompilers(current); }
+  catch { throw new RuntimeObservationConflict('Invalid compiler membership in the supervised inventory'); }
 }
 
 export async function observeSystemPair(home: string, status: RuntimeUpdateStatusObservation, call: RuntimeUpdateCall,
@@ -99,17 +95,17 @@ export async function observeSystemPair(home: string, status: RuntimeUpdateStatu
       if (!Array.isArray(snapshot.watchedApps) || snapshot.watchedApps.length) throw Error('Source watches cannot be transferred by this system pair');
       return snapshot;
     }, status, guardianPid, mode);
-    const ownerCompiler = await observePairCompiler(home, config.owner.artifact, owner.pid, processes.retiredPids);
+    const ownerCompilers = await observePairCompilers(home, config.owner.artifact, owner.pid, processes.retiredPids);
     // Fleet selects the backend independently of its guardian. Only the owner
     // has application workers, so the backend has no known children to skip.
-    const backendCompiler = await observePairCompiler(home, selected.current, status.pid, []);
+    const backendCompilers = await observePairCompilers(home, selected.current, status.pid, []);
     const current = {
       backend: selected.current, owner: config.owner.artifact, guardian: config.backend.artifact,
       backendCommit: status.build.commit, ownerCommit: execution.ownerBuild.commit,
       scope: config.scope, ownerId: owner.id, ownerPid: owner.pid, ownerLifetime: life.identity, guardianPid,
       backendPid: status.pid, revision: selected.revision, ...processes,
-      ...(ownerCompiler && { ownerCompiler }),
-      ...(backendCompiler && { backendCompiler }),
+      ...(ownerCompilers && { ownerCompilers }),
+      ...(backendCompilers && { backendCompilers }),
     } satisfies RuntimeUpdateIdentity;
     assertCompilerPids(current);
     return current;
@@ -195,6 +191,12 @@ export function assertSystemPairStop(stack: RuntimeUpdateStack, definitionSha256
  * applications need at least one distinct worker beyond the known parent PIDs. */
 export function assertSystemPairMembers(current: RuntimeUpdateIdentity, stacks: RuntimeUpdateStack[]) {
   assertCompilerPids(current);
+  for (const child of current.applicationChildren ?? []) {
+    const app = stacks.flatMap(stack => stack.apps).find(item => item.handleKey === child.handleKey);
+    if (!app || child.generation !== app.generation || child.parentPid !== app.pid || !current.retiredPids.includes(child.parentPid) ||
+        current.retiredPids.includes(child.pid))
+      throw new RuntimeObservationConflict('Unverified application child generation');
+  }
   const workers = new Set(current.retiredPids);
   if (!current.processInventory || !sha.test(current.processInventory.digest) || workers.size !== current.retiredPids.length ||
       current.retiredPids.some(pid => !Number.isSafeInteger(pid) || pid < 1) || workers.has(current.ownerPid) ||

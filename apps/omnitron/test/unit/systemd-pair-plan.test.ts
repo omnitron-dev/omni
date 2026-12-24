@@ -1,26 +1,32 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 
-import { parsePairPlan, assertPairPlan } from '../../src/commands/systemd-pair-plan.js';
+import { parsePairPlan, assertPairPlan, checkApplicationChildren } from '../../src/commands/systemd-pair-plan.js';
 import { systemPairPlanFixture as fixture, systemPairHandoffFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
 import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-it.each(['ownerCompiler', 'backendCompiler'] as const)('binds %s to the reviewed boot without extending the application set', key => {
+it.each(['ownerCompilers', 'backendCompilers'] as const)('binds %s to the reviewed boot without extending the application set', key => {
   const { raw, real } = fixture();
   const binding = parsePairPlan(raw, hash(raw));
   const boot = randomUUID();
   real.before.ownerLifetime = boot + ':120';
   const valid = { pid: 981, lifetime: boot + ':123', packageIndex: 12, version: '1.2.3', sha256: hash('compiler') };
-  real.before[key] = valid;
+  real.before[key] = [valid, { ...valid, pid: 983 }];
   assertPairPlan(binding, real);
-  real.before[key === 'ownerCompiler' ? 'backendCompiler' : 'ownerCompiler'] = { ...valid, pid: 982 };
+  real.before[key === 'ownerCompilers' ? 'backendCompilers' : 'ownerCompilers'] = [{ ...valid, pid: 982 }];
   assertPairPlan(binding, real);
+  for (const invalid of [[], [valid, valid], [{ ...valid, pid: 983 }, valid],
+    [valid, { ...valid, pid: 983, sha256: hash('other') }], [valid, { ...valid, pid: 983, version: '1.2.4' }],
+    [valid, { ...valid, pid: 983, packageIndex: 13 }], Array.from({ length: 17 }, (_, i) => ({ ...valid, pid: 990 + i }))]) {
+    real.before[key] = invalid;
+    expect(() => assertPairPlan(binding, real)).toThrow('compiler');
+  }
   for (const drift of [{ pid: real.before.ownerPid }, ...real.before.retiredPids.map(pid => ({ pid })),
     { pid: 982 }, { pid: -1 }, { lifetime: boot + ':119' }, { lifetime: randomUUID() + ':123' }, { packageIndex: 0 },
     { version: 'arbitrary' }, { sha256: '' }, { unreviewed: true }]) {
-    real.before[key] = { ...valid, ...drift };
+    real.before[key] = [{ ...valid, ...drift }];
     expect(() => assertPairPlan(binding, real)).toThrow('compiler');
   }
 });
@@ -263,4 +269,57 @@ it.each(Object.keys(projectObservations))('rejects a changed independent project
   const binding = parsePairPlan(raw, hash(raw));
   projectObservations[key]!(real);
   expect(() => assertPairPlan(binding, real)).toThrow();
+});
+
+it('binds native children to a classic generation, artifact and executable across relocation', () => {
+  const { raw, real } = fixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  const host = raw.host.apps[1]!, boot = randomUUID();
+  const executable = real.instance + '/releases/.installed/' + host.origin.manifestSha256 + '/' +
+    host.origin.artifactSha256 + '-' + hash('binding') + '/dist/native/engine';
+  const child = { handleKey: host.name, generation: host.generation, parentPid: 51,
+    parentLifetime: boot + ':201', pid: 62, lifetime: boot + ':212', executable,
+    sha256: hash('program'), commandSha256: hash('command'), argumentsSha256: hash('arguments') };
+  real.before.ownerLifetime = boot + ':200';
+  real.before.applicationChildren = [child];
+  assertPairPlan(binding, real);
+  for (const drift of [{ handleKey: raw.host.apps[0]!.name }, { generation: randomUUID() },
+    { parentPid: 50 }, { lifetime: boot + ':197' }, { pid: 53 }, { sha256: '' },
+    { executable: executable.replace(host.origin.artifactSha256, hash('other')) },
+    { executable: executable.replace('/dist/', '/../../') }, { extra: true }]) {
+    real.before.applicationChildren = [{ ...child, ...drift }];
+    expect(() => assertPairPlan(binding, real)).toThrow('application child');
+  }
+  const next = { ...child, generation: randomUUID(), parentPid: 71, pid: 72,
+    parentLifetime: boot + ':320', lifetime: boot + ':330', commandSha256: hash('relocated'),
+    executable: executable.replace(hash('binding'), hash('rebound')) };
+  const verify = (evidence: typeof next) => checkApplicationChildren(binding, real.instance, {
+    ...real.before, ownerId: randomUUID(), ownerPid: 68, ownerLifetime: boot + ':300',
+    retiredPids: [42, 43, 71], applicationChildren: [evidence],
+  }, [child]);
+  verify(next);
+  for (const drift of [{ sha256: hash('different') }, { argumentsSha256: hash('new arguments') },
+    { generation: child.generation }, { executable: next.executable + '-other' }])
+    expect(() => verify({ ...next, ...drift })).toThrow('application child');
+});
+
+it('only accepts the physical native sibling of the independently reviewed immutable project', () => {
+  const { raw, real } = systemPairProjectFixture();
+  const project = raw.pair.projects[0]!;
+  project.directory = '/opt/example/releases/revision';
+  project.registeredDirectory = project.directory + '/site';
+  real.systemPair!.projects = [project];
+  real.systemPair!.hostReview = hash(raw);
+  const binding = parsePairPlan(raw, hash(raw));
+  const boot = randomUUID(), app = binding.apps[1]!;
+  real.before.ownerLifetime = boot + ':1';
+  const child = { handleKey: app.handleKey, generation: app.generation, parentPid: 51,
+    parentLifetime: boot + ':3', pid: 70, lifetime: boot + ':4', executable: '/opt/example/native/version/worker',
+    sha256: hash('program'), commandSha256: hash('command'), argumentsSha256: hash('arguments') };
+  real.before.applicationChildren = [child];
+  assertPairPlan(binding, real);
+  for (const executable of ['/opt/other/native/version/worker', '/opt/example/private/worker', '/usr/bin/worker']) {
+    real.before.applicationChildren = [{ ...child, executable }];
+    expect(() => assertPairPlan(binding, real)).toThrow('application child');
+  }
 });

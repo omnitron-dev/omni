@@ -1,5 +1,6 @@
 import '@xec-sh/cli/globals';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { tsImport } from 'tsx/esm/api';
 import { readInventory } from '../../../../.xec/host-update/receiver-rehearsal.js';
 import { readDeliveryReview } from '../../../../.xec/host-update/system-transition.js';
@@ -238,6 +239,12 @@ try {
     };
     const review = await invoke('prepare', 'prepared');
     assert.deepEqual(await effects(review), [], 'Preparation must not issue a native operation');
+    const { applicationChildren } = JSON.parse(await site.nativeReceipt(review));
+    assert.equal(applicationChildren?.length, 1);
+    const parent = evidence.apps.find(app => app.handleKey === 'transition-alpha/local/worker');
+    assert(parent && applicationChildren[0].parentPid === parent.pid && applicationChildren[0].generation === parent.generation);
+    assert.equal(applicationChildren[0].executable, base + '/fixture/native/fixture/timer');
+    assert.equal(applicationChildren[0].sha256, createHash('sha256').update(await fs.readFile('/usr/bin/sleep')).digest('hex'));
     assert(residentReview && !consumed.has(residentReview), 'A previous publication would be consumed twice');
     consumed.add(residentReview);
     assert.deepEqual(await observer.read(false), { host, revision }, 'Preparation must leave the live site intact');

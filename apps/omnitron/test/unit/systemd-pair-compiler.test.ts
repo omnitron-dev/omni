@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { attestPairCompiler } from '../../src/commands/systemd-pair-compiler.js';
+import { attestApplicationChild, attestPairCompiler } from '../../src/commands/systemd-pair-compiler.js';
 
 const kernel = vi.hoisted(() => ({
   openSync: vi.fn(), closeSync: vi.fn(), readSync: vi.fn(), statSync: vi.fn(), fstatSync: vi.fn(),
@@ -207,4 +207,34 @@ it.each([
 ])('fails closed on a change during the bounded hash %#', patch => {
   state.afterRead = () => { Object.assign(state, patch); };
   expect(check).toThrow();
+});
+
+it('verifies a native executable and both process generations without admitting a detached process', () => {
+  const digest = (input: string) => createHash('sha256').update(input).digest('hex');
+  const executable = home + '/releases/.installed/' + artifact + '/' + active + '-' + active + '/dist/native/fixture';
+  const args = '--local\0', command = executable + '\0' + args;
+  const child = { handleKey: 'one/main/example', generation: 'fixture', parentPid: owner, pid: compiler,
+    parentLifetime: life(owner), lifetime: life(compiler), sha256: evidence.sha256,
+    executable, commandSha256: digest(command), argumentsSha256: digest(args) };
+  const host = 40;
+  Object.assign(state, { link: executable, expectedFile: executable });
+  records.set('/proc/40/status', credentials(host, 1));
+  records.set('/proc/40/cgroup', '0::' + group + '\n');
+  records.set('/proc/42/status', credentials(owner, host));
+  records.set('/proc/42/stat', '42 (host) S 40 42 42 0');
+  records.set('/proc/55/stat', '55 (engine) S 42 42 42 0');
+  records.set('/proc/55/cmdline', command);
+  const verify = () => attestApplicationChild(home, host, group, child);
+  verify();
+  records.set('/proc/55/stat', '55 (engine) S 42 55 55 0');
+  expect(verify).toThrow('session');
+  records.set('/proc/55/stat', '55 (engine) S 42 42 42 0');
+  records.set('/proc/55/cmdline', command + '--other\0');
+  expect(verify).toThrow('arguments');
+  records.set('/proc/55/cmdline', command);
+  state.running++;
+  expect(verify).toThrow('image');
+  state.running--;
+  state.content = Buffer.alloc(image.length);
+  expect(verify).toThrow('executable');
 });

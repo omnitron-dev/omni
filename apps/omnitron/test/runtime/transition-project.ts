@@ -15,6 +15,7 @@ type Builds = { a: string; b: string; c: string; operator: string };
 type Binding = Omit<SystemPairProject, 'definitionSha256'>;
 const root = '/var/lib/omnitron-transition/fixture';
 const projects = ['transition-alpha', 'transition-beta'];
+const companion = root + '/native/fixture/timer';
 const encode = (value: unknown) => JSON.stringify(value) + '\n';
 const hash = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
 
@@ -48,7 +49,8 @@ function installer(engine: ExecutionEngine) {
     async file(source: string, destination: string) {
       assert.ok(destination.startsWith(root + '/') && path.resolve(destination) === destination);
       const sha = await sha256File(source);
-      await sudo('install', ['-m', '0444', '--', source, destination]);
+      const executable = destination === companion && source === '/usr/bin/sleep';
+      await sudo('install', ['-m', executable ? '0555' : '0444', '--', source, destination]);
       const stat = await fs.lstat(destination);
       assert.ok(stat.uid === 0 && stat.isFile() && !(stat.mode & 0o222));
       assert.equal(await sha256File(destination), sha);
@@ -67,7 +69,8 @@ async function stage(site: Site, name: string, temp: string, revision: string, i
       readiness: { intervalMs: 1000, probes: [{ name: 'cycle', type: 'heartbeat',
         file: path.join(site.instance, name + '.heartbeat.json'), maxAgeMs: 15_000 }] } }],
   };
-  await fs.writeFile(path.join(service, 'package.json'), encode({ name, private: true, type: 'module' }));
+  await fs.writeFile(path.join(service, 'package.json'), encode({ name, private: true, type: 'module',
+    ...(name === projects[0] && { companion }) }));
   await fs.writeFile(path.join(service, 'omnitron.config.js'), 'export default ' + encode(config));
   await fs.copyFile(new URL('./transition-worker.js', import.meta.url), path.join(service, 'worker.js'));
   await fs.writeFile(path.join(service, 'input.txt'), name + '\n');
@@ -77,7 +80,7 @@ async function stage(site: Site, name: string, temp: string, revision: string, i
   const archive = path.join(temp, name + '.tgz');
   await writePortableArchive(tree, archive, { exclusive: true, regularFilesOnly: true });
   const artifact = await install.file(archive, path.join(root, name + '.tgz'));
-  const directory = path.join(root, revision + '-' + artifact.slice(0, 12));
+  const directory = path.join(root, 'releases', revision + '-' + artifact.slice(0, 12));
   const registeredDirectory = path.join(directory, 'service');
   const delivery = encode({ schema: 2, revision, artifact });
   await fs.writeFile(path.join(tree, 'delivery.json'), delivery);
@@ -152,6 +155,10 @@ export async function registerTransitionProjects(site: Site, build: Builds) {
   try {
     const install = installer(engine);
     await install.mkdir(root);
+    await install.mkdir(root + '/releases');
+    await install.mkdir(root + '/native');
+    await install.mkdir(root + '/native/fixture');
+    await install.file('/usr/bin/sleep', companion);
     const staged = new Map<string, Omit<Binding, 'acceptanceSha256'>>();
     for (const name of projects) {
       const binding = await stage(site, name, temp, operator.commit, install);

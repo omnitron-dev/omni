@@ -1,14 +1,15 @@
+import { pairCompilers } from '../shared/system-pair-compilers.js';
 import { observeServiceFence } from '../daemon/system-guardian-cgroup.js';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
+import type { RuntimeApplicationChild, RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import { runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { inspectTransition, nativePairDigest, pairDriver, type NativePairSite, type PairJournal } from './systemd-pair-driver.js';
-import { assertPairPlan, type PairPlan } from './systemd-pair-plan.js';
+import { assertPairPlan, checkApplicationChildren, type PairPlan } from './systemd-pair-plan.js';
 import { readPairReceipt, systemPairHost } from './systemd-pair.js';
 import type { ResidentPairReview } from './service-resident-pair.js';
 import type { NativeRequest, PairTask } from './systemd-pair-worker.js';
@@ -22,16 +23,33 @@ interface RecordFile {
   hostReview: string;
   review: string;
   token: string;
+  applicationChildren?: RuntimeApplicationChild[];
   resident: ResidentPairReview;
   started?: Partial<Record<'target' | 'previous', {pid: number; lifetime: string}>>;
   effects: { intent: Parameters<PairJournal>[0]; completed: boolean }[];
 }
 
-export function pairStore() {
+function requirePairDirectory() {
   fs.mkdirSync(root, { mode: 0o700, recursive: true });
   const stat = fs.lstatSync(root);
   if (stat.uid || (stat.mode & 0o077) || !stat.isDirectory() || fs.realpathSync(root) !== root)
     throw Error('Invalid system pair journal directory');
+}
+
+/** A transport error can hide the worker's refusal. Store only an allowlisted
+ * source location, outside the namespace of usable transition reviews. */
+export function recordPairRefusal(hostReview: string, revision: number, location: string) {
+  if (!hash(hostReview) || !Number.isSafeInteger(revision) || revision < 1 ||
+      !/^[a-zA-Z]{1,32}(?: [a-z-]{1,48}:[1-9]\d{0,5})?$/.test(location))
+    throw Error('Invalid system pair diagnostic');
+  requirePairDirectory();
+  const file = path.join(root, 'refusal-' + hostReview + '-' + randomUUID() + '.json');
+  const data = JSON.stringify({ operation: 'prepare', hostReview, revision, location });
+  fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600, flush: true });
+}
+
+export function pairStore() {
+  requirePairDirectory();
   const file = (id: string) => {
     if (!hash(id)) throw Error('Use the complete system pair review');
     return path.join(root, id + '.json');
@@ -116,8 +134,11 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
   let original: ResidentPairReview;
   let outcome: TransitionResult | undefined;
   let checked = false;
+  let attestedChildren: RuntimeApplicationChild[] | undefined;
   const validate = (plan: RuntimeUpdatePlan) => {
     assertPairPlan(binding, plan);
+    if (!isDeepStrictEqual(plan.before.applicationChildren, entry ? entry.applicationChildren : attestedChildren))
+      throw Error('Application children differ from native attestation');
     if (plan.instance !== site.home || plan.before.revision !== task.request.revision ||
         plan.systemPair?.nativeReview !== nativeReview || plan.systemPair.hostReview !== hostReview ||
         plan.systemPair.residentReview !== original.review || review && runtimeUpdatePlanDigest(plan) !== review)
@@ -182,12 +203,17 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
             !retiredPids.includes(backendPid) || guardianPid === backendPid)
           throw Error('Incomplete service attestation');
         const inspect = driver.attest;
-        const pids = [ownerPid, ...retiredPids];
-        if (request.current.ownerCompiler) pids.push(request.current.ownerCompiler.pid);
-        if (request.current.backendCompiler) pids.push(request.current.backendCompiler.pid);
-        return observeServiceFence(pids, () => inspect(request.current)).then(() => true);
+        checkApplicationChildren(binding, site.home, request.current, entry && (entry.applicationChildren ?? []));
+        const children = request.current.applicationChildren;
+        const pids = [ownerPid, ...retiredPids, ...pairCompilers(request.current).map(item => item.pid),
+          ...(children ?? []).map(item => item.pid)];
+        return observeServiceFence(pids, () => inspect(request.current)).then(() => {
+          attestedChildren = children;
+          return true;
+        });
       }
       case 'stop': {
+        checkApplicationChildren(binding, site.home, request.current, entry?.applicationChildren ?? []);
         const rollback = request.current.owner === original.to.owner;
         const revalidate = () => {
           const receipt = admitted(rollback ? 'stopping-candidate' : 'stopping');
@@ -246,7 +272,8 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
               !['accepted', 'rolled-back', 'aborted'].includes(phase) || digest !== review))
           throw Error('Unexpected system pair result');
         if (operation === 'prepare') {
-          const prepared: RecordFile = { protocol: 1, site, hostReview, review: digest, resident: original, token, effects: [] };
+          const prepared: RecordFile = { protocol: 1, site, hostReview, review: digest, resident: original, token, effects: [],
+            ...(attestedChildren && { applicationChildren: attestedChildren }) };
           const previous = store.load(digest);
           if (previous && !isDeepStrictEqual(previous, prepared)) throw Error('Prior native dispatch exists for this review');
           if (!previous) store.save(prepared);

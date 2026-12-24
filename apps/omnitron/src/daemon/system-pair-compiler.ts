@@ -4,12 +4,14 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { inspectRuntimeArtifact } from '../shared/runtime-artifact.js';
-import type { RuntimeUpdateIdentity } from '../shared/dto/runtime-update.js';
+import { isDeepStrictEqual } from 'node:util';
+import { maxRoleCompilers } from '../shared/system-pair-compilers.js';
+import type { RuntimeCompilerIdentity } from '../shared/dto/runtime-update.js';
 
 const positive = (value: string) => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
 
 /** A loader thread can spawn the compiler. Linux reports children per task. */
-function extraChild(owner: number, known: ReadonlySet<number>) {
+export function extraChildren(owner: number, known: ReadonlySet<number>) {
   const directory = '/proc/' + owner + '/task';
   const children = new Set<number>();
   for (const tid of fs.readdirSync(directory)) {
@@ -29,8 +31,7 @@ function extraChild(owner: number, known: ReadonlySet<number>) {
       if (!known.has(pid)) children.add(pid);
     }
   }
-  if (children.size > 1) return null;
-  return children.values().next().value;
+  return [...children].sort((a, b) => a - b);
 }
 
 function packageIndex(packages: string, directory: string) {
@@ -62,31 +63,32 @@ function matchesService(owner: number, pid: number, executable: string, version:
     parent[0]!.slice(5).trim() === String(owner) && fs.readFileSync(proc + '/cmdline').equals(args);
 }
 
-/** Prove a direct child of this owner from the sealed dependency graph, never by its name.
+/** Prove all direct compiler children of this role from the sealed dependency graph, never by its name.
  * The independent systemd fence must still reject every unaccounted cgroup member. */
-export async function observePairCompiler(home: string, artifact: string, ownerPid: number,
-  known: readonly number[]): Promise<RuntimeUpdateIdentity['ownerCompiler']> {
+export async function observePairCompilers(home: string, artifact: string, ownerPid: number,
+  known: readonly number[]): Promise<RuntimeCompilerIdentity[] | undefined> {
   if (process.platform !== 'linux' || !Number.isSafeInteger(ownerPid) || ownerPid <= 1 ||
       !/^[a-f0-9]{64}$/.test(artifact) || !path.isAbsolute(home)) throw Error('Invalid Linux owner binding');
   const owner = readProcessLifetime(ownerPid);
   if (owner.state !== 'alive') throw Error('Unknown system pair owner lifetime');
   const workers = new Set(known);
-  // A transient helper can mask the loader. Repeat only the discovery read,
-  // never a failed proof, and never select one PID out of an ambiguous set.
-  let pid = extraChild(ownerPid, workers);
-  for (let attempt = 0; pid === null && attempt < 3; attempt++) {
+  // Re-sample a multi-child set before committing to expensive proofs. A short
+  // lived helper may exit, but we must never select only the children we like.
+  let pids = extraChildren(ownerPid, workers);
+  for (let attempt = 0; pids && pids.length > 1 && attempt < 3; attempt++) {
     await delay(50);
     const parent = readProcessLifetime(ownerPid);
     if (parent.state !== 'alive' || parent.identity !== owner.identity)
       throw Error('System pair owner changed during discovery');
-    pid = extraChild(ownerPid, workers);
+    const next = extraChildren(ownerPid, workers);
+    if (isDeepStrictEqual(pids, next)) break;
+    pids = next;
   }
-  if (!pid || pid === 1 || pid === ownerPid) return undefined;
-  const life = readProcessLifetime(pid);
-  if (life.state !== 'alive') return undefined;
+  if (!pids?.length || pids.length > maxRoleCompilers || pids.includes(1) || pids.includes(ownerPid)) return undefined;
+  const children = pids.map(pid => ({ pid, life: readProcessLifetime(pid) }));
   const root = path.join(home, 'runtime/releases', artifact);
   const packages = path.join(root, 'packages');
-  const executable = fs.readlinkSync('/proc/' + pid + '/exe');
+  const executable = fs.readlinkSync('/proc/' + pids[0] + '/exe');
   const directory = path.dirname(path.dirname(executable));
   const index = packageIndex(packages, directory);
   if (!index || index > 200_000 || executable !== path.join(packages, String(index), 'bin/esbuild') ||
@@ -108,15 +110,22 @@ export async function observePairCompiler(home: string, artifact: string, ownerP
   try {
     const image = await fd.stat({ bigint: true });
     if (!image.isFile() || image.nlink !== 1n || !(image.mode & 0o100n) || (image.mode & 0o6022n) ||
-        image.size <= 0n || image.size > 64n * 1024n * 1024n || !matchesService(ownerPid, pid, executable, version, image)) return undefined;
+        image.size <= 0n || image.size > 64n * 1024n * 1024n || children.some(({ pid, life }) =>
+          life.state !== 'alive' || !matchesService(ownerPid, pid, executable, version, image))) return undefined;
     const hash = createHash('sha256');
     for await (const bytes of fd.createReadStream({ autoClose: false })) hash.update(bytes);
     await seal.assertUnchanged();
-    const current = readProcessLifetime(pid), parent = readProcessLifetime(ownerPid);
+    const parent = readProcessLifetime(ownerPid);
     if (parent.state !== 'alive' || parent.identity !== owner.identity ||
-        current.state !== 'alive' || current.identity !== life.identity || extraChild(ownerPid, workers) !== pid ||
-        !matchesService(ownerPid, pid, executable, version, image))
+        !isDeepStrictEqual(extraChildren(ownerPid, workers), pids))
       throw Error('System pair compiler changed during observation');
-    return { pid, lifetime: life.identity, packageIndex: index, version, sha256: hash.digest('hex') };
+    const sha256 = hash.digest('hex');
+    return children.map(({ pid, life }) => {
+      const current = readProcessLifetime(pid);
+      if (life.state !== 'alive' || current.state !== 'alive' || current.identity !== life.identity ||
+          !matchesService(ownerPid, pid, executable, version, image))
+        throw Error('System pair compiler changed during observation');
+      return { pid, lifetime: life.identity, packageIndex: index, version, sha256 };
+    });
   } finally { await fd.close(); }
 }

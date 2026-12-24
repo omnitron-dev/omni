@@ -3,11 +3,10 @@ import fs, { type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
-import type { RuntimeUpdateIdentity } from '../shared/dto/runtime-update.js';
+import type { RuntimeApplicationChild, RuntimeCompilerIdentity as Compiler } from '../shared/dto/runtime-update.js';
 import { serviceReadFlags } from './service-record.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from './service-units.js';
 
-type Compiler = NonNullable<RuntimeUpdateIdentity['ownerCompiler']>;
 const digest = /^[0-9a-f]{64}$/;
 const maxBytes = 64 * 1024 * 1024;
 const directory = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NONBLOCK;
@@ -51,24 +50,31 @@ function credentials(pid: number, group: string) {
 
 // Resolve the reviewed name in the parent's mount view, one directory descriptor
 // at a time. Never open the account-supplied final component for reading.
-function namedBinary(parentPid: number, uid: bigint, file: string) {
+function namedBinary(parentPid: number, uid: bigint, file: string, provisioned = false) {
   let fd = fs.openSync('/proc/' + parentPid + '/root', directory);
   try {
-    for (const part of path.dirname(file).slice(1).split('/')) {
+    const parts = path.dirname(file).slice(1).split('/');
+    for (const [index, part] of parts.entries()) {
       const child = fs.openSync('/proc/self/fd/' + fd + '/' + part, directory | fs.constants.O_NOFOLLOW);
       fs.closeSync(fd);
       fd = child;
       const stat = fs.fstatSync(fd, { bigint: true });
-      if (!stat.isDirectory() || (stat.uid !== 0n && stat.uid !== uid) || (stat.mode & 0o022n))
-        throw Error('Untrusted directory in the compiler path');
+      // A separately provisioned project may use an ACL on the root-owned
+      // project directory. The native directory and all its entries must
+      // remain administrator owned and non-writable by group and others.
+      const projectRoot = provisioned && index === parts.length - 3 && stat.gid === 0n;
+      if (!stat.isDirectory() || (stat.uid !== 0n && stat.uid !== uid) ||
+          (stat.mode & (projectRoot ? 0o002n : 0o022n)))
+        throw Error('Untrusted directory in the compiler or application path');
     }
     const parent = '/proc/self/fd/' + fd;
-    const stat = fs.lstatSync(parent + '/esbuild', { bigint: true });
+    const name = '/' + path.basename(file);
+    const stat = fs.lstatSync(parent + name, { bigint: true });
     if (!stat.isFile() || stat.nlink !== 1n || stat.uid !== uid || !(stat.mode & 0o100n) ||
         (stat.mode & 0o6022n) || stat.size <= 0n || stat.size > BigInt(maxBytes))
       throw Error('Invalid sealed compiler executable');
     // procfs may render a bind mount differently from the unit's absolute argv.
-    return { path: fs.readlinkSync(parent) + '/esbuild', metadata: metadata(stat) };
+    return { path: fs.readlinkSync(parent) + name, metadata: metadata(stat) };
   } finally { fs.closeSync(fd); }
 }
 
@@ -132,4 +138,46 @@ export function attestPairCompiler(home: string, parentPid: number, artifact: st
   const before = observe();
   verifyBytes(child + '/exe', before.binary.metadata, evidence.sha256);
   if (!isDeepStrictEqual(before, observe())) throw Error('Parent or compiler changed during native attestation');
+}
+
+/** A classic application may supervise one native executable in its own
+ * process group. An exact digest of the arguments is recorded, never argv. */
+export function attestApplicationChild(home: string, ownerPid: number, group: string, evidence: RuntimeApplicationChild) {
+  const { parentPid, pid, executable } = evidence;
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 ||
+      ![ownerPid, parentPid, pid].every(id => Number.isSafeInteger(id) && id > 1) ||
+      new Set([ownerPid, parentPid, pid]).size !== 3 || path.basename(group) !== OWNER_SYSTEMD_UNIT ||
+      !/^\/[a-zA-Z0-9._/-]{1,2048}$/.test(executable) || path.resolve(executable) !== executable)
+    throw Error('Invalid native application child binding');
+  const provisioned = !executable.startsWith(path.join(home, 'releases/.installed') + '/');
+  const exe = '/proc/' + pid + '/exe';
+  const stamp = (id: number) => {
+    const stat = proc('/proc/' + id + '/stat', 8192).toString('utf8');
+    const close = stat.lastIndexOf(')');
+    const fields = stat.slice(close + 2).split(' ');
+    if (!stat.startsWith(id + ' (') || close < 3 || fields[2] !== String(parentPid) || fields[3] !== String(parentPid))
+      throw Error('Native process group or session differs');
+  };
+  const observe = () => {
+    const owner = credentials(ownerPid, group), parent = credentials(parentPid, group), child = credentials(pid, group);
+    const command = proc('/proc/' + pid + '/cmdline', 65536);
+    const prefix = Buffer.from(executable + '\0');
+    const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+    if (parent.parent !== ownerPid || child.parent !== parentPid || parent.lifetime !== evidence.parentLifetime ||
+        child.lifetime !== evidence.lifetime || [parent, child].some(item =>
+          item.uid !== owner.uid || item.gid !== owner.gid || !isDeepStrictEqual(item.namespace, owner.namespace) ||
+          !isDeepStrictEqual(item.root, owner.root)) ||
+        !command.subarray(0, prefix.length).equals(prefix) || command.at(-1) !== 0 ||
+        sha(command) !== evidence.commandSha256 || sha(command.subarray(prefix.length)) !== evidence.argumentsSha256)
+      throw Error('Application ancestry, credentials, lifetime or arguments changed');
+    stamp(parentPid);
+    stamp(pid);
+    const binary = namedBinary(parentPid, provisioned ? 0n : BigInt(owner.uid), executable, provisioned);
+    if (fs.readlinkSync(exe) !== binary.path || !isDeepStrictEqual(metadata(fs.statSync(exe, { bigint: true })), binary.metadata))
+      throw Error('Native application image differs from its reviewed file');
+    return { owner, parent, child, binary };
+  };
+  const before = observe();
+  verifyBytes(exe, before.binary.metadata, evidence.sha256);
+  if (!isDeepStrictEqual(before, observe())) throw Error('Application child changed during native attestation');
 }

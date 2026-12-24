@@ -1,14 +1,14 @@
 import fs from 'node:fs/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../../src/commands/service-units.js';
-import { observePairCompiler } from '../../src/daemon/system-pair-compiler.js';
+import { observePairCompilers } from '../../src/daemon/system-pair-compiler.js';
 import { assertSystemPairMembers, observeSystemPair } from '../../src/daemon/system-pair-update-observation.js';
 import type { RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtime-update.js';
 
 const live = vi.hoisted(() => ({
   managed: vi.fn(), stamp: vi.fn(), processes: vi.fn(), close: vi.fn(), snapshot: vi.fn(),
 }));
-vi.mock('../../src/daemon/system-pair-compiler.js', () => ({ observePairCompiler: vi.fn() }));
+vi.mock('../../src/daemon/system-pair-compiler.js', () => ({ observePairCompilers: vi.fn() }));
 vi.mock('../../src/daemon/managed-runtime.js', () => ({ readManagedRuntime: live.managed, verifyManagedIsolation: vi.fn() }));
 vi.mock('../../src/daemon/runtime-update-host.js', () => ({ assertLocalIdle: vi.fn() }));
 vi.mock('../../src/daemon/runtime-update-processes.js', () => ({ readRetiringRuntimeProcesses: live.processes }));
@@ -37,7 +37,7 @@ const read = (mode: 'prepare' | 'verify' = 'verify') => observeSystemPair(home, 
 
 beforeEach(() => {
   live.snapshot.mockReset();
-  vi.mocked(observePairCompiler).mockReset().mockResolvedValue(undefined);
+  vi.mocked(observePairCompilers).mockReset().mockResolvedValue(undefined);
   live.close.mockClear();
   vi.spyOn(fs, 'readFile').mockResolvedValue('PPid:\t' + guardianPid + '\n');
   live.managed.mockResolvedValue({ scope: 'system', directory: home + '/execution',
@@ -73,41 +73,41 @@ it.each(['settled', 'changed', 'verify'])('rechecks only a pinned, busy owner du
 });
 
 it('observes the selected backend and owner independently and never looks for a guardian compiler', async () => {
-  vi.mocked(observePairCompiler).mockResolvedValueOnce(compiler(21)).mockResolvedValueOnce(compiler(22));
+  vi.mocked(observePairCompilers).mockResolvedValueOnce([compiler(21)]).mockResolvedValueOnce([compiler(22)]);
   const observed = await read();
-  expect(vi.mocked(observePairCompiler).mock.calls).toEqual([
+  expect(vi.mocked(observePairCompilers).mock.calls).toEqual([
     [home, owner, ownerPid, retiredPids], [home, backend, backendPid, []],
   ]);
-  expect(observed).toMatchObject({ ownerCompiler: compiler(21), backendCompiler: compiler(22), retiredPids });
+  expect(observed).toMatchObject({ ownerCompilers: [compiler(21)], backendCompilers: [compiler(22)], retiredPids });
   expect(() => assertSystemPairMembers(observed, [])).not.toThrow();
   expect(live.close).toHaveBeenCalledOnce();
 });
 
 it('accepts a backend compiler alone and omits absent evidence', async () => {
-  vi.mocked(observePairCompiler).mockResolvedValueOnce(undefined).mockResolvedValueOnce(compiler(22));
+  vi.mocked(observePairCompilers).mockResolvedValueOnce(undefined).mockResolvedValueOnce([compiler(22)]);
   const observed = await read();
-  expect(observed).not.toHaveProperty('ownerCompiler');
-  expect(observed.backendCompiler).toEqual(compiler(22));
-  expect(await read()).not.toHaveProperty('backendCompiler');
+  expect(observed).not.toHaveProperty('ownerCompilers');
+  expect(observed.backendCompilers).toEqual([compiler(22)]);
+  expect(await read()).not.toHaveProperty('backendCompilers');
 });
 
 it('requires the ordinary guardian-to-backend parent relationship before investigating any compiler', async () => {
   vi.mocked(fs.readFile).mockResolvedValueOnce('PPid:\t' + ownerPid + '\n');
   await expect(read()).rejects.toThrow('Native parent');
-  expect(observePairCompiler).not.toHaveBeenCalled();
+  expect(observePairCompilers).not.toHaveBeenCalled();
 });
 
 it('propagates failed compiler attestation instead of treating it as absence', async () => {
-  vi.mocked(observePairCompiler).mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('Changed backend image'));
+  vi.mocked(observePairCompilers).mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('Changed backend image'));
   await expect(read()).rejects.toThrow('Changed backend image');
   expect(live.close).toHaveBeenCalledOnce();
 });
 
 it.each([0, 1, 2.5, ownerPid, guardianPid, backendPid, worker, 21])('refuses backend compiler PID %s both live and from a receipt', async pid => {
   const initial = await read();
-  const pair = { ownerCompiler: compiler(21), backendCompiler: compiler(pid) };
+  const pair = { ownerCompilers: [compiler(21)], backendCompilers: [compiler(pid)] };
   expect(() => assertSystemPairMembers({ ...initial, ...pair }, [])).toThrow('compiler');
-  vi.mocked(observePairCompiler).mockResolvedValueOnce(pair.ownerCompiler).mockResolvedValueOnce(pair.backendCompiler);
+  vi.mocked(observePairCompilers).mockResolvedValueOnce(pair.ownerCompilers).mockResolvedValueOnce(pair.backendCompilers);
   await expect(read()).rejects.toThrow('compiler');
   expect(live.close).toHaveBeenCalledTimes(2);
 });

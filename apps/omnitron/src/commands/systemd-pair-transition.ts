@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readOwnedServiceBytes } from './service-record.js';
 import { parsePairPlan } from './systemd-pair-plan.js';
 import { systemPairUnit, systemPairHost, lockSystemPair, type SystemPairRequest } from './systemd-pair.js';
-import { transitionSession } from './systemd-pair-session.js';
+import { recordPairRefusal, transitionSession } from './systemd-pair-session.js';
 import { pairFrames, type NativeRequest, type PairTask } from './systemd-pair-worker.js';
 import type { NativePairSite } from './systemd-pair-driver.js';
 
@@ -31,11 +31,12 @@ const modules = new Set(['systemd-pair', 'systemd-pair-session', 'systemd-pair-t
   'systemd-pair-driver', 'systemd-pair-plan', 'service-resident-pair', 'service-record', 'system-guardian-unit',
   'system-guardian-cgroup', 'system-pair-update', 'system-pair-admission', 'system-pair-update-observation',
   'system-pair-projects', 'systemd-pair-compiler', 'system-pair-compiler', 'runtime-update', 'runtime-update-host',
-  'runtime-observation', 'runtime-installation']);
+  'runtime-observation', 'runtime-installation', 'system-pair-children', 'system-pair-compilers',
+  'runtime-update-processes', 'runtime-update-cold-controller', 'runtime-restart', 'service-resident-pair-worker']);
 export function pairFailureSite(step: unknown, stack: string) {
   const stage = typeof step === 'string' && methods.has(step) ? step : 'worker';
   for (const line of stack.slice(0, 8192).split('\n')) {
-    const frame = /^ +at .*\/(?:commands|daemon)\/([a-z-]{1,48})\.(?:ts|js):([1-9]\d{0,5}):[1-9]\d{0,5}\)?$/.exec(line);
+    const frame = /^ +at .*\/(?:commands|daemon|shared|project)\/([a-z-]{1,48})\.(?:ts|js):([1-9]\d{0,5}):[1-9]\d{0,5}\)?$/.exec(line);
     if (frame && modules.has(frame[1]!)) return stage + ' ' + frame[1] + ':' + frame[2];
   }
   return stage;
@@ -111,8 +112,13 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
   const code = await closed;
   const result = session.result();
   if (code !== 0 || !result || (failure && result.phase !== 'rolled-back' && result.phase !== 'aborted')) {
+    const location = failure ?? pairFailureSite(null, diagnostic);
+    if (task.operation === 'prepare') {
+      try { recordPairRefusal(task.hostReview, task.request.revision, location); }
+      catch { /* A diagnostic is never an acknowledgement or an action. */ }
+    }
     if (failure) throw Error('System transition lost a native confirmation (' + failure + '). Inspect the reviewed instance and operator receipts');
-    throw Error('System transition did not complete (' + pairFailureSite(null, diagnostic) + '). Inspect the current instance receipt before recovery');
+    throw Error('System transition did not complete (' + location + '). Inspect the current instance receipt before recovery');
   }
   return result;
 }
@@ -135,6 +141,7 @@ export async function systemTransitionCommand(operation: string, options: Transi
     const site = { account, home: instance, state };
     const task: PairTask = { operation, uid, gid, instance, request: { ...binding.request, revision: Number(revision),
       ...(binding.previousBackend && { previousBackend: binding.previousBackend }) },
+      classicParents: binding.apps.filter(app => app.native).map(app => app.handleKey).sort(),
       hostReview, stackReviews: binding.stackReviews, ...(review && { review }),
       ...(binding.projects && { projects: binding.projects }) };
     const properties = workerProperties(site, task.request, group);

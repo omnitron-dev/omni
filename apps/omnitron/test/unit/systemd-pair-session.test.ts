@@ -19,6 +19,7 @@ it('reports only a known method and the first allowlisted source location', () =
   const trace = 'Error: private input\n    at native (file:///private/dist/commands/systemd-pair.js:127:4)\n' +
     '    at file:///private/dist/commands/systemd-pair-session.js:222:14';
   expect(pairFailureSite('bind', trace)).toBe('bind systemd-pair:127');
+  expect(pairFailureSite('attest', '    at /srv/shared/system-pair-compilers.js:45:6')).toBe('attest system-pair-compilers:45');
   expect(pairFailureSite('private request', trace)).toBe('worker systemd-pair:127');
   expect(pairFailureSite(null, '    at file:///private/daemon/system-pair-admission.ts:37:1')).toBe('worker system-pair-admission:37');
   for (const line of ['    at /private/commands/private.js:7:1', '    at /private/commands/systemd-pair.js:2:3 private',

@@ -5,7 +5,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
-import { observePairCompiler } from '../../src/daemon/system-pair-compiler.js';
+import { observeApplicationChildren } from '../../src/daemon/system-pair-children.js';
+import type { RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtime-update.js';
+import { observePairCompilers } from '../../src/daemon/system-pair-compiler.js';
 
 vi.mock('@omnitron-dev/common/process-identity', () => ({ readProcessLifetime: vi.fn() }));
 
@@ -72,23 +74,44 @@ async function fixture(change?: (packages: string) => void) {
   write(proc + '/cmdline', [binary, '--service=' + version, '--ping', ''].join('\0'));
   fs.symlinkSync(binary, proc + '/exe');
   return { proc, root, binary, children,
-    observe: (known = [worker]) => observePairCompiler(home, artifact, owner, known) };
+    observe: (known = [worker]) => observePairCompilers(home, artifact, owner, known) };
 }
 
 it('binds the sole extra process of a loader thread to the platform dependency of the sealed runtime', async () => {
   const { observe } = await fixture();
-  await expect(observe()).resolves.toEqual({ pid, lifetime: born(pid), version, packageIndex: 2,
-    sha256: createHash('sha256').update(bytes).digest('hex') });
+  await expect(observe()).resolves.toEqual([{ pid, lifetime: born(pid), version, packageIndex: 2,
+    sha256: createHash('sha256').update(bytes).digest('hex') }]);
 });
 
 it('never claims a known worker or selects among multiple unaccounted children', async () => {
   const { children, observe } = await fixture();
   await expect(observe([worker, pid])).resolves.toBeUndefined();
-  write(children, pid + ' 94 ');
+  write(children, Array.from({ length: 17 }, (_, i) => pid + i).join(' '));
   await expect(observe()).resolves.toBeUndefined();
   write(children, '');
   await expect(observe()).resolves.toBeUndefined();
   expect(readProcessLifetime).not.toHaveBeenCalledWith(pid);
+});
+
+it('proves all direct loaders of one role in PID order, or none when any membership is wrong', async () => {
+  const { proc, binary, children, observe } = await fixture();
+  const other = home + '/proc/94';
+  write(children, '94 ' + pid);
+  write(other + '/status', 'PPid:\t' + owner + '\n');
+  write(other + '/cmdline', [binary, '--service=' + version, '--ping', ''].join('\0'));
+  fs.symlinkSync(binary, other + '/exe');
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  await expect(observe()).resolves.toEqual([pid, 94].map(id =>
+    ({ pid: id, lifetime: born(id), version, packageIndex: 2, sha256: hash })));
+  onArguments = () => write(children, String(pid));
+  await expect(observe()).rejects.toThrow(/compiler changed/);
+  onArguments = undefined;
+  write(children, pid + ' 94');
+  fs.appendFileSync(other + '/cmdline', 'extra\0');
+  await expect(observe()).resolves.toBeUndefined();
+  fs.copyFileSync(proc + '/cmdline', other + '/cmdline');
+  write(other + '/status', 'PPid:\t88\n');
+  await expect(observe()).resolves.toBeUndefined();
 });
 
 it('rechecks ambiguous membership before proving the remaining child', async () => {
@@ -96,7 +119,7 @@ it('rechecks ambiguous membership before proving the remaining child', async () 
   write(children, pid + ' 94 ');
   const result = observe();
   write(children, pid + ' ');
-  await expect(result).resolves.toMatchObject({ pid, lifetime: born(pid) });
+  await expect(result).resolves.toMatchObject([{ pid, lifetime: born(pid) }]);
   expect(readProcessLifetime).not.toHaveBeenCalledWith(94);
 });
 
@@ -158,4 +181,19 @@ it.each([owner, pid])('refuses a lifetime change of process %i during verificati
   vi.mocked(readProcessLifetime).mockImplementation(n =>
     ({ state: 'alive', identity: born(n === changed && ++seen > 1 ? n + 1 : n) }));
   await expect(observe()).rejects.toThrow('compiler changed');
+});
+
+it('records only a nominated application child without exposing arguments or accepting multiple children', async () => {
+  const { proc, children, binary } = await fixture();
+  const name = 'one/main/service';
+  write(home + '/proc/' + owner + '/task/' + owner + '/children', '');
+  const apps = [{ name, generation: 'app', status: 'online', pid: owner }] as RuntimeUpdateStatusObservation['apps'];
+  expect(observeApplicationChildren(apps, [])).toEqual([]);
+  write(proc + '/cmdline', binary + '\0argument-that-stays-private\0');
+  const proof = observeApplicationChildren(apps, [name]);
+  expect(proof).toMatchObject([{ pid, lifetime: born(pid), parentPid: owner, parentLifetime: born(owner),
+    handleKey: name, generation: 'app', executable: binary, sha256: createHash('sha256').update(bytes).digest('hex') }]);
+  expect(JSON.stringify(proof)).not.toContain('argument-that-stays-private');
+  write(children, pid + ' 98');
+  expect(() => observeApplicationChildren(apps, [name])).toThrow('Ambiguous');
 });

@@ -114,6 +114,20 @@ export interface RuntimeCompilerIdentity {
   sha256: string;
 }
 
+/** A direct application subprocess. Raw arguments never enter a receipt. */
+export interface RuntimeApplicationChild {
+  handleKey: string;
+  generation: string;
+  parentPid: number;
+  parentLifetime: string;
+  pid: number;
+  lifetime: string;
+  executable: string;
+  sha256: string;
+  commandSha256: string;
+  argumentsSha256: string;
+}
+
 export interface RuntimeUpdateIdentity extends RuntimeUpdateOwner {
   backend: string;
   owner: string;
@@ -126,8 +140,9 @@ export interface RuntimeUpdateIdentity extends RuntimeUpdateOwner {
   revision: number;
   retiredPids: number[];
   /** Sealed Linux compiler children are distinct from applications and supervisors. */
-  ownerCompiler?: RuntimeCompilerIdentity;
-  backendCompiler?: RuntimeCompilerIdentity;
+  applicationChildren?: RuntimeApplicationChild[];
+  ownerCompilers?: RuntimeCompilerIdentity[];
+  backendCompilers?: RuntimeCompilerIdentity[];
   /** Protocol 1 owner snapshot at review. Older receipts record only the PIDs. */
   processInventory?: { epoch: number; digest: string };
 }

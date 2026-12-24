@@ -1,9 +1,10 @@
+import { pairCompilers } from '../shared/system-pair-compilers.js';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 
-import type { RuntimeUpdatePlan, SystemPairProject } from '../shared/dto/runtime-update.js';
+import type { RuntimeApplicationChild, RuntimeUpdateIdentity, RuntimeUpdatePlan, SystemPairProject } from '../shared/dto/runtime-update.js';
 import { validReleaseConsumer } from '../shared/release-consumer.js';
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
@@ -87,6 +88,7 @@ interface PairApplication {
   handleKey: string;
   pid: number | null;
   generation: string;
+  native?: { artifact: string } | { directory: string };
   release: { id: string; manifestSha256: string } | null;
 }
 
@@ -181,7 +183,11 @@ export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
     pids.push(...new Set([...(app.pid === null ? [] : [app.pid]), ...children.map(row => row.pid)]));
     additionalWorkers += children.reduce((total, row) => total + row.instances - 1, 0);
     const release = origin.state === 'confirmed' ? origin.consumer ?? origin : null;
-    return { handleKey: app.name, pid: app.pid, generation: app.generation,
+    const native = app.mode === 'classic' && app.instances === 1 && !children.length && app.pid
+      ? origin.state === 'confirmed' ? { artifact: origin.artifactSha256 }
+        : { directory: pair.projects!.find(item => item.stack === stackOf(app.name))!.directory }
+      : undefined;
+    return { handleKey: app.name, pid: app.pid, generation: app.generation, ...(native && { native }),
       release: release && { id: release.releaseId, manifestSha256: release.manifestSha256 } };
   });
   requirePlan(unique([...pids, host.pids.owner]), 'overlapping PID identities');
@@ -193,6 +199,66 @@ export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
     ...(pair.projects && { projects: pair.projects }),
     apps, pids, additionalWorkers, stacks: host.stacks, resources: stackReviews.resources, infrastructureDigest: stackReviews.runtimes[2]!.intent,
   };
+}
+
+const applicationChild = z.strictObject({
+  handleKey: z.string(), generation: id, parentPid: positive, pid: positive,
+  parentLifetime: compiler.shape.lifetime, lifetime: compiler.shape.lifetime,
+  executable: absolute, sha256: sha, commandSha256: sha, argumentsSha256: sha,
+});
+
+/** Bind each direct child to a single classic application and a physical
+ * installation. A fresh owner may relocate a release, but only its platform
+ * binding suffix can change. No entry under another manifest is admitted. */
+export function checkApplicationChildren(binding: PairPlan, home: string, current: RuntimeUpdateIdentity,
+  reviewed?: readonly RuntimeApplicationChild[]) {
+  const children = current.applicationChildren;
+  if (children === undefined) return;
+  const original = binding.ownerId === current.ownerId;
+  requirePlan(Array.isArray(children) && children.length > 0 && children.length <= 16, 'invalid application child set');
+  const seen = new Set([current.ownerPid, current.guardianPid, current.backendPid, ...current.retiredPids]);
+  const parents = new Set<number>();
+  let previous = '';
+  for (const raw of children) {
+    const result = applicationChild.safeParse(raw);
+    requirePlan(result.success, 'invalid application child evidence');
+    const child = result.data;
+    const app = binding.apps.find(item => item.handleKey === child.handleKey);
+    requirePlan(app?.native && child.handleKey > previous && !seen.has(child.pid) && child.pid > 1 &&
+      current.retiredPids.includes(child.parentPid) && ![current.guardianPid, current.backendPid].includes(child.parentPid) &&
+      !parents.has(child.parentPid) && (original ? child.parentPid === app.pid && child.generation === app.generation :
+        child.generation !== app.generation) && child.parentLifetime.slice(0, 37) === current.ownerLifetime.slice(0, 37) &&
+      child.lifetime.slice(0, 37) === current.ownerLifetime.slice(0, 37) &&
+      /^\d{1,20}$/.test(current.ownerLifetime.slice(37)) &&
+      BigInt(child.parentLifetime.slice(37)) >= BigInt(current.ownerLifetime.slice(37)) &&
+      BigInt(child.lifetime.slice(37)) >= BigInt(child.parentLifetime.slice(37)), 'unbound application child');
+    previous = child.handleKey;
+    seen.add(child.pid);
+    parents.add(child.parentPid);
+    const identity = (file: string) => {
+      requirePlan(/^\/[a-zA-Z0-9._/-]{1,2048}$/.test(file), 'invalid native executable path');
+      if (app.release && app.native && 'artifact' in app.native) {
+        const prefix = posix.join(home, 'releases/.installed', app.release.manifestSha256, app.native.artifact) + '-';
+        requirePlan(file.startsWith(prefix) && /^[a-f0-9]{64}\/dist\/native\/[a-zA-Z0-9_-]+$/.test(file.slice(prefix.length)),
+          'application child is outside the selected release');
+        return file.slice(prefix.length + 64);
+      }
+      requirePlan(!app.release && app.native && 'directory' in app.native &&
+        posix.basename(posix.dirname(app.native.directory)) === 'releases', 'missing immutable project root');
+      const prefix = posix.join(posix.dirname(posix.dirname(app.native.directory)), 'native') + '/';
+      requirePlan(file.startsWith(prefix) && /^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/.test(file.slice(prefix.length)),
+        'application child is outside the immutable native directory');
+      return file;
+    };
+    const path = identity(child.executable);
+    if (reviewed) {
+      const prior = reviewed.find(item => item.handleKey === child.handleKey);
+      requirePlan(prior && (original ? isDeepStrictEqual(child, prior) :
+        prior.sha256 === child.sha256 && prior.argumentsSha256 === child.argumentsSha256 &&
+        identity(prior.executable) === path && child.lifetime !== prior.lifetime && child.parentLifetime !== prior.parentLifetime),
+      'application child differs from its review');
+    }
+  }
 }
 
 /** Compare the original admission, including the saved return image, before either native direction. */
@@ -219,17 +285,15 @@ export function assertPairPlan(binding: PairPlan, plan: RuntimeUpdatePlan): void
     before.owner === request.owner && before.guardian === request.guardian && before.backend === request.backend &&
     before.ownerCommit === binding.ownerCommit && before.backendCommit === binding.backendCommit &&
     target.artifact === request.target && target.commit === binding.targetCommit, 'native role, epoch or build mismatch');
+  checkApplicationChildren(binding, plan.instance, before);
   const retiring = new Set(before.retiredPids);
-  const compilers = new Set<number>();
-  for (const evidence of [before.ownerCompiler, before.backendCompiler]) {
-    if (evidence === undefined) continue;
+  for (const evidence of pairCompilers(before)) {
     const item = compiler.safeParse(evidence);
-    requirePlan(item.success && !compilers.has(item.data.pid) && !retiring.has(item.data.pid) && item.data.pid !== before.ownerPid &&
+    requirePlan(item.success && item.data.packageIndex <= 200_000 &&
       item.data.lifetime.slice(0, 37) === before.ownerLifetime.slice(0, 37) &&
       /^\d{1,20}$/.test(before.ownerLifetime.slice(37)) &&
       BigInt(item.data.lifetime.slice(37)) >= BigInt(before.ownerLifetime.slice(37)),
     'invalid or overlapping compiler evidence');
-    compilers.add(item.data.pid);
   }
   requirePlan(retiring.size === before.retiredPids.length && !retiring.has(before.ownerPid) &&
     before.retiredPids.every(pid => positive.safeParse(pid).success) &&

@@ -1,3 +1,4 @@
+import { pairCompilers } from '../shared/system-pair-compilers.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -6,7 +7,7 @@ import { observeServiceFence, guardianControlGroup, guardianGroupIdentity, check
   verifyStoppedServiceGroup } from '../daemon/system-guardian-cgroup.js';
 import type { RuntimeUpdateIdentity } from '../shared/dto/runtime-update.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from './service-units.js';
-import { attestPairCompiler } from './systemd-pair-compiler.js';
+import { attestApplicationChild, attestPairCompiler } from './systemd-pair-compiler.js';
 import type { ResidentPairReview } from './service-resident-pair.js';
 import { inspectSystemPair, systemPairHost, type SystemPairRequest } from './systemd-pair.js';
 
@@ -29,10 +30,13 @@ function kernelFence(os: PairHost, current: RuntimeUpdateIdentity, onlyOwner: bo
       new Set([...retiredPids, ownerPid]).size !== retiredPids.length + 1)
     throw Error('The system pair owner lifetime or process set changed');
   const members = [ownerPid, ...workers];
-  const compiler = current.ownerCompiler;
-  if (compiler !== undefined) {
-    if (!compiler || !Number.isSafeInteger(compiler.pid) || compiler.pid < 1 || compiler.pid === ownerPid || retiredPids.includes(compiler.pid))
-      throw Error('The owner compiler must be distinct from all application and supervision processes');
+  pairCompilers(current);
+  const { ownerCompilers, backendCompilers } = current;
+  for (const child of current.applicationChildren ?? []) {
+    attestApplicationChild(home, ownerPid, owner, child);
+    members.push(child.pid);
+  }
+  for (const compiler of ownerCompilers ?? []) {
     attestPairCompiler(home, ownerPid, current.owner, owner, compiler);
     members.push(compiler.pid);
   }
@@ -42,20 +46,17 @@ function kernelFence(os: PairHost, current: RuntimeUpdateIdentity, onlyOwner: bo
     return currentWorker.identity;
   });
   const identity = guardianGroupIdentity(path.join('/sys/fs/cgroup', owner), members);
-  const backendCompiler = current.backendCompiler;
   const backendFence = () => {
     if (!group) return null;
-    if (backendCompiler === undefined) return checkGuardianStopFence(group, guardianPid, backendPid);
-    if (!backendCompiler || retiredPids.includes(backendCompiler.pid) || members.includes(backendCompiler.pid))
-      throw Error('The backend compiler must be distinct from the owner, its compiler and retired processes');
-    const proof = checkPairBackendFence(group, guardianPid, backendPid, {
-      pid: backendCompiler.pid, lifetime: backendCompiler.lifetime,
-      attest: () => attestPairCompiler(home, backendPid, current.backend, group, backendCompiler, 'backend'),
-    });
-    return { ...proof, compiler: backendCompiler };
+    if (!backendCompilers) return checkGuardianStopFence(group, guardianPid, backendPid);
+    const proof = checkPairBackendFence(group, guardianPid, backendPid, backendCompilers.map(compiler => ({
+      pid: compiler.pid, lifetime: compiler.lifetime,
+      attest: () => attestPairCompiler(home, backendPid, current.backend, group, compiler, 'backend'),
+    })));
+    return { ...proof, compilers: backendCompilers };
   };
   return {
-    owner: { group: owner, identity, lifetimes, ...(compiler && { compiler }) },
+    owner: { group: owner, identity, lifetimes, ...(ownerCompilers && { compilers: ownerCompilers }) },
     backend: backendFence(),
   };
 }
@@ -145,9 +146,11 @@ export function pairDriver(site: NativePairSite, resident: ResidentPairReview, t
       const direction = current.owner === resident.to.owner ? 'target' : 'previous';
       const surviving = [current.ownerPid, ...current.retiredPids.filter(pid =>
         pid !== current.guardianPid && pid !== current.backendPid)];
-      if (current.ownerCompiler) surviving.push(current.ownerCompiler.pid);
+      pairCompilers(current);
+      for (const item of current.applicationChildren ?? []) surviving.push(item.pid);
+      for (const item of current.ownerCompilers ?? []) surviving.push(item.pid);
       const both = [...surviving, current.guardianPid, current.backendPid];
-      if (current.backendCompiler) both.push(current.backendCompiler.pid);
+      for (const item of current.backendCompilers ?? []) both.push(item.pid);
       const before = await observeServiceFence(both, () => attest(current));
       const full = () => {
         revalidate();

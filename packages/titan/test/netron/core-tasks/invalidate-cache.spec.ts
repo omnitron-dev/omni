@@ -24,6 +24,7 @@ describe('invalidate_cache core-task', () => {
 
     remotePeer = {
       services: servicesMap,
+      invalidatePendingDefinitions: vi.fn(),
       logger: mockLogger,
     } as any;
   });

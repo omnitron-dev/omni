@@ -20,15 +20,8 @@ import {
   decodePacket,
 } from '../../src/netron/packet/index.js';
 
-const skipIntegrationTests = process.env.USE_MOCK_REDIS === 'true' || process.env.SKIP_DOCKER_TESTS === 'true';
-
-if (skipIntegrationTests) {
-  console.log('⏭️  Skipping remote-peer.spec.ts - integration test with async RPC behavior');
-}
-
-const describeOrSkip = skipIntegrationTests ? describe.skip : describe;
-
-describeOrSkip('RemotePeer - Comprehensive Tests', () => {
+// The socket is local to this suite. Redis and Docker have no role in these packet tests.
+describe('RemotePeer - Comprehensive Tests', () => {
   let logger: any;
   let netron: Netron;
   let mockSocket: any;

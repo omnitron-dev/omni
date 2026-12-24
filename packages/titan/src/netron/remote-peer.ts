@@ -7,7 +7,9 @@ import type { ILogger } from '../types/logger.js';
  */
 import { EventEmitter } from '@omnitron-dev/eventemitter';
 import { TimedMap } from '@omnitron-dev/common';
-import { runWithInvocationContext, getInvocationAuthority } from './invocation-context.js';
+import {
+  runWithInvocationContext, getInvocationAuthority, getCurrentInvocationContext, getInvocationResponseContext,
+} from './invocation-context.js';
 
 // Use type-only import for INetron to break circular dependency
 import type { INetron, INetronOptions, EventSubscriber, RemotePeerSocket } from './interfaces/core-types.js';
@@ -237,6 +239,10 @@ export class RemotePeer extends AbstractPeer {
 
   /** Authentication context for this peer */
   private authContext?: AuthContext;
+
+  // Outbound authenticate changes identity on the other end of the socket.
+  // There is no local AuthContext for that login, including an ambiguous timeout.
+  private sentAuthentication = false;
 
   /**
    * Creates a new instance of RemotePeer.
@@ -807,6 +813,10 @@ export class RemotePeer extends AbstractPeer {
    * @returns {Promise<any>} A promise that resolves with the task's result
    */
   runTask(name: string, ...args: any[]) {
+    if (name === 'authenticate') {
+      this.sentAuthentication = true;
+      this.invalidatePendingDefinitions();
+    }
     return new Promise<any>((resolve, reject) => {
       this.sendRequest(
         TYPE_TASK,
@@ -1493,6 +1503,13 @@ export class RemotePeer extends AbstractPeer {
     return regex.test(serviceName);
   }
 
+  // query_interface has one transport timeout set by this peer's TimedMap.
+  // Joining a lookup never resets that timer or carries a caller's authority.
+  protected override canShareDiscovery(): boolean {
+    return !this.netron.authorizationManager && !this.authContext && !this.sentAuthentication
+      && !getCurrentInvocationContext() && !getInvocationResponseContext();
+  }
+
   /**
    * Override queryInterface to skip caching when authorization is present.
    * When auth is configured, each user gets a filtered definition based on their permissions,
@@ -1518,6 +1535,7 @@ export class RemotePeer extends AbstractPeer {
     );
 
     const definition = await this.queryInterfaceRemote(qualifiedName);
+    this.registerDiscoveredDefinition(definition);
 
     // Create interface directly without caching in interfaces Map
     // This ensures each user gets an interface bound to their filtered definition
@@ -1547,7 +1565,10 @@ export class RemotePeer extends AbstractPeer {
     if (!definition) {
       throw NetronErrors.serviceNotFound(qualifiedName);
     }
+    return definition;
+  }
 
+  protected override registerDiscoveredDefinition(definition: Definition): void {
     // Store the definition in local maps for future reference
     // Apply FIFO eviction to bound memory growth
     this.evictOldestIfNeeded(this.definitions, RemotePeer.MAX_SERVICE_DEFINITIONS, 'definitions');
@@ -1558,15 +1579,13 @@ export class RemotePeer extends AbstractPeer {
 
     this.logger.debug(
       {
-        serviceName: qualifiedName,
+        serviceName: serviceKey,
         definitionId: definition.id,
         methodCount: Object.keys(definition.meta.methods || {}).length,
         isAuthenticated: this.isAuthenticated(),
       },
       'Remote interface queried successfully'
     );
-
-    return definition;
   }
 
   /**
@@ -1694,6 +1713,7 @@ export class RemotePeer extends AbstractPeer {
    * @param {AuthContext} context - The authentication context to set
    */
   setAuthContext(context: AuthContext): void {
+    this.invalidatePendingDefinitions();
     this.authContext = context;
     this.logger.info({ userId: context.userId, roles: context.roles }, 'Authentication context set for peer');
   }
@@ -1702,6 +1722,7 @@ export class RemotePeer extends AbstractPeer {
    * Clear the authentication context for this peer
    */
   clearAuthContext(): void {
+    this.invalidatePendingDefinitions();
     this.authContext = undefined;
     this.logger.info('Authentication context cleared for peer');
   }

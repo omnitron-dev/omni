@@ -79,6 +79,7 @@ export async function invalidate_cache(
  */
 function invalidateServiceDefinitions(peer: RemotePeer, pattern?: string): number {
   let invalidatedCount = 0;
+  peer.invalidatePendingDefinitions(pattern);
 
   // If no pattern provided, clear all cached definitions
   if (pattern === undefined) {

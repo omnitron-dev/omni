@@ -200,12 +200,27 @@ const unix = new UnixTransport({
 // Connect to a remote Netron instance
 const peer = await netron.connect('ws://remote-host:8080');
 
-// Get a typed interface proxy for a remote service
-const authService = peer.getInterface<IAuthService>('Auth');
-
-// Call methods like local objects
-const result = await authService.signIn('user', 'pass');
+const catalog = await peer.queryInterface<{ list(): Promise<string[]> }>('Catalog');
+try {
+  const items = await catalog.list();
+  console.log(items.length);
+} finally {
+  await peer.releaseInterface(catalog);
+}
 ```
+
+### Concurrent discovery
+
+On the same `RemotePeer`, simultaneous lookups of the same normalized service
+name can share one pending `query_interface` request. `Catalog` and `Catalog@*`
+both request the latest version. Exact versions have separate requests.
+The first request owns the deadline. Release every acquired reference, even
+when multiple callers receive the same proxy.
+
+This optimization requires enabled caching and an unauthenticated peer
+without an authorization manager or invocation context. A failed lookup is
+discarded. Invalidation prevents an outstanding shared reply from repopulating
+the cache. The application still controls retries of service calls.
 
 ### Multi-Backend Client Routing
 

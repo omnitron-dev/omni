@@ -87,6 +87,10 @@ export abstract class AbstractPeer implements IPeer {
    */
   protected definitionCacheDisabled: boolean;
 
+  // Only the definition lookup is shared. Each waiter must acquire its own
+  // reference to the interface, including when the lookup was already pending.
+  private readonly pendingDefinitions = new Map<string, { promise: Promise<Definition>; invalidated: boolean }>();
+
   /**
    * Cache for compiled regex patterns used in wildcard matching.
    * Key is the pattern string, value is the compiled RegExp.
@@ -234,6 +238,14 @@ export abstract class AbstractPeer implements IPeer {
    */
   protected abstract queryInterfaceRemote(qualifiedName: string): Promise<Definition>;
 
+  /** Only transports with a peer-wide request deadline may opt in. */
+  protected canShareDiscovery(): boolean {
+    return false;
+  }
+
+  /** Publish a remote definition only after the lookup is still known to be current. */
+  protected registerDiscoveredDefinition?(definition: Definition): void;
+
   /**
    * Queries and retrieves an interface for a specified service.
    * Handles version resolution, caching, and interface creation.
@@ -282,23 +294,27 @@ export abstract class AbstractPeer implements IPeer {
     }
 
     if (!def) {
-      // Not in cache or invalidated, query remote peer
-      if (version === '*' || !version) {
-        // For wildcard version, find latest locally or query remote
+      try {
+        def = normalizedName === name
+          ? this.findLatestServiceVersion(name)
+          : this.getDefinitionByServiceName(normalizedName);
+      } catch {
+        const share = !this.definitionCacheDisabled && this.canShareDiscovery();
+        const pending = share ? this.pendingDefinitions.get(normalizedName) : undefined;
+        const lookup = pending ?? { promise: this.queryInterfaceRemote(normalizedName), invalidated: false };
+        if (share && !pending) this.pendingDefinitions.set(normalizedName, lookup);
         try {
-          def = this.findLatestServiceVersion(name);
-        } catch {
-          // If not found locally, query remote
-          def = await this.queryInterfaceRemote(name);
-        }
-      } else {
-        // For specific version, try local first then remote
-        const exactKey = `${name}@${version}`;
-        try {
-          def = this.getDefinitionByServiceName(exactKey);
-        } catch {
-          // If not found locally, query remote
-          def = await this.queryInterfaceRemote(exactKey);
+          def = await lookup.promise;
+          if (lookup.invalidated || (share && !this.canShareDiscovery())) {
+            throw Errors.conflict('Service discovery was invalidated');
+          }
+          if (pending) return this.queryInterfaceByDefId(def.id, def);
+          this.registerDiscoveredDefinition?.(def);
+        } finally {
+          // A retry or an invalidation may have installed a newer lookup.
+          if (share && this.pendingDefinitions.get(normalizedName) === lookup) {
+            this.pendingDefinitions.delete(normalizedName);
+          }
         }
       }
 
@@ -466,6 +482,7 @@ export abstract class AbstractPeer implements IPeer {
    * peer.invalidateDefinitionCache();
    */
   invalidateDefinitionCache(pattern?: string): number {
+    this.invalidatePendingDefinitions(pattern);
     let invalidatedCount = 0;
 
     // If no pattern, clear entire cache
@@ -500,9 +517,22 @@ export abstract class AbstractPeer implements IPeer {
    * @returns {number} The number of cache entries cleared
    */
   clearDefinitionCache(): number {
+    this.invalidatePendingDefinitions();
     const count = this.definitionCache.size;
     this.definitionCache.clear();
     return count;
+  }
+
+  /** @internal Discard late replies without unregistering live interfaces. */
+  invalidatePendingDefinitions(pattern?: string): void {
+    for (const [name, lookup] of this.pendingDefinitions) {
+      // A version-specific invalidation can also change the result of a
+      // pending "latest" lookup whose concrete version is not known yet.
+      if (pattern !== undefined && !this.matchesPattern(name, pattern) &&
+          (name.includes('@') || !pattern.includes('@') || !this.matchesPattern(name, pattern.split('@')[0]!))) continue;
+      lookup.invalidated = true;
+      this.pendingDefinitions.delete(name);
+    }
   }
 
   /**
@@ -537,6 +567,7 @@ export abstract class AbstractPeer implements IPeer {
    * This method is idempotent and safe to call multiple times.
    */
   disposeDefinitionCache(): void {
+    this.invalidatePendingDefinitions();
     this.definitionCache.dispose();
   }
 

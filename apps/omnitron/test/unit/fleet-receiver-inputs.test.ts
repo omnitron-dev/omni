@@ -13,7 +13,7 @@ const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
 const pretty = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 const pins = (file: string) => JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../../../../.xec/host-update', file), 'utf8'));
 const release = pins('linux-fs.json');
-const builds = pins('system-transition-builds.json');
+const builds = pins('receiver-builds.json');
 const verifier = { name: '@xec-sh/linux-fs', version: release.version, source: release.source, integrity: release.integrity,
   runId: release.runId, attempt: release.attempt, platform: 'linux', arch: 'x64', sha256: release.sha256['verify-tree-x64'] };
 const temporary: string[] = [];

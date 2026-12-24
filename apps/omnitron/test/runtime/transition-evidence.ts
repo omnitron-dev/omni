@@ -100,8 +100,8 @@ const publication = (version: string, commit: string, sha256: string) =>
   ({ version, commit, sources: ['registry', 'github'], packages: 35, sha256 });
 const prior = publication('0.4.29', 'bd36e151b30d9d0345a30635c2522e699b2914fe',
   'a7cc16048051d168567c1eca0581d639e36023414e3bff8844064da11528ef25');
-const next = publication('0.4.30', '8632fdf3b8fd014e27e063ab5a2f1a30125ce3f7',
-  '87e95a07579e4ea763a44c2d6168e40c69ced37217662c8347f0be05708e51d9');
+const next = publication('0.4.33', '3ac49820122cb240fd0542fda59d49d450c1571f',
+  '94a03b588e50db02359ccd91271aab92429c3a2b585bbbc5d729e9a7416bdbd2');
 const hash = (plan: unknown) => createHash('sha256').update(JSON.stringify(plan)).digest('hex');
 
 export function assertChangedSite(before: Status, after: Status) {
@@ -204,7 +204,7 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
         ownerBaseline: a, baseline: b, candidate: c, host, rollout: second.id,
         backendPublication: prior, publication: next,
         backendQualification: { workflowCommit: b.commit, sourceRun: 50630114063, sourceAttempt: 1 },
-        qualification: { workflowCommit: c.commit, sourceRun: 50670453497, sourceAttempt: 2 },
+        qualification: { workflowCommit: c.commit, sourceRun: 51607646619, sourceAttempt: 1 },
         pair: { ...pair, stackReviews, projects: bindings },
       };
       return { plan, revision, host, hostReview: hash(plan) };

@@ -102,7 +102,7 @@ function binding(bytes: Buffer) {
   return bindingSchema.parse(raw);
 }
 
-// This is the compact digest of .xec/host-update/system-transition-builds.json.
+// This receiver was qualified against the immutable .xec/host-update/receiver-builds.json.
 // Bind every native receipt including run and attempt.
 const baseBuilds = 'e0a86505de2f43b469934cb53fb8edbfe3af05cc8cb92dd97890ad51520cb5a1';
 

@@ -199,7 +199,8 @@ try {
     const { node, cli } = delivered ?? { node: sharedNode, cli: builds.operator + '/packages/0/dist/cli/omnitron.js' };
     let residentReview: string | undefined;
     const effects = async (review: string) => nativeEffects(await site.nativeReceipt(review), review, hostReview);
-    const invoke = async (operation: 'prepare' | 'apply' | 'recover', phase: string, review?: string) => {
+    type Operation = Parameters<typeof transitionArgv>[0]['operation'];
+    const dispatch = async (operation: Operation, review?: string) => {
       if (delivered) {
         mark('delivered-inspect-before-' + operation);
         await delivered.inspect(operation === 'recover' ? 'target' : 'original');
@@ -208,10 +209,13 @@ try {
         node, cli, planFile: file, hostReview, revision, review });
       assert.equal(argv[0], '/usr/bin/env');
       mark(prefix + '-' + operation);
-      const reply = await $.execute({
+      return $.execute({
         command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
         args: ['-n', '--', ...argv],
       });
+    };
+    const invoke = async (operation: Operation, phase: string, review?: string) => {
+      const reply = await dispatch(operation, review);
       if (reply.exitCode !== 0 || review && JSON.parse(reply.stdout)?.data?.phase !== phase) {
         if (review) {
           try {
@@ -252,6 +256,35 @@ try {
     const applied = await observer.read(true);
     assert.equal(applied.revision, revision + (fixed ? 0 : 1));
     assertChangedSite(host, applied.host);
+    if (prefix === 'retained') {
+      // Exercise only the candidate operator. The separately delivered operator
+      // may predate reconciliation. Keep private journal contents out of CI logs.
+      const snapshot = async () => {
+        const instance = await site.receipt();
+        const native = await site.nativeReceipt(review);
+        assert.equal(receiptSummary(instance, review).phase, 'accepted');
+        return { effects: nativeEffects(native, review, hostReview),
+          instance: createHash('sha256').update(instance).digest('hex'),
+          native: createHash('sha256').update(native).digest('hex') };
+      };
+      const original = await snapshot();
+      assert.equal(original.effects.length, 7);
+      assert(original.effects.every(effect => effect.completed));
+      const unchanged = async () => {
+        assert.deepEqual(await snapshot(), original, 'Reconciliation changed a journal or issued a native operation');
+        assert.deepEqual(await observer.read(true), applied, 'Reconciliation changed the selection, processes or generations');
+      };
+      await invoke('reconcile', 'accepted', review);
+      await unchanged();
+      const wrong = (review[0] === '0' ? '1' : '0') + review.slice(1);
+      const denied = await dispatch('reconcile', wrong);
+      assert.equal(denied.exitCode, 1);
+      const failure = denied.stderr.split('\n').find(line => line.startsWith('{"ok":false,'));
+      assert(failure && JSON.parse(failure).error === 'Use the original host, site and unconsumed system pair review',
+        'Expected refusal of an unrelated transition digest');
+      await unchanged();
+      mark('retained-verified-reconciliation');
+    }
     await verifyTransitionProjects(site);
     if (fixed) await verifyTransitionRelease(site);
     await invoke('recover', 'rolled-back', review);

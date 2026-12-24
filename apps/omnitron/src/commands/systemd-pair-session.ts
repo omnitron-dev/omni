@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { RuntimeApplicationChild, RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
+import type { RuntimeApplicationChild, RuntimeUpdateIdentity, RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import { runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { inspectTransition, nativePairDigest, pairDriver, type NativePairSite, type PairJournal } from './systemd-pair-driver.js';
@@ -108,6 +108,70 @@ export function checkActiveReceipt(value: unknown, expected: string, phase: Runt
   return record;
 }
 
+/** An incomplete dispatch, an extra intent or any action in the reverse direction is outside this observation. */
+function completedReplacement(entry: RecordFile) {
+  const started = entry.started?.target;
+  const forward = [
+    { action: 'stop', role: 'backend', direction: 'previous' },
+    { action: 'stop', role: 'owner', direction: 'previous' },
+    { action: 'replace', role: 'owner', direction: 'target' },
+    { action: 'replace', role: 'backend', direction: 'target' },
+    { action: 'reload', role: 'owner', direction: 'target' },
+    { action: 'start', role: 'owner', direction: 'target' },
+    { action: 'start', role: 'backend', direction: 'target' },
+  ] satisfies Parameters<PairJournal>[0][];
+  if (!started || !Number.isSafeInteger(started.pid) || started.pid < 2 || !started.lifetime ||
+      !isDeepStrictEqual(entry.started, { target: { pid: started.pid, lifetime: started.lifetime } }) ||
+      !isDeepStrictEqual(entry.effects, forward.map(intent => ({ intent, completed: true }))))
+    throw Error('Reconciliation requires exactly one completed forward system pair replacement');
+  return started;
+}
+
+/** Re-read a clean acceptance without changing it. Only the specified refusal
+ * may advance to accepted, retaining its original error and six timestamps. */
+function checkReconciliationReceipt(receipt: RuntimeUpdateReceipt) {
+  const accepted = receipt.phase === 'accepted';
+  const clean = accepted && !Object.hasOwn(receipt, 'error');
+  const phases = ['draining', 'stopping', 'starting', 'verifying', ...(clean ? [] : ['failed', 'recovery-required']),
+    ...(accepted ? ['accepted'] : [])];
+  const times = receipt.phaseEnteredAt;
+  const expected = {
+    protocol: 1, digest: receipt.digest, plan: receipt.plan, phase: accepted ? 'accepted' : 'recovery-required',
+    phaseEnteredAt: times, updatedAt: times?.[receipt.phase],
+    ...(!clean && { error: 'Retained infrastructure changed during replacement' }),
+    ...(accepted ? { acceptance: receipt.acceptance } :
+      { recoveryError: 'Infrastructure changed while preparing to retire the system pair' }),
+  };
+  if (!receipt.plan.configuration || !times || !isDeepStrictEqual(Object.keys(times), phases) ||
+      Object.values(times).some((time, index, all) => !Number.isFinite(Date.parse(time)) ||
+        new Date(time).toISOString() !== time || index > 0 && time < all[index - 1]!) ||
+      !isDeepStrictEqual(receipt, expected) || (accepted && !receipt.acceptance))
+    throw Error('Receipt is outside the reviewed infrastructure reconciliation');
+}
+
+function confirmReconciliation(prior: RuntimeUpdateReceipt, result: RuntimeUpdateReceipt, live: RuntimeUpdateIdentity) {
+  checkReconciliationReceipt(result);
+  const { recoveryError: _removed, ...previous } = prior;
+  const accepted = result.acceptance;
+  const expected = prior.phase === 'accepted' ? prior : { ...previous, phase: 'accepted', acceptance: accepted,
+    updatedAt: result.updatedAt, phaseEnteredAt: { ...prior.phaseEnteredAt, accepted: result.updatedAt } };
+  if (!isDeepStrictEqual(expected, result) || !accepted || accepted.ownerId !== live.ownerId ||
+      accepted.stacks.length !== prior.plan.stacks.length || accepted.watches.length ||
+      !isDeepStrictEqual(accepted.console, { artifact: null, commit: null }))
+    throw Error('The replacement acceptance does not match the observed transition');
+  for (const [index, stack] of prior.plan.stacks.entries()) {
+    const current = accepted.stacks[index]!;
+    if (current.project !== stack.project || current.stack !== stack.stack ||
+        !isDeepStrictEqual(current.selection, stack.selection) || current.apps.length !== stack.apps.length ||
+        stack.apps.some(app => {
+          const next = current.apps.find(item => item.handleKey === app.handleKey);
+          return !next?.generation || next.generation === app.generation || next.health !== 'healthy' ||
+            !isDeepStrictEqual(next.release, app.release);
+        }))
+      throw Error('Reconciliation requires all reviewed stacks and healthy replacement generations');
+  }
+}
+
 export interface TransitionResult {
   review: string;
   hostReview: string;
@@ -129,6 +193,11 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         operation === 'apply' && entry.effects.length) throw Error('Use the original host, site and unconsumed system pair review');
     task.resident = entry.resident;
   }
+  const reconcile = operation === 'reconcile';
+  const replacement = reconcile ? completedReplacement(entry!) : undefined;
+  let initial: RuntimeUpdateReceipt | undefined;
+  let live: RuntimeUpdateIdentity | undefined;
+  let observations = 0;
   let driver: ReturnType<typeof pairDriver> | undefined;
   let token = '', nativeReview = '';
   let original: ResidentPairReview;
@@ -144,13 +213,17 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         plan.systemPair.residentReview !== original.review || review && runtimeUpdatePlanDigest(plan) !== review)
       throw Error('The active plan, service selection or native binding changed');
   };
+  const readActive = () => readPairReceipt({ ...site, record: original.to.record,
+    from: { owner: original.from.owner, backend: original.from.guardian },
+    to: { owner: original.to.owner, backend: original.to.guardian } }, task.uid) as RuntimeUpdateReceipt;
+  const unchanged = () => {
+    if (!initial || !isDeepStrictEqual(initial, readActive()) || !isDeepStrictEqual(store.load(review!), entry))
+      throw Error('Original reconciliation records changed during observation');
+  };
   const admitted = (phase: RuntimeUpdateReceipt['phase'] | 'incomplete-start') => {
-    if (!entry || !review || !checked || operation === 'prepare' ||
+    if (!entry || !review || !checked || operation === 'prepare' || reconcile ||
         operation === 'recover' && ['stopping', 'starting'].includes(phase)) throw Error('Missing live system pair admission');
-    const request = { ...site, record: original.to.record,
-      from: { owner: original.from.owner, backend: original.from.guardian },
-      to: { owner: original.to.owner, backend: original.to.guardian } };
-    const observed = readPairReceipt(request, task.uid) as RuntimeUpdateReceipt;
+    const observed = readActive();
     if (phase === 'incomplete-start' && !['failed', 'recovery-required', 'starting'].includes(observed?.phase))
       throw Error('Not an incomplete start');
     const receipt = checkActiveReceipt(observed, review, phase === 'incomplete-start' ? observed.phase : phase);
@@ -172,12 +245,14 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
   };
   const handle = (request: NativeRequest) => {
     if (outcome) throw Error('The system pair operation is complete');
+    if (reconcile && request.method !== (!driver ? 'bind' : !checked ? 'validate' : observations < 2 ? 'attest' : 'result'))
+      throw Error('Reconciliation only permits validating and observing the replacement');
     if (request.method === 'bind') {
       if (driver) throw Error('System pair already bound');
       checkResident(request.resident, task);
       original = request.resident;
       if (entry && !isDeepStrictEqual(entry.resident, original)) throw Error('Different resident receipt');
-      token = operation === 'recover' ? entry!.token : inspectTransition(site, original).token;
+      token = operation === 'recover' || reconcile ? entry!.token : inspectTransition(site, original).token;
       if (entry && token !== entry.token) throw Error('Unit definitions, mount policy or physical instance changed');
       nativeReview = nativePairDigest(token, original, hostReview);
       driver = pairDriver(site, original, token, (effect, done) => {
@@ -193,12 +268,31 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
     switch (request.method) {
       case 'validate':
         validate(request.plan);
+        if (reconcile) {
+          const observed = readActive();
+          checkActiveReceipt(observed, review!, observed.phase);
+          checkReconciliationReceipt(observed);
+          if (!isDeepStrictEqual(request.plan, observed.plan)) throw Error('Different reconciliation plan');
+          initial = observed;
+          unchanged();
+        }
         checked = true;
         return true;
       case 'attest': {
         // Only observation can wait out an extra process. Stop intents and
         // native operations are never part of a retry.
         const { ownerPid, guardianPid, backendPid, retiredPids } = request.current;
+        if (replacement) {
+          unchanged();
+          const current = request.current;
+          if (current.ownerPid !== replacement.pid || current.ownerLifetime !== replacement.lifetime ||
+              !current.ownerId || current.ownerId === binding.ownerId || current.revision !== original.revision ||
+              current.owner !== original.to.owner || current.backend !== original.to.backend || current.guardian !== original.to.guardian ||
+              current.ownerCommit !== binding.targetCommit || current.backendCommit !== binding.targetCommit ||
+              (current.applicationChildren?.length ?? 0) !== (entry!.applicationChildren?.length ?? 0) ||
+              (live && !isDeepStrictEqual(current, live)))
+            throw Error('Reconciliation requires the same reviewed replacement owner and inventory');
+        }
         if (!Array.isArray(retiredPids) || !retiredPids.includes(guardianPid) ||
             !retiredPids.includes(backendPid) || guardianPid === backendPid)
           throw Error('Incomplete service attestation');
@@ -208,6 +302,11 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
         const pids = [ownerPid, ...retiredPids, ...pairCompilers(request.current).map(item => item.pid),
           ...(children ?? []).map(item => item.pid)];
         return observeServiceFence(pids, () => inspect(request.current)).then(() => {
+          if (reconcile) {
+            unchanged();
+            live = request.current;
+            observations++;
+          }
           attestedChildren = children;
           return true;
         });
@@ -278,10 +377,12 @@ export function transitionSession(binding: PairPlan, site: NativePairSite, task:
           if (previous && !isDeepStrictEqual(previous, prepared)) throw Error('Prior native dispatch exists for this review');
           if (!previous) store.save(prepared);
         } else {
-          const receipt = checkActiveReceipt(readPairReceipt({ ...site, record: original.to.record,
-            from: { owner: original.from.owner, backend: original.from.guardian },
-            to: { owner: original.to.owner, backend: original.to.guardian } }, task.uid), digest,
-          phase as RuntimeUpdateReceipt['phase']);
+          const receipt = checkActiveReceipt(readActive(), digest, phase as RuntimeUpdateReceipt['phase']);
+          if (reconcile) {
+            if (phase !== 'accepted' || !initial || !live || observations !== 2 || !isDeepStrictEqual(store.load(digest), entry))
+              throw Error('Missing final reconciliation evidence');
+            confirmReconciliation(initial, receipt, live);
+          }
           if (phase !== 'aborted') {
             const expected = phase === 'accepted' ? original.to : original.from;
             const accept = receipt.acceptance;

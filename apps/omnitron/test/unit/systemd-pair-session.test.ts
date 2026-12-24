@@ -1,15 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Readable } from 'node:stream';
 import { runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
+import * as journal from '../../src/daemon/runtime-update.js';
+import * as runtime from '../../src/daemon/runtime-update-host.js';
+import * as update from '../../src/daemon/system-pair-update.js';
+import * as defaults from '../../src/config/defaults.js';
+import * as residentService from '../../src/commands/service-resident-pair.js';
 import * as platform from '../../src/commands/systemd-pair.js';
 import * as native from '../../src/commands/systemd-pair-driver.js';
 import * as groups from '../../src/daemon/system-guardian-cgroup.js';
 import { checkActiveReceipt, recordPairEffect, transitionSession } from '../../src/commands/systemd-pair-session.js';
 import { parsePairPlan } from '../../src/commands/systemd-pair-plan.js';
-import { pairFrames, type PairTask } from '../../src/commands/systemd-pair-worker.js';
-import { pairFailureSite, workerProperties } from '../../src/commands/systemd-pair-transition.js';
+import { executePairTask, pairFrames, type PairTask, type NativeRequest } from '../../src/commands/systemd-pair-worker.js';
+import { pairFailureSite, systemTransitionCommand, workerProperties } from '../../src/commands/systemd-pair-transition.js';
 import { renderSystemdUnit } from '../../src/commands/service-units.js';
-import { systemPairPlanFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
+import { systemPairHandoffFixture, systemPairPlanFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
 
 const site = { account: 'resident', home: '/srv/fixture', state: '/var/lib/fixture' };
 const token = '7'.repeat(64);
@@ -27,8 +32,8 @@ it('reports only a known method and the first allowlisted source location', () =
     expect(pairFailureSite(undefined, line)).toBe('worker');
 });
 
-function fixture(project = false) {
-  const { raw, real } = project ? systemPairProjectFixture() : systemPairPlanFixture();
+function fixture(project: boolean | 'retained' = false) {
+  const { raw, real } = project === 'retained' ? systemPairHandoffFixture() : project ? systemPairProjectFixture() : systemPairPlanFixture();
   const bindings = real.systemPair!;
   const plan = parsePairPlan(raw, bindings.hostReview);
   const source = { ...raw.pair.restore, record: '8'.repeat(64) };
@@ -74,11 +79,14 @@ function fixture(project = false) {
   const receipt = vi.spyOn(platform, 'readPairReceipt');
   const phase = (current: string, extra: object = {}) =>
     receipt.mockReturnValue({ protocol: 1, digest, plan: real, phase: current, ...extra });
-  const open = (operation: PairTask['operation'], review = digest) => transitionSession(plan, site, {
+  const task = (operation: PairTask['operation'], review = digest): PairTask => ({
     operation, instance: site.home, uid: 999, gid: 999, hostReview: plan.hostReview,
-    request: { ...plan.request, revision: resident.revision }, stackReviews: plan.stackReviews,
+    request: { ...plan.request, revision: resident.revision, ...(plan.previousBackend && { previousBackend: plan.previousBackend }) },
+    stackReviews: plan.stackReviews,
     ...(operation !== 'prepare' && { review }), ...(plan.projects && { projects: plan.projects }),
-  }, store, () => ({ state: 'alive', identity: 'life-821' }));
+  });
+  const open = (operation: PairTask['operation'], review = digest) =>
+    transitionSession(plan, site, task(operation, review), store, () => ({ state: 'alive', identity: 'life-821' }));
   const bind = (session: ReturnType<typeof open>) => {
     expect(session.handle({ method: 'bind', resident })).toBe(bindings.nativeReview);
     session.handle({ method: 'validate', plan: real });
@@ -92,8 +100,195 @@ function fixture(project = false) {
     expect(session.result()).toMatchObject({ phase: 'prepared', review: digest, applications: 2 });
     expect(effects).toEqual([]);
   };
-  return { bind, open, phase, real, prepare, effects, store, digest, resident, plan };
+  return { bind, open, task, phase, real, prepare, effects, store, digest, resident, plan };
 }
+
+function completedFixture() {
+  const f = fixture('retained');
+  f.prepare();
+  const journal = f.store.load(f.digest)!;
+  journal.started = { target: { pid: 821, lifetime: 'life-821' } };
+  const record = recordPairEffect(journal, f.store.save);
+  for (const [action, role, direction] of [
+    ['stop', 'backend', 'previous'], ['stop', 'owner', 'previous'],
+    ['replace', 'owner', 'target'], ['replace', 'backend', 'target'],
+    ['reload', 'owner', 'target'], ['start', 'owner', 'target'], ['start', 'backend', 'target'],
+  ] as const) {
+    record({ action, role, direction }, false);
+    record({ action, role, direction }, true);
+  }
+  const { owner, backend, guardian } = f.resident.to;
+  const current = { ...f.real.before, owner, backend, guardian, ownerId: 'replacement', ownerPid: 821, ownerLifetime: 'life-821',
+    ownerCommit: f.real.target.commit, backendCommit: f.real.target.commit };
+  const acceptance = {
+    owner, backend, guardian, ownerId: current.ownerId, console: { artifact: null, commit: null }, watches: [],
+    stacks: f.real.stacks.map(({ project, stack, selection, apps }) => ({ project, stack, selection,
+      apps: apps.map(({ handleKey, release, health }) => ({ handleKey, release, generation: 'new-' + handleKey, health })) })),
+  };
+  const phases = ['draining', 'stopping', 'starting', 'verifying', 'failed', 'recovery-required'];
+  const at = (index: number) => new Date(index * 1000).toISOString();
+  const phaseEnteredAt = Object.fromEntries(phases.map((phase, index) => [phase, at(index)]));
+  const error = 'Retained infrastructure changed during replacement';
+  const before = { phaseEnteredAt, error, updatedAt: at(5), recoveryError: 'Infrastructure changed while preparing to retire the system pair' };
+  const after = { phaseEnteredAt: { ...phaseEnteredAt, accepted: at(6) }, error, updatedAt: at(6), acceptance };
+  const result = { method: 'result', digest: f.digest, phase: 'accepted', plan: f.real } as const;
+  const attest = { method: 'attest', current } as const;
+  f.phase('recovery-required', before);
+  return { ...f, journal, before, after, result, attest };
+}
+
+describe('Observation of a completed retained transition', () => {
+  it.each(['confirmed', 'changed plan', 'changed selection'])('checks the original resident through the worker (%s)', async variant => {
+    const f = completedFixture();
+    const task = f.task('reconcile');
+    const session = transitionSession(f.plan, site, task, f.store);
+    const invoke = vi.fn(async (request: NativeRequest) => await session.handle(request));
+    const prepared = { protocol: 1 as const, plan: f.real, digest: f.digest };
+    const plan = variant === 'changed plan' ? { ...f.real, instance: '/other' } : f.real;
+    vi.spyOn(journal, 'readPreparedRuntimeUpdate').mockResolvedValue({ ...prepared, plan });
+    vi.spyOn(journal, 'readRuntimeUpdateReceipt').mockResolvedValue({ ...prepared, phase: 'recovery-required', ...f.before });
+    vi.spyOn(runtime, 'verifyRuntimeUpdateTarget').mockResolvedValue({
+      ...f.real.target, directory: '/fixture', node: '/fixture/node', cli: '/fixture/cli', nodeVersion: '24.10.0', platform: 'linux', arch: 'x64',
+    });
+    const resident = vi.spyOn(residentService, 'residentPairCommand').mockResolvedValue({
+      ...f.resident, active: f.resident.to, selectionRevision: f.resident.revision + Number(variant === 'changed selection'),
+    });
+    const observe = vi.spyOn(update, 'runSystemPairUpdate').mockImplementation(async ({ native, operation, digest }) => {
+      expect([operation, digest]).toEqual(['reconcile', f.digest]);
+      await native.attest(f.attest.current);
+      await native.attest(f.attest.current);
+      f.phase('accepted', f.after);
+      return { ...prepared, phase: 'accepted', ...f.after };
+    });
+    vi.spyOn(defaults, 'OMNITRON_HOME', 'get').mockReturnValue(site.home);
+    vi.spyOn(process, 'getuid').mockReturnValue(task.uid);
+    vi.spyOn(process, 'getgid').mockReturnValue(task.gid);
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+      const run = executePairTask(task, invoke);
+      if (variant === 'changed plan') {
+        await expect(run).rejects.toThrow('original retained plan');
+        expect(observe).not.toHaveBeenCalled();
+        expect(resident).not.toHaveBeenCalled();
+      } else if (variant === 'changed selection') {
+        await expect(run).rejects.toThrow('Incorrect resident selection');
+        expect(session.result()).toBeUndefined();
+      } else {
+        await run;
+        expect(invoke.mock.calls.map(([q]) => q.method)).toEqual(['bind', 'validate', 'attest', 'attest', 'result']);
+        expect(resident.mock.calls.map(([method, , review]) => [method, review])).toEqual([
+          ['verify', f.resident.review], ['verify', f.resident.review],
+        ]);
+        expect(session.result()?.phase).toBe('accepted');
+      }
+    } finally { Object.defineProperty(process, 'platform', platform); }
+    expect(f.effects).toEqual([]);
+  });
+
+  it('requires the exact CLI review before taking the native lock', async () => {
+    const lock = vi.spyOn(platform, 'lockSystemPair').mockImplementation(() => { throw Error('test lock'); });
+    const args = { account: site.account, instance: site.home, state: site.state, revision: '20', plan: '/admin/host.json', hostReview: token };
+    await expect(systemTransitionCommand('reconcile', args)).rejects.toThrow('exact review');
+    await expect(systemTransitionCommand('reconcile', { ...args, review: 'abc' })).rejects.toThrow('exact review');
+    expect(lock).not.toHaveBeenCalled();
+    await expect(systemTransitionCommand('reconcile', { ...args, review: token })).rejects.toThrow('test lock');
+  });
+
+  it('reuses the original token through two live confirmations, including an accepted recheck', async () => {
+    const f = completedFixture();
+    const inspect = vi.mocked(native.inspectTransition);
+    inspect.mockClear();
+    for (let round = 0; round < 2; round++) {
+      const session = f.open('reconcile');
+      const call = f.bind(session);
+      await call(f.attest);
+      await call(f.attest);
+      f.phase('accepted', f.after);
+      call(f.result);
+      expect(session.result()).toMatchObject({ phase: 'accepted', review: f.digest, applications: 2 });
+      expect(f.store.load(f.digest)).toEqual(f.journal);
+    }
+    expect(inspect).not.toHaveBeenCalled();
+    expect(f.effects).toEqual([]);
+  });
+
+  it('only rechecks a clean acceptance if its original history and receipt stay intact', async () => {
+    const f = completedFixture();
+    const { draining, stopping, starting, verifying } = f.before.phaseEnteredAt;
+    const { updatedAt, acceptance } = f.after;
+    const clean = { updatedAt, acceptance, phaseEnteredAt: { draining, stopping, starting, verifying, accepted: updatedAt } };
+    f.phase('accepted', { ...clean, recoveryError: f.before.recoveryError });
+    expect(() => f.bind(f.open('reconcile'))).toThrow('infrastructure reconciliation');
+    f.phase('accepted', clean);
+    const session = f.open('reconcile');
+    const call = f.bind(session);
+    await call(f.attest);
+    await call(f.attest);
+    f.phase('accepted', f.after);
+    expect(() => call(f.result)).toThrow('replacement acceptance');
+    f.phase('accepted', clean);
+    call(f.result);
+    expect(session.result()?.phase).toBe('accepted');
+    expect(f.store.load(f.digest)).toEqual(f.journal);
+    expect(f.effects).toEqual([]);
+  });
+
+  it('rejects missing, unconfirmed, duplicated, reordered and reverse actions', () => {
+    const f = completedFixture();
+    const { effects } = f.journal;
+    for (const changed of [effects.slice(1), effects.slice(0, -1), [...effects].reverse(), [...effects, effects[0]!],
+      [...effects, { intent: { action: 'stop', role: 'backend', direction: 'target' } as const, completed: false }],
+      ...effects.map((_, index) => effects.map((step, i) => ({ ...step, completed: index !== i })))]) {
+      f.store.save({ ...f.journal, effects: changed });
+      expect(() => f.open('reconcile')).toThrow('completed forward');
+    }
+    f.store.save({ ...f.journal, started: { ...f.journal.started, previous: f.journal.started!.target! } });
+    expect(() => f.open('reconcile')).toThrow('completed forward');
+  });
+
+  it('rejects a different error, missing or extra phases and any restoration evidence', () => {
+    const f = completedFixture();
+    const { phaseEnteredAt } = f.before;
+    for (const change of [{ error: 'another error' }, { recoveryError: '' }, { phaseEnteredAt: {} },
+      { phaseEnteredAt: { ...phaseEnteredAt, failed: f.before.updatedAt + '0' } },
+      { phaseEnteredAt: { ...phaseEnteredAt, 'stopping-candidate': f.before.updatedAt } },
+      { restoreAttempted: true }, { rollbackOwner: f.attest.current }, { acceptance: f.after.acceptance }]) {
+      f.phase('recovery-required', { ...f.before, ...change });
+      expect(() => f.bind(f.open('reconcile'))).toThrow('infrastructure reconciliation');
+    }
+  });
+
+  it('never dispatches native operations or accepts a result before both observations', async () => {
+    const f = completedFixture();
+    const call = f.bind(f.open('reconcile'));
+    for (const method of ['stop', 'stopped', 'unclaimed', 'retireEmpty', 'cold', 'startOwner', 'startGuardian'] as const)
+      expect(() => call({ method, direction: 'target', current: f.attest.current, pid: 821, lifetime: 'life-821' })).toThrow('only permits');
+    await call(f.attest);
+    expect(() => call(f.result)).toThrow('only permits');
+    expect(f.store.load(f.digest)).toEqual(f.journal);
+    expect(f.effects).toEqual([]);
+  });
+
+  it('refuses a changed owner, live inventory, journal or generation', async () => {
+    const f = completedFixture();
+    const call = f.bind(f.open('reconcile'));
+    const { current } = f.attest;
+    expect(() => call({ ...f.attest, current: { ...current, ownerLifetime: 'other' } })).toThrow('replacement owner');
+    await call(f.attest);
+    expect(() => call({ ...f.attest, current: { ...current, retiredPids: [...current.retiredPids, 73] } })).toThrow('inventory');
+    f.phase('recovery-required', { ...f.before, rollbackOwner: current });
+    expect(() => call(f.attest)).toThrow('changed');
+    f.phase('recovery-required', f.before);
+    await call(f.attest);
+    f.phase('accepted', f.after);
+    f.store.save({ ...f.journal, token: '0'.repeat(64) });
+    expect(() => call(f.result)).toThrow('final reconciliation');
+    f.store.save(f.journal);
+    f.after.acceptance.stacks[0]!.apps[0]!.generation = f.real.stacks[0]!.apps[0]!.generation!;
+    expect(() => call(f.result)).toThrow('replacement generations');
+  });
+});
 
 describe('Independent operator and instance protocol', () => {
   it('reobserves attestation but dispatches the journaled stop only once', async () => {

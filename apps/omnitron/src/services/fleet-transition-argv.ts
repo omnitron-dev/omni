@@ -9,7 +9,7 @@ interface InstalledTransition {
   instance: string;
   state: string;
   revision: number;
-  operation: FleetTransitionRequest['operation'];
+  operation: FleetTransitionRequest['operation'] | 'reconcile';
   review?: string | undefined;
 }
 

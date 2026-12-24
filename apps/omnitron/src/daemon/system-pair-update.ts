@@ -19,6 +19,7 @@ import { readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest, ty
 import { assertRetiringOwnerExited, assertRollbackStackScope, reviewRuntimeInfrastructure,
   withServingRollbackAdmission, type RuntimeUpdateCall } from './runtime-update-host.js';
 import { assertSystemPairRestart, createSystemPairAdmission } from './system-pair-admission.js';
+import { verifyPairPreservation } from './system-pair-handoff.js';
 import { checkPairProjects } from './system-pair-projects.js';
 import { assertNoSystemPairConsole, assertSystemPairStop, assertSystemPairAccount, assertSystemPairMembers,
   bindSystemPairProjects, observeSystemPair, reviewSystemPairStack, systemPairInventory,
@@ -211,14 +212,25 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     if ((plan.before.applicationChildren?.length ?? 0) !== (current.applicationChildren?.length ?? 0))
       throw new RuntimeObservationPending('applications', 'Waiting for reviewed application children');
     await assertNoSystemPairConsole(home);
-    if (!isDeepStrictEqual(await cold(current.backend, current.backend, invoke), plan.infrastructure))
-      throw new RuntimeObservationConflict('Retained infrastructure changed during replacement');
+    const observed = await cold(current.backend, current.backend, invoke);
+    if (!isDeepStrictEqual(observed, plan.infrastructure)) {
+      if (options.operation !== 'reconcile' || direction !== 'target' || !options.previousBackend || !plan.configuration)
+        throw new RuntimeObservationConflict('Retained infrastructure changed during replacement');
+      await verifyPairPreservation(plan, current, observed, options.previousBackend);
+    }
     await withSystemPairControl(home, current.backendPid, control =>
       createSystemPairAdmission(control).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current, inventory.targets));
     await checkPairProjects(plan);
     sameIdentity(current, (await read('verify', invoke)).current);
-    return { backend: current.backend, owner: current.owner, guardian: current.guardian, ownerId: current.ownerId,
+    const acceptance: RuntimeUpdateAcceptance = { backend: current.backend, owner: current.owner, guardian: current.guardian, ownerId: current.ownerId,
       console: { artifact: null, commit: null }, stacks, watches: [] };
+    if (options.operation === 'reconcile') {
+      const receipt = await readRuntimeUpdateReceipt(path.join(home, 'runtime/local-updates'));
+      if (!receipt || receipt.digest !== options.digest || receipt.digest !== runtimeUpdatePlanDigest(plan) ||
+          (receipt.phase === 'accepted' && !isDeepStrictEqual(receipt.acceptance, acceptance)))
+        throw new RuntimeObservationConflict('Serving evidence does not match the original system pair receipt');
+    }
+    return acceptance;
   };
 
   return {

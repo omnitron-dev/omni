@@ -1095,6 +1095,38 @@ install that operator. Qualify the installed command in an isolated systemd
 environment for the actual three artifacts before scheduling an interruption.
 The command is for cold maintenance. It interrupts all included applications.
 
+##### Confirm a completed replacement without restarting services
+
+On a retained backend, a cold start can switch an infrastructure manager
+from reconciliation to preservation. A strict digest mismatch can leave the
+instance receipt in `recovery-required` even when both replacement services
+and all new application generations are healthy. Inspect the original host
+plan, the seven native effects, and the instance receipt before proceeding.
+Use the original selection revision and both original review digests with
+a separately qualified administrator CLI that supports reconciliation.
+
+```sh
+omnitron --json service system-transition reconcile \
+  --account "$ACCOUNT" --instance "$INSTANCE" --state "$STATE" \
+  --revision "$REVISION" --plan "$PLAN_FILE" \
+  --host-review "$HOST_REVIEW" --review "$TRANSITION_REVIEW"
+```
+
+The command accepts only a complete forward dispatch and two identical
+observations of the replacement. It rechecks the installed release payloads,
+launch configuration, container identities and health. For a changed intent
+digest, the previous handoff checkpoint must reproduce the original digest.
+Exactly one local manager may have adopted its reviewed preservation receipt
+and retired its managed network cleanup. A missing checkpoint, another
+resource change or any rollback activity blocks acceptance.
+
+The only allowed transition is from the paired infrastructure refusals to
+`accepted` in the instance journal. A subsequent check compares the existing
+acceptance without rewriting it. This command cannot dispatch systemd actions,
+reissue an update or clear a controller delivery lease. Retain the original
+Fleet result separately. If evidence is incomplete, keep the original records
+for inspection and leave the serving generation in place.
+
 The owner and the selected backend can each keep up to 16 compiler services.
 A new release review may start the first set of backend compilers. Each role
 must use a single verified version and image. The reviewer binds the entire

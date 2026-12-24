@@ -29,8 +29,8 @@ const methods = new Set(['bind', 'validate', 'attest', 'stop', 'stopped', 'cold'
   'startGuardian', 'unclaimed', 'retireEmpty', 'result', 'stdin']);
 const modules = new Set(['systemd-pair', 'systemd-pair-session', 'systemd-pair-transition', 'systemd-pair-worker',
   'systemd-pair-driver', 'systemd-pair-plan', 'service-resident-pair', 'service-record', 'system-guardian-unit',
-  'system-guardian-cgroup', 'system-pair-update', 'system-pair-admission', 'system-pair-update-observation',
-  'system-pair-projects', 'systemd-pair-compiler', 'system-pair-compiler', 'runtime-update', 'runtime-update-host',
+  'system-guardian-cgroup', 'system-pair-update', 'system-pair-admission', 'system-pair-update-observation', 'system-pair-preservation',
+  'system-pair-projects', 'system-pair-handoff', 'systemd-pair-compiler', 'system-pair-compiler', 'runtime-update', 'runtime-update-host',
   'runtime-observation', 'runtime-installation', 'system-pair-children', 'system-pair-compilers',
   'runtime-update-processes', 'runtime-update-cold-controller', 'runtime-restart', 'service-resident-pair-worker']);
 export function pairFailureSite(step: unknown, stack: string) {
@@ -125,11 +125,11 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
 
 export async function systemTransitionCommand(operation: string, options: TransitionOptions) {
   const { account, instance, state, revision, hostReview, review } = options;
-  if ((operation !== 'prepare' && operation !== 'apply' && operation !== 'recover') ||
+  if ((operation !== 'prepare' && operation !== 'apply' && operation !== 'recover' && operation !== 'reconcile') ||
       !/^[1-9]\d*$/.test(revision) || !Number.isSafeInteger(Number(revision)) ||
       (operation === 'prepare' ? review !== undefined : !/^[0-9a-f]{64}$/.test(review ?? '')) ||
       !plain(instance) || !plain(state) || !plain(options.plan))
-    throw Error('Use prepare, then apply or recover with the exact review, instance and selection revision');
+    throw Error('Use prepare, then apply, reconcile or recover with the exact review, instance and selection revision');
   const release = lockSystemPair(account);
   try {
     const bytes = readOwnedServiceBytes(options.plan, 0, 4 * 1024 * 1024);

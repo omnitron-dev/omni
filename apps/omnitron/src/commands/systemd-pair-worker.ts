@@ -4,14 +4,14 @@ import { OMNITRON_HOME } from '../config/defaults.js';
 import { RuntimeObservationUnconfirmed } from '../daemon/runtime-observation.js';
 import { verifyRuntimeUpdateTarget } from '../daemon/runtime-update-host.js';
 import { runSystemPairUpdate, type SystemPairOperator } from '../daemon/system-pair-update.js';
-import { readRuntimeUpdateReceipt, runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
+import { readPreparedRuntimeUpdate, readRuntimeUpdateReceipt, runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
 import type { RuntimeUpdateIdentity, RuntimeUpdatePlan, SystemPairProject } from '../shared/dto/runtime-update.js';
 import type { PairPlan } from './systemd-pair-plan.js';
 import { callRuntime } from './runtime-update.js';
 import { confirmUnclaimedOwner, residentPairCommand, type ResidentPairRequest, type ResidentPairReview } from './service-resident-pair.js';
 
 export type PairTask = {
-  operation: 'prepare' | 'apply' | 'recover';
+  operation: 'prepare' | 'apply' | 'recover' | 'reconcile';
   request: Omit<ResidentPairRequest, 'hostReview'>;
   instance: string;
   uid: number;
@@ -44,17 +44,20 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
   if (process.platform !== 'linux' || task.uid !== process.getuid?.() || task.gid !== process.getgid?.() ||
       !task.uid || !task.gid || instance !== OMNITRON_HOME || !sha.test(hostReview) ||
       (request.backend === request.target) !== (request.previousBackend !== undefined) ||
-      !['prepare', 'apply', 'recover'].includes(operation) ||
+      !['prepare', 'apply', 'recover', 'reconcile'].includes(operation) ||
       (operation === 'prepare' ? review !== undefined || task.resident : !sha.test(review ?? '') || !task.resident))
     throw Error('Unbound system pair task');
-  const resident = operation === 'recover' ? task.resident! : await residentPairCommand('review', request);
+  const reconcile = operation === 'reconcile';
+  const resident = operation === 'recover' || reconcile ? task.resident! : await residentPairCommand('review', request);
   if (task.resident && !isDeepStrictEqual(resident, task.resident)) throw Error('The resident review changed');
   const nativeReview = await invoke({ method: 'bind', resident });
   if (typeof nativeReview !== 'string' || !sha.test(nativeReview)) throw Error('Missing native system pair binding');
   const runtime = await verifyRuntimeUpdateTarget(path.join(instance, 'runtime/releases', request.target), request.target);
   const check = async (direction: 'target' | 'previous') => {
+    if (reconcile && direction !== 'target') throw Error('Reconciliation requires the reviewed target');
     const observed = await residentPairCommand(direction === 'target' ? 'verify' : 'verify-restore', request, resident.review);
-    if (!isDeepStrictEqual(observed.active, direction === 'target' ? resident.to : resident.from))
+    if (!isDeepStrictEqual(observed.active, direction === 'target' ? resident.to : resident.from) ||
+        (reconcile && !isDeepStrictEqual(observed, { ...resident, active: resident.to })))
       throw Error('Incorrect resident selection after publication');
     return observed;
   };
@@ -73,9 +76,13 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
         throw Error('Reviewed system pair binding changed');
       await invoke({ method: 'validate', plan });
     },
-    async stop(current) { await invoke({ method: 'stop', current }); },
+    async stop(current) {
+      if (reconcile) throw Error('Reconciliation cannot retire a service');
+      await invoke({ method: 'stop', current });
+    },
     async stopped(current) { return (await invoke({ method: 'stopped', current })) === true; },
     async retireUnclaimed(current) {
+      if (reconcile) throw Error('Reconciliation cannot retire an owner');
       const proof = await invoke({ method: 'unclaimed' });
       if (!proof || typeof proof !== 'object') return null;
       const { pid, lifetime, retired } = proof;
@@ -89,6 +96,7 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
       return { pid, lifetime };
     },
     async start(plan, direction) {
+      if (reconcile) throw Error('Reconciliation cannot publish a selection or start a service');
       const receipt = await readRuntimeUpdateReceipt(path.join(instance, 'runtime/local-updates'));
       if (operation === 'prepare' || !review || !receipt || runtimeUpdatePlanDigest(plan) !== review ||
           receipt.digest !== review || receipt.phase !== (direction === 'target' ? 'starting' : 'restoring') ||
@@ -107,6 +115,17 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
       await invoke({ method: 'startGuardian', direction });
     },
   };
+  if (reconcile) {
+    // A renewed resident review would describe the replacement. Bind both
+    // original instance records to the administrator's journal before observing it.
+    const directory = path.join(instance, 'runtime/local-updates');
+    const prepared = await readPreparedRuntimeUpdate(directory);
+    const current = await readRuntimeUpdateReceipt(directory);
+    if (!prepared || !current || !request.previousBackend || prepared.digest !== review || current.digest !== review ||
+        !isDeepStrictEqual(prepared.plan, current.plan))
+      throw Error('Reconciliation requires the original retained plan and current receipt');
+    await native.validateRestore(current.plan);
+  }
   const result = await runSystemPairUpdate({ operation, ...(review && { digest: review }), instance,
     target: request.target, hostReview, nativeReview, residentReview: resident.review, native,
     ...(request.previousBackend && { previousBackend: request.previousBackend }),

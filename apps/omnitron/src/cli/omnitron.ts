@@ -412,14 +412,14 @@ service.command('system-delivery <operation>').allowExcessArguments(false)
   });
 
 service.command('system-transition <operation>').allowExcessArguments(false)
-  .description('Prepare, apply or recover one reviewed Linux system service transition')
+  .description('Prepare, apply, reconcile or recover a Linux system service transition. Reconcile only verifies a completed replacement')
   .requiredOption('--account <name>', 'Dedicated service account')
   .requiredOption('--instance <path>', 'Private instance home in the service mount view')
   .requiredOption('--state <path>', 'Physical instance directory')
   .requiredOption('--revision <number>', 'Reviewed native selection revision')
   .requiredOption('--plan <path>', 'Root-owned Xec host readiness plan')
   .requiredOption('--host-review <digest>', 'SHA-256 of the independently checked Xec plan')
-  .option('--review <digest>', 'Exact prepared transition digest for apply or recover')
+  .option('--review <digest>', 'Exact prepared transition digest for apply, reconcile or recover')
   .structuredAction(async (operation: string, options) => {
     const { systemTransitionCommand } = await import('../commands/systemd-pair-transition.js');
     const { emitInfo, emitJson } = await import('../commands/output.js');

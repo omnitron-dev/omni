@@ -197,11 +197,11 @@ overrides:
   '@types/react': 19.3.3
   mdast-util-to-markdown@2: 2.2.6
   react-router-dom: 7.18.7
-  '@xec-sh/core': 0.13.2
-  '@xec-sh/kit': 0.13.2
-  '@xec-sh/loader': 0.13.2
-  '@xec-sh/ops': 0.13.2
-  '@xec-sh/ssh': 0.13.2
+  '@xec-sh/core': 0.13.4
+  '@xec-sh/kit': 0.13.4
+  '@xec-sh/loader': 0.13.4
+  '@xec-sh/ops': 0.13.4
+  '@xec-sh/ssh': 0.13.4
 
 patchedDependencies:
   '@mui/material@9.6.0': f2d650af14b7748a4d46cb91486b047f085f1a1e823b71d6e8b667947845df19
@@ -246,14 +246,14 @@ importers:
         specifier: npm:typescript@^7.0.2
         version: typescript@7.0.2
       '@xec-sh/cli':
-        specifier: 0.13.2
-        version: 0.13.2
+        specifier: 0.13.4
+        version: 0.13.4
       '@xec-sh/kit':
-        specifier: 0.13.2
-        version: 0.13.2
+        specifier: 0.13.4
+        version: 0.13.4
       '@xec-sh/ops':
-        specifier: 0.13.2
-        version: 0.13.2
+        specifier: 0.13.4
+        version: 0.13.4
       add:
         specifier: ^2.0.9
         version: 2.0.9
@@ -351,20 +351,20 @@ importers:
         specifier: 1100.1.24
         version: 1100.1.24(@pnpm/logger@1100.0.0)
       '@xec-sh/core':
-        specifier: 0.13.2
-        version: 0.13.2
+        specifier: 0.13.4
+        version: 0.13.4
       '@xec-sh/kit':
-        specifier: 0.13.2
-        version: 0.13.2
+        specifier: 0.13.4
+        version: 0.13.4
       '@xec-sh/loader':
-        specifier: 0.13.2
-        version: 0.13.2
+        specifier: 0.13.4
+        version: 0.13.4
       '@xec-sh/ops':
-        specifier: 0.13.2
-        version: 0.13.2
+        specifier: 0.13.4
+        version: 0.13.4
       '@xec-sh/ssh':
-        specifier: 0.13.2
-        version: 0.13.2
+        specifier: 0.13.4
+        version: 0.13.4
       acorn:
         specifier: 8.19.0
         version: 8.19.0
@@ -1989,9 +1989,6 @@ importers:
       reflect-metadata:
         specifier: ^0.2.2
         version: 0.2.2
-      twilio:
-        specifier: '>=4.0.0'
-        version: 6.2.0(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0)
     devDependencies:
       '@omnitron-dev/eventemitter':
         specifier: workspace:*
@@ -5004,29 +5001,29 @@ packages:
   '@vitest/utils@5.0.5':
     resolution: {integrity: sha512-/rBu7gzLDQI/SC79Tn98b5DwOgaHU/Gt4I9OVeP3YofzNaYtbImRCOJQmT1S6vOJg9gEIlWC+r3QxKkjuSa1nQ==}
 
-  '@xec-sh/cli@0.13.2':
-    resolution: {integrity: sha512-aIWhcoXNX45JQHYGs9e0A+1Gffb6B3xFM3dna/ohWefqgP3qVQP4R8a912fsCR7jne+Zv6hkp0DvphkH61Wl/w==}
+  '@xec-sh/cli@0.13.4':
+    resolution: {integrity: sha512-ZxlU7N32p/bZ7/hKDi5iVyOpWnvApG6snP6mjI9DFXPJuePkIv8SErxqL7ZNrDEtL025xpPWj5su6e9+QVnbeA==}
     engines: {node: '>=22.18.0'}
     hasBin: true
 
-  '@xec-sh/core@0.13.2':
-    resolution: {integrity: sha512-Y9TothnDClBW88vOVqFyg1qaqyMxyxSzcEqpOuejS3prc0/DP8r3et1wLaRSuGrd/wrc4/deXFxVl+2DG4fNIA==}
+  '@xec-sh/core@0.13.4':
+    resolution: {integrity: sha512-9SfOuoKOh+GwCV3AShoqoungogKDtc/ghq6vMXB6N9Lb6yRIJi0unF0dbf5MJE96PiHvf9CMySKnYF25PxPsNA==}
     engines: {node: '>=20.19.0'}
 
-  '@xec-sh/kit@0.13.2':
-    resolution: {integrity: sha512-plDaNLkqC3LUG0hwu7hqqZn3nXyY8vFebhAWwy/pb3Lq1NJh2hXHVN8YEcoRZpWeVcVG9KDiI4NQcBUBIA+B1Q==}
+  '@xec-sh/kit@0.13.4':
+    resolution: {integrity: sha512-V3bqBnTi6b8WO64vhjikT91k8/KhvBDxV5QwO+12nu5EhPbf904q2ei+UN4QYLu0RiIow22SXqimOSDA/9nE+A==}
     engines: {bun: '>=1.2.0', node: '>=20.0.0'}
 
-  '@xec-sh/loader@0.13.2':
-    resolution: {integrity: sha512-X/IegPOANMwzNHFfD1L9kqmm2YJNoN+8kO2VbDIYsqDdwdDGlxgKuUVNMVZeVjPd7baSYx2sBk21Bevl58adCQ==}
+  '@xec-sh/loader@0.13.4':
+    resolution: {integrity: sha512-0Mft+tVpllGO6+r8CJdza4KEteKcXomO5qIEcgSdEY6Gjl4BoqzeEV4WFRt2qF6fYZw5pIAi8CSIQADMnHywXA==}
     engines: {node: '>=20.0.0'}
 
-  '@xec-sh/ops@0.13.2':
-    resolution: {integrity: sha512-oZTvkbU351PTU98tR2uZ4VQJ8gKN5JyMzIxGwXSAvanLIpo3AOYsv675SGe3DAclL1WzRKgfyqTt/fiGdKfzfw==}
+  '@xec-sh/ops@0.13.4':
+    resolution: {integrity: sha512-Y1dRxfKVQ8B5bcX3SmcFfY6hIS7cYWCSxpm2gnklXjOwpJC5Mt0COKGre0YaxxWU4awzPpedriUm4Yf//EPI5g==}
     engines: {node: '>=20.0.0'}
 
-  '@xec-sh/ssh@0.13.2':
-    resolution: {integrity: sha512-/tUnNUTcf5y5riVT/SXwupm8UcfHH6oa6tcQZkAVQO28f1Hlb/R9LsaIt0Zd0aBwQML7KCuC+JVWzStUeZsjlA==}
+  '@xec-sh/ssh@0.13.4':
+    resolution: {integrity: sha512-w7QWbxeN/GdNgkSAc44znLHZVnK4x/gisjLMe3miQkRYKZ1ccx3561s+26DhLNkEAHlRJN3lsbPkMV0pzBHntA==}
     engines: {node: '>=20.19.0'}
 
   '@xterm/addon-fit@0.11.0':
@@ -5105,10 +5102,6 @@ packages:
 
   add@2.0.9:
     resolution: {integrity: sha512-a6+u7hP0xmII7EBQenAIb6oMp9/vcW6EmrsD0ngUbLnE69Xtwj4yCbmHLUi5LZ6ggJB+AufHTaDbW1XBiYJwFw==}
-
-  agent-base@6.0.2:
-    resolution: {integrity: sha512-RZNwNclF7+MS/8bDg70amg32dyeZGZxiDuQmZxKLAlQjr3jGyLx+4Kkk58UO7D2QdgFIQCovuSuZESne6RG6XQ==}
-    engines: {node: '>= 6.0.0'}
 
   agent-base@7.1.4:
     resolution: {integrity: sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==}
@@ -5196,9 +5189,6 @@ packages:
   async@3.2.6:
     resolution: {integrity: sha512-htCUDlxyyCLMgaM3xXg0C0LW2xqfuQ6p05pCEIsXuyQ+a1koYKTuBMzRNwmybfLgvJDMd0r1LTn4+E0Ti6C2AA==}
 
-  asynckit@0.4.0:
-    resolution: {integrity: sha512-Oei9OH4tRh0YqU3GxhX79dM/mwVgvbZJaSNaRk+bshkj0S5cfHcgYakreBjrHwatXKbz+IoIdYLxrKim2MjW0Q==}
-
   atomic-sleep@1.0.0:
     resolution: {integrity: sha512-kNOjDqAh7px0XWNI+4QbzoiR/nTkHAWNud2uvnJquD1/x5a7EQZMJT0AczqK0Qn67oY/TTQ1LbUKajZpp3I9tQ==}
     engines: {node: '>=8.0.0'}
@@ -5214,9 +5204,6 @@ packages:
   axe-core@4.14.1:
     resolution: {integrity: sha512-FHfa+lmNjQZfJz1q8wKqIDwC6DExcHt/pkjNQb09a3NPjCKg2rhu5qb2S4r76ASyFNNtuFooJpZe37OgudVGtQ==}
     engines: {node: '>=4'}
-
-  axios@1.21.0:
-    resolution: {integrity: sha512-YCzXMB53Q9PZBsh7yN7wtapit4WepwcHS2fP8QhGsBxSz5YtgYobV7GGlWlAJi+RxfU77GQTQi2DSLUma42EYA==}
 
   babel-plugin-macros@3.1.0:
     resolution: {integrity: sha512-Cg7TFGpIr01vOQNODXOOaGz2NpCU5gl8x1qJFbb6hbZxR7XrcE2vtbAsTAbJ7/xwJtUuJEw8K8Zr/AE0LHlesg==}
@@ -5437,10 +5424,6 @@ packages:
 
   colorette@2.0.20:
     resolution: {integrity: sha512-IfEDxwoWIjkeXL1eXcDiow4UbKjhLdq6/EuSVR9GMN7KVH3r9gQ83e73hsz1Nd1T3ijd5xv1wcWRYO+D6kCI2w==}
-
-  combined-stream@1.0.8:
-    resolution: {integrity: sha512-FQN4MRfuJeHf7cBbBMJFXhKSDq+2kAArBlmRBvcvFE5BB1HZKXtSFASDhdlz9zOYwxh8lDdnvmMOe/+5cdoEdg==}
-    engines: {node: '>= 0.8'}
 
   comma-separated-tokens@2.0.3:
     resolution: {integrity: sha512-Fu4hJdvzeylCfQPp9SGWidpzrMs7tTrlu6Vb8XGaRGck8QSNZJJp538Wrb60Lax4fPwR64ViY468OIUTbRlGZg==}
@@ -5718,10 +5701,6 @@ packages:
   delaunator@5.1.0:
     resolution: {integrity: sha512-AGrQ4QSgssa1NGmWmLPqN5NY2KajF5MqxetNEO+o0n3ZwZZeTmt7bBnvzHWrmkZFxGgr4HdyFgelzgi06otLuQ==}
 
-  delayed-stream@1.0.0:
-    resolution: {integrity: sha512-ZySD7Nf91aLB0RxL4KGrKHBXl7Eds1DAmEdcoVawXnLD7SDhpNgtuII2aAkg7a7QS41jxPSZ17p4VdGnMHk3MQ==}
-    engines: {node: '>=0.4.0'}
-
   denque@2.1.0:
     resolution: {integrity: sha512-HVQE3AAb/pxF8fQAoiqpvg9i3evqug3hoiwakOyZAwJm+6vZehbkYXZ0l4JxS+I3QxM97v5aaRNhj8v5oBhekw==}
     engines: {node: '>=0.10'}
@@ -5862,10 +5841,6 @@ packages:
 
   es-object-atoms@1.1.2:
     resolution: {integrity: sha512-HWcBoN6NileqtSydK2FqHbS/LoDd2pqrnQHLyJzBj4kOp/ky2MWMN694xOfkK8/SnUsW2DH7EfyVlydKCsm1Zw==}
-    engines: {node: '>= 0.4'}
-
-  es-set-tostringtag@2.1.0:
-    resolution: {integrity: sha512-j6vWzfrGVfyXxge+O0x5sh6cvxAog0a/4Rdd2K36zCMV5eJ+/+tOAngRO8cODMNWbVRdVlmGZQL2YS3yR8bIUA==}
     engines: {node: '>= 0.4'}
 
   es-toolkit@1.53.2:
@@ -6096,10 +6071,6 @@ packages:
   fontkit@3.0.0:
     resolution: {integrity: sha512-sjSkmtEw6RYJcvEbd+LHHLp2HFDaXdAia2RTbaGcBu/5QaDhxz35249eH9G07E0PzrtlkPF9FYXHF6YXxcAa1w==}
 
-  form-data@4.0.6:
-    resolution: {integrity: sha512-vKatAh4SlVfgbv+YtmhiRjhEMJsYpsG1Y2rMQtR+SVSbytsSD1YGzDIcrAJmdFec88u/+VoGmxnl+80gL1tRCQ==}
-    engines: {node: '>= 6'}
-
   formdata-polyfill@4.0.10:
     resolution: {integrity: sha512-buewHzMvYL29jdeQTVILecSaZKnt/RJWjoZCF5OW60Z67/GmSLBkOFM7qh1PI3zFNtJbaZL5eQu1vLfazOwj4g==}
     engines: {node: '>=12.20.0'}
@@ -6263,10 +6234,6 @@ packages:
     resolution: {integrity: sha512-1cDNdwJ2Jaohmb3sg4OmKaMBwuC48sYni5HUw2DvsC8LjGTLK9h+eb1X6RyuOHe4hT0ULCW68iomhjUoKUqlPQ==}
     engines: {node: '>= 0.4'}
 
-  has-tostringtag@1.0.2:
-    resolution: {integrity: sha512-NqADB8VjPFLM2V0VvHUewwwsw0ZWBaIdgo+ieHtK3hasLz4qeCRjYcqfB6AQrBggRKppKF8L52/VqdVsO47Dlw==}
-    engines: {node: '>= 0.4'}
-
   hashery@1.5.1:
     resolution: {integrity: sha512-iZyKG96/JwPz1N55vj2Ie2vXbhu440zfUfJvSwEqEbeLluk7NnapfGqa7LH0mOsnDxTF85Mx8/dyR6HfqcbmbQ==}
     engines: {node: '>=20'}
@@ -6374,10 +6341,6 @@ packages:
     resolution: {integrity: sha512-+cbxadF40UXd9T01zUHgA+rlo2Bg1Srer4+B4NwIHdaGxAGGv59nYRnGGDJ9LBk7alpS0US+J+bLLdQOOkJq4A==}
     engines: {node: '>=12'}
     hasBin: true
-
-  https-proxy-agent@5.0.1:
-    resolution: {integrity: sha512-dFcAjpTQFgoLMzC2VwU+C/CbS7uRL0lWmxDITmqm7C+7F0Odmj6s9l6alZc6AELXhrnggM2CeWSXHGOdX2YtwA==}
-    engines: {node: '>= 6'}
 
   https-proxy-agent@7.0.6:
     resolution: {integrity: sha512-vK9P5/iUfdl95AI+JVyUuIcVtd4ofvtrOr3HNtM2yxC9bnMbEdp3x01OhQNnjb8IJYi38VlTE3mBXwcfvywuSw==}
@@ -7039,14 +7002,6 @@ packages:
   micromark@4.0.3:
     resolution: {integrity: sha512-oGYfQzHSG5dOMovQcJ3fyTmZlWAWpi0XA0sJwJs+i6OT88o1+Jtw/8z0CmdowSLxGhhFK89rQ/oXph/wN02PNw==}
 
-  mime-db@1.52.0:
-    resolution: {integrity: sha512-sPU4uV7dYlvtWJxwwxHD0PuihVNiE7TyAbQ5SWxDCB9mUYvOgroQOwYQQOKPJ8CIbE+1ETVlOoK1UC2nU3gYvg==}
-    engines: {node: '>= 0.6'}
-
-  mime-types@2.1.35:
-    resolution: {integrity: sha512-ZDY+bPm5zTTF+YpCrAU9nK0UgICYPT0QtT1NZWFv4s++TNkcgVaT0g6+4R2uI4MjQjzysHB1zxuWL50hzaeXiw==}
-    engines: {node: '>= 0.6'}
-
   mime@1.6.0:
     resolution: {integrity: sha512-x0Vn8spI+wuJ1O6S7gnbaQg8Pxh4NNHb7KSINmEWKiPE4RKOplvijn+NkmYmmRgP68mc70j2EbeTFRsrswaQeg==}
     engines: {node: '>=4'}
@@ -7553,10 +7508,6 @@ packages:
 
   protocol-buffers-schema@3.6.1:
     resolution: {integrity: sha512-VG2K63Igkiv9p76tk1lilczEK1cT+kCjKtkdhw1dQZV3k3IXJbd3o6Ho8b9zJZaHSnT2hKe4I+ObmX9w6m5SmQ==}
-
-  proxy-from-env@2.1.0:
-    resolution: {integrity: sha512-cJ+oHTW1VAEa8cJslgmUZrc+sjRKgAKl3Zyse6+PV38hZe/V6Z14TbCuXcan9F9ghlz4QrFr2c92TNF82UkYHA==}
-    engines: {node: '>=10'}
 
   pump@3.0.4:
     resolution: {integrity: sha512-VS7sjc6KR7e1ukRFhQSY5LM2uBWAUPiOPa/A3mkKmiMwSmRFUITt0xuj+/lesgnCv+dPIEYlkzrcyXgquIHMcA==}
@@ -8258,10 +8209,6 @@ packages:
     resolution: {integrity: sha512-EKZvCCFHh8sWttpAMs10U6niZFJ2cpz8LkCPlylxoG4JcHF50J7EHnnBW3AY1qXtUMu7kDjCp7dnggB1sIbqEQ==}
     engines: {node: '>=18', npm: '>=9'}
 
-  twilio@6.2.0:
-    resolution: {integrity: sha512-zuwVhRa8gGIvaTjXIkRNcf7cPPQCeghMukMcG9WnhWmm7SLnregVpdIoYOSrOvlqMUYf6xP9A2ivsJNf6URoSg==}
-    engines: {node: '>=20.0.0'}
-
   type-check@0.4.0:
     resolution: {integrity: sha512-XleUoc9uwGXqjWwXaUTZAmzMcFZ5858QA2vvx1Ur5xIcixXIP+8LnFDgRplU30us6teqdlskFfu+ae4K79Ooew==}
     engines: {node: '>= 0.8.0'}
@@ -8580,10 +8527,6 @@ packages:
   xml-naming@0.3.0:
     resolution: {integrity: sha512-ghig2TBE/H11aOVgmahA3MhimvkBr6JIYknH/Dhdk10nXwdbIqBJsbfMxpvFPG8bAw77gN29aQWvKpmVoPlvPQ==}
     engines: {node: '>=16.0.0'}
-
-  xmlbuilder@13.0.2:
-    resolution: {integrity: sha512-Eux0i2QdDYKbdbA6AM6xE4m6ZTZr4G4xF9kahI2ukSEMCzwce2eX9WlTI5J3s+NU7hpasFsr8hWIONae7LluAQ==}
-    engines: {node: '>=6.0'}
 
   xmlchars@2.2.0:
     resolution: {integrity: sha512-JZnDKK8B0RCDw84FNdDAIpZK+JuJw+s7Lz8nksI7SIuU3UXJJslUthsi+uWBUYOwPFwW7W7PRLRfUKpxjtjFCw==}
@@ -11437,12 +11380,12 @@ snapshots:
       convert-source-map: 2.0.0
       tinyrainbow: 3.2.0
 
-  '@xec-sh/cli@0.13.2':
+  '@xec-sh/cli@0.13.4':
     dependencies:
-      '@xec-sh/core': 0.13.2
-      '@xec-sh/kit': 0.13.2
-      '@xec-sh/loader': 0.13.2
-      '@xec-sh/ops': 0.13.2
+      '@xec-sh/core': 0.13.4
+      '@xec-sh/kit': 0.13.4
+      '@xec-sh/loader': 0.13.4
+      '@xec-sh/ops': 0.13.4
       commander: 15.1.0
       fs-extra: 11.4.1
       glob: 14.0.7
@@ -11450,22 +11393,22 @@ snapshots:
       yaml: 2.9.1
       zod: 4.6.7
 
-  '@xec-sh/core@0.13.2':
+  '@xec-sh/core@0.13.4':
     dependencies:
-      '@xec-sh/ssh': 0.13.2
+      '@xec-sh/ssh': 0.13.4
 
-  '@xec-sh/kit@0.13.2': {}
+  '@xec-sh/kit@0.13.4': {}
 
-  '@xec-sh/loader@0.13.2':
+  '@xec-sh/loader@0.13.4':
     dependencies:
-      '@xec-sh/kit': 0.13.2
+      '@xec-sh/kit': 0.13.4
       esbuild: 0.28.2
 
-  '@xec-sh/ops@0.13.2':
+  '@xec-sh/ops@0.13.4':
     dependencies:
-      '@xec-sh/core': 0.13.2
-      '@xec-sh/kit': 0.13.2
-      '@xec-sh/loader': 0.13.2
+      '@xec-sh/core': 0.13.4
+      '@xec-sh/kit': 0.13.4
+      '@xec-sh/loader': 0.13.4
       dotenv: 18.0.10
       fs-extra: 11.4.1
       glob: 14.0.7
@@ -11473,7 +11416,7 @@ snapshots:
       semver: 7.8.6
       zod: 4.6.7
 
-  '@xec-sh/ssh@0.13.2': {}
+  '@xec-sh/ssh@0.13.4': {}
 
   '@xterm/addon-fit@0.11.0': {}
 
@@ -11561,12 +11504,6 @@ snapshots:
 
   add@2.0.9: {}
 
-  agent-base@6.0.2(supports-color@7.2.0):
-    dependencies:
-      debug: 4.4.3(supports-color@7.2.0)
-    transitivePeerDependencies:
-      - supports-color
-
   agent-base@7.1.4: {}
 
   ajv@6.15.0:
@@ -11640,8 +11577,6 @@ snapshots:
 
   async@3.2.6: {}
 
-  asynckit@0.4.0: {}
-
   atomic-sleep@1.0.0: {}
 
   attr-accept@4.0.1: {}
@@ -11649,16 +11584,6 @@ snapshots:
   aws-ssl-profiles@1.1.2: {}
 
   axe-core@4.14.1: {}
-
-  axios@1.21.0(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0):
-    dependencies:
-      follow-redirects: 1.16.2(debug@4.4.3(supports-color@7.2.0))
-      form-data: 4.0.6
-      https-proxy-agent: 5.0.1(supports-color@7.2.0)
-      proxy-from-env: 2.1.0
-    transitivePeerDependencies:
-      - debug
-      - supports-color
 
   babel-plugin-macros@3.1.0:
     dependencies:
@@ -11894,10 +11819,6 @@ snapshots:
   color-name@1.1.4: {}
 
   colorette@2.0.20: {}
-
-  combined-stream@1.0.8:
-    dependencies:
-      delayed-stream: 1.0.0
 
   comma-separated-tokens@2.0.3: {}
 
@@ -12180,8 +12101,6 @@ snapshots:
     dependencies:
       robust-predicates: 3.0.3
 
-  delayed-stream@1.0.0: {}
-
   denque@2.1.0: {}
 
   dequal@2.0.3: {}
@@ -12309,13 +12228,6 @@ snapshots:
   es-object-atoms@1.1.2:
     dependencies:
       es-errors: 1.3.0
-
-  es-set-tostringtag@2.1.0:
-    dependencies:
-      es-errors: 1.3.0
-      get-intrinsic: 1.3.0
-      has-tostringtag: 1.0.2
-      hasown: 2.0.4
 
   es-toolkit@1.53.2: {}
 
@@ -12600,14 +12512,6 @@ snapshots:
       unicode-properties: 2.0.2
       unicode-trie: 3.0.0
 
-  form-data@4.0.6:
-    dependencies:
-      asynckit: 0.4.0
-      combined-stream: 1.0.8
-      es-set-tostringtag: 2.1.0
-      hasown: 2.0.4
-      mime-types: 2.1.35
-
   formdata-polyfill@4.0.10:
     dependencies:
       fetch-blob: 3.2.0
@@ -12836,10 +12740,6 @@ snapshots:
 
   has-symbols@1.1.0: {}
 
-  has-tostringtag@1.0.2:
-    dependencies:
-      has-symbols: 1.1.0
-
   hashery@1.5.1:
     dependencies:
       hookified: 1.15.1
@@ -13040,13 +12940,6 @@ snapshots:
       url-join: 4.0.1
     transitivePeerDependencies:
       - debug
-      - supports-color
-
-  https-proxy-agent@5.0.1(supports-color@7.2.0):
-    dependencies:
-      agent-base: 6.0.2(supports-color@7.2.0)
-      debug: 4.4.3(supports-color@7.2.0)
-    transitivePeerDependencies:
       - supports-color
 
   https-proxy-agent@7.0.6(supports-color@7.2.0):
@@ -13938,12 +13831,6 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  mime-db@1.52.0: {}
-
-  mime-types@2.1.35:
-    dependencies:
-      mime-db: 1.52.0
-
   mime@1.6.0: {}
 
   mime@3.0.0:
@@ -14479,8 +14366,6 @@ snapshots:
     optional: true
 
   protocol-buffers-schema@3.6.1: {}
-
-  proxy-from-env@2.1.0: {}
 
   pump@3.0.4:
     dependencies:
@@ -15300,18 +15185,6 @@ snapshots:
     dependencies:
       '@mixmark-io/domino': 2.2.0
 
-  twilio@6.2.0(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0):
-    dependencies:
-      axios: 1.21.0(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0)
-      dayjs: 1.11.23
-      https-proxy-agent: 5.0.1(supports-color@7.2.0)
-      jsonwebtoken: 9.0.3
-      qs: 6.17.0
-      xmlbuilder: 13.0.2
-    transitivePeerDependencies:
-      - debug
-      - supports-color
-
   type-check@0.4.0:
     dependencies:
       prelude-ls: 1.2.1
@@ -15625,8 +15498,6 @@ snapshots:
 
   xml-naming@0.3.0:
     optional: true
-
-  xmlbuilder@13.0.2: {}
 
   xmlchars@2.2.0: {}
 

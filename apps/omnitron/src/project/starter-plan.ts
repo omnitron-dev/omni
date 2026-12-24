@@ -107,7 +107,7 @@ export function planStarter(name: string, input: ProjectStarterNeeds) {
   const finiteTask = needs.automation || needs.persistence !== 'none';
   const connectionVariable = 'PROJECT_' + name.toUpperCase().replaceAll('-', '_') + '_DATABASE_URL';
   if (needs.automation) {
-    manifest.dependencies['@xec-sh/core'] = '0.13.2';
+    manifest.dependencies['@xec-sh/core'] = '0.13.4';
     manifest.commands['automation'] = 'node starter-task.js';
     const programs = ['starter-task.js', 'starter-pipeline.js', ...(needs.persistence === 'none' ? [] : ['starter-database.js', 'starter-data.js']),
       ...(needs.service === 'none' ? [] : ['omnitron-worker.js'])];

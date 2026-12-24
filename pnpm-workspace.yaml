@@ -36,11 +36,11 @@ overrides:
   "@types/react": 19.3.3
   mdast-util-to-markdown@2: 2.2.6
   react-router-dom: 7.18.7
-  "@xec-sh/core": 0.13.2
-  "@xec-sh/kit": 0.13.2
-  "@xec-sh/loader": 0.13.2
-  "@xec-sh/ops": 0.13.2
-  "@xec-sh/ssh": 0.13.2
+  "@xec-sh/core": 0.13.4
+  "@xec-sh/kit": 0.13.4
+  "@xec-sh/loader": 0.13.4
+  "@xec-sh/ops": 0.13.4
+  "@xec-sh/ssh": 0.13.4
 patchedDependencies:
   "@mui/material@9.6.0": patches/mui-material@9.6.0.patch
   "@ts-morph/common@0.29.0": patches/ts-morph-common@0.29.0.patch
@@ -138,11 +138,11 @@ minimumReleaseAgeExclude:
   - "@kysera/soft-delete@0.10.2"
   - "@kysera/testing@0.10.2"
   - "@kysera/timestamps@0.10.2"
-  - "@xec-sh/core@0.13.2"
-  - "@xec-sh/kit@0.13.2"
-  - "@xec-sh/loader@0.13.2"
-  - "@xec-sh/ops@0.13.2"
-  - "@xec-sh/ssh@0.13.2"
+  - "@xec-sh/core@0.13.4"
+  - "@xec-sh/kit@0.13.4"
+  - "@xec-sh/loader@0.13.4"
+  - "@xec-sh/ops@0.13.4"
+  - "@xec-sh/ssh@0.13.4"
   # Exact reviewed PDF glyph-validation dependency; no install scripts.
   - fontkit@3.0.0
   # Verdaccio dates these archives by import. The locked SHA-512 values match
@@ -151,7 +151,7 @@ minimumReleaseAgeExclude:
   - sql-escaper@1.10.5
   # Imported on 2026-12-22. SHA-512 matches the 2026-12-03 release, with no install scripts.
   - domutils@4.1.1
-  - "@xec-sh/cli@0.13.2"
+  - "@xec-sh/cli@0.13.4"
 # SQON ships JavaScript and declarations without a Compiler API dependency.
 # Its types compile with our TypeScript 7 build; the tooling alias is API 6.
 peerDependencyRules:

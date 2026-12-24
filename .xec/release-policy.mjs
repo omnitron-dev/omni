@@ -14,10 +14,10 @@ const policy = {
   buildDependencies: [
     // Require durable Docker identity registration after cancellation and the
     // release driver's atomic version/changelog preparation contract.
-    { workspace: 'apps/omnitron', name: '@xec-sh/core', range: '^0.13.2' },
-    { workspace: 'apps/omnitron', name: '@xec-sh/ssh', range: '^0.13.2' },
-    { workspace: '.', section: 'devDependencies', name: '@xec-sh/cli', range: '^0.13.2' },
-    { workspace: '.', section: 'devDependencies', name: '@xec-sh/ops', range: '^0.13.2' },
+    { workspace: 'apps/omnitron', name: '@xec-sh/core', range: '^0.13.4' },
+    { workspace: 'apps/omnitron', name: '@xec-sh/ssh', range: '^0.13.4' },
+    { workspace: '.', section: 'devDependencies', name: '@xec-sh/cli', range: '^0.13.4' },
+    { workspace: '.', section: 'devDependencies', name: '@xec-sh/ops', range: '^0.13.4' },
   ],
   preparation: {
     consumerTimeoutMs: 60 * 60_000,

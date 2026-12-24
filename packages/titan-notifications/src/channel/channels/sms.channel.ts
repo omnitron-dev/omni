@@ -1,7 +1,7 @@
 /**
  * Abstract SMS Notification Channel
  *
- * Base implementation for SMS delivery channels.
+ * The application supplies its own SMS provider and installs the provider SDK directly.
  * Concrete implementations must provide the sendSMS() method for actual delivery.
  *
  * @example

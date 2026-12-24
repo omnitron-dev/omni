@@ -8,7 +8,7 @@
 import { Injectable, Optional, Inject } from '@omnitron-dev/titan/decorators';
 import { generateUuidV7 } from '@omnitron-dev/titan/utils';
 import { safeJsonParse } from '@omnitron-dev/titan/utils';
-import type { IRedisClient } from '@omnitron-dev/titan-redis';
+import { assertRedisPipelineResults, type IRedisClient } from '@omnitron-dev/titan-redis';
 import type { NotificationPayload, NotificationRecipient, StoredNotification } from '../../notifications.types.js';
 import type { NotificationChannel } from '../channel.interface.js';
 import {
@@ -340,6 +340,7 @@ export class InAppChannel implements NotificationChannel {
     }
 
     const notifications = await this.getUnread(recipientId);
+    if (!notifications.length) return;
     const pipeline = this.redis.pipeline();
 
     for (const notification of notifications) {
@@ -348,7 +349,7 @@ export class InAppChannel implements NotificationChannel {
       pipeline.set(notifKey, JSON.stringify(notification));
     }
 
-    await pipeline.exec();
+    assertRedisPipelineResults(await pipeline.exec(), notifications.length);
   }
 
   /**
@@ -393,20 +394,11 @@ export class InAppChannel implements NotificationChannel {
     const notifKey = this.getNotificationKey(recipientId, notificationId);
     const listKey = this.getNotificationsKey(recipientId);
 
-    // Get all notification IDs
-    const allIds = await this.redis.lrange(listKey, 0, -1);
-
-    // Filter out the notification to delete
-    const filteredIds = allIds.filter((id: string) => id !== notificationId);
-
-    // Delete and recreate the list
+    // Remove all occurrences without replacing the list or losing concurrent deliveries.
     const pipeline = this.redis.pipeline();
     pipeline.del(notifKey);
-    pipeline.del(listKey);
-    if (filteredIds.length > 0) {
-      pipeline.rpush(listKey, ...filteredIds);
-    }
-    await pipeline.exec();
+    pipeline.lrem(listKey, 0, notificationId);
+    assertRedisPipelineResults(await pipeline.exec(), 2);
   }
 
   /**
@@ -428,7 +420,7 @@ export class InAppChannel implements NotificationChannel {
     const listKey = this.getNotificationsKey(recipientId);
     pipeline.del(listKey);
 
-    await pipeline.exec();
+    assertRedisPipelineResults(await pipeline.exec(), notifications.length + 1);
   }
 
   // Private helper methods
@@ -453,7 +445,7 @@ export class InAppChannel implements NotificationChannel {
     // Trim list to max size
     pipeline.ltrim(listKey, 0, this.options.maxNotificationsPerUser - 1);
 
-    await pipeline.exec();
+    assertRedisPipelineResults(await pipeline.exec(), ttl > 0 ? 4 : 3);
   }
 
   private async publishNotification(recipientId: string, notification: StoredNotification): Promise<void> {

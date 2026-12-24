@@ -300,10 +300,14 @@ export class MockRotifRedis extends EventEmitter {
 
     const result: [string, string[]][] = [];
 
+    // XRANGE accepts an exclusive bound even after the cursor's record was deleted.
+    const excludeStart = start.startsWith('(');
+    const excludeEnd = end.startsWith('(');
+    const lower = excludeStart ? start.slice(1) : start;
+    const upper = excludeEnd ? end.slice(1) : end;
     for (const msg of streamData) {
-      // Simple range check
-      const matchStart = start === '-' || this.compareStreamIds(msg.id, start) >= 0;
-      const matchEnd = end === '+' || this.compareStreamIds(msg.id, end) <= 0;
+      const matchStart = lower === '-' || this.compareStreamIds(msg.id, lower) >= (excludeStart ? 1 : 0);
+      const matchEnd = upper === '+' || this.compareStreamIds(msg.id, upper) <= (excludeEnd ? -1 : 0);
 
       if (matchStart && matchEnd) {
         const fields: string[] = [];

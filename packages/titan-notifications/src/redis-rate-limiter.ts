@@ -11,8 +11,10 @@
 
 import { Injectable, Optional } from '@omnitron-dev/titan/decorators';
 import { safeJsonParse } from '@omnitron-dev/titan/utils';
+import { assertRedisPipelineResults } from '@omnitron-dev/titan-redis';
 
 import type { Redis } from 'ioredis';
+import { deleteRedisCounters } from './redis-counters.js';
 import type { IRateLimiter, NotificationType } from './notifications.types.js';
 
 // ============================================================================
@@ -173,14 +175,31 @@ export class RedisRateLimiter implements IRateLimiter {
     const resetAt: RateLimitStatus['resetAt'] = {};
 
     if (this.redis) {
+      const minuteKey = limits.perMinute ? `${key}:minute:${Math.floor(now / 60000)}` : null;
+      const hourKey = limits.perHour ? `${key}:hour:${Math.floor(now / 3600000)}` : null;
+      const dayKey = limits.perDay ? `${key}:day:${Math.floor(now / 86400000)}` : null;
+      const keysToFetch = [minuteKey, hourKey, dayKey].filter((k): k is string => k !== null);
+      let counters: unknown = [];
+
       // Check burst limit (sliding window)
       if (this.enableBurstDetection && limits.burstLimit) {
         const burstKey = `${key}:burst`;
         const windowMs = limits.burstWindowMs ?? 1000;
         const windowStart = now - windowMs;
 
-        await this.redis.zremrangebyscore(burstKey, '-inf', windowStart);
-        const burstCount = await this.redis.zcard(burstKey);
+        const pipeline = this.redis.pipeline();
+        pipeline.zremrangebyscore(burstKey, '-inf', windowStart);
+        pipeline.zcard(burstKey);
+        if (keysToFetch.length) pipeline.mget(...keysToFetch);
+        const replies = await pipeline.exec();
+        assertRedisPipelineResults(replies, keysToFetch.length ? 3 : 2);
+        const count = replies[1]![1];
+        const burstCount = typeof count === 'string' && /^\d+$/.test(count) ? Number(count) : count;
+        if (typeof burstCount !== 'number' || !Number.isSafeInteger(burstCount) || burstCount < 0)
+          throw Error('Invalid Redis burst count');
+        if (keysToFetch.length) {
+          counters = replies[2]![1];
+        }
 
         remaining.burst = Math.max(0, limits.burstLimit - burstCount);
         resetAt.burst = now + windowMs;
@@ -189,22 +208,24 @@ export class RedisRateLimiter implements IRateLimiter {
           allowed = false;
           retryAfter = Math.min(retryAfter ?? Infinity, windowMs);
         }
+      } else if (keysToFetch.length) {
+        counters = await this.redis.mget(...keysToFetch);
       }
 
-      // Build keys for time-based limits
-      const minuteKey = limits.perMinute ? `${key}:minute:${Math.floor(now / 60000)}` : null;
-      const hourKey = limits.perHour ? `${key}:hour:${Math.floor(now / 3600000)}` : null;
-      const dayKey = limits.perDay ? `${key}:day:${Math.floor(now / 86400000)}` : null;
-
-      // Batch fetch all time-based limits with MGET (single Redis call instead of 3)
-      const keysToFetch = [minuteKey, hourKey, dayKey].filter((k): k is string => k !== null);
-      const counts = keysToFetch.length > 0 ? await this.redis.mget(...keysToFetch) : [];
-
-      // Parse counts by key position
+      if (!Array.isArray(counters) || counters.length !== keysToFetch.length) {
+        throw Error('Invalid Redis rate limit counters');
+      }
+      const counts = Array.from(counters, (value: unknown) => {
+        if (value === null) return 0;
+        if (typeof value !== 'string' || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+          throw Error('Invalid Redis rate limit counters');
+        }
+        return Number(value);
+      });
       let countIndex = 0;
-      const minuteCount = minuteKey ? parseInt(counts[countIndex++] || '0', 10) : 0;
-      const hourCount = hourKey ? parseInt(counts[countIndex++] || '0', 10) : 0;
-      const dayCount = dayKey ? parseInt(counts[countIndex] || '0', 10) : 0;
+      const minuteCount = minuteKey ? counts[countIndex++]! : 0;
+      const hourCount = hourKey ? counts[countIndex++]! : 0;
+      const dayCount = dayKey ? counts[countIndex]! : 0;
 
       // Check minute limit
       if (limits.perMinute) {
@@ -356,7 +377,7 @@ export class RedisRateLimiter implements IRateLimiter {
     pipeline.incr(dayKey);
     pipeline.expire(dayKey, 172800); // 2 days TTL
 
-    await pipeline.exec();
+    assertRedisPipelineResults(await pipeline.exec(), this.enableBurstDetection ? 8 : 6);
   }
 
   /**
@@ -424,10 +445,7 @@ export class RedisRateLimiter implements IRateLimiter {
     const key = this.buildKey(recipientId, channel);
 
     if (this.redis) {
-      const keys = await this.redis.keys(`${key}:*`);
-      if (keys.length > 0) {
-        await this.redis.del(...keys);
-      }
+      await deleteRedisCounters(this.redis, `${key}:`);
     } else {
       for (const k of this.memoryStore.keys()) {
         if (k.startsWith(key)) {
@@ -438,15 +456,10 @@ export class RedisRateLimiter implements IRateLimiter {
   }
 
   private async resetAll(recipientId: string): Promise<void> {
-    const pattern = `${this.keyPrefix}${recipientId}:*`;
-
+    const prefix = `${this.keyPrefix}${recipientId}:`;
     if (this.redis) {
-      const keys = await this.redis.keys(pattern);
-      if (keys.length > 0) {
-        await this.redis.del(...keys);
-      }
+      await deleteRedisCounters(this.redis, prefix);
     } else {
-      const prefix = `${this.keyPrefix}${recipientId}:`;
       for (const k of this.memoryStore.keys()) {
         if (k.startsWith(prefix)) {
           this.memoryStore.delete(k);

@@ -6,8 +6,8 @@
  * The separation was also a correctness hole: a process dying between an `INCR`
  * and its `EXPIRE` left a counter key with no TTL, and nothing else removes
  * those. Unbounded growth in the counter namespace, invisible until somebody
- * counts keys. A transaction fixes both — the six commands cost one round trip
- * and either all apply or none do.
+ * counts keys. The transaction queues all six commands together. Redis reports
+ * execution errors per command.
  */
 import { describe, it, expect, vi } from 'vitest';
 
@@ -26,7 +26,7 @@ function fakeRedis() {
     }),
     exec: vi.fn(async () => {
       calls.push('exec');
-      return [];
+      return Array.from({ length: 6 }, () => [null, 1]);
     }),
   };
   const redis = {
@@ -54,8 +54,7 @@ describe('RedisPreferenceStore.recordSent', () => {
     expect(calls.filter((c) => c === 'exec')).toHaveLength(1);
     expect(calls.filter((c) => c.startsWith('direct-'))).toHaveLength(0);
 
-    // Every INCR is paired with an EXPIRE inside the same transaction, so a
-    // counter key can never be created without its TTL.
+    // Every INCR is paired with an EXPIRE inside the same transaction.
     const incrs = calls.filter((c) => c.startsWith('incr:')).map((c) => c.slice('incr:'.length));
     const expires = calls.filter((c) => c.startsWith('expire:')).map((c) => c.split(':').slice(1, -1).join(':'));
     expect(incrs).toHaveLength(3);

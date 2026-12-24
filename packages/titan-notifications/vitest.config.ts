@@ -37,6 +37,7 @@ export default defineConfig({
     maxWorkers: 8,
     minWorkers: 1,
     alias: [
+      { find: /^@omnitron-dev\/titan-redis$/, replacement: resolve(__dirname, '../titan-redis/src/index.ts') },
       { find: /^@omnitron-dev\/titan\/nexus$/, replacement: resolve(__dirname, '../titan/src/nexus/index.ts') },
       { find: /^@omnitron-dev\/titan\/nexus\/(.*)$/, replacement: resolve(__dirname, '../titan/src/nexus/$1') },
       { find: /^@omnitron-dev\/titan\/decorators$/, replacement: resolve(__dirname, '../titan/src/decorators/index.ts') },

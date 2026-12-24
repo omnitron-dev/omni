@@ -3,6 +3,7 @@
  */
 
 import type { Redis } from 'ioredis';
+import { assertRedisPipelineResults } from '@omnitron-dev/titan-redis';
 import type { ILogger } from '@omnitron-dev/titan/types';
 import { parseFields } from './utils.js';
 
@@ -128,7 +129,7 @@ export class DLQManager {
 
   /**
    * Perform DLQ cleanup.
-   * Uses pipelining for batch deletions to reduce Redis roundtrips.
+   * Deletes each batch with a single XDEL.
    */
   async cleanup(): Promise<number> {
     const dlqKey = this.dlqKey;
@@ -181,18 +182,11 @@ export class DLQManager {
           await this.archiveMessages(toArchive);
         }
 
-        // Delete old messages using pipeline for better performance
         if (toDelete.length > 0) {
-          // Use pipeline for batch deletion (reduces roundtrips by ~90%)
-          const pipeline = this.redis.pipeline();
-          // XDEL supports multiple IDs in a single call
-          pipeline.xdel(dlqKey, ...toDelete);
-          await pipeline.exec();
-
-          cleanedCount += toDelete.length;
-          this.stats.messagesCleanedUp += toDelete.length;
-
-          this.logger.info({ count: toDelete.length }, 'Cleaned up messages from DLQ');
+          const count = await this.redis.xdel(dlqKey, ...toDelete);
+          cleanedCount += count;
+          this.stats.messagesCleanedUp += count;
+          this.logger.info({ count }, 'Cleaned up messages from DLQ');
         }
 
         // Check if we've processed enough
@@ -232,7 +226,14 @@ export class DLQManager {
     // Set expiry on archive (30 days)
     pipeline.expire(archiveKey, 30 * 24 * 60 * 60);
 
-    await pipeline.exec();
+    const replies = await pipeline.exec();
+    assertRedisPipelineResults(replies, messages.length + 1);
+    // RPUSH returns a positive list length. EXPIRE returning zero means the
+    // archive disappeared before expiry could be applied. Keep the originals.
+    if (replies.at(-1)?.[1] !== 1 || replies.slice(0, -1).some(([, size]) =>
+      typeof size !== 'number' || !Number.isSafeInteger(size) || size < 1)) {
+      throw Error('Redis did not confirm the DLQ archive');
+    }
     this.stats.messagesArchived += messages.length;
 
     this.logger.info({ count: messages.length }, 'Archived messages from DLQ');
@@ -240,7 +241,6 @@ export class DLQManager {
 
   /**
    * Enforce maximum DLQ size.
-   * Uses pipelining for efficient bulk operations.
    */
   private async enforceMaxSize(): Promise<void> {
     const dlqKey = this.dlqKey;
@@ -262,14 +262,9 @@ export class DLQManager {
           await this.archiveMessages(messages.map(([id, fields]) => ({ id, fields })));
         }
 
-        // Delete messages using pipeline for better performance
-        const pipeline = this.redis.pipeline();
-        pipeline.xdel(dlqKey, ...ids);
-        await pipeline.exec();
-
-        this.stats.messagesCleanedUp += ids.length;
-
-        this.logger.info({ count: ids.length }, 'Trimmed messages from DLQ to enforce max size');
+        const count = await this.redis.xdel(dlqKey, ...ids);
+        this.stats.messagesCleanedUp += count;
+        this.logger.info({ count }, 'Trimmed messages from DLQ to enforce max size');
       }
     }
   }

@@ -10,7 +10,9 @@
 
 import { Injectable, Optional } from '@omnitron-dev/titan/decorators';
 import { safeJsonParse } from '@omnitron-dev/titan/utils';
+import { assertRedisPipelineResults } from '@omnitron-dev/titan-redis';
 import type { Redis } from 'ioredis';
+import { deleteRedisCounters } from './redis-counters.js';
 import type { IPreferenceStore, NotificationPreferences, NotificationPayload } from './notifications.types.js';
 
 // ============================================================================
@@ -207,12 +209,7 @@ export class RedisPreferenceStore implements IPreferenceStore {
     if (this.redis) {
       const key = this.buildKey(recipientId);
       await this.redis.del(key);
-      // Also delete frequency counters
-      const counterPattern = `${this.keyPrefix}counter:${recipientId}:*`;
-      const keys = await this.redis.keys(counterPattern);
-      if (keys.length > 0) {
-        await this.redis.del(...keys);
-      }
+      await deleteRedisCounters(this.redis, `${this.keyPrefix}counter:${recipientId}:`);
     } else {
       this.memoryStore.delete(recipientId);
     }
@@ -308,7 +305,7 @@ export class RedisPreferenceStore implements IPreferenceStore {
         tx.incr(key);
         tx.expire(key, this.counterTTL);
       }
-      await tx.exec();
+      assertRedisPipelineResults(await tx.exec(), buckets.length * 2);
       return;
     }
 

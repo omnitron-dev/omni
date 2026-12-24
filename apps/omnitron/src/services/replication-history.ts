@@ -89,15 +89,21 @@ async function prepareHistoryStore(db: Kysely<unknown>): Promise<void> {
   await work;
 }
 
-export async function historyCoverage<DB>(db: Kysely<DB>): Promise<Array<HistoryCoverage & { nodeId: string }>> {
+export async function historyCoverage<DB>(db: Kysely<DB>, nodeIds?: readonly string[]): Promise<Array<HistoryCoverage & { nodeId: string }>> {
+  if (nodeIds?.length === 0) return [];
   let rows: HistoryDatabase['sync_history_sources'][];
-  try { rows = (await sql<HistoryDatabase['sync_history_sources']>`SELECT * FROM sync_history_sources`.execute(db)).rows; }
+  try {
+    // Gap recovery always belongs to the same node as the parent source.
+    const scope = nodeIds ? sql`WHERE "nodeId" IN (${sql.join(nodeIds)})` : sql``;
+    rows = (await sql<HistoryDatabase['sync_history_sources']>`SELECT * FROM sync_history_sources ${scope}`.execute(db)).rows;
+  }
   catch (error) { if (/no such table: sync_history_sources|relation ["']?sync_history_sources["']? does not exist/i.test(String(error))) return []; throw error; }
+  const sources = new Map(rows.map(row => [row.id, row]));
   const resolutions = new Map<string, NonNullable<HistoryCoverage['gaps'][number]['resolution']>>();
   for (const row of rows) {
     const manifest = JSON.parse(row.manifest) as HistoryManifest;
     if (!manifest.resolvesGap || !row.verifiedAt) continue;
-    const parent = rows.find(r => r.id === manifest.resolvesGap!.sourceId);
+    const parent = sources.get(manifest.resolvesGap.sourceId);
     validateGapRecovery(manifest, parent);
     const key = `${manifest.resolvesGap.sourceId}:${manifest.resolvesGap.gapIndex}`;
     if (resolutions.has(key)) throw new Error('Multiple historical sources claim the same gap');

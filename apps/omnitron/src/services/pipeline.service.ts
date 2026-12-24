@@ -754,7 +754,7 @@ export class PipelineService {
       return text.snapshot(true);
     };
     const output = new Map(
-      run.steps.map((step) => [step.name, { stdout: new PipelineOutput(secrets), stderr: new PipelineOutput(secrets) }])
+      run.steps.map((step) => [step.name, { stdout: new PipelineOutput(secrets), stderr: new PipelineOutput(secrets), sampled: false }])
     );
     let lastWrite = 0;
     let writes = Promise.resolve();
@@ -788,6 +788,7 @@ export class PipelineService {
       const step = run.steps.find((item) => item.name === event.step)!;
       const journal = output.get(event.step)!;
       if (event.type === 'step-start') {
+        journal.sampled = false;
         step.status = 'running';
         step.startedAt ??= new Date(event.at).toISOString();
         step.attempts = step.kind === 'build-issuer' ? (step.attempts ?? 0) + 1 : event.attempt;
@@ -795,8 +796,15 @@ export class PipelineService {
         journal[event.stream].append(event.text);
         if (Date.now() - lastWrite < 250) return;
         lastWrite = Date.now();
-        step.output = journal.stdout.snapshot();
-        step.stderr = journal.stderr.snapshot();
+        const stdout = journal.stdout.snapshot(), stderr = journal.stderr.snapshot();
+        // Partial lines can leave both redacted streams unchanged. Keep the first sample of every attempt.
+        if (journal.sampled && step.output === stdout && step.stderr === stderr) {
+          await writes;
+          return;
+        }
+        journal.sampled = true;
+        step.output = stdout;
+        step.stderr = stderr;
       } else {
         const result = event.result;
         if (!journal.stdout.received && result.stdout) journal.stdout.append(result.stdout);

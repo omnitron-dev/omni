@@ -108,9 +108,11 @@ function missingStore(error: unknown): boolean {
   return /no such table: sync_reconciliation|relation ["']?sync_reconciliation\w*["']? does not exist/i.test(String(error));
 }
 
-export async function reconciliationSummaries(db: Kysely<unknown>): Promise<Array<ReconciliationSummary & { nodeId: string; epoch: string }>> {
+export async function reconciliationSummaries(db: Kysely<unknown>, nodeIds?: readonly string[]): Promise<Array<ReconciliationSummary & { nodeId: string; epoch: string }>> {
   try {
-    return await (db as Kysely<ReconciliationDatabase>).selectFrom('sync_reconciliation_totals').selectAll().execute();
+    if (nodeIds?.length === 0) return [];
+    const query = (db as Kysely<ReconciliationDatabase>).selectFrom('sync_reconciliation_totals').selectAll();
+    return await (nodeIds ? query.where('nodeId', 'in', nodeIds) : query).execute();
   } catch (error) { if (missingStore(error)) return []; throw error; }
 }
 

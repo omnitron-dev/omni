@@ -347,8 +347,8 @@ export class SyncService {
     this.metricsHistoryMaxAgeMs = historyMaxAgeMs;
   }
 
-  getReconciliationSummaries() { return reconciliationSummaries(this.db as Kysely<unknown>); }
-  getHistoryCoverage() { return historyCoverage(this.db as Kysely<unknown>); }
+  getReconciliationSummaries(nodeIds?: readonly string[]) { return reconciliationSummaries(this.db as Kysely<unknown>, nodeIds); }
+  getHistoryCoverage(nodeIds?: readonly string[]) { return historyCoverage(this.db as Kysely<unknown>, nodeIds); }
 
   readUnverifiedMetrics(options?: Parameters<typeof readUnverifiedMetrics>[2]) {
     if (this.role !== 'slave') throw new Error('Only a node owns retained replication entries');
@@ -1248,7 +1248,7 @@ export class SyncService {
         // Only the rolling rate uses the local time at which the write finished.
         ({ pendingItems, bufferSize, oldestPendingAgeMs, lastSyncAt } = tracked);
         try {
-          const reconciled = (await this.getReconciliationSummaries()).find(r => r.nodeId === this.nodeId && r.epoch === tracked!.evidence.epoch);
+          const reconciled = (await this.getReconciliationSummaries([this.nodeId])).find(r => r.nodeId === this.nodeId && r.epoch === tracked!.evidence.epoch);
           if (reconciled) tracked.evidence.reconciliation = { ...reconciled, scope: 'source' };
         } catch (error) { reconciliationError = describeError(error); }
       } else {

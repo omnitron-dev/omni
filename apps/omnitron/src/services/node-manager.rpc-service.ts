@@ -31,6 +31,7 @@ import type {
   INodeStatus,
   SshKeyInfo,
 } from './node-manager.service.js';
+import { describeError } from '../shared/describe-error.js';
 import { daemonPrincipal } from './daemon-principal.js';
 import { isSshHostFingerprint } from './node-host-key.js';
 import type { KernelRolloutService } from './kernel-rollout.service.js';
@@ -952,13 +953,40 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     delete sync.deliveryWindow;
     const measured = this.slaveConnector?.deliveryForNode?.(data.nodeId, sync, startedAt);
     if (measured) sync.deliveryWindow = measured;
-    try {
-      const summary = (await this.syncService?.getReconciliationSummaries?.() ?? [])
-        .find(row => row.nodeId === data.nodeId && row.epoch === sync.evidence?.epoch);
-      if (summary && sync.evidence) sync.evidence = { ...sync.evidence, reconciliation: { ...summary, scope: 'master' } };
-      sync.history = (await this.syncService?.getHistoryCoverage?.() ?? []).filter(row => row.nodeId === data.nodeId);
-    } catch (error) { sync.reconciliationError = (error as Error).message; }
+    await this.addReplicationCoverage(new Map([[data.nodeId, sync]]));
     return { nodeId: data.nodeId, reachable: true, error: null, sync };
+  }
+
+  /** Enrich copies of the current observations only. Never cache delivery evidence between polls. */
+  private async addReplicationCoverage(observations: Map<string, ISyncStatus>): Promise<void> {
+    const service = this.syncService;
+    if (!observations.size) return;
+    const tracked = [...observations.keys()].filter(id => observations.get(id)?.evidence);
+    const report = (ids: Iterable<string>, error: unknown) => {
+      const message = describeError(error) || 'Replication history unavailable';
+      for (const id of ids) {
+        const sync = observations.get(id)!;
+        sync.reconciliationError = [sync.reconciliationError, message].filter(Boolean).join('; ');
+      }
+    };
+
+    if (tracked.length) {
+      try {
+        for (const row of await service?.getReconciliationSummaries?.(tracked) ?? []) {
+          const sync = observations.get(row.nodeId);
+          if (sync?.evidence && sync.evidence.epoch === row.epoch) {
+            sync.evidence = { ...sync.evidence, reconciliation: { ...row, scope: 'master' } };
+          }
+        }
+      } catch (error) { report(tracked, error); }
+    }
+
+    // Earlier sources can have coverage even when a node has no current epoch.
+    for (const sync of observations.values()) sync.history = [];
+    try {
+      const rows = await service?.getHistoryCoverage?.([...observations.keys()]) ?? [];
+      for (const row of rows) observations.get(row.nodeId)?.history?.push(row);
+    } catch (error) { report(observations.keys(), error); }
   }
 
   /** Read relay configuration and measurements; fleet receipts are reported by Sync. */
@@ -1011,24 +1039,17 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
   async getMeshStatus(): Promise<IMeshNodeStatus[]> {
     const connections = this.slaveConnector?.getConnections() ?? [];
     const byAddress = new Map(connections.map((c) => [`${c.host}:${c.port}`, c]));
-    let summaries: Awaited<ReturnType<SyncService['getReconciliationSummaries']>> = [];
-    let history: Awaited<ReturnType<SyncService['getHistoryCoverage']>> = [];
-    let reconciliationError: string | undefined;
-    try {
-      summaries = await this.syncService?.getReconciliationSummaries?.() ?? [];
-      history = await this.syncService?.getHistoryCoverage?.() ?? [];
+    const nodes = this.nodeManager.listNodes();
+    const observations = new Map<string, ISyncStatus>();
+    for (const node of nodes) {
+      const sync = byAddress.get(`${node.host}:${node.daemonPort}`)?.syncStatus;
+      if (sync) observations.set(node.id, { ...sync });
     }
-    catch (error) { reconciliationError = (error as Error).message; }
+    await this.addReplicationCoverage(observations);
 
-    return this.nodeManager.listNodes().map((node) => {
+    return nodes.map((node) => {
       const conn = byAddress.get(`${node.host}:${node.daemonPort}`);
-      const reconciled = summaries.find(r => r.nodeId === node.id && r.epoch === conn?.syncStatus?.evidence?.epoch);
-      const syncStatus = conn?.syncStatus ? { ...conn.syncStatus,
-        history: history.filter(row => row.nodeId === node.id),
-        ...(reconciliationError && { reconciliationError }),
-        ...(reconciled && conn.syncStatus.evidence && { evidence: { ...conn.syncStatus.evidence,
-          reconciliation: { ...reconciled, scope: 'master' as const } } }),
-      } : null;
+      const syncStatus = observations.get(node.id) ?? null;
       return {
         nodeId: node.id,
         inMesh: Boolean(conn),

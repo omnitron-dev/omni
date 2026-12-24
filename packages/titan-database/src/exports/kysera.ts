@@ -1,12 +1,12 @@
 /**
  * @kysera Package Re-exports
  *
- * Import from '@omnitron-dev/titan/module/database/kysera' for tree-shaking.
+ * Import from '@omnitron-dev/titan-database/kysera' for tree-shaking.
  * Contains only the most commonly used @kysera exports.
  *
  * For specialized needs, consider importing directly from @kysera packages.
  *
- * @module @omnitron-dev/titan/module/database/kysera
+ * @module @omnitron-dev/titan-database/kysera
  */
 
 // ============================================================================

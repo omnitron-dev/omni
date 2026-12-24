@@ -37,6 +37,26 @@ import { OtpInput } from '@omnitron-dev/prism/components';
 import { MultiBackendProvider } from '@omnitron-dev/prism/netron';
 ```
 
+## Choosing a data hook
+
+Use `useNetronQuery` and `useNetronMutation` from `@omnitron-dev/prism/netron`
+for data shared through a Netron client. Scope keys by backend, account and
+request parameters. Keep credentials out of keys.
+
+For component-local operations import the following from `@omnitron-dev/prism/hooks`.
+
+- `useLazyQuery(fn, { cacheTime, staleTime })` retains results only when
+  `cacheTime > 0`. Fresh hits require both time windows to remain open.
+- `useInfiniteScroll(fetchPage)` shares a pending page between the sentinel
+  and the load button. A refresh replaces the current request.
+- `useMutation(fn, options)` returns an object with `mutate`, `mutateAsync`
+  and `reset`. Each promise settles separately. The newest invocation owns
+  the visible state. Reset clears the view and cannot undo a submitted write.
+
+Write retries default to zero. Enable them only for idempotent operations.
+A rejected success observer can reject `mutateAsync` after the write succeeded.
+Check the outcome before offering another submission.
+
 ## Responsive application headers
 
 `DashboardLayout.headerSlots.topArea` and `bottomArea` reserve space inside the

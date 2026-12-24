@@ -9,7 +9,7 @@ depends_on: ["@omnitron-dev/titan/nexus", "kysely", "@kysera/core", "@kysera/rep
 # TitanDatabaseModule
 
 Package: `@omnitron-dev/titan-database`
-Import: `@omnitron-dev/titan/module/database`
+Import: `@omnitron-dev/titan-database`
 
 Minimal DI wrapper around Kysera (built on Kysely). Provides connection management, transaction context via AsyncLocalStorage, the TransactionAwareRepository base class, plugin-aware executors, and RLS decorators.
 
@@ -18,7 +18,7 @@ Minimal DI wrapper around Kysera (built on Kysely). Provides connection manageme
 ### Static Configuration (forRoot)
 
 ```typescript
-import { TitanDatabaseModule } from '@omnitron-dev/titan/module/database';
+import { TitanDatabaseModule } from '@omnitron-dev/titan-database';
 
 @Module({
   imports: [
@@ -98,7 +98,7 @@ import {
   DATABASE_HEALTH_INDICATOR,  // DatabaseHealthIndicator
   getDatabaseConnectionToken, // Named connection token
   getRepositoryToken,         // Repository DI token
-} from '@omnitron-dev/titan/module/database';
+} from '@omnitron-dev/titan-database';
 ```
 
 ## DatabaseManager
@@ -119,12 +119,16 @@ interface IDatabaseManager {
 
 The module auto-closes all connections on app shutdown (prevents PG `max_connections` exhaustion during dev restarts).
 
+Overlapping health checks on the same pool share one outstanding SQL probe.
+Each caller retains its own deadline. A late reply from a replaced pool cannot
+mark its successor healthy.
+
 ## Repository Pattern
 
 ### @Repository Decorator
 
 ```typescript
-import { Repository, TransactionAwareRepository } from '@omnitron-dev/titan/module/database';
+import { Repository, TransactionAwareRepository } from '@omnitron-dev/titan-database';
 
 // Simple syntax -- just table name
 @Repository('users')
@@ -143,10 +147,22 @@ class UserRepository extends TransactionAwareRepository<Database, 'users'> {
 class UserRepository extends TransactionAwareRepository<Database, 'users'> {}
 ```
 
+### Choosing a read
+
+Use `findByIds(ids)` to load a set of primary keys together. Use
+`list({ limit, offset, orderBy, withTotal: false })` when the UI only needs a
+next-page indicator. It reads up to `limit + 1` rows in one query, returns
+`hasMore` and sets `total` to `-1`. Omit `withTotal` for an exact count.
+
+For tables without an `id` column set `protected override readonly hasIdColumn = false`
+and pass a deterministic sort column. Counts then use `COUNT(*)`.
+Kysera's `executeGroupedCount` and `paginateCursorSimple` are available from
+`@omnitron-dev/titan-database/kysera` for grouped totals and cursor pagination.
+
 ### Injecting Repositories
 
 ```typescript
-import { InjectRepository } from '@omnitron-dev/titan/module/database';
+import { InjectRepository } from '@omnitron-dev/titan-database';
 
 @Injectable()
 class UserService {
@@ -215,7 +231,7 @@ import {
   getCurrentTransaction,    // Get active Transaction or undefined
   isInTransactionContext,   // Check if inside a transaction
   getExecutor,             // Get Kysely or Transaction (auto-detects)
-} from '@omnitron-dev/titan/module/database';
+} from '@omnitron-dev/titan-database';
 ```
 
 ## Plugin System
@@ -223,7 +239,7 @@ import {
 ### Decorator-Based Plugins
 
 ```typescript
-import { Repository, SoftDelete, Timestamps, Audit } from '@omnitron-dev/titan/module/database';
+import { Repository, SoftDelete, Timestamps, Audit } from '@omnitron-dev/titan-database';
 
 @Repository({ table: 'posts' })
 @SoftDelete({ column: 'deleted_at' })
@@ -246,7 +262,7 @@ import {
   softDeletePlugin,
   timestampsPlugin,
   auditPlugin,
-} from '@omnitron-dev/titan/module/database';
+} from '@omnitron-dev/titan-database';
 
 const executor = createExecutor(db, {
   plugins: [
@@ -276,7 +292,7 @@ TitanDatabaseModule.forRoot({
 Declarative row-level security via decorators:
 
 ```typescript
-import { Repository, Policy, Allow, Deny, Filter, BypassRLS } from '@omnitron-dev/titan/module/database';
+import { Repository, Policy, Allow, Deny, Filter, BypassRLS } from '@omnitron-dev/titan-database';
 
 @Repository({ table: 'posts' })
 @Policy({ skipFor: ['admin', 'service_role'] })
@@ -307,7 +323,7 @@ class PostRepository extends TransactionAwareRepository<Database, 'posts'> {
 ### @kysera/rls Programmatic API
 
 ```typescript
-import { defineRLSSchema, allow, deny, filter, rlsPlugin } from '@omnitron-dev/titan/module/database';
+import { defineRLSSchema, allow, deny, filter, rlsPlugin } from '@omnitron-dev/titan-database';
 
 const schema = defineRLSSchema({
   posts: {
@@ -327,7 +343,7 @@ const schema = defineRLSSchema({
 Migrations are handled by `@kysera/migrations` and the `kysera` CLI. The module supports a `@Migration` decorator for class-based migrations:
 
 ```typescript
-import { Migration } from '@omnitron-dev/titan/module/database';
+import { Migration } from '@omnitron-dev/titan-database';
 
 @Migration({ version: '001', description: 'Create users table' })
 class CreateUsersTable {

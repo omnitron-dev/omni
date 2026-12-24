@@ -103,7 +103,7 @@ describe('deployment operations workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Build release' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Build' }));
     expect(await screen.findByText(job.phase)).toBeVisible();
-    expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', forStack: 'prod', tests: 'all' });
+    expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', forStack: 'prod', tests: 'none' });
     expect(mocks.builds).toHaveBeenCalledWith({ project: 'sample', stack: 'prod' });
     const complete = { ...job, state: 'done', releaseId: 'tracked', manifestSha256: 'a'.repeat(64), phase: 'Ready for review', percent: 100 };
     mocks.builds.mockResolvedValue([{ ...complete, buildId: 'other', releaseId: 'more-recent', phase: 'Other activity', startedAt: '2026-02-02' }, complete]);

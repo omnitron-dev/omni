@@ -337,7 +337,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
             />
           </Stack>
 
-          {(supportsTests || missingCapability) && <TextField
+          {(supportsTests || !skipGates) && <TextField
             select fullWidth size="small" label="Application tests" value={tests} disabled={starting}
             onChange={e => setTests(e.target.value as typeof tests)}
             error={missingCapability}
@@ -437,7 +437,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
               control={<Switch checked={publish} onChange={e => setPublish(e.target.checked)} size="small" disabled={starting || skipGates} />}
               label={<Typography variant="body2">Publish verified build to shared store</Typography>}
             />}
-            {!supportsTests && !missingCapability && <FormControlLabel
+            {!supportsTests && <FormControlLabel
               control={<Switch checked={skipGates} onChange={(e) => setTests(e.target.checked ? 'diagnostic' : 'none')} size="small" disabled={starting || publish} />}
               label={<Typography variant="body2">Skip the gates</Typography>}
             />}

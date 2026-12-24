@@ -11,7 +11,8 @@ vi.mock('src/stores/project.store', () => {
   return { useProjectStore: (select: (value: typeof state) => unknown) => select(state) };
 });
 const { default: BuildReleaseDialog } = await import('../../webapp/src/pages/releases/build-release-dialog');
-const preflight: ReleasePreflightView = { root: '/private/releases', canBuild: true, missingTools: [], path: [], load: [0, 0, 0], cpus: 2, frameworkSource: 1 };
+const legacyPreflight: ReleasePreflightView = { root: '/private/releases', canBuild: true, missingTools: [], path: [], load: [0, 0, 0], cpus: 2, frameworkSource: 1 };
+const preflight = { ...legacyPreflight, testSelection: 1 as const };
 const props = () => ({ open: true, onClose: vi.fn(), onStarted: vi.fn(), defaultProject: 'sample', preflight });
 beforeEach(() => {
   mocks.snapshot = { role: 'admin' };
@@ -21,7 +22,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 const submit = () => screen.getByRole('button', { name: 'Build' });
 function sourceOptions() { fireEvent.click(screen.getByRole('button', { name: /SDK source/ })); }
-const selective = { ...preflight, testSelection: 1 as const, publish: 1 as const };
+const selective = { ...preflight, publish: 1 as const };
 const previewable = { ...selective, testPreview: 1 as const };
 const preview = () => screen.getByRole('button', { name: 'Preview tests' });
 const samplePreview = { projectCommit: 'f'.repeat(40), shallow: false, workspace: 'services', stackPolicy: 'declared',
@@ -31,11 +32,11 @@ async function chooseTests(name: string) {
   fireEvent.click(await screen.findByRole('option', { name }));
 }
 
-it('defaults to all tests when the controller advertises selection', async () => {
+it('defaults to required checks only when the controller advertises selection', async () => {
   render(<BuildReleaseDialog {...props()} preflight={previewable} />);
   fireEvent.click(submit());
   expect(mocks.preview).not.toHaveBeenCalled();
-  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'all' }));
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'none' }));
 });
 
 it('previews just the selection and pins both resolved commits, preserving build-only settings', async () => {
@@ -66,7 +67,7 @@ it.each(['all', 'none'] as const)('pins a reviewed %s selection without creating
   mocks.preview.mockResolvedValue({ ...samplePreview, stackPolicy: 'unscoped',
     testPlan: { mode, selected: ['compile'], omitted: mode === 'all' ? [] : ['unit:web'] } });
   render(<BuildReleaseDialog {...props()} preflight={previewable} />);
-  if (mode === 'none') await chooseTests('Required checks only');
+  if (mode === 'all') await chooseTests('All tests');
   fireEvent.click(preview());
   await screen.findByText(samplePreview.projectCommit);
   expect(mocks.preview).toHaveBeenCalledExactlyOnceWith({ project: 'sample', tests: mode });
@@ -131,6 +132,7 @@ it('invalidates the preview when editing the source and preserves explicit commi
 it('keeps a full build available when an executable runner has no test catalog', async () => {
   mocks.preview.mockRejectedValue(Error('No declared catalog'));
   render(<BuildReleaseDialog {...props()} preflight={previewable} />);
+  await chooseTests('All tests');
   fireEvent.click(preview());
   await screen.findByText(/No declared catalog/);
   await act(async () => { fireEvent.click(submit()); });
@@ -176,6 +178,7 @@ it('requires both the capability and grant, and never silently drops a reviewed 
   mocks.can.mockReturnValue(true);
   view.rerender(<BuildReleaseDialog {...p} preflight={previewable} />);
   mocks.preview.mockResolvedValue({ ...samplePreview, stackPolicy: 'unscoped', testPlan: { mode: 'all', selected: ['compile'], omitted: [] } });
+  await chooseTests('All tests');
   fireEvent.click(preview());
   await screen.findByText(samplePreview.projectCommit);
   view.rerender(<BuildReleaseDialog {...p} preflight={selective} />);
@@ -240,7 +243,7 @@ it('allows operator publication with required checks and omits the previous comp
 });
 
 it('preserves diagnostic requests from the legacy toggle without pretending to preview tests', async () => {
-  render(<BuildReleaseDialog {...props()} />);
+  render(<BuildReleaseDialog {...props()} preflight={legacyPreflight} />);
   fireEvent.click(screen.getByLabelText('Skip the gates'));
   expect(screen.queryByRole('button', { name: 'Preview tests' })).toBeNull();
   await act(async () => { fireEvent.click(submit()); });
@@ -260,7 +263,7 @@ it('refuses a stale fast-build selection when the controller loses the capabilit
   const p = props();
   const view = render(<BuildReleaseDialog {...p} preflight={selective} />);
   await chooseTests('Required checks only');
-  view.rerender(<BuildReleaseDialog {...p} />);
+  view.rerender(<BuildReleaseDialog {...p} preflight={legacyPreflight} />);
   expect(submit().hasAttribute('disabled')).toBe(true);
   expect(screen.getByText(/controller cannot select tests/)).toBeTruthy();
   fireEvent.click(submit());
@@ -276,25 +279,30 @@ it('shows the configured store destination and explains why publication is unava
   expect(screen.queryByLabelText('Publish verified build to shared store')).toBeNull();
 });
 
-it('leaves source selection to the committed project when no override was requested', async () => {
+it('requires explicit consent to all tests on a legacy controller and omits unsupported fields', async () => {
   const p = props();
-  render(<BuildReleaseDialog {...p} />);
+  render(<BuildReleaseDialog {...p} preflight={legacyPreflight} />);
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  fireEvent.click(submit());
+  expect(mocks.build).not.toHaveBeenCalled();
+  await chooseTests('All tests');
   fireEvent.click(submit());
   await waitFor(() => expect(p.onStarted).toHaveBeenCalled());
   expect(mocks.build).toHaveBeenCalledWith({ project: 'sample' });
 });
 
 it('only submits publication when the current controller advertises a shared store', async () => {
-  const p = props();
+  const p = { ...props(), preflight: legacyPreflight };
   const view = render(<BuildReleaseDialog {...p} />);
   const name = /publish verified build to shared store/i;
   expect(screen.queryByLabelText(name)).toBeNull();
-  view.rerender(<BuildReleaseDialog {...p} preflight={{ ...preflight, publish: 1 }} />);
+  view.rerender(<BuildReleaseDialog {...p} preflight={{ ...legacyPreflight, publish: 1 }} />);
+  await chooseTests('All tests');
   fireEvent.click(screen.getByLabelText(name));
   expect(screen.getByLabelText('Skip the gates').hasAttribute('disabled')).toBe(true);
   view.rerender(<BuildReleaseDialog {...p} />);
   expect(submit().hasAttribute('disabled')).toBe(true);
-  view.rerender(<BuildReleaseDialog {...p} preflight={{ ...preflight, publish: 1 }} />);
+  view.rerender(<BuildReleaseDialog {...p} preflight={{ ...legacyPreflight, publish: 1 }} />);
   fireEvent.click(submit());
   await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', publish: true }));
 });
@@ -305,7 +313,7 @@ it('sends an arbitrary Git host and its explicit ref through the shared build re
   fireEvent.change(screen.getByLabelText('SDK repository'), { target: { value: 'ssh://git@forge.example/platform/omni.git' } });
   fireEvent.change(screen.getByLabelText('Required source ref (optional)'), { target: { value: 'refs/heads/production' } });
   fireEvent.click(submit());
-  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', frameworkSource: { repository: 'ssh://git@forge.example/platform/omni.git', ref: 'refs/heads/production' } }));
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'none', frameworkSource: { repository: 'ssh://git@forge.example/platform/omni.git', ref: 'refs/heads/production' } }));
 });
 
 it('rejects credentials before the request and does not echo them in the error', () => {
@@ -344,7 +352,7 @@ it('keeps an operator build on the registered project defaults', async () => {
   mocks.snapshot = { role: 'operator' };
   render(<BuildReleaseDialog {...props()} />);
   fireEvent.click(submit());
-  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample' }));
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'none' }));
   expect(screen.getByLabelText('Environment for the gates').hasAttribute('disabled')).toBe(true);
 });
 
@@ -352,7 +360,7 @@ it('allows an administrator to submit environment overrides', async () => {
   render(<BuildReleaseDialog {...props()} />);
   fireEvent.change(screen.getByLabelText('Environment for the gates'), { target: { value: 'TEST_PORT=45432' } });
   fireEvent.click(submit());
-  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', env: { TEST_PORT: '45432' } }));
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'none', env: { TEST_PORT: '45432' } }));
 });
 
 it('refuses prepared environment overrides after role loss and resets them when reopened', async () => {
@@ -368,7 +376,7 @@ it('refuses prepared environment overrides after role loss and resets them when 
   view.rerender(<BuildReleaseDialog {...p} open={false} />);
   view.rerender(<BuildReleaseDialog {...p} />);
   fireEvent.click(submit());
-  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample' }));
+  await waitFor(() => expect(mocks.build).toHaveBeenCalledWith({ project: 'sample', tests: 'none' }));
 });
 
 it.each(['operator', null])('refuses a prepared override when administrator access is lost (%s)', (role) => {

@@ -98,7 +98,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
   const [frameworkRepository, setFrameworkRepository] = useState('');
   const [frameworkRef, setFrameworkRef] = useState('');
   const [envText, setEnvText] = useState('');
-  const [tests, setTests] = useState<keyof typeof TEST_MODES | 'diagnostic'>('all');
+  const [tests, setTests] = useState<keyof typeof TEST_MODES | 'diagnostic'>('none');
   const [testBase, setTestBase] = useState('');
   const [requestedPreview, setRequestedPreview] = useState<string | null>(null);
   const [previewAttempt, setPreviewAttempt] = useState(0);
@@ -124,7 +124,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
       setEnvText('');
       setPickedStack(defaultStack ?? null);
       setPublish(false);
-      setTests('all');
+      setTests('none');
       setTestBase('');
       setKeepSource(false);
       setProjectCommit('');
@@ -266,7 +266,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
             onChange={(e) => {
               setProject(e.target.value);
               setPickedStack(null);
-              setTests('all');
+              setTests('none');
               setTestBase('');
               setEnvText('');
               setProjectCommit('');
@@ -438,7 +438,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
               label={<Typography variant="body2">Publish verified build to shared store</Typography>}
             />}
             {!supportsTests && !missingCapability && <FormControlLabel
-              control={<Switch checked={skipGates} onChange={(e) => setTests(e.target.checked ? 'diagnostic' : 'all')} size="small" disabled={starting || publish} />}
+              control={<Switch checked={skipGates} onChange={(e) => setTests(e.target.checked ? 'diagnostic' : 'none')} size="small" disabled={starting || publish} />}
               label={<Typography variant="body2">Skip the gates</Typography>}
             />}
             {preflight?.store && <Typography variant="caption" component="p" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>

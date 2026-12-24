@@ -57,7 +57,7 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   } as unknown as InstanceType<typeof ProjectRegistry>);
   const { runReleaseBuild } = await import('../../src/release/build-run.js');
   const phases: string[] = [];
-  const result = await runReleaseBuild('consumer', { omniCommit: sha, keepSource: true }, phase => phases.push(phase.phase));
+  const result = await runReleaseBuild('consumer', { tests: 'all', omniCommit: sha, keepSource: true }, phase => phases.push(phase.phase));
   expect(result.manifestSha256).toBe(createHash('sha256').update(await fs.readFile(result.manifestPath)).digest('hex'));
   expect(result.manifest.omni).toMatchObject({ repo: '../selected-origin', ref: 'refs/heads/stable', commit: sha, onRemote: false });
   expect(result.manifest.artifactFailures).toBeUndefined();
@@ -67,7 +67,7 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   expect(phases).toContain('2 @omnitron-dev links resolve inside the omni clone');
   expect(await fs.readFile(path.join(result.root, 'src/missing-framework/packages/titan/dist/index.js'), 'utf8')).toContain('selected');
   await expect(fs.stat(nominal)).rejects.toMatchObject({ code: 'ENOENT' });
-  await expect(runReleaseBuild('consumer', { omniCommit: 'stable' })).rejects.toThrow('full --omni-commit');
+  await expect(runReleaseBuild('consumer', { tests: 'all', omniCommit: 'stable' })).rejects.toThrow('full --omni-commit');
   const selected = path.join(root, 'override-origin');
   await command(root, 'git', 'clone', '-q', origin, selected);
   const selectedBuild = path.join(selected, 'packages/titan/build.mjs');
@@ -80,7 +80,7 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   let report: { releaseId: string; manifestSha256: string };
   try {
-    await releaseBuildCommand('consumer', { omniCommit: selectedSha, keepSource: true, forStack: 'production', journal: true,
+    await releaseBuildCommand('consumer', { tests: 'all', omniCommit: selectedSha, keepSource: true, forStack: 'production', journal: true,
       frameworkSource: { repository: '../override-origin', ref: 'refs/heads/stable' } });
     const progress = stderr.mock.calls.map(([chunk]) => JSON.parse(String(chunk)));
     expect(progress.find(phase => phase.error)).toBeUndefined();
@@ -95,7 +95,7 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   expect(await fs.readFile(path.join(override.root, 'src/missing-framework/packages/titan/dist/index.js'), 'utf8')).toContain('explicit-override');
   expect(result.manifest.omni.commit).toBe(sha);
   const rejectedPhases: string[] = [];
-  const rejected = await runReleaseBuild('consumer', { omniCommit: sha, forStack: 'production', env: { REJECT_RELEASE: '1' } },
+  const rejected = await runReleaseBuild('consumer', { tests: 'all', omniCommit: sha, forStack: 'production', env: { REJECT_RELEASE: '1' } },
     phase => rejectedPhases.push(phase.phase));
   expect(rejected.manifest.gates).toEqual([expect.objectContaining({ name: 'test:release', status: 'failed' })]);
   expect(rejected.manifest.artifacts).toEqual([]);
@@ -113,6 +113,6 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   await fs.writeFile(manifestPath, JSON.stringify(restricted));
   const projectCommit = await commit(project);
   await fs.writeFile(manifestPath, original);
-  await expect(runReleaseBuild('consumer', { projectCommit, omniCommit: selectedSha,
+  await expect(runReleaseBuild('consumer', { tests: 'all', projectCommit, omniCommit: selectedSha,
     frameworkSource: { repository: '../override-origin' } })).rejects.toThrow('requires vendored');
 }, 120_000);

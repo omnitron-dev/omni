@@ -118,7 +118,7 @@ export const releaseApi = {
   async previewTests(request: TestPreviewRequest) {
     const result = await releases.previewTests(request);
     const plan = result?.testPlan;
-    if (!plan || plan.mode !== (request.tests ?? 'all') || !commit(result.projectCommit) ||
+    if (!plan || plan.mode !== (request.tests ?? 'none') || !commit(result.projectCommit) ||
         (request.projectCommit !== undefined && request.projectCommit !== result.projectCommit) ||
         (plan.mode === 'affected' ? !commit(plan.base) : plan.base !== undefined) ||
         (request.testBase !== undefined && request.testBase !== plan.base) ||

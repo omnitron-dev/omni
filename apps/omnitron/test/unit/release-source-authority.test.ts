@@ -119,9 +119,10 @@ describe('release source authority before build admission', () => {
   it('preserves an operator build using the project source selection', async () => {
     const f = fixture();
     const record = await runWithAuth(actor('operator'), () => f.rpc.build({ project: 'sample' }));
-    expect(record.request).toEqual({ project: 'sample' });
+    expect(record.request).toEqual({ project: 'sample', tests: 'none' });
     expect(record.requestedBy).toBe('alice');
     expect(runner).toHaveBeenCalledOnce();
+    expect(runner).toHaveBeenCalledWith('sample', expect.objectContaining({ tests: 'none' }), expect.any(Function));
     expect(f.auth.validateSession).not.toHaveBeenCalled();
     expect(f.audit.record).toHaveBeenCalledOnce();
   });
@@ -311,7 +312,7 @@ describe.each(['http', 'ws'] as const)('build override authority over real Netro
   it('allows an operator build with only registered project defaults', async () => {
     const f = await transportFixture(protocol);
     const record = await f.invoke('operator', { project: 'sample' });
-    expect(record.request).toEqual({ project: 'sample' });
+    expect(record.request).toEqual({ project: 'sample', tests: 'none' });
     expect(runner).toHaveBeenCalledOnce();
   });
 

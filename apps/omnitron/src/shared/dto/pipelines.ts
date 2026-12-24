@@ -59,7 +59,7 @@ export interface PipelineWorkspaceHistory extends PipelineWorkspace {
 
 /** Scope recorded from a native, single-purpose Pipeline definition at admission. */
 export type DeploymentPipelineActivity = { project: string; stack: string; nodeId: string } & (
-  | { kind: 'build'; projectCommit: string; omniCommit: string; tests?: 'affected' | 'none'; testBase?: string; testScope?: string;
+  | { kind: 'build'; projectCommit: string; omniCommit: string; tests?: 'all' | 'affected' | 'none'; testBase?: string; testScope?: string;
     captureFor?: string; releaseId?: string; manifestSha256?: string; declarationsSha256?: string }
   | { kind: 'build-workflow'; issuer: string; projectCommit: string; omniCommit: string; releaseId?: never; manifestSha256?: never }
   | { kind: 'rehearsal'; releaseId: string; manifestSha256: string; recoveryReleaseId: string; recoveryManifestSha256: string; probeCommit: string }

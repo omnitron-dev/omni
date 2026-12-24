@@ -30,7 +30,7 @@ import { describeAbsence } from './daemon-required.js';
 import { emitError, emitJson, isJsonMode } from './output.js';
 import { runReleaseBuild, type ReleaseBuildOptions } from '../release/build-run.js';
 import { selectRegistryBundle } from '../release/registry-bundle.js';
-import { selectedTestBase, validateTestSelection } from '../release/test-selection.js';
+import { requestedTests, selectedTestBase, validateTestSelection } from '../release/test-selection.js';
 import type { ReleaseArtifact, ReleaseManifest } from '../release/manifest.js';
 import {
   listReleases,
@@ -218,8 +218,9 @@ async function localBuildTarget(project: string, stack?: string) {
 /** Resolve the baseline before submitting a plan so retries compare the exact same revisions. */
 export async function pinnedBuildTests(project: string, stack: string | undefined, options: TestOptions) {
   validateTestSelection(options);
-  if (options.tests === 'none') return { tests: 'none' as const };
-  if (options.tests !== 'affected') return {};
+  const mode = requestedTests(options);
+  if (!mode) return {};
+  if (mode !== 'affected') return { tests: mode };
   if (options.testBase) return { tests: 'affected' as const, testBase: options.testBase };
   if (!stack) throw Error('Affected tests require a stack or --test-base with the full project SHA');
   const client = createDaemonClient();
@@ -299,7 +300,7 @@ export async function releaseBuildCommand(projectName: string, options: ReleaseB
       const service = await client.service<IOmnitronReleaseService>('OmnitronRelease');
       if (options.publish || options.frameworkSource || tests.tests) {
         const support = await service.preflight();
-        if (tests.tests && support.testSelection !== 1) throw Error('This controller cannot select tests. Update the controller or use --tests all.');
+        if (tests.tests && tests.tests !== 'all' && support.testSelection !== 1) throw Error('This controller cannot select tests. Update the controller or use --tests all.');
         if (options.publish && support.publish !== 1) throw new Error('This controller cannot publish builds. Configure its release store and check its version.');
         if (options.frameworkSource && support.frameworkSource !== 1) throw new Error('This controller cannot bind an explicit SDK source. Update the controller before submitting this build.');
       }

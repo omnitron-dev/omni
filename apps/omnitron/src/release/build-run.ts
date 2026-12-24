@@ -23,7 +23,7 @@ import { resolveProjectStacks } from '../config/project-stacks.js';
 import { ProjectRegistry } from '../project/registry.js';
 import { assembleManifest, gateOutcomesFromGates, releaseId, type ManifestInput } from './builder.js';
 import { planBuildRoot, readFrameworkLayout, readReleaseGraph, resolveCheckouts } from './layout.js';
-import { checkGateCoverage, packageGateSelection, prepareReleaseTests, validateTestSelection } from './test-selection.js';
+import { checkGateCoverage, packageGateSelection, prepareReleaseTests, requestedTests, validateTestSelection } from './test-selection.js';
 import { assertReleaseId, releasesRoot } from './load.js';
 import { releaseTestScope, releaseWorkspaceDirectory } from './workspace-source.js';
 import { readPackageGates, runPackageGates } from './package-gates.js';
@@ -468,7 +468,7 @@ async function buildRelease(
     throw Error('--registry-bundle requires a registry lockfile, incompatible with linked or vendored framework packages');
   const workspaceManifest = JSON.parse(await git(['show', `${projectSha}:${path.posix.join(workspace, 'package.json')}`], repositoryPath));
   assertFrameworkInput(workspaceManifest, layout.kind);
-  const mode = options.tests;
+  const mode = requestedTests(options);
   const selectTests = mode === 'affected' || mode === 'none' ? await prepareReleaseTests({
     mode, base: options.testBase, head: projectSha, workspace, graph,
     catalog: workspaceManifest.omnitron?.release?.testSelection, git: args => git(args, repositoryPath),

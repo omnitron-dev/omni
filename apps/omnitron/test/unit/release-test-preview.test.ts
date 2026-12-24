@@ -101,7 +101,9 @@ it('previews the committed workspace without loading code, installing, or deepen
     await expect(rpc.previewTests({ ...implicit, testBase: base })).resolves.toEqual(full);
     expect(await previewReleaseTests(app, { tests: 'none', projectCommit: base, forStack: 'stage' }))
       .toMatchObject({ projectCommit: base, testPlan: { selected: ['build', 'api'], omitted: ['web', 'storage'] } });
-    expect(await previewReleaseTests(app)).toMatchObject({ stackPolicy: 'unscoped', testPlan: { mode: 'all', omitted: [] } });
+    expect(await previewReleaseTests(app)).toMatchObject({ stackPolicy: 'unscoped',
+      testPlan: { mode: 'none', selected: ['build'], omitted: ['web', 'api', 'storage'] } });
+    expect(await previewReleaseTests(app, { tests: 'all' })).toMatchObject({ testPlan: { mode: 'all', omitted: [] } });
     expect(await previewReleaseTests(app, { tests: 'none', forStack: 'imported' })).toMatchObject({
       requiredProducerGates: ['unit:producer', 'build'], testPlan: { selected: ['build'], omitted: ['web', 'api', 'storage'] },
     });
@@ -123,7 +125,8 @@ it('previews the committed workspace without loading code, installing, or deepen
     await writeFile(join(workspace, 'package.json'), '{}');
     await writeFile(overrides, '{}');
     await commit('legacy script');
-    await expect(previewReleaseTests(app)).rejects.toThrow(/full build can still run/);
+    await expect(previewReleaseTests(app)).rejects.toThrow(/testSelection/);
+    await expect(previewReleaseTests(app, { tests: 'all' })).rejects.toThrow(/full build can still run/);
 
     await rm(join(workspace, 'scripts/gates.mjs'));
     const gates = ['build', 'storage', 'api', 'web'];
@@ -131,7 +134,8 @@ it('previews the committed workspace without loading code, installing, or deepen
     await writeFile(join(workspace, 'package.json'), JSON.stringify({ scripts, omnitron: { release: { gates, testSelection } } }));
     await writeFile(overrides, '{}');
     await commit('package scripts');
-    expect((await previewReleaseTests(app)).testPlan.selected).toEqual(gates);
+    expect((await previewReleaseTests(app)).testPlan.selected).toEqual(['build']);
+    expect((await previewReleaseTests(app, { tests: 'all' })).testPlan.selected).toEqual(gates);
     expect((await previewReleaseTests(app, { tests: 'affected', testBase: head })).testPlan.selected).toEqual(gates);
     await writeFile(overrides, JSON.stringify({ stage: { release: { requiredGates: ['absent'] } } }));
     await commit('incomplete catalog');

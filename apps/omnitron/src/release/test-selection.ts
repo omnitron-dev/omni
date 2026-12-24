@@ -11,6 +11,11 @@ type Workspace = Pick<ReturnType<typeof readReleaseGraph>, 'links' | 'localDirec
 type Git = (args: string[]) => Promise<string>;
 const commit = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 
+/** New requests always pin a mode. Old build receipts keep their original semantics. */
+export function requestedTests({ tests, skipGates }: Selection) {
+  return skipGates ? undefined : tests ?? 'none';
+}
+
 export function validateTestSelection({ tests, testBase, skipGates }: Selection): void {
   if (tests !== undefined && tests !== 'all' && tests !== 'affected' && tests !== 'none')
     throw Error('Choose all, affected or none for release tests');

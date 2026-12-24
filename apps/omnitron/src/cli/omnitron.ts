@@ -1417,7 +1417,7 @@ const release = program
 
 release.command('plan-build <project> <stack>').description('Write a reviewable Pipeline for a build on the selected issuer')
   .option('--capture-for <node-id>', 'Capture portable declarations on the issuer for this declared recipient')
-  .option('--tests <mode>', 'Application suites: all (default), affected, none. Required checks always run.')
+  .option('--tests <mode>', 'Optional application suites: none (default), affected, all. Required checks always run.')
   .option('--test-base <sha>', 'Compare with this full project SHA for affected tests (default: selected release)')
   .requiredOption('--issuer <name>', 'Registered build node or the name of the builder used by --workflow')
   .requiredOption('--project-commit <sha>', 'Full project Git revision')
@@ -1469,7 +1469,7 @@ release
   .option('--framework-repository <repository>', 'Override the committed SDK source repository for this build')
   .option('--framework-ref <ref>', 'Require a full refs/heads/... or refs/tags/... in the selected SDK repository')
   .option('--keep-source', 'Keep the clones after a successful build')
-  .option('--tests <mode>', 'Application suites: all (default), affected, none. Required checks always run.')
+  .option('--tests <mode>', 'Optional application suites: none (default), affected, all. Required checks always run.')
   .option('--test-base <sha>', 'Compare with this full project SHA for affected tests (default: selected release)')
   .option('--skip-gates', 'Record every gate as not-run instead of running them — a look, never a release for a stack')
   .option('--for <stack>', "Also build this stack's static gateway bundle. Application archives target the build host.")

@@ -23,8 +23,7 @@ test('retains a preview across preflight failures on the Releases page', async (
   await page.goto(url + '/projects/example/releases?stack=dev');
   await page.getByRole('button', { name: 'Build', exact: true }).click();
   const dialog = page.getByRole('dialog');
-  await dialog.getByRole('combobox', { name: 'Application tests' }).click();
-  await page.getByRole('option', { name: 'Required checks only' }).click();
+  await expect(dialog.getByRole('combobox', { name: 'Application tests' })).toHaveText('Required checks only');
   await dialog.getByRole('button', { name: 'Preview tests' }).click();
   await expect(dialog.getByText(reviewed)).toBeVisible();
   offline = true;

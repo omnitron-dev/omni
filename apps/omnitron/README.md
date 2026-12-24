@@ -221,11 +221,18 @@ omnitron release job "$build_id" --follow
 
 | Mode | Checks |
 | --- | --- |
-| `all` (default) | All configured checks |
+| `all` | All configured checks |
 | `affected` | Required checks, changed packages and packages that depend on them |
-| `none` | Only the always-on checks and the stack's `release.requiredGates` |
+| `none` (default) | Only the always-on checks and the stack's `release.requiredGates` |
 
-For a targeted build, commit a complete catalog in the workspace's `package.json`.
+The CLI, build planner, daemon and Console default to required checks only.
+Choose `--tests affected` or `--tests all` to run optional suites. A custom
+Pipeline controls the commands it runs. Existing reviewed plans retain their
+original choices. Integrity, migration, readiness and rollback checks still apply.
+
+For the default or affected mode, commit a complete catalog in the workspace's `package.json`.
+An unclassified runner is refused before execution. To run every check on a
+project without a catalog, select `--tests all` explicitly.
 Each test maps to one or more directories in the pnpm lockfile. For example, a
 change to a shared package runs the API tests if the API imports that package.
 

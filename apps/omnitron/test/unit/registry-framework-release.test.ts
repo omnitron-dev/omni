@@ -179,7 +179,7 @@ it.each(['', 'projects/consumer'])('builds and verifies a registry release from 
     const { ProjectRegistry } = await import('../../src/project/registry.js');
     vi.spyOn(ProjectRegistry, 'open').mockReturnValue({ get: () => ({ name: 'consumer', path: project }) } as unknown as InstanceType<typeof ProjectRegistry>);
     const { runReleaseBuild } = await import('../../src/release/build-run.js');
-    const result = await runReleaseBuild('consumer', {});
+    const result = await runReleaseBuild('consumer', { tests: 'all' });
     expect(result.root.startsWith(store + path.sep)).toBe(true);
     await expect(fs.stat(path.join(home, 'releases'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(result.manifest.project.directory).toBe(subdirectory || undefined);
@@ -194,7 +194,7 @@ it.each(['', 'projects/consumer'])('builds and verifies a registry release from 
     const { releaseTestScope } = await import('../../src/release/workspace-source.js');
     const foreign = releaseTestScope('another-project', subdirectory || '');
     await expect(runReleaseBuild('consumer', { ...selection, testScope: foreign })).rejects.toThrow(/issuer registration/);
-    const second = await runReleaseBuild('consumer', { ...selection, testScope: releaseTestScope(subdirectory || '', subdirectory || ''),
+    const second = await runReleaseBuild('consumer', { ...(subdirectory ? selection : {}), testScope: releaseTestScope(subdirectory || '', subdirectory || ''),
       forStack: 'production', captureFor: 'destination' });
     expect(second.declarationsSha256).toMatch(/^[a-f0-9]{64}$/);
     const declarations = await fs.readFile(path.join(store, '.remote-sources', second.declarationsSha256 + '.json'), 'utf8');

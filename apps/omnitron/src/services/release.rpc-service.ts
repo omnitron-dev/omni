@@ -202,7 +202,7 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
         ...(data.omniCommit ? { omniCommit: data.omniCommit } : {}),
         ...(record.request.frameworkSource ? { frameworkSource: record.request.frameworkSource } : {}),
         ...(data.forStack ? { forStack: data.forStack } : {}),
-        ...(data.tests && { tests: data.tests }),
+        ...(record.request.tests && { tests: record.request.tests }),
         ...(data.testBase && { testBase: data.testBase }),
         ...(data.skipGates ? { skipGates: true } : {}),
         ...(data.publish && { publish: true }),

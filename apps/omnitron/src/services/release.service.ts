@@ -25,7 +25,7 @@ import { describeError } from '@omnitron-dev/titan/diagnostics';
 
 import { runReleaseBuild, type BuildPhase, type ReleaseBuildOptions } from '../release/build-run.js';
 import { isReleaseId } from '../release/load.js';
-import { validateTestSelection } from '../release/test-selection.js';
+import { requestedTests, validateTestSelection } from '../release/test-selection.js';
 import {
   listReleases,
   pruneReleases,
@@ -206,6 +206,8 @@ export class ReleaseService {
   ): BuildRecord {
     // Validate before a request reaches records, audit output or an asynchronous build.
     validateTestSelection(request);
+    const tests = requestedTests(request);
+    if (tests) request = { ...request, tests };
     if (request.tests === 'affected' && !request.testBase)
       throw Error('Affected tests require a selected stack release or an explicit --test-base SHA');
     const frameworkSource = request.frameworkSource === undefined ? undefined : parseFrameworkSource(request.frameworkSource);

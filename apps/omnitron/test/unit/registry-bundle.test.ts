@@ -81,7 +81,7 @@ describe('foreground issuer with a prepared registry bundle', () => {
       const bytes = JSON.stringify({ protocol: 1, workspace: workspace || '.', projectCommit, frameworkCommit: omniCommit,
         lockSha256: hash(lock), platform: 'linux', arch: 'x64', pnpm, archives: [pin], ...changes }) + '\n';
       await fs.writeFile(receipt, bytes);
-      return { projectCommit, omniCommit, registryBundle, registryBundleSha256: hash(bytes) };
+      return { projectCommit, omniCommit, registryBundle, registryBundleSha256: hash(bytes), tests: 'all' as const };
     };
     const state = { actualPnpm: pnpm, tamper: false, lock };
     const steps: string[][] = [];

@@ -61,7 +61,7 @@ export async function previewReleaseTests(projectPath: string, options: PreviewO
       if (requiredProducerGates !== undefined) validateProducerGates(requiredProducerGates);
     }
   }
-  const mode = options.tests ?? 'all';
+  const mode = options.tests ?? 'none';
   let testPlan: ReleaseTestPlan;
   if (mode === 'all') {
     // An executable gate runner has no reliable inventory until its author declares one.

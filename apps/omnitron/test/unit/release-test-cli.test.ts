@@ -107,11 +107,16 @@ describe('release test selection at the CLI boundary', () => {
     expect(mock.get).toHaveBeenCalledWith({ id: selection.id });
   });
 
-  it('keeps the original default request and forwards the explicit choice when supported', async () => {
+  it('pins required checks by default, without silently requesting all on older controllers', async () => {
+    mock.preflight.mockResolvedValueOnce({}).mockResolvedValue({ testSelection: 1 });
     await releaseBuildCommand(scope.project, {}, true);
-    expect(mock.preflight).not.toHaveBeenCalled();
-    expect(mock.build).toHaveBeenCalledWith({ project: scope.project });
-    mock.preflight.mockResolvedValue({ testSelection: 1 });
+    expect(mock.build).not.toHaveBeenCalled();
+    expect(mock.error).toHaveBeenCalledWith(expect.stringContaining('cannot select tests'));
+    await releaseBuildCommand(scope.project, {}, true);
+    expect(mock.build).toHaveBeenLastCalledWith({ project: scope.project, tests: 'none' });
+    await releaseBuildCommand(scope.project, { tests: 'all' }, true);
+    expect(mock.build).toHaveBeenLastCalledWith({ project: scope.project, tests: 'all' });
+    await expect(pinnedBuildTests(scope.project, scope.stack, { skipGates: true })).resolves.toEqual({});
     await releaseBuildCommand(scope.project, { tests: 'affected', testBase }, true);
     expect(mock.build).toHaveBeenLastCalledWith({ project: scope.project, tests: 'affected', testBase });
   });
@@ -123,7 +128,7 @@ describe('release test selection at the CLI boundary', () => {
     expect(mock.getStack).not.toHaveBeenCalled();
   });
 
-  it.each([{ tests: 'affected' as const, testBase }, { tests: 'none' as const }])('binds $tests to the command, review and receipt', choice => {
+  it.each([{ tests: 'affected' as const, testBase }, { tests: 'none' as const }, { tests: 'all' as const }])('binds $tests to the command, review and receipt', choice => {
     const testScope = 'e'.repeat(64);
     expect(() => deploymentBuildDefinition({ ...scope, ...choice })).toThrow(/workspace/);
     const def = deploymentBuildDefinition({ ...scope, ...choice, testScope });
@@ -139,7 +144,7 @@ describe('release test selection at the CLI boundary', () => {
     const receipt = (plan?: unknown, exitCode = 0) => JSON.stringify({ ok: true, data: { protocol: 1, ...scope, releaseId: 'release-1',
       manifestSha256, testPlan: plan, checks: { exitCode }, testScope } });
     const plan = { mode: choice.tests, base: choice.testBase, ...(choice.testBase && { changedPackages: ['apps/api'] }),
-      selected: ['build'], omitted: ['unit'] };
+      selected: ['build'], omitted: choice.tests === 'all' ? [] : ['unit'] };
     expect(buildJournalReceipt(receipt(), activity)).toBeUndefined();
     expect(buildJournalReceipt(receipt({ ...plan, base: 'f'.repeat(40) }), activity)).toBeUndefined();
     expect(buildJournalReceipt(receipt({ ...plan, selected: [] }), activity)).toBeUndefined();

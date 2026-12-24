@@ -66,11 +66,21 @@ export function DocSectionNav({ headings, title = 'On this page', ariaLabel, act
     if (!nav || !link) return undefined;
     const rail = sectionRail(nav);
     if (!rail) return undefined;
-    const reveal = () => revealSection(rail, link);
-    reveal();
-    // A responsive rail may be hidden on mount. Observe layout, never the
-    // rail's scroll event, so readers can explore it independently.
-    const observer = new ResizeObserver(reveal);
+    // The initial resize notification can arrive after the reader manually
+    // scrolls the rail. Compare sizes with the layout already revealed, even
+    // on the first notification, so a real resize before delivery still wins.
+    const measure = () => {
+      const { width, height } = nav.getBoundingClientRect();
+      return [rail.clientWidth, rail.clientHeight, rail.scrollHeight, width, height];
+    };
+    let dimensions = measure();
+    revealSection(rail, link);
+    const observer = new ResizeObserver(() => {
+      const next = measure();
+      if (next.every((size, index) => size === dimensions[index])) return;
+      dimensions = next;
+      revealSection(rail, link);
+    });
     observer.observe(rail);
     if (nav !== rail) observer.observe(nav);
     return () => observer.disconnect();

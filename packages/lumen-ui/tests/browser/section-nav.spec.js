@@ -100,6 +100,59 @@ test('a clipped outline follows the section in both directions without moving th
   await expect.poll(async () => (await railGeometry(page)).visible).toBe(true);
 });
 
+test('a delayed initial outline measurement preserves manual scrolling until the section or layout changes', async ({ page, url }) => {
+  await page.goto(url);
+  await expectCurrent(page, 'First long section');
+  const rail = page.locator('#toc');
+  await rail.evaluate(node => {
+    node.style.cssText = 'overflow:auto;height:114px;border:3px solid;padding:9px;width:156px;top:110.5px';
+    scrollTo(0, document.documentElement.scrollHeight);
+  });
+  await expectCurrent(page, 'Last short section');
+  await expect.poll(async () => (await railGeometry(page)).visible).toBe(true);
+
+  // Hold only the new outline observer's initial delivery. Keep native
+  // measurements, ScrollSpy and subsequent resize notifications intact.
+  await rail.evaluate(node => {
+    const NativeObserver = window.ResizeObserver;
+    window.ResizeObserver = class extends NativeObserver {
+      constructor(callback) {
+        super((entries, observer) => {
+          if (window.ResizeObserver !== NativeObserver && entries.some(entry => entry.target === node)) {
+            window.ResizeObserver = NativeObserver;
+            window.deliverOutlineMeasurement = () => callback(entries, observer);
+          } else callback(entries, observer);
+        });
+      }
+    };
+  });
+  await scrollHeading(page, 'first');
+  await expectCurrent(page, 'First long section');
+  await page.waitForFunction(() => typeof window.deliverOutlineMeasurement === 'function');
+  expect((await railGeometry(page)).visible).toBe(true);
+  const manual = await rail.evaluate(node => { node.scrollTop = node.scrollHeight; return node.scrollTop; });
+  expect(manual).toBeGreaterThan(0);
+  await page.evaluate(() => {
+    scrollBy(0, 200);
+    window.deliverOutlineMeasurement();
+    return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await expectCurrent(page, 'First long section');
+  expect(await railGeometry(page)).toEqual({ visible: false, offset: manual });
+
+  await scrollHeading(page, 'short');
+  await expectCurrent(page, 'Short section');
+  await expect.poll(async () => (await railGeometry(page)).visible).toBe(true);
+  const clipped = await current(page).evaluate(link => {
+    const node = link.closest('#toc');
+    // Keep the entire row able to fit, but remove its leading context.
+    node.style.height = Math.ceil(link.getBoundingClientRect().height) + 2 * node.clientTop + 8 + 'px';
+    return link.getBoundingClientRect().bottom > node.getBoundingClientRect().top + node.clientTop + node.clientHeight;
+  });
+  expect(clipped).toBe(true);
+  await expect.poll(async () => (await railGeometry(page)).visible).toBe(true);
+});
+
 test('the initial fragment stays in view as the outline shrinks, without overriding keyboard navigation', async ({ page, url }) => {
   const fragment = '#' + encodeURIComponent('Раздел #2');
   await page.goto(url + fragment);

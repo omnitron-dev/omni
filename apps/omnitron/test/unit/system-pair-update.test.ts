@@ -307,6 +307,25 @@ it('reconciles a lost native start acknowledgement without issuing another start
   expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
 });
 
+it.each(['processes', 'inventory', 'console', 'restart-snapshot'] as const)(
+  'identifies a failed %s observation without changing the original receipt or disclosing inputs', async stage => {
+    const host = system();
+    const { digest } = await host.prepare();
+    host.behavior.failure = 'lost';
+    await expect(host.execute('apply', digest)).rejects.toThrow(/Lost start/);
+    const before = await host.receipt();
+    const cause = Error('private fixture value');
+    const probe = { processes: live.pair, inventory: live.registry, console: live.console,
+      'restart-snapshot': host.control.runtimeRestartReview }[stage];
+    probe.mockRejectedValueOnce(cause);
+    const failed = await host.execute('reconcile', digest).catch((error: unknown) => error);
+    expect(failed).toBeInstanceOf(RuntimeObservationUnconfirmed);
+    expect(failed).toMatchObject({ message: 'Unconfirmed system pair observation [' + stage + ']', cause });
+    expect((failed as Error).stack).not.toContain(cause.message);
+    expect(await host.receipt()).toStrictEqual(before);
+    expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
+  });
+
 const solitary = { pid: 50, lifetime: '01234567-0000-0000-0000-000000000001:2234' };
 
 it('proves a clean unclaimed startup owner and the source inventory before restoring the mixed pair', async () => {

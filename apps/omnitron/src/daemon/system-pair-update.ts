@@ -1,4 +1,5 @@
 import { observeApplicationChildren } from './system-pair-children.js';
+import { observationFailure, type PairObservationStage } from '../shared/system-pair-observation.js';
 import { pairCompilers } from '../shared/system-pair-compilers.js';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -117,11 +118,15 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   };
   // Only the private snapshot can wait for in-flight work on the same
   // retiring inventory. Acceptance already has its own observation budget.
-  const read = async (mode: 'prepare' | 'verify', invoke: RuntimeUpdateCall = call) => {
+  const read = async (mode: 'prepare' | 'verify', invoke: RuntimeUpdateCall = call, stage?: (value: PairObservationStage) => void) => {
+    stage?.('controller');
     const status = await observeStartingController(() => invoke<RuntimeUpdateStatusObservation>(['status']));
+    stage?.('processes');
     const current: RuntimeUpdateIdentity = await observeSystemPair(home, status, invoke, mode);
+    stage?.('children');
     const children = observeApplicationChildren(status.apps, options.classicParents ?? []);
     if (children.length) current.applicationChildren = children;
+    stage?.('attestation');
     await native.attest(current);
     return { current, status };
   };
@@ -179,12 +184,15 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     } else await assertCleanManagedShutdown(config, { pid: retiring.ownerPid, lifetime: retiring.ownerLifetime }, retiring.retiredPids);
     return true;
   };
-  const accept = async (plan: RuntimeUpdatePlan, direction: Direction, observation: RuntimeObservation): Promise<RuntimeUpdateAcceptance> => {
+  const accept = async (plan: RuntimeUpdatePlan, direction: Direction, observation: RuntimeObservation,
+    stage: (value: PairObservationStage) => void): Promise<RuntimeUpdateAcceptance> => {
     bind(plan);
     const invoke: RuntimeUpdateCall = args => call(args, { timeoutMs: observation.remaining(), signal: observation.signal });
-    const { current, status } = await read('verify', invoke);
+    const { current, status } = await read('verify', invoke, stage);
     requireReplacement(plan, current, direction);
+    stage('inventory');
     const inventory = await observeStacks(status, invoke);
+    stage('membership');
     if (!isDeepStrictEqual(inventory.excluded, plan.excluded)) throw new RuntimeObservationConflict('Excluded stack membership changed');
     assertRollbackStackScope(plan, inventory);
     assertSystemPairMembers(current, inventory.targets);
@@ -202,29 +210,40 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       // For relocated releases the controller verifies the original declarations
       // and the actual installed payload in verifyRestart below. An ordinary
       // preview fingerprints the new absolute installation directory instead.
-      if (plan.configuration && prior.selection.kind === 'release')
+      if (plan.configuration && prior.selection.kind === 'release') {
+        stage('release-stop');
         await reviewStop(stack, plan.infrastructure, invoke, false);
-      else if ((await reviewStack(stack, plan.infrastructure, invoke, false)).startReview !== prior.startReview)
-        throw new RuntimeObservationConflict('Release declarations or infrastructure changed on startup');
+      } else {
+        stage('working-start');
+        if ((await reviewStack(stack, plan.infrastructure, invoke, false)).startReview !== prior.startReview)
+          throw new RuntimeObservationConflict('Release declarations or infrastructure changed on startup');
+      }
       stacks.push({ project: stack.project, stack: stack.stack, selection: stack.selection,
         apps: stack.apps.map(({ handleKey, generation, health, release }) => ({ handleKey, generation, health, release })) });
     }
     if ((plan.before.applicationChildren?.length ?? 0) !== (current.applicationChildren?.length ?? 0))
       throw new RuntimeObservationPending('applications', 'Waiting for reviewed application children');
+    stage('console');
     await assertNoSystemPairConsole(home);
+    stage('infrastructure');
     const observed = await cold(current.backend, current.backend, invoke);
     if (!isDeepStrictEqual(observed, plan.infrastructure)) {
       if (options.operation !== 'reconcile' || direction !== 'target' || !options.previousBackend || !plan.configuration)
         throw new RuntimeObservationConflict('Retained infrastructure changed during replacement');
+      stage('preservation');
       await verifyPairPreservation(plan, current, observed, options.previousBackend);
     }
+    stage('control');
     await withSystemPairControl(home, current.backendPid, control =>
-      createSystemPairAdmission(control).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current, inventory.targets));
+      createSystemPairAdmission(control).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current, inventory.targets, stage));
+    stage('projects');
     await checkPairProjects(plan);
+    stage('final-identity');
     sameIdentity(current, (await read('verify', invoke)).current);
     const acceptance: RuntimeUpdateAcceptance = { backend: current.backend, owner: current.owner, guardian: current.guardian, ownerId: current.ownerId,
       console: { artifact: null, commit: null }, stacks, watches: [] };
     if (options.operation === 'reconcile') {
+      stage('receipt');
       const receipt = await readRuntimeUpdateReceipt(path.join(home, 'runtime/local-updates'));
       if (!receipt || receipt.digest !== options.digest || receipt.digest !== runtimeUpdatePlanDigest(plan) ||
           (receipt.phase === 'accepted' && !isDeepStrictEqual(receipt.acceptance, acceptance)))
@@ -378,11 +397,13 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     },
     async accept(plan, direction, inspectOnly) {
       const verify = async (observation: RuntimeObservation) => {
-        try { return await accept(plan, direction, observation); }
+        let stage: PairObservationStage = 'binding';
+        try { return await accept(plan, direction, observation, value => { stage = value; }); }
         catch (error) {
           if (error instanceof RuntimeObservationConflict || error instanceof RuntimeObservationPending ||
               error instanceof RuntimeObservationUnconfirmed) throw error;
-          throw new RuntimeObservationUnconfirmed('Unconfirmed system pair observation', error);
+          const reason = options.operation === 'reconcile' ? observationFailure(stage) : 'Unconfirmed system pair observation';
+          throw new RuntimeObservationUnconfirmed(reason, error);
         }
       };
       const observe = inspectOnly ? withRuntimeObservation : observeRuntimeUntil;

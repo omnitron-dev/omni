@@ -32,6 +32,19 @@ it('reports only a known method and the first allowlisted source location', () =
     expect(pairFailureSite(undefined, line)).toBe('worker');
 });
 
+it('projects only fixed observation stages from the unconfirmed worker boundary', () => {
+  const trace = 'Error: Unconfirmed system pair observation [restart-snapshot]\n' +
+    '    at verify (file:///private/daemon/system-pair-update.js:360:27)\n' +
+    '    at file:///private/daemon/system-pair-admission.js:3:2';
+  expect(pairFailureSite(null, trace)).toBe('worker system-pair-update:360 [restart-snapshot]');
+  for (const invalid of [trace.replace('restart-snapshot', 'private'), trace.replace(']', '] /secret'),
+    'untrusted\n' + trace, trace.replace('Error:', 'OtherError:')])
+    expect(pairFailureSite(null, invalid)).toBe('worker system-pair-update:360');
+  expect(pairFailureSite('attest', trace)).toBe('attest system-pair-update:360');
+  expect(pairFailureSite(null, trace.replace('system-pair-update', 'system-pair-admission')))
+    .toBe('worker system-pair-admission:360');
+});
+
 function fixture(project: boolean | 'retained' = false) {
   const { raw, real } = project === 'retained' ? systemPairHandoffFixture() : project ? systemPairProjectFixture() : systemPairPlanFixture();
   const bindings = real.systemPair!;

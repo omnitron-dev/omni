@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { observationFailure, pairObservationStages } from '../shared/system-pair-observation.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { parsePairPlan } from './systemd-pair-plan.js';
 import { systemPairUnit, systemPairHost, lockSystemPair, type SystemPairRequest } from './systemd-pair.js';
@@ -35,9 +36,16 @@ const modules = new Set(['systemd-pair', 'systemd-pair-session', 'systemd-pair-t
   'runtime-update-processes', 'runtime-update-cold-controller', 'runtime-restart', 'service-resident-pair-worker']);
 export function pairFailureSite(step: unknown, stack: string) {
   const stage = typeof step === 'string' && methods.has(step) ? step : 'worker';
-  for (const line of stack.slice(0, 8192).split('\n')) {
+  const lines = stack.slice(0, 8192).split('\n');
+  for (const line of lines) {
     const frame = /^ +at .*\/(?:commands|daemon|shared|project)\/([a-z-]{1,48})\.(?:ts|js):([1-9]\d{0,5}):[1-9]\d{0,5}\)?$/.exec(line);
-    if (frame && modules.has(frame[1]!)) return stage + ' ' + frame[1] + ':' + frame[2];
+    if (!frame || !modules.has(frame[1]!)) continue;
+    const location = stage + ' ' + frame[1] + ':' + frame[2];
+    if (step === null && frame[1] === 'system-pair-update') {
+      const observation = pairObservationStages.find(value => lines[0] === 'Error: ' + observationFailure(value));
+      if (observation) return location + ' [' + observation + ']';
+    }
+    return location;
   }
   return stage;
 }

@@ -10,6 +10,7 @@ import { isControlPlaneWorkspace } from '../project/workspace-kind.js';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 import type { RuntimeRestartConfiguration, RuntimeUpdateIdentity, RuntimeUpdatePhase,
   RuntimeUpdatePlan, RuntimeUpdateStack } from '../shared/dto/runtime-update.js';
+import type { PairObservationStage } from '../shared/system-pair-observation.js';
 import type { BackendControlService } from './backend-control.js';
 import { readManagedRuntime } from './managed-runtime.js';
 import { RuntimeObservationConflict, RuntimeObservationUnconfirmed } from './runtime-observation.js';
@@ -226,16 +227,18 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
   };
 
   const capture = async (plan: RuntimeUpdatePlan, replacement?: RuntimeUpdateIdentity,
-    observed?: readonly RuntimeUpdateStack[]) => {
+    observed?: readonly RuntimeUpdateStack[], stage?: (value: PairObservationStage) => void) => {
     const live = replacement ?? plan.before;
     const probe = { ...plan, before: { ...plan.before, ...live } };
     const readStatus = () => status(plan, live);
+    stage?.('restart-snapshot');
     const configuration = await observeRestartProbe(probe, readStatus, async () => {
       const result = await control.runtimeRestartReview({ stacks: plan.stacks.map(stack => stack.runtimeScope) });
       if (!Array.isArray(result.backups) || result.backups.length)
         throw new RuntimeObservationConflict('Backup operations changed before the system transition');
       return result.configuration;
     }, false, () => {});
+    stage?.('restart-binding');
     const bound = bindConfiguration(plan, configuration, live, replacement !== undefined, observed);
     if (!replacement) await assertRegisteredStartup(plan, configuration.watchConfig, configuration.registryDigest);
     await observeRestartProbe(probe, readStatus, async () => {}, false, () => {});
@@ -304,7 +307,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
     },
 
     async verifyRestart(plan: RuntimeUpdatePlan, digest: string, direction: 'target' | 'previous',
-      current: RuntimeUpdateIdentity, observed?: readonly RuntimeUpdateStack[]): Promise<void> {
+      current: RuntimeUpdateIdentity, observed?: readonly RuntimeUpdateStack[], stage?: (value: PairObservationStage) => void): Promise<void> {
       assertIdentity(current);
       const phases: RuntimeUpdatePhase[] = direction === 'target'
         ? ['starting', 'verifying', 'failed', 'recovery-required', 'accepted'] : ['restoring', 'rolled-back'];
@@ -320,7 +323,8 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
           current.ownerCommit !== (forward ? plan.target.commit : plan.before.ownerCommit) ||
           current.backendCommit !== (forward ? plan.target.commit : plan.before.backendCommit))
         throw new RuntimeObservationConflict('The system pair did not start the reviewed owner and backend');
-      await capture(plan, current, observed);
+      await capture(plan, current, observed, stage);
+      stage?.('restart-source');
       await assertSystemPairRestart(plan);
       await currentReceipt(plan, digest, [receipt.phase]);
     },

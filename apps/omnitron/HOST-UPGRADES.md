@@ -1124,7 +1124,11 @@ The only allowed transition is from the paired infrastructure refusals to
 `accepted` in the instance journal. A subsequent check compares the existing
 acceptance without rewriting it. This command cannot dispatch systemd actions,
 reissue an update or clear a controller delivery lease. Retain the original
-Fleet result separately. If evidence is incomplete, keep the original records
+Fleet result separately. A failed reconciliation can report a fixed observation
+stage alongside the worker source location. For example, `restart-snapshot`
+identifies the private restart review, while `restart-binding` identifies the
+comparison with the recorded launches. These labels cannot authorize a retry.
+If evidence is incomplete, keep the original records
 for inspection and leave the serving generation in place.
 
 The owner and the selected backend can each keep up to 16 compiler services.

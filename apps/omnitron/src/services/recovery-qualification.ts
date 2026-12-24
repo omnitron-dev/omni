@@ -92,6 +92,12 @@ async function git(root: string, ...args: string[]): Promise<Buffer> {
 
 /** All data here comes from a registered project's actual Git object store. */
 export async function readRecoveryQualificationProbe(root: string, candidateCommit: string, probeCommit: string): Promise<RecoveryQualificationExpected['probe']> {
+  return (await readRecoveryProbeObject(root, candidateCommit, probeCommit)).probe;
+}
+
+/** Keep the exact Git bytes that passed policy review. Staging must not run
+ * a second Git command with a different environment or path interpretation. */
+export async function readRecoveryProbeObject(root: string, candidateCommit: string, probeCommit: string) {
   requireProof(oid(candidateCommit) && oid(probeCommit), 'full candidate and probe commits required');
   for (const commit of new Set([candidateCommit, probeCommit])) requireProof((await git(root, 'cat-file', '-t', commit)).toString().trim() === 'commit',
     'probe and candidate must identify commit objects');
@@ -120,10 +126,12 @@ export async function readRecoveryQualificationProbe(root: string, candidateComm
   const file = recoveryProbePath(runner);
   requireProof(changes.toString().split('\0').filter(Boolean).every(name => name === file || name === recoveryPolicyPath),
     'the probe revision changes other project files');
-  const probe = await blob(file);
-  requireProof(probe.length > 0, 'empty committed QA probe');
-  return { commit: probeCommit, sha256: hash(probe), image: policy['image'], recordSets: policy['recordSets'],
+  const bytes = await blob(file);
+  requireProof(bytes.length > 0, 'empty committed QA probe');
+  const probe: RecoveryQualificationExpected['probe'] = {
+    commit: probeCommit, sha256: hash(bytes), image: policy['image'], recordSets: policy['recordSets'],
     ...(runner && { runner }), ...(replayRecordSet && { replayRecordSet }) };
+  return { probe, bytes };
 }
 
 /** The content index can be staged alongside the release's individual static files. */

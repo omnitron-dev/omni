@@ -6,7 +6,9 @@ import { build, version } from 'esbuild';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { digest, encoded, parseStrict, recoveryHistory, type ReplayRequest } from '../../data/operations/recovery-observations.js';
 import { exercise } from '../../data/operations/recovery-qualification.js';
-import { prepareHandlerRecovery, reviewEsbuildInputs, reviewHandlerRecovery, reviewPostWriteRecovery } from '../../src/recovery-review.js';
+import { stageInputs, verifyPrograms } from '../../data/operations/recovery-input-store.js';
+import { prepareHandlerRecovery, reviewEsbuildInputs, reviewHandlerRecovery, reviewPostWriteRecovery,
+  stageHandlerRecoveryInputs } from '../../src/recovery-review.js';
 import { sealEsbuildRecovery } from '../../src/release/esbuild-recovery.js';
 import { installedGraph, materializeGraph } from '../../src/release/installed-graph.js';
 import { packedMigrationPrograms } from '../../src/release/migration-programs.js';
@@ -254,13 +256,25 @@ it('cannot approve a changed handler shared with a migrator, even when both outp
 
 // Drive the real worker in memory. The test transport owns independent
 // full and partial record sets and never starts Docker or executes a probe.
-async function rehearse({ expected, verifier }: Awaited<ReturnType<typeof prepareHandlerRecovery>>) {
-  const role = ({ id }: Issued) => {
-    const root = path.join(storeRoot, id);
-    const manifest = parseStrict(fs.readFileSync(path.join(root, 'manifest.json')));
-    return { root, manifest, history: recoveryHistory(manifest) };
+async function rehearse({ expected, verifier }: Awaited<ReturnType<typeof prepareHandlerRecovery>>, qaHome: string) {
+  const signal = new AbortController().signal;
+  const staged = path.join(qaHome, '.omnitron/recovery-inputs');
+  const role = async (item: typeof expected.candidate) => {
+    const manifest = parseStrict(fs.readFileSync(path.join(staged, item.manifestSha256))) as { artifacts: unknown[] };
+    await verifyPrograms(path.join(staged, item.artifacts[app]!), manifest.artifacts[0], target, signal);
+    return { root: path.join(storeRoot, item.id), manifest, history: recoveryHistory(manifest) };
   };
-  const roles = { incumbent: role(original.incumbent), candidate: role(original.candidate), recovery: role(original.recovery) };
+  // Linux also exercises the descriptor-pinned consumer of the newly staged bytes.
+  const { roles, probe } = process.platform === 'linux'
+    ? await stageInputs(qaHome, fs.mkdtempSync(path.join(tmp, 'scratch-')), expected, signal)
+    : { roles: { incumbent: await role(expected.incumbent), candidate: await role(expected.candidate),
+      recovery: await role(expected.recovery) }, probe: path.join(staged, expected.probe.sha256) };
+  expect(digest(fs.readFileSync(probe))).toBe(expected.probe.sha256);
+  // The simulated database answers from the original issued inventory,
+  // independently of the copies handed to the verifier.
+  const historyOf = (side: Issued) =>
+    recoveryHistory(parseStrict(fs.readFileSync(path.join(storeRoot, side.id, 'manifest.json'))));
+  const before = historyOf(original.incumbent), after = historyOf(original.candidate);
   const records = new Map<string, string>();
   type Request = { phase: string; challenge: string; addedMigrations: string[]; replay?: ReplayRequest };
   async function transport(args: string[], { request }: { request?: Request } = {}) {
@@ -275,8 +289,7 @@ async function rehearse({ expected, verifier }: Awaited<ReturnType<typeof prepar
     }
     if (partial) records.set('partial', digest('interrupted'));
     if (replay && phase.endsWith('-write')) records.set(replay.key, digest(phase));
-    const installed = phase === 'baseline' || partial ? roles.incumbent : roles.candidate;
-    const history = Object.entries(installed.history).map(([name, sha256]) => ({ name, sha256 }));
+    const history = Object.entries(phase === 'baseline' || partial ? before : after).map(([name, sha256]) => ({ name, sha256 }));
     return encoded({ phase, challenge, history, records: { items: Object.fromEntries(records) }, verification: {
       exitCode: 0, checkedMigrations: history.length, historySha256: digest(encoded(history)),
       ...(partial && { interruptedMigration: { name: addedMigrations[0], exitCode: 75 } }),
@@ -284,7 +297,7 @@ async function rehearse({ expected, verifier }: Awaited<ReturnType<typeof prepar
     } });
   }
   let observations: unknown[] = [];
-  const worker = await exercise(expected, roles, '/probe.ts', transport, new AbortController().signal,
+  const worker = await exercise(expected, roles, probe, transport, signal,
     async (bytes: Buffer) => { observations = parseStrict(bytes) as unknown[]; });
   expect(observations).toHaveLength(10);
   const receipt = { ...worker, protocol: 2, verifier, inputs: digest(stableJson(expected)) };
@@ -301,7 +314,11 @@ it('reviews all ten phases and two replays without authorizing deployment of the
   expect(plan.expected.addedMigrations).toEqual(['workspace/apps/server/src/migrations/002.ts']);
   expect(plan.expected.probe.replayRecordSet).toBe('items');
   await expect(reviewPostWriteRecovery(input)).rejects.toMatchObject({ reason: 'producer-source-changed' });
-  const proof = await rehearse(plan);
+  const qaHome = fs.mkdtempSync(path.join(tmp, 'qa-'));
+  const bytes = Buffer.from(JSON.stringify(plan));
+  const stage = await stageHandlerRecoveryInputs(input, { plan: bytes, planSha256: digest(bytes), qaHome });
+  expect(stage).toMatchObject({ files: 7, deploymentAuthorized: false, verifier: plan.verifier, planSha256: digest(bytes) });
+  const proof = await rehearse(plan, qaHome);
   await expect(reviewHandlerRecovery(input, proof(10))).resolves.toMatchObject({ phases: 10, replayPairs: 2, deploymentAuthorized: false });
   await expect(reviewHandlerRecovery(input, proof(9))).rejects.toThrow('(transcript)');
 }, 90_000);

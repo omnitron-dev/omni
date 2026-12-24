@@ -1002,12 +1002,81 @@ and static inventory remain protected.
 
 Preparation returns the pinned `verifier` and `input` for the existing
 `omnitron pipeline qualify-recovery --json <verifier> <input>` worker.
-An authorized Linux QA operator must independently stage all verified
-objects, the protocol 3 probe and the digest-pinned local image. Neither
-SDK call contacts a node or runs that command. Review reopens the sources
+An authorized Linux QA operator stages the verified objects and protocol 3
+probe as described below and supplies the digest-pinned local image separately.
+Neither SDK call contacts a node or runs that command. Review reopens the sources
 and archives and checks the native receipt, all ten phases and both replay
 pairs against the prepared inputs. Both results carry
 `deploymentAuthorized: false`. The deployed post-write policy is unchanged.
+
+#### Stage a reviewed handler rehearsal offline
+
+Save the full result of `prepareHandlerRecovery` as UTF-8 JSON. Retain
+the SHA-256 of those exact bytes independently of the transfer, along
+with the original approval and its independently reviewed SHA-256.
+The QA operator needs the same build, all three issued stores and clean
+source checkouts, and the registered repository with the committed probe.
+Commit the Xec probe at `.xec/rehearse-post-write.ts`. The policy at
+`.omnitron/recovery-qualification.json` must use protocol 3 with a
+digest-pinned image and a `replayRecordSet` included in `recordSets`.
+Regenerate the plan whenever the verifier changes.
+
+On the isolated QA machine, use local physical paths in `request` and
+read the unchanged plan bytes into `planBytes`. The SDK requires an
+explicit, existing, owner-only physical directory (mode `0700`) as
+`qaHome`. Use the QA account's private home for the subsequent worker.
+
+```ts
+import { stageHandlerRecoveryInputs } from '@omnitron-dev/omnitron/recovery-review'
+
+const receipt = await stageHandlerRecoveryInputs(request, {
+  plan: planBytes, planSha256, qaHome,
+})
+```
+
+The matching Linux Xec command accepts a local JSON document containing
+exactly `registeredRoot`, `apps`, `incumbent`, `candidate` and `recovery`.
+Each role supplies `release`, `storeRoot`, `sourceRoot` and `manifestSha256`.
+Keep the original approval in its own file. Request and approval files
+are limited to 128 KiB each and the plan to 512 KiB.
+
+```sh
+pnpm exec xec recovery-inputs --handler-request local-inputs.json \
+  --approval approval.json --approval-sha256 "$APPROVAL_SHA256" \
+  --handler-plan handler-plan.json --plan-sha256 "$PLAN_SHA256" \
+  --qa-home "$HOME"
+```
+
+Both paths recheck the approval, source history, release archives,
+probe and installed verifier. They reconstruct the entire plan before
+writing any QA objects. The operator may use distinct stores for each
+role. The only outputs under `qaHome/.omnitron` are the verified
+content-addressed files in `recovery-inputs` and a private
+`recovery-transcripts` directory for the worker. Repeating the operation
+rechecks existing objects and refuses damaged files. A failed copy may
+leave verified objects in place. Require a successful
+`handler-rehearsal-staged` receipt matching both pins and the verifier
+before starting the worker. The receipt always has
+`deploymentAuthorized: false`.
+
+Staging neither runs the probe nor creates a Pipeline. Use the reviewed
+`verifier` and `input` from the original plan for the separate worker
+invocation. Keep the challenge, native receipt and original transcript
+for `reviewHandlerRecovery`. The existing `--definition`, `--source`
+and `--store` options are exclusively for the controller's Pipeline.
+
+To check this path offline from a prepared Omnitron checkout, run the
+following fixture tests. They create local Git repositories, seal sample
+archives, check tampering and substitute an in-memory transport for
+container execution. Linux also exercises the worker's descriptor-based
+reader. These tests provide no evidence for a production release.
+
+```sh
+node --test scripts/ci/recovery-inputs.test.js apps/omnitron/test/runtime/recovery-input-store.test.mjs
+GIT_ALLOW_PROTOCOL=file pnpm --dir apps/omnitron exec vitest run --maxWorkers=1 \
+  test/unit/handler-recovery.test.ts test/unit/esbuild-recovery.test.ts \
+  test/unit/offline-recovery-review.test.ts test/integration/recovery-qualification.test.ts
+```
 
 #### Replaying a bundled bootstrap and config migrators
 

@@ -5,7 +5,8 @@ import path from 'node:path';
 import { afterAll, expect, it } from 'vitest';
 import { digest, encoded, parseStrict, recoveryHistory, type ReplayRequest } from '../../data/operations/recovery-observations.js';
 import { exercise } from '../../data/operations/recovery-qualification.js';
-import { prepareHandlerRecovery, reviewHandlerRecovery, reviewPostWriteRecovery, type HandlerApproval } from '../../src/recovery-review.js';
+import { prepareHandlerRecovery, reviewHandlerRecovery, reviewPostWriteRecovery, stageHandlerRecoveryInputs,
+  type HandlerApproval } from '../../src/recovery-review.js';
 import { packedMigrationPrograms } from '../../src/release/migration-programs.js';
 import { releaseMigrationSources } from '../../src/release/migrations.js';
 import { writePortableArchive } from '../../src/release/portable-archive.js';
@@ -154,6 +155,94 @@ it('allows only a scoped rehearsal, reopens issued inputs and requires a separat
   await expect(reviewHandlerRecovery(request(), { ...proof, receiptSha256: digest('other') })).rejects.toThrow('(receipt)');
   await expect(reviewPostWriteRecovery(request())).rejects.toMatchObject({ reason: 'producer-source-changed' });
 }, 90_000);
+
+it('stages a reviewed plan from independent stores with the exact committed probe, static files and archives', async () => {
+  const separate = ({ input }: typeof a) => {
+    const dir = path.join(temp, 'issuer-' + input.release);
+    fs.cpSync(path.join(storeRoot, input.release), path.join(dir, input.release), { recursive: true });
+    return { ...input, storeRoot: dir };
+  };
+  const incumbent = separate(a), candidate = separate(b), recovery = separate(c);
+  const old = path.join(incumbent.storeRoot, incumbent.release);
+  const raw = JSON.stringify({ ...a.manifest, statics: { stack: 'test', dir: 'public', files: 1, bytes: 5 } });
+  write(old, 'manifest.json', raw);
+  write(old, 'statics/index.html', 'hello');
+  incumbent.manifestSha256 = digest(raw);
+  const input = { ...request({ ...approval, incumbent: incumbent.manifestSha256 }), incumbent, candidate, recovery };
+  const plan = await prepareHandlerRecovery(input);
+  const qaHome = fs.mkdtempSync(path.join(temp, 'qa-'));
+  const evidence = { qaHome, plan: encoded(plan), planSha256: digest(encoded(plan)) };
+  const stage = () => stageHandlerRecoveryInputs(input, evidence);
+  // Size and file count still match the incumbent manifest. Rebuild the
+  // content index before allowing even the first write into a fresh home.
+  write(old, 'statics/index.html', 'other');
+  await expect(stage()).rejects.toThrow('differs from local evidence');
+  expect(fs.readdirSync(qaHome)).toEqual([]);
+  write(old, 'statics/index.html', 'hello');
+  const result = await stage();
+  expect(result).toMatchObject({ kind: 'handler-rehearsal-staged', deploymentAuthorized: false,
+    approvalSha256: input.approvalSha256, verifier: plan.verifier, planSha256: evidence.planSha256 });
+  expect(JSON.stringify(result)).not.toContain(temp);
+  const root = path.join(qaHome, '.omnitron/recovery-inputs');
+  const transcripts = path.join(qaHome, '.omnitron/recovery-transcripts');
+  expect(fs.statSync(transcripts).mode & 0o777).toBe(0o700);
+  expect(fs.readdirSync(transcripts)).toEqual([]);
+  const objects = [plan.expected.probe.sha256, plan.expected.incumbent.staticsIndexSha256!, digest('hello')];
+  for (const { manifestSha256, artifacts } of [plan.expected.incumbent, plan.expected.candidate, plan.expected.recovery])
+    objects.push(manifestSha256, ...Object.values(artifacts));
+  expect(fs.readdirSync(root).sort()).toEqual([...new Set(objects)].sort());
+  let bytes = 0;
+  for (const name of fs.readdirSync(root)) {
+    const filename = path.join(root, name);
+    const info = fs.lstatSync(filename);
+    expect(info.isFile() && (info.mode & 0o777) === 0o400).toBe(true);
+    expect(digest(fs.readFileSync(filename))).toBe(name);
+    bytes += info.size;
+  }
+  expect(result).toMatchObject({ files: new Set(objects).size, bytes });
+  const probe = path.join(root, plan.expected.probe.sha256);
+  expect(fs.readFileSync(probe, 'utf8')).toBe(git('show', probeCommit + ':.xec/rehearse-post-write.ts'));
+  const inode = fs.statSync(probe).ino;
+  expect(await stage()).toEqual(result);
+  expect(fs.statSync(probe).ino).toBe(inode);
+  fs.chmodSync(probe, 0o600);
+  fs.writeFileSync(probe, Buffer.alloc(fs.statSync(probe).size));
+  fs.chmodSync(probe, 0o400);
+  await expect(stage()).rejects.toThrow('private QA home');
+  expect(fs.statSync(probe).ino).toBe(inode);
+  expect(digest(fs.readFileSync(probe))).not.toBe(plan.expected.probe.sha256);
+}, 120_000);
+
+it('refuses plan substitution, changed sources and redirected QA storage before staging', async () => {
+  const input = request(), plan = await prepareHandlerRecovery(input);
+  const qaHome = fs.mkdtempSync(path.join(temp, 'private-'));
+  const stage = (body: Uint8Array, pin = digest(body)) =>
+    stageHandlerRecoveryInputs(input, { plan: body, planSha256: pin, qaHome });
+  const bytes = encoded(plan);
+  await expect(stage(bytes, digest('wrong'))).rejects.toThrow('plan digest');
+  await expect(stage(Buffer.from('{"input":"a","input":"b"}'))).rejects.toThrow('Duplicate JSON key');
+  await expect(stage(Buffer.alloc(512 * 1024 + 1))).rejects.toThrow('plan size');
+  for (const delta of [{ deploymentAuthorized: true }, { verifier: digest('foreign') },
+    { input: plan.input + 'x' }, { approvalSha256: digest('other') }, { steps: [] }])
+    await expect(stage(encoded({ ...plan, ...delta }))).rejects.toThrow('differs from local evidence');
+  const evidence = { plan: bytes, planSha256: digest(bytes), qaHome };
+  await expect(stageHandlerRecoveryInputs({ ...input, approvalSha256: digest('other') }, evidence))
+    .rejects.toThrow('handler-approval');
+  const archive = path.join(storeRoot, input.recovery.release, 'artifacts/api-1.0.0.tar.gz');
+  const saved = fs.readFileSync(archive);
+  fs.writeFileSync(archive, Buffer.alloc(saved.length));
+  try { await expect(stage(bytes)).rejects.toThrow('release-stores'); }
+  finally { fs.writeFileSync(archive, saved); }
+  const changed = path.join(input.candidate.sourceRoot, 'untracked');
+  fs.writeFileSync(changed, 'different');
+  try { await expect(stage(bytes)).rejects.toThrow('release-stores'); }
+  finally { fs.unlinkSync(changed); }
+  expect(fs.readdirSync(qaHome)).toEqual([]);
+  const elsewhere = fs.mkdtempSync(path.join(temp, 'elsewhere-'));
+  fs.symlinkSync(elsewhere, path.join(qaHome, '.omnitron'));
+  await expect(stage(bytes)).rejects.toThrow('private QA home');
+  expect(fs.readdirSync(elsewhere)).toEqual([]);
+}, 150_000);
 
 it('rejects a different scope, unreviewed edits, absent graphs and mismatched source digests', async () => {
   await expect(prepareHandlerRecovery(request({ ...approval, sourceStamps: [] }))).rejects.toThrow('handler-changes');

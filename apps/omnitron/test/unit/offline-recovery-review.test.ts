@@ -69,7 +69,7 @@ describe('public offline post-write recovery review', () => {
     const pkg = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
     expect(pkg.exports['./recovery-review']).toEqual({ types: './dist/recovery-review.d.ts', default: './dist/recovery-review.js' });
     expect(Object.keys(review).sort()).toEqual(['prepareHandlerRecovery', 'reviewEsbuildInputs', 'reviewHandlerRecovery',
-      'reviewHistoricalMigrationScope', 'reviewPostWriteRecovery', 'verifyRecoveryTranscript']);
+      'reviewHistoricalMigrationScope', 'reviewPostWriteRecovery', 'stageHandlerRecoveryInputs', 'verifyRecoveryTranscript']);
     const { request, marker, git } = await fixture();
     const refs = git('show-ref');
     const result = await review.reviewPostWriteRecovery(request);

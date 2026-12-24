@@ -1,12 +1,14 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { digest, encoded, parseStrict, recoveryHistory } from '../data/operations/recovery-observations.js';
 import { handlerOutput, type HandlerChange } from './project/recovery-handlers.js';
 import { verifyRecoveryTranscript, type RecoveryTranscriptInput } from './project/recovery-transcript.js';
 import { historicalProducerScope, RecoveryProofFailure } from './project/recovery-inventory.js';
 import { loadIssuedRecoverySources } from './project/recovery-sources.js';
 import { DeploymentMigrationRefusal, verifyHandlerRehearsalSources, verifyPostWriteRecoveryMigrations } from './project/remote-release-deployment.js';
-import { readRecoveryQualificationProbe, readRecoveryQualificationRelease, recoveryWorkerInput } from './services/recovery-qualification.js';
+import { readRecoveryProbeObject, readRecoveryQualificationRelease, recoveryWorkerInput } from './services/recovery-qualification.js';
+import { retainRecoveryInputs } from './services/recovery-inputs.js';
 import { inspectReleaseArtifact } from './release/artifact-inspection.js';
 import { isReleaseId, type LoadedRelease } from './release/load.js';
 import { verifyRecoveryRepository } from './release/source.js';
@@ -218,7 +220,7 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
     const addedMigrations = await verifyHandlerRehearsalSources(source(a), source(b), source(c), apps, registeredRoot,
       record.changes, stamps, esbuild);
     stage = 'replay-policy';
-    const probe = await readRecoveryQualificationProbe(registeredRoot, b.release.manifest.project.commit, record.probeCommit);
+    const { probe, bytes: probeBytes } = await readRecoveryProbeObject(registeredRoot, b.release.manifest.project.commit, record.probeCommit);
     if (probe.runner !== 'xec' || !probe.replayRecordSet) throw Error('Protocol 3 required');
     stage = 'handler-archives';
     const outputs = new Map<string, string>();
@@ -261,7 +263,9 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
     const priorMigrations = recoveryHistory(a.release.manifest);
     stage = 'worker-identity';
     const { inputs: input, verifier } = await recoveryWorkerInput(expected);
-    return { approvalSha256, expected, priorMigrations, input, verifier };
+    const plan = { kind: 'handler-rehearsal-input' as const, deploymentAuthorized: false as const,
+      approvalSha256, expected, input, verifier };
+    return { plan, priorMigrations, releases, probeBytes };
   } catch (error) {
     const reason = error instanceof DeploymentMigrationRefusal ? error.recoveryIssue ?? error.history.kind : stage;
     throw Object.assign(Error('Handler rehearsal refused (' + reason + ')'), { reason });
@@ -271,15 +275,41 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
 /** Eligibility to exercise a specific change on an isolated QA host. This
  * does not start a probe, select a real stack or produce a deployment token. */
 export async function prepareHandlerRecovery(request: HandlerRecoveryRequest) {
-  const { approvalSha256, expected, input, verifier } = await handlerInputs(request);
-  return { kind: 'handler-rehearsal-input' as const, deploymentAuthorized: false as const,
-    approvalSha256, expected, input, verifier };
+  return (await handlerInputs(request)).plan;
+}
+
+export interface HandlerRecoveryStaging {
+  /** Exact JSON bytes returned to the independent reviewer and their separately retained digest. */
+  readonly plan: Uint8Array;
+  readonly planSha256: string;
+  /** Existing, private physical HOME of the isolated QA user. No ambient HOME fallback. */
+  readonly qaHome: string;
+}
+
+/** Reconstruct all three releases locally before populating the QA worker's
+ * content store. No Pipeline definition, worker execution or deployment grant. */
+export async function stageHandlerRecoveryInputs(request: HandlerRecoveryRequest,
+  { plan, planSha256, qaHome }: HandlerRecoveryStaging) {
+  if (!(plan instanceof Uint8Array) || !plan.byteLength || plan.byteLength > 512 * 1024)
+    throw Error('Invalid handler recovery plan size');
+  const bytes = Buffer.from(plan);
+  if (digest(bytes) !== planSha256) throw Error('Unexpected handler recovery plan digest');
+  const reviewed = parseStrict(bytes);
+  const { plan: rebuilt, releases, probeBytes } = await handlerInputs(request);
+  if (!isDeepStrictEqual(reviewed, rebuilt)) throw Error('Handler recovery plan differs from local evidence');
+  const { expected, approvalSha256, verifier } = rebuilt;
+  const { files, bytes: total } = await retainRecoveryInputs(qaHome, expected, probeBytes,
+    releases.map(({ release }) => release), 'handler').catch(() => {
+      throw Error('Could not stage verified handler inputs in the private QA home');
+    });
+  return { kind: 'handler-rehearsal-staged' as const, deploymentAuthorized: false as const,
+    approvalSha256, planSha256, verifier, files, bytes: total };
 }
 
 /** Re-read every store and rebuild the exact worker input. Neither a journal
  * digest alone nor a transcript's self-reported command can pass this check. */
 export async function reviewHandlerRecovery(request: HandlerRecoveryRequest, proof: HandlerReplayEvidence) {
-  const { approvalSha256, expected, priorMigrations, verifier } = await handlerInputs(request);
+  const { plan: { approvalSha256, expected, verifier }, priorMigrations } = await handlerInputs(request);
   const result = verifyRecoveryTranscript({ ...proof, expected, priorMigrations, verifier });
   return { kind: 'handler-rehearsal-reviewed' as const, deploymentAuthorized: false as const,
     approvalSha256, verifier, transcriptSha256: result.transcriptSha256,

@@ -49,8 +49,8 @@ jobs:
         run: pnpm build
       - name: Qualify post-write recovery across isolated Linux processes
         run: |
-          pnpm --dir apps/omnitron exec vitest run test/integration/recovery-qualification.test.ts
-          node --test apps/omnitron/test/runtime/recovery-input-store.test.mjs
+          pnpm --dir apps/omnitron exec vitest run test/integration/recovery-qualification.test.ts test/unit/handler-recovery.test.ts test/unit/esbuild-recovery.test.ts
+          node --test apps/omnitron/test/runtime/recovery-input-store.test.mjs scripts/ci/recovery-inputs.test.js
           pnpm exec xec run apps/omnitron/test/runtime/recovery-qualification-linux.ts
       - name: Typecheck (all packages + apps)
         run: pnpm -r run typecheck

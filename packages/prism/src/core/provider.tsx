@@ -11,7 +11,7 @@ import type { ReactNode } from 'react';
 import type {} from '@mui/material/themeCssVarsAugmentation';
 import { useMemo, useEffect, useCallback, useState, useContext } from 'react';
 import createCache from '@emotion/cache';
-import { CacheProvider } from '@emotion/react';
+import { CacheProvider, Global } from '@emotion/react';
 import { ThemeProvider as MuiThemeProvider, useColorScheme, useTheme } from '@mui/material/styles';
 import useEnhancedEffect from '@mui/utils/useEnhancedEffect';
 import CssBaseline from '@mui/material/CssBaseline';
@@ -25,9 +25,14 @@ import { defaultPrismConfig } from '../types/config.js';
 import { PrismContext } from './context.js';
 import type { PrismSettingsState, PrismContextValue } from './context.js';
 import { ThemeFactoryContext } from './ssr-theme-scope.js';
+import { getVisionModeStyles } from '../theme/vision-filters.js';
 import type { PrismThemeOverrides } from '../theme/create-theme.js';
 import { useSettingsStore, type SettingsValues } from '../state/stores/settings.js';
 import { useResolvedMode } from './hooks/use-media-query.js';
+
+// Fragment URLs must resolve against this document. Keep their Emotion
+// insertion separate so the rest of the baseline can be cached as a sheet.
+const visionFilters = getVisionModeStyles();
 
 /**
  * Props for PrismProvider.
@@ -272,9 +277,10 @@ export function PrismProvider({
         fontFamily: storeFontFamily,
         fontSize,
         overrides: themeOverrides,
-      }),
+      }, disableCssBaseline ? 'baseline' : 'separate'),
     [
       compile,
+      disableCssBaseline,
       preset,
       storeDirection,
       primaryColor,
@@ -339,7 +345,10 @@ export function PrismProvider({
             adapterLocale={dateAdapterLocale}
             localeText={dateLocaleText as any}
           >
-            {!disableCssBaseline && <CssBaseline />}
+            {!disableCssBaseline && <>
+              <Global styles={visionFilters} />
+              <CssBaseline />
+            </>}
             {children}
           </LocalizationProvider>
         </PrismThemeState>

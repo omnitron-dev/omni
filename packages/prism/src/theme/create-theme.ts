@@ -32,7 +32,7 @@ import type {
   ColorGroup,
 } from '../types/theme.js';
 import { buildPalette, defaultLightPalette, defaultDarkPalette } from './palette/builder.js';
-import { componentOverrides } from './components/index.js';
+import { buildComponentOverrides } from './components/index.js';
 import { createShadows } from './shadows.js';
 import { createTypography, typography } from './typography.js';
 import { mixins } from './mixins.js';
@@ -664,6 +664,11 @@ function deepMergeThemeOptions(base: ThemeOptions, overrides: Partial<ThemeOptio
  * @returns MUI theme with Prism extensions
  */
 export function createPrismTheme(options: CreatePrismThemeOptions = {}): PrismTheme {
+  return buildPrismTheme(options, 'baseline');
+}
+
+/** Only a provider that mounts its own baseline can also mount a separate SVG sheet. */
+export function buildPrismTheme(options: CreatePrismThemeOptions, filters: 'baseline' | 'separate'): PrismTheme {
   const {
     preset = 'default-light',
     mode = 'light',
@@ -779,7 +784,7 @@ export function createPrismTheme(options: CreatePrismThemeOptions = {}): PrismTh
     mixins,
 
     // Component overrides with density support
-    components: componentOverrides(componentsConfig),
+    components: buildComponentOverrides(componentsConfig, filters),
   };
 
   // Deep merge with custom overrides (preserves nested component overrides)

@@ -11,7 +11,8 @@ import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import type { LumenNode } from '@omnitron-dev/lumen-ast';
 import { BASE_LUMEN_THEME_CSS } from './emotion-extractor.js';
 import { FILE_TREE_CSS } from './file-tree-styles.js';
-import { buildHtmlPage, escapeHtml } from './assemble-html.js';
+import { prepareHtmlPage, escapeHtml } from './assemble-html.js';
+import { CodeStyles } from './code-styles.js';
 import { renderDocumentShell, type RenderDocumentHtmlOptions } from './render-html.js';
 import { generateLlmsTxt } from '../ai/llms-txt.js';
 import { renderCorpusMarkdown } from '../ai/corpus-markdown.js';
@@ -205,20 +206,7 @@ export async function buildStaticSite(
     if (doc.ast) doc.ast = { ...doc.ast, children: rewrite(doc.ast.children ?? []) };
   }
 
-  // 1. Deterministic client CSS and Portal Island ESM bootstrapper bundles
-  const stylesCss = createClientStylesheet();
-  const stylesHash = computeContentHash(stylesCss);
-  const stylesSri = computeSriHash(stylesCss);
-  const stylesRelPath = `assets/lumen-styles.${stylesHash}.css`;
-
-  assets.set(stylesRelPath, stylesCss);
-  currentAssets['lumen-styles.css'] = {
-    path: stylesRelPath,
-    sri: stylesSri,
-    sizeBytes: Buffer.byteLength(stylesCss),
-    hash: stylesHash,
-  };
-  const stylesheetLinkTag = `<link rel="stylesheet" href="${escapeHtml(normalizedBase + stylesRelPath)}" />`;
+  const codeStyles = config.externalSsrStyles ? new CodeStyles() : undefined;
   const writeStyle = config.externalSsrStyles ? (css: string) => {
     const name = `assets/lumen-ssr.${computeContentHash(css, 20)}.css`;
     const existing = assets.get(name);
@@ -236,8 +224,8 @@ export async function buildStaticSite(
     const route = corpusDocumentRoute(doc);
     const canonicalRoute = canonicalRoutePath(route, config.trailingSlash);
     if (!doc.ast) {
-      const html = `<!DOCTYPE html><html><head>${stylesheetLinkTag}</head><body><h1>${escapeHtml(doc.title || doc.id)}</h1></body></html>`;
-      return { route, html };
+      return { route, head: '<!DOCTYPE html><html><head>',
+        tail: `</head><body><h1>${escapeHtml(doc.title || doc.id)}</h1></body></html>` };
     }
 
     const shell = await renderDocumentShell(doc.ast, {
@@ -249,6 +237,7 @@ export async function buildStaticSite(
       signal: renderSignal,
       renderTimeoutMs: options?.renderTimeoutMs,
       writeStyle,
+      codeStyles,
       themeScope,
       islands: config.islands,
       renderLayout: config.theme.layout
@@ -263,10 +252,9 @@ export async function buildStaticSite(
     const scripts = active ? pageClient.scripts ?? [] : [];
     const styles = new Set([...(options?.serverStyles ?? []), ...(config.stylesheets ?? []),
       ...(options?.clientStyles ?? []), ...pageClient.styles]);
-    const html = buildHtmlPage({
+    const page = prepareHtmlPage({
       ...shell,
       extraHead: [
-        stylesheetLinkTag,
         ...[...styles].map(path => `<link rel="stylesheet" href="${escapeHtml(assetUrl(path))}" />`),
         ...(scripts.length ? pageClient.preloads.map(
           path => `<link rel="modulepreload" href="${escapeHtml(assetUrl(path))}" />`
@@ -279,7 +267,7 @@ export async function buildStaticSite(
       bodyScripts: scripts.map(path => `<script type="module" src="${escapeHtml(assetUrl(path))}"></script>`),
     });
 
-    return { route, html };
+    return { route, head: page.head + '\n    ', tail: page.tail };
   };
   const renderPromises = documents.map(doc => limitRender(async () => {
     renderSignal.throwIfAborted();
@@ -299,8 +287,25 @@ export async function buildStaticSite(
     throw error;
   });
   renderSignal.throwIfAborted();
-  for (const { route, html } of rendered) {
+  // Token rules join the existing render-blocking stylesheet. No JS, second
+  // request, or substitution in a site's own HTML is required.
+  const tokens = codeStyles?.css();
+  const stylesCss = createClientStylesheet() + (tokens ? '\n' + tokens : '');
+  const stylesHash = computeContentHash(stylesCss);
+  const stylesRelPath = `assets/lumen-styles.${stylesHash}.css`;
+  if (assets.has(stylesRelPath) && assets.get(stylesRelPath) !== stylesCss)
+    throw new Error(`Conflicting stylesheet: ${stylesRelPath}`);
+  assets.set(stylesRelPath, stylesCss);
+  currentAssets['lumen-styles.css'] = {
+    path: stylesRelPath,
+    sri: computeSriHash(stylesCss),
+    sizeBytes: Buffer.byteLength(stylesCss),
+    hash: stylesHash,
+  };
+  const stylesheetLinkTag = `<link rel="stylesheet" href="${escapeHtml(normalizedBase + stylesRelPath)}" />`;
+  for (const { route, head, tail } of rendered) {
     if (pages.has(route)) throw new Error(`Duplicate output route: ${route}`);
+    const html = head + stylesheetLinkTag + tail;
     pages.set(route, html);
     currentAssets[`routes${route}.html`] = {
       path: htmlOutputPath(route, config.trailingSlash),

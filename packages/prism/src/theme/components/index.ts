@@ -19,6 +19,7 @@ import type { Components, Theme } from '@mui/material/styles';
 import type { ComponentsConfig } from '../../types/theme.js';
 import { semanticSurfaceStyles } from '../semantic-surface.js';
 import { syntaxHighlightStyles } from '../syntax-highlight.js';
+import { getVisionModeStyles } from '../vision-filters.js';
 
 import { iconButtonClasses } from '@mui/material/IconButton';
 import { accordionClasses } from '@mui/material/Accordion';
@@ -70,6 +71,12 @@ import { createDatePickerOverrides } from './DatePicker.js';
  * @returns MUI components overrides
  */
 export function componentOverrides(config: ComponentsConfig): Components<Theme> & Record<string, unknown> {
+  return buildComponentOverrides(config, 'baseline');
+}
+
+export function buildComponentOverrides(
+  config: ComponentsConfig, filters: 'baseline' | 'separate',
+): Components<Theme> & Record<string, unknown> {
   const { density, borderRadius } = config;
   const dm = getDensityMultiplier(density);
 
@@ -1133,7 +1140,7 @@ export function componentOverrides(config: ComponentsConfig): Components<Theme> 
 
     MuiCssBaseline: {
       styleOverrides: (theme) => ({
-        '.shiki span[style]': syntaxHighlightStyles(theme),
+        '.shiki span[style], .shiki span[data-lt], code.shiki[data-lt]': syntaxHighlightStyles(theme),
         'html, body, *': scrollbarStyles(theme),
         '*, *::before, *::after': {
           boxSizing: 'border-box',
@@ -1141,20 +1148,7 @@ export function componentOverrides(config: ComponentsConfig): Components<Theme> 
         '#root, #__next': {
           height: '100%',
         },
-        // Vision Mode Accessibility Filters
-        // These apply SVG color matrix filters to simulate color blindness
-        'html[data-vision="protanopia"]:not([data-showcase])': {
-          filter: 'url("#protanopia-filter")',
-        },
-        'html[data-vision="deuteranopia"]:not([data-showcase])': {
-          filter: 'url("#deuteranopia-filter")',
-        },
-        'html[data-vision="tritanopia"]:not([data-showcase])': {
-          filter: 'url("#tritanopia-filter")',
-        },
-        'html[data-vision="achromatopsia"]:not([data-showcase])': {
-          filter: 'url("#achromatopsia-filter")',
-        },
+        ...(filters === 'baseline' && getVisionModeStyles()),
       }),
     },
   };

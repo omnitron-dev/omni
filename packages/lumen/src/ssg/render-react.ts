@@ -4,13 +4,16 @@ import { toJsxRuntime, type ExtraProps } from 'hast-util-to-jsx-runtime';
 import { toHtmlTree, type LumenDocumentAst, type SsrOptions } from '@omnitron-dev/lumen-ast';
 import { getIslandComponent, type IslandRegistry } from '@omnitron-dev/lumen-ui';
 import { ComponentExample } from '@omnitron-dev/lumen-ui/blocks';
+import type { CodeStyles } from './code-styles.js';
 
 /** React adapts the compiler's HTML tree; document semantics and sanitization stay in AST. */
 export function renderDocumentContent(
   ast: LumenDocumentAst,
-  options: SsrOptions & { islands?: IslandRegistry } = {},
+  options: Pick<SsrOptions, 'macros'> & { islands?: IslandRegistry; codeStyles?: CodeStyles } = {},
 ): React.ReactNode {
   function island(tag: 'div' | 'span', { node, children, ...props }: React.HTMLAttributes<HTMLElement> & ExtraProps) {
+    const token = node?.properties['dataLt'];
+    if (tag === 'span' && typeof token === 'string') options.codeStyles?.markUsed(token);
     const metadata = node?.data?.lumen;
     const Component = metadata?.kind === 'widget' && options.islands
       ? getIslandComponent(options.islands, metadata.name)
@@ -30,7 +33,8 @@ export function renderDocumentContent(
   }
 
   // No JavaScript evaluator or document-controlled component map is supplied.
-  return toJsxRuntime(toHtmlTree(ast, options), {
+  const tree = toHtmlTree(ast, { macros: options.macros, writeCodeStyle: options.codeStyles?.write });
+  return toJsxRuntime(tree, {
     Fragment, jsx, jsxs, passNode: true,
     components: { div: props => island('div', props), span: props => island('span', props), section: Example },
   }) as React.ReactNode;

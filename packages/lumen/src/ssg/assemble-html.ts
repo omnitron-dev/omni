@@ -25,7 +25,7 @@ export interface HtmlPageOptions {
   writeStyle?: ExternalStyleWriter;
 }
 
-function withOpenGraphType(head: string, type: 'website' | 'article'): string {
+function withOpenGraphType(head: string, type: 'website' | 'article') {
   // Keep the first explicit declaration, including metadata hoisted by React.
   // Ignore comments, raw text and quoted attributes that contain markup examples.
   let declared = false;
@@ -39,10 +39,18 @@ function withOpenGraphType(head: string, type: 'website' | 'article'): string {
       return tag;
     });
   }
-  return declared ? head : `\n    <meta property="og:type" content="${escapeHtml(type)}" />${head}`;
+  const ogType = declared ? '' : `\n    <meta property="og:type" content="${escapeHtml(type)}" />`;
+  return { ogType, extra: head };
 }
 
 export function buildHtmlPage(options: HtmlPageOptions): string {
+  const { head, tail } = prepareHtmlPage(options);
+  return head + tail;
+}
+
+/** Keep a structural slot for the shared stylesheet until its final URL is
+ * known. Release the page's Emotion cache as soon as extraction finishes. */
+export function prepareHtmlPage(options: HtmlPageOptions): { head: string; tail: string } {
   const lang = options.lang ?? 'en';
   const theme = options.theme ?? 'dark';
   const escapedTitle = escapeHtml(options.title);
@@ -59,13 +67,15 @@ export function buildHtmlPage(options: HtmlPageOptions): string {
     ? options.contentHtml
     : `<div class="lumen-shell" data-theme="${escapeHtml(theme)}" data-locale="${escapeHtml(lang)}">\n      ${options.contentHtml}\n    </div>`;
 
-  const initialHtml = `<!DOCTYPE html>
+  const { ogType, extra } = withOpenGraphType(extraHeadTags, options.ogType ?? 'article');
+  const head = `<!DOCTYPE html>
 <html lang="${escapeHtml(lang)}">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${escapedTitle}</title>${metaDesc}
-    <meta property="og:title" content="${escapedTitle}" />${ogDesc}${withOpenGraphType(extraHeadTags, options.ogType ?? 'article')}
+    <meta property="og:title" content="${escapedTitle}" />${ogDesc}${ogType}`;
+  const initialHtml = `${head}${extra}
   </head>
   <body data-theme="${escapeHtml(theme)}">
     ${bodyContent}${bodyScriptTags}
@@ -74,5 +84,5 @@ export function buildHtmlPage(options: HtmlPageOptions): string {
 
   // Extract and consolidate critical Emotion CSS into <head>
   const { html } = extractCriticalEmotionCss(initialHtml, options.emotionCache, options.writeStyle);
-  return html;
+  return { head, tail: html.slice(head.length) };
 }

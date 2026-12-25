@@ -9,15 +9,47 @@ import { tokenizeCode, type HighlightedToken } from './tokenizer.js';
 import type { TwoslashAnnotation } from './twoslash.js';
 import { parseTwoslashAnnotations } from './twoslash.js';
 
-function renderTokenizedLine(tokens: HighlightedToken[]): string {
-  return tokens.map(token => {
-    const content = escapeHtml(token.content);
-    const style = Object.entries(token.style).map(([key, value]) => `${key}:${value}`).join(';');
-    return style ? `<span style="${escapeHtml(style)}">${content}</span>` : `<span>${content}</span>`;
-  }).join('');
+/** An SSR stylesheet may assign a token ID or decline an unfamiliar style. */
+export type CodeTokenStyleWriter = (declarations: string) => string | undefined;
+
+interface BaseStyle {
+  pair: string;
+  used: boolean;
 }
 
-export function renderCodeBlockHtml(code: string, language?: string, meta?: string): string {
+function renderTokenizedLine(tokens: HighlightedToken[], write?: CodeTokenStyleWriter, base?: BaseStyle): string {
+  let html = '';
+  let previous: string | undefined;
+  let content = '';
+  const flush = () => {
+    if (previous === undefined) return;
+    const text = escapeHtml(content);
+    if (write && !previous) {
+      html += text;
+    } else if (base && previous.toLowerCase() === base.pair) {
+      base.used = true;
+      html += text;
+    } else {
+      const id = write?.(previous);
+      const attribute = id !== undefined ? ` data-lt="${escapeHtml(id)}"`
+        : previous ? ` style="${escapeHtml(previous)}"` : '';
+      html += `<span${attribute}>${text}</span>`;
+    }
+  };
+  for (const token of tokens) {
+    const style = Object.entries(token.style).map(([key, value]) => `${key}:${value}`).join(';');
+    if (write && style === previous) content += token.content;
+    else {
+      flush();
+      previous = style;
+      content = token.content;
+    }
+  }
+  flush();
+  return html;
+}
+
+export function renderCodeBlockHtml(code: string, language?: string, meta?: string, writeCodeStyle?: CodeTokenStyleWriter): string {
   // Compiler directives and Twoslash use line indexes. Normalize their input
   // together so tokenization cannot split a different number of display lines.
   code = code.replace(/\r\n?/g, '\n');
@@ -52,6 +84,13 @@ export function renderCodeBlockHtml(code: string, language?: string, meta?: stri
 
   getShikiHighlighter();
   const highlighted = tokenizeCode(cleanCodeText, cleanLang);
+  // Let Prism project the exact same two foregrounds on <code>. Never
+  // recolor tooltips or an unhighlighted tail of a partially tokenized block.
+  const pair = writeCodeStyle && highlighted.highlighted && !annotationsByLine.size &&
+    highlighted.lines.every(line => line.tokens.every(token => token.style['--shiki-light']))
+    ? /^(--shiki-light:#[\da-f]{6};--shiki-dark:#[\da-f]{6});/i.exec(highlighted.rootStyle)?.[1]
+    : undefined;
+  const base = pair ? { pair: pair.toLowerCase(), used: false } : undefined;
 
   const linesHtml = parsedLines
     .map((line, idx) => {
@@ -67,7 +106,7 @@ export function renderCodeBlockHtml(code: string, language?: string, meta?: stri
       }
 
       const lineTokens = highlighted.lines[idx]?.tokens;
-      const innerTokensHtml = lineTokens ? renderTokenizedLine(lineTokens) : escapeHtml(line.text);
+      const innerTokensHtml = lineTokens ? renderTokenizedLine(lineTokens, writeCodeStyle, base) : escapeHtml(line.text);
 
       let popupHtml = '';
       if (lineAnnotations && lineAnnotations.length > 0) {
@@ -90,5 +129,5 @@ export function renderCodeBlockHtml(code: string, language?: string, meta?: stri
   const escapedLang = escapeHtml(cleanLang);
   const codeClasses = `shiki language-${escapedLang}${hasFocusedLines ? ' has-focused-lines' : ''}`;
 
-  return `<pre class="lumen-code-block language-${escapedLang}"${cleanCodeText ? ' tabindex="0"' : ''} data-language="${escapedLang}" data-code="${escapeHtml(cleanCodeText)}" style="${escapeHtml(highlighted.rootStyle)}"><code class="${codeClasses}">${linesHtml}</code></pre>`;
+  return `<pre class="lumen-code-block language-${escapedLang}"${cleanCodeText ? ' tabindex="0"' : ''} data-language="${escapedLang}" data-code="${escapeHtml(cleanCodeText)}" style="${escapeHtml(highlighted.rootStyle)}"><code class="${codeClasses}"${base?.used ? ' data-lt=""' : ''}>${linesHtml}</code></pre>`;
 }

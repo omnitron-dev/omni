@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseCodeDirectives, parseTwoslashAnnotations, LumenHighlighter } from '../src/index.js';
+import { parseCodeDirectives, parseTwoslashAnnotations, LumenHighlighter, renderCodeBlockHtml } from '../src/index.js';
 
 describe('Syntax Highlighter, Magic Diff Comments, and Twoslash Annotations', () => {
   it('parses magic comments for line highlight, additions, deletions, and focus', () => {
@@ -46,6 +46,42 @@ const greeting = "hello";
     expect(html).toContain('diff add');
     expect(html).toContain('&lt;script&gt;');
     expect(html).not.toContain('<script>');
+  });
+
+  it('compacts only opted-in static code, retaining the exact source and line boundaries', () => {
+    const code = 'const sample = "<script>";\r\n\tvoid sample; // [!code focus]\r\n';
+    const styles = new Set<string>();
+    const inline = renderCodeBlockHtml(code, 'ts');
+    const compact = renderCodeBlockHtml(code, 'ts', undefined, style => {
+      styles.add(style);
+      return 't';
+    });
+    expect(inline).toContain('<span style="--shiki-light:');
+    expect(inline).not.toContain('data-lt');
+    expect(compact).toContain('<span data-lt="t">');
+    expect(compact).toContain('class="shiki language-ts has-focused-lines" data-lt=""');
+    expect(compact).toContain('class="line focused" data-line="2"');
+    expect(compact).not.toContain('<script>');
+    expect(compact).not.toContain('<span style=');
+    expect(styles.size).toBeGreaterThan(1);
+    expect(compact.match(/data-code="[^"]*"/)?.[0]).toBe(inline.match(/data-code="[^"]*"/)?.[0]);
+    expect(compact.match(/data-line="\d+"/g)).toEqual(inline.match(/data-line="\d+"/g));
+    const visible = (html: string) => html.slice(html.indexOf('<code ')).replace(/<[^>]*>/g, '');
+    expect(visible(compact)).toBe(visible(inline));
+    expect(renderCodeBlockHtml(code, 'ts')).toBe(inline);
+  });
+
+  it('keeps Twoslash separate, escapes IDs, and preserves styles the writer declines', () => {
+    const code = 'const sample = 1;\n//    ^?\n';
+    const html = renderCodeBlockHtml(code, 'ts', 'twoslash', () => '" onclick="x');
+    expect(html).toContain('role="tooltip"');
+    expect(html).toContain('data-code="const sample = 1;\n"');
+    expect(html).not.toContain('" onclick="');
+    expect(html).not.toContain('data-lt=""');
+    expect(renderCodeBlockHtml(code, 'ts', 'twoslash', () => undefined)).toBe(renderCodeBlockHtml(code, 'ts', 'twoslash'));
+    const plain = renderCodeBlockHtml('x < y\n', 'plain', undefined, () => 'unused');
+    expect(plain).toContain('data-line="1">x &lt; y</span>');
+    expect(plain).not.toContain('data-lt');
   });
 
   it.each(['text', 'typescript'])('keeps mixed newline compiler lines and directives aligned for %s', language => {

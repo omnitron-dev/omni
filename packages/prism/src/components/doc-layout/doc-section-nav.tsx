@@ -1,7 +1,6 @@
 'use client';
 
 import Box from '@mui/material/Box';
-import Link from '@mui/material/Link';
 import Typography from '@mui/material/Typography';
 import useEnhancedEffect from '@mui/utils/useEnhancedEffect';
 import { useRef } from 'react';
@@ -106,64 +105,71 @@ export function DocSectionNav({ headings, title = 'On this page', ariaLabel, act
 
       <Box
         component="ul"
-        sx={{
+        sx={(theme) => ({
           m: 0,
           p: 0,
           listStyle: 'none',
           position: 'relative',
           borderInlineStart: '1px solid',
           borderColor: 'divider',
-        }}
-      >
-        {headings.map((heading, index) => {
-          const isActive = index === activeIndex;
-          const indent = Math.max(0, Math.min(4, heading.level - 2));
-          return (
-            <Box key={heading.id} component="li" sx={{ m: 0, p: 0 }}>
-              <Link
-                href={`#${encodeURIComponent(heading.id)}`}
-                {...(focusKeyAttribute?.startsWith('data-') && { [focusKeyAttribute]: heading.id })}
-                aria-current={isActive ? 'location' : undefined}
-                underline="none"
-                sx={(theme) => ({
-                  display: 'block',
-                  minHeight: 32,
-                  boxSizing: 'border-box',
-                  py: 0.75,
-                  paddingInlineStart: indent + 2,
-                  paddingInlineEnd: 1,
-                  marginInlineStart: '-1px',
-                  fontSize: '0.8125rem',
-                  lineHeight: 1.5,
-                  overflowWrap: 'anywhere',
-                  color: isActive ? semanticTextColor(theme, 'primary', 'light', 0) : 'text.secondary',
-                  ...(isActive && theme.applyStyles('dark', {
-                    color: semanticTextColor(theme, 'primary', 'dark', 0),
-                  })),
-                  fontWeight: isActive ? 600 : 400,
-                  borderInlineStart: '2px solid',
-                  borderColor: isActive ? 'primary.main' : 'transparent',
-                  transition: 'color 120ms ease, border-color 120ms ease, background-color 120ms ease',
-                  '&:hover': {
-                    ...(!isActive && { color: 'text.primary' }),
-                    bgcolor: 'action.hover',
-                  },
-                  '&:focus-visible': {
-                    outline: '2px solid currentColor',
-                    outlineOffset: 2,
-                  },
-                  '@media (prefers-reduced-motion: reduce)': { transition: 'none' },
-                  '@media (forced-colors: active)': {
-                    borderColor: isActive ? 'Highlight' : 'transparent',
-                    '&:focus-visible': { outlineColor: 'Highlight' },
-                  },
-                })}
-              >
-                {heading.text}
-              </Link>
-            </Box>
-          );
+          // Style the whole list once. The same rules apply before and after hydration.
+          '& > li': { m: 0, p: 0 },
+          '& > li > a': {
+            display: 'block',
+            minHeight: 32,
+            boxSizing: 'border-box',
+            m: 0,
+            py: 0.75,
+            paddingInlineStart: 2,
+            paddingInlineEnd: 1,
+            marginInlineStart: '-1px',
+            font: 'inherit',
+            letterSpacing: 'inherit',
+            fontSize: '0.8125rem',
+            lineHeight: 1.5,
+            overflowWrap: 'anywhere',
+            textDecoration: 'none',
+            color: 'text.secondary',
+            fontWeight: 400,
+            borderInlineStart: '2px solid',
+            borderColor: 'transparent',
+            transition: 'color 120ms ease, border-color 120ms ease, background-color 120ms ease',
+            '&:hover': { bgcolor: 'action.hover' },
+            '&:hover:not([aria-current])': { color: 'text.primary' },
+            '&[aria-current="location"]': {
+              color: semanticTextColor(theme, 'primary', 'light', 0),
+              ...theme.applyStyles('dark', {
+                color: semanticTextColor(theme, 'primary', 'dark', 0),
+              }),
+              fontWeight: 600,
+              borderColor: 'primary.main',
+              '@media (forced-colors: active)': { borderColor: 'Highlight' },
+            },
+            '&:focus-visible': {
+              ...theme.focusVisible,
+              outline: '2px solid currentColor',
+              outlineOffset: 2,
+              '@media (forced-colors: active)': { outlineColor: 'Highlight' },
+            },
+            '@media (prefers-reduced-motion: reduce)': { transition: 'none' },
+          },
+          '& > li[data-level="3"] > a': { paddingInlineStart: 3 },
+          '& > li[data-level="4"] > a': { paddingInlineStart: 4 },
+          '& > li[data-level="5"] > a': { paddingInlineStart: 5 },
+          '& > li[data-level="6"] > a': { paddingInlineStart: 6 },
         })}
+      >
+        {headings.map((heading, index) => (
+          <li key={heading.id} data-level={heading.level > 2 ? Math.min(6, heading.level) : undefined}>
+            <a
+              href={`#${encodeURIComponent(heading.id)}`}
+              {...(focusKeyAttribute?.startsWith('data-') && { [focusKeyAttribute]: heading.id })}
+              aria-current={index === activeIndex ? 'location' : undefined}
+            >
+              {heading.text}
+            </a>
+          </li>
+        ))}
       </Box>
     </Box>
   );

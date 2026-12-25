@@ -48,6 +48,8 @@ Literal code highlighting colors a prefix of complete lines and preserves the fu
 
 Comments in both color schemes have a contrast ratio of at least 4.5:1 against the corresponding code background. The compiler and the browser use the same palettes.
 
+Static code uses inline token styles by default. A host publishing a shared stylesheet may supply `writeCodeStyle` in `SsrOptions` or as the fourth argument to `renderCodeBlockHtml`. The writer receives the full Shiki declarations and returns a token ID for `span[data-lt]`, or `undefined` to keep an unfamiliar style inline. Validate declarations before including them in CSS. Prism also uses `code.shiki[data-lt]` for the base colors inherited from the enclosing `pre`. Lumen manages this contract through `externalSsrStyles`.
+
 Island props reject cycles, accessors, BigInt and other values JSON cannot preserve. Source, depth and output limits are explicit; rendering a theorem or diagram does not prove its claims.
 
 Twoslash uses actual default libraries from the exact TypeScript dependency. Browser execution reads the embedded library set without filesystem or network access. Ordinary package modules are emitted as native ESM with declarations. Only the math tokenizer is bundled separately, excluding its unused legacy KaTeX renderer; bundled third-party notices are included in `licenses`.

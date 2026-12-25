@@ -15,6 +15,7 @@ import type { CorpusProjectionOptions } from '../corpus/projection.js';
 import type { ExternalStyleWriter } from './emotion-extractor.js';
 import { buildHtmlPage, type HtmlPageOptions } from './assemble-html.js';
 import { renderDocumentContent } from './render-react.js';
+import type { CodeStyles } from './code-styles.js';
 
 export interface RenderDocumentHtmlOptions extends CorpusProjectionOptions {
   macros?: Record<string, string>;
@@ -81,7 +82,9 @@ export async function renderDocumentHtml(ast: LumenDocumentAst, options?: Render
 }
 
 /** SSG can choose client resources from the completed layout before assembling the page. */
-export async function renderDocumentShell(ast: LumenDocumentAst, options?: RenderDocumentHtmlOptions): Promise<HtmlPageOptions> {
+export async function renderDocumentShell(
+  ast: LumenDocumentAst, options?: RenderDocumentHtmlOptions & { codeStyles?: CodeStyles },
+): Promise<HtmlPageOptions> {
   options?.signal?.throwIfAborted();
   const theme = options?.theme ?? 'dark';
   const locale = options?.locale ?? 'en';
@@ -97,7 +100,9 @@ export async function renderDocumentShell(ast: LumenDocumentAst, options?: Rende
   // Enable Emotion's SSR cache before rendering; extraction happens once in buildHtmlPage.
   createEmotionServer(cache);
   const article = docAllowed
-    ? renderDocumentContent(effectiveAst, { macros: options?.macros, islands: options?.islands })
+    ? renderDocumentContent(effectiveAst, {
+      macros: options?.macros, islands: options?.islands, codeStyles: options?.codeStyles,
+    })
     : React.createElement('article', { className: 'lumen-doc' }, React.createElement('h1', null, 'Restricted'));
 
   const shell = React.createElement(

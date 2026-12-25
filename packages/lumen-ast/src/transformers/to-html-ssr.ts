@@ -8,7 +8,7 @@ import { serializeIslandProps, parseHydrationTrigger } from '../islands/index.js
 import { safeHtmlElement } from './safe-html.js';
 import type { LumenDocumentAst, LumenNode } from '../ast/types.js';
 import { renderDiagramHtml } from '../diagrams/renderer.js';
-import { renderCodeBlockHtml } from '../highlight/emitter.js';
+import { renderCodeBlockHtml, type CodeTokenStyleWriter } from '../highlight/emitter.js';
 import { LumenMacroRegistry } from '../katex/macro-registry.js';
 import { renderKaTeX } from '../katex/render-math.js';
 import { renderFileTree } from './file-tree.js';
@@ -17,9 +17,10 @@ import { tableAlignments } from './table.js';
 
 export interface SsrOptions {
   macros?: Record<string, string> | LumenMacroRegistry;
+  writeCodeStyle?: CodeTokenStyleWriter;
 }
 
-interface SsrContext {
+interface SsrContext extends SsrOptions {
   macros: LumenMacroRegistry;
   diagramCounter: number;
   widgetCounter: number;
@@ -148,7 +149,7 @@ export function toHtmlTree(ast: LumenDocumentAst, options?: SsrOptions): Root {
     type: 'root',
     children: [element('article', { className: ['lumen-doc'], dataStatus: String(ast.frontmatter.status ?? 'draft') }, [
       ...title,
-      ...renderNodesToTree(ast.children, { macros, diagramCounter: 0, widgetCounter: 0 }),
+      ...renderNodesToTree(ast.children, { macros, diagramCounter: 0, widgetCounter: 0, writeCodeStyle: options?.writeCodeStyle }),
     ])],
   };
 }
@@ -211,7 +212,7 @@ function renderNode(node: LumenNode, context: SsrContext, phrasing: boolean, htm
       const code = String(node.value ?? '');
       const lang = typeof node.lang === 'string' ? node.lang : undefined;
       const meta = typeof node.meta === 'string' ? node.meta : undefined;
-      return generatedFragment(renderCodeBlockHtml(code, lang, meta));
+      return generatedFragment(renderCodeBlockHtml(code, lang, meta, context.writeCodeStyle));
     }
 
     case 'mathInline': {

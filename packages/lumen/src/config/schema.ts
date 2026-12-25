@@ -125,7 +125,7 @@ export interface LumenConfig {
   url?: string;
   baseUrl: string;
   trailingSlash?: boolean;
-  /** Share fingerprinted Emotion styles between static pages. */
+  /** Share fingerprinted Emotion and syntax highlighting styles between static pages. */
   externalSsrStyles?: boolean;
   /** Reuse immutable Prism themes and pure overrides within a single static build. */
   cacheSsrThemes?: boolean;

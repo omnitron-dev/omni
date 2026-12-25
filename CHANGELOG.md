@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.34] - 2026-12-25
+
 ### Added
 
 - `omnitron sdk vendored --previous CHECKOUT` reviews a switch between two committed SDK distributions. With `--start-stopped`, the CLI restores the previous dependencies and stopped state after a confirmed application readiness failure. It preserves infrastructure and leaves uncertain start or stop results for reconciliation.

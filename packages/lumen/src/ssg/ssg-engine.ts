@@ -19,7 +19,7 @@ import { renderCorpusMarkdown } from '../ai/corpus-markdown.js';
 import { llmsFullFromMarkdown } from '../ai/llms-full.js';
 import { mirrorsFromMarkdown } from '../ai/route-mirrors.js';
 import { canonicalRoutePath, corpusDocumentRoute, markdownMirrorPath, normalizeBaseUrl } from '../corpus/routes.js';
-import { buildSearchIndex } from '../search/index-builder.js';
+import { buildSearchAssets } from '../search/index-builder.js';
 import { generateAssetManifest } from '../manifest/generator.js';
 import { computeContentHash, computeSriHash } from '../manifest/hashing.js';
 import { projectCorpus, type CorpusProjectionOptions } from '../corpus/projection.js';
@@ -186,24 +186,24 @@ export async function buildStaticSite(
   // The same resolved links are used by HTML and Markdown mirrors. Source-relative
   // .pdx/.md links must never leak into public navigation after route customisation.
   for (const doc of documents) {
-    const rewrite = (nodes: LumenNode[]): LumenNode[] =>
-      nodes.map((node) => {
-        const next = { ...node, ...(Array.isArray(node.children) ? { children: rewrite(node.children) } : {}) };
-        if (node.type === 'link' && typeof node.url === 'string' && !node.url.startsWith('#')) {
-          const resolved = projectedCorpus.resolveLink(doc.id, node.url);
-          const target = resolved.targetDocId ? projectedCorpus.getDocument(resolved.targetDocId) : undefined;
-          if (target) {
-            const route = corpusDocumentRoute(target);
-            const hash = node.url.includes('#') ? node.url.slice(node.url.indexOf('#')) : '';
-            const originalPath = node.url.split('#', 1)[0];
-            const publicPath =
-              originalPath === markdownMirrorPath(route) ? originalPath : canonicalRoutePath(route, config.trailingSlash);
-            next.url = `${normalizedBase}${publicPath.replace(/^\//, '')}${hash}`;
-          }
-        }
-        return next;
-      });
-    if (doc.ast) doc.ast = { ...doc.ast, children: rewrite(doc.ast.children ?? []) };
+    // The access projection created fresh nodes for this build. Resolve only
+    // links on that private tree, leaving the caller's source AST untouched.
+    const rewrite = (nodes: LumenNode[]) => {
+      for (const node of nodes) {
+        if (Array.isArray(node.children)) rewrite(node.children);
+        if (node.type !== 'link' || typeof node.url !== 'string' || node.url.startsWith('#')) continue;
+        const resolved = projectedCorpus.resolveLink(doc.id, node.url);
+        const target = resolved.targetDocId ? projectedCorpus.getDocument(resolved.targetDocId) : undefined;
+        if (!target) continue;
+        const route = corpusDocumentRoute(target);
+        const hash = node.url.includes('#') ? node.url.slice(node.url.indexOf('#')) : '';
+        const originalPath = node.url.split('#', 1)[0];
+        const publicPath =
+          originalPath === markdownMirrorPath(route) ? originalPath : canonicalRoutePath(route, config.trailingSlash);
+        node.url = `${normalizedBase}${publicPath.replace(/^\/+/, '')}${hash}`;
+      }
+    };
+    if (doc.ast) rewrite(doc.ast.children);
   }
 
   const codeStyles = config.externalSsrStyles ? new CodeStyles() : undefined;
@@ -325,7 +325,7 @@ export async function buildStaticSite(
   currentAssets['llms-full.txt'] = 'llms-full.txt';
 
   // 4. Generate Pagefind search index shards + portable ESM runtime strictly from projected public corpus
-  const searchResult = await buildSearchIndex(projectedCorpus, config, audience);
+  const searchResult = await buildSearchAssets(projectedCorpus, config, audience);
   Object.assign(currentAssets, searchResult.manifestEntries);
   for (const [relPath, fileContent] of Object.entries(searchResult.files)) {
     assets.set(relPath, fileContent);

@@ -1,9 +1,10 @@
 import * as pagefind from 'pagefind';
 import { computeContentHash } from '../manifest/hashing.js';
 import { toHtmlSsr, type LumenNode } from '@omnitron-dev/lumen-ast';
+import type { CorpusDocument } from '../corpus/types.js';
 import type { CorpusGraph } from '../corpus/graph.js';
 import { canonicalRoutePath, corpusDocumentRoute } from '../corpus/routes.js';
-import { extractAstPlainText, projectCorpus, type CorpusProjectionOptions } from '../corpus/projection.js';
+import { extractAstPlainText, projectCorpus, projectCorpusDocument, type CorpusProjectionOptions } from '../corpus/projection.js';
 import type { LumenConfig } from '../config/schema.js';
 import { pagefindClients } from './pagefind-clients.js';
 import { pagefindSegmentAssets } from './pagefind-segments.js';
@@ -61,51 +62,50 @@ export async function buildSearchIndex(
   config?: LumenConfig,
   options?: CorpusProjectionOptions
 ): Promise<SearchIndexResult> {
-  const projectedCorpus = projectCorpus(corpus, options);
-  const docs = projectedCorpus.getAllDocuments();
+  // Public callers may mutate their graph as soon as this promise yields.
+  const documents = projectCorpus(corpus, options).getAllDocuments();
   const entries: SearchIndexEntry[] = [];
+  const assets = await pagefindAssets(documents, config, entries);
+  return { ...assets, entries };
+}
 
-  const basePrefix = (config?.baseUrl ?? '/').replace(/\/+$/, '');
+type SearchAssets = Pick<SearchIndexResult, 'files' | 'manifestEntries'>;
 
-  for (const doc of docs) {
-    const textParts: string[] = [];
-    if (typeof doc.title === 'string' && doc.title.length > 0) {
-      textParts.push(doc.title);
+/** The static builder owns its snapshot. Enforce the audience policy again
+ * one document at a time, without retaining another graph or a token index
+ * that isn't part of the published Pagefind files. */
+export function buildSearchAssets(
+  corpus: CorpusGraph, config: LumenConfig, options: CorpusProjectionOptions,
+): Promise<SearchAssets> {
+  function* documents() {
+    for (const doc of corpus.getAllDocuments()) {
+      const projected = projectCorpusDocument(doc, options);
+      if (projected) yield projected;
     }
-    if (typeof doc.path === 'string' && doc.path.length > 0) {
-      textParts.push(doc.path);
-    }
-    for (const anchor of doc.anchors ?? []) {
-      if (anchor) textParts.push(anchor);
-    }
-    if (doc.mathObjects) {
-      for (const m of doc.mathObjects) {
-        if (m.id) textParts.push(m.id);
-        if (m.title) textParts.push(m.title);
-      }
-    }
-
-    // Derive body text strictly from projected AST child nodes (never rawContent!)
-    const projectedBodyText = doc.ast?.children ? extractAstPlainText(doc.ast.children) : '';
-    if (projectedBodyText) {
-      textParts.push(projectedBodyText);
-    }
-
-    const normalizedPath = corpusDocumentRoute(doc);
-    const resolvedUrl = basePrefix + canonicalRoutePath(normalizedPath, config?.trailingSlash);
-    const safeTitle = typeof doc.title === 'string' ? doc.title : '';
-
-    const tokens = tokenizeMultilingual(textParts.join(' '));
-    entries.push({
-      id: doc.id,
-      path: normalizedPath,
-      url: resolvedUrl,
-      title: safeTitle,
-      excerpt: buildExcerptText(projectedBodyText, safeTitle),
-      tokens: Array.from(new Set(tokens)),
-    });
   }
+  return pagefindAssets(documents(), config);
+}
 
+function searchEntry(doc: CorpusDocument, path: string, url: string, title: string): SearchIndexEntry {
+  const parts = [title, doc.path, ...(doc.anchors ?? [])];
+  for (const math of doc.mathObjects ?? []) {
+    if (math.id) parts.push(math.id);
+    if (math.title) parts.push(math.title);
+  }
+  // Never index rawContent, which may include hidden sections.
+  const text = doc.ast?.children ? extractAstPlainText(doc.ast.children) : '';
+  parts.push(text);
+  return {
+    id: doc.id, path, url, title,
+    excerpt: buildExcerptText(text, title),
+    tokens: [...new Set(tokenizeMultilingual(parts.join(' ')))],
+  };
+}
+
+async function pagefindAssets(
+  documents: Iterable<CorpusDocument>, config?: LumenConfig, entries?: SearchIndexEntry[],
+): Promise<SearchAssets> {
+  const basePrefix = (config?.baseUrl ?? '/').replace(/\/+$/, '');
   activeSearchBuilds++;
   const created = await pagefind.createIndex({ keepIndexUrl: true }).catch(async (error: unknown) => {
     if (--activeSearchBuilds === 0) await pagefind.close();
@@ -120,20 +120,24 @@ export async function buildSearchIndex(
   const manifestEntries: Record<string, string> = {};
   const titles = new Map<string, string[][]>();
   try {
-    for (const [i, doc] of docs.entries()) {
+    for (const doc of documents) {
+      const path = corpusDocumentRoute(doc);
+      const route = canonicalRoutePath(path, config?.trailingSlash);
+      const url = basePrefix + route;
+      const title = typeof doc.title === 'string' ? doc.title : '';
+      entries?.push(searchEntry(doc, path, url, title));
       const body = doc.ast ? toHtmlSsr(doc.ast, { macros: config?.katexMacros }) : `<p>${String(doc.title).replace(/[<>&]/g, '')}</p>`;
       // Pagefind chooses its language index from HTML, not corpus metadata.
       // Canonicalization also rejects attributes masquerading as language tags.
       const locale = Intl.getCanonicalLocales(doc.locale ?? config?.defaultLocale ?? 'en')[0];
       if (!locale) throw new Error(`Search document ${doc.path} has no valid locale`);
-      const entry = entries[i]!;
-      const labels = pageTitles(entry.title, doc.ast?.children);
+      const labels = pageTitles(title, doc.ast?.children);
       const rows = titles.get(locale) ?? [];
-      if (labels.length) rows.push([entry.url!, ...labels]);
+      if (labels.length) rows.push([url, ...labels]);
       titles.set(locale, rows);
       const result = await index.addHTMLFile({
         // Pagefind prefixes raw fragment paths with its deployment base in the browser.
-        url: canonicalRoutePath(entries[i]!.path, config?.trailingSlash),
+        url: route,
         content: `<html lang="${locale}"><body data-pagefind-filter="language:${locale}">${body}</body></html>`,
       });
       if (result.errors.length)
@@ -173,7 +177,6 @@ export async function buildSearchIndex(
 
   return {
     manifestEntries,
-    entries,
     files,
   };
 }

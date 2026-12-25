@@ -1,2 +1,2 @@
 export * from './tokenizer.js';
-export * from './index-builder.js';
+export { buildSearchIndex, generateSearchIndex, type SearchIndexEntry, type SearchIndexResult } from './index-builder.js';

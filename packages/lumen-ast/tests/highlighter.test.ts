@@ -71,6 +71,21 @@ const greeting = "hello";
     expect(renderCodeBlockHtml(code, 'ts')).toBe(inline);
   });
 
+  it('inherits the base foregrounds only when the writer accepts their token style', () => {
+    const code = 'sample()';
+    const inline = renderCodeBlockHtml(code, 'ts');
+    const base = inline.match(/<span style="([^"]+)">\(\)<\/span>/)?.[1];
+    expect(base).toBeDefined();
+    expect(renderCodeBlockHtml(code, 'ts', undefined, () => undefined)).toBe(inline);
+
+    const mixed = renderCodeBlockHtml(code, 'ts', undefined, style => style === base ? undefined : 'name');
+    expect(mixed).toBe(inline.replace(/<span style="[^"]+">sample<\/span>/, '<span data-lt="name">sample</span>'));
+
+    const compact = renderCodeBlockHtml(code, 'ts', undefined, style => style === base ? 'base' : 'name');
+    expect(compact).toContain('<code class="shiki language-ts" data-lt="">');
+    expect(compact).toContain('<span data-lt="name">sample</span>()');
+  });
+
   it('keeps Twoslash separate, escapes IDs, and preserves styles the writer declines', () => {
     const code = 'const sample = 1;\n//    ^?\n';
     const html = renderCodeBlockHtml(code, 'ts', 'twoslash', () => '" onclick="x');
@@ -82,6 +97,14 @@ const greeting = "hello";
     const plain = renderCodeBlockHtml('x < y\n', 'plain', undefined, () => 'unused');
     expect(plain).toContain('data-line="1">x &lt; y</span>');
     expect(plain).not.toContain('data-lt');
+  });
+
+  it('does not project foregrounds onto the plain tail of a partially highlighted block', () => {
+    const tail = 'x'.repeat(2049);
+    const html = renderCodeBlockHtml(`sample()\n${tail}`, 'ts', undefined, () => 'token');
+    expect(html).toContain('<span data-lt="token">()</span>');
+    expect(html).not.toContain('data-lt=""');
+    expect(html).toContain(`data-line="2">${tail}</span>`);
   });
 
   it.each(['text', 'typescript'])('keeps mixed newline compiler lines and directives aligned for %s', language => {

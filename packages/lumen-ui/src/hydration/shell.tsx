@@ -126,6 +126,25 @@ function IslandPortal({ host, gestures, children }: { host: HTMLElement; gesture
   return waiting ? null : createPortal(children, host);
 }
 
+// Discovery retains the same item until the host's metadata changes. Pass the
+// resolved component so replacing one registration only updates its islands.
+const ActiveIsland = React.memo(function ActiveIsland({ item, Component, gestures }: {
+  item: DiscoveredIsland;
+  Component: IslandComponent;
+  gestures: IslandGestures;
+}) {
+  return (
+    <ErrorBoundary resetKeys={[Component, item.islandId, item.rawProps]}
+      fallback={({ error }) => <IslandPortal host={item.element} gestures={gestures}>
+        <p className="lumen-island-error" role="alert">{item.componentName} could not render. {error.message}</p>
+      </IslandPortal>}>
+      <Suspense fallback={null}>
+        <IslandPortal host={item.element} gestures={gestures}>{React.createElement(Component, item.props)}</IslandPortal>
+      </Suspense>
+    </ErrorBoundary>
+  );
+});
+
 export function PortalIslandManager({
   registry,
   onActiveIslandsChange,
@@ -139,7 +158,7 @@ export function PortalIslandManager({
   // Element-identity keyed lifecycle refs (prevents stale string-ID collisions across DOM replacements)
   const cleanupsRef = useRef<Map<HTMLElement, () => void>>(new Map());
   const activeElementsRef = useRef<Set<HTMLElement>>(new Set());
-  const discoveredListRef = useRef<DiscoveredIsland[]>([]);
+  const discoveredByElementRef = useRef(new Map<Element, DiscoveredIsland>());
   const onActiveIslandsChangeRef = useRef(onActiveIslandsChange);
 
   onActiveIslandsChangeRef.current = onActiveIslandsChange;
@@ -155,7 +174,7 @@ export function PortalIslandManager({
 
     const notifyActiveIds = () => {
       const nextIds = new Set<string>();
-      for (const item of discoveredListRef.current) {
+      for (const item of discoveredByElementRef.current.values()) {
         if (item.element.isConnected && activeElements.has(item.element)) {
           nextIds.add(item.islandId);
         }
@@ -164,8 +183,15 @@ export function PortalIslandManager({
     };
 
     const activateElement = (el: HTMLElement) => {
-      if (!el.isConnected) return;
-      let item = discoveredListRef.current.find(candidate => candidate.element === el);
+      // The trigger may fire between removal and mutation delivery. Retire
+      // it so a reinserted host can rearm, without synthesizing an ID on
+      // an element that is no longer an island.
+      if (!el.isConnected || !el.matches(ISLAND_SELECTOR)) {
+        cleanups.get(el)?.();
+        cleanups.delete(el);
+        return;
+      }
+      let item = discoveredByElementRef.current.get(el);
       const identity = resolveElementIslandIdentity(el);
       const triggerChanged = item?.rawTrigger !== el.getAttribute('data-hydrate');
       // Attributes may change and an interaction may fire in the same task, before MutationObserver runs.
@@ -173,7 +199,7 @@ export function PortalIslandManager({
         item.islandId !== identity.islandId || item.componentName !== identity.componentName) {
         scanAndAttach();
         if (triggerChanged) return;
-        item = discoveredListRef.current.find(candidate => candidate.element === el);
+        item = discoveredByElementRef.current.get(el);
       }
       if (!item || item.metadataError) return;
 
@@ -223,13 +249,13 @@ export function PortalIslandManager({
         }
       });
 
-      const prevList = discoveredListRef.current;
-      const previousByElement = new Map(prevList.map(item => [item.element, item]));
+      const previousByElement = discoveredByElementRef.current;
+      const prevList = [...previousByElement.values()];
       const nextList = [...connectedElements].map(el => discoverIsland(el, previousByElement.get(el)));
       const pendingElementsToActivate: HTMLElement[] = [];
       const listChanged = prevList.length !== nextList.length || nextList.some((item, index) => item !== prevList[index]);
       // Publish metadata before attaching triggers: visible fallback can activate synchronously.
-      discoveredListRef.current = nextList;
+      discoveredByElementRef.current = new Map(nextList.map(item => [item.element, item]));
 
       for (const item of nextList) {
         const { element: el, islandId, componentName } = item;
@@ -261,8 +287,11 @@ export function PortalIslandManager({
           continue;
         }
 
-        const cleanup = setupTrigger(el, item.trigger!, () => {
-          activateElement(el);
+        let cleanup: (() => void) | undefined;
+        cleanup = setupTrigger(el, item.trigger!, () => {
+          // A disconnected observer may still deliver a queued entry. Before
+          // setup returns, the synchronous visibility fallback is also valid.
+          if (!cleanup || cleanups.get(el) === cleanup) activateElement(el);
         });
         if (activeElements.has(el)) cleanup();
         else cleanups.set(el, cleanup);
@@ -285,7 +314,7 @@ export function PortalIslandManager({
       if (!targetId) return;
       scanAndAttach();
       let matched = false;
-      for (const item of discoveredListRef.current) {
+      for (const item of discoveredByElementRef.current.values()) {
         if (!item.metadataError && item.element.isConnected && (item.islandId === targetId || item.componentName === targetId)) {
           matched = true;
           activateElement(item.element);
@@ -307,14 +336,23 @@ export function PortalIslandManager({
     let mutationObserver: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined') {
       const containsIsland = (node: Node) => node instanceof Element &&
-        (node.matches(ISLAND_SELECTOR) || Boolean(node.querySelector(ISLAND_SELECTOR)));
+        (node.matches(ISLAND_SELECTOR) || (node.firstElementChild !== null && node.querySelector(ISLAND_SELECTOR) !== null));
       mutationObserver = new MutationObserver((records) => {
         // Counters, charts, menus and Emotion insertions do not change the
         // island inventory. Inspect changed subtrees before traversing a page.
-        const changed = records.some(record => record.type === 'attributes'
-          ? record.target instanceof Element && (record.target.matches(ISLAND_SELECTOR) ||
-            discoveredListRef.current.some(item => item.element === record.target))
-          : [...record.addedNodes, ...record.removedNodes].some(containsIsland));
+        const changed = records.some(record => {
+          if (record.type === 'attributes') {
+            const target = record.target;
+            if (!(target instanceof Element)) return false;
+            const known = discoveredByElementRef.current.has(target);
+            const matches = target.matches(ISLAND_SELECTOR);
+            // Class names affect membership, never the component's metadata.
+            return record.attributeName === 'class' ? known !== matches : known || matches;
+          }
+          for (const node of record.addedNodes) if (containsIsland(node)) return true;
+          for (const node of record.removedNodes) if (containsIsland(node)) return true;
+          return false;
+        });
         if (changed) scanAndAttach();
       });
       mutationObserver.observe(document.body, {
@@ -353,16 +391,7 @@ export function PortalIslandManager({
     if (item.element.isConnected && activeElementsRef.current.has(item.element)) {
       const Component = getIslandComponent(registry, item.componentName);
       if (Component) {
-        portals.push(
-          <ErrorBoundary key={item.instanceKey} resetKeys={[Component, item.islandId, item.rawProps]}
-            fallback={({ error }) => <IslandPortal host={item.element} gestures={gestures}>
-              <p className="lumen-island-error" role="alert">{item.componentName} could not render. {error.message}</p>
-            </IslandPortal>}>
-            <Suspense fallback={null}>
-              <IslandPortal host={item.element} gestures={gestures}>{React.createElement(Component, item.props)}</IslandPortal>
-            </Suspense>
-          </ErrorBoundary>
-        );
+        portals.push(<ActiveIsland key={item.instanceKey} item={item} Component={Component} gestures={gestures} />);
       }
     }
   }

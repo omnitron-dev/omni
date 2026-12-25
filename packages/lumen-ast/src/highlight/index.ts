@@ -4,5 +4,5 @@
 
 export * from './directives.js';
 export * from './twoslash.js';
-export * from './emitter.js';
+export { renderCodeBlockHtml, type CodeTokenStyleWriter } from './emitter.js';
 export * from './highlighter.js';

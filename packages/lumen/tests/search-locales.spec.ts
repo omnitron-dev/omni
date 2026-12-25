@@ -249,3 +249,24 @@ it('publishes only projected title and level-one heading aliases by language, wi
   expect(JSON.parse(String(files['pagefind/' + directory.ja]))).toEqual([['/docs/guide-0/', 'Guide 0', '検証手順']]);
   expect(JSON.parse(String(files['pagefind/' + directory.zh]))).toEqual([['/docs/guide-1/', 'Guide 1', '验证步骤']]);
 });
+
+it('streams the same visible Pagefind files as the complete search API without changing the input AST', async () => {
+  const graph = corpus(['ja', 'en', 'en']);
+  const [first, second, hidden] = graph.getAllDocuments();
+  first!.ast = parseDocumentSync('# 検証手順\n\n[Guide](./guide-1.md)');
+  second!.ast = parseDocumentSync('# Intro\n\nNeedle.');
+  hidden!.frontmatter = { access: 'confidential' };
+  const original = structuredClone(first!.ast);
+  const config = defineLumenConfig({ title: 'Docs', baseUrl: '/help/', trailingSlash: true });
+  const site = await buildStaticSite(graph, config);
+  expect(first!.ast).toEqual(original);
+  expect(site.pages.get('/guide-0')).toContain('href="/help/guide-1/"');
+  const search = await buildSearchIndex(graph, config);
+  expect(search.entries.map(entry => entry.id)).toEqual(['guide-0', 'guide-1']);
+  expect(search.entries[1]!.tokens).toContain('needle');
+  const assets = Object.fromEntries([...site.assets].filter(([name]) => name.startsWith('pagefind/')));
+  expect(Object.keys(assets).sort()).toEqual(Object.keys(search.files).sort());
+  for (const [name, data] of Object.entries(search.files)) {
+    expect(Buffer.from(assets[name]!).equals(Buffer.from(data)), name).toBe(true);
+  }
+});

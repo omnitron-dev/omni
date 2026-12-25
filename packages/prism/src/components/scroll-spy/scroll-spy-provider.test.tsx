@@ -12,6 +12,8 @@ describe('ScrollSpyProvider lifecycle', () => {
   let host: HTMLDivElement;
   let root: Root;
   let resized: ResizeObserverCallback;
+  let observe: ReturnType<typeof vi.fn>;
+  let unobserve: ReturnType<typeof vi.fn>;
   let disconnect: ReturnType<typeof vi.fn>;
   const frame = async () => {
     await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
@@ -20,17 +22,20 @@ describe('ScrollSpyProvider lifecycle', () => {
     const element = document.createElement('h2'); element.id = id;
     const rect = { top, bottom: top + 30, left: 0, right: 200, width: 200, height: 30, x: 0, y: top, toJSON() {} };
     element.getBoundingClientRect = () => rect;
-    element.getClientRects = () => [rect] as unknown as DOMRectList;
+    element.getClientRects = () => (element.hidden ? [] : [rect]) as unknown as DOMRectList;
     document.body.append(element);
     return element;
   };
 
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    observe = vi.fn();
+    unobserve = vi.fn();
     disconnect = vi.fn();
     vi.stubGlobal('ResizeObserver', class {
       constructor(callback: ResizeObserverCallback) { resized = callback; }
-      observe = vi.fn();
+      observe = observe;
+      unobserve = unobserve;
       disconnect = disconnect;
     });
     host = document.createElement('div'); document.body.append(host); root = createRoot(host);
@@ -39,6 +44,46 @@ describe('ScrollSpyProvider lifecycle', () => {
     await act(async () => root.unmount());
     document.body.replaceChildren();
     vi.unstubAllGlobals(); vi.restoreAllMocks();
+  });
+
+  it('keeps resize subscriptions across unrelated portal mutations and still measures layout shifts', async () => {
+    const headings = Array.from({ length: 64 }, (_, index) => heading('part-' + index, index * 60));
+    const ids = headings.map(element => element.id);
+    await act(async () => root.render(<ScrollSpyProvider headingIds={ids} offset={80}><Current /></ScrollSpyProvider>));
+    await frame(); await frame();
+    expect(host.textContent).toBe('part-1');
+    expect(observe).toHaveBeenCalledWith(headings[1]);
+    observe.mockClear(); disconnect.mockClear();
+
+    const portal = document.createElement('aside');
+    document.body.append(portal);
+    await frame(); await frame();
+    portal.append(document.createElement('button'));
+    await frame(); await frame();
+    headings[1]!.getBoundingClientRect = () => ({ top: 100 }) as DOMRect;
+    portal.remove();
+    await frame(); await frame();
+    expect(host.textContent).toBe('part-0');
+    expect([observe.mock.calls.length, unobserve.mock.calls.length, disconnect.mock.calls.length]).toEqual([0, 0, 0]);
+  });
+
+  it('tracks hidden headings and updates only changed resize targets on replacement', async () => {
+    heading('first', -300);
+    const second = heading('second', 40);
+    await act(async () => root.render(<ScrollSpyProvider headingIds={['first', 'second']} offset={80}><Current /></ScrollSpyProvider>));
+    await frame(); await frame();
+    observe.mockClear();
+    second.hidden = true;
+    await frame(); await frame(); expect(host.textContent).toBe('first');
+    second.hidden = false;
+    await frame(); await frame(); expect(host.textContent).toBe('second');
+    second.remove();
+    const replacement = heading('second', 400);
+    await frame(); await frame(); expect(host.textContent).toBe('first');
+    expect(unobserve).toHaveBeenCalledTimes(1);
+    expect(unobserve.mock.calls[0]![0]).toBe(second);
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(observe.mock.calls[0]![0]).toBe(replacement);
   });
 
   it('rescans changed IDs and replacement elements instead of retaining detached entries', async () => {

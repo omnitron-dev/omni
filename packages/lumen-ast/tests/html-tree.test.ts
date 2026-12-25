@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Element, Nodes } from 'hast';
 import type { LumenDocumentAst, LumenNode } from '../src/ast/types.js';
 import { parseDocumentSync } from '../src/compiler/parser.js';
+import { renderCodeBlockHtml } from '../src/highlight/emitter.js';
 import { toHtmlSsr, toHtmlTree } from '../src/transformers/to-html-ssr.js';
 import { htmlFragment, htmlNodes, htmlText } from './html-oracle.js';
 
@@ -28,6 +29,25 @@ function domShape(node: Nodes): unknown {
 }
 
 describe('shared semantic HTML tree', () => {
+  it.each([
+    { name: 'empty', lang: 'text', value: '' },
+    { name: 'attributes', lang: 'foo\r\n\t bar\u00A0baz\f"\0<&', value: '\0a\0\u0001b\n\t\n<&amp; &lt; " \' </span> 🚀\r\n' },
+    { name: 'directives', lang: 'ts', value: '// [!code ++]\r\nsample();\rnext(); // [!code --]\nstart(); // [!code focus]\n' },
+    { name: 'tooltip and diagnostic', lang: 'ts twoslash', value: '// @errors: 2322\nconst v: number = "<tag>";\n//    ^?' },
+    { name: 'literal tail', lang: 'ts', value: 'sample()\n' + 'x'.repeat(2049) + '\n<script>\0' },
+  ])('matches the parsed standalone code fragment for $name', ({ lang, value }) => {
+    const ast = document([{ type: 'codeBlock', lang, value }]);
+    for (const writeCodeStyle of [undefined, () => 'token\r\n\0" <&', () => undefined]) {
+      const fragment = htmlFragment(renderCodeBlockHtml(value, lang, undefined, writeCodeStyle));
+      for (const node of htmlNodes(fragment)) delete node.position;
+      const tree = toHtmlTree(ast, { writeCodeStyle });
+      const [article] = tree.children;
+      if (article?.type !== 'element') throw new Error('Expected an article');
+      expect(article.children).toEqual(fragment.children);
+      expect(domShape(htmlFragment(toHtmlSsr(ast, { writeCodeStyle })))).toEqual(domShape(tree));
+    }
+  });
+
   it('keeps the same DOM after HTML5 parsing for document, math, code, diagram and nested widget content', () => {
     const ast = parseDocumentSync(`---
 title: Tree contract

@@ -8,7 +8,7 @@ import { serializeIslandProps, parseHydrationTrigger } from '../islands/index.js
 import { safeHtmlElement } from './safe-html.js';
 import type { LumenDocumentAst, LumenNode } from '../ast/types.js';
 import { renderDiagramHtml } from '../diagrams/renderer.js';
-import { renderCodeBlockHtml, type CodeTokenStyleWriter } from '../highlight/emitter.js';
+import { renderCodeBlockTree, type CodeTokenStyleWriter } from '../highlight/emitter.js';
 import { LumenMacroRegistry } from '../katex/macro-registry.js';
 import { renderKaTeX } from '../katex/render-math.js';
 import { renderFileTree } from './file-tree.js';
@@ -168,7 +168,7 @@ function serializeTree(tree: Root): string {
   return toHtml(tree, { characterReferences: { useNamedReferences: true }, closeSelfClosing: true });
 }
 
-/** Only output of our code/math/diagram generators enters this parser, never authored HTML. */
+/** Only output of our math and diagram generators enters this parser, never authored HTML. */
 function generatedFragment(html: string): ElementContent[] {
   const tree = raw({ type: 'root', children: [{ type: 'raw', value: html }] });
   if (tree.type !== 'root') throw new TypeError('Generated HTML must form a fragment');
@@ -212,7 +212,7 @@ function renderNode(node: LumenNode, context: SsrContext, phrasing: boolean, htm
       const code = String(node.value ?? '');
       const lang = typeof node.lang === 'string' ? node.lang : undefined;
       const meta = typeof node.meta === 'string' ? node.meta : undefined;
-      return generatedFragment(renderCodeBlockHtml(code, lang, meta, context.writeCodeStyle));
+      return [renderCodeBlockTree(code, lang, meta, context.writeCodeStyle)];
     }
 
     case 'mathInline': {

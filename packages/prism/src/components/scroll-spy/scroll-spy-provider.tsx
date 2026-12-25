@@ -63,6 +63,7 @@ export function ScrollSpyProvider({
     const scroller = root ?? doc.scrollingElement ?? doc.documentElement;
     const scrollTarget = root ?? view;
     let sections: HTMLElement[] = [];
+    let observed = new Set<Element>();
     let frame = 0;
     let rescan = true;
     let navigation: { id: string; position?: number } | null = null;
@@ -82,11 +83,15 @@ export function ScrollSpyProvider({
         sections = [...new Set([...discovered, ...registered.current.values()])]
           .filter((element): element is HTMLElement => !!element?.id && element.isConnected && (!root || root.contains(element)))
           .sort((a, b) => a.compareDocumentPosition(b) & 2 ? 1 : -1);
-        resizeObserver.disconnect();
-        resizeObserver.observe(root ?? doc.documentElement);
-        if (doc.body) resizeObserver.observe(doc.body);
-        if (container instanceof view.HTMLElement) resizeObserver.observe(container);
-        sections.forEach(section => resizeObserver.observe(section));
+        // Portal mutations can shift headings without replacing them. Keep
+        // stable subscriptions to avoid another initial resize notification.
+        const targets = new Set<Element>([root ?? doc.documentElement]);
+        if (doc.body) targets.add(doc.body);
+        if (container instanceof view.HTMLElement) targets.add(container);
+        for (const section of sections) targets.add(section);
+        for (const element of observed) if (!targets.has(element)) resizeObserver.unobserve(element);
+        for (const element of targets) if (!observed.has(element)) resizeObserver.observe(element);
+        observed = targets;
       }
 
       const top = root ? root.getBoundingClientRect().top + root.clientTop : 0;

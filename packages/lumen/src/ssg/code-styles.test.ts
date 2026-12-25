@@ -13,8 +13,9 @@ const { JSDOM }: { JSDOM: new (html: string) => { window: Window } } = createReq
 
 function tokenRuns(document: Document, rules: Map<string, string>) {
   const code = document.querySelector('pre code')!;
+  const style = document.defaultView!.getComputedStyle(document.querySelector('pre')!);
   const base = code.hasAttribute('data-lt')
-    ? document.querySelector('pre')!.getAttribute('style')!.split(';').slice(0, 2).join(';') : '';
+    ? ['--shiki-light', '--shiki-dark'].map(key => key + ':' + style.getPropertyValue(key)).join(';') : '';
   return [...code.querySelectorAll('.line')].map(line => {
     const runs: { text: string; style: string }[] = [];
     for (const node of line.childNodes) {
@@ -40,12 +41,35 @@ it('only publishes selected literal Shiki declarations, with a distinct ID per c
   expect(palette.write(pair)).not.toBe(id);
   for (const invalid of [
     'color:red', '--shiki-light:#fff', '--shiki-light:#12345;--shiki-dark:#123',
+    pair + ';--shiki-light-bg:#fff;--shiki-dark-bg:#24292e',
     pair + ';--other:blue', pair + ';--shiki-light-font-style:italic}body{color:red',
     pair + ';--shiki-light-font-weight:url(/file)', pair + ';--shiki-dark-text-decoration:var(--other)',
     pair + ';--shiki-light-font-style:italic!important', pair + '\n',
   ]) expect(palette.write(invalid)).toBeUndefined();
   palette.markUsed(id);
   expect(palette.css()).toBe(`.shiki span[data-lt="${id}"]{${italic}}\n`);
+});
+
+it('only shares complete literal foreground and background pairs on code block roots', () => {
+  const palette = new CodeStyles();
+  const pair = '--shiki-light:#123;--shiki-dark:#445566';
+  const root = pair + ';--shiki-light-bg:#fffa;--shiki-dark-bg:#112233ee';
+  const alternate = root.replace('#fffa', '#fff');
+  for (const invalid of [
+    pair, root + ';color:red', root + '\n', root.replace('-dark-bg:', '-light-bg:'),
+    root.replace('#fffa', 'url(/file)'), root.replace('#fffa', 'var(--bg)'),
+    root.replace('#123', '#ff!important'), root.replace('#112233ee', '#444}body{color:red'),
+  ]) expect(palette.useRoot(invalid)).toBeUndefined();
+  expect(palette.css()).toBe('');
+  const id = palette.useRoot(root)!;
+  expect(palette.useRoot(root)).toBe(id);
+  expect(palette.write(root)).toBeUndefined();
+  palette.markUsed(id);
+  expect(palette.css()).toBe('pre.lumen-code-block[data-lr="' + id + '"]{' + root + '}\n');
+  const reverse = new CodeStyles();
+  expect(reverse.useRoot(alternate)).toBe(palette.useRoot(alternate));
+  expect(reverse.useRoot(root)).toBe(id);
+  expect(palette.css()).toEqual(reverse.css());
 });
 
 it('shares one fingerprinted palette across locales and keeps prebuilt and no-JS output deterministic', async () => {
@@ -75,6 +99,7 @@ it('shares one fingerprinted palette across locales and keeps prebuilt and no-JS
   const file = (site: typeof compact) => [...site.assets.keys()].find(name => name.startsWith('assets/lumen-styles.'))!;
   const path = file(compact);
   const css = String(compact.assets.get(path));
+  expect(css.match(/pre\.lumen-code-block\[data-lr=/g)).toHaveLength(1);
   expect(file(parallel)).toBe(path);
   expect(file(inline)).not.toBe(path);
   expect(file(hidden)).toBe(file(inline));
@@ -99,6 +124,18 @@ it('shares one fingerprinted palette across locales and keeps prebuilt and no-JS
     expect(document.querySelector('main > span')?.getAttribute('style')).toBe('color:tomato');
     expect(document.querySelector('pre')?.dataset['code']).toBe(baseline.querySelector('pre')?.dataset['code']);
     expect(document.querySelector('pre code')?.textContent).toBe(baseline.querySelector('pre code')?.textContent);
+    const pre = document.querySelector('pre')!;
+    expect(pre.hasAttribute('style')).toBe(false);
+    expect(pre.getAttribute('data-lr')).toMatch(/^[\w-]{6}$/);
+    const sheet = document.createElement('style');
+    sheet.textContent = css;
+    document.head.append(sheet);
+    const rootStyle = document.defaultView!.getComputedStyle(pre);
+    const original = baseline.querySelector('pre')!.style;
+    for (const key of ['--shiki-light', '--shiki-dark', '--shiki-light-bg', '--shiki-dark-bg']) {
+      expect(original.getPropertyValue(key)).toMatch(/^#/);
+      expect(rootStyle.getPropertyValue(key)).toBe(original.getPropertyValue(key));
+    }
     expect(tokenRuns(document, rules)).toEqual(tokenRuns(baseline, rules));
     expect(document.querySelector('pre code span[style]')).toBeNull();
     const ids = [...document.querySelectorAll('pre code span[data-lt]')].map(span => span.getAttribute('data-lt')!);

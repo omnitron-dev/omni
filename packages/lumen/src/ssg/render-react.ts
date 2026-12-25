@@ -22,6 +22,17 @@ export function renderDocumentContent(
       Component && metadata?.kind === 'widget' ? React.createElement(Component, metadata.props) : children);
   }
 
+  function Pre({ node, ...props }: ComponentProps<'pre'> & ExtraProps) {
+    const style = node?.properties['style'];
+    const classes = node?.properties['className'];
+    if (typeof style === 'string' && Array.isArray(classes) && classes.includes('lumen-code-block') &&
+        typeof node?.properties['dataCode'] === 'string') {
+      const id = options.codeStyles?.useRoot(style);
+      if (id !== undefined) return jsx('pre', { ...props, style: undefined, 'data-lr': id });
+    }
+    return jsx('pre', props);
+  }
+
   function Example({ node, children, ...props }: ComponentProps<'section'> & ExtraProps) {
     const metadata = node?.data?.lumen;
     if (metadata?.kind !== 'example') return React.createElement('section', props, children);
@@ -36,6 +47,9 @@ export function renderDocumentContent(
   const tree = toHtmlTree(ast, { macros: options.macros, writeCodeStyle: options.codeStyles?.write });
   return toJsxRuntime(tree, {
     Fragment, jsx, jsxs, passNode: true,
-    components: { div: props => island('div', props), span: props => island('span', props), section: Example },
+    components: {
+      div: props => island('div', props), span: props => island('span', props), section: Example,
+      ...(options.codeStyles ? { pre: Pre } : {}),
+    },
   }) as React.ReactNode;
 }

@@ -347,7 +347,7 @@ async function installVendored(nodeLinker: string) {
     'commit', '-qm', 'Pin SDK archives'], { cwd: consumer });
 }
 
-it('rejects incomplete or conflicting vendored replacement flags before accessing a checkout', async () => {
+it('rejects incomplete or conflicting SDK replacement flags before accessing a checkout', async () => {
   const digest = '0'.repeat(64);
   for (const args of [
     ['vendored', '--previous', source], ['vendored', '--review', digest], ['vendored', '--check'],
@@ -355,6 +355,17 @@ it('rejects incomplete or conflicting vendored replacement flags before accessin
     ['vendored', '--previous', source, '--review', 'short'], ['registry', '--previous', source, '--check'],
     ['vendored', '--previous', source, '--check', '--start-stopped'],
   ]) await expect(sdkCommand([...args, '--project-dir', consumer])).rejects.toThrow(/Use sdk/);
+  for (const args of [
+    ['registry', '--registry-artifacts', root],
+    ['vendored', '--previous', source, '--check', '--registry-artifacts', root],
+    ['registry', '--previous', source, '--check', '--registry-artifacts', 'relative'],
+    ['registry', '--previous', source, '--registry-artifacts', root, '--check', '--review', digest],
+    ['registry', '--previous', source, '--registry-artifacts', root, '--check', '--start-stopped'],
+    ['registry', '--previous-registry-artifacts', root],
+    ['vendored', '--previous-registry-artifacts', root],
+    ['registry', '--previous', source, '--registry-artifacts', root, '--previous-registry-artifacts', 'relative', '--check'],
+    ['vendored', '--previous', source, '--previous-registry-artifacts', 'relative', '--check'],
+  ]) await expect(sdkCommand([...args, '--project-dir', consumer])).rejects.toThrow(/Use sdk|registry-artifacts|absolute/i);
   await expect(runCli('sdk', 'vendored', '--previous', source, '--check', '--review', digest))
     .rejects.toThrow(/Use sdk vendored/);
   await expect(runCli('sdk', 'vendored', '--previous', source, '--start-stopped', '--check'))
@@ -680,19 +691,35 @@ it('detects drift in the committed lock, a nested runtime binding and the instal
   expect(await distribution()).toBe(original);
 }, 60_000);
 
-async function installRegistry(virtualStoreDir?: string, nodeLinker = 'isolated') {
+async function installRegistry(virtualStoreDir?: string, nodeLinker = 'isolated',
+  release?: { workspace: string; directory: string; commit: string }) {
+  const cwd = release?.workspace ?? consumer;
   const packages = new Map<string, { manifest: Record<string, unknown>; bytes: Buffer; integrity: string }>();
   for (const name of ['lumen', 'lumen-ast']) {
     const directory = path.join(root, 'published-' + name), pkg = path.join(directory, 'package');
     await fs.mkdir(path.join(pkg, 'dist'), { recursive: true });
     const manifest = { name: '@omnitron-dev/' + name, version: '0.3.5', type: 'module', main: './dist/index.js',
+      ...(release && { gitHead: release.commit }),
       ...(name === 'lumen' ? { dependencies: { '@omnitron-dev/lumen-ast': '0.3.5' } } : {}) };
     await write(path.join(pkg, 'package.json'), manifest);
-    await fs.writeFile(path.join(pkg, 'dist/index.js'), name === 'lumen' ? "export {value} from '@omnitron-dev/lumen-ast';\n" : 'export const value = 7;\n');
+    await fs.writeFile(path.join(pkg, 'dist/index.js'), name === 'lumen'
+      ? "export {value} from '@omnitron-dev/lumen-ast';\n" : 'export const value = ' + (release ? 18 : 7) + ';\n');
     const archive = path.join(directory, 'package.tgz');
     await create({ cwd: directory, file: archive, gzip: true, noMtime: true, portable: true }, ['package']);
     const bytes = await fs.readFile(archive);
     packages.set(manifest.name, { manifest, bytes, integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64') });
+  }
+  if (release) {
+    await fs.mkdir(release.directory, { recursive: true, mode: 0o700 });
+    const artifacts = [];
+    for (const [name, { bytes, integrity }] of packages) {
+      const file = encodeURIComponent(name) + '.tgz';
+      await fs.writeFile(path.join(release.directory, file), bytes, { mode: 0o444 });
+      artifacts.push({ name, version: '0.3.5', file, integrity });
+    }
+    await write(path.join(release.directory, 'release.json'), {
+      schema: 1, commit: release.commit, version: '0.3.5', artifacts,
+    });
   }
   registry = createServer((request, response) => {
     const name = decodeURIComponent((request.url ?? '').split('/-/')[0]!.slice(1));
@@ -707,14 +734,88 @@ async function installRegistry(virtualStoreDir?: string, nodeLinker = 'isolated'
   });
   await new Promise<void>((resolve, reject) => registry!.once('error', reject).listen(0, '127.0.0.1', resolve));
   const url = 'http://127.0.0.1:' + (registry.address() as { port: number }).port + '/';
-  const settings = path.join(consumer, 'pnpm-workspace.yaml');
+  const settings = path.join(cwd, 'pnpm-workspace.yaml');
   await fs.writeFile(settings, (await fs.readFile(settings, 'utf8')).replace('offline: true', 'offline: false') +
     'nodeLinker: ' + nodeLinker + '\nminimumReleaseAge: 0\n' +
     (virtualStoreDir ? 'virtualStoreDir: ' + JSON.stringify(virtualStoreDir) + '\n' : '') +
     'registries:\n  default: ' + JSON.stringify(url) + "\n  '@omnitron-dev': " + JSON.stringify(url) + '\n');
-  await initialize();
-  await exec('pnpm', ['install', '--ignore-scripts'], { cwd: consumer, timeout: 45_000 });
+  await sdkCommand(['init', '--project-dir', cwd]);
+  await exec('pnpm', ['install', '--ignore-scripts'], { cwd, timeout: 45_000 });
 }
+
+it('verifies registry archives and restores vendored bindings after a failed postinstall', async () => {
+  // Warm the shared fixture store in a separate checkout. The registry is
+  // closed before the consumer is touched, including both offline installs.
+  const stage = path.join(root, 'candidate'), commit = 'c'.repeat(40);
+  const directory = path.join(root, '.release-artifacts', '0.3.5', commit);
+  const manifest = await json(path.join(consumer, 'package.json'));
+  await workspace(stage);
+  await write(path.join(stage, 'package.json'), {
+    ...manifest, omnitron: { release: { frameworkInput: 'registry' } },
+    scripts: { ...manifest.scripts, postinstall: 'node verify-package.js' },
+  });
+  await installRegistry(undefined, 'isolated', { workspace: stage, directory, commit });
+  registry!.closeAllConnections();
+  await new Promise<void>(resolve => registry!.close(() => resolve()));
+  registry = undefined;
+
+  // Keep the configured pnpm registry stable across the two distributions.
+  const settings = await fs.readFile(path.join(stage, 'pnpm-workspace.yaml'), 'utf8');
+  await fs.appendFile(path.join(consumer, 'pnpm-workspace.yaml'), settings.slice(settings.indexOf('registries:')));
+  await installVendored('isolated');
+  const previous = path.join(root, 'previous');
+  await exec('git', ['clone', '-q', '--no-hardlinks', consumer, previous]);
+  const locator = path.join(consumer, 'node_modules/.pnpm/lock.yaml'), old = await fs.readFile(locator);
+  const build = async () => (await exec(process.execPath, ['build.js'], { cwd: consumer })).stdout;
+  expect(await build()).toContain('Built with SDK value 7');
+  for (const name of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml'])
+    await fs.copyFile(path.join(stage, name), path.join(consumer, name));
+
+  const lifecycle = path.join(consumer, 'verify-package.js'), observed = path.join(root, 'observed-value');
+  const save = async (script: string) => {
+    await fs.writeFile(lifecycle, script);
+    await exec('git', ['add', '.'], { cwd: consumer });
+    await exec('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '-qm', 'Review registry inputs'], { cwd: consumer });
+  };
+  await save(`import('@omnitron-dev/lumen').then(({ value }) => {
+    require('node:fs').writeFileSync('../observed-value', String(value));
+    process.exitCode = 1;
+  });\n`);
+  const target = await distribution();
+  const args = ['registry', '--project-dir', consumer, '--previous', previous, '--registry-artifacts', directory];
+  const review = async () => JSON.parse((await runCli('sdk', ...args, '--check')).stdout).digest;
+  const apply = (digest: string) => sdkCommand([...args, '--review', digest]);
+  const digest = await review();
+  expect(digest).toMatch(/^[a-f0-9]{64}$/);
+  expect(await fs.readFile(locator)).toEqual(old);
+
+  // A valid tar payload with one extra byte has a different compressed SHA-512.
+  const archive = path.join(directory, encodeURIComponent('@omnitron-dev/lumen-ast') + '.tgz');
+  const retained = path.join(root, 'retained-archive.tgz');
+  await fs.rename(archive, retained);
+  await fs.writeFile(archive, Buffer.concat([await fs.readFile(retained), Buffer.from([0])]), { mode: 0o444 });
+  await expect(apply(digest)).rejects.toThrow(/SHA-512|integrity|archive/i);
+  expect(await exists(observed)).toBe(false);
+  expect(await fs.readFile(locator)).toEqual(old);
+  await fs.rename(retained, archive);
+
+  await expect(apply(await review())).rejects.toThrow(/Previous SDK bytes and dependency bindings were restored/);
+  expect(await fs.readFile(observed, 'utf8')).toBe('18');
+  expect((await sdkTransitionStatus(consumer))?.phase).toBe('restored');
+  expect(await fs.readFile(locator)).toEqual(old);
+  expect(await distribution()).toEqual(target);
+  expect(await build()).toContain('Built with SDK value 7');
+
+  await save("import('@omnitron-dev/lumen').then(({ value }) => { if (value !== 18) process.exitCode = 1; });\n");
+  const accepted = await review();
+  expect(accepted).not.toBe(digest);
+  await apply(accepted);
+  expect((await sdkTransitionStatus(consumer))?.phase).toBe('committed');
+  expect(await inspectSdk(consumer)).toMatchObject({ mode: 'registry', verifiedImports: 1 });
+  expect(await distribution()).toEqual(target);
+  expect(await build()).toContain('Built with SDK value 18');
+}, 120_000);
 
 // Capture metadata as well as bytes: rewriting an identical manifest or lock
 // would still notify a live project's filesystem watcher.

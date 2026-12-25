@@ -80,16 +80,19 @@ for (const [channel, description] of Object.entries({
 })) {
   const distribution = sdk.command(channel).description(description)
     .option('--project-dir <path>', 'Consumer workspace directory', process.cwd())
-    .option('--stack <name>', 'Require this local source stack to remain stopped');
-  if (channel === 'vendored') distribution
+    .option('--stack <name>', 'Require this local source stack to remain stopped')
     .option('--previous <checkout>', 'Retained checkout for verifying the previously installed SDK')
+    .option('--previous-registry-artifacts <dir>', 'Retained Xec release directory if the previous SDK came from the registry')
     .option('--start-stopped', 'Review one preserve launch and restore stopped bindings on confirmed health failure')
     .option('--check', 'Review the old installation and next committed SDK without switching')
     .option('--review <digest>', 'Apply the exact reviewed replacement to a stopped consumer');
-  distribution.action(async ({ projectDir, stack, previous, check, review, startStopped }) =>
+  if (channel === 'registry') distribution.option('--registry-artifacts <dir>', 'Physical Xec release directory for a reviewed replacement');
+  distribution.action(async ({ projectDir, stack, previous, registryArtifacts, previousRegistryArtifacts, check, review, startStopped }) =>
     (await import('../../bin/sdk.js')).sdkCommand([
       channel, '--project-dir', projectDir, ...(stack ? ['--stack', stack] : []),
       ...(previous !== undefined ? ['--previous', previous] : []), ...(check ? ['--check'] : []),
+      ...(registryArtifacts !== undefined ? ['--registry-artifacts', registryArtifacts] : []),
+      ...(previousRegistryArtifacts !== undefined ? ['--previous-registry-artifacts', previousRegistryArtifacts] : []),
       ...(startStopped ? ['--start-stopped'] : []),
       ...(review !== undefined ? ['--review', review] : []),
     ]));

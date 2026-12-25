@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { readFrameworkLayout, type VendoredPackage } from './layout.js';
 import { verifyCommittedArchive } from './vendored-framework.js';
-import { bundledDependencyNames, inspectFrameworkContents, verifyFrameworkPackageFiles } from './registry-framework.js';
+import { bundledDependencyNames, inspectFrameworkArchive, inspectFrameworkContents, verifyFrameworkPackageFiles } from './registry-framework.js';
 import { installedGraph, requiresInstalledDependency, type InstalledPackage } from './installed-graph.js';
 import { resolveInstalledDependency } from './package-resolution.js';
 
@@ -84,8 +84,58 @@ async function verifyWorkingArchive(root: string, pkg: VendoredPackage, size: nu
   } finally { await input.close(); }
 }
 
-/** A local SDK inspection trusts the committed consumer lock and archives. The
- * release producer separately reproduces those bytes from the upstream commit. */
+// Registry receipts locate the bytes. Only the consumer's committed integrity
+// pins authorize them. Keep external inputs separate from recoverable outputs.
+async function physicalInput(file: string, limit: number) {
+  if (await fs.realpath(file) !== file || !(await fs.lstat(file)).isFile())
+    throw Error('Expected a regular registry release artifact: ' + file);
+  const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || !stat.size || stat.size > limit) throw Error('Invalid registry release artifact size');
+    const bytes = await handle.readFile();
+    if (bytes.length !== stat.size) throw Error('Registry release artifact changed during inspection');
+    return bytes;
+  } finally { await handle.close(); }
+}
+
+export async function inspectRegistrySdk(root: string, distribution: string, projectCommit: string, directory: string) {
+  const layout = readFrameworkLayout(distribution, { requireCore: false });
+  if (layout.kind !== 'registry' || !layout.packages.length || !path.isAbsolute(directory) ||
+      await fs.realpath(directory) !== directory || !(await fs.lstat(directory)).isDirectory())
+    throw Error('Expected a registry SDK lock and a physical release directory');
+  const receipt = path.join(directory, 'release.json');
+  const bytes = await physicalInput(receipt, 1024 * 1024);
+  const { schema, artifacts, commit, version } = JSON.parse(bytes.toString('utf8'));
+  if (schema !== 1 || !Array.isArray(artifacts) || !/^[a-f0-9]{40}$/.test(commit) ||
+      new Set(artifacts.map(row => row.name)).size !== artifacts.length)
+    throw Error('Invalid registry SDK inventory');
+  const verified = new Map<string, Awaited<ReturnType<typeof inspectFrameworkArchive>>>();
+  const files: { pkg: VendoredPackage; size: number }[] = [];
+  for (const pkg of layout.packages) {
+    const file = encodeURIComponent(pkg.name) + '.tgz';
+    const entry = artifacts.find(row => row.name === pkg.name);
+    if (pkg.version !== version || entry?.version !== version || entry.integrity !== pkg.integrity ||
+        entry.file !== file || verified.has(pkg.name))
+      throw Error('Registry SDK inventory differs from the committed lock: ' + pkg.name);
+    const archive = await physicalInput(path.join(directory, file), 128 * 1024 * 1024);
+    const evidence = await inspectFrameworkArchive(pkg, Readable.from(archive));
+    if (evidence.commit !== commit) throw Error('Registry SDK source revision differs: ' + pkg.name);
+    verified.set(pkg.name, evidence);
+    files.push({ pkg: { ...pkg, file }, size: archive.length });
+  }
+  return {
+    projectCommit, frameworkCommit: commit as string,
+    release: { directory, sha256: createHash('sha256').update(bytes).digest('hex') },
+    archives: [receipt, ...files.map(({ pkg }) => path.join(directory, pkg.file))],
+    async verifyWorkingArchives() {
+      if (!bytes.equals(await physicalInput(receipt, 1024 * 1024))) throw Error('Registry SDK inventory changed');
+      for (const item of files) await verifyWorkingArchive(directory, item.pkg, item.size);
+    },
+    verifyInstallation: installationVerifier(root, verified, true),
+  };
+}
+
 export async function inspectVendoredSdk(root: string, distribution: string, projectCommit: string) {
   const layout = readFrameworkLayout(distribution, { requireCore: false });
   if (layout.kind !== 'vendored') throw Error('The project requires committed vendored SDK archives');
@@ -112,21 +162,28 @@ export async function inspectVendoredSdk(root: string, distribution: string, pro
     // The before-image can live in a consumer whose committed inputs have
     // already advanced. Its package bytes still have to match this checkout.
     archives: layout.packages.map(pkg => path.join(root, pkg.file)),
-    async verifyInstallation(importers: SdkImporter[], allowedModules: string[], lock: SdkLock, installationRoot = root) {
-      if (installationRoot !== root) {
-        for (const base of [installationRoot, ...allowedModules, ...importers.map(item => item.directory)]) {
-          if ((base !== installationRoot && !base.startsWith(installationRoot + path.sep)) ||
-              await fs.realpath(base) !== base || !(await fs.lstat(base)).isDirectory())
-            throw Error('Expected physical workspace-owned SDK installation paths');
-        }
+    verifyInstallation: installationVerifier(root, verified, false),
+  };
+}
+
+function installationVerifier(root: string, verified: ReadonlyMap<string, Parameters<typeof verifyFrameworkPackageFiles>[0]>, requireAll: boolean) {
+  return async (importers: SdkImporter[], allowedModules: string[], lock: SdkLock, installationRoot = root) => {
+    if (installationRoot !== root || requireAll) {
+      for (const base of [installationRoot, ...allowedModules, ...importers.map(item => item.directory)]) {
+        if ((base !== installationRoot && !base.startsWith(installationRoot + path.sep)) ||
+            await fs.realpath(base) !== base || !(await fs.lstat(base)).isDirectory())
+          throw Error('Expected physical workspace-owned SDK installation paths');
       }
-      for (const node of await isolatedFrameworkPackages(installationRoot, importers, allowedModules, lock)) {
-        const name = node.metadata.name;
-        const evidence = verified.get(name);
-        if (!evidence) throw Error('Installed framework package is absent from the committed SDK lock: ' + name);
-        await verifyFrameworkPackageFiles(evidence, node.root);
-      }
-    },
+    }
+    const covered = new Set<string>();
+    for (const node of await isolatedFrameworkPackages(installationRoot, importers, allowedModules, lock)) {
+      const name = node.metadata.name;
+      const evidence = verified.get(name);
+      if (!evidence) throw Error('Installed framework package is absent from the committed SDK lock: ' + name);
+      await verifyFrameworkPackageFiles(evidence, node.root);
+      covered.add(name);
+    }
+    if (requireAll && covered.size !== verified.size) throw Error('Not every locked registry SDK package was installed');
   };
 }
 

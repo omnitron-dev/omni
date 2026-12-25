@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `omnitron sdk vendored --previous CHECKOUT` reviews a switch between two committed SDK distributions. With `--start-stopped`, the CLI restores the previous dependencies and stopped state after a confirmed application readiness failure. It preserves infrastructure and leaves uncertain start or stop results for reconciliation.
+- Titan Redis exports `scanRedisKeys`, `escapeRedisGlob` and `assertRedisPipelineResults` for cursor scans, literal key patterns and per-command error handling.
+- Operators can review and verify a separate forward boot after replacing an idle system service pair.
+
+### Changed
+
+- Netron shares overlapping anonymous discovery requests on the same live peer. Titan Database shares in-flight pool checks. Omnitron narrows replication reads and skips duplicate Xec output snapshots.
+- Static documentation pages share syntax highlighting styles and provide more compact keyboard navigation.
+
+### Fixed
+
+- Netron React keeps mutation state separate for each call and avoids replaying writes after observer errors. Prism isolates retries and prevents duplicate pages during concurrent requests.
+- Titan Notifications bounds Redis scans and checks writes before removing dead-letter entries. Titan Database counts rows on tables without an `id` column.
+- System service upgrades verify the reviewed compiler and application processes during recovery. Readiness checks distinguish a fresh failed probe from a cached result.
+
 ## [0.4.33] - 2026-12-24
 
 ### Added

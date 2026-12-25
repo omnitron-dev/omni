@@ -1478,6 +1478,41 @@ its ESM import and rejects replacements or edits during that interval. Installed
 `unavailable`. External imports and process memory lie outside this measurement. Consumers
 that require reproducible release data should require `state: 'verified'` and the producer identity.
 
+## Preparing rollback before a registry SDK update
+
+Keep a clean copy of the current project at its exact revision, the two verified
+Xec release directories and a separate, committed checkout of the tested next
+tree. Keep the same project-owned installation, pnpm configuration and
+`OMNITRON_DEV_CACHE` through the whole operation. While applications are online,
+run the following from the registered project.
+
+```sh
+omnitron sdk registry --stack dev --previous "$PREVIOUS" \
+  --previous-registry-artifacts "$OLD_RELEASE" --registry-artifacts "$NEXT_RELEASE" \
+  --prepare "$CANDIDATE"
+```
+
+Keep the returned token privately. Preparation only retains the rollback files.
+The owner must still confirm an application-only stop with preserved infrastructure.
+After that stop, commit the tested inputs in the project. Its Git tree must match
+the candidate exactly. Check and apply from the same directory.
+
+```sh
+omnitron sdk registry --stack dev --start-stopped --previous "$PREVIOUS" \
+  --previous-registry-artifacts "$OLD_RELEASE" --registry-artifacts "$NEXT_RELEASE" \
+  --prepared "$TOKEN" --check
+omnitron sdk registry --stack dev --start-stopped --previous "$PREVIOUS" \
+  --previous-registry-artifacts "$OLD_RELEASE" --registry-artifacts "$NEXT_RELEASE" \
+  --prepared "$TOKEN" --review "$DIGEST"
+```
+
+Use the digest from the check. A different generation, checkout, launch receipt
+or archive invalidates the review. Apply verifies both saved and installed bytes
+before claiming the snapshot once. A confirmed install or readiness failure can
+restore the previous dependencies with applications stopped. Git changes and
+database migrations remain separate. For uncertain launch results, inspect
+`sdk status` and `sdk reconcile --stack dev --check` before any further action.
+
 ## Pipelines pinned to releases
 
 A pipeline step with `kind: 'release'` binds a registered project, stack, application, immutable producer artifact and package-relative JavaScript entry. It uses the verified resident owner's Node, rather than storing an installation directory or generated shell command in the definition. A new owner installation can therefore preserve the pipeline's identity and history.

@@ -743,7 +743,7 @@ async function installRegistry(virtualStoreDir?: string, nodeLinker = 'isolated'
   await exec('pnpm', ['install', '--ignore-scripts'], { cwd, timeout: 45_000 });
 }
 
-it('verifies registry archives and restores vendored bindings after a failed postinstall', async () => {
+it.each([false, true])('verifies registry archives and restores vendored bindings after a failed postinstall (prepared=%s)', async prepared => {
   // Warm the shared fixture store in a separate checkout. The registry is
   // closed before the consumer is touched, including both offline installs.
   const stage = path.join(root, 'candidate'), commit = 'c'.repeat(40);
@@ -768,22 +768,40 @@ it('verifies registry archives and restores vendored bindings after a failed pos
   const locator = path.join(consumer, 'node_modules/.pnpm/lock.yaml'), old = await fs.readFile(locator);
   const build = async () => (await exec(process.execPath, ['build.js'], { cwd: consumer })).stdout;
   expect(await build()).toContain('Built with SDK value 7');
-  for (const name of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml'])
-    await fs.copyFile(path.join(stage, name), path.join(consumer, name));
-
-  const lifecycle = path.join(consumer, 'verify-package.js'), observed = path.join(root, 'observed-value');
-  const save = async (script: string) => {
-    await fs.writeFile(lifecycle, script);
-    await exec('git', ['add', '.'], { cwd: consumer });
+  const observed = path.join(root, 'observed-value');
+  const save = async (script: string, cwd = consumer) => {
+    for (const name of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml'])
+      await fs.copyFile(path.join(stage, name), path.join(cwd, name));
+    await fs.writeFile(path.join(cwd, 'verify-package.js'), script);
+    await exec('git', ['add', '.'], { cwd });
     await exec('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
-      'commit', '-qm', 'Review registry inputs'], { cwd: consumer });
+      'commit', '-qm', 'Review registry inputs'], { cwd });
   };
-  await save(`import('@omnitron-dev/lumen').then(({ value }) => {
+  const failing = `import('@omnitron-dev/lumen').then(({ value }) => {
     require('node:fs').writeFileSync('../observed-value', String(value));
     process.exitCode = 1;
-  });\n`);
-  const target = await distribution();
+  });\n`;
   const args = ['registry', '--project-dir', consumer, '--previous', previous, '--registry-artifacts', directory];
+  let snapshot: string | undefined;
+  if (prepared) {
+    const candidate = path.join(root, 'qualified');
+    await exec('git', ['clone', '-q', '--no-hardlinks', consumer, candidate]);
+    await save(failing, candidate);
+    const prepare = [...args, '--prepare', candidate];
+    await expect(sdkCommand([...prepare, '--check'])).rejects.toThrow(/prepare/);
+    await expect(sdkCommand([...prepare, '--prepared', 'bad'])).rejects.toThrow(/prepare/);
+    const { token } = JSON.parse((await runCli('sdk', ...prepare)).stdout);
+    snapshot = path.join(process.env['OMNITRON_DEV_CACHE']!, 'sdk-transitions', token.split('.')[0]);
+    expect(await exists(path.join(snapshot, 'claimed'))).toBe(false);
+    expect(await build()).toContain('Built with SDK value 7');
+    expect(await fs.readFile(locator)).toEqual(old);
+    await save(failing + '// unreviewed script change\n');
+    await expect(sdkCommand([...args, '--prepared', token, '--check'])).rejects.toThrow(/preparation no longer matches/);
+    await expect(sdkCommand([...args, '--prepared', 'invalid', '--check'])).rejects.toThrow(/preparation token/);
+    args.push('--prepared', token);
+  }
+  await save(failing);
+  const target = await distribution();
   const review = async () => JSON.parse((await runCli('sdk', ...args, '--check')).stdout).digest;
   const apply = (digest: string) => sdkCommand([...args, '--review', digest]);
   const digest = await review();
@@ -800,6 +818,18 @@ it('verifies registry archives and restores vendored bindings after a failed pos
   expect(await fs.readFile(locator)).toEqual(old);
   await fs.rename(retained, archive);
 
+  if (snapshot) {
+    const tampered = path.join(snapshot, '0', 'unexpected');
+    await fs.writeFile(tampered, 'foreign');
+    await expect(apply(digest)).rejects.toThrow(/before-image changed/);
+    await fs.unlink(tampered);
+    const drift = path.join(consumer, 'node_modules', 'unexpected');
+    await fs.writeFile(drift, 'foreign');
+    await expect(apply(digest)).rejects.toThrow(/files changed/);
+    await fs.unlink(drift);
+    expect(await exists(path.join(snapshot, 'claimed'))).toBe(false);
+    expect(await exists(observed)).toBe(false);
+  }
   await expect(apply(await review())).rejects.toThrow(/Previous SDK bytes and dependency bindings were restored/);
   expect(await fs.readFile(observed, 'utf8')).toBe('18');
   expect((await sdkTransitionStatus(consumer))?.phase).toBe('restored');
@@ -807,6 +837,10 @@ it('verifies registry archives and restores vendored bindings after a failed pos
   expect(await distribution()).toEqual(target);
   expect(await build()).toContain('Built with SDK value 7');
 
+  if (snapshot) {
+    await expect(sdkCommand([...args, '--check'])).rejects.toThrow(/already been used/);
+    args.splice(-2);
+  }
   await save("import('@omnitron-dev/lumen').then(({ value }) => { if (value !== 18) process.exitCode = 1; });\n");
   const accepted = await review();
   expect(accepted).not.toBe(digest);

@@ -11,7 +11,7 @@ import { parseAllDocuments } from 'yaml';
 import { getWantedPackageManager } from '@pnpm/config.reader';
 import { frameworkPackage } from './pnpmfile-sdk.js';
 import { sdkTransitionStatus, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
-  prepareSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
+  prepareSdkTransition, readPreparedSdkTransition, checkPreparedSdkTransition, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
   saveSdkBuildCheckpoint, fenceSdkLaunch, acknowledgeSdkLaunch, fenceSdkStop, releaseSdkLaunch,
   reviewedSdkStop, trackSdkFailures, verifySdkInstallation } from './sdk-transition.js';
 import { sdkStatePath as statePath, prepareSdkState as prepareState, exclusively,
@@ -22,7 +22,7 @@ export { releaseTerminalMigrationSdk } from './sdk-operation.js';
 const help = `omnitron sdk init [--project-dir PATH]
 omnitron sdk prepare [SDK_CHECKOUT] [--project-dir PATH] [--check]
 omnitron sdk dev [SDK_CHECKOUT] [--project-dir PATH] [--prepared TOKEN | --reuse-only DIGEST] [--stack NAME [--start-stopped --review DIGEST]] [--no-watch]
-omnitron sdk registry [--project-dir PATH] [--stack NAME] [--previous CHECKOUT --registry-artifacts DIR [--previous-registry-artifacts DIR] [--start-stopped] (--check | --review DIGEST)]
+omnitron sdk registry [--project-dir PATH] [--stack NAME] [--previous CHECKOUT --registry-artifacts DIR [--previous-registry-artifacts DIR] (--prepare CANDIDATE | [--prepared TOKEN] [--start-stopped] (--check | --review DIGEST))]
 omnitron sdk vendored [--project-dir PATH] [--stack NAME] [--previous CHECKOUT [--start-stopped] (--check | --review DIGEST)]
 omnitron sdk recover [--project-dir PATH] [--stack NAME]
 omnitron sdk adopt --stack NAME [--project-dir PATH] (--check | --review DIGEST)
@@ -1111,26 +1111,112 @@ async function verifyDistributionCheckout(directory, revision) {
     throw Error('Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions');
 }
 
+// A release snapshot binds the next source tree (the verification checkout
+// may have another commit id), not a prospective stop or an unissued start.
+// At application time the exact commits, new stop and this token are all
+// covered by the normal distribution review.
+async function registryPreparation(root, candidate, plan, after) {
+  const { stack, start } = plan;
+  const transition = await sdkTransitionStatus(root);
+  const record = stack ? await startAttempt(root, stack) : undefined;
+  const serving = transition?.launch ? { id: transition.id, launch: transition.launch } : undefined;
+  let stopped, owner;
+  if (serving) {
+    if (record?.attempt?.state !== 'confirmed' || !isDistributionAttempt(record.attempt))
+      throw Error('A confirmed previous SDK launch is required for registry preparation');
+    const launch = acknowledgedLaunch(root, stack, record.scope, record.attempt);
+    assertDistributionReceipt(root, transition, record.attempt, launch);
+    const expected = record.attempt.distribution;
+    if (expected.lock !== plan.before.lock || expected.framework !== plan.before.framework ||
+        expected.imports !== plan.before.imports || !isDeepStrictEqual(expected.release, plan.before.release))
+      throw Error('The retained SDK does not match the last confirmed distribution');
+    if (start) {
+      if (start.stop === launch.stop) throw Error('A new confirmed owner stop is required for registry selection');
+      stopped = { id: transition.id, stack, stop: start.stop, scope: launch.scope,
+        generations: record.attempt.generations, attemptsSha256: record.sha256 };
+    }
+  }
+  if (stack) {
+    const { client, state, project } = await localStack(root, stack, distributionLaunchCapabilities);
+    try {
+      if (state.name !== stack || state.config?.managedOrigin || !state.runtimeScope?.project ||
+          !state.runtimeScope.stack || !state.apps.length || (start
+            ? !state.stopOperation?.keepInfrastructure || stoppedLaunch(state, stack).stop !== start.stop
+            : state.status !== 'running' || state.notUp?.length || state.apps.some(app => app.status !== 'online')))
+        throw Error('Expected the current local working-tree consumers and preserved infrastructure');
+      // Controller upgrades and watch restarts may replace a generation after
+      // the last SDK launch. Bind the *current* set to the new stop separately.
+      const applications = state.apps.map(app => [app.handleKey, [app.name, app.generation]])
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      const members = new Map(applications);
+      if (members.size !== applications.length ||
+          applications.some(([key, [name, generation]]) => !key || !name || typeof generation !== 'string' || !generation) ||
+          start && (!isDeepStrictEqual(start.applications, applications) || start.target.project !== project ||
+            !isDeepStrictEqual(start.scope, state.runtimeScope) || start.attemptsSha256 !== record.sha256) ||
+          serving && (serving.launch.target.project !== project || !isDeepStrictEqual(serving.launch.scope, state.runtimeScope) ||
+            serving.launch.applications.length !== members.size ||
+            serving.launch.applications.some(([key, [name]]) => members.get(key)?.[0] !== name)))
+        throw Error('The registered SDK consumer scope, membership or generations changed');
+      owner = { project, scope: state.runtimeScope, applications, attempts: record.sha256 };
+    } finally { await client.disconnect(); }
+  }
+  const { stdout } = await exec('git', ['--no-replace-objects', 'rev-parse', '--verify', plan.after.revision + '^{tree}'], { cwd: candidate });
+  const { framework, imports, pnpm, lock, release } = plan.after;
+  const installation = await moduleConfiguration(candidate);
+  const relative = path.relative(candidate, installation.virtualStoreDir);
+  if (!inside(candidate, installation.virtualStoreDir)) throw Error('Expected a project-owned registry virtual store');
+  const intent = sha256(JSON.stringify({ operation: 'registry-snapshot', root, stack, owner, before: plan.before,
+    installed: plan.installed, abi: plan.abi, framework, imports, pnpm, lock, release, tree: stdout.trim(), next: await consumerInputs(candidate, after.consumers),
+    installation: { ...installation, virtualStoreDir: relative } }));
+  return { intent, stopped, serving };
+}
+
+async function registryInventory(root, change, signal) {
+  const { source, preparation } = change;
+  const inventory = await selectionInventory(root, source, undefined, signal, change);
+  // Retained inputs and both immutable archive sets stay fixed. The live
+  // manifests are replaced with the reviewed tree before the one-shot claim.
+  const guards = inventory.guards.filter(file => !inside(root, file));
+  return { root, source, paths: inventory.paths, guards, ...preparation,
+    binding: { review: change.digest, guards: inventory.guards } };
+}
+
+async function prepareRegistry(root, values, signal) {
+  const source = await sdkSource(root, values.previous);
+  return exclusively(await prepareState(source), async () => {
+    await assertSourceAvailable(source);
+    const change = await distributionChange(root, values, 'registry');
+    if (source !== change.source) throw Error('The retained SDK checkout changed');
+    const evidence = await registryInventory(root, change, signal);
+    const selection = await prepareSdkTransition({ ...evidence, detached: true, signal, validate: change.admit });
+    return { root, source, token: preparationToken(selection), paths: selection.proof.entries.length,
+      bytes: selection.proof.entries.reduce((sum, entry) => sum + entry.before.bytes, 0) };
+  }, signal);
+}
+
 /** Verify the old bindings in the *consumer*, using the old checkout only
  * for manifests, lock and committed archive bytes. An intact reference
  * checkout alone proves nothing about what the consumer is running. */
 async function distributionChange(root, values, channel) {
   const { previous, stack, 'start-stopped': start } = values;
   const source = await sdkSource(root, previous);
+  const candidate = values.prepare ? await sdkSource(root, values.prepare) : root;
+  if (inside(source, candidate) || inside(candidate, source)) throw Error('Keep the next and retained SDK checkouts separate');
   const guards = [];
   async function side(directory, mode, artifacts) {
     const consumers = await inventory(directory);
     const baseline = await distributionBaseline(directory, await distributionLock(directory), consumers, mode, undefined, artifacts);
     if (!baseline.proof?.archives.length || !baseline.imports.size)
       throw Error('A verified, nonempty SDK distribution is required');
-    if (artifacts && [root, source].some(base => inside(base, artifacts) || inside(artifacts, base)))
+    if (artifacts && [root, source, candidate].some(base => inside(base, artifacts) || inside(artifacts, base)))
       throw Error('Keep release artifacts outside both SDK checkouts');
     const paths = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', '.pnpmfile.mjs',
       ...[...consumers.values()].map(pkg => path.join(pkg.directory, 'package.json')),
       ...(artifacts ? [] : baseline.proof.archives), ...baseline.patches.map(patch => patch.source)]
       .map(file => path.resolve(directory, file));
     if (paths.some(file => !inside(directory, file))) throw Error('Vendored inputs must be inside their own checkout');
-    guards.push(...paths, ...(artifacts ? baseline.proof.archives : []));
+    if (directory !== candidate || candidate === root) guards.push(...paths);
+    if (artifacts) guards.push(...baseline.proof.archives);
     const revision = baseline.proof.projectCommit;
     const verify = async () => {
       // A package lifecycle can load code outside its manifest directory.
@@ -1146,15 +1232,16 @@ async function distributionChange(root, values, channel) {
   }
   const oldRelease = values['previous-registry-artifacts'];
   const before = await side(source, oldRelease ? 'registry' : 'vendored', oldRelease);
-  const after = await side(root, channel, values['registry-artifacts']);
+  const after = await side(candidate, channel, values['registry-artifacts']);
   if (before.identity.lock === after.identity.lock) throw Error('Expected distinct vendored distribution locks');
   const oldConsumers = new Map();
   if (before.consumers.size !== after.consumers.size) throw Error('The vendored workspace set changed');
   for (const [name, pkg] of before.consumers) {
     const current = after.consumers.get(name);
-    if (!current || path.relative(root, current.directory) !== path.relative(source, pkg.directory))
+    const relative = path.relative(source, pkg.directory);
+    if (!current || path.relative(candidate, current.directory) !== relative)
       throw Error('The vendored workspace moved or changed identity: ' + name);
-    oldConsumers.set(name, { ...pkg, directory: current.directory });
+    oldConsumers.set(name, { ...pkg, directory: path.resolve(root, relative) });
   }
   const installation = async () => {
     const { store, modules } = await registryInstallation(root);
@@ -1165,6 +1252,7 @@ async function distributionChange(root, values, channel) {
   const plan = { protocol: 1, operation: channel, stack: stack ?? null, before: before.identity,
     after: after.identity, installed: await installation(), abi: process.versions.modules };
   if (start) plan.start = await distributionLaunchPlan(root, stack);
+  if (values.prepared) plan.snapshot = sha256(values.prepared);
   const digest = sha256(JSON.stringify(plan));
   const verifyInputs = async () => {
     for (const side of [before, after]) {
@@ -1175,16 +1263,35 @@ async function distributionChange(root, values, channel) {
   };
   const verifyBefore = async () => {
     await verifyInputs();
+    if (values.prepare) {
+      await verifyDistributionCheckout(root, before.identity.revision);
+      if (lockIdentity(await distributionLock(root)) !== before.identity.lock ||
+          !isDeepStrictEqual(await consumerInputs(root, await inventory(root)), await consumerInputs(source, before.consumers)))
+        throw Error('The serving project differs from the retained SDK inputs');
+    }
     if (!isDeepStrictEqual(plan.installed, await installation())) throw Error('The previous installed lock or store changed');
     await verifyLinks(root, null, oldConsumers, before.baseline);
   };
+  const snapshot = () => registryPreparation(root, candidate, plan, after);
+  await verifyBefore();
+  const preparation = values.prepare || values.prepared ? await snapshot() : undefined;
+  if (values.prepare && preparation.serving)
+    await verifySdkInstallation(root, preparation.serving.id);
   const admit = async () => {
     await verifyBefore();
+    if (preparation && !isDeepStrictEqual(await snapshot(), preparation))
+      throw Error('SDK preparation inputs or consumer generations changed during admission');
+    if (!values.prepared) await confirm();
+  };
+  const confirm = async () => {
+    if (values.prepared) {
+      await requireSourceStopped(root, source, stack);
+      await verifyInputs();
+    }
     if (start && !isDeepStrictEqual(await distributionLaunchPlan(root, stack), plan.start))
       throw Error('Vendored stop, start review or launch evidence changed during snapshot');
   };
-  await verifyBefore();
-  return { source, plan, digest, guards, verifyBefore, verifyInputs, admit, after };
+  return { source, plan, digest, guards, verifyBefore, verifyInputs, admit, confirm, after, preparation };
 }
 
 async function changeSelection(root, source, stack, profile, signal, operation, prepared, archiveChange) {
@@ -1195,7 +1302,7 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
     await requireSourceStopped(root, source, stack);
     const retentionStarted = performance.now();
     let phaseStarted = retentionStarted, previousPhase = 'discovery';
-    const evidence = archiveChange
+    const evidence = archiveChange?.preparation ? await registryInventory(root, archiveChange, signal) : archiveChange
       ? { root, source, ...await selectionInventory(root, source, undefined, signal, archiveChange), intent: archiveChange.digest }
       : await preparationInputs(root, source, profile, signal, stack);
     const selection = prepared === undefined ? await prepareSdkTransition({ ...evidence, detached: true, signal,
@@ -1211,7 +1318,7 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
     }) : await readPreparedSdkTransition(evidence, prepared, signal);
     if (profile) console.log('SDK recovery preparation: ' + preparationToken(selection));
     let ownedDistribution = await distributionLock(root);
-    await beginSdkTransition(selection, { signal, stopped: evidence.stopped,
+    await beginSdkTransition(selection, { signal, stopped: evidence.stopped, confirm: archiveChange?.confirm,
       admit: async () => {
         if (profile) {
           // A new glob input or effective pnpm setting can appear during the
@@ -1221,7 +1328,7 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
             throw Error('SDK preparation inputs changed before selection');
         }
         await requireSourceStopped(root, source, stack);
-        if (evidence.stopped && !isDeepStrictEqual(await acceptedDistributionStop(root, stack, signal), evidence.stopped))
+        if (!archiveChange && evidence.stopped && !isDeepStrictEqual(await acceptedDistributionStop(root, stack, signal), evidence.stopped))
           throw Error('The accepted SDK stop changed during preparation');
         await archiveChange?.admit();
       },
@@ -2412,6 +2519,7 @@ export async function sdkCommand(argv) {
       previous: { type: 'string' },
       'registry-artifacts': { type: 'string' },
       'previous-registry-artifacts': { type: 'string' },
+      prepare: { type: 'string' },
       prepared: { type: 'string' },
       'reuse-only': { type: 'string' },
       'no-watch': { type: 'boolean' },
@@ -2426,17 +2534,23 @@ export async function sdkCommand(argv) {
     return;
   }
   if (!['init', 'dev', 'prepare', 'status', 'registry', 'vendored', 'recover', 'reconcile', 'adopt'].includes(action) ||
-      positionals.length > (['dev', 'prepare'].includes(action) ? 2 : 1) || values.prepared !== undefined && action !== 'dev' ||
+      positionals.length > (['dev', 'prepare'].includes(action) ? 2 : 1) ||
       action === 'prepare' && (values.stack || values['no-watch']))
     throw Error(help);
   const reuseOnly = values['reuse-only'];
   const replacing = values.previous !== undefined;
   const registryTarget = replacing && action === 'registry';
+  const preparing = values.prepare !== undefined;
+  if (preparing && (!registryTarget || !values.prepare || values.check || values.review !== undefined ||
+      values.prepared !== undefined || values['start-stopped']) ||
+      values.prepared !== undefined && (!values.prepared || action !== 'dev' &&
+        (!registryTarget || Boolean(values.stack) !== Boolean(values['start-stopped']))))
+    throw Error('Use sdk registry --previous CHECKOUT --prepare CANDIDATE or --prepared TOKEN with --check or --review. Use --start-stopped with --stack when claiming.');
   if (registryTarget !== (values['registry-artifacts'] !== undefined) ||
       ['registry-artifacts', 'previous-registry-artifacts'].some(key => values[key] !== undefined && (!replacing || !path.isAbsolute(values[key]))))
     throw Error('Use sdk registry --previous CHECKOUT --registry-artifacts ABSOLUTE_DIR and retain each registry release');
   if (replacing && (!['vendored', 'registry'].includes(action) || !values.previous || values['no-watch'] || values['start-stopped'] && !values.stack ||
-      Boolean(values.check) === (values.review !== undefined) ||
+      !preparing && Boolean(values.check) === (values.review !== undefined) ||
       values.review !== undefined && !/^[a-f0-9]{64}$/.test(values.review)))
     throw Error('Use sdk vendored --previous CHECKOUT (--check | --review DIGEST)');
   if (reuseOnly !== undefined && (action !== 'dev' || !values['no-watch'] || values.prepared !== undefined ||
@@ -2502,7 +2616,9 @@ export async function sdkCommand(argv) {
     if (transition && !sdkTransitionSettled(transition.phase) || await profileStatus(root) ||
         await optionalJson(path.join(dir, 'install.json')))
       throw Error('Resolve the existing SDK selection before reviewing a vendored replacement');
-    const { digest, plan } = await distributionChange(root, values, action);
+    const change = await distributionChange(root, values, action);
+    const { digest, plan } = change;
+    if (values.prepared) await checkPreparedSdkTransition(await registryInventory(root, change), values.prepared);
     console.log(JSON.stringify({ digest, plan }, null, 2));
     return;
   }
@@ -2532,6 +2648,14 @@ export async function sdkCommand(argv) {
     const selected = await optionalJson(path.join(dir, 'install.json'));
     const interrupted = JSON.stringify(selected) !== JSON.stringify(previous);
     let change;
+    if (preparing) {
+      if (previous || interrupted) throw Error('Cannot prepare a registry replacement over a development selection');
+      const controller = new AbortController(), stop = () => controller.abort();
+      process.once('SIGINT', stop); process.once('SIGTERM', stop);
+      try { console.log(JSON.stringify(await prepareRegistry(root, values, controller.signal), null, 2)); }
+      finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
+      return;
+    }
     const toDevelopment = action === 'dev' && reuseOnly === undefined && !previous && !interrupted;
     if (transition?.launch && ((!replacing && !toDevelopment) || values.stack !== transition.launch.target.stack || !await hasSdkOwnerSocket()))
       throw Error('A new confirmed owner stop is required before changing SDK dependencies');
@@ -2543,7 +2667,7 @@ export async function sdkCommand(argv) {
     }
     // A crash after committing the consumer receipt can precede releasing the
     // source fence. Clear that exact terminal fence before replacing history.
-    if (transition && reuseOnly === undefined && !(transition.launch && toDevelopment)) {
+    if (transition && reuseOnly === undefined && !(transition.launch && (toDevelopment || change?.preparation))) {
       const sourceState = statePath(transition.source);
       if (await fs.realpath(sourceState) !== sourceState) throw Error('SDK source operation directory changed');
       await exclusively(sourceState, async () => {
@@ -2561,7 +2685,7 @@ export async function sdkCommand(argv) {
           await command('pnpm', ['install', '--offline', '--frozen-lockfile', '--config.confirm-modules-purge=false'],
             root, false, controller.signal);
           await verifyLinks(root, null, await inventory(root), change.after.baseline);
-        }, undefined, change);
+        }, values.prepared, change);
       } finally {
         process.off('SIGINT', stop);
         process.off('SIGTERM', stop);

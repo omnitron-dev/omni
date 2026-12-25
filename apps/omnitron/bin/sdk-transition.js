@@ -163,8 +163,9 @@ async function load(root) {
 async function readProof(journal) {
   const { root } = journal;
   await owned(path.dirname(journal.snapshot), true); await owned(journal.snapshot, true);
-  await owned(path.join(journal.snapshot, 'proof.json'), false);
-  const bytes = await fs.readFile(path.join(journal.snapshot, 'proof.json'));
+  const file = path.join(journal.snapshot, journal.bound ? 'bound.json' : 'proof.json');
+  await owned(file, false);
+  const bytes = await fs.readFile(file);
   if (hash(bytes) !== journal.proof) throw Error('SDK transition proof changed');
   const proof = JSON.parse(bytes);
   if (proof.schema !== 1 || proof.root !== root || proof.id !== journal.id || proof.source !== journal.source ||
@@ -381,11 +382,18 @@ async function transitionCache(root, source) {
   return cache;
 }
 const outerPaths = paths => [...new Set(paths)].filter(file => !paths.some(parent => parent !== file && inside(parent, file)));
-async function predecessor(root, stopped) {
+async function predecessor(root, stopped, serving = undefined) {
   const prior = await load(root);
   // A detached development snapshot may retain the launch fence itself as
   // predecessor. It never releases it to an offline recovery command.
-  if (stopped) {
+  if (serving) {
+    // This authority only permits a detached copy. Claiming it still requires
+    // the later owner stop, including a fresh check under both workspace locks.
+    const launch = prior?.journal.launch;
+    if (prior?.journal.phase !== 'committed' || prior.journal.id !== serving.id ||
+        !launch?.generations || launch.stopIntent || !isDeepStrictEqual(launch, serving.launch))
+      throw Error('The serving SDK launch changed during preparation');
+  } else if (stopped) {
     const launch = prior?.journal.launch;
     if (prior?.journal.phase !== 'committed' || prior.journal.id !== stopped.id ||
         !launch?.generations || launch.stopIntent || !stopped.stop || stopped.stop === launch.stop ||
@@ -421,12 +429,12 @@ async function retainEntry(entry, destination, previous, signal) {
   if (!same(await measure(destination, signal), entry.before)) throw Error('SDK before-image copy verification failed: ' + entry.path);
 }
 /**
- * @param {{ root: string, source: string, paths: string[], guards: string[], detached?: boolean, intent?: string, signal?: AbortSignal, stopped?: object,
- * progress?: (event: { phase: 'inventory' | 'retain' | 'verify' | 'prepared', paths: number, bytes?: number }) => void }} options
+ * @param {{ root: string, source: string, paths: string[], guards: string[], detached?: boolean, intent?: string, signal?: AbortSignal, stopped?: object, serving?: object,
+ * validate?: () => Promise<void>, progress?: (event: { phase: 'inventory' | 'retain' | 'verify' | 'prepared', paths: number, bytes?: number }) => void }} options
  */
-export async function prepareSdkTransition({ root, source, paths, guards, progress, detached = false, intent, signal, stopped }) {
+export async function prepareSdkTransition({ root, source, paths, guards, progress, detached = false, intent, signal, stopped, serving, validate }) {
   signal?.throwIfAborted();
-  const previous = await predecessor(root, detached && intent && stopped);
+  const previous = await predecessor(root, detached && intent && stopped, detached && intent && serving);
   const cache = await transitionCache(root, source);
   await sdkDirectory(cache); await owned(cache, true, false);
   await owned(path.dirname(state(root)), true, false);
@@ -446,6 +454,11 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
     await physical(parent);
     return { path: file, parent: identity(await stat(parent)), before: await measure(file, signal) };
   });
+  if (serving) {
+    const recorded = new Map(previous.proof.entries.map((entry, i) => [entry.path, previous.journal.owned?.[i]]));
+    if (recorded.size !== entries.length || entries.some(entry => !same(recorded.get(entry.path), entry.before)))
+      throw Error('The serving SDK installation differs from the confirmed outputs');
+  }
   const measuredGuards = await settledMap([...new Set(guards)], FILE_CONCURRENCY, async file =>
     ({ path: file, before: await measure(file, signal) }));
   const proof = { schema: 1, id, root, source, roots, entries, guards: measuredGuards,
@@ -460,24 +473,30 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
     progress?.({ phase: 'retain', paths: entries.length, bytes });
     await settledMap(entries, TREE_CONCURRENCY, async (entry, index) => {
       signal?.throwIfAborted();
-      const prior = previous?.journal.cache === cache && previous.journal.source === source ? previous : null;
+      // The proof checkout changes for every release. Only reuse verified
+      // consumer paths, never a different checkout's dependency tree.
+      const prior = previous?.journal.cache === cache && inside(root, entry.path) ? previous : null;
       await retainEntry(entry, path.join(temporary, String(index)), prior, signal);
     });
     progress?.({ phase: 'verify', paths: entries.length, bytes });
     await verifyGuards(proof, signal);
     if (!same(await measurements(proof, signal), entries.map(entry => entry.before))) throw Error('SDK files changed while retaining the before-image');
+    await validate?.();
+    if (detached && receiptDigest(await predecessor(root, stopped, serving)) !== proof.preparation.previous)
+      throw Error('SDK predecessor changed while retaining the before-image');
+    signal?.throwIfAborted();
     await atomic(path.join(temporary, 'proof.json'), proof);
+    const digest = hash(await fs.readFile(path.join(temporary, 'proof.json')));
     await fs.rename(temporary, snapshot); await sync(directory);
     const journal = { schema: 1, id, root, source, cache, snapshot, phase: 'prepared',
-      proof: hash(await fs.readFile(path.join(snapshot, 'proof.json'))), restoration: {} };
+      proof: digest, restoration: {} };
     if (!detached) await atomic(state(root), journal);
     progress?.({ phase: 'prepared', paths: entries.length, bytes });
     return { journal, proof };
   } catch (error) { await fs.rm(temporary, { recursive: true, force: true }); throw error; }
 }
 
-/** Re-discover the selection before calling this. Always hash the actual saved bytes, including absent paths. */
-export async function readPreparedSdkTransition({ root, source, paths, guards, intent, stopped = undefined }, token, signal = undefined) {
+async function preparedEvidence({ root, source, paths, guards, intent, stopped }, token) {
   const match = /^([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.([a-f0-9]{64})$/.exec(token);
   if (!match) throw Error('Use the complete SDK preparation token from sdk prepare');
   const cache = await transitionCache(root, source);
@@ -491,29 +510,64 @@ export async function readPreparedSdkTransition({ root, source, paths, guards, i
       !same(proof.entries.map(item => item.path).sort(), outerPaths(paths).sort()) ||
       !same(proof.guards.map(item => item.path).sort(), [...new Set(guards)].sort()))
     throw Error('SDK preparation no longer matches the selected revision, package inputs, paths or previous transition');
+  await verifyGuards(proof);
+  return { journal, proof };
+}
+
+/** Preview checks the immutable receipt. Only the writer can consume it, after a full byte scan. */
+export async function checkPreparedSdkTransition(evidence, token) {
+  await preparedEvidence(evidence, token);
+}
+
+async function verifyRetained({ snapshot }, proof, signal) {
   await settledMap(proof.entries, TREE_CONCURRENCY, async (entry, index) => {
     if (!same(await measure(path.join(snapshot, String(index)), signal), entry.before))
       throw Error('Retained SDK before-image changed: ' + entry.path);
   });
-  return { journal, proof };
+}
+
+export async function readPreparedSdkTransition(evidence, token, signal = undefined) {
+  const { journal, proof } = await preparedEvidence(evidence, token);
+  if (!evidence.binding) {
+    await verifyRetained(journal, proof, signal);
+    return { journal, proof };
+  }
+  // Only now are the next Git inputs and owner stop known. Keep proof.json
+  // immutable and add the new guards, without copying retained trees again.
+  const { review, guards } = evidence.binding;
+  const extra = guards.filter(file => !proof.guards.some(item => item.path === file));
+  const measured = await settledMap(extra, FILE_CONCURRENCY, async file =>
+    ({ path: file, before: await measure(file, signal) }));
+  return { journal, bound: true, proof: { ...proof, guards: [...proof.guards, ...measured],
+    preparation: { ...proof.preparation, intent: review, snapshot: journal.proof } } };
 }
 
 /**
  * The caller holds both workspace locks through the first writer. An admitted
  * source fence and prepared journal survive a crash and are understood by recover.
  * @param {any} transition
- * @param {{ signal?: AbortSignal, stopped?: object, admit?: () => Promise<void>, fence?: () => Promise<void>, unfence?: () => Promise<void> }} options
+ * @param {{ signal?: AbortSignal, stopped?: object, admit?: () => Promise<void>, confirm?: () => Promise<void>, fence?: () => Promise<void>, unfence?: () => Promise<void> }} options
  */
-export async function beginSdkTransition(transition, { signal, stopped, admit, fence, unfence } = {}) {
+export async function beginSdkTransition(transition, { signal, stopped, admit, confirm, fence, unfence } = {}) {
   const { journal, proof } = transition;
   signal?.throwIfAborted();
   await verifyGuards(proof, signal);
-  if (!same(await measurements(proof, signal), proof.entries.map(entry => entry.before)))
-    throw Error('SDK files changed after retaining the before-image');
   const previous = proof.preparation ? await predecessor(proof.root, stopped) : null;
   if (proof.preparation && proof.preparation.previous !== receiptDigest(previous)) throw Error('SDK preparation predecessor changed');
   if (stopped && (!previous || !admit)) throw Error('SDK predecessor requires a live stop check');
-  await admit?.();
+  // Registry admission may spend significant time on archive and peer checks.
+  // Scan both trees after it, exactly once, before the final owner check.
+  if (transition.bound) {
+    await admit?.();
+    await verifyRetained(journal, proof, signal);
+  }
+  if (!same(await measurements(proof, signal), proof.entries.map(entry => entry.before)))
+    throw Error('SDK files changed after retaining the before-image');
+  if (!transition.bound) await admit?.();
+  else {
+    await confirm?.();
+    await verifyGuards(proof, signal);
+  }
   if (stopped && receiptDigest(await predecessor(proof.root, stopped)) !== receiptDigest(previous))
     throw Error('SDK predecessor changed during admission');
   await verifyLocations(proof);
@@ -525,6 +579,12 @@ export async function beginSdkTransition(transition, { signal, stopped, admit, f
     try { await fs.link(path.join(journal.snapshot, 'proof.json'), claim); }
     catch (error) { if (error.code === 'EEXIST') throw Error('SDK preparation has already been used'); throw error; }
     await sync(journal.snapshot);
+    if (transition.bound) {
+      const bytes = JSON.stringify(proof) + '\n';
+      await atomicBytes(path.join(journal.snapshot, 'bound.json'), bytes);
+      journal.bound = true;
+      journal.proof = hash(bytes);
+    }
     await atomic(state(proof.root), journal);
   }
   await fence?.();
@@ -538,6 +598,12 @@ export async function beginSdkTransition(transition, { signal, stopped, admit, f
     await unfence?.();
     if (previous !== null) await atomicBytes(state(proof.root), previous.raw);
     else { await fs.unlink(state(proof.root)); await sync(path.dirname(state(proof.root))); }
+    if (transition.bound) {
+      await readProof(journal);
+      await fs.unlink(path.join(journal.snapshot, 'bound.json'));
+      delete journal.bound;
+      journal.proof = proof.preparation.snapshot;
+    }
     await fs.unlink(claim); await sync(journal.snapshot);
     journal.phase = 'prepared';
   }

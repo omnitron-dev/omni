@@ -3,8 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { prepareSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition, recoverSdkTransition, sdkTransitionStatus,
-  saveSdkBuildCheckpoint, sdkAdoptionTransition, supersedeSdkTransition } from '../../bin/sdk-transition.js';
+import { prepareSdkTransition, checkPreparedSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition,
+  recoverSdkTransition, sdkTransitionStatus, acknowledgeSdkLaunch, fenceSdkLaunch, saveSdkBuildCheckpoint, sdkAdoptionTransition,
+  supersedeSdkTransition, verifySdkInstallation } from '../../bin/sdk-transition.js';
 import { sdkCommand, inspectSdk } from '../../bin/sdk.js';
 import { prepareSdkState, exclusively } from '../../bin/sdk-operation.js';
 
@@ -31,7 +32,8 @@ beforeEach(async () => {
   for (const directory of [state, output, modules, cache]) await fs.mkdir(directory, { recursive: true });
   await fs.writeFile(path.join(source, 'package.json'), '{"version":"0.4.9"}');
   await fs.writeFile(path.join(output, 'index.js'), 'old executable bytes');
-  await fs.writeFile(path.join(output, 'tool'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await fs.writeFile(path.join(output, 'tool'), '#!/bin/sh\nexit 0\n');
+  await fs.chmod(path.join(output, 'tool'), 0o755);
   await fs.mkdir(path.join(modules, '.bin'));
   await fs.writeFile(path.join(modules, 'native.node'), 'old native bytes');
   await fs.symlink('../../../../source/dist/tool', path.join(modules, '.bin/tool'));
@@ -91,6 +93,167 @@ it('uses a detached image once and restores its exact bytes through public recov
   expect(await present(path.join(root, 'pnpm-lock.yaml'))).toBe(false);
   expect(await present(path.join(snapshot, 'claimed'))).toBe(true);
   await expect(readPreparedSdkTransition(inputs(), token)).rejects.toThrow('already been used');
+});
+
+async function servingRegistry() {
+  const lock = path.join(root, 'pnpm-lock.yaml'), payload = path.join(modules, 'native.node');
+  const receipt = path.join(state, 'transition.json'), scope = { project: 'sample', stack: 'local' };
+  const name = 'sample/local/api', target = { ...scope, infrastructure: 'preserve', workingTree: true };
+  const start = { target, scope, stop: 'prior-stop', digest: '1'.repeat(64), applications: [[name, ['api', 'g0']]] };
+  const priorReview = '2'.repeat(64), generations = [[name, 'g1']];
+  await fs.writeFile(lock, 'current');
+  const prior = await prepareSdkTransition({ root, source, paths: [modules], guards: [lock], detached: true, intent: priorReview });
+  await beginSdkTransition(prior);
+  await fs.writeFile(payload, 'serving');
+  await finishSdkTransition(prior, true);
+  const id = prior.journal.id;
+  await fenceSdkLaunch(root, id, start, priorReview);
+  await acknowledgeSdkLaunch(root, id, priorReview, generations);
+  const serving = { id, launch: (await sdkTransitionStatus(root))!.launch };
+  const previous = await fs.readFile(receipt);
+  const retained = path.join(temporary, 'previous-checkout'), guard = path.join(retained, 'pnpm-lock.yaml');
+  await fs.mkdir(retained);
+  await fs.copyFile(lock, guard);
+  // SDK launch history remains g1. The registry preparation binds the later
+  // watch generation independently of that original acknowledgement.
+  const applications = [[name, ['api', 'g2']]];
+  const intent = createHash('sha256').update(JSON.stringify({ scope, applications })).digest('hex');
+  const snapshot = { root, source: retained, paths: [modules], guards: [guard], detached: true, intent, serving };
+  const stopped = { id, stack: scope.stack, scope, stop: 'new-stop', generations, attemptsSha256: '3'.repeat(64) };
+  const binding = { review: '4'.repeat(64), guards: [guard, lock] };
+  const evidence = { ...snapshot, stopped, binding };
+  const stage = async () => {
+    const { journal } = await prepareSdkTransition(snapshot);
+    const token = journal.id + '.' + journal.proof;
+    const file = (name: string) => path.join(journal.snapshot, name);
+    const proof = await fs.readFile(file('proof.json'));
+    expect(await fs.readFile(receipt)).toEqual(previous);
+    await fs.writeFile(lock, 'next');
+    return { token, file, proof, journal };
+  };
+  const admit = async () => { expect(await fs.readFile(receipt)).toEqual(previous); };
+  return { name, snapshot, evidence, stopped, binding, payload, lock, receipt, previous, stage, admit,
+    next: { ...start, applications, stop: stopped.stop } };
+}
+
+it('discards an unissued registry snapshot when final admission detects a changed consumer', async () => {
+  const { snapshot, previous, receipt, payload } = await servingRegistry();
+  const directory = path.join(cache, 'sdk-transitions');
+  const existing = await fs.readdir(directory);
+  await expect(prepareSdkTransition({ ...snapshot, validate: async () => {
+    await fs.writeFile(payload, 'updated');
+    await verifySdkInstallation(root, snapshot.serving.id);
+  } })).rejects.toThrow('installed SDK tree');
+  expect(await fs.readdir(directory)).toEqual(existing);
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  expect(await fs.readFile(payload, 'utf8')).toBe('updated');
+});
+
+it('binds the prepared registry image once to the new review after a watch restart', async () => {
+  const { name, evidence, stopped, binding, stage, admit, next } = await servingRegistry();
+  const { token, file, proof, journal } = await stage();
+  await checkPreparedSdkTransition(evidence, token);
+  const selection = await readPreparedSdkTransition(evidence, token);
+  await admit();
+  expect(await present(file('claimed'))).toBe(false);
+  expect(await present(file('bound.json'))).toBe(false);
+  await beginSdkTransition(selection, { stopped, admit });
+  expect(await fs.readFile(file('proof.json'))).toEqual(proof);
+  expect(await json(file('bound.json'))).toMatchObject({ preparation: { intent: binding.review, snapshot: journal.proof } });
+  await finishSdkTransition(selection, true);
+  await expect(fenceSdkLaunch(root, journal.id, next, evidence.intent)).rejects.toThrow(/Cannot fence/);
+  await fenceSdkLaunch(root, journal.id, next, binding.review);
+  await expect(acknowledgeSdkLaunch(root, journal.id, binding.review, [[name, 'g2']]))
+    .rejects.toThrow(/Cannot acknowledge/);
+  await acknowledgeSdkLaunch(root, journal.id, binding.review, [[name, 'g3']]);
+  expect(await sdkTransitionStatus(root, true)).toMatchObject({ review: binding.review, launch: { stop: stopped.stop } });
+  await expect(readPreparedSdkTransition(evidence, token)).rejects.toThrow(/already been used/);
+});
+
+it('refuses changed serving bytes and stale registry stops without claiming the snapshot', async () => {
+  const { name, snapshot, evidence, stopped, stage, payload, lock, receipt, previous, admit } = await servingRegistry();
+  await fs.writeFile(payload, 'foreign');
+  await expect(prepareSdkTransition(snapshot)).rejects.toThrow(/differs from the confirmed outputs/);
+  await fs.writeFile(payload, 'serving');
+  const { token, file } = await stage();
+  for (const change of [{ stop: 'prior-stop' }, { scope: { ...stopped.scope, project: 'other' } },
+    { generations: [[name, 'g2']] }])
+    await expect(checkPreparedSdkTransition({ ...evidence, stopped: { ...stopped, ...change } }, token))
+      .rejects.toThrow(/confirmed SDK stop/);
+  await expect(checkPreparedSdkTransition({ ...evidence, intent: '5'.repeat(64) }, token)).rejects.toThrow(/no longer matches/);
+  const selection = await readPreparedSdkTransition(evidence, token);
+  await expect(beginSdkTransition(selection, { stopped })).rejects.toThrow(/live stop check/);
+  await fs.appendFile(lock, 'foreign edit');
+  await expect(beginSdkTransition(selection, { stopped, admit })).rejects.toThrow(/inputs changed/);
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  expect(await present(file('claimed'))).toBe(false);
+  expect(await present(file('bound.json'))).toBe(false);
+  await fs.writeFile(lock, 'next');
+  await beginSdkTransition(selection, { stopped, admit });
+  await finishSdkTransition(selection, true);
+});
+
+it('preserves a changed registry predecessor during the last owner stop check', async () => {
+  const { evidence, stopped, receipt, previous, stage } = await servingRegistry();
+  const { token, file } = await stage();
+  const selection = await readPreparedSdkTransition(evidence, token);
+  const changed = Buffer.concat([previous, Buffer.from('\n')]);
+  await expect(beginSdkTransition(selection, { stopped, admit: () => fs.writeFile(receipt, changed) }))
+    .rejects.toThrow(/predecessor changed during admission/);
+  expect(await fs.readFile(receipt)).toEqual(changed);
+  expect(await present(file('claimed'))).toBe(false);
+  expect(await present(file('bound.json'))).toBe(false);
+});
+
+it('keeps the registry image reusable after cancelling a bound selection before the writer', async () => {
+  const { evidence, stopped, receipt, previous, stage, admit } = await servingRegistry();
+  const { token, file, proof, journal } = await stage();
+  const selection = await readPreparedSdkTransition(evidence, token);
+  const controller = new AbortController();
+  await expect(beginSdkTransition(selection, { stopped, admit, signal: controller.signal, fence: async () => {
+    expect(await present(file('bound.json'))).toBe(true);
+    controller.abort();
+  } })).rejects.toThrow(/abort/i);
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  expect(await fs.readFile(file('proof.json'))).toEqual(proof);
+  expect(await present(file('claimed'))).toBe(false);
+  expect(await present(file('bound.json'))).toBe(false);
+  expect(selection.journal).toEqual(journal);
+  const binding = { ...evidence.binding, review: '6'.repeat(64) };
+  const retry = await readPreparedSdkTransition({ ...evidence, binding }, token);
+  await beginSdkTransition(retry, { stopped, admit });
+  await finishSdkTransition(retry, true);
+  expect(await json(file('bound.json'))).toMatchObject({ preparation: { intent: binding.review } });
+});
+
+it.each(['saved', 'installed'])('rejects %s registry drift during admission before claiming', async kind => {
+  const { evidence, stopped, stage, payload, receipt, previous } = await servingRegistry();
+  const { token, file } = await stage();
+  const selection = await readPreparedSdkTransition(evidence, token);
+  const changed = kind === 'saved' ? file('0/native.node') : payload;
+  await expect(beginSdkTransition(selection, { stopped, admit: () => fs.writeFile(changed, 'changed') }))
+    .rejects.toThrow(/before-image changed|files changed/);
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  expect(await present(file('claimed'))).toBe(false);
+  expect(await present(file('bound.json'))).toBe(false);
+});
+
+it('protects the bound registry proof and restores only the previous installed bytes', async () => {
+  const { evidence, stopped, stage, admit, payload, lock } = await servingRegistry();
+  const { token, file, proof } = await stage();
+  const selection = await readPreparedSdkTransition(evidence, token);
+  await beginSdkTransition(selection, { stopped, admit });
+  await fs.writeFile(payload, 'failed install');
+  await finishSdkTransition(selection, false);
+  const bound = await fs.readFile(file('bound.json'));
+  await fs.writeFile(file('bound.json'), proof);
+  await expect(recoverSdkTransition(root)).rejects.toThrow(/proof changed/);
+  expect(await fs.readFile(payload, 'utf8')).toBe('failed install');
+  await fs.writeFile(file('bound.json'), bound);
+  await recoverSdkTransition(root);
+  expect(await fs.readFile(payload, 'utf8')).toBe('serving');
+  expect(await fs.readFile(lock, 'utf8')).toBe('next');
+  expect((await sdkTransitionStatus(root, true))?.phase).toBe('restored');
 });
 
 it.each(['.gitignore', 'operation.sqlite', 'operation.sqlite-journal'])('preserves a foreign target of linked coordination metadata: %s', async file => {

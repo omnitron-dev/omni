@@ -86,13 +86,18 @@ for (const [channel, description] of Object.entries({
     .option('--start-stopped', 'Review one preserve launch and restore stopped bindings on confirmed health failure')
     .option('--check', 'Review the old installation and next committed SDK without switching')
     .option('--review <digest>', 'Apply the exact reviewed replacement to a stopped consumer');
-  if (channel === 'registry') distribution.option('--registry-artifacts <dir>', 'Physical Xec release directory for a reviewed replacement');
-  distribution.action(async ({ projectDir, stack, previous, registryArtifacts, previousRegistryArtifacts, check, review, startStopped }) =>
+  if (channel === 'registry') distribution
+    .option('--registry-artifacts <dir>', 'Physical Xec release directory for a reviewed replacement')
+    .option('--prepare <candidate>', 'Retain rollback bytes while serving, bound to a clean candidate tree')
+    .option('--prepared <token>', 'Review or consume this exact registry snapshot once');
+  distribution.action(async ({ projectDir, stack, previous, registryArtifacts, previousRegistryArtifacts, prepare, prepared, check, review, startStopped }) =>
     (await import('../../bin/sdk.js')).sdkCommand([
       channel, '--project-dir', projectDir, ...(stack ? ['--stack', stack] : []),
       ...(previous !== undefined ? ['--previous', previous] : []), ...(check ? ['--check'] : []),
       ...(registryArtifacts !== undefined ? ['--registry-artifacts', registryArtifacts] : []),
       ...(previousRegistryArtifacts !== undefined ? ['--previous-registry-artifacts', previousRegistryArtifacts] : []),
+      ...(prepare !== undefined ? ['--prepare', prepare] : []),
+      ...(prepared !== undefined ? ['--prepared', prepared] : []),
       ...(startStopped ? ['--start-stopped'] : []),
       ...(review !== undefined ? ['--review', review] : []),
     ]));

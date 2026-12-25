@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { prepareRegistryBundle, registryInputs } from '../../.xec/release/registry-bundle.js';
-import { projectRegistry } from '../../.xec/release-registry.js';
+import { controllerSession, projectRegistry } from '../../.xec/release-registry.js';
+import { registryClient } from '../../.xec/release/registry-reader.js';
 
 const version = '12.21.0';
 const manager = 'pnpm@' + version;
@@ -71,9 +73,11 @@ async function fixture(t) {
   const reader = 'synthetic-ephemeral-test-only';
   let authFile;
   const adapter = {
-    session: async (_, origin, role) => {
+    session: async (_, origin, role, run, options) => {
       assert.equal(role, 'reader');
       assert.equal(origin, projectRegistry);
+      assert.equal(run, undefined);
+      assert.equal(options.bundleReader, true);
       return reader;
     },
     download: async (p, file) => fs.writeFile(file, p.name + '@' + p.version),
@@ -95,6 +99,167 @@ async function fixture(t) {
   };
   return { adapter, values, reader, auth: () => authFile };
 }
+
+// Emulate the installed selector and client under a private, empty home.
+// No CLI, socket, external registry or platform build is used.
+async function controllerFixture(t) {
+  const home = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'reader-test-')));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  for (const key of ['GITHUB_ACTIONS', 'OMNITRON_HOME', 'OMNITRON_SOCKET']) {
+    const original = process.env[key];
+    delete process.env[key];
+    t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+  }
+  process.env.OMNITRON_HOME = home;
+  const id = 'b'.repeat(64), directory = path.join(home, 'runtime');
+  const dist = path.join(directory, 'releases', id, 'packages/0/dist');
+  const daemon = path.join(dist, 'daemon');
+  await fs.mkdir(daemon, { recursive: true, mode: 0o700 });
+  await fs.writeFile(path.join(dist, 'package.json'), '{"type":"module"}');
+  const selector = path.join(daemon, 'runtime-installation.js'), entry = path.join(daemon, 'daemon-client.js');
+  await fs.writeFile(selector, 'export const selected = {}; export const selectedControlClient = (...args) => selected.read(...args);', { mode: 0o600 });
+  await fs.writeFile(entry, 'export const rpc = {}; export const createDaemonClient = (...args) => rpc.connect(...args);', { mode: 0o600 });
+  const { selected } = await import(pathToFileURL(selector).href);
+  const { rpc } = await import(pathToFileURL(entry).href);
+  const selection = { runtimeHash: id, cliEntry: path.join(dist, 'cli/omnitron.js') };
+  selected.read = t.mock.fn(async () => selection);
+  const password = 'synthetic-test-account', token = 'synthetic-test-session-fixture';
+  const get = t.mock.fn(async () => ({ value: password }));
+  const service = t.mock.fn(async () => ({ get }));
+  const disconnect = t.mock.fn(async () => {});
+  rpc.connect = t.mock.fn(() => ({ service, disconnect }));
+  const state = { directory, selection: { current: id }, activation: null };
+  const run = t.mock.fn(async () => JSON.stringify({ ok: true, data: state }));
+  const login = t.mock.method(await registryClient(), 'loginCouch', async () => ({ token }));
+  const whoami = t.mock.method(globalThis, 'fetch', async () => Response.json({ username: 'reader' }));
+  const session = (signal, role = 'reader', target = projectRegistry) =>
+    controllerSession('.', target, role, run, { bundleReader: true, signal });
+  return { home, run, state, selected, selection, entry, rpc, service, get, disconnect, login, whoami, session, password, token };
+}
+
+test('bundle uses only the selected control client, verifies the reader and keeps credentials out of receipts', async t => {
+  const c = await controllerFixture(t);
+  const { adapter, values, auth } = await fixture(t);
+  adapter.session = (root, target, role, _, options) => controllerSession(root, target, role, c.run, options);
+  const receipt = await prepareRegistryBundle(values, adapter);
+  assert.equal(c.run.mock.callCount(), 1);
+  const [, command, args, settings] = c.run.mock.calls[0].arguments;
+  assert.equal(command, 'omnitron');
+  assert.deepEqual(args, ['--json', 'backend', 'installation']);
+  assert.equal(settings.timeoutMs, 240_000);
+  assert.deepEqual(c.selected.read.mock.calls[0].arguments, [c.home, 'control']);
+  assert.deepEqual(c.rpc.connect.mock.calls[0].arguments, [path.join(c.home, 'daemon.sock'), 240_000, 30_000]);
+  assert.deepEqual(c.service.mock.calls[0].arguments, ['OmnitronSecrets']);
+  assert.deepEqual(c.get.mock.calls[0].arguments, [{ key: 'OMNITRON_REGISTRY_READER' }]);
+  assert.equal(c.get.mock.callCount(), 1);
+  assert.equal(c.disconnect.mock.callCount(), 1);
+  assert.deepEqual(c.login.mock.calls[0].arguments.slice(0, 2), ['reader', c.password]);
+  const [url, options] = c.whoami.mock.calls[0].arguments;
+  assert.equal(url, projectRegistry + '-/whoami');
+  assert.equal(options.redirect, 'error');
+  assert.equal(options.headers.authorization, 'Bearer ' + c.token);
+  const output = JSON.stringify(receipt) + await fs.readFile(path.join(receipt.directory, 'bundle.json'), 'utf8');
+  for (const text of [c.password, c.token]) assert.ok(!output.includes(text));
+  await assert.rejects(fs.stat(auth()), { code: 'ENOENT' });
+});
+
+test('bundle rejects other authorities, pending activation, changed selection and a linked client before connecting', async t => {
+  const c = await controllerFixture(t);
+  await assert.rejects(c.session(undefined, 'publisher'), /reader role/);
+  await assert.rejects(c.session(undefined, 'reader', 'https://other.invalid/'), /private registry/);
+  process.env.GITHUB_ACTIONS = 'true';
+  await assert.rejects(c.session(), /outside Actions/);
+  delete process.env.GITHUB_ACTIONS;
+  process.env.OMNITRON_SOCKET = path.join(c.home, 'other.sock');
+  await assert.rejects(c.session(), /could not supply/);
+  delete process.env.OMNITRON_SOCKET;
+  await assert.rejects(c.session(AbortSignal.abort()), /could not supply/);
+  assert.equal(c.run.mock.callCount(), 0);
+  c.state.activation = {};
+  await assert.rejects(c.session(), /could not supply/);
+  c.state.activation = null;
+  c.selection.runtimeHash = 'a'.repeat(64);
+  await assert.rejects(c.session(), /could not supply/);
+  c.selection.runtimeHash = c.state.selection.current;
+  await fs.rename(c.entry, c.entry + '.other');
+  await fs.symlink(c.entry + '.other', c.entry);
+  await assert.rejects(c.session(), /could not supply/);
+  assert.equal(c.rpc.connect.mock.callCount(), 0);
+  assert.equal(c.login.mock.callCount(), 0);
+});
+
+test('one 240s deadline bounds a stalled read and cancellation prevents a late service lookup from reading', async t => {
+  const c = await controllerFixture(t);
+  const deadline = new AbortController(), cancel = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  const started = Promise.withResolvers(), reply = Promise.withResolvers();
+  c.get.mock.mockImplementation(async () => { started.resolve(); return reply.promise; });
+  const first = c.session();
+  await started.promise;
+  assert.deepEqual(timeout.mock.calls[0].arguments, [240_000]);
+  deadline.abort();
+  await assert.rejects(first, { message: 'Controller could not supply the registry reader' });
+  assert.equal(c.disconnect.mock.callCount(), 1);
+  reply.resolve({ value: c.password });
+  timeout.mock.restore();
+  const connecting = Promise.withResolvers(), late = Promise.withResolvers();
+  c.service.mock.mockImplementation(async () => { connecting.resolve(); return late.promise; });
+  const second = c.session(cancel.signal);
+  await connecting.promise;
+  cancel.abort(Error(c.password));
+  await assert.rejects(second, { message: 'Controller could not supply the registry reader' });
+  late.resolve({ get: c.get });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.run.mock.callCount(), 2);
+  assert.equal(c.disconnect.mock.callCount(), 2);
+  assert.equal(c.get.mock.callCount(), 1);
+  assert.equal(c.login.mock.callCount(), 0);
+});
+
+test('reader failures are redacted without fallback, malformed accounts and mismatched identities fail closed', async t => {
+  const c = await controllerFixture(t);
+  c.get.mock.mockImplementationOnce(async () => { throw Error(c.password); });
+  await assert.rejects(c.session(), { message: 'Controller could not supply the registry reader' });
+  assert.equal(c.run.mock.callCount(), 1);
+  for (const value of [null, {}, '', 'bad\nline']) {
+    c.get.mock.mockImplementationOnce(async () => ({ value }));
+    await assert.rejects(c.session(), /Missing controller registry account/);
+  }
+  assert.equal(c.login.mock.callCount(), 0);
+  c.whoami.mock.mockImplementationOnce(async () => Response.json({ username: 'publisher' }));
+  await assert.rejects(c.session(), /does not match/);
+  assert.equal(c.disconnect.mock.callCount(), 6);
+});
+
+test('a stalled disconnect cannot extend the deadline or allow login after expiry', async t => {
+  const c = await controllerFixture(t);
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  const closing = Promise.withResolvers(), release = Promise.withResolvers();
+  c.disconnect.mock.mockImplementation(async () => { closing.resolve(); return release.promise; });
+  const request = c.session();
+  await closing.promise;
+  deadline.abort();
+  await assert.rejects(request, /could not supply/);
+  release.resolve();
+  assert.equal(c.get.mock.callCount(), 1);
+  assert.equal(c.disconnect.mock.callCount(), 1);
+  assert.equal(c.login.mock.callCount(), 0);
+});
+
+test('ordinary release sessions retain the original CLI and timeout for both roles', async t => {
+  const c = await controllerFixture(t);
+  for (const role of ['reader', 'publisher']) {
+    const run = t.mock.fn(async () => '');
+    await assert.rejects(controllerSession('.', projectRegistry, role, run), /Missing controller registry account/);
+    const [, command, args, settings] = run.mock.calls[0].arguments;
+    assert.equal(command, 'omnitron');
+    assert.deepEqual(args, ['secret', 'get', 'OMNITRON_REGISTRY_' + role.toUpperCase()]);
+    assert.equal(settings.timeoutMs, 120_000);
+  }
+  assert.equal(c.rpc.connect.mock.callCount(), 0);
+  assert.equal(c.login.mock.callCount(), 0);
+});
 
 test('nested workspace receipt covers the exact lock bytes and excludes the reader session', async t => {
   const { adapter, values, auth, reader } = await fixture(t);

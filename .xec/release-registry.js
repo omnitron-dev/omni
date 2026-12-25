@@ -1,8 +1,9 @@
 import semver from 'semver';
 import { controllerEnvironment } from './controller-cli.js';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { registry as projectRegistry, registryLogin, withRegistrySession } from './release/registry-reader.js';
 import { distributionTag, registryAddress, releaseCommand, ReleaseCommandError, releaseTag } from '@xec-sh/ops/release';
 
@@ -11,18 +12,85 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 
 export { projectRegistry };
 
+// Use the installed CLI for local selection only. The tools checkout may
+// have no dist, and neither the project nor a workspace shim chooses code.
+async function installedReaderClient(root, run, signal) {
+  const home = process.env.OMNITRON_HOME ?? join(homedir(), '.omnitron');
+  const socket = join(home, 'daemon.sock');
+  if (!isAbsolute(home) || (process.env.OMNITRON_SOCKET !== undefined && process.env.OMNITRON_SOCKET !== socket))
+    throw Error('Unexpected controller endpoint');
+  const { ok, data } = JSON.parse(await run(root, 'omnitron', ['--json', 'backend', 'installation'],
+    { timeoutMs: readerDeadlineMs, env: controllerEnvironment(), signal }));
+  signal.throwIfAborted();
+  const id = data?.selection?.current;
+  if (ok !== true || data?.directory !== join(home, 'runtime') || data.activation !== null ||
+      typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw Error('No stable controller selection');
+  const dist = join(data.directory, 'releases', id, 'packages/0/dist');
+  const directory = join(dist, 'daemon');
+  const selector = join(directory, 'runtime-installation.js');
+  const entry = join(directory, 'daemon-client.js');
+  if (await realpath(directory) !== directory) throw Error('Invalid controller client path');
+  for (const file of [directory, selector, entry]) {
+    const stat = await lstat(file);
+    if (!(file === directory ? stat.isDirectory() : stat.isFile()) || (stat.mode & 0o022) ||
+        (process.getuid && stat.uid !== process.getuid())) throw Error('Invalid controller client');
+  }
+  signal.throwIfAborted();
+  const { selectedControlClient } = await import(pathToFileURL(selector).href);
+  signal.throwIfAborted();
+  const selected = await selectedControlClient(home, 'control');
+  if (selected?.runtimeHash !== id || selected.cliEntry !== join(dist, 'cli/omnitron.js'))
+    throw Error('Controller selection changed');
+  signal.throwIfAborted();
+  const { createDaemonClient } = await import(pathToFileURL(entry).href);
+  return () => createDaemonClient(socket, readerDeadlineMs, 30_000);
+}
+
+// One budget includes selection, connection and the read. Never retry via
+// the CLI: its short reachability probe can switch to local file access.
+const readerDeadlineMs = 240_000;
+async function readBundleAccount(root, run, signal) {
+  const timeout = AbortSignal.timeout(readerDeadlineMs);
+  const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  stop.throwIfAborted();
+  const cancelled = Promise.withResolvers();
+  const abort = () => cancelled.reject(Error('Reader request cancelled'));
+  const bounded = promise => Promise.race([promise, cancelled.promise]);
+  stop.addEventListener('abort', abort, { once: true });
+  try {
+    const connect = await bounded(installedReaderClient(root, run, stop));
+    stop.throwIfAborted();
+    const client = connect();
+    try {
+      const service = await bounded(client.service('OmnitronSecrets'));
+      stop.throwIfAborted();
+      const result = await bounded(service.get({ key: 'OMNITRON_REGISTRY_READER' }));
+      return result?.value;
+    } finally {
+      await bounded(client.disconnect());
+    }
+  } finally {
+    stop.removeEventListener('abort', abort);
+  }
+}
+
 // Explicit opt-in on a controller. CI uses its separate reader and can never
 // obtain the operator's publishing identity. Do not retain CLI output on errors.
-export async function controllerSession(root, target, role, run = releaseCommand) {
+export async function controllerSession(root, target, role, run = releaseCommand, { bundleReader = false, signal } = {}) {
   if (target !== projectRegistry || !['reader', 'publisher'].includes(role) || process.env.GITHUB_ACTIONS === 'true')
     throw Error('Controller accounts require the managed private registry outside Actions');
+  if (bundleReader && role !== 'reader') throw Error('Registry bundles require the reader role');
   const name = 'OMNITRON_REGISTRY_' + role.toUpperCase();
-  const password = await run(root, 'omnitron', ['secret', 'get', name], { timeoutMs: 120000, env: controllerEnvironment() })
+  const password = await (bundleReader ? readBundleAccount(root, run, signal) :
+    run(root, 'omnitron', ['secret', 'get', name], { timeoutMs: 120000, env: controllerEnvironment() }))
     .catch(() => { throw Error('Controller could not supply the registry ' + role); });
-  if (!password || /[\r\n]/.test(password)) throw Error('Missing controller registry account');
+  signal?.throwIfAborted();
+  if (typeof password !== 'string' || !password.trim() || /[\r\n]/.test(password)) throw Error('Missing controller registry account');
   const token = await registryLogin(role, password);
+  signal?.throwIfAborted();
+  const timeout = AbortSignal.timeout(20000);
   const identity = await fetch(target + '-/whoami', {
-    headers: { authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(20000),
+    headers: { authorization: 'Bearer ' + token }, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!identity.ok || (await identity.json()).username !== role) throw Error('Private registry account does not match the requested role');
   return token;

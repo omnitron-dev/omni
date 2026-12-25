@@ -139,7 +139,7 @@ async function acquire(input, stage, data, signal, { session, run, download, bin
     await mkdir(cache);
     await mkdir(store);
     await mkdir(path.join(data, 'archives'));
-    const token = await session(platform, projectRegistry, 'reader');
+    const token = await session(platform, projectRegistry, 'reader', undefined, { bundleReader: true, signal });
     assert.ok(token, 'No managed registry reader');
     read = authenticatedRegistryCommand(token, run);
     for (const pin of [input.native, ...input.archives]) {

@@ -12,7 +12,7 @@ export function command(program) {
     .option('--reuse-sha256 <digest>', 'Independently retained SHA-256 of the prior bundle.json')
     .option('--bootstrap', 'Prepare the framework workspace itself for a native toolchain build')
     .option('--pnpm-directory <directory>', 'Trusted directory containing the exact controller pnpm binary')
-    .requiredOption('--managed-registry', 'Use the controller reader exclusively in the acquisition stage')
+    .requiredOption('--managed-registry', 'Acquire the controller reader once with a 240s RPC deadline (offline reuse skips this step)')
     .allowExcessArguments(false)
     .action(async options => console.log(JSON.stringify(await prepareRegistryBundle(options))));
 }

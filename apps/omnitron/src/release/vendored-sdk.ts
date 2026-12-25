@@ -109,8 +109,18 @@ export async function inspectVendoredSdk(root: string, distribution: string, pro
     async verifyWorkingArchives() {
       for (const pkg of layout.packages) await verifyWorkingArchive(root, pkg, sizes.get(pkg.name)!);
     },
-    async verifyInstallation(importers: SdkImporter[], allowedModules: string[], lock: SdkLock) {
-      for (const node of await isolatedFrameworkPackages(root, importers, allowedModules, lock)) {
+    // The before-image can live in a consumer whose committed inputs have
+    // already advanced. Its package bytes still have to match this checkout.
+    archives: layout.packages.map(pkg => path.join(root, pkg.file)),
+    async verifyInstallation(importers: SdkImporter[], allowedModules: string[], lock: SdkLock, installationRoot = root) {
+      if (installationRoot !== root) {
+        for (const base of [installationRoot, ...allowedModules, ...importers.map(item => item.directory)]) {
+          if ((base !== installationRoot && !base.startsWith(installationRoot + path.sep)) ||
+              await fs.realpath(base) !== base || !(await fs.lstat(base)).isDirectory())
+            throw Error('Expected physical workspace-owned SDK installation paths');
+        }
+      }
+      for (const node of await isolatedFrameworkPackages(installationRoot, importers, allowedModules, lock)) {
         const name = node.metadata.name;
         const evidence = verified.get(name);
         if (!evidence) throw Error('Installed framework package is absent from the committed SDK lock: ' + name);

@@ -78,11 +78,20 @@ for (const [channel, description] of Object.entries({
   registry: 'Restore the frozen npm registry SDK',
   vendored: 'Restore the frozen SDK archives committed with the project',
 })) {
-  sdk.command(channel).description(description)
+  const distribution = sdk.command(channel).description(description)
     .option('--project-dir <path>', 'Consumer workspace directory', process.cwd())
-    .option('--stack <name>', 'Require this local source stack to remain stopped')
-    .action(async ({ projectDir, stack }) => (await import('../../bin/sdk.js')).sdkCommand([
+    .option('--stack <name>', 'Require this local source stack to remain stopped');
+  if (channel === 'vendored') distribution
+    .option('--previous <checkout>', 'Retained checkout for verifying the previously installed SDK')
+    .option('--start-stopped', 'Review one preserve launch and restore stopped bindings on confirmed health failure')
+    .option('--check', 'Review the old installation and next committed SDK without switching')
+    .option('--review <digest>', 'Apply the exact reviewed replacement to a stopped consumer');
+  distribution.action(async ({ projectDir, stack, previous, check, review, startStopped }) =>
+    (await import('../../bin/sdk.js')).sdkCommand([
       channel, '--project-dir', projectDir, ...(stack ? ['--stack', stack] : []),
+      ...(previous !== undefined ? ['--previous', previous] : []), ...(check ? ['--check'] : []),
+      ...(startStopped ? ['--start-stopped'] : []),
+      ...(review !== undefined ? ['--review', review] : []),
     ]));
 }
 sdk.command('recover').description('Restore the retained SDK bytes and dependency bindings without rebuilding')

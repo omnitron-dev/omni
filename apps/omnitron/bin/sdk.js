@@ -12,7 +12,8 @@ import { getWantedPackageManager } from '@pnpm/config.reader';
 import { frameworkPackage } from './pnpmfile-sdk.js';
 import { sdkTransitionStatus, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
   prepareSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
-  saveSdkBuildCheckpoint } from './sdk-transition.js';
+  saveSdkBuildCheckpoint, fenceSdkLaunch, acknowledgeSdkLaunch, fenceSdkStop, releaseSdkLaunch,
+  reviewedSdkStop, trackSdkFailures, verifySdkInstallation } from './sdk-transition.js';
 import { sdkStatePath as statePath, prepareSdkState as prepareState, exclusively,
   assertSdkAvailable as assertSourceAvailable, clearSdkSelection as clearSourceSelection,
   sdkWorkspaceIdentity, sdkReuseWorkspaceIdentity, withMigrationSdkLocks } from './sdk-operation.js';
@@ -22,7 +23,7 @@ const help = `omnitron sdk init [--project-dir PATH]
 omnitron sdk prepare [SDK_CHECKOUT] [--project-dir PATH] [--check]
 omnitron sdk dev [SDK_CHECKOUT] [--project-dir PATH] [--prepared TOKEN | --reuse-only DIGEST] [--stack NAME [--start-stopped --review DIGEST]] [--no-watch]
 omnitron sdk registry [--project-dir PATH] [--stack NAME]
-omnitron sdk vendored [--project-dir PATH] [--stack NAME]
+omnitron sdk vendored [--project-dir PATH] [--stack NAME] [--previous CHECKOUT [--start-stopped] (--check | --review DIGEST)]
 omnitron sdk recover [--project-dir PATH] [--stack NAME]
 omnitron sdk adopt --stack NAME [--project-dir PATH] (--check | --review DIGEST)
 omnitron sdk reconcile --stack NAME [--project-dir PATH] [--check]
@@ -52,7 +53,16 @@ Affected source consumers must be stopped; uncertain interrupted writes are neve
 Protected selections require project-owned module directories and virtual stores.
 External stores remain inspectable, but cannot be changed without an ownership contract.
 registry restores the frozen npm distribution. vendored restores the SDK archives
-committed with the project and verifies their installed files. Releases always read Git.`;
+committed with the project and verifies their installed files. Releases always read Git.
+For an already vendored installation, --previous identifies a separate checkout
+of the previous committed distribution. Inspect the pair with --check, then
+use --review on the stopped consumer. A failed frozen install or verification
+restores its dependency bindings. Neither checkout's tracked inputs are replaced.
+Retain the previous checkout at its reviewed path while the receipt refers to it.
+Restoring bindings alone does not authorize starting a different source revision.
+--start-stopped binds a single preserve launch to the review. Confirmed health
+failure returns the reviewed consumer to stopped with its previous bindings.
+An ambiguous start or stop is never retried and never authorizes a file restore.`;
 
 const scope = '@omnitron-dev/';
 // Released hook templates eligible for the explicit, idempotent init upgrade.
@@ -158,7 +168,8 @@ function command(program, args, cwd, capture = false, signal) {
     let failure;
     child.on('error', error => { failure = error; });
     child.on('close', (code, sig) =>
-      failure ? reject(failure) : code === 0 ? resolve(result.trim()) : reject(new Error(`${program} ${args[0]} exited with ${sig ?? code}`))
+      failure ? reject(failure) : code === 0 ? resolve(result.trim()) :
+        reject(Object.assign(new Error(`${program} ${args[0]} exited with ${sig ?? code}`), { signal: sig }))
     );
   });
 }
@@ -433,10 +444,10 @@ async function distributionBaseline(root, distribution, consumers, required, cha
       if (!archive || (!vendored && /^(?:link:|file:|workspace:)/.test(version)) || archive.resolution?.type ||
           !/^sha512-[A-Za-z0-9+/]{85}[AQgw]==$/.test(archive.resolution?.integrity ?? ''))
         throw Error('Distribution lock must resolve a ' + mode + ' archive for ' + name);
-      result.set(directory + '\0' + name, { version: vendored ? archive.version : version, locator: version, importer: key, entry, resolution: archive.resolution });
+      result.set(key + '\0' + name, { version: vendored ? archive.version : version, locator: version, importer: key, entry, resolution: archive.resolution });
     }
   }
-  return { mode, imports: result, graph: { importers, packages, snapshots }, vendored, distribution, inputs, patches };
+  return { root, mode, imports: result, graph: { importers, packages, snapshots }, vendored, distribution, inputs, patches };
 }
 
 async function verifyDistributionInputs(root, baseline) {
@@ -523,7 +534,9 @@ async function verifyLinks(root, profile, importers, baseline, { runningPeer = f
       const actual = await installedWorkspacePackage(root, directory, name);
       if (!profile) {
         const identity = await readJson(path.join(actual, 'package.json'));
-        const expected = locked.imports.get(directory + '\0' + name);
+        const key = path.relative(root, directory).split(path.sep).join('/') || '.';
+        const expected = locked.imports.get(key + '\0' + name);
+        if (!expected) throw Error('Missing distribution binding for ' + key + ': ' + name);
         const importer = installed.lock.importers[expected.importer];
         const entry = ['dependencies', 'devDependencies', 'optionalDependencies'].map(section => importer?.[section]?.[name]).find(Boolean);
         if (!isDeepStrictEqual(entry, expected.entry) || !isDeepStrictEqual(
@@ -563,7 +576,7 @@ async function verifyLinks(root, profile, importers, baseline, { runningPeer = f
         throw Error(`${name} resolves ${dependency} from ${actual}, expected ${profile.links[dependency]}`);
     }
   }
-  if (locked?.vendored) await locked.vendored.verifyInstallation([...importers.values()], [...moduleRoots], locked.graph);
+  if (locked?.vendored) await locked.vendored.verifyInstallation([...importers.values()], [...moduleRoots], locked.graph, root);
   else if (runningPeer) {
     const { isolatedFrameworkPackages } = await import('../dist/release/vendored-sdk.js');
     const packages = await isolatedFrameworkPackages(root, [...importers.values()], [...moduleRoots], locked.graph);
@@ -573,7 +586,7 @@ async function verifyLinks(root, profile, importers, baseline, { runningPeer = f
         throw Error('Running framework dependency lacks a locked registry archive: ' + name);
     }
   }
-  if (locked) await verifyDistributionInputs(root, locked);
+  if (locked) await verifyDistributionInputs(locked.root, locked);
   return verified;
 }
 
@@ -793,11 +806,11 @@ export async function withMigrationSdk(projectDirectory, reference, body) {
   });
 }
 
-async function requireApplicationRuntime(client, refresh = false) {
+async function requireApplicationRuntime(client, capabilities = {}) {
   const { assertExecutionCapabilities } = await import('@omnitron-dev/omnitron/operations');
   const status = await client.status();
   assertExecutionCapabilities(status.execution?.ownerCapabilities,
-    { applicationRuntimeResolution: 2, ...(refresh && { sourceRefresh: 1 }) }, 'Development SDK activation');
+    { applicationRuntimeResolution: 2, ...capabilities }, 'Development SDK activation');
   if (status.execution.connection?.status !== 'connected')
     throw Error('Development SDK activation requires a current execution owner observation; restore the owner connection first');
   const runtime = status.execution.ownerRuntime;
@@ -824,7 +837,7 @@ async function requireSdkMutationAuthority() {
   try { await requireApplicationRuntime(client); } finally { await client.disconnect(); }
 }
 
-async function localStack(root, stack) {
+async function localStack(root, stack, capabilities) {
   const { createDaemonClient, LONG_REQUEST_TIMEOUT } = await import('@omnitron-dev/omnitron/operations');
   const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
   try {
@@ -837,7 +850,7 @@ async function localStack(root, stack) {
     const state = await projects.getStack({ project: project.name, stack });
     if (state.type !== 'local' || state.selectedRelease || state.config.watch === false)
       throw Error('SDK refresh requires an unpinned local development stack with watching enabled');
-    await requireApplicationRuntime(client, true);
+    await requireApplicationRuntime(client, { sourceRefresh: 1, ...capabilities });
     return { client, state, project: project.name, configurations: project.configurations };
   } catch (error) {
     await client.disconnect();
@@ -958,14 +971,15 @@ async function recordedStores(directory) {
   return stores;
 }
 
-async function selectionInventory(root, source, names, signal) {
+async function selectionInventory(root, source, names, signal, archiveChange) {
   const paths = [], guards = [];
   let inputs;
-  for (const directory of [root, source]) {
+  for (const directory of archiveChange ? [root] : [root, source]) {
     const packages = await inventory(directory);
     const installation = await moduleConfiguration(directory);
     if (!inside(directory, installation.virtualStoreDir)) throw Error('SDK recovery requires a project-owned virtual store: ' + installation.virtualStoreDir);
-    paths.push(path.join(directory, 'node_modules'), installation.virtualStoreDir, path.join(directory, 'pnpm-lock.yaml'));
+    paths.push(path.join(directory, 'node_modules'), installation.virtualStoreDir);
+    if (!archiveChange) paths.push(path.join(directory, 'pnpm-lock.yaml'));
     paths.push(path.join(statePath(directory), 'node_modules'));
     for (const { installed } of await recordedStores(directory)) paths.push(installed);
     guards.push(...['package.json', 'pnpm-workspace.yaml', '.npmrc', '.pnpmfile.mjs'].map(file => path.join(directory, file)));
@@ -1008,6 +1022,11 @@ async function selectionInventory(root, source, names, signal) {
   // Source repair is frozen: unlike the consumer's admitted manager document,
   // a source-lock edit is never owned by this selection or erased by recovery.
   const sourceLock = path.join(source, 'pnpm-lock.yaml');
+  if (archiveChange) {
+    // Both Git inputs are evidence. Only the consumer's installation is
+    // writable. Never adopt the proof checkout or either lock as output.
+    guards.push(...archiveChange.guards);
+  }
   return { paths, inputs, guards: [...new Set([...guards, sourceLock])].filter(file =>
     file === sourceLock || !paths.some(output => inside(output, file))) };
 }
@@ -1031,15 +1050,16 @@ async function checkoutRevision(directory, signal) {
   }
 }
 const revisions = (root, source, signal) => Promise.all([checkoutRevision(root, signal), checkoutRevision(source, signal)]);
-async function preparationInputs(root, source, profile, signal) {
+async function preparationInputs(root, source, profile, signal, stack) {
   const inventory = await selectionInventory(root, source, profile && Object.keys(profile.links), signal);
   if (!profile) return { root, source, ...inventory };
   await assertDistribution(root, profile.lockSha256);
   const commits = await revisions(root, source, signal);
   const pnpm = await Promise.all([root, source].map(directory => inspectionPnpmVersion(directory, signal)));
+  const stopped = await acceptedVendoredStop(root, stack, signal);
   const intent = sha256(JSON.stringify({ operation: 'dev', profile, inputs: inventory.inputs, abi: process.versions.modules, commits, pnpm,
-    paths: [...new Set(inventory.paths)].sort(), guards: [...new Set(inventory.guards)].sort() }));
-  return { root, source, ...inventory, intent, projectRevision: commits[0], sourceRevision: commits[1] };
+    stopped, paths: [...new Set(inventory.paths)].sort(), guards: [...new Set(inventory.guards)].sort() }));
+  return { root, source, ...inventory, intent, stopped, projectRevision: commits[0], sourceRevision: commits[1] };
 }
 const preparationToken = selection => selection.journal.id + '.' + selection.journal.proof;
 const defaultSource = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -1076,7 +1096,84 @@ export async function prepareDevelopmentSdk(projectDirectory, checkout) {
   } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
 }
 
-async function changeSelection(root, source, stack, profile, signal, operation, prepared) {
+async function verifyVendoredCheckout(directory, revision) {
+  const { stdout } = await exec('git', ['--no-replace-objects', '--no-optional-locks', 'status',
+    '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'], { cwd: directory });
+  if (stdout || await checkoutRevision(directory) !== revision)
+    throw Error('Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions');
+}
+
+/** Verify the old bindings in the *consumer*, using the old checkout only
+ * for manifests, lock and committed archive bytes. An intact reference
+ * checkout alone proves nothing about what the consumer is running. */
+async function vendoredChange(root, previous, stack, start) {
+  const source = await sdkSource(root, previous);
+  const guards = [];
+  async function side(directory) {
+    const consumers = await inventory(directory);
+    const baseline = await distributionBaseline(directory, await distributionLock(directory), consumers, 'vendored');
+    if (!baseline.vendored.archives?.length || !baseline.imports.size)
+      throw Error('A current SDK verifier and a nonempty vendored distribution are required');
+    const paths = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', '.pnpmfile.mjs',
+      ...[...consumers.values()].map(pkg => path.join(pkg.directory, 'package.json')),
+      ...baseline.vendored.archives, ...baseline.patches.map(patch => patch.source)]
+      .map(file => path.resolve(directory, file));
+    if (paths.some(file => !inside(directory, file))) throw Error('Vendored inputs must be inside their own checkout');
+    guards.push(...paths);
+    const revision = baseline.vendored.projectCommit;
+    const verify = async () => {
+      // A package lifecycle can load code outside its manifest directory.
+      // Bind the whole source revision, including untracked script additions.
+      await verifyVendoredCheckout(directory, revision);
+      await verifyDistributionInputs(directory, baseline);
+    };
+    const identity = { directory, revision, framework: baseline.vendored.frameworkCommit,
+      lock: lockIdentity(baseline.distribution), inputs: await consumerInputDigest(directory, consumers),
+      pnpm: await inspectionPnpmVersion(directory), imports: baseline.imports.size };
+    return { baseline, identity, verify, consumers };
+  }
+  const before = await side(source), after = await side(root);
+  if (before.identity.lock === after.identity.lock) throw Error('Expected distinct vendored distribution locks');
+  const oldConsumers = new Map();
+  if (before.consumers.size !== after.consumers.size) throw Error('The vendored workspace set changed');
+  for (const [name, pkg] of before.consumers) {
+    const current = after.consumers.get(name);
+    if (!current || path.relative(root, current.directory) !== path.relative(source, pkg.directory))
+      throw Error('The vendored workspace moved or changed identity: ' + name);
+    oldConsumers.set(name, { ...pkg, directory: current.directory });
+  }
+  const installation = async () => {
+    const { store, modules } = await registryInstallation(root);
+    if (!inside(root, store)) throw Error('Expected a consumer-owned vendored store');
+    return { store, receipt: sha256(await readInstallationReceipt(path.join(modules, '.modules.yaml'))),
+      lock: sha256(await readInstallationReceipt(path.join(store, 'lock.yaml'))) };
+  };
+  const plan = { protocol: 1, operation: 'vendored', stack: stack ?? null, before: before.identity,
+    after: after.identity, installed: await installation(), abi: process.versions.modules };
+  if (start) plan.start = await vendoredLaunchPlan(root, stack);
+  const digest = sha256(JSON.stringify(plan));
+  const verifyInputs = async () => {
+    for (const side of [before, after]) {
+      await side.verify();
+      if (await consumerInputDigest(side.identity.directory, side.consumers) !== side.identity.inputs)
+        throw Error('The effective vendored configuration changed');
+    }
+  };
+  const verifyBefore = async () => {
+    await verifyInputs();
+    if (!isDeepStrictEqual(plan.installed, await installation())) throw Error('The previous installed lock or store changed');
+    await verifyLinks(root, null, oldConsumers, before.baseline);
+  };
+  const admit = async () => {
+    await verifyBefore();
+    if (start && !isDeepStrictEqual(await vendoredLaunchPlan(root, stack), plan.start))
+      throw Error('Vendored stop, start review or launch evidence changed during snapshot');
+  };
+  await verifyBefore();
+  return { source, plan, digest, guards, verifyBefore, verifyInputs, admit, after };
+}
+
+async function changeSelection(root, source, stack, profile, signal, operation, prepared, archiveChange) {
   const sourceState = await prepareState(source);
   return exclusively(sourceState, async () => {
     await assertSourceAvailable(root);
@@ -1084,7 +1181,9 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
     await requireSourceStopped(root, source, stack);
     const retentionStarted = performance.now();
     let phaseStarted = retentionStarted, previousPhase = 'discovery';
-    const evidence = await preparationInputs(root, source, profile, signal);
+    const evidence = archiveChange
+      ? { root, source, ...await selectionInventory(root, source, undefined, signal, archiveChange), intent: archiveChange.digest }
+      : await preparationInputs(root, source, profile, signal, stack);
     const selection = prepared === undefined ? await prepareSdkTransition({ ...evidence, detached: true, signal,
       progress: ({ phase, paths, bytes }) => {
         const now = performance.now();
@@ -1098,35 +1197,48 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
     }) : await readPreparedSdkTransition(evidence, prepared, signal);
     if (profile) console.log('SDK recovery preparation: ' + preparationToken(selection));
     let ownedDistribution = await distributionLock(root);
-    await beginSdkTransition(selection, { signal,
+    await beginSdkTransition(selection, { signal, stopped: evidence.stopped,
       admit: async () => {
         if (profile) {
           // A new glob input or effective pnpm setting can appear during the
           // full byte scans without changing any file in the earlier inventory.
           const current = await desiredProfile(root, source, await distributionLock(root));
-          if ((await preparationInputs(root, source, current, signal)).intent !== evidence.intent)
+          if ((await preparationInputs(root, source, current, signal, stack)).intent !== evidence.intent)
             throw Error('SDK preparation inputs changed before selection');
         }
         await requireSourceStopped(root, source, stack);
+        if (evidence.stopped && !isDeepStrictEqual(await acceptedVendoredStop(root, stack, signal), evidence.stopped))
+          throw Error('The accepted SDK stop changed during preparation');
+        await archiveChange?.admit();
       },
       fence: () => atomic(path.join(sourceState, 'pending-selection'), JSON.stringify({ root, id: selection.journal.id }) + '\n', true),
       unfence: () => clearSourceSelection(root, source, selection.journal.id),
     });
+    let installed = false;
     try {
       const result = await operation(value => { ownedDistribution = value; });
       await assertDistribution(root, lockIdentity(ownedDistribution));
+      await archiveChange?.verifyInputs();
       await finishSdkTransition(selection, true);
+      installed = true;
+      if (archiveChange?.plan.start) await startVendoredConsumer(root, archiveChange, selection.journal.id, signal);
       await clearSourceSelection(root, source, selection.journal.id);
       return result;
     } catch (error) {
-      if (signal?.aborted) throw new Error('SDK writer was interrupted; its outputs are unconfirmed and were not overwritten. Run sdk status.', { cause: error });
+      // A launch can create new files. Never remeasure and adopt those as
+      // installer output. The frozen receipt is the only recovery authority.
+      if (installed && !(error instanceof ConfirmedConsumerFailure))
+        throw new Error('SDK installation committed. Launch or finalization is unconfirmed; do not repeat the start. ' + error.message, { cause: error });
+      if (signal?.aborted || error?.signal) throw new Error('SDK writer was interrupted; its outputs are unconfirmed and were not overwritten. Run sdk status.', { cause: error });
       try {
         // An unexpected lock edit belongs to another writer, even when it was
         // made during a failing package-manager lifecycle script.
         await assertDistribution(root, lockIdentity(ownedDistribution));
-        await finishSdkTransition(selection, false);
+        await archiveChange?.verifyInputs();
+        if (!installed) await finishSdkTransition(selection, false);
         await requireSourceStopped(root, source, stack);
         await recoverSdkTransition(root);
+        await archiveChange?.verifyBefore();
         await clearSourceSelection(root, source, selection.journal.id);
       } catch (recovery) {
         throw new AggregateError([error, recovery], `SDK selection failed: ${error.message}. Recovery is unconfirmed: ${recovery.message}`);
@@ -1317,7 +1429,7 @@ async function refresh(root, stack, checkpoint, packages, save, signal, launch) 
       report('Refreshed ' + app.handleKey);
     }
     signal?.throwIfAborted();
-    await requireApplicationRuntime(client, true);
+    await requireApplicationRuntime(client, { sourceRefresh: 1 });
     const finalState = await client.service('OmnitronProject').then(service => service.getStack({ project, stack }));
     const finalWatch = await client.getWatchStatus();
     if (launch) assertLaunchedStack(finalState, launch);
@@ -1393,7 +1505,8 @@ function stoppedLaunch(state, stack) {
     throw Error('A reviewed SDK start requires a fully stopped local working-tree stack: ' + stack);
   if (!stop?.id || stop.phase !== 'stopped' || !stop.intentCommitted || stop.supersededAt)
     throw Error('Missing a current completed stack stop for ' + stack + '; inspect stack status');
-  const applications = new Map(state.apps.map(app => [app.handleKey, [app.name, app.generation]]));
+  const applications = new Map(state.apps.map(app => [app.handleKey, [app.name, app.generation ?? null]])
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
   if (applications.size !== state.apps.length || [...applications.keys()].some(name => typeof name !== 'string' || !name) ||
       !state.runtimeScope?.project || !state.runtimeScope.stack)
     throw Error('Owner did not identify every application of the stopped stack');
@@ -1415,20 +1528,228 @@ function assertLaunchedStack(state, launch) {
   }
 }
 
+const previewLaunch = Symbol('preview preserved launch');
 async function verifyLaunchReview(service, target, digest) {
   const current = await service.reviewStackStart(target);
   if (current?.protocol !== 1 || current.project !== target.project || current.stack !== target.stack ||
-      current.infrastructure !== 'preserve' || !isDeepStrictEqual(current.selection, { workingTree: true }) || current.digest !== digest)
+      current.infrastructure !== 'preserve' || !isDeepStrictEqual(current.selection, { workingTree: true }) ||
+      !/^[a-f0-9]{64}$/.test(current.digest ?? '') || digest !== previewLaunch && current.digest !== digest)
     throw Error('The reviewed working-tree launch or infrastructure changed for ' + target.project + '/' + target.stack + '; inspect stack start --dry-run');
+  return current.digest;
 }
 
-async function reviewedSdkLaunch(root, stack, digest) {
-  const { client, state, project } = await localStack(root, stack);
+async function reviewedSdkLaunch(root, stack, digest, capabilities) {
+  const { client, state, project } = await localStack(root, stack, capabilities);
   try {
     const launch = stoppedLaunch(state, stack);
     const target = { project, stack, workingTree: true, infrastructure: 'preserve' };
-    await verifyLaunchReview(await client.service('OmnitronProject'), target, digest);
-    return { target, launch, digest };
+    const reviewed = await verifyLaunchReview(await client.service('OmnitronProject'), target, digest);
+    return { target, launch, digest: reviewed };
+  } finally {
+    await client.disconnect();
+  }
+}
+
+class ConfirmedConsumerFailure extends Error {}
+const vendoredLaunchCapabilities = { readinessFailureSamples: 1 };
+
+async function vendoredLaunchPlan(root, stack) {
+  if (!await hasSdkOwnerSocket()) throw Error('A reviewed SDK start requires the current execution owner');
+  const { launch, digest, target } = await reviewedSdkLaunch(root, stack, previewLaunch, vendoredLaunchCapabilities);
+  const record = await startAttempt(root, stack);
+  if (record.scope && record.scope !== target.project + '/' + stack ||
+      (typeof record.attempt === 'string' ? record.attempt : record.attempt?.stop) === launch.stop)
+    throw Error('The reviewed stopped consumer changed or already received a start request');
+  return { target, digest, stop: launch.stop, scope: launch.scope, applications: [...launch.applications],
+    attemptsSha256: record.sha256, keepInfrastructure: true, healthTimeoutMs: 90_000 };
+}
+
+async function confirmedOwnerStop(root, transition, stack) {
+  const { launch } = transition;
+  if (!launch) return;
+  if (!stack || stack !== launch.target.stack || !await hasSdkOwnerSocket())
+    throw Error('A new confirmed owner stop is required for --stack ' + launch.target.stack);
+  await requireSourceStopped(root, transition.source, stack);
+  const { client, state, project } = await localStack(root, stack);
+  try {
+    const stopped = stoppedLaunch(state, stack);
+    if (project !== launch.target.project || !state.stopOperation.keepInfrastructure)
+      throw Error('Expected the registered project and an application-only stop');
+    return stopped;
+  } finally { await client.disconnect(); }
+}
+
+async function releaseAfterOwnerStop(root, transition, stack) {
+  const stopped = await confirmedOwnerStop(root, transition, stack);
+  await releaseSdkLaunch(root, transition.id, transition.launch, stopped);
+}
+
+// Keep the last committed selection intact through prepare, failed admission
+// and cancellation. Only the new transition can atomically replace its fence.
+async function acceptedVendoredStop(root, stack, signal) {
+  const transition = await sdkTransitionStatus(root);
+  if (!transition?.launch) return;
+  stack ??= transition.launch.target.stack;
+  const record = await startAttempt(root, stack);
+  if (record.attempt?.state !== 'confirmed' || record.attempt.mode !== 'vendored')
+    throw Error('Development requires a confirmed vendored SDK launch and a new owner stop');
+  const launch = acknowledgedLaunch(root, stack, record.scope, record.attempt);
+  assertVendoredReceipt(root, transition, record.attempt, launch);
+  await verifySdkInstallation(root, transition.id, signal);
+  const stopped = await confirmedOwnerStop(root, transition, stack);
+  if (stopped.stop === launch.stop || !isDeepStrictEqual(stopped.scope, launch.scope) ||
+      stopped.applications.size !== launch.generations.size ||
+      [...stopped.applications].some(([key, [name, generation]]) =>
+        launch.applications.get(key)?.[0] !== name || launch.generations.get(key) !== generation) ||
+      (await startAttempt(root, stack)).sha256 !== record.sha256)
+    throw Error('The owner stop does not identify the confirmed SDK generations');
+  return { id: transition.id, stack, stop: stopped.stop, scope: launch.scope,
+    generations: record.attempt.generations, attemptsSha256: record.sha256 };
+}
+
+function assertVendoredReceipt(root, transition, attempt, launch) {
+  const fence = transition?.launch;
+  if (fence?.stopIntent) throw Error('The SDK stop was requested. A previous launch acknowledgement cannot confirm it.');
+  if (transition?.phase !== 'committed' || transition.id !== attempt.transition || transition.source !== attempt.profile.source ||
+      attempt.mode !== 'vendored' || transition.review !== attempt.review || !/^[a-f0-9]{64}$/.test(attempt.review ?? '') ||
+      !fence || fence.stop !== launch.stop || fence.digest !== attempt.digest ||
+      !fence.generations || !isDeepStrictEqual(fence.generations, attempt.generations) ||
+      !isDeepStrictEqual(fence.target, attempt.target) || !isDeepStrictEqual(fence.scope, launch.scope) ||
+      !isDeepStrictEqual(new Map(fence.applications), launch.applications) || attempt.distribution?.directory !== root)
+    throw Error('The vendored start no longer names the installed SDK transition');
+}
+
+async function verifyVendoredAcceptance(root, attempt, launch, service, signal, confirmHealth) {
+  const { waitForStackHealth } = await import('../dist/commands/stack-readiness.js');
+  const { project, stack } = attempt.target;
+  const expected = attempt.distribution;
+  const transition = await sdkTransitionStatus(root);
+  assertVendoredReceipt(root, transition, attempt, launch);
+  const installed = await inspectSdk(root);
+  if (installed.mode !== 'vendored' || installed.projectCommit !== expected.revision ||
+      installed.frameworkCommit !== expected.framework || installed.verifiedImports !== expected.imports ||
+      lockIdentity(await distributionLock(root)) !== expected.lock || await consumerInputDigest(root, await inventory(root)) !== expected.inputs)
+    throw Error('Vendored distribution differs from the acknowledged start');
+  await verifySdkInstallation(root, transition.id, signal);
+  await verifyVendoredCheckout(root, expected.revision);
+  await verifyVendoredCheckout(transition.source, attempt.previousRevision);
+  await verifyLaunchReview(service, attempt.target, attempt.digest);
+  const current = confirmHealth ? await confirmHealth() : await waitForStackHealth(async () => {
+    signal?.throwIfAborted();
+    const info = await service.getStack({ project, stack });
+    assertLaunchedStack(info, launch);
+    return info;
+  }, 90_000, () => {});
+  assertVendoredReceipt(root, await sdkTransitionStatus(root), attempt, launch);
+  return { current, installed };
+}
+
+// File selection has its own durable receipt. Only an acknowledged launch
+// followed by an acknowledged, generation-bound stop may roll that receipt back.
+async function startVendoredConsumer(root, change, transition, signal) {
+  const { stack, start } = change.plan;
+  const { waitForStackHealth } = await import('../dist/commands/stack-readiness.js');
+  const { client, state, project } = await localStack(root, stack, vendoredLaunchCapabilities);
+  const scope = project + '/' + stack;
+  try {
+    const service = await client.service('OmnitronProject');
+    const read = () => service.getStack({ project, stack });
+    const launch = stoppedLaunch(state, stack);
+    const record = await startAttempt(root, stack);
+    if (start.attemptsSha256 !== record.sha256 || start.target.project !== project ||
+        start.stop !== launch.stop || !isDeepStrictEqual(start.scope, launch.scope) ||
+        !isDeepStrictEqual(new Map(start.applications), launch.applications) || record.scope && record.scope !== scope ||
+        (typeof record.attempt === 'string' ? record.attempt : record.attempt?.stop) === launch.stop)
+      throw Error('The reviewed stopped consumer changed or already received a start request');
+
+    const attempt = { protocol: 1, mode: 'vendored', stop: launch.stop, transition, review: change.digest,
+      profile: { root, source: change.source }, distribution: change.plan.after, previousRevision: change.plan.before.revision,
+      state: 'requested', target: start.target, digest: start.digest, launch: { ...launch, applications: start.applications } };
+    let previous = record.attempts, previousDigest = record.sha256;
+    const save = async () => {
+      if ((await startAttempt(root, stack)).sha256 !== previousDigest) throw Error('SDK start evidence changed');
+      previous = { ...previous, [scope]: JSON.parse(JSON.stringify(attempt)) };
+      const bytes = JSON.stringify(previous) + '\n';
+      await atomic(record.file, bytes, true);
+      previousDigest = sha256(bytes);
+    };
+    await verifySdkInstallation(root, transition, signal);
+    await change.verifyInputs();
+    // The install may have changed between its first verification and the
+    // ownership scan. Compare against the committed archives again.
+    await verifyLinks(root, null, await inventory(root), change.after.baseline);
+    await verifyLaunchReview(service, start.target, start.digest);
+    if (!isDeepStrictEqual(stoppedLaunch(await read(), stack), launch)) throw Error('Stopped consumer changed before launch');
+    signal.throwIfAborted();
+    await save();
+    await fenceSdkLaunch(root, transition, start, change.digest);
+    signal.throwIfAborted();
+    const launchedAt = Date.now();
+    const started = await service.startStack({ ...start.target, review: start.digest });
+    assertLaunchedStack(started, launch);
+    launch.generations = new Map(started.apps.map(app => [app.handleKey, app.generation]));
+    attempt.generations = [...launch.generations];
+    attempt.state = 'acknowledged';
+    await acknowledgeSdkLaunch(root, transition, change.digest, attempt.generations);
+    await save();
+    const observed = async () => {
+      signal.throwIfAborted();
+      const current = await read();
+      assertLaunchedStack(current, launch);
+      return current;
+    };
+    const first = Date.parse(started.health?.observedAt);
+    const stopFailed = async (error, last, failedTwice) => {
+      await verifySdkInstallation(root, transition, signal);
+      await change.verifyInputs();
+      const target = { project, stack, keepInfrastructure: true };
+      const review = await service.reviewStackStop(target);
+      const stopIntent = reviewedSdkStop(target, review, launch);
+      const fresh = await observed();
+      if (!(Date.parse(fresh.health.observedAt) > Date.parse(last.health.observedAt)) || !failedTwice(fresh)) throw error;
+      signal.throwIfAborted();
+      attempt.state = 'stop-requested';
+      attempt.stopIntent = stopIntent;
+      await fenceSdkStop(root, transition, change.digest, stopIntent);
+      await save();
+      signal.throwIfAborted();
+      const stopped = await service.stopStack({ ...target, review: review.digest });
+      const next = stoppedLaunch(stopped, stack);
+      if (!stopped.stopOperation.keepInfrastructure || next.stop === launch.stop ||
+          !isDeepStrictEqual(next.scope, launch.scope) || !isDeepStrictEqual(stoppedLaunch(await read(), stack), next))
+        throw Error('The owner did not confirm a new application-only stop');
+      attempt.state = 'stopped';
+      attempt.recoveryStop = next.stop;
+      await save();
+      const receipt = await sdkTransitionStatus(root);
+      await releaseSdkLaunch(root, transition, receipt.launch, next);
+      throw new ConfirmedConsumerFailure('The launched consumer failed health and was stopped with infrastructure preserved', { cause: error });
+    };
+    const confirmHealth = async () => {
+      const failedTwice = trackSdkFailures(launch.generations, launchedAt);
+      let last, pending = false, closed = false;
+      try {
+        return await waitForStackHealth(async () => {
+          // A deadline can win the race against the RPC. A rejected or
+          // outstanding read leaves the outcome unknown, even after failures.
+          pending = true;
+          const info = await observed();
+          if (closed) throw Error('SDK readiness observation already closed');
+          failedTwice(info);
+          last = info;
+          pending = false;
+          return info;
+        }, start.healthTimeoutMs, () => {});
+      } catch (error) {
+        if (pending || last?.health?.status !== 'unhealthy' || !(Date.parse(last.health.observedAt) > first)) throw error;
+        return stopFailed(error, last, failedTwice);
+      } finally { closed = true; }
+    };
+    await confirmHealth();
+    await verifyVendoredAcceptance(root, attempt, launch, service, signal, confirmHealth);
+    signal.throwIfAborted();
+    attempt.state = 'confirmed';
+    await save();
   } finally {
     await client.disconnect();
   }
@@ -1847,7 +2168,15 @@ async function inspectSdkBindings(projectDirectory, stack, options) {
   if (JSON.stringify(selected) !== JSON.stringify(active))
     throw Error('An SDK switch was interrupted. Run sdk dev to complete it, or restore the frozen distribution with sdk registry or sdk vendored.');
   if (!active) {
-    if (stack) throw Error('Inspecting application refresh requires a local development SDK');
+    if (stack) {
+      const record = await startAttempt(root, stack);
+      if (record.attempt?.mode !== 'vendored' || record.attempt.state !== 'confirmed')
+        throw Error('No confirmed vendored SDK launch for this stack. Inspect sdk reconcile --stack ' + stack + ' --check.');
+      // Reuse the read-only reconciliation path. Checking the installation
+      // alone cannot prove which generations are serving these bytes.
+      const { installed, refresh } = await observeAcknowledgedLaunch(root, stack, record, false);
+      return { ...installed, refresh };
+    }
     const consumers = await inventory(root);
     const baseline = await distributionBaseline(root, distribution, consumers);
     return { mode: baseline.mode, verifiedImports: await verifyLinks(root, null, consumers, baseline, options),
@@ -1875,13 +2204,16 @@ async function startAttempt(root, stack) {
   if (stat && (!stat.isFile() || stat.isSymbolicLink() || await fs.realpath(file) !== file ||
       typeof process.getuid === 'function' && (stat.uid !== process.getuid() || stat.mode & 0o077)))
     throw Error('SDK start attempts must be an owned, private regular file');
-  const attempts = (await optionalJson(file)) ?? {};
+  const raw = stat ? await fs.readFile(file, 'utf8') : null;
+  const attempts = raw === null ? {} : JSON.parse(raw);
   const matches = Object.entries(attempts).filter(([scope]) => scope.endsWith('/' + stack));
   if (matches.length > 1) throw Error('Several SDK start scopes match this stack; inspect its registered project');
-  return { file, attempts, scope: matches[0]?.[0], attempt: matches[0]?.[1] };
+  return { file, attempts, sha256: raw === null ? null : sha256(raw), scope: matches[0]?.[0], attempt: matches[0]?.[1] };
 }
 
 function acknowledgedLaunch(root, stack, scope, attempt) {
+  if (attempt?.stopIntent || attempt?.state === 'stop-requested')
+    throw Error('The SDK stop was requested. Confirmation and replay are blocked until a new owner stop is proven.');
   if (typeof attempt === 'string')
     throw Error('Legacy SDK attempt retains only its stop ID, without an acknowledged launch proof. Observe the owner; do not repeat the start or fabricate SDK receipts. Recovery requires a reviewed stop of its consumers.');
   if (attempt?.protocol !== 1 || !['acknowledged', 'confirmed'].includes(attempt.state) || !attempt.generations)
@@ -1890,7 +2222,7 @@ function acknowledgedLaunch(root, stack, scope, attempt) {
       attempt.target?.project + '/' + attempt.target?.stack !== scope || attempt.target.stack !== stack ||
       attempt.target.workingTree !== true || attempt.target.infrastructure !== 'preserve' ||
       !/^[a-f0-9]{64}$/.test(attempt.digest ?? '') || attempt.launch?.stack !== stack ||
-      attempt.launch?.scope?.project + '/' + attempt.launch?.scope?.stack !== scope ||
+      !attempt.launch?.scope?.project || !attempt.launch.scope.stack ||
       attempt.launch?.stop !== attempt.stop || typeof attempt.stop !== 'string' || !attempt.stop ||
       !Array.isArray(attempt.launch?.applications) || !attempt.launch.applications.length ||
       attempt.launch.applications.some(row => !Array.isArray(row) || row.length !== 2 ||
@@ -1911,7 +2243,19 @@ async function observeAcknowledgedLaunch(root, stack, record, persist) {
   const transition = await sdkTransitionStatus(root);
   if (transition && !sdkTransitionSettled(transition.phase))
     throw Error('SDK file selection is unfinished; observing processes cannot commit or restore its bytes');
+  if (transition?.launch || attempt.mode === 'vendored') assertVendoredReceipt(root, transition, attempt, launch);
   await assertSourceAvailable(root); await assertSourceAvailable(profile.source);
+  if (attempt.mode === 'vendored') {
+    const { client, project } = await localStack(root, stack);
+    try {
+      if (project !== attempt.target.project) throw Error('Vendored project registration changed');
+      const service = await client.service('OmnitronProject');
+      const { current, installed } = await verifyVendoredAcceptance(root, attempt, launch, service);
+      if ((await startAttempt(root, stack)).sha256 !== record.sha256) throw Error('The launch record changed');
+      if (persist) await atomic(record.file, JSON.stringify({ ...record.attempts, [scope]: { ...attempt, state: 'confirmed' } }) + '\n', true);
+      return { installed, refresh: { stack: scope, confirmed: current.apps.map(app => app.name), inactive: [], unaffected: [], optedOut: [] } };
+    } finally { await client.disconnect(); }
+  }
   await verifySelectedProfile(profile);
   const file = path.join(statePath(root), 'built.json'), checkpoint = await optionalJson(file);
   if (!completeBuildCheckpoint(profile, checkpoint) || !isDeepStrictEqual(attempt.build, {
@@ -1935,7 +2279,7 @@ async function observeAcknowledgedLaunch(root, stack, record, persist) {
       await atomic(record.file, JSON.stringify({ ...record.attempts, [scope]: { ...attempt, state: 'confirmed' } }) + '\n', true);
     }
   });
-  return result;
+  return { refresh: result };
 }
 
 /** Read-only observation is also available for legacy/unknown outcomes. It
@@ -1971,8 +2315,8 @@ export async function reconcileSdkLaunch(projectDirectory, stack) {
     acknowledgedLaunch(root, stack, record.scope, record.attempt);
     return exclusively(await prepareState(record.attempt.profile.source), async () => {
       await requireSdkMutationAuthority();
-      const result = await observeAcknowledgedLaunch(root, stack, record, true);
-      return { state: 'confirmed', stop: record.attempt.stop, ...result };
+      const { refresh } = await observeAcknowledgedLaunch(root, stack, record, true);
+      return { state: 'confirmed', stop: record.attempt.stop, ...refresh };
     });
   });
 }
@@ -2036,6 +2380,7 @@ export async function sdkCommand(argv) {
       stack: { type: 'string' },
       'start-stopped': { type: 'boolean' },
       review: { type: 'string' },
+      previous: { type: 'string' },
       prepared: { type: 'string' },
       'reuse-only': { type: 'string' },
       'no-watch': { type: 'boolean' },
@@ -2054,15 +2399,20 @@ export async function sdkCommand(argv) {
       action === 'prepare' && (values.stack || values['no-watch']))
     throw Error(help);
   const reuseOnly = values['reuse-only'];
+  const replacing = values.previous !== undefined;
+  if (replacing && (action !== 'vendored' || !values.previous || values['no-watch'] || values['start-stopped'] && !values.stack ||
+      Boolean(values.check) === (values.review !== undefined) ||
+      values.review !== undefined && !/^[a-f0-9]{64}$/.test(values.review)))
+    throw Error('Use sdk vendored --previous CHECKOUT (--check | --review DIGEST)');
   if (reuseOnly !== undefined && (action !== 'dev' || !values['no-watch'] || values.prepared !== undefined ||
       !/^[a-f0-9]{64}$/.test(reuseOnly)))
     throw Error('Use sdk dev --no-watch --reuse-only DIGEST with the reuseDigest from sdk prepare --check. Choose either --prepared or --reuse-only.');
-  if (values.check && !['prepare', 'reconcile', 'adopt'].includes(action) || ['reconcile', 'adopt'].includes(action) && !values.stack)
+  if (values.check && !replacing && !['prepare', 'reconcile', 'adopt'].includes(action) || ['reconcile', 'adopt'].includes(action) && !values.stack)
     throw Error('Use sdk prepare [SDK_CHECKOUT] [--check], sdk reconcile --stack NAME [--check] or sdk adopt --stack NAME (--check | --review DIGEST)');
   if (action === 'adopt' && (values['start-stopped'] || !!values.check === (values.review !== undefined) ||
       values.review !== undefined && !/^[a-f0-9]{64}$/.test(values.review)))
     throw Error('Use sdk adopt --stack NAME (--check | --review DIGEST)');
-  if ((values['start-stopped'] || values.review !== undefined) &&
+  if (!replacing && (values['start-stopped'] || values.review !== undefined) &&
       action !== 'adopt' && (action !== 'dev' || !values.stack || !values['start-stopped'] || !/^[a-f0-9]{64}$/.test(values.review ?? '')))
     throw Error('Use sdk dev --stack NAME --start-stopped --review DIGEST with the exact preservation review');
   const root = await fs.realpath(values['project-dir'] ?? process.cwd()),
@@ -2084,6 +2434,8 @@ export async function sdkCommand(argv) {
     const template = await fs.readFile(new URL('./pnpmfile-sdk.js', import.meta.url), 'utf8');
     await exclusively(await prepareState(root), async () => {
       await assertSourceAvailable(root);
+      if ((await sdkTransitionStatus(root))?.launch)
+        throw Error('A new confirmed owner stop is required before changing the SDK hook');
       await requireSdkMutationAuthority();
       for (const existing of ['.pnpmfile.cjs', '.pnpmfile.js']) {
         if (await fs.stat(path.join(root, existing)).then(() => true, error => {
@@ -2110,6 +2462,15 @@ export async function sdkCommand(argv) {
     return;
   }
   if (action === 'dev') await requireBridge(root);
+  if (replacing && values.check) {
+    const transition = await sdkTransitionStatus(root);
+    if (transition && !sdkTransitionSettled(transition.phase) || await profileStatus(root) ||
+        await optionalJson(path.join(dir, 'install.json')))
+      throw Error('Resolve the existing SDK selection before reviewing a vendored replacement');
+    const { digest, plan } = await vendoredChange(root, values.previous, values.stack, values['start-stopped']);
+    console.log(JSON.stringify({ digest, plan }, null, 2));
+    return;
+  }
   if (reuseOnly !== undefined) await sdkReuseWorkspaceIdentity(root);
   else await prepareState(root);
   await exclusively(dir, async () => {
@@ -2121,7 +2482,8 @@ export async function sdkCommand(argv) {
       await sdkTransitionStatus(root, true);
       await exclusively(await prepareState(transition.source), async () => {
         await assertSourceAvailable(transition.source, { root, id: transition.id });
-        await requireSourceStopped(root, transition.source, values.stack);
+        if (transition.launch) await releaseAfterOwnerStop(root, transition, values.stack);
+        else await requireSourceStopped(root, transition.source, values.stack);
         await recoverSdkTransition(root);
         await clearSourceSelection(root, transition.source, transition.id);
       });
@@ -2130,17 +2492,47 @@ export async function sdkCommand(argv) {
     }
     if (transition && !sdkTransitionSettled(transition.phase))
       throw Error('SDK transition is unfinished; run sdk recover before another selection');
-    // A crash after committing the consumer receipt can precede releasing the
-    // source fence. Clear that exact terminal fence before replacing history.
-    if (transition && reuseOnly === undefined) {
-      const sourceState = statePath(transition.source);
-      if (await fs.realpath(sourceState) !== sourceState) throw Error('SDK source operation directory changed');
-      await exclusively(sourceState, () => clearSourceSelection(root, transition.source, transition.id));
-    }
     const previous = await profileStatus(root);
     const selection = path.join(dir, 'active.json');
     const selected = await optionalJson(path.join(dir, 'install.json'));
     const interrupted = JSON.stringify(selected) !== JSON.stringify(previous);
+    let change;
+    const toDevelopment = action === 'dev' && reuseOnly === undefined && !previous && !interrupted;
+    if (transition?.launch && ((!replacing && !toDevelopment) || values.stack !== transition.launch.target.stack || !await hasSdkOwnerSocket()))
+      throw Error('A new confirmed owner stop is required before changing SDK dependencies');
+    if (replacing) {
+      if (previous || interrupted) throw Error('A vendored replacement cannot change a development selection');
+      await requireStopped(root, values.stack);
+      change = await vendoredChange(root, values.previous, values.stack, values['start-stopped']);
+      if (change.digest !== values.review) throw Error('The reviewed vendored selection changed; run --check again');
+    }
+    // A crash after committing the consumer receipt can precede releasing the
+    // source fence. Clear that exact terminal fence before replacing history.
+    if (transition && reuseOnly === undefined && !(transition.launch && toDevelopment)) {
+      const sourceState = statePath(transition.source);
+      if (await fs.realpath(sourceState) !== sourceState) throw Error('SDK source operation directory changed');
+      await exclusively(sourceState, async () => {
+        if (transition.launch) await releaseAfterOwnerStop(root, transition, values.stack);
+        await clearSourceSelection(root, transition.source, transition.id);
+      });
+    }
+    if (change) {
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+      try {
+        await changeSelection(root, change.source, values.stack, undefined, controller.signal, async () => {
+          await command('pnpm', ['install', '--offline', '--frozen-lockfile', '--config.confirm-modules-purge=false'],
+            root, false, controller.signal);
+          await verifyLinks(root, null, await inventory(root), change.after.baseline);
+        }, undefined, change);
+      } finally {
+        process.off('SIGINT', stop);
+        process.off('SIGTERM', stop);
+      }
+      return;
+    }
     if (action === 'registry' || action === 'vendored') {
       if (previous || interrupted) await requireStopped(root, values.stack);
       const consumers = await inventory(root);

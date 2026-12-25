@@ -11,6 +11,8 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { parseAllDocuments } from 'yaml';
 import { create } from 'tar';
 import { sdkCommand, inspectSdk, inspectMigrationSdk, inspectDevelopmentSdkSelection } from '../../bin/sdk.js';
+import { acknowledgeSdkLaunch, fenceSdkLaunch, fenceSdkStop, releaseSdkLaunch, recoverSdkTransition, reviewedSdkStop, trackSdkFailures,
+  sdkTransitionStatus, verifySdkInstallation } from '../../bin/sdk-transition.js';
 
 const exec = promisify(execFile), require = createRequire(import.meta.url);
 const turbo = path.dirname(require.resolve('turbo/package.json'));
@@ -344,6 +346,209 @@ async function installVendored(nodeLinker: string) {
   await exec('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
     'commit', '-qm', 'Pin SDK archives'], { cwd: consumer });
 }
+
+it('rejects incomplete or conflicting vendored replacement flags before accessing a checkout', async () => {
+  const digest = '0'.repeat(64);
+  for (const args of [
+    ['vendored', '--previous', source], ['vendored', '--review', digest], ['vendored', '--check'],
+    ['vendored', '--previous', source, '--check', '--review', digest],
+    ['vendored', '--previous', source, '--review', 'short'], ['registry', '--previous', source, '--check'],
+    ['vendored', '--previous', source, '--check', '--start-stopped'],
+  ]) await expect(sdkCommand([...args, '--project-dir', consumer])).rejects.toThrow(/Use sdk/);
+  await expect(runCli('sdk', 'vendored', '--previous', source, '--check', '--review', digest))
+    .rejects.toThrow(/Use sdk vendored/);
+  await expect(runCli('sdk', 'vendored', '--previous', source, '--start-stopped', '--check'))
+    .rejects.toThrow(/Use sdk vendored/);
+});
+
+it('counts distinct owner measurements of the same failed probe in one uninterrupted SDK generation', () => {
+  const observe = trackSdkFailures(new Map([['service', 'current']]), 100);
+  const measurement = (at: number | null, poll: number, generation = 'current', probe = 'ledger') => ({
+    infrastructure: { ready: true }, apps: [{ name: 'api', handleKey: 'service', generation }],
+    health: { status: 'unhealthy', observedAt: new Date(poll).toISOString(), apps: [{
+      node: 'local', name: 'api', status: 'unhealthy', checks: [{ status: 'fail' }],
+      ...(at !== null && { failedProbes: [{ probe, measuredAt: at }] }),
+    }] },
+  });
+  expect(observe(measurement(99, 100))).toBe(false);
+  expect(observe(measurement(110, 120))).toBe(false);
+  expect(observe(measurement(110, 130))).toBe(false);
+  expect(observe(measurement(140, 150, 'current', 'api'))).toBe(false);
+  expect(observe(measurement(151, 152))).toBe(false);
+  expect(observe(measurement(null, 160))).toBe(false);
+  expect(observe(measurement(161, 162))).toBe(false);
+  expect(observe(measurement(163, 164, 'other'))).toBe(false);
+  expect(observe(measurement(165, 166))).toBe(false);
+  expect(observe(measurement(200, 170))).toBe(false);
+  expect(observe(measurement(171, 172))).toBe(false);
+  expect(observe(measurement(173, 174))).toBe(true);
+  expect(observe(measurement(173, 175))).toBe(true);
+  expect(observe(measurement(169, 176))).toBe(false);
+  expect(observe({ ...measurement(176, 177), health: { status: 'healthy' } })).toBe(false);
+  expect(observe(measurement(178, 179))).toBe(false);
+  expect(observe({ ...measurement(180, 181), infrastructure: { ready: false } })).toBe(false);
+  expect(observe(measurement(182, 183))).toBe(false);
+});
+
+it('binds the vendored stop to the physical runtime and exact handles behind an imported alias', () => {
+  const target = { project: 'logical', stack: 'local', keepInfrastructure: true };
+  const scope = { project: 'physical', stack: 'build' };
+  const launch = { scope, generations: new Map([['app-1', 'first'], ['app-2', 'second']]) };
+  const local = { node: 'local', runtime: { ...scope, phase: 'running' }, applications: ['app-2', 'app-1'] };
+  const review = { ...target, digest: '1'.repeat(64), targets: [local] };
+  expect(reviewedSdkStop(target, review, launch)).toEqual({ target, digest: review.digest, generations: [...launch.generations] });
+  for (const delta of [
+    { runtime: { ...target, phase: 'running' } }, { runtime: { ...scope, phase: 'stopping' } },
+    { applications: ['app-1'] }, { applications: ['app-2', 'app-2'] }, { applications: ['app-1', 'other'] },
+  ]) expect(() => reviewedSdkStop(target, { ...review, targets: [{ ...local, ...delta }] }, launch)).toThrow(/stop review/);
+});
+
+it.each(['isolated', 'hoisted'])('replaces committed vendored dependencies and restores the installed graph on a confirmed failure (%s)', async linker => {
+  await installVendored(linker);
+  const previous = path.join(root, 'previous');
+  await exec('git', ['clone', '-q', '--no-hardlinks', consumer, previous]);
+  const locator = path.join(consumer, 'node_modules/.pnpm/lock.yaml');
+  const old = await fs.readFile(locator);
+  const before = createRequire(path.join(consumer, 'package.json')).resolve('@omnitron-dev/lumen');
+  const original = await fs.readFile(before);
+  const archive = path.join(root, 'archived-lumen');
+  await fs.writeFile(path.join(archive, 'package/dist/index.js'), 'export const value = 18;\n');
+  await create({ cwd: archive, file: path.join(consumer, 'vendor/next.tgz'), gzip: true, portable: true }, ['package']);
+  const workspace = path.join(consumer, 'pnpm-workspace.yaml');
+  await fs.writeFile(workspace, (await fs.readFile(workspace, 'utf8')).replace('vendor/lumen.tgz', 'vendor/next.tgz'));
+  const manifest = path.join(consumer, 'package.json');
+  const pkg = await json(manifest);
+  await write(manifest, { ...pkg, scripts: { ...pkg.scripts, postinstall: 'node check-package.js' } });
+  await fs.writeFile(path.join(consumer, 'check-package.js'), 'throw Error("package verification failed");\n');
+  const commit = async () => {
+    await exec('pnpm', ['install', '--offline', '--lockfile-only', '--ignore-scripts'], { cwd: consumer });
+    await exec('git', ['add', '.'], { cwd: consumer });
+    await exec('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '-qm', 'Select next archive'], { cwd: consumer });
+  };
+  await commit();
+  const args = ['vendored', '--project-dir', consumer, '--previous', previous];
+  const review = async () => {
+    const { stdout } = await runCli('sdk', ...args, '--check');
+    return JSON.parse(stdout).digest;
+  };
+  const apply = (digest: string) => sdkCommand([...args, '--review', digest]);
+  await expect(runCli('sdk', ...args, '--stack', 'dev', '--start-stopped', '--check'))
+    .rejects.toThrow(/requires the current execution owner/);
+  const digest = await review();
+  const targetLock = await distribution();
+  const lifecycle = path.join(consumer, 'check-package.js');
+  const expected = await fs.readFile(lifecycle);
+  await fs.appendFile(lifecycle, '// concurrent change\n');
+  await expect(apply(digest)).rejects.toThrow(/clean vendored checkouts/);
+  expect(await fs.readFile(locator)).toEqual(old);
+  await fs.writeFile(lifecycle, expected);
+  await fs.writeFile(before + '.changed', 'export const value = 999;\n');
+  await fs.rename(before + '.changed', before);
+  await expect(apply(digest)).rejects.toThrow(/differs from its verified archive/);
+  expect(await fs.readFile(before, 'utf8')).toContain('999');
+  await fs.writeFile(before, original);
+  await expect(apply(digest)).rejects.toThrow(/Previous SDK bytes and dependency bindings were restored/);
+  expect(await fs.readFile(locator)).toEqual(old);
+  expect(await fs.readFile(before)).toEqual(original);
+  expect(await distribution()).toEqual(targetLock);
+  expect((await exec(process.execPath, ['build.js'], { cwd: consumer })).stdout).toContain('Built with SDK value 7');
+  await write(manifest, pkg);
+  await commit();
+  // A lost cleanup after a successful restore must survive an unrelated,
+  // stale application request until a new review actually matches.
+  const restored = (await sdkTransitionStatus(consumer))!;
+  const pending = path.join(previous, '.omnitron/dev-sdk/pending-selection');
+  const marker = JSON.stringify({ root: consumer, id: restored.id }) + '\n';
+  await fs.writeFile(pending, marker, { mode: 0o600, flag: 'wx' });
+  await expect(apply(digest)).rejects.toThrow(/reviewed vendored selection changed/);
+  expect(await fs.readFile(pending, 'utf8')).toEqual(marker);
+  const accepted = await review();
+  await apply(accepted);
+  expect(await exists(pending)).toBe(false);
+  expect(await inspectSdk(consumer)).toMatchObject({ mode: 'vendored', verifiedImports: 1 });
+  expect((await exec(process.execPath, ['build.js'], { cwd: consumer })).stdout).toContain('Built with SDK value 18');
+
+  // Interrupt exactly at a durable request boundary. No daemon, fake owner
+  // or socket is involved. The actual CLI must refuse all dependency writes.
+  const stack = 'dev', scope = { project: 'physical', stack: 'source' };
+  const target = { project: 'example', stack, workingTree: true, infrastructure: 'preserve' };
+  const launch = { target, scope, stop: 'original', applications: [['api', ['api', 'old']]], digest };
+  const id = (await sdkTransitionStatus(consumer))!.id;
+  await verifySdkInstallation(consumer, id);
+  const unexpected = path.join(consumer, 'node_modules/foreign-output');
+  await fs.writeFile(unexpected, 'concurrent writer');
+  await expect(verifySdkInstallation(consumer, id)).rejects.toThrow(/installed SDK tree/);
+  await fs.unlink(unexpected);
+  await verifySdkInstallation(consumer, id);
+  const file = path.join(consumer, '.omnitron/dev-sdk/start-attempts.json');
+  const attempt = { protocol: 1, mode: 'vendored', transition: id, state: 'requested', stop: launch.stop,
+    target, digest, review: accepted, distribution: { directory: consumer },
+    profile: { root: consumer, source: previous }, launch: { ...launch, stack } };
+  await fs.writeFile(file, JSON.stringify({ 'example/dev': attempt }), { mode: 0o600 });
+  await expect(inspectSdk(consumer, stack)).rejects.toThrow(/No confirmed vendored SDK launch/);
+  await expect(fenceSdkLaunch(consumer, id, launch, digest)).rejects.toThrow(/Cannot fence/);
+  await fenceSdkLaunch(consumer, id, launch, accepted);
+  await expect(initialize()).rejects.toThrow(/new confirmed owner stop/);
+  const installed = await fs.readFile(locator);
+  const transitionFile = path.join(consumer, '.omnitron/dev-sdk/transition.json');
+  const fenced = await fs.readFile(transitionFile);
+  const stopped = { scope, stack, stop: launch.stop, applications: new Map([['api', ['api', 'old']]]) };
+  await expect(releaseSdkLaunch(consumer, id, launch, stopped)).rejects.toThrow(/new confirmed stop/);
+  await expect(releaseSdkLaunch(consumer, id, launch, { ...stopped, stop: 'other', scope: target }))
+    .rejects.toThrow(/new confirmed stop/);
+  await expect(releaseSdkLaunch(consumer, id, launch, { ...stopped, stop: 'other', applications: new Map() }))
+    .rejects.toThrow(/new confirmed stop/);
+  await expect(recoverSdkTransition(consumer)).rejects.toThrow(/new confirmed owner stop/);
+  await expect(sdkCommand(['reconcile', '--project-dir', consumer, '--stack', stack])).rejects.toThrow(/no durably acknowledged/);
+  for (const opts of [[], ['--stack', stack], ['--stack', 'another']]) {
+    await expect(sdkCommand(['recover', '--project-dir', consumer, ...opts])).rejects.toThrow(/new confirmed owner stop/);
+  }
+  await expect(apply(digest)).rejects.toThrow(/new confirmed owner stop/);
+  const generations = [['api', 'new']];
+  const acknowledged = { ...attempt, state: 'acknowledged', generations };
+  const confirm = () => sdkCommand(['reconcile', '--project-dir', consumer, '--stack', stack]);
+  await write(file, { 'example/dev': acknowledged });
+  await expect(confirm()).rejects.toThrow(/no longer names/);
+  const prepareDev = () => sdkCommand(['prepare', source, '--project-dir', consumer]);
+  await expect(prepareDev()).rejects.toThrow(/requires a confirmed vendored SDK launch/);
+  await write(file, { 'example/dev': { ...acknowledged, review: digest } });
+  await expect(confirm()).rejects.toThrow(/no longer names/);
+  expect(await fs.readFile(transitionFile)).toEqual(fenced);
+  const stopIntent = { target: { project: 'example', stack, keepInfrastructure: true }, digest, generations };
+  await expect(fenceSdkStop(consumer, id, accepted, stopIntent)).rejects.toThrow(/does not match/);
+  await expect(acknowledgeSdkLaunch(consumer, id, accepted, [['api', 'old']])).rejects.toThrow(/Cannot acknowledge/);
+  await acknowledgeSdkLaunch(consumer, id, accepted, generations);
+  await expect(acknowledgeSdkLaunch(consumer, id, accepted, generations)).rejects.toThrow(/Cannot acknowledge/);
+  const swapped = [['api', 'foreign']];
+  await write(file, { 'example/dev': { ...acknowledged, generations: swapped } });
+  await expect(confirm()).rejects.toThrow(/no longer names/);
+  await write(file, { 'example/dev': { ...acknowledged, state: 'confirmed', generations: swapped } });
+  await expect(inspectSdk(consumer, stack)).rejects.toThrow(/no longer names/);
+  await expect(prepareDev()).rejects.toThrow(/no longer names/);
+  await expect(fenceSdkStop(consumer, id, accepted, { ...stopIntent, generations: swapped })).rejects.toThrow(/does not match/);
+  await fenceSdkStop(consumer, id, accepted, stopIntent);
+  await expect(fenceSdkStop(consumer, id, accepted, stopIntent)).rejects.toThrow(/already issued/);
+  const stopping = await fs.readFile(transitionFile);
+  // Even a complete write-back of the earlier reply cannot retract the stop.
+  await write(file, { 'example/dev': { ...acknowledged, state: 'confirmed' } });
+  await expect(inspectSdk(consumer, stack)).rejects.toThrow(/stop was requested/);
+  await expect(prepareDev()).rejects.toThrow(/stop was requested/);
+  await write(file, { 'example/dev': acknowledged });
+  await expect(confirm()).rejects.toThrow(/stop was requested/);
+  for (const state of ['stop-requested', 'acknowledged']) {
+    await write(file, { 'example/dev': { ...acknowledged, state, stopIntent } });
+    const retained = await fs.readFile(file);
+    await expect(runCli('sdk', 'reconcile', '--project-dir', consumer, '--stack', stack)).rejects.toThrow(/stop was requested/);
+    await expect(sdkCommand(['recover', '--project-dir', consumer])).rejects.toThrow(/new confirmed owner stop/);
+    expect(await fs.readFile(file)).toEqual(retained);
+  }
+  expect(await fs.readFile(transitionFile)).toEqual(stopping);
+  expect(await fs.readFile(locator)).toEqual(installed);
+  await releaseSdkLaunch(consumer, id, { ...launch, generations, stopIntent }, { ...stopped, stop: 'next' });
+  await recoverSdkTransition(consumer);
+  expect(await fs.readFile(locator)).toEqual(old);
+}, 180_000);
 
 it.each(['vendored', 'registry'])('proves a running peer inherits verified %s archives and rejects redirected bindings', async mode => {
   const peer = consumer;

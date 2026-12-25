@@ -16,6 +16,7 @@ export const STANDBY_OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({
 export const OWNER_CAPABILITIES: ExecutionCapabilities = Object.freeze({
   ...STANDBY_OWNER_CAPABILITIES, processPoolResize: 1, applicationTopology: 1, executionScopes: 1,
   applicationRuntimeResolution: 2, sourceRefresh: 1, sourceWatchSuspension: 1, rollbackFacts: 1,
+  readinessFailureSamples: 1,
 });
 
 export function readExecutionCapabilities(value: unknown): ExecutionCapabilities {

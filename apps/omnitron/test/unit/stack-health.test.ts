@@ -1,5 +1,9 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
-import { observeStackHealth } from '../../src/project/stack-health.js';
+import { ReadinessMonitor } from '../../src/health/readiness.js';
+import { observeStackHealth, type HealthAnswers } from '../../src/project/stack-health.js';
 import { ProjectService } from '../../src/services/project.service.js';
 import { stackHealthReading } from '../../src/shared/stack-reading.js';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
@@ -23,6 +27,74 @@ it('does not promote missing, foreign or unreadable health to healthy', () => {
     expect(observeStackHealth(info, new Map([['local', answers]]), at).health?.status).toBe('unknown');
   }
 });
+
+it('retains HTTP failure times across cached reads only for the current local generation and excludes transport errors', async () => {
+  const requests: number[] = [];
+  const server = createServer((_request, response) => {
+    requests.push(Date.now());
+    response.writeHead(503, { connection: 'close' });
+    response.end();
+  });
+  const close = async () => {
+    if (!server.listening) return;
+    const closed = once(server, 'close');
+    server.close();
+    await closed;
+  };
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw Error('Expected a loopback TCP listener');
+    const app = { ...info.apps[0]!, generation: 'current' };
+    const current = { ...info, apps: [app] };
+    const monitor = new ReadinessMonitor();
+    const entry = { name: app.handleKey, readiness: { intervalMs: 1000, probes: [
+      { type: 'http' as const, name: 'ready', url: `http://127.0.0.1:${address.port}/ready` },
+    ] } };
+    const measure = () => monitor.check(app, entry, app.generation);
+    const observe = (answer: HealthAnswers[string], inventory: IStackInfo = current) =>
+      observeStackHealth(inventory, new Map([['local', { [app.handleKey]: answer }]]), new Date().toISOString()).health!.apps[0]!;
+
+    const first = await measure();
+    const sample = observe({ ...first, generation: app.generation });
+    expect(sample.status).toBe('unhealthy');
+    expect(sample.checks[0]?.message).toContain('returned 503');
+    expect(first.failedProbes).toEqual([{ probe: 'ready', measuredAt: expect.any(Number) }]);
+    const measuredAt = first.failedProbes![0]!.measuredAt;
+    expect(measuredAt).toBeGreaterThanOrEqual(requests[0]!);
+    expect(measuredAt).toBeLessThanOrEqual(first.timestamp);
+    expect(sample.failedProbes).toEqual([{ probe: 'ready', measuredAt }]);
+    const cached = await measure();
+    expect(requests).toHaveLength(1);
+    expect(observe({ ...cached, generation: app.generation }).failedProbes).toEqual([{ probe: 'ready', measuredAt }]);
+
+    expect(observe({ ...first, generation: 'previous' }).failedProbes).toBeUndefined();
+    expect(observe(first).failedProbes).toBeUndefined();
+    expect(observe({ ...first, generation: app.generation }, info).failedProbes).toBeUndefined();
+    expect(observe({ generation: app.generation, status: first.status, checks: first.checks }).failedProbes).toBeUndefined();
+
+    await delay(1050);
+    const second = await measure();
+    expect(requests).toHaveLength(2);
+    expect(second.failedProbes?.[0]?.measuredAt).toBeGreaterThan(measuredAt);
+    expect(second.failedProbes?.[0]?.measuredAt).toBeGreaterThanOrEqual(requests[1]!);
+    expect(observe({ ...second, generation: app.generation }).failedProbes).toEqual(second.failedProbes);
+
+    await close();
+    await delay(1050);
+    const disconnected = await measure();
+    expect(disconnected.failedProbes).toBeUndefined();
+    const unavailable = observe({ ...disconnected, generation: app.generation });
+    expect(unavailable.status).toBe('unhealthy');
+    expect(unavailable.checks[0]?.message).toContain('http_unavailable');
+    expect(unavailable.failedProbes).toBeUndefined();
+    expect(requests).toHaveLength(2);
+  } finally {
+    await close();
+  }
+}, 10_000);
+
 it('accepts legacy readings but never joins a remote sample to an unverified generation', () => {
   const remote = { ...info, type: 'cluster', placements: [{ nodeKey: 'a', appsObserved: true,
     apps: [{ name: 'api', expected: true, process: { name: 'sample/dev/api', status: 'online', generation: 'new' } },

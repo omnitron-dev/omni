@@ -37,7 +37,7 @@ import type { ProcessOutputContext } from '@omnitron-dev/titan-pm';
  *     → Two Netron instances: PM management plane + app HTTP data plane
  */
 
-import { ReadinessMonitor } from '../health/readiness.js';
+import { ReadinessMonitor, type ReadinessMeasurement } from '../health/readiness.js';
 import { FileWatcher } from './file-watcher.js';
 import type { ResumeSourceWatch, SourceChangeRequest, SourceRefreshReceipt, SourceWatchObservation, SourceWatchReceipt, SuspendSourceWatch, WatchedApplication } from '../shared/dto/services.js';
 import fs from 'node:fs';
@@ -210,7 +210,7 @@ function mapStrategy(strategy: string): SupervisionStrategy {
 
 export { effectiveAppName, ensureNamespacedEntry } from './app-name.js';
 
-type ApplicationHealth = IHealthStatus & Pick<ProcessInfoDto, 'generation'>;
+type ApplicationHealth = ReadinessMeasurement & Pick<ProcessInfoDto, 'generation'>;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -2697,10 +2697,15 @@ export class OrchestratorService extends EventEmitter {
         for (const [pool, instance] of handle.topologyPools) {
           answers.push([pool, poolHealth((instance as unknown as { metrics?: IPoolMetrics }).metrics)] as const);
         }
-        if (handle.entry && this.readinessMonitor.isConfigured(handle.entry)) answers.push(['readiness', await this.readinessMonitor.check(handle, handle.entry, handle.healthRunId)]);
+        const readiness = handle.entry && this.readinessMonitor.isConfigured(handle.entry)
+          ? await this.readinessMonitor.check(handle, handle.entry, handle.healthRunId) : undefined;
+        if (readiness) answers.push(['readiness', readiness]);
         const health = handle.status !== 'online' ? notRunningHealth(handle.status)
           : answers.length > 0 ? combineProcessHealth(answers) : null;
-        result[appName] = health;
+        // Process aggregation has its own clock. Only owner probes can attest
+        // distinct failures, even if a child returns similarly named fields.
+        result[appName] = health && handle.status === 'online' && readiness?.failedProbes
+          ? { ...health, failedProbes: readiness.failedProbes } : health;
       } else {
         const runId = handle.healthRunId;
         const declaration = handle.entry;

@@ -3,6 +3,7 @@ import { open } from 'node:fs/promises';
 import path from 'node:path';
 import type { IHealthCheck, IHealthStatus } from '@omnitron-dev/titan-pm';
 import type { IEcosystemAppEntry } from '../config/types.js';
+import type { FailedReadinessProbe } from '../shared/dto/project.js';
 import { worstVerdict } from '../orchestrator/app-health.js';
 import { validateReadiness, validateHeartbeat, type AppReadinessConfig, type ReadinessProbe } from './contracts.js';
 
@@ -10,12 +11,17 @@ const MAX_BODY = 64 * 1024;
 const verdict = (checks: IHealthCheck[]): IHealthStatus['status'] =>
   checks.some((c) => c.status === 'fail') ? 'unhealthy' : checks.some((c) => c.status === 'warn') ? 'degraded' : 'healthy';
 
-async function httpProbe(probe: Extract<ReadinessProbe, { type: 'http' }>, timeout: number): Promise<IHealthCheck[]> {
+export type ReadinessMeasurement = IHealthStatus & { failedProbes?: FailedReadinessProbe[] };
+
+async function httpProbe(probe: Extract<ReadinessProbe, { type: 'http' }>, timeout: number, failures: FailedReadinessProbe[]): Promise<IHealthCheck[]> {
   const url = new URL(probe.url);
   const target = url.origin + url.pathname; // Query strings can contain credentials; never return them.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
-  const fail = (message: string): IHealthCheck[] => [{ name: probe.name, status: 'fail', message }];
+  const fail = (message: string): IHealthCheck[] => {
+    failures.push({ probe: probe.name, measuredAt: Date.now() });
+    return [{ name: probe.name, status: 'fail', message }];
+  };
   let response: Response | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
@@ -46,7 +52,8 @@ async function httpProbe(probe: Extract<ReadinessProbe, { type: 'http' }>, timeo
   } catch (error) {
     const code = (error as { cause?: { code?: unknown } })?.cause?.code;
     const cause = typeof code === 'string' && /^[A-Z0-9_]{1,40}$/.test(code) ? code : 'connection failed';
-    return fail(`http_unavailable: ${target} ${controller.signal.aborted ? `did not answer within ${timeout} ms` : cause}. Check the process, listener and network.`);
+    // No completed response. This blocks readiness without authorizing a stop.
+    return [{ name: probe.name, status: 'fail', message: `http_unavailable: ${target} ${controller.signal.aborted ? `did not answer within ${timeout} ms` : cause}. Check the process, listener and network.` }];
   } finally {
     controller.abort();
     clearTimeout(timer);
@@ -55,7 +62,7 @@ async function httpProbe(probe: Extract<ReadinessProbe, { type: 'http' }>, timeo
   }
 }
 
-async function heartbeatProbe(probe: Extract<ReadinessProbe, { type: 'heartbeat' }>, cwd: string, runId: string | undefined): Promise<IHealthCheck[]> {
+async function heartbeatProbe(probe: Extract<ReadinessProbe, { type: 'heartbeat' }>, cwd: string, runId: string | undefined, failures: FailedReadinessProbe[]): Promise<IHealthCheck[]> {
   const fail = (message: string): IHealthCheck[] => [{ name: probe.name, status: 'fail', message }];
   let file: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -79,6 +86,7 @@ async function heartbeatProbe(probe: Extract<ReadinessProbe, { type: 'heartbeat'
     if (now - value.timestamp >= probe.maxAgeMs) return fail(`heartbeat_stale: no completed report within ${probe.maxAgeMs} ms; last report ${new Date(value.timestamp).toISOString()}. Inspect the worker's last cycle and dependency failures.`);
     const checks: IHealthCheck[] = (value.checks ?? []).map((check) => ({ ...check, name: `${probe.name}: ${check.name}` }));
     const status = worstVerdict([value.status, verdict(checks)]);
+    if (status === 'unhealthy') failures.push({ probe: probe.name, measuredAt: value.timestamp });
     if (status !== verdict(checks)) checks.push({ name: probe.name, status: status === 'unhealthy' ? 'fail' : 'warn', message: `The worker reports ${value.status}; inspect its cycle logs.` });
     checks.unshift({ name: `${probe.name}: freshness`, status: 'pass', message: `This launch reported at ${new Date(value.timestamp).toISOString()}; maximum age ${probe.maxAgeMs} ms.` });
     return checks;
@@ -91,24 +99,25 @@ async function heartbeatProbe(probe: Extract<ReadinessProbe, { type: 'heartbeat'
 }
 
 /** Exposed for preflight checks. Every measurement is bounded and returns actionable failures. */
-export async function checkReadiness(config: AppReadinessConfig | undefined, cwd: string, runId?: string): Promise<IHealthStatus> {
+export async function checkReadiness(config: AppReadinessConfig | undefined, cwd: string, runId?: string): Promise<ReadinessMeasurement> {
   if (!config) return { timestamp: Date.now(), status: 'degraded', checks: [{ name: 'readiness', status: 'warn', message: 'readiness_not_configured: this classic application has no process health channel. Declare readiness.probes in its ecosystem entry; online alone proves only that the process runs.' }] };
   try { validateReadiness(config); }
   catch { return { timestamp: Date.now(), status: 'unhealthy', checks: [{ name: 'readiness', status: 'fail', message: 'readiness_invalid: correct the application readiness configuration; supported probes are http and heartbeat.' }] }; }
   const checks: IHealthCheck[] = [];
+  const failedProbes: FailedReadinessProbe[] = [];
   // Four probes at a time; a large declaration cannot create unbounded socket fan-out.
   for (let offset = 0; offset < config.probes.length; offset += 4) {
     const answers = await Promise.all(config.probes.slice(offset, offset + 4).map((probe) => probe.type === 'http'
-      ? httpProbe(probe, config.timeoutMs ?? 3000)
-      : heartbeatProbe(probe, cwd, runId)));
+      ? httpProbe(probe, config.timeoutMs ?? 3000, failedProbes)
+      : heartbeatProbe(probe, cwd, runId, failedProbes)));
     checks.push(...answers.flat());
   }
-  return { timestamp: Date.now(), status: verdict(checks), checks };
+  return { timestamp: Date.now(), status: verdict(checks), checks, ...(failedProbes.length && { failedProbes }) };
 }
 
 /** Per-launch/config cache with shared in-flight work; a re-read never reuses an old declaration's verdict. */
 export class ReadinessMonitor {
-  private readonly cache = new WeakMap<object, { key: string; expires: number; result?: IHealthStatus; pending?: Promise<IHealthStatus> }>();
+  private readonly cache = new WeakMap<object, { key: string; expires: number; result?: ReadinessMeasurement; pending?: Promise<ReadinessMeasurement> }>();
   private operatorDeclarations: Record<string, AppReadinessConfig> = {};
 
   /** Fallback declarations never replace application-owned readiness or native domain health. */
@@ -126,7 +135,7 @@ export class ReadinessMonitor {
     return Boolean(entry.readiness ?? this.operatorDeclarations[entry.name]);
   }
 
-  check(owner: object, entry: IEcosystemAppEntry, runId?: string): Promise<IHealthStatus> {
+  check(owner: object, entry: IEcosystemAppEntry, runId?: string): Promise<ReadinessMeasurement> {
     const config = entry.readiness ?? this.operatorDeclarations[entry.name];
     const key = JSON.stringify([entry.cwd, config, runId]);
     let cached = this.cache.get(owner);

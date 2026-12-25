@@ -5,6 +5,7 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { pLimit } from '@omnitron-dev/common';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -180,8 +181,112 @@ export async function sdkTransitionStatus(root, verify = false) {
   if (selected && verify) await verifyGuards(selected.proof);
   if (selected?.journal.phase === 'superseded') await sdkAdoptionTransition(root);
   return selected && { id: selected.journal.id, phase: selected.journal.phase, source: selected.proof.source,
+    ...(selected.journal.launch && { launch: selected.journal.launch, review: selected.proof.preparation?.intent }),
     ...(selected.journal.phase === 'superseded' && { adoption: { review: selected.journal.adoption.review,
       launch: 'unconfirmed', history: selected.journal.adoption.history } }) };
+}
+
+// Committing dependency bytes does not mean it is safe to replace them again.
+// Keep this fence in the transition itself, independent of the mutable reply
+// log and of whether the next process can discover an owner socket.
+export async function fenceSdkLaunch(root, id, start, review) {
+  const selected = await load(root);
+  if (selected?.journal.phase !== 'committed' || selected.journal.id !== id || selected.journal.launch ||
+      selected.journal.launchStop || !/^[a-f0-9]{64}$/.test(review ?? '') || selected.proof.preparation?.intent !== review)
+    throw Error('Cannot fence an inactive or already launched SDK transition');
+  const { target, stop, scope, applications, digest } = start;
+  selected.journal.launch = { target, stop, scope, applications, digest };
+  await atomic(state(root), selected.journal);
+}
+
+// Only the original start RPC can supply these identities. Neither polling
+// the owner nor editing the independent attempt log can reconstruct its reply.
+export async function acknowledgeSdkLaunch(root, id, review, generations) {
+  const selected = await load(root);
+  const launch = selected?.journal.launch;
+  if (!launch || launch.generations || launch.stopIntent || selected.journal.id !== id ||
+      selected.journal.phase !== 'committed' || selected.proof.preparation?.intent !== review ||
+      !Array.isArray(generations) || generations.length !== launch.applications.length ||
+      launch.applications.some(([key, [, prior]]) => !generations.some(([name, generation]) =>
+        name === key && typeof generation === 'string' && generation && generation !== prior)))
+    throw Error('Cannot acknowledge these SDK generations for the retained launch');
+  launch.generations = generations;
+  await atomic(state(root), selected.journal);
+}
+
+// The timestamp of a stack poll can advance while the owner serves the same
+// cached probe. Keep only a continuous failure of the same generation and
+// probe. Missing evidence, recovery or a backwards clock breaks the chain.
+export function trackSdkFailures(generations, launchedAt) {
+  let previous = new Map();
+  return info => {
+    const current = new Map(), observed = Date.parse(info.health?.observedAt);
+    if (info.infrastructure?.ready && info.health?.status === 'unhealthy' && observed >= launchedAt) {
+      for (const app of info.health.apps) {
+        if (app.node !== 'local' || app.status !== 'unhealthy' || !app.checks.some(check => check.status === 'fail')) continue;
+        const row = info.apps.find(candidate => candidate.name === app.name);
+        if (!row?.generation || generations.get(row.handleKey) !== row.generation) continue;
+        for (const { probe, measuredAt } of app.failedProbes ?? []) {
+          if (typeof probe !== 'string' || !probe || !Number.isSafeInteger(measuredAt) ||
+              measuredAt < launchedAt || measuredAt > observed) continue;
+          const key = JSON.stringify([row.handleKey, row.generation, probe]);
+          const prior = previous.get(key);
+          if (current.has(key)) throw Error('Duplicate SDK probe identity');
+          current.set(key, { measuredAt, confirmed: !!prior && (measuredAt > prior.measuredAt ||
+            measuredAt === prior.measuredAt && prior.confirmed) });
+        }
+      }
+    }
+    previous = current;
+    return [...current.values()].some(sample => sample.confirmed);
+  };
+}
+
+export function reviewedSdkStop(target, review, launch) {
+  const local = review.targets?.[0], runtime = local?.runtime;
+  if (target.keepInfrastructure !== true || review.project !== target.project || review.stack !== target.stack ||
+      review.keepInfrastructure !== true || review.targets?.length !== 1 || local.node !== 'local' || local.reason ||
+      !/^[a-f0-9]{64}$/.test(review.digest ?? '') || runtime?.phase !== 'running' ||
+      runtime.project !== launch.scope.project || runtime.stack !== launch.scope.stack ||
+      !Array.isArray(local.applications) || local.applications.length !== launch.generations.size ||
+      new Set(local.applications).size !== launch.generations.size ||
+      local.applications.some(key => !launch.generations.get(key)))
+    throw Error('Application-only stop review differs from the launched SDK consumers');
+  return { target, digest: review.digest, generations: [...launch.generations] };
+}
+
+// The stop may have succeeded even when its RPC reply is lost. A previous
+// copy of the start log must never be able to confirm those generations.
+export async function fenceSdkStop(root, id, review, stopIntent) {
+  const selected = await load(root);
+  const launch = selected?.journal.launch;
+  if (!launch || launch.stopIntent || selected.journal.id !== id || selected.journal.phase !== 'committed' ||
+      selected.proof.preparation?.intent !== review || stopIntent.target.project !== launch.target.project ||
+      stopIntent.target.stack !== launch.target.stack || stopIntent.target.keepInfrastructure !== true ||
+      !/^[a-f0-9]{64}$/.test(stopIntent.digest ?? '') || !launch.generations ||
+      !isDeepStrictEqual(stopIntent.generations, launch.generations))
+    throw Error('The SDK stop intent does not match the current launch or was already issued');
+  launch.stopIntent = stopIntent;
+  await atomic(state(root), selected.journal);
+}
+
+// Caller holds the consumer lock and obtained a fresh completed stop from the
+// execution owner. Never release on an offline app list or the pre-start stop.
+export async function releaseSdkLaunch(root, id, launch, stopped) {
+  const selected = await load(root);
+  const { journal } = selected ?? {};
+  if (journal?.phase !== 'committed' || journal.id !== id || !journal.launch || !isDeepStrictEqual(journal.launch, launch) ||
+      !stopped?.stop || stopped.stop === launch.stop || stopped.stack !== launch.target.stack ||
+      !isDeepStrictEqual(stopped.scope, launch.scope) || stopped.applications.size !== launch.applications.length ||
+      launch.applications.some(([key, [name]]) => stopped.applications.get(key)?.[0] !== name))
+    throw Error('A new confirmed stop of the same SDK consumers is required');
+  journal.launchStop = stopped.stop;
+  delete journal.launch;
+  await atomic(state(root), journal);
+}
+
+function requireReleasedLaunch(selected) {
+  if (selected?.journal.launch) throw Error('A new confirmed owner stop is required before changing SDK dependencies');
 }
 
 async function attemptsBytes(root) {
@@ -276,8 +381,18 @@ async function transitionCache(root, source) {
   return cache;
 }
 const outerPaths = paths => [...new Set(paths)].filter(file => !paths.some(parent => parent !== file && inside(parent, file)));
-async function predecessor(root) {
+async function predecessor(root, stopped) {
   const prior = await load(root);
+  // A detached development snapshot may retain the launch fence itself as
+  // predecessor. It never releases it to an offline recovery command.
+  if (stopped) {
+    const launch = prior?.journal.launch;
+    if (prior?.journal.phase !== 'committed' || prior.journal.id !== stopped.id ||
+        !launch?.generations || launch.stopIntent || !stopped.stop || stopped.stop === launch.stop ||
+        stopped.stack !== launch.target.stack || !same(stopped.scope, launch.scope) ||
+        !same(stopped.generations, launch.generations))
+      throw Error('The confirmed SDK stop no longer matches the previous launch');
+  } else requireReleasedLaunch(prior);
   if (prior && !sdkTransitionSettled(prior.journal.phase)) throw Error('SDK transition is unfinished; run sdk recover before another selection');
   if (prior?.journal.phase === 'superseded') await sdkAdoptionTransition(root);
   return prior;
@@ -306,12 +421,12 @@ async function retainEntry(entry, destination, previous, signal) {
   if (!same(await measure(destination, signal), entry.before)) throw Error('SDK before-image copy verification failed: ' + entry.path);
 }
 /**
- * @param {{ root: string, source: string, paths: string[], guards: string[], detached?: boolean, intent?: string, signal?: AbortSignal,
+ * @param {{ root: string, source: string, paths: string[], guards: string[], detached?: boolean, intent?: string, signal?: AbortSignal, stopped?: object,
  * progress?: (event: { phase: 'inventory' | 'retain' | 'verify' | 'prepared', paths: number, bytes?: number }) => void }} options
  */
-export async function prepareSdkTransition({ root, source, paths, guards, progress, detached = false, intent, signal }) {
+export async function prepareSdkTransition({ root, source, paths, guards, progress, detached = false, intent, signal, stopped }) {
   signal?.throwIfAborted();
-  const previous = await predecessor(root);
+  const previous = await predecessor(root, detached && intent && stopped);
   const cache = await transitionCache(root, source);
   await sdkDirectory(cache); await owned(cache, true, false);
   await owned(path.dirname(state(root)), true, false);
@@ -362,7 +477,7 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
 }
 
 /** Re-discover the selection before calling this. Always hash the actual saved bytes, including absent paths. */
-export async function readPreparedSdkTransition({ root, source, paths, guards, intent }, token, signal = undefined) {
+export async function readPreparedSdkTransition({ root, source, paths, guards, intent, stopped = undefined }, token, signal = undefined) {
   const match = /^([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.([a-f0-9]{64})$/.exec(token);
   if (!match) throw Error('Use the complete SDK preparation token from sdk prepare');
   const cache = await transitionCache(root, source);
@@ -372,7 +487,7 @@ export async function readPreparedSdkTransition({ root, source, paths, guards, i
   const proof = await readProof(journal);
   if (await stat(path.join(snapshot, 'claimed'))) throw Error('SDK preparation has already been used');
   if (proof.preparation?.version !== 1 || !intent || proof.preparation.intent !== intent ||
-      proof.preparation.previous !== receiptDigest(await predecessor(root)) ||
+      proof.preparation.previous !== receiptDigest(await predecessor(root, stopped)) ||
       !same(proof.entries.map(item => item.path).sort(), outerPaths(paths).sort()) ||
       !same(proof.guards.map(item => item.path).sort(), [...new Set(guards)].sort()))
     throw Error('SDK preparation no longer matches the selected revision, package inputs, paths or previous transition');
@@ -387,17 +502,20 @@ export async function readPreparedSdkTransition({ root, source, paths, guards, i
  * The caller holds both workspace locks through the first writer. An admitted
  * source fence and prepared journal survive a crash and are understood by recover.
  * @param {any} transition
- * @param {{ signal?: AbortSignal, admit?: () => Promise<void>, fence?: () => Promise<void>, unfence?: () => Promise<void> }} options
+ * @param {{ signal?: AbortSignal, stopped?: object, admit?: () => Promise<void>, fence?: () => Promise<void>, unfence?: () => Promise<void> }} options
  */
-export async function beginSdkTransition(transition, { signal, admit, fence, unfence } = {}) {
+export async function beginSdkTransition(transition, { signal, stopped, admit, fence, unfence } = {}) {
   const { journal, proof } = transition;
   signal?.throwIfAborted();
   await verifyGuards(proof, signal);
   if (!same(await measurements(proof, signal), proof.entries.map(entry => entry.before)))
     throw Error('SDK files changed after retaining the before-image');
-  const previous = proof.preparation ? await predecessor(proof.root) : null;
+  const previous = proof.preparation ? await predecessor(proof.root, stopped) : null;
   if (proof.preparation && proof.preparation.previous !== receiptDigest(previous)) throw Error('SDK preparation predecessor changed');
+  if (stopped && (!previous || !admit)) throw Error('SDK predecessor requires a live stop check');
   await admit?.();
+  if (stopped && receiptDigest(await predecessor(proof.root, stopped)) !== receiptDigest(previous))
+    throw Error('SDK predecessor changed during admission');
   await verifyLocations(proof);
   signal?.throwIfAborted();
   const claim = path.join(journal.snapshot, 'claimed');
@@ -435,6 +553,18 @@ export async function finishSdkTransition(transition, committed) {
   await atomic(state(transition.proof.root), transition.journal);
 }
 
+/** Re-read the owned output receipt before handing control to a process.
+ * Do not refresh ownership from live bytes after installation. */
+export async function verifySdkInstallation(root, id, signal) {
+  const selected = await load(root);
+  if (!selected || selected.journal.id !== id || selected.journal.phase !== 'committed')
+    throw Error('The committed SDK installation changed');
+  await verifyGuards(selected.proof, signal);
+  if (!same(await measurements(selected.proof, signal), selected.journal.owned) ||
+      await fs.readFile(state(root), 'utf8') !== selected.raw)
+    throw Error('The installed SDK tree or its ownership receipt changed');
+}
+
 /** Application receipts may advance after the file selection committed. Keep
  * only that owned metadata entry current; never adopt changed build outputs. */
 export async function saveSdkBuildCheckpoint(root, checkpoint) {
@@ -463,6 +593,7 @@ export async function saveSdkBuildCheckpoint(root, checkpoint) {
 export async function recoverSdkTransition(root) {
   const selected = await load(root);
   if (!selected) throw Error('No retained SDK transition is available');
+  requireReleasedLaunch(selected);
   const { journal, proof } = selected;
   if (journal.phase === 'superseded') throw Error('This SDK transition was superseded without restoration; its uncertain attempt remains in history. Select a new SDK to retain a fresh before-image.');
   if (journal.phase === 'restored') {

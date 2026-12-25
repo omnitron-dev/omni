@@ -593,6 +593,9 @@ export interface ReleaseLaunchAttempt {
   manifestVerified: boolean;
 }
 
+/** Owner measurement time survives cache hits and repeated stack observations. */
+export interface FailedReadinessProbe { probe: string; measuredAt: number }
+
 /** Application health is an observation, separate from process lifecycle and start prerequisites. */
 export interface StackHealthObservation {
   status: 'healthy' | 'degraded' | 'unhealthy' | 'unknown' | 'not-running';
@@ -602,6 +605,7 @@ export interface StackHealthObservation {
     node: string;
     status: StackHealthObservation['status'];
     checks: Array<{ name: string; status: string; message?: string }>;
+    failedProbes?: FailedReadinessProbe[];
   }>;
 }
 

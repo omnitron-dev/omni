@@ -1,6 +1,6 @@
-import type { IStackInfo, StackHealthObservation } from '../shared/dto/project.js';
+import type { FailedReadinessProbe, IStackInfo, StackHealthObservation } from '../shared/dto/project.js';
 
-export type HealthAnswers = Record<string, { generation?: string; status: string; checks: Array<{ name: string; status: string; message?: string }> } | null>;
+export type HealthAnswers = Record<string, { generation?: string; status: string; failedProbes?: FailedReadinessProbe[]; checks: Array<{ name: string; status: string; message?: string }> } | null>;
 
 /** Exact deployment identities only. Failed reads and missing measurements remain unknown. */
 export function observeStackHealth(info: IStackInfo, sources: Map<string, HealthAnswers | null>, observedAt: string): IStackInfo {
@@ -19,7 +19,9 @@ export function observeStackHealth(info: IStackInfo, sources: Map<string, Health
     }
     if (!answer || !['healthy', 'degraded', 'unhealthy'].includes(answer.status)) return { name, node, status: 'unknown',
       checks: [{ name: 'health', status: 'warn', message: 'Application health was not observed; process liveness is not readiness.' }] };
-    return { name, node, status: answer.status as 'healthy' | 'degraded' | 'unhealthy', checks: answer.checks };
+    return { name, node, status: answer.status as 'healthy' | 'degraded' | 'unhealthy', checks: answer.checks,
+      ...(info.type === 'local' && answer.generation && answer.generation === process?.generation &&
+        answer.status === 'unhealthy' && answer.failedProbes?.length && { failedProbes: answer.failedProbes }) };
   });
   const status = summarizeHealth(apps.map(app => app.status));
   return { ...info,

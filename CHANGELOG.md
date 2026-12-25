@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.36] - 2026-12-25
+
+### Added
+
+- Lumen can bundle a site-wide client stylesheet with the existing static stylesheet and omit redundant code line wrappers. Both options are opt-in.
+- The SDK CLI can prepare a verified registry rollback snapshot while the application is running and revalidate it before a reviewed transition.
+
+### Changed
+
+- Lumen prioritizes critical server-rendered styles ahead of module hints, reduces repeated work during parsing and indexing, and reuses output directories during publication.
+
 ## [0.4.35] - 2026-12-25
 
 ### Added

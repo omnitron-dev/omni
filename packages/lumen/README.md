@@ -159,6 +159,10 @@ Both optimizations are opt-in. External styles share fingerprinted CSS between p
 
 With `externalSsrStyles`, syntax highlighting in document code blocks shares the generated `lumen-styles` stylesheet across languages. Lumen includes only token styles used by rendered articles. Prism applies the light and dark colors to the static markup before hydration. Copying, line numbers and Twoslash annotations use the same source as inline highlighting. Custom layouts calling `renderCodeBlockHtml` directly keep inline token styles by default.
 
+For a custom `clientEntry` with site-wide CSS, enable `singleClientStylesheet` together with `externalSsrStyles`. Vite includes lazy modules' styles in the initial bundle. Use this only if the styles can share one cascade and namespace. Lumen appends the adjacent bundle to the fingerprinted stylesheet before hashing. Intervening stylesheet links, leading-only rules and references to the original asset prevent concatenation. Emotion keeps its own style nodes for hydration.
+
+Set `compactCodeLines` when the site does not target `.line` or `[data-line]` in ordinary code blocks. Lumen then emits highlighted tokens and newlines directly. Blocks with directives or Twoslash retain the original wrappers. Both options default to `false`.
+
 Open Graph uses `website` on the root page, the document locale's root page, and pages with `layout: home`. Other pages use `article`. Set `ogType: website` or `ogType: article` in frontmatter to choose a type. The first explicit `og:type` meta element in the head or layout takes precedence.
 
 React 19 layout links, metadata and resource hints are rendered in the document head. Search generates a language facet and a compact title and first-level heading index for each projected locale. Rebuild and deploy the UI and index together. Link lookups use a lazy route and source index. Call `addDocument` with the updated document to invalidate those indexes after changing a path, slug or route.

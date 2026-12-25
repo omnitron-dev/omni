@@ -9,7 +9,7 @@ import type { CodeStyles } from './code-styles.js';
 /** React adapts the compiler's HTML tree; document semantics and sanitization stay in AST. */
 export function renderDocumentContent(
   ast: LumenDocumentAst,
-  options: Pick<SsrOptions, 'macros'> & { islands?: IslandRegistry; codeStyles?: CodeStyles } = {},
+  options: Pick<SsrOptions, 'macros' | 'compactCodeLines'> & { islands?: IslandRegistry; codeStyles?: CodeStyles } = {},
 ): React.ReactNode {
   function island(tag: 'div' | 'span', { node, children, ...props }: React.HTMLAttributes<HTMLElement> & ExtraProps) {
     const token = node?.properties['dataLt'];
@@ -44,7 +44,11 @@ export function renderDocumentContent(
   }
 
   // No JavaScript evaluator or document-controlled component map is supplied.
-  const tree = toHtmlTree(ast, { macros: options.macros, writeCodeStyle: options.codeStyles?.write });
+  const tree = toHtmlTree(ast, {
+    macros: options.macros,
+    writeCodeStyle: options.codeStyles?.write,
+    compactCodeLines: options.compactCodeLines,
+  });
   return toJsxRuntime(tree, {
     Fragment, jsx, jsxs, passNode: true,
     components: {

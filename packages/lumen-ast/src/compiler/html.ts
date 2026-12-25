@@ -24,23 +24,37 @@ declare module 'hast' {
  * strings. Markdown, JSX and math retain their original typed representation.
  */
 export function normalizeLumenHtml(nodes: LumenNode[]): LumenNode[] {
-  let hasRaw = false;
   let remaining = 100_000;
-  const bridge = (node: LumenNode, depth: number): RootContent => {
+  const checkLimit = (depth: number) => {
     if (depth > 128 || --remaining < 0) throw new Error('Document HTML nesting or node limit exceeded');
+  };
+  // Parsing, projection and serialization each normalize the tree. Once no
+  // raw HTML remains, enforce the same limits without copying every node.
+  const containsRaw = (items: LumenNode[], depth: number): boolean => {
+    if (!Array.isArray(items)) throw new TypeError('Expected an array of document nodes');
+    for (const node of items) {
+      checkLimit(depth);
+      if (node.type === 'rawHtmlPlaceholder') return true;
+      if (node.children != null && containsRaw(node.children, depth + 1)) return true;
+    }
+    return false;
+  };
+  if (!containsRaw(nodes, 0)) return nodes;
+
+  remaining = 100_000;
+  const bridge = (node: LumenNode, depth: number): RootContent => {
+    checkLimit(depth);
     if (node.type === 'rawHtmlPlaceholder') {
-      hasRaw = true;
       return { type: 'raw', value: String(node.raw ?? ''), position: node.position };
     }
     const { children, ...lumen } = node;
     return { type: 'lumenEmbedded', lumen, children: (children ?? []).map((child) => bridge(child, depth + 1)) };
   };
   const bridged = nodes.map((node) => bridge(node, 0));
-  if (!hasRaw) return nodes;
 
   remaining = 100_000;
   const restore = (node: Nodes, depth: number): LumenNode[] => {
-    if (depth > 128 || --remaining < 0) throw new Error('Document HTML nesting or node limit exceeded');
+    checkLimit(depth);
     switch (node.type) {
       case 'root':
         return node.children.flatMap((child) => restore(child, depth + 1));

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 import { gunzipSync } from 'node:zlib';
-import { parseDocumentSync } from '@omnitron-dev/lumen-ast';
+import { parseDocumentSync, toHtmlSsr } from '@omnitron-dev/lumen-ast';
 import { CorpusGraph } from '../src/corpus/graph.js';
 import { defineLumenConfig } from '../src/config/define.js';
 import { buildSearchIndex } from '../src/search/index-builder.js';
@@ -21,6 +21,38 @@ function corpus(locales: Array<string | undefined>): CorpusGraph {
 }
 
 describe('Pagefind language indexes', () => {
+  it('indexes the same words, excerpts and anchors as highlighted HTML', async () => {
+    const graph = corpus(['en']);
+    const ast = parseDocumentSync([
+      '# Guide 0', '', 'Before.', '', '```ts',
+      'const result = x < y && "日本語"; // [!code focus]', '', 'result.trim();', '```',
+      '', '```ts twoslash', '// @errors: 2322', 'const v: number = "<tag>";', '//    ^?', '```',
+      '', '## After', '', 'Still searchable.',
+    ].join('\n'));
+    graph.getAllDocuments()[0]!.ast = ast;
+    const { files } = await buildSearchIndex(graph);
+    const pagefind = await import('pagefind');
+    const { index } = await pagefind.createIndex({ keepIndexUrl: true });
+    try {
+      if (!index) throw Error('Missing Pagefind index');
+      const { errors } = await index.addHTMLFile({
+        url: '/guide-0',
+        content: `<html lang="en"><body data-pagefind-filter="language:en">${toHtmlSsr(ast)}</body></html>`,
+      });
+      expect(errors).toEqual([]);
+      const reference = await index.getFiles();
+      expect(reference.errors).toEqual([]);
+      const shards = reference.files.filter(file => /\.(pf_fragment|pf_index|pf_meta)$/.test(file.path));
+      expect(shards.some(file => file.path.endsWith('.pf_fragment'))).toBe(true);
+      for (const { path, content } of shards) {
+        expect(files['pagefind/' + path], path).toEqual(content);
+      }
+    } finally {
+      await index?.deleteIndex();
+      await pagefind.close();
+    }
+  });
+
   it('invalidates the metadata URL on entry changes, including sites without a segmentation table', async () => {
     const generate = async (locales: string[]) => {
       const { files } = await buildSearchIndex(corpus(locales));

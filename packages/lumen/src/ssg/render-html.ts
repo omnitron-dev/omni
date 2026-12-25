@@ -19,6 +19,7 @@ import type { CodeStyles } from './code-styles.js';
 
 export interface RenderDocumentHtmlOptions extends CorpusProjectionOptions {
   macros?: Record<string, string>;
+  compactCodeLines?: boolean;
   theme?: 'light' | 'dark' | string;
   locale?: string;
   baseUrl?: string;
@@ -102,6 +103,7 @@ export async function renderDocumentShell(
   const article = docAllowed
     ? renderDocumentContent(effectiveAst, {
       macros: options?.macros, islands: options?.islands, codeStyles: options?.codeStyles,
+      compactCodeLines: options?.compactCodeLines,
     })
     : React.createElement('article', { className: 'lumen-doc' }, React.createElement('h1', null, 'Restricted'));
 

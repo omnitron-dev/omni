@@ -92,6 +92,8 @@ export const LumenUserConfigSchema = z.object({
   baseUrl: z.string().optional(),
   trailingSlash: z.boolean().optional(),
   externalSsrStyles: z.boolean().optional(),
+  singleClientStylesheet: z.boolean().optional(),
+  compactCodeLines: z.boolean().optional(),
   cacheSsrThemes: z.boolean().optional(),
   renderConcurrency: z.number().int().positive().optional(),
   onBrokenLinks: z.enum(['throw', 'warn', 'ignore', 'log']).optional(),
@@ -127,6 +129,10 @@ export interface LumenConfig {
   trailingSlash?: boolean;
   /** Share fingerprinted Emotion and syntax highlighting styles between static pages. */
   externalSsrStyles?: boolean;
+  /** Bundle all client CSS, including lazy chunks, as one site-wide sheet for static SSR. */
+  singleClientStylesheet?: boolean;
+  /** Omit .line and data-line wrappers in code blocks without directives or Twoslash. */
+  compactCodeLines?: boolean;
   /** Reuse immutable Prism themes and pure overrides within a single static build. */
   cacheSsrThemes?: boolean;
   /** Maximum number of static documents rendering at once. Defaults to four. */

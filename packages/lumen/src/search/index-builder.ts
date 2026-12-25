@@ -126,7 +126,9 @@ async function pagefindAssets(
       const url = basePrefix + route;
       const title = typeof doc.title === 'string' ? doc.title : '';
       entries?.push(searchEntry(doc, path, url, title));
-      const body = doc.ast ? toHtmlSsr(doc.ast, { macros: config?.katexMacros }) : `<p>${String(doc.title).replace(/[<>&]/g, '')}</p>`;
+      const body = doc.ast
+        ? toHtmlSsr(doc.ast, { macros: config?.katexMacros, codePresentation: 'search' })
+        : `<p>${String(doc.title).replace(/[<>&]/g, '')}</p>`;
       // Pagefind chooses its language index from HTML, not corpus metadata.
       // Canonicalization also rejects attributes masquerading as language tags.
       const locale = Intl.getCanonicalLocales(doc.locale ?? config?.defaultLocale ?? 'en')[0];

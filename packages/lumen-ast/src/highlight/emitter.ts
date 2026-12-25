@@ -14,6 +14,12 @@ import { parseTwoslashAnnotations } from './twoslash.js';
 /** An SSR stylesheet may assign a token ID or decline an unfamiliar style. */
 export type CodeTokenStyleWriter = (declarations: string) => string | undefined;
 
+export interface CodeBlockOptions {
+  writeCodeStyle?: CodeTokenStyleWriter;
+  /** Omit line wrappers only in blocks without directives or Twoslash. */
+  compactCodeLines?: boolean;
+}
+
 interface BaseStyle {
   pair: string;
   used: boolean;
@@ -35,10 +41,9 @@ function appendText(children: ElementContent[], value: string, target: Target): 
   else children.push(text(value));
 }
 
-function renderTokenizedLine(
-  tokens: HighlightedToken[], target: Target, write?: CodeTokenStyleWriter, base?: BaseStyle,
-): ElementContent[] {
-  const children: ElementContent[] = [];
+function appendTokenizedLine(
+  children: ElementContent[], tokens: HighlightedToken[], target: Target, write?: CodeTokenStyleWriter, base?: BaseStyle,
+): void {
   let previous: string | undefined;
   let content = '';
   const flush = () => {
@@ -69,11 +74,11 @@ function renderTokenizedLine(
     }
   }
   flush();
-  return children;
 }
 
 export function renderCodeBlockTree(
-  code: string, language?: string, meta?: string, writeCodeStyle?: CodeTokenStyleWriter, target: Target = 'tree',
+  code: string, language?: string, meta?: string, { writeCodeStyle, compactCodeLines }: CodeBlockOptions = {},
+  target: Target | 'search' = 'tree',
 ): Element {
   // Compiler directives and Twoslash use line indexes. Normalize their input
   // together so tokenization cannot split a different number of display lines.
@@ -84,8 +89,6 @@ export function renderCodeBlockTree(
 
   const twoslashData = isTwoslash ? parseTwoslashAnnotations(code) : { code, annotations: [] };
   const parsedLines = parseCodeDirectives(twoslashData.code);
-  const cleanCodeText = parsedLines.map((l) => l.text).join('\n');
-  const hasFocusedLines = parsedLines.some((l) => l.type === 'focus');
 
   const annotationsByLine = new Map<number, TwoslashAnnotation[]>();
   for (const ann of twoslashData.annotations) {
@@ -97,6 +100,22 @@ export function renderCodeBlockTree(
     }
   }
 
+  // Search consumes text, including each visible tooltip in display order.
+  // Avoid a second syntax pass and sending spans and clipboard data to the indexer.
+  if (target === 'search') {
+    const content = parsedLines.map((line, idx) => {
+      let value = line.text;
+      const annotations = annotationsByLine.get(idx);
+      if (annotations) for (const ann of annotations) value += ann.text || ann.content;
+      return value;
+    }).join('\n');
+    const children: ElementContent[] = [];
+    appendText(children, content, 'tree');
+    return element('pre', {}, [element('code', {}, children)]);
+  }
+
+  const cleanCodeText = parsedLines.map((l) => l.text).join('\n');
+  const hasFocusedLines = parsedLines.some((l) => l.type === 'focus');
   getShikiHighlighter();
   const highlighted = tokenizeCode(cleanCodeText, cleanLang);
   // Let Prism project the exact same two foregrounds on <code>. Never
@@ -107,18 +126,24 @@ export function renderCodeBlockTree(
     : undefined;
   const base = pair ? { pair: pair.toLowerCase(), used: false } : undefined;
 
+  // Any consumed directive changes the source, even a standalone one at EOF.
+  // Keep the entire line grid intact for focus, diffs, highlights and annotations.
+  const compact = compactCodeLines && !isTwoslash && cleanCodeText === code;
   const lines: ElementContent[] = [];
   for (const [idx, line] of parsedLines.entries()) {
-    if (idx) lines.push(text('\n'));
+    if (idx) appendText(lines, '\n', target);
+    const children: ElementContent[] = compact ? lines : [];
+    const tokens = highlighted.lines[idx]?.tokens;
+    if (tokens) appendTokenizedLine(children, tokens, target, writeCodeStyle, base);
+    else appendText(children, line.text, target);
+    if (compact) continue;
+
     const className = ['line'];
     if (line.type === 'diff-add') className.push('diff', 'add', 'diff-add');
     if (line.type === 'diff-del') className.push('diff', 'remove', 'diff-remove');
     if (line.type === 'highlight') className.push('highlighted');
     if (line.type === 'focus') className.push('focused');
 
-    const tokens = highlighted.lines[idx]?.tokens;
-    const children = tokens ? renderTokenizedLine(tokens, target, writeCodeStyle, base) : [];
-    if (!tokens) appendText(children, line.text, target);
     const annotations = annotationsByLine.get(idx);
     if (annotations) {
       className.push('has-twoslash');
@@ -166,5 +191,5 @@ function serializeCode(node: ElementContent): string {
 }
 
 export function renderCodeBlockHtml(code: string, language?: string, meta?: string, writeCodeStyle?: CodeTokenStyleWriter): string {
-  return serializeCode(renderCodeBlockTree(code, language, meta, writeCodeStyle, 'html'));
+  return serializeCode(renderCodeBlockTree(code, language, meta, { writeCodeStyle }, 'html'));
 }

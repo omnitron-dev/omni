@@ -44,8 +44,8 @@ function canExternalize(chunk: StyleChunk): boolean {
  * Only these generated, same-origin imports may be materialized before
  * Emotion moves the nodes. Other style elements belong to the application.
  */
-function writeCriticalStyles(chunks: StyleChunk[], write: ExternalStyleWriter): string {
-  const preloads = new Set<string>();
+function writeCriticalStyles(chunks: StyleChunk[], write: ExternalStyleWriter, hints?: Set<string>): string {
+  const preloads = hints ?? new Set<string>();
   const tags: string[] = [];
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i]!;
@@ -70,13 +70,14 @@ function writeCriticalStyles(chunks: StyleChunk[], write: ExternalStyleWriter): 
     preloads.add('<link rel="preload" as="style" href="' + href.replaceAll('&', '&amp;') + '" />');
     tags.push('<style data-lumen-ssr data-emotion="' + chunk.key + ' ' + ids + '">@import url("' + href + '");</style>');
   }
-  return [...preloads, ...tags].join('');
+  return hints ? tags.join('') : [...preloads, ...tags].join('');
 }
 
 export function extractCriticalEmotionCss(
   html: string,
   cache?: EmotionCache,
   writeStyle?: ExternalStyleWriter,
+  hints?: Set<string>,
 ): EmotionExtractionResult {
   const chunks: StyleChunk[] = [];
   const inlineChunks: typeof chunks = [];
@@ -112,7 +113,7 @@ export function extractCriticalEmotionCss(
   // Lumen's static baseline is not an Emotion insertion and must not occupy its IDs.
   const styleTag =
     `<style data-lumen-theme>${BASE_LUMEN_THEME_CSS}</style>` +
-    (writeStyle ? writeCriticalStyles(chunks, writeStyle) : chunks.map((chunk) => chunk.tag).join(''));
+    (writeStyle ? writeCriticalStyles(chunks, writeStyle, hints) : chunks.map((chunk) => chunk.tag).join(''));
   const finalHtml = /<\/head\s*>/i.test(cleaned)
     ? cleaned.replace(/<\/head\s*>/i, (closing) => styleTag + closing)
     : `${styleTag}\n${cleaned}`;

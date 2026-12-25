@@ -8,16 +8,17 @@ import { serializeIslandProps, parseHydrationTrigger } from '../islands/index.js
 import { safeHtmlElement } from './safe-html.js';
 import type { LumenDocumentAst, LumenNode } from '../ast/types.js';
 import { renderDiagramHtml } from '../diagrams/renderer.js';
-import { renderCodeBlockTree, type CodeTokenStyleWriter } from '../highlight/emitter.js';
+import { renderCodeBlockTree, type CodeBlockOptions } from '../highlight/emitter.js';
 import { LumenMacroRegistry } from '../katex/macro-registry.js';
 import { renderKaTeX } from '../katex/render-math.js';
 import { renderFileTree } from './file-tree.js';
 import { element, text } from './html-tree.js';
 import { tableAlignments } from './table.js';
 
-export interface SsrOptions {
+export interface SsrOptions extends CodeBlockOptions {
   macros?: Record<string, string> | LumenMacroRegistry;
-  writeCodeStyle?: CodeTokenStyleWriter;
+  /** Index only the visible code and annotation text, omitting styles and controls. */
+  codePresentation?: 'highlighted' | 'search';
 }
 
 interface SsrContext extends SsrOptions {
@@ -149,7 +150,11 @@ export function toHtmlTree(ast: LumenDocumentAst, options?: SsrOptions): Root {
     type: 'root',
     children: [element('article', { className: ['lumen-doc'], dataStatus: String(ast.frontmatter.status ?? 'draft') }, [
       ...title,
-      ...renderNodesToTree(ast.children, { macros, diagramCounter: 0, widgetCounter: 0, writeCodeStyle: options?.writeCodeStyle }),
+      ...renderNodesToTree(ast.children, {
+        macros, diagramCounter: 0, widgetCounter: 0,
+        writeCodeStyle: options?.writeCodeStyle, compactCodeLines: options?.compactCodeLines,
+        codePresentation: options?.codePresentation,
+      }),
     ])],
   };
 }
@@ -212,7 +217,7 @@ function renderNode(node: LumenNode, context: SsrContext, phrasing: boolean, htm
       const code = String(node.value ?? '');
       const lang = typeof node.lang === 'string' ? node.lang : undefined;
       const meta = typeof node.meta === 'string' ? node.meta : undefined;
-      return [renderCodeBlockTree(code, lang, meta, context.writeCodeStyle)];
+      return [renderCodeBlockTree(code, lang, meta, context, context.codePresentation === 'search' ? 'search' : 'tree')];
     }
 
     case 'mathInline': {

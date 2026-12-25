@@ -36,6 +36,8 @@ export function defineLumenConfig(input: LumenUserConfig): LumenConfig {
     baseUrl,
     trailingSlash: userConfig.trailingSlash ?? false,
     externalSsrStyles: userConfig.externalSsrStyles ?? false,
+    singleClientStylesheet: userConfig.singleClientStylesheet ?? false,
+    compactCodeLines: userConfig.compactCodeLines ?? false,
     cacheSsrThemes: userConfig.cacheSsrThemes ?? false,
     renderConcurrency: userConfig.renderConcurrency,
     onBrokenLinks: userConfig.onBrokenLinks ?? 'throw',

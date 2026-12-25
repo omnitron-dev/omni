@@ -22,7 +22,8 @@ export function consumerContextPackages(rootDir: string): string[] {
 /** Bundle the site's declared client entry through the platform's Vite toolchain. */
 export async function buildClientAssets(
   rootDir: string,
-  config: LumenConfig
+  config: LumenConfig,
+  singleStylesheet = false,
 ): Promise<{
   assets: Map<string, string | Uint8Array>;
   scripts: string[];
@@ -65,6 +66,9 @@ export async function buildClientAssets(
     build: {
       write: false,
       minify: true,
+      // Let Vite remove CSS from the dynamic-import preload maps itself.
+      // Lumen already links every emitted client sheet on every route.
+      cssCodeSplit: !singleStylesheet,
       emptyOutDir: false,
       rolldownOptions: {
         // This is an ordinary browser entry, not an RSC graph. Directives do not
@@ -104,4 +108,24 @@ export async function buildClientAssets(
     }
   }
   return { assets, scripts, preloads, styles };
+}
+
+/** The static renderer may append one adjacent sheet in the same URL
+ * directory. Keep independent resources when an import must come first
+ * or another client artifact still needs the original filename. */
+export function adjacentClientStyle(
+  styles: readonly string[],
+  assets: ReadonlyMap<string, string | Uint8Array>,
+): { path: string; css: string } | undefined {
+  const [path] = styles;
+  if (styles.length !== 1 || !path || !/^assets\/[\w.-]+\.css$/.test(path)) return undefined;
+  const css = assets.get(path);
+  if (typeof css !== 'string' || !css || /^\uFEFF|@(?:charset|import|namespace)\b|@[\w-]*\\|sourceMappingURL/i.test(css)) return undefined;
+  const name = path.slice('assets/'.length);
+  for (const [key, content] of assets) {
+    if (key === path) continue;
+    if (typeof content === 'string' ? content.includes(name)
+      : Buffer.from(content.buffer, content.byteOffset, content.byteLength).includes(name)) return undefined;
+  }
+  return { path, css };
 }

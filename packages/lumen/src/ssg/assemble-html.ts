@@ -83,6 +83,11 @@ export function prepareHtmlPage(options: HtmlPageOptions): { head: string; tail:
 </html>`;
 
   // Extract and consolidate critical Emotion CSS into <head>
-  const { html } = extractCriticalEmotionCss(initialHtml, options.emotionCache, options.writeStyle);
-  return { head, tail: html.slice(head.length) };
+  // Fetch the render-blocking imports before module and font hints. Keep the
+  // Emotion nodes in cascade order, and never move hints ahead of a base URL
+  // or a document policy supplied in the head.
+  const hints = options.writeStyle && !/<base\b|http-equiv|\breferrer\b/i.test(extra)
+    ? new Set<string>() : undefined;
+  const { html } = extractCriticalEmotionCss(initialHtml, options.emotionCache, options.writeStyle, hints);
+  return { head, tail: (hints ? [...hints].join('') : '') + html.slice(head.length) };
 }

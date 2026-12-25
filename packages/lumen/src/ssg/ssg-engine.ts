@@ -3,7 +3,7 @@ import React from 'react';
 import { createPrismSsrThemeScope } from '@omnitron-dev/prism/core';
 import { pLimit } from '@omnitron-dev/common';
 import { resolveExampleSources } from '../corpus/examples.js';
-import { buildClientAssets } from './client-build.js';
+import { adjacentClientStyle, buildClientAssets } from './client-build.js';
 import { hydrateStyles } from './hydrate-styles.js';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
@@ -132,11 +132,16 @@ export async function buildStaticSite(
       }
     }
   };
+  // Only a site-wide entry can join the render-blocking sheet. A server
+  // stylesheet or a custom link between the two is a cascade boundary.
+  const adjacent = Boolean(config.singleClientStylesheet && config.externalSsrStyles && config.clientEntry &&
+    !options?.clientAssets && !options?.serverStyles?.length &&
+    !config.stylesheets?.length && !options?.clientStyles?.length);
   // A layout can introduce copy controls even when the entire corpus is prose.
   // Concurrent first users must share one build, including any build failure.
   let bundle: ReturnType<typeof buildClientAssets> | undefined;
   const loadClient = () => {
-    bundle ??= buildClientAssets(options?.rootDir ?? process.cwd(), config).then(result => {
+    bundle ??= buildClientAssets(options?.rootDir ?? process.cwd(), config, adjacent).then(result => {
       addClientAssets(result.assets);
       return result;
     });
@@ -148,6 +153,8 @@ export async function buildStaticSite(
     : { scripts: options?.clientScripts, styles: [], preloads: [] };
   options?.signal?.throwIfAborted();
 
+  const rootStyle = adjacent ? adjacentClientStyle(client.styles, assets) : undefined;
+  const sharedStyle = rootStyle && !options?.serverAssets?.has(rootStyle.path) ? rootStyle : undefined;
   const currentAssets: AssetManifest = {};
   const normalizedBase = normalizeBaseUrl(config.baseUrl);
   const assetUrl = (path: string) =>
@@ -238,6 +245,7 @@ export async function buildStaticSite(
       renderTimeoutMs: options?.renderTimeoutMs,
       writeStyle,
       codeStyles,
+      compactCodeLines: config.compactCodeLines,
       themeScope,
       islands: config.islands,
       renderLayout: config.theme.layout
@@ -251,7 +259,7 @@ export async function buildStaticSite(
     renderSignal.throwIfAborted();
     const scripts = active ? pageClient.scripts ?? [] : [];
     const styles = new Set([...(options?.serverStyles ?? []), ...(config.stylesheets ?? []),
-      ...(options?.clientStyles ?? []), ...pageClient.styles]);
+      ...(options?.clientStyles ?? []), ...(sharedStyle ? [] : pageClient.styles)]);
     const page = prepareHtmlPage({
       ...shell,
       extraHead: [
@@ -290,7 +298,10 @@ export async function buildStaticSite(
   // Token rules join the existing render-blocking stylesheet. No JS, second
   // request, or substitution in a site's own HTML is required.
   const tokens = codeStyles?.css();
-  const stylesCss = createClientStylesheet() + (tokens ? '\n' + tokens : '');
+  // Keep the original until after public asset collision checks. All URLs
+  // stay relative to assets/ and hashes cover precisely the published bytes.
+  if (sharedStyle) assets.delete(sharedStyle.path);
+  const stylesCss = [createClientStylesheet(), tokens, sharedStyle?.css].filter(Boolean).join('\n');
   const stylesHash = computeContentHash(stylesCss);
   const stylesRelPath = `assets/lumen-styles.${stylesHash}.css`;
   if (assets.has(stylesRelPath) && assets.get(stylesRelPath) !== stylesCss)

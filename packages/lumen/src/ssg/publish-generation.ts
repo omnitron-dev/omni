@@ -219,8 +219,8 @@ export async function publishGeneration(
     const directories = new Map<number, Set<string>>();
     for (const [path] of inputs) {
       let directory = dirname(join(stage, path));
-      if (directory !== stage) mkdirSync(directory, { recursive: true });
       let depth = path.split('/').length - 1;
+      if (depth && !directories.get(depth)?.has(directory)) mkdirSync(directory, { recursive: true });
       while (depth > 0) {
         const peers = directories.get(depth) ?? new Set<string>();
         if (peers.has(directory)) break;

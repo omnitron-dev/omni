@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/titan-pm",
-  "version": "0.4.35",
+  "version": "0.4.36",
   "description": "Process manager module for Titan framework with supervisors, pools, and worker management",
   "author": "LuxQuant",
   "license": "MIT",

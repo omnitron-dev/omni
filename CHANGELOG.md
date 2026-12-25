@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.36] - 2026-12-25
+
 ### Added
 
 - Lumen can bundle a site-wide client stylesheet with the existing static stylesheet and omit redundant code line wrappers. Both options are opt-in.

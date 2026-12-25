@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.35] - 2026-12-25
+
 ### Added
 
 - The Omnitron SDK CLI can review registry SDK replacements against the published package archives and verify the previous installation before restoring its dependencies.

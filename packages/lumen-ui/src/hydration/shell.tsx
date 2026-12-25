@@ -128,7 +128,7 @@ function IslandPortal({ host, gestures, children }: { host: HTMLElement; gesture
 
 // Discovery retains the same item until the host's metadata changes. Pass the
 // resolved component so replacing one registration only updates its islands.
-const ActiveIsland = React.memo(function ActiveIsland({ item, Component, gestures }: {
+const ActiveIsland = React.memo(function IslandContent({ item, Component, gestures }: {
   item: DiscoveredIsland;
   Component: IslandComponent;
   gestures: IslandGestures;
@@ -287,12 +287,13 @@ export function PortalIslandManager({
           continue;
         }
 
-        let cleanup: (() => void) | undefined;
-        cleanup = setupTrigger(el, item.trigger!, () => {
+        let attaching = true;
+        const cleanup = setupTrigger(el, item.trigger!, () => {
           // A disconnected observer may still deliver a queued entry. Before
           // setup returns, the synchronous visibility fallback is also valid.
-          if (!cleanup || cleanups.get(el) === cleanup) activateElement(el);
+          if (attaching || cleanups.get(el) === cleanup) activateElement(el);
         });
+        attaching = false;
         if (activeElements.has(el)) cleanup();
         else cleanups.set(el, cleanup);
       }

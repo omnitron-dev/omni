@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The Omnitron SDK CLI can review registry SDK replacements against the published package archives and verify the previous installation before restoring its dependencies.
+
+### Changed
+
+- Lumen builds highlighted code directly as syntax tree nodes and shares the code block foreground and background colors across static pages.
+- Lumen generates Pagefind files without constructing a second full search index in memory.
+- Lumen UI avoids rendering unchanged islands again when neighboring islands start. Prism keeps scroll tracking subscriptions for headings that remain in the document.
+
+### Fixed
+
+- Island activation now ignores stale visibility callbacks and handles elements reattached before the next DOM mutation notification.
+- Highlighting preserves inline styles when a custom style writer declines a token.
+
 ## [0.4.34] - 2026-12-25
 
 ### Added

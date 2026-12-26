@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `xec update stack-auto <policy> --until prepare --stage-direct-gateway` can stage static assets while the current site stays online. The switch and its return verify both sets of files and the gateway selection.
+- Prism and Lumen UI expose `DocLayout mainRef` so embedded readers can track headings within their own scrolling element.
+- `xec verify` checks workspace versions and archive contracts offline. `--ci` adds the build and type checks. `--dry-run` prints the ordered plan.
+
+### Changed
+
+- `xec update stack` and `stack-auto` now default to `preserve`. Applications restart while verified infrastructure stays running. A full stack stop requires an explicit `--transition reconcile` review.
+- Remote activation can reuse prepared applications after checking the installed files against the reviewed release, runtime and launch settings.
+- `xec registry-bundle --managed-registry` gives the selected controller client up to 240 seconds to obtain the reader account.
+
+### Fixed
+
+- Automatic rollback after a confirmed launch requires three distinct failures of the same readiness probe in one process generation. Xec rechecks the cause before dispatch.
+- After a confirmed installation failure before launch, Xec can return to the previous release using the recorded stop and matching infrastructure.
+- Standby HTTP probes follow the application's assigned loopback port.
+- Stack diagnosis checks pinned Docker image IDs directly when the local image listing omits them.
+
 ## [0.4.36] - 2026-12-25
 
 ### Added

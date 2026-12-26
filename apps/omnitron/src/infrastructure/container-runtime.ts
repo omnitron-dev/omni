@@ -1300,6 +1300,33 @@ async function prepareMinioImage(): Promise<void> {
     throw new Error(`Cached image ${MINIO_IMAGE} does not identify its pinned MinIO recipe`);
 }
 
+const imageIdPattern = /^sha256:[a-f0-9]{64}$/;
+
+async function inspectImageId(reference: string): Promise<string> {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { stdout } = await promisify(execFile)('docker', ['image', 'inspect', '--format', '{{.Id}}', '--', reference],
+    { timeout: 15_000, maxBuffer: 4096 });
+  const id = stdout.trim();
+  if (!imageIdPattern.test(id)) throw new Error('Local image identity mismatch');
+  return id;
+}
+
+/** Docker's default image list can omit an untagged local content ID. */
+export async function probeLocalImage(image: string): Promise<'present' | 'missing' | 'invalid' | 'mismatch' | 'unknown'> {
+  if (!imageIdPattern.test(image)) return 'invalid';
+  try {
+    return await inspectImageId(image) === image ? 'present' : 'mismatch';
+  } catch (error) {
+    const command = error as { code?: unknown; killed?: boolean; signal?: string; stdout?: unknown; stderr?: unknown };
+    if (command?.code === 1 && !command.killed && !command.signal && typeof command.stderr === 'string' &&
+        (command.stdout === undefined || (typeof command.stdout === 'string' && ['', '[]'].includes(command.stdout.trim()))) &&
+        /^(?:Error(?: response from daemon)?:\s*)?no such (?:object|image):\s*(\S+)$/i.exec(command.stderr.trim())?.[1] === image)
+      return 'missing';
+    return 'unknown';
+  }
+}
+
 /** Prepare the bundled MinIO recipe or obtain an explicitly referenced image. */
 export async function ensureImage(image: string): Promise<void> {
   if (image === MINIO_IMAGE) {
@@ -1310,13 +1337,11 @@ export async function ensureImage(image: string): Promise<void> {
   // A local content ID is not a registry reference. Never turn it into a
   // pull of a repository named "sha256", or accept a missing local object.
   const local = image.startsWith('sha256:');
-  if (local && !/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error('Invalid local image ID');
+  if (local && !imageIdPattern.test(image)) throw new Error('Invalid local image ID');
   if (local || image.includes('@')) {
-    const { execFile } = await import('node:child_process');
-    const { promisify } = await import('node:util');
     try {
-      const { stdout } = await promisify(execFile)('docker', ['image', 'inspect', '--format', '{{.Id}}', '--', image], { timeout: 15_000, maxBuffer: 4096 });
-      if (!/^sha256:[a-f0-9]{64}$/.test(stdout.trim()) || (local && stdout.trim() !== image)) throw new Error('Local image identity mismatch');
+      const id = await inspectImageId(image);
+      if (local && id !== image) throw new Error('Local image identity mismatch');
       return;
     } catch (error) { if (local) throw error; }
   } else {
@@ -1535,7 +1560,11 @@ async function inspectDockerInventory(): Promise<DockerInventory> {
     })),
     images: images.trim().split('\n').filter(Boolean).flatMap(line => {
       const image = JSON.parse(line);
-      return [String(image.ID), `${image.Repository}:${image.Tag}`, `${image.Repository}@${image.Digest}`];
+      // Only the ID column can establish a local sha256: reference. A tag
+      // in a repository named "sha256" must not stand in for that ID.
+      const references = [String(image.ID), `${image.Repository}@${image.Digest}`];
+      if (image.Repository !== 'sha256') references.push(`${image.Repository}:${image.Tag}`);
+      return references;
     }),
     volumes: volumes.trim().split('\n').filter(Boolean),
   };

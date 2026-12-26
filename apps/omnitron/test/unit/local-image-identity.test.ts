@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 
 const dockerAdapter = vi.hoisted(() => ({ listImages: vi.fn(), pullImage: vi.fn() }));
 vi.mock('@xec-sh/core', () => ({ DockerAdapter: class { listImages = dockerAdapter.listImages; pullImage = dockerAdapter.pullImage; } }));
-import { ensureImage } from '../../src/infrastructure/container-runtime.js';
+import { ensureImage, probeLocalImage } from '../../src/infrastructure/container-runtime.js';
 let image: string;
 beforeAll(() => {
   // Only an Engine-local image ID is under test. Import an empty tar directly,
@@ -19,6 +19,7 @@ afterAll(() => {
   if (/^sha256:[a-f0-9]{64}$/.test(image)) execFileSync('docker', ['image', 'rm', image], { stdio: 'ignore', timeout: 30_000 });
 });
 it('accepts an exact real local image ID without asking any registry adapter', async () => {
+  await expect(probeLocalImage(image)).resolves.toBe('present');
   await expect(ensureImage(image)).resolves.toBeUndefined();
   expect(dockerAdapter.listImages).not.toHaveBeenCalled();
   expect(dockerAdapter.pullImage).not.toHaveBeenCalled();

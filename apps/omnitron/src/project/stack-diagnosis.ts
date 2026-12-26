@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import type { ResolvedContainer } from '../infrastructure/types.js';
-import { hasLegacyContainerSpec, hostPortsOverlap, planContainerAction, readDockerInventory, type DockerInventory } from '../infrastructure/container-runtime.js';
+import { hasLegacyContainerSpec, hostPortsOverlap, planContainerAction, probeLocalImage, readDockerInventory, type DockerInventory } from '../infrastructure/container-runtime.js';
 import { assertReplacementVolumes, ownedContainerId } from '../infrastructure/owned-container.js';
 import type { StackDiagnosisCheck } from '../shared/dto/stack-diagnosis.js';
 
@@ -22,6 +22,7 @@ async function portAvailable(port: number, host: string): Promise<boolean | null
 
 export const localDiagnosisProbes = {
   inventory: readDockerInventory,
+  localImage: (image: string) => probeLocalImage(image),
   port: portAvailable,
   mount: async (file: string): Promise<'present' | 'missing' | 'unknown'> => {
     try { await fs.access(file, fs.constants.R_OK); return 'present'; }
@@ -42,6 +43,7 @@ export async function diagnoseContainers(
     return [{ code: 'docker.unavailable', resource: 'Docker', state: 'unknown', message: 'Docker inventory could not be read; absence of containers is not established.', action: 'Check the Docker daemon, selected context and access permissions, then retry.' }];
   }
   checks.push({ code: 'docker.available', resource: 'Docker', state: 'pass', message: 'Container, image and volume inventory read successfully.' });
+  const inspected = new Map<string, Awaited<ReturnType<typeof probeLocalImage>>>();
   const reserved: Array<{ name: string; host: number; bindHost?: string }> = [];
   for (const container of containers) {
     const resource = container.name;
@@ -69,7 +71,17 @@ export async function diagnoseContainers(
     else if (current.health === 'unhealthy') add('container.unhealthy', 'blocked', 'Docker reports the service unhealthy.', 'Inspect service logs and health details before starting dependent applications.');
     else if (current.health === 'starting') add('container.starting', 'unknown', 'The service health check is still starting.', 'Retry after the service becomes ready.');
     else add('container.running', 'pass', current.health === 'healthy' ? 'Running; Docker health check passed.' : 'Running; no Docker health check is configured.');
-    if (!inventory.images.includes(container.image)) add('image.pull', 'change', 'The required image is not cached. Start needs a registry download.', 'Registry access and image availability are not tested by this offline check.');
+    const image = container.image;
+    if (!inventory.images.includes(image)) {
+      if (image.startsWith('sha256:')) {
+        const state = inspected.get(image) ?? await probes.localImage(image);
+        inspected.set(image, state);
+        if (state === 'missing') add('image.missing', 'blocked', 'The pinned local image is missing.', 'Restore the exact image on this Docker host before starting.');
+        else if (state === 'invalid') add('image.invalid', 'blocked', 'The local image ID is invalid.', 'Specify sha256: followed by 64 lowercase hexadecimal digits.');
+        else if (state === 'mismatch') add('image.mismatch', 'blocked', 'Docker returned a different image ID.', 'Verify the pinned ID and selected Docker context.');
+        else if (state === 'unknown') add('image.unavailable', 'unknown', 'Docker could not confirm the pinned local image.', 'Check access to the Docker daemon and retry.');
+      } else add('image.pull', 'change', 'The required image is not cached. Start needs a registry download.', 'Registry access and image availability are not tested by this offline check.');
+    }
     for (const mount of container.volumes) {
       if (path.isAbsolute(mount.source) || mount.source.startsWith('.')) {
         const state = await probes.mount(mount.source);

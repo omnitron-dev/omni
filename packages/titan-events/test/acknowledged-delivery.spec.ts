@@ -7,6 +7,101 @@ import { OnEvent, OnceEvent } from '../src/events.decorators.js';
 import { EventDiscoveryService } from '../src/event-discovery.service.js';
 import { EventMetadataService } from '../src/event-metadata.service.js';
 
+describe('buffered local delivery', () => {
+  function setup() {
+    return new EventsService(new EnhancedEventEmitter(), new EventMetadataService());
+  }
+
+  it('treats fail as payload data and awaits real listeners in event order', async () => {
+    const events = setup();
+    const release = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const seen = vi.fn();
+    const transaction = events.beginTransaction();
+    events.subscribe('job.first', async (value, meta) => {
+      seen(value, meta?.id);
+      entered.resolve();
+      await release.promise;
+    });
+    events.subscribe('job.*', (value) => { seen(value); });
+    try {
+      await transaction.emit('job.first', { fail: true }, { metadata: { id: 'stable' } });
+      await transaction.emit('job.next', 2);
+      expect(seen).not.toHaveBeenCalled();
+      const pending = transaction.commit();
+      await entered.promise;
+      expect(seen).toHaveBeenCalledWith({ fail: true }, 'stable');
+      expect(seen).not.toHaveBeenCalledWith(2);
+      await expect(transaction.commit()).rejects.toThrow(/closed/);
+      await expect(transaction.rollback()).rejects.toThrow(/closed/);
+      await expect(transaction.emit('job.late', 3)).rejects.toThrow(/closed/);
+      release.resolve();
+      await pending;
+      await expect(transaction.commit()).rejects.toThrow(/closed/);
+      expect(seen).toHaveBeenCalledTimes(3);
+      expect(seen).toHaveBeenLastCalledWith(2);
+    } finally {
+      release.resolve();
+      await events.onDestroy();
+    }
+  });
+
+  it('rejects a repeated commit without delivering twice', async () => {
+    const events = setup();
+    const seen = vi.fn();
+    events.subscribe('job', seen);
+    try {
+      const transaction = events.beginTransaction();
+      await transaction.emit('job', 1);
+      await transaction.commit();
+      const repeated = transaction.commit();
+      await expect(repeated).rejects.toThrow(/closed/);
+      expect(seen).toHaveBeenCalledTimes(1);
+    } finally {
+      await events.onDestroy();
+    }
+  });
+
+  it('seals the buffer before dispatch and never replays a partially delivered batch', async () => {
+    const events = setup();
+    const seen = vi.fn();
+    const transaction = events.beginTransaction();
+    events.subscribe('job', async value => {
+      seen(value);
+      if (value === 1) await expect(transaction.commit()).rejects.toThrow(/closed/);
+      if (value === 2) throw new Error('write refused');
+    });
+    try {
+      for (const value of [1, 2, 3]) await transaction.emit('job', value);
+      await expect(transaction.commit()).rejects.toThrow('write refused');
+      await expect(transaction.commit()).rejects.toThrow(/closed/);
+      expect(seen.mock.calls).toEqual([[1], [2]]);
+    } finally {
+      await events.onDestroy();
+    }
+  });
+
+  it('discards a rolled back buffer and rejects a missing consumer at commit', async () => {
+    const events = setup();
+    const seen = vi.fn();
+    events.subscribe('job', seen);
+    try {
+      const cancelled = events.beginTransaction();
+      const timed = { timeout: 100, metadata: { id: 'unsupported' } };
+      await expect(cancelled.emit('job', 0, timed)).rejects.toThrow(/metadata/);
+      await cancelled.emit('job', 1);
+      await cancelled.rollback();
+      await expect(cancelled.commit()).rejects.toThrow(/closed/);
+      expect(seen).not.toHaveBeenCalled();
+      const missing = events.beginTransaction();
+      await missing.emit('unhandled', 2);
+      await expect(missing.commit()).rejects.toThrow();
+    } finally {
+      await events.onDestroy();
+    }
+  });
+});
+
 describe('acknowledged local delivery', () => {
   it('awaits the entire interceptor chain and protects the id across listeners', async () => {
     const emitter = new EnhancedEventEmitter().enableHistory();

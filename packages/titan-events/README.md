@@ -30,6 +30,27 @@ Keep the row lock, database effects and conditional acknowledgement in one trans
 
 Await `emitAsync` when the producer must observe handler failures. Regular and wildcard handlers propagate failures; multiple failed groups use `AggregateError`. Handler error policies still apply. Event delivery is not a transaction and cannot undo completed side effects.
 
+### Buffering events in one process
+
+Use `beginTransaction()` to stage local deliveries until the producer is ready.
+
+```ts
+const batch = events.beginTransaction();
+await batch.emit('item.saved', item, { metadata: { id: changeId } });
+await batch.emit('index.changed', item.id);
+await batch.commit();
+```
+
+Staging retains the supplied values by reference. Keep them unchanged until
+commit. Only `metadata` is supported. Call `rollback()` before commit to discard
+the batch. Either operation closes the batch immediately, including for
+reentrant callers. Further calls reject.
+
+Commit awaits `emitAcknowledged` for each event in order. If a listener fails
+or an event has no consumer, the remaining events are skipped. Earlier effects
+can persist. For durable retries, keep the event IDs in a transactional outbox
+and use idempotent consumers.
+
 Decorated methods on resolved singleton providers are registered during application startup. Each `@BatchEvents({ event, maxSize, maxWait })` subscriber receives an array of payloads in arrival order. The first limit reached triggers delivery. Other handlers on the same event continue to receive individual payloads. Removing the provider’s handlers discards its pending partial batches. Applications that resolve further listeners after startup can call `EventDiscoveryService.discoverAllHandlers()` to register them.
 
 ## Documentation

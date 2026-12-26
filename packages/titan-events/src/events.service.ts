@@ -798,50 +798,39 @@ export class EventsService implements ILifecycle {
   }
 
   /**
-   * Begin a transaction
+   * Stage a single-use batch. Commit awaits local acknowledgement in order.
+   * Rollback can discard pending work but cannot undo a listener's effects.
    */
-  beginTransaction(): any {
-    // Create a buffered event list for transactional support
-    const events: Array<{ event: string; data: any; options?: any }> = [];
-    const originalEmit = this.emit.bind(this);
+  beginTransaction() {
+    type Options = Pick<EmitOptions, 'metadata'>;
+    type Pending = { event: string; data: unknown; options?: Options };
+    let queue: Pending[] | undefined = [];
+
+    const pending = (): Pending[] => {
+      if (!queue) throw new Error('Event transaction is closed');
+      return queue;
+    };
 
     return {
-      emit: async (event: string, data: any, options?: any) => {
-        // Buffer the event
-        events.push({ event, data, options });
-
-        // Test if handlers would throw errors by simulating execution
-        const subs = this.subscriptions.get(event);
-        if (subs && subs.length > 0) {
-          // Check if any handler would throw an error
-          for (const { subscription } of subs) {
-            // Create a test function that simulates the handler but doesn't affect external state
-            const testHandler = subscription.handler || subscription.wrappedHandler;
-            if (typeof testHandler === 'function') {
-              // Call handler with cloned data to test for errors
-              // We create a mock that throws if the handler would throw
-              const testData = structuredClone(data);
-              const mockHandler = (d: any) => {
-                if (d.fail) {
-                  throw Errors.internal('Transaction failed');
-                }
-              };
-              mockHandler(testData);
-            }
-          }
+      emit: async (event: string, data?: unknown, options?: Options) => {
+        const buffer = pending();
+        if (options && Object.keys(options).some(key => key !== 'metadata')) {
+          throw new TypeError('Buffered delivery only supports metadata');
         }
-
+        buffer.push({ event, data, options });
         return true;
       },
       commit: async () => {
-        // Only emit buffered events if no errors occurred
-        for (const { event, data, options } of events) {
-          originalEmit(event, data, options);
+        const batch = pending();
+        // Close before the first callback, including synchronous re-entry.
+        queue = undefined;
+        for (const { event, data, options } of batch) {
+          await this.emitAcknowledged(event, data, options);
         }
       },
       rollback: async () => {
-        // Clear buffered events
-        events.length = 0;
+        pending();
+        queue = undefined;
       },
     };
   }

@@ -33,6 +33,7 @@ export interface SupervisorStatus {
   infrastructureAdoptionPreflight?: 1;
   backendHandoffReviewProtocol?: 1;
   reviewedRecovery?: 1;
+  preparedSourceRecoveryProtocol?: 1;
   operationPending?: boolean;
   pid: number;
   backendPid: number | null;
@@ -75,7 +76,7 @@ export class BackendSupervisorService {
   @Public({ auth: { roles: ADMIN_ROLES } })
   async status(): Promise<SupervisorStatus> {
     return { ...this.state, version: CLI_VERSION, build: OWN_BUILD, kernelHandoff: 1, migrationChecksumMetadata: 1, nodeStorageExpansion: 1, infrastructureAdoptionPreflight: 1, reviewedRecovery: 1, backendHandoffReviewProtocol: 1,
-      operationPending: this.operationClaimed || (this.busy && !this.inspection) };
+      preparedSourceRecoveryProtocol: 1, operationPending: this.operationClaimed || (this.busy && !this.inspection) };
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

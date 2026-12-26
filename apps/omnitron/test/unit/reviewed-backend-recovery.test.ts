@@ -5,7 +5,7 @@ import os from 'node:os';
 import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { ControllerHandoff, type ControllerGrant, type HandoffTicket } from '@omnitron-dev/titan-pm';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { DEFAULT_DAEMON_CONFIG, DEFAULT_ECOSYSTEM } from '../../src/config/defaults.js';
@@ -13,19 +13,19 @@ import type { BackendArtifact } from '../../src/daemon/backend-candidate.js';
 import type { ManagedRuntime } from '../../src/daemon/managed-runtime.js';
 import { backendConfigurationDigest, type BackendBootRecord } from '../../src/daemon/backend-handoff-types.js';
 import type { ExecutionSnapshot } from '../../src/daemon/execution-host.js';
-import { BackendRecoveryJournal } from '../../src/daemon/backend-recovery-journal.js';
+import { BACKEND_SHUTDOWN_INVALIDATION, BackendRecoveryJournal } from '../../src/daemon/backend-recovery-journal.js';
 import type { BackendRecoveryRecord } from '../../src/daemon/backend-recovery-journal.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
 import { RuntimeInstallation } from '../../src/daemon/runtime-installation.js';
 import { ExecutionJournal, writePrivateRecord } from '../../src/daemon/execution-journal.js';
 import { ProjectRegistry } from '../../src/project/registry.js';
 import { supervisorTransitionIntentDigest, type SupervisorTransition } from '../../src/daemon/supervisor-transition.js';
-import { prepareCertifiedRollback, inspectCandidateRollback, rollbackCertifiedCandidate, prepareReviewedBackendRecovery, checkReviewedBackendRecovery, inspectHeldBackendRecovery, acceptColdBackendRecovery, recoverReviewedBackend } from '../../src/daemon/reviewed-backend-recovery.js';
+import { prepareCertifiedRollback, inspectCandidateRollback, rollbackCertifiedCandidate, prepareReviewedBackendRecovery, checkReviewedBackendRecovery, inspectInterruptedActivation, inspectHeldBackendRecovery, acceptColdBackendRecovery, recoverReviewedBackend } from '../../src/daemon/reviewed-backend-recovery.js';
 
 const fake = vi.hoisted(() => ({ config: undefined as ManagedRuntime | undefined, artifact: undefined as BackendArtifact | undefined,
   snapshot: vi.fn(), prepare: vi.fn(), cancel: vi.fn(), launch: vi.fn(), daemon: vi.fn(), proof: vi.fn(), candidate: vi.fn(),
   children: [] as ChildProcess[], native: vi.fn(), certificate: vi.fn(), verifyEntry: vi.fn(), unchanged: vi.fn(), shutdown: vi.fn(),
-  userServices: vi.fn(), stoppedGroups: vi.fn() }));
+  userServices: vi.fn(), stoppedGroups: vi.fn(), adoption: vi.fn() }));
 vi.mock('../../src/daemon/user-service-recovery.js', () => ({
   readColdUserServices: fake.userServices, verifyColdUserServicesStopped: fake.stoppedGroups,
 }));
@@ -42,7 +42,7 @@ vi.mock('@omnitron-dev/common/process-identity', async original => ({
 vi.mock('../../src/daemon/managed-owner-build.js', () => ({ attestManagedOwnerRuntime: fake.proof }));
 vi.mock('../../src/daemon/backend-candidate.js', async original => ({
   ...await original<typeof import('../../src/daemon/backend-candidate.js')>(), checkBackendCandidate: fake.candidate, verifyBackendEntry: fake.verifyEntry,
-  assertBackendArtifactUnchanged: fake.unchanged,
+  assertBackendArtifactUnchanged: fake.unchanged, checkBackendAdoption: fake.adoption,
 }));
 vi.mock('../../src/daemon/execution-client.js', () => ({ ExecutionClient: class {
   connect = fake.snapshot; recoverySnapshot = fake.snapshot; prepareReviewedReplacement = fake.prepare;
@@ -80,7 +80,7 @@ afterEach(async () => {
 });
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-async function failedActivation() {
+async function failedActivation(phase: 'committed' | 'prepared' = 'committed') {
   const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'reviewed-backend-'))); roots.push(home);
   const directory = path.join(home, 'execution'); await fs.mkdir(directory, { mode: 0o700 });
   await fs.writeFile(path.join(directory, 'owner.pid'), String(process.pid));
@@ -100,7 +100,9 @@ async function failedActivation() {
   const controller = { ownerId: owner.id, controllerId: 'original', epoch: 1 };
   const journal = new ExecutionJournal(path.join(directory, 'controller.json'));
   const handoff = new ControllerHandoff(owner, controller, grant => journal.write({ protocol: 1, owner, grant }));
-  const originalTicket = await handoff.prepare(controller, 'failed-candidate'); await handoff.commit(originalTicket);
+  const originalTicket = await handoff.prepare(controller, 'failed-candidate');
+  if (phase === 'prepared') await journal.write({ protocol: 1, owner, grant: controller });
+  else await handoff.commit(originalTicket);
   let inventory = 'c'.repeat(64);
   const snapshot = (): ExecutionSnapshot => ({ protocol: 1, status: handoff.status(), inventoryDigest: inventory,
     apps: [], workers: [], events: [], acknowledgedEvent: 0, lastEvent: 0, droppedEvents: 0,
@@ -125,6 +127,7 @@ async function failedActivation() {
       executionHost: { enabled: true, directory } },
     state: { protocol: 1, ticket: originalTicket, watchConfig: { ...DEFAULT_ECOSYSTEM, apps: [] }, infrastructure: null,
       projects: { projects: [], infrastructure: [], stacks: [], resumeBackoff: [], reconciling: false }, executionInventory: 'f'.repeat(64) } };
+  if (phase === 'prepared') boot.configuration = { registryDigest, sha256: backendConfigurationDigest(boot, registryDigest) };
   const checkpoint = path.join(directory, 'handoff-original.json'); await writePrivateRecord(checkpoint, boot);
   // The monitor constructs its state independently, in a different property
   // order from the handoff producer. Do not derive this fixture by object rest.
@@ -132,7 +135,11 @@ async function failedActivation() {
     watchConfig: structuredClone(boot.state.watchConfig), projects: structuredClone(boot.state.projects),
     infrastructure: structuredClone(boot.state.infrastructure), executionInventory: boot.state.executionInventory };
   const certified = { ...boot, state: certifiedState, controller, runtimeHash: runtime, registryDigest };
-  const recovery = new BackendRecoveryJournal(directory); recovery.publish(certified); recovery.invalidate('Failed candidate startup'); await recovery.close();
+  const recovery = new BackendRecoveryJournal(directory);
+  try {
+    recovery.publish(certified);
+    recovery.invalidate(phase === 'prepared' ? BACKEND_SHUTDOWN_INVALIDATION : 'Failed candidate startup');
+  } finally { await recovery.close(); }
   await instance.exclusive(async () => { instance.beginActivation('1'.repeat(64), runtime, checkpoint); });
   return { home, directory, instance, database, boot, checkpoint, handoff, owner, registryDigest, runtime, build, entry, config,
     inventory, changeInventory: () => { inventory = '9'.repeat(64); } };
@@ -211,9 +218,16 @@ it.each(['writer', 'registry', 'config', 'grant', 'invalid'] as const)('rejects 
   expect(fake.prepare).not.toHaveBeenCalled();
 });
 
-async function fixture() {
+async function fixture(phase: 'committed' | 'prepared' = 'committed') {
   const { home, directory, instance, database, boot, checkpoint, handoff, owner, registryDigest,
-    runtime, build, entry, inventory, changeInventory, config } = await failedActivation();
+    runtime, build, entry, inventory, changeInventory, config } = await failedActivation(phase);
+  // Prepared-source transitions belong to the managed macOS user service.
+  // Only the fixture uses this platform; native jobs and owner RPCs are mocked.
+  if (phase === 'prepared' && process.platform !== 'darwin') {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    onTestFinished(() => { Object.defineProperty(process, 'platform', platform); });
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+  }
   const fence = await prepareReviewedBackendRecovery(checkpoint, home);
   const id = randomUUID(), file = path.join(home, 'runtime', `supervisor-transition-${id}.json`);
   const plan: SupervisorTransition = { protocol: 1, id, phase: 'started', createdAt: build.builtAt,
@@ -221,7 +235,7 @@ async function fixture() {
     unit: { file: path.join(home, 'guardian.unit'), before: 'old unit', after: 'new unit' },
     backend: { runtime, pid: boot.previousPid, control: path.join(directory, 'c-original.sock'), socket: boot.daemonConfig.socketPath },
     guardianPid: 999998, owner: { id: owner.id, pid: owner.pid, inventory }, selectionRevision: fence.selection.revision,
-    checkpoint, recovery: fence };
+    ...(phase === 'prepared' && { backupOperations: [] }), checkpoint, recovery: fence };
   await writePrivateRecord(file, plan);
   const intent = supervisorTransitionIntentDigest(plan);
   await instance.exclusive(async () => instance.holdReviewedRecovery(fence.activation, fence.selection, { planId: id, planFile: file, planSha256: intent }));
@@ -573,4 +587,360 @@ it('refuses reused or unknown retired PID identity without invoking a control so
   fake.native.mockReturnValue({ state: 'unknown' });
   await expect(f.invoke()).rejects.toThrow('absence is unconfirmed');
   expect(fake.prepare).not.toHaveBeenCalled(); expect(fake.children).toHaveLength(0);
+});
+
+it('inspects an interrupted preparation without changing its ticket, grant or activation', async () => {
+  const f = await failedActivation('prepared');
+  const before = f.instance.activation();
+  const { ticket } = f.boot.state;
+  const report = await inspectInterruptedActivation(f.checkpoint, f.home);
+  expect(report).toMatchObject({
+    previousProcess: 'dead', markedPid: null, phase: 'prepared', writer: 'previous', durable: true,
+    originalTicket: true, inventoryMatches: false, held: false,
+    matches: { controller: true, runtime: true, backend: true, configuration: true, registry: true,
+      checkpoint: true, certifiedInventory: true, certifiedState: true },
+  });
+  expect(JSON.stringify(report)).not.toContain(f.home);
+  expect(f.instance.activation()).toEqual(before);
+  expect(f.handoff.status()).toMatchObject({ phase: 'prepared', controller: ticket.from, pending: ticket });
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
+});
+
+it.each(['before review', 'after review'])('rejects a second reason recorded %s for a prepared shutdown', async when => {
+  const reviewed = when === 'after review' ? await fixture('prepared') : null;
+  const f = reviewed ?? await failedActivation('prepared');
+  const before = f.handoff.status();
+  const journal = new BackendRecoveryJournal(f.directory);
+  try {
+    expect(journal.read()).toMatchObject({ status: 'invalid', previousCertifiedAt: expect.any(String),
+      reasons: ['Explicit application shutdown or backend replacement'] });
+    journal.invalidate('other reason');
+    expect(journal.read()).toMatchObject({ reasons: [BACKEND_SHUTDOWN_INVALIDATION, 'other reason'] });
+  } finally { await journal.close(); }
+  const review = reviewed ? reviewed.invoke() : prepareReviewedBackendRecovery(f.checkpoint, f.home);
+  await expect(review).rejects.toThrow('isolated shutdown invalidation');
+  expect(f.handoff.status()).toEqual(before);
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
+  expect(fake.children).toHaveLength(0);
+});
+
+it.each(['previousCertifiedAt', 'reasons', 'additionalReasons'])('requires complete shutdown history for a prepared source: %s', async field => {
+  const f = await failedActivation('prepared');
+  const journal = new DaemonStateStore(createNullLogger(), path.join(f.directory, 'recovery.db'));
+  stores.push(journal);
+  const saved = journal.kvGetSync<Record<string, unknown>>('backend.recovery')!;
+  if (field === 'additionalReasons') saved[field] = true;
+  else delete saved[field];
+  journal.kvSetSync('backend.recovery', saved);
+  await expect(prepareReviewedBackendRecovery(f.checkpoint, f.home)).rejects.toThrow('isolated shutdown invalidation');
+  expect(f.handoff.status()).toMatchObject({ phase: 'prepared', pending: f.boot.state.ticket });
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
+});
+
+it('leaves the original ticket and hold untouched when native adoption refuses the checkpoint', async () => {
+  const f = await fixture('prepared');
+  const before = f.instance.activation();
+  const pending = f.handoff.status();
+  fake.adoption.mockRejectedValueOnce(Error('Incompatible native backend'));
+  await expect(f.invoke()).rejects.toThrow('Incompatible native backend');
+  expect(fake.adoption).toHaveBeenCalledWith(fake.artifact, f.boot);
+  expect(f.instance.activation()).toEqual(before);
+  expect(f.handoff.status()).toEqual(pending);
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
+  expect(fake.children).toHaveLength(0);
+});
+
+it('aborts only the reviewed preparation under the hold, then observes the idle source before a fresh handoff', async () => {
+  const f = await fixture('prepared');
+  const original = await fs.readFile(f.checkpoint);
+  const { ticket } = f.boot.state;
+  expect(f.fence).toMatchObject({ preparedSource: true, controller: ticket.from, pending: ticket, retiredBackendLifetime: null });
+  expect(f.fence.activation.previous).toBe(f.fence.selection.current);
+  expect(f.fence.activation.candidate).not.toBe(f.fence.activation.previous);
+  expect(f.fence.inventoryDigest).not.toBe(f.boot.state.executionInventory);
+  expect(fake.cancel).not.toHaveBeenCalled();
+  const snapshot = fake.snapshot.getMockImplementation()!;
+  let observedIdle = false;
+  let plannedController: string | undefined;
+  fake.snapshot.mockImplementation(async () => {
+    const view: ExecutionSnapshot = await snapshot();
+    if (view.status.phase === 'active' && view.status.pending === null) {
+      expect(view.status.controller).toEqual(ticket.from);
+      expect(view.status.inFlight).toBe(0);
+      observedIdle = true;
+    }
+    return view;
+  });
+  fake.cancel.mockImplementationOnce(async (pending: HandoffTicket) => {
+    expect(fake.adoption).toHaveBeenCalledWith(fake.artifact, f.boot);
+    const hold = f.instance.activation()?.reviewedRecovery;
+    expect(hold).toMatchObject({ planId: f.plan.id, phase: 'applying', controllerId: expect.any(String) });
+    plannedController = hold!.controllerId;
+    expect(pending).toEqual(ticket);
+    f.handoff.abort(pending.from, pending);
+  });
+  const prepare = fake.prepare.getMockImplementation()!;
+  fake.prepare.mockImplementationOnce(async (grant: ControllerGrant, candidate: string) => {
+    expect(observedIdle).toBe(true);
+    expect(grant).toEqual(ticket.from);
+    expect(candidate).toBe(plannedController);
+    expect(candidate).not.toBe(ticket.to.controllerId);
+    expect(f.instance.activation()?.reviewedRecovery).toMatchObject({ phase: 'applying', controllerId: candidate });
+    return prepare(grant, candidate);
+  });
+  const result = await f.invoke();
+  const next = JSON.parse(await fs.readFile(result.checkpoint, 'utf8')) as BackendBootRecord;
+  expect(next.state.ticket.id).not.toBe(ticket.id);
+  expect(next.state.ticket.from).toEqual(ticket.from);
+  expect(next.state.ticket.to.controllerId).toBe(plannedController);
+  expect(next.state.ticket.to.epoch).toBe(ticket.from.epoch + 1);
+  expect(next.state.executionInventory).toBe(f.fence.inventoryDigest);
+  expect(next.configuration).toEqual({ registryDigest: f.fence.registryDigest,
+    sha256: backendConfigurationDigest(next, f.fence.registryDigest) });
+  expect(await fs.readFile(f.checkpoint)).toEqual(original);
+  expect(f.handoff.status()).toMatchObject({ phase: 'active', controller: next.state.ticket.to, pending: next.state.ticket });
+  expect(f.instance.activation()).toBeNull();
+  expect(f.instance.selection()?.current).toBe(f.fence.activation.previous);
+  expect(fake.cancel).toHaveBeenCalledTimes(1);
+  expect(fake.prepare).toHaveBeenCalledTimes(1);
+  expect(fake.children).toHaveLength(1);
+});
+
+it.each(['unknown PID', 'stale marker', 'missing configuration', 'changed digest', 'registry', 'certificate', 'ticket'])
+('refuses an uncommitted handoff with conflicting %s before authorizing cancellation', async conflict => {
+  const f = await failedActivation('prepared');
+  const { ticket } = f.boot.state;
+  if (conflict === 'unknown PID') fake.native.mockReturnValue({ state: 'unknown' });
+  if (conflict === 'stale marker') await fs.writeFile(f.boot.daemonConfig.pidFile, String(f.boot.previousPid));
+  if (conflict === 'missing configuration') delete f.boot.configuration;
+  if (conflict === 'changed digest') f.boot.configuration!.sha256 = '0'.repeat(64);
+  if (conflict === 'registry') f.boot.configuration!.registryDigest = '1'.repeat(64);
+  if (conflict === 'certificate') {
+    // A self-consistent replacement digest cannot contradict the certified writer.
+    f.boot.environment['NEW'] = 'changed';
+    f.boot.configuration!.sha256 = backendConfigurationDigest(f.boot, f.registryDigest);
+  }
+  if (conflict === 'ticket') {
+    f.handoff.abort(ticket.from, ticket);
+    await f.handoff.prepare(ticket.from, ticket.to.controllerId);
+  }
+  await writePrivateRecord(f.checkpoint, f.boot);
+  const before = f.handoff.status();
+  await expect(prepareReviewedBackendRecovery(f.checkpoint, f.home)).rejects.toThrow();
+  expect(f.handoff.status()).toEqual(before);
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
+  expect(fake.children).toHaveLength(0);
+});
+
+it.each(['ticket', 'native owner lifetime', 'inventory', 'daemon marker', 'watch'])('keeps the prepared hold on %s drift before cancellation', async drift => {
+  const f = await fixture('prepared');
+  const { ticket } = f.boot.state;
+  if (drift === 'ticket') {
+    f.handoff.abort(ticket.from, ticket);
+    await f.handoff.prepare(ticket.from, ticket.to.controllerId);
+  }
+  if (drift === 'native owner lifetime') fake.proof.mockResolvedValue({ lifetime: 'another-lifetime' });
+  if (drift === 'inventory') f.changeInventory();
+  if (drift === 'daemon marker') await fs.writeFile(f.boot.daemonConfig.pidFile, String(f.boot.previousPid));
+  if (drift === 'watch') {
+    const snapshot = fake.snapshot.getMockImplementation()!;
+    fake.snapshot.mockImplementation(async () => ({ ...await snapshot(), watchEnabled: true }));
+  }
+  const before = f.handoff.status();
+  await expect(f.invoke()).rejects.toThrow();
+  expect(f.instance.activation()?.reviewedRecovery?.phase).toBe('held');
+  expect(f.handoff.status()).toEqual(before);
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
+  expect(fake.children).toHaveLength(0);
+});
+
+it.each(['generation', 'offline', 'missing generation'])('rechecks %s even when the owner inventory digest is unchanged', async drift => {
+  const f = await failedActivation('prepared');
+  const snapshot = fake.snapshot.getMockImplementation()!;
+  const info = { name: 'sample/dev/api', pid: 1234, restarts: 0, status: 'online', generation: 'first' };
+  fake.snapshot.mockImplementation(async () => ({ ...await snapshot(),
+    apps: [{ info: { ...info }, startedAt: 1, children: [], pools: [] }] }));
+  const fence = await prepareReviewedBackendRecovery(f.checkpoint, f.home);
+  if (drift === 'offline') info.status = 'stopped';
+  else info.generation = drift === 'generation' ? 'second' : '';
+  await expect(checkReviewedBackendRecovery(fence)).rejects.toThrow(/generation/);
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
+});
+
+it.each(['lost reply', 'inventory', 'another preparation', 'another grant'])('does not retry or prepare a successor after abort with %s', async outcome => {
+  const f = await fixture('prepared');
+  const { ticket } = f.boot.state;
+  fake.cancel.mockImplementationOnce(async (pending: HandoffTicket) => {
+    f.handoff.abort(pending.from, pending);
+    if (outcome === 'lost reply') throw Error('Lost abort acknowledgement');
+    if (outcome === 'inventory') f.changeInventory();
+    if (outcome === 'another preparation' || outcome === 'another grant') {
+      const other = await f.handoff.prepare(ticket.from, 'other');
+      if (outcome === 'another grant') await f.handoff.commit(other);
+    }
+  });
+  await expect(f.invoke()).rejects.toThrow();
+  expect(f.instance.activation()?.reviewedRecovery?.phase).toBe('unconfirmed');
+  expect(f.instance.selection()).toEqual(f.fence.selection);
+  const after = f.handoff.status();
+  if (outcome === 'another preparation') expect(after.pending?.to.controllerId).toBe('other');
+  if (outcome === 'another grant') expect(after.controller.controllerId).toBe('other');
+  expect(await inspectInterruptedActivation(f.checkpoint, f.home)).toMatchObject({
+    held: true, durable: true, preparationOutcome: outcome === 'lost reply' || outcome === 'inventory' ? 'source-active' : 'unconfirmed',
+  });
+  await expect(f.invoke()).rejects.toThrow('earlier attempt');
+  expect(f.handoff.status()).toEqual(after);
+  expect(fake.cancel).toHaveBeenCalledExactlyOnceWith(ticket);
+  expect(fake.prepare).not.toHaveBeenCalled();
+  expect(fake.children).toHaveLength(0);
+});
+
+it.each(['original-prepared', 'replacement-prepared'])('inspects %s after a lost acknowledgement without resubmission', async outcome => {
+  const f = await fixture('prepared');
+  const original = f.boot.state.ticket;
+  if (outcome === 'original-prepared') fake.cancel.mockRejectedValueOnce(Error('No abort acknowledgement'));
+  else fake.prepare.mockImplementationOnce(async (grant: ControllerGrant, candidate: string) => {
+    await f.handoff.prepare(grant, candidate);
+    throw Error('No prepare acknowledgement');
+  });
+  await expect(f.invoke()).rejects.toThrow(/acknowledgement/);
+  const after = f.handoff.status();
+  const hold = f.instance.activation()?.reviewedRecovery;
+  expect(hold).toMatchObject({ phase: 'unconfirmed', controllerId: expect.any(String) });
+  expect(hold?.checkpoint).toBeUndefined();
+  expect(after.pending?.to.controllerId).toBe(outcome === 'original-prepared' ? original.to.controllerId : hold!.controllerId);
+  expect(await inspectInterruptedActivation(f.checkpoint, f.home)).toMatchObject({
+    held: true, durable: true, phase: 'prepared', writer: 'previous',
+    preparationOutcome: outcome, originalTicket: outcome === 'original-prepared',
+  });
+  await expect(f.invoke()).rejects.toThrow('earlier attempt');
+  expect(f.handoff.status()).toEqual(after);
+  expect(f.instance.activation()?.reviewedRecovery).toEqual(hold);
+  expect(fake.cancel).toHaveBeenCalledExactlyOnceWith(original);
+  expect(fake.prepare).toHaveBeenCalledTimes(outcome === 'original-prepared' ? 0 : 1);
+  expect(fake.children).toHaveLength(0);
+});
+
+it.each(['original ticket', 'foreign candidate', 'wrong epoch'])('never cancels an unverified prepare response: %s', async reply => {
+  const f = await fixture('prepared');
+  const original = f.boot.state.ticket;
+  fake.prepare.mockImplementationOnce(async (grant: ControllerGrant, candidate: string) => {
+    if (reply === 'original ticket') return { ticket: original, snapshot: await fake.snapshot() };
+    const ticket = await f.handoff.prepare(grant, reply === 'foreign candidate' ? 'foreign' : candidate);
+    if (reply === 'wrong epoch') ticket.to.epoch++;
+    return { ticket, snapshot: await fake.snapshot() };
+  });
+  await expect(f.invoke()).rejects.toThrow();
+  expect(fake.cancel).toHaveBeenCalledExactlyOnceWith(original);
+  expect(fake.prepare).toHaveBeenCalledTimes(1);
+  expect(fake.children).toHaveLength(0);
+  expect(f.instance.activation()?.reviewedRecovery?.phase).toBe('unconfirmed');
+  expect(f.handoff.status().controller).toEqual(original.from);
+  if (reply === 'foreign candidate') expect(f.handoff.status().pending?.to.controllerId).toBe('foreign');
+});
+
+it('refuses a prepared-source confirmation with a different environment even when the new grant matches', async () => {
+  const f = await fixture('prepared');
+  fake.certificate.mockImplementationOnce(async (record: BackendRecoveryRecord) => ({
+    ...record, environment: { ...record.environment, EXTRA: 'unexpected-environment' },
+  }));
+  await expect(f.invoke()).rejects.toThrow('different writer, registry, runtime, execution inventory or configuration');
+  const facts = await inspectHeldBackendRecovery(f.instance);
+  expect(facts).toMatchObject({ durableGrantMatches: true, writerMatches: true, registryMatches: true,
+    certificate: 'ready', environmentMatches: false, projectState: 'unconfirmed', currentStateReview: null });
+  expect(JSON.stringify(facts)).not.toContain('unexpected-environment');
+  expect(f.instance.activation()?.reviewedRecovery?.phase).toBe('unconfirmed');
+  expect(fake.cancel).toHaveBeenCalledExactlyOnceWith(f.boot.state.ticket);
+  expect(fake.prepare).toHaveBeenCalledOnce();
+  expect(fake.children).toHaveLength(1);
+});
+
+it('keeps the admitted successor inspectable if a worker rotates after a prepared-source recovery', async () => {
+  const f = await fixture('prepared');
+  fake.unchanged.mockImplementation(async () => {
+    if (fake.children.length) f.changeInventory();
+  });
+  await expect(f.invoke()).rejects.toThrow('inventory changed');
+  expect(f.instance.activation()?.reviewedRecovery?.phase).toBe('unconfirmed');
+  expect(await inspectHeldBackendRecovery(f.instance)).toMatchObject({
+    admittedEpoch: f.boot.state.ticket.from.epoch + 1, durableGrantMatches: true, writerMatches: true,
+    registryMatches: true, certificate: 'ready', projectState: 'certified',
+  });
+  expect(fake.cancel).toHaveBeenCalledExactlyOnceWith(f.boot.state.ticket);
+  expect(fake.children).toHaveLength(1);
+});
+
+type HandoffInfrastructure = NonNullable<BackendBootRecord['state']['infrastructure']>;
+
+function observedDatabase(): HandoffInfrastructure {
+  const database = { name: 'database', image: 'postgres', ports: [], environment: {}, volumes: [], labels: {}, restart: 'unless-stopped' };
+  const at = '2026-01-01T00:00:00.000Z';
+  return {
+    config: {}, normalizedServices: {}, containers: [database], controlPlaneContainer: { ...database, name: 'control' },
+    usingGlobalOmnitronPg: false, needsControlPlaneDatabase: false, monitoring: true, janitorNetworks: [],
+    nativeState: { protocol: 1 }, unhealthyTicks: [], restartBackoff: [],
+    state: { ready: true, lastReconciled: at, services: { database: {
+      name: database.name, image: database.image, containerId: '1'.repeat(64), status: 'running',
+      startedAt: at, health: 'healthy', healthCheck: { exitCode: 0, completedAt: at },
+    } } },
+  };
+}
+
+it.each(['healthy tick', 'earlier check', 'earlier reconciliation', 'removed check', 'exit code', 'readiness',
+  'preservation issue', 'container', 'startedAt', 'failure counter', 'backoff', 'definition', 'committed grant'])
+('limits health observation changes to prepared-source recovery: %s', async change => {
+  const f = await failedActivation(change === 'committed grant' ? 'committed' : 'prepared');
+  const journal = new BackendRecoveryJournal(f.directory);
+  try {
+    const state = journal.read();
+    if (state?.status !== 'invalid' || !state.previous) throw Error('Expected the previous certified writer');
+    const before = state.previous;
+    before.state.infrastructure = observedDatabase();
+    before.state.projects.infrastructure = [{ key: 'sample/dev', infrastructure: observedDatabase(),
+      allocation: { servicePorts: {}, postgresPort: 5432, redisPort: 6379, redisDbStart: 0, redisDbEnd: 4,
+        minioPort: 9000, minioConsolePort: 9001, containerPrefix: 'sample-dev' } }];
+    before.state.infrastructure.state.preservationIssues = [];
+    journal.publish(before);
+    journal.invalidate(change === 'committed grant' ? 'Retired writer' : BACKEND_SHUTDOWN_INVALIDATION);
+    f.boot.state.infrastructure = structuredClone(before.state.infrastructure);
+    f.boot.state.projects.infrastructure = structuredClone(before.state.projects.infrastructure);
+  } finally { await journal.close(); }
+
+  const later = '2026-01-01T00:00:10.000Z', earlier = '2025-12-31T23:59:59.000Z';
+  const host = f.boot.state.infrastructure;
+  const stack = f.boot.state.projects.infrastructure[0]!.infrastructure;
+  for (const scope of [host, stack]) {
+    scope.state.lastReconciled = later;
+    scope.state.services['database']!.healthCheck!.completedAt = later;
+  }
+  delete host.state.preservationIssues;
+  stack.state.preservationIssues = [];
+  const service = stack.state.services['database']!;
+  if (change === 'earlier check') service.healthCheck!.completedAt = earlier;
+  if (change === 'earlier reconciliation') host.state.lastReconciled = earlier;
+  if (change === 'removed check') delete service.healthCheck;
+  if (change === 'exit code') service.healthCheck!.exitCode = 1;
+  if (change === 'readiness') host.state.ready = false;
+  if (change === 'preservation issue') stack.state.preservationIssues.push({
+    code: 'identity', state: 'blocked', resource: 'database', message: 'Unverified container',
+  });
+  if (change === 'container') service.containerId = '2'.repeat(64);
+  if (change === 'startedAt') service.startedAt = later;
+  if (change === 'failure counter') stack.unhealthyTicks.push(['database', 1]);
+  if (change === 'backoff') stack.restartBackoff.push(['database', { failures: 1, nextAttemptAt: 123 }]);
+  if (change === 'definition') host.containers[0]!.image = 'other';
+  f.boot.configuration = { registryDigest: f.registryDigest, sha256: backendConfigurationDigest(f.boot, f.registryDigest) };
+  await writePrivateRecord(f.checkpoint, f.boot);
+  const review = prepareReviewedBackendRecovery(f.checkpoint, f.home);
+  if (change === 'healthy tick') await expect(review).resolves.toMatchObject({ preparedSource: true });
+  else await expect(review).rejects.toThrow(/configuration|ownership/);
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
 });

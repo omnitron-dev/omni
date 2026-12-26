@@ -41,6 +41,8 @@ export interface ReviewedRecoveryHold {
   /** Stable supervisor transition intent digest, not mutable plan-file bytes. */
   planSha256: string;
   phase: 'held' | 'applying' | 'unconfirmed';
+  /** Planned controller, durable before any uncommitted ticket is cancelled. */
+  controllerId?: string;
   checkpoint?: string;
 }
 export interface RuntimeActivation {
@@ -214,6 +216,7 @@ export class RuntimeInstallation {
     if (hold !== undefined && (!hold || !/^[a-f0-9-]{36}$/.test(hold.planId) || !HASH.test(hold.planSha256) ||
         hold.planFile !== path.join(this.directory, `supervisor-transition-${hold.planId}.json`) ||
         !['held', 'applying', 'unconfirmed'].includes(hold.phase) ||
+        (hold.controllerId !== undefined && (hold.phase === 'held' || !/^[0-9a-f-]{36}$/.test(hold.controllerId))) ||
         (hold.checkpoint !== undefined && !path.isAbsolute(hold.checkpoint)))) {
       throw new Error('Invalid reviewed recovery hold; automatic startup is refused');
     }
@@ -242,8 +245,9 @@ export class RuntimeInstallation {
   }
 
   /** A failed or interrupted attempt stays held; it can never become an automatic retry. */
-  advanceReviewedRecovery(expected: ReviewedRecoveryHold, next: { phase: 'applying' | 'unconfirmed'; checkpoint?: string }): ReviewedRecoveryHold {
+  advanceReviewedRecovery(expected: ReviewedRecoveryHold, next: { phase: 'applying' | 'unconfirmed'; checkpoint?: string; controllerId?: string }): ReviewedRecoveryHold {
     if (!this.lease || (next.checkpoint !== undefined && !path.isAbsolute(next.checkpoint)) ||
+        (next.controllerId !== undefined && (expected.phase !== 'held' || !/^[0-9a-f-]{36}$/.test(next.controllerId))) ||
         (expected.checkpoint !== undefined && next.checkpoint !== undefined && expected.checkpoint !== next.checkpoint) ||
         !(expected.phase === 'held' && next.phase === 'applying' || expected.phase === 'applying' && ['applying', 'unconfirmed'].includes(next.phase))) {
       throw Error('Invalid reviewed recovery transition');

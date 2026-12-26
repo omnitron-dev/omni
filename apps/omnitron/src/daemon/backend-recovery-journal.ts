@@ -6,6 +6,8 @@ import type { BackendBootRecord, BackendHandoffState, BackendHandoffAdmission } 
 import { DaemonStateStore } from './daemon-state-store.service.js';
 import { openSqliteDatabase } from '@omnitron-dev/titan-database/sqlite';
 
+export const BACKEND_SHUTDOWN_INVALIDATION = 'Explicit application shutdown or backend replacement';
+
 export interface BackendRecoveryRecord extends Omit<BackendBootRecord, 'state'> {
   state: Omit<BackendHandoffState, 'ticket'>;
   controller: ControllerGrant;

@@ -15,7 +15,7 @@ import type { InfrastructureHandoffState } from '../infrastructure/infrastructur
 import { RuntimeInstallation, type ColdRecoveryDecision, type RuntimeActivation, type RuntimeSelection } from './runtime-installation.js';
 import { assertCleanManagedShutdown, withOwnerBootFence } from './owner-reconciliation.js';
 import { readColdUserServices, verifyColdUserServicesStopped } from './user-service-recovery.js';
-import { BackendRecoveryJournal, type BackendRecoveryRecord } from './backend-recovery-journal.js';
+import { BACKEND_SHUTDOWN_INVALIDATION, BackendRecoveryJournal, type BackendRecoveryRecord } from './backend-recovery-journal.js';
 import { RecoveryBusyError } from './recovery-state.js';
 import { backendConfigurationDigest, readBackendBootRecord, checkpointInstanceHome, type BackendBootRecord } from './backend-handoff-types.js';
 import { ExecutionClient } from './execution-client.js';
@@ -27,6 +27,7 @@ import { readManagedRuntime, managedJobPid, verifyManagedIsolation, type Managed
 import { PidManager } from './pid-manager.js';
 import { privateControlClient } from './private-control-client.js';
 import type { BackendControlService } from './backend-control.js';
+import { checkBackendAdoption, type BackendArtifact } from './backend-candidate.js';
 import { spawnReplacement, stopFailedCandidate, completeRetiredBackend, type BackendReplacementResult } from './backend-upgrade.js';
 
 /** Private reviewed intent. It acknowledges current state, not an invented
@@ -48,6 +49,9 @@ export interface ReviewedBackendRecoveryFence {
   ownerArtifact: string;
   managedOwnerSha256: string;
   retiredBackendLifetime: string | null;
+  /** The previous writer exited before the owner ever granted the candidate control. */
+  preparedSource?: true;
+  preparedGenerationsSha256?: string;
   historicalExecutionDelta: 'unknown';
 }
 
@@ -69,7 +73,12 @@ export function assertReviewedBackendRecoveryFence(value: unknown): asserts valu
       ![v.originalCheckpointSha256, v.certifiedRecoveryRecordSha256, v.registryDigest, v.inventoryDigest, v.ownerArtifact, v.managedOwnerSha256].every(x => typeof x === 'string' && HASH.test(x)) ||
       !o || !text(o.id) || !positive(o.pid) || !Number.isFinite(Date.parse(o.startedAt)) || !grant(v.controller) || v.controller.ownerId !== o.id ||
       (p !== null && (!p || !text(p.id) || p.ownerId !== o.id || !grant(p.from) || !grant(p.to) ||
-        p.from.ownerId !== o.id || p.to.ownerId !== o.id || p.to.epoch !== p.from.epoch + 1 || !same(p.to, v.controller))) ||
+        p.from.ownerId !== o.id || p.to.ownerId !== o.id || p.to.epoch !== p.from.epoch + 1 ||
+        !same(v.preparedSource ? p.from : p.to, v.controller))) ||
+      (v.preparedSource === undefined && v.preparedGenerationsSha256 !== undefined) ||
+      (v.preparedSource !== undefined && (v.preparedSource !== true || !p || v.retiredBackendLifetime !== null ||
+        !HASH.test(v.preparedGenerationsSha256 ?? '') ||
+        p.from.controllerId === p.to.controllerId || a.previous !== s.current)) ||
       !text(v.ownerLifetime) || (v.retiredBackendLifetime !== null && !text(v.retiredBackendLifetime)) ||
       !isExecutionIdentityEvidence(v.identity) || v.identity.owner.id !== o.id || v.identity.owner.pid !== o.pid ||
       v.historicalExecutionDelta !== 'unknown') throw Error('Invalid reviewed backend recovery fence');
@@ -91,6 +100,35 @@ function withoutNativeObservations(state: BackendRecoveryRecord['state']): Backe
   return copy;
 }
 
+/** A live monitor and a frozen checkpoint observe a different health tick.
+ * Reconcile only successful, advancing observations. Keep IDs, start times,
+ * failures, retry counters, definitions and all other fields exact. */
+function sameRecoveryState(before: BackendRecoveryRecord['state'], after: BackendRecoveryRecord['state'], preparedSource = false) {
+  const previous = withoutNativeObservations(before);
+  const next = withoutNativeObservations(after);
+  if (!preparedSource) return same(previous, next);
+  const advanced = (a: string, b: string) => Number.isFinite(Date.parse(a)) && Date.parse(b) >= Date.parse(a);
+  const compare = (a: InfrastructureHandoffState | null, b: InfrastructureHandoffState | null) => {
+    if (!a || !b) return a === b;
+    const prior = a.state, fresh = b.state;
+    for (const state of [prior, fresh]) {
+      if (state.ready !== true || (state.preservationIssues !== undefined && !same(state.preservationIssues, []))) return false;
+      delete state.preservationIssues;
+    }
+    if (prior.lastReconciled && fresh.lastReconciled && advanced(prior.lastReconciled, fresh.lastReconciled))
+      prior.lastReconciled = fresh.lastReconciled;
+    for (const [name, service] of Object.entries(prior.services)) {
+      const old = service.healthCheck, observed = fresh.services[name]?.healthCheck;
+      if (old?.exitCode === 0 && observed?.exitCode === 0 && advanced(old.completedAt, observed.completedAt))
+        old.completedAt = observed.completedAt;
+    }
+    return true;
+  };
+  return compare(previous.infrastructure, next.infrastructure) &&
+    previous.projects.infrastructure.every((scope, i) => compare(scope.infrastructure, next.projects.infrastructure[i]?.infrastructure ?? null)) &&
+    same(previous, next);
+}
+
 /** Fields admitted by a reviewed handoff, shared by live verification and offline inspection. */
 function matchesAdmittedWriter(candidate: BackendRecoveryRecord, fence: ReviewedBackendRecoveryFence,
   admitted: BackendBootRecord, pid: number, entry: string): boolean {
@@ -98,7 +136,7 @@ function matchesAdmittedWriter(candidate: BackendRecoveryRecord, fence: Reviewed
   return candidate.protocol === 1 && positive(pid) && candidate.previousPid === pid && candidate.previousEntry === entry &&
     candidate.runtimeHash === fence.activation.previous && same(candidate.controller, ticket.to) &&
     candidate.registryDigest === fence.registryDigest && candidate.state.executionInventory === fence.inventoryDigest &&
-    same(withoutNativeObservations(candidate.state), withoutNativeObservations(state)) &&
+    sameRecoveryState(state, candidate.state, fence.preparedSource) &&
     same(candidate.daemonConfig, admitted.daemonConfig) && candidate.cwd === admitted.cwd;
 }
 
@@ -131,6 +169,15 @@ async function originalActivation(file: string, home: string) {
   return { ...original, activation, selection, directory };
 }
 
+function restoredBoot(original: BackendBootRecord, fence: ReviewedBackendRecoveryFence, ticket: HandoffTicket, createdAt: string) {
+  const boot: BackendBootRecord = { ...original, createdAt,
+    state: { ...original.state, ticket, executionInventory: fence.inventoryDigest } };
+  if (fence.preparedSource) boot.configuration = {
+    registryDigest: fence.registryDigest, sha256: backendConfigurationDigest(boot, fence.registryDigest),
+  };
+  return boot;
+}
+
 /** Inspect durable evidence only. Even a current certificate is never permission to start a writer. */
 export async function inspectHeldBackendRecovery(installation: RuntimeInstallation, options: { forColdReview?: boolean } = {}) {
   return (await readHeldBackendRecovery(installation, options)).report;
@@ -152,7 +199,8 @@ async function readHeldBackendRecovery(installation: RuntimeInstallation, option
   const directory = executionDirectory(original.record.daemonConfig);
   if (checkpointInstanceHome(original.record) !== installation.home || path.dirname(activation.checkpoint) !== directory ||
       original.sha256 !== fence.originalCheckpointSha256 || !same(original.record.state.ticket, fence.pending) ||
-      !same(original.record.state.ticket.to, fence.controller) || path.dirname(hold.checkpoint) !== directory)
+      !same(fence.preparedSource ? original.record.state.ticket.from : original.record.state.ticket.to, fence.controller) ||
+      path.dirname(hold.checkpoint) !== directory)
     throw Error('Original checkpoint differs from the reviewed instance, grant or digest');
   const admitted = await checkpoint(hold.checkpoint);
   const ticket = admitted.record.state.ticket;
@@ -160,8 +208,8 @@ async function readHeldBackendRecovery(installation: RuntimeInstallation, option
       ticket.ownerId !== fence.owner.id || !grant(ticket.to) || ticket.to.ownerId !== ticket.ownerId ||
       ticket.to.controllerId === ticket.from.controllerId || ticket.to.epoch !== ticket.from.epoch + 1 ||
       !Number.isFinite(Date.parse(admitted.record.createdAt)) ||
-      !same(admitted.record, { ...original.record, createdAt: admitted.record.createdAt,
-        state: { ...original.record.state, ticket, executionInventory: fence.inventoryDigest },
+      (fence.preparedSource && hold.controllerId !== ticket.to.controllerId) ||
+      !same(admitted.record, { ...restoredBoot(original.record, fence, ticket, admitted.record.createdAt),
         reviewedRecovery: reviewedCheckpointOrigin(fence, plan.id, hold.planSha256) }))
     throw Error('Admitted checkpoint differs from the reviewed handoff');
 
@@ -370,12 +418,19 @@ export async function rollbackCertifiedCandidate(file: string, home: string, sha
   return recoverBackend(source);
 }
 
-async function lineage(file: string, home: string) {
+async function lineage(file: string, home: string, preparedSource = false) {
   const facts = await originalActivation(file, home);
   const { record, activation, directory } = facts;
   const journal = new BackendRecoveryJournal(directory, { readOnly: true });
   let certified: BackendRecoveryRecord | undefined;
-  try { const state = journal.read(); certified = state?.status === 'ready' ? state.record : state?.previous; }
+  try {
+    const receipt = journal.read();
+    if (preparedSource && (receipt?.status !== 'invalid' || !receipt.previousCertifiedAt ||
+        receipt.reason !== BACKEND_SHUTDOWN_INVALIDATION || receipt.additionalReasons ||
+        !same(receipt.reasons, [BACKEND_SHUTDOWN_INVALIDATION])))
+      throw Error('Prepared source has no isolated shutdown invalidation for the original certificate');
+    certified = receipt?.status === 'ready' ? receipt.record : receipt?.previous;
+  }
   finally { await journal.close(); }
   if (!certified || certified.protocol !== 1 || certified.state?.protocol !== 1 || !HASH.test(certified.registryDigest) ||
       certified.runtimeHash !== activation.previous || !same(certified.controller, record.state.ticket.from) ||
@@ -385,11 +440,86 @@ async function lineage(file: string, home: string) {
     throw Error('Original checkpoint has no matching certified controller and registry lineage');
   }
   const { ticket: _ticket, ...state } = record.state;
-  if (!same(withoutNativeObservations(certified.state), withoutNativeObservations(state)))
+  if (preparedSource && (record.configuration?.registryDigest !== certified.registryDigest ||
+      backendConfigurationDigest(record, certified.registryDigest) !== record.configuration.sha256 ||
+      backendConfigurationDigest(certified, certified.registryDigest) !== record.configuration.sha256))
+    throw Error('Prepared source has no matching certified configuration and registry admission');
+  if (!sameRecoveryState(certified.state, state, preparedSource))
     throw Error('Certified project/configuration ownership differs from the prepared checkpoint');
   const registryDigest = ProjectRegistry.readRecoveryDigest(path.join(home, 'data/daemon-state.db'));
   if (registryDigest !== certified.registryDigest) throw Error('Project registry changed since the certified checkpoint');
   return { ...facts, certifiedRecoveryRecordSha256: digest(certified), registryDigest };
+}
+
+/** A lost reply before the recovery checkpoint was saved is still observable
+ * by the original grant and the controller ID persisted under the lease.
+ * These classifications never authorize resubmission. */
+async function inspectPendingPreparation(facts: Awaited<ReturnType<typeof originalActivation>>, snapshot: ExecutionSnapshot) {
+  const { activation, selection, record, sha256 } = facts;
+  const hold = activation.reviewedRecovery;
+  if (!hold || hold.checkpoint || !hold.controllerId) return undefined;
+  const { readSupervisorTransition, supervisorTransitionIntentDigest } = await import('./supervisor-transition.js');
+  const plan = await readSupervisorTransition(hold.planFile);
+  const fence = plan.recovery;
+  if (!fence?.preparedSource || plan.id !== hold.planId || plan.phase !== 'started' ||
+      supervisorTransitionIntentDigest(plan) !== hold.planSha256 || sha256 !== fence.originalCheckpointSha256 ||
+      !same(activationIdentity(activation), fence.activation) || !same(selection, fence.selection) ||
+      !same(record.state.ticket, fence.pending)) throw Error('Interrupted preparation differs from the reviewed plan');
+  const { owner, controller, phase, pending } = snapshot.status;
+  const next = { ...fence.controller, controllerId: hold.controllerId, epoch: fence.controller.epoch + 1 };
+  if (!same(owner, fence.owner) || !same(controller, fence.controller)) return 'unconfirmed';
+  if (phase === 'active' && !pending) return 'source-active';
+  if (phase === 'prepared' && same(pending, fence.pending)) return 'original-prepared';
+  if (phase === 'prepared' && pending && pending.ownerId === owner.id && pending.id !== fence.pending?.id &&
+      same(pending.from, controller) && same(pending.to, next)) return 'replacement-prepared';
+  return 'unconfirmed';
+}
+
+/** Observe the private owner while the public backend is unavailable. This
+ * report is diagnostic only. It issues neither authority nor a review token. */
+export async function inspectInterruptedActivation(file: string, home: string) {
+  const facts = await originalActivation(file, home);
+  const { record, directory, activation, selection, sha256 } = facts;
+  const { ticket, executionInventory } = record.state;
+  const client = new ExecutionClient(path.join(directory, 'owner.sock'), createNullLogger());
+  try {
+    const snapshot = await client.connect();
+    const { status } = snapshot;
+    if (status.owner.id !== ticket.ownerId) throw Error('Execution owner differs from the activation checkpoint');
+    const journal = await new ExecutionJournal(path.join(directory, 'controller.json')).read();
+    const durable = same(journal?.owner, status.owner) && same(journal?.grant, status.controller);
+    const writer = same(status.controller, ticket.from) ? 'previous' : same(status.controller, ticket.to) ? 'candidate' : 'other';
+    const source = new BackendRecoveryJournal(directory, { readOnly: true });
+    let saved;
+    try { saved = source.read(); } finally { await source.close(); }
+    const certificate = saved?.status === 'ready' ? saved.record : saved?.previous;
+    const registry = ProjectRegistry.readRecoveryDigest(path.join(home, 'data/daemon-state.db'));
+    const { ticket: _ticket, ...state } = record.state;
+    const preparationOutcome = durable ? await inspectPendingPreparation(facts, snapshot) : undefined;
+    const after = await originalActivation(file, home);
+    if (after.sha256 !== sha256 || !same(activation, after.activation) || !same(selection, after.selection))
+      throw Error('Activation changed during inspection');
+    return {
+      previous: activation.previous, candidate: activation.candidate, revision: selection.revision,
+      previousProcess: readProcessLifetime(record.previousPid).state, markedPid: new PidManager(record.daemonConfig.pidFile).readPid(),
+      held: !!activation.reviewedRecovery, ownerPid: status.owner.pid, epoch: status.controller.epoch, phase: status.phase,
+      writer, durable, preparationOutcome, originalTicket: same(status.pending, ticket), inFlight: status.inFlight,
+      inventoryMatches: snapshot.inventoryDigest === executionInventory, inventory: snapshot.inventoryDigest,
+      certificate: saved?.status ?? 'missing', certifiedAt: saved?.status === 'ready' ? saved.at : saved?.previousCertifiedAt,
+      matches: {
+        controller: same(certificate?.controller, ticket.from), runtime: certificate?.runtimeHash === activation.previous,
+        backend: certificate?.previousPid === record.previousPid && certificate.previousEntry === record.previousEntry,
+        configuration: same(certificate?.daemonConfig, record.daemonConfig) && same(certificate?.environment, record.environment) && certificate?.cwd === record.cwd,
+        registry: certificate?.registryDigest === registry && record.configuration?.registryDigest === registry,
+        checkpoint: record.configuration?.sha256 === backendConfigurationDigest(record, registry),
+        certifiedInventory: certificate?.state.executionInventory === executionInventory,
+        certifiedState: !!certificate && sameRecoveryState(certificate.state, state, status.phase === 'prepared'),
+        certifiedConfiguration: !!certificate && record.configuration?.sha256 === backendConfigurationDigest(certificate, registry),
+      },
+      applications: snapshot.apps.map(({ info }) => ({ name: info.name, generation: info.generation, pid: info.pid, status: info.status })),
+      workers: snapshot.workers.map(worker => worker.pid ?? null),
+    };
+  } finally { await client.close(); }
 }
 
 function managedOwnerDigest(config: ManagedRuntime): string {
@@ -397,7 +527,17 @@ function managedOwnerDigest(config: ManagedRuntime): string {
   return digest(owner);
 }
 
-type ReviewedObservation = Pick<ReviewedBackendRecoveryFence, 'owner' | 'controller' | 'pending' | 'inventoryDigest'>;
+type ReviewedObservation = Pick<ReviewedBackendRecoveryFence, 'owner' | 'controller' | 'pending' | 'inventoryDigest' | 'preparedGenerationsSha256'>;
+
+// The legacy owner inventory includes worker identities but omits application
+// generations and watch registrations. Review those independently as well.
+function generationDigest(snapshot: ExecutionSnapshot) {
+  const apps = snapshot.apps.map(({ info }) => {
+    if (!text(info.generation) || info.status !== 'online') throw Error('Prepared recovery requires online applications with known generations');
+    return [info.name, info.generation];
+  });
+  return digest({ apps, devMode: snapshot.devMode, watchEnabled: snapshot.watchEnabled, watches: snapshot.watchedApps });
+}
 
 function assertObserved(snapshot: ExecutionSnapshot, expected: ReviewedObservation, identity: () => ExecutionIdentityEvidence | null,
   phase: 'active' | 'prepared' = 'active'): void {
@@ -406,6 +546,8 @@ function assertObserved(snapshot: ExecutionSnapshot, expected: ReviewedObservati
   if (!same(status.controller, expected.controller)) throw Error('Reviewed controller grant changed');
   if (!same(status.pending, expected.pending)) throw Error('Reviewed handoff ticket changed');
   if (status.phase !== phase) throw Error(`Expected an execution owner in phase ${phase}, observed ${status.phase}`);
+  if (expected.preparedGenerationsSha256 && generationDigest(snapshot) !== expected.preparedGenerationsSha256)
+    throw Error('Reviewed application generation or watch registration changed');
   if (snapshot.inventoryDigest !== expected.inventoryDigest) {
     const drift = compareExecutionIdentityEvidence(identity(), projectExecutionIdentity(snapshot));
     throw Error('Reviewed execution inventory changed. ' + describeExecutionIdentityDrift(drift));
@@ -414,7 +556,7 @@ function assertObserved(snapshot: ExecutionSnapshot, expected: ReviewedObservati
   if (status.inFlight > 0) throw new RecoveryBusyError(`Execution owner has ${status.inFlight} operations in flight`);
 }
 
-async function observeOwner(home: string, directory: string, phase: 'active' | 'prepared' = 'active',
+async function observeOwner(home: string, directory: string, phase: 'active' | 'prepared' | 'original' = 'active',
   reviewed?: { observation: ReviewedObservation; identity: ExecutionIdentityEvidence }) {
   const config = await readManagedRuntime(home);
   if (!config || config.directory !== directory) throw Error('Reviewed recovery requires the existing managed instance');
@@ -423,7 +565,8 @@ async function observeOwner(home: string, directory: string, phase: 'active' | '
     const snapshot = await client.connect();
     const expected = reviewed?.observation ?? { ...snapshot.status, inventoryDigest: snapshot.inventoryDigest };
     const identity = () => reviewed?.identity ?? projectExecutionIdentity(snapshot);
-    assertObserved(snapshot, expected, identity, phase);
+    const expectedPhase = phase === 'original' ? snapshot.status.phase === 'prepared' ? 'prepared' : 'active' : phase;
+    assertObserved(snapshot, expected, identity, expectedPhase);
     const journal = await new ExecutionJournal(path.join(directory, 'controller.json')).read();
     if (!journal || !same(journal.owner, snapshot.status.owner) || !same(journal.grant, snapshot.status.controller))
       throw Error('Execution journal disagrees with the current owner grant');
@@ -432,7 +575,7 @@ async function observeOwner(home: string, directory: string, phase: 'active' | '
     if (ownerPid !== snapshot.status.owner.pid) throw Error('Owner marker differs from the current owner');
     await verifyManagedIsolation(config, ownerPid, guardianPid);
     const native = await attestManagedOwnerRuntime(home, snapshot.status.owner);
-    assertObserved(await client.recoverySnapshot(), expected, identity, phase);
+    assertObserved(await client.recoverySnapshot(), expected, identity, expectedPhase);
     return { snapshot, config, native };
   } finally { await client.close(); }
 }
@@ -453,15 +596,31 @@ async function retiredBackend(record: BackendBootRecord, expected?: string | nul
   return observed.identity;
 }
 
+/** A missing marker alone cannot establish that the previous process exited.
+ * A stale, malformed or inaccessible marker also bars this path. */
+async function assertSourceExited(record: BackendBootRecord) {
+  if (readProcessLifetime(record.previousPid).state !== 'dead')
+    throw Error('Prepared source backend exit is unconfirmed');
+  try { await fs.lstat(record.daemonConfig.pidFile); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  throw Error('Prepared source backend still has a daemon marker');
+}
+
 /** Read-only preparation for the existing guardian-transition plan. */
 export async function prepareReviewedBackendRecovery(file: string, instanceHome: string): Promise<ReviewedBackendRecoveryFence> {
-  const facts = await lineage(file, instanceHome);
-  if (facts.activation.reviewedRecovery) throw Error('A reviewed recovery already holds this activation');
-  if (new PidManager(facts.record.daemonConfig.pidFile).isRunning()) throw Error('A backend still owns the daemon marker');
-  const observed = await observeOwner(instanceHome, facts.directory);
-  if (observed.snapshot.status.owner.id !== facts.record.state.ticket.ownerId ||
-      !same(observed.snapshot.status.controller, facts.record.state.ticket.to) || !same(observed.snapshot.status.pending, facts.record.state.ticket))
-    throw Error('Only the original activation candidate grant can be reconciled by this checkpoint');
+  const initial = await originalActivation(file, instanceHome);
+  if (initial.activation.reviewedRecovery) throw Error('A reviewed recovery already holds this activation');
+  if (new PidManager(initial.record.daemonConfig.pidFile).isRunning()) throw Error('A backend still owns the daemon marker');
+  const observed = await observeOwner(instanceHome, initial.directory, 'original');
+  const preparedSource = observed.snapshot.status.phase === 'prepared';
+  const facts = await lineage(file, instanceHome, preparedSource);
+  if (facts.sha256 !== initial.sha256 || !same(initial.activation, facts.activation) || !same(initial.selection, facts.selection))
+    throw Error('Activation changed during recovery preparation');
+  const ticket = facts.record.state.ticket;
+  if (observed.snapshot.status.owner.id !== ticket.ownerId || !same(observed.snapshot.status.pending, ticket) ||
+      !same(observed.snapshot.status.controller, preparedSource ? ticket.from : ticket.to))
+    throw Error('Only the original activation candidate grant or its exact uncommitted ticket can be reconciled by this checkpoint');
+  if (preparedSource) await assertSourceExited(facts.record);
   const identity = projectExecutionIdentity(observed.snapshot);
   if (!identity) throw Error('Current execution identity evidence is unavailable');
   const fence: ReviewedBackendRecoveryFence = { protocol: 1, instanceHome,
@@ -470,6 +629,7 @@ export async function prepareReviewedBackendRecovery(file: string, instanceHome:
     owner: observed.snapshot.status.owner, controller: observed.snapshot.status.controller, pending: observed.snapshot.status.pending,
     inventoryDigest: observed.snapshot.inventoryDigest, identity, ownerLifetime: observed.native.lifetime,
     ownerArtifact: observed.config.owner.artifact, managedOwnerSha256: managedOwnerDigest(observed.config),
+    ...(preparedSource && { preparedSource: true, preparedGenerationsSha256: generationDigest(observed.snapshot) }),
     retiredBackendLifetime: await retiredBackend(facts.record), historicalExecutionDelta: 'unknown' };
   assertReviewedBackendRecoveryFence(fence);
   await checkReviewedBackendRecovery(fence);
@@ -480,9 +640,11 @@ async function checkStatic(fence: ReviewedBackendRecoveryFence, certificate = tr
   const facts = await originalActivation(fence.activation.checkpoint, fence.instanceHome);
   if (!same(activationIdentity(facts.activation), fence.activation) || !same(facts.selection, fence.selection) ||
       facts.sha256 !== fence.originalCheckpointSha256 || ProjectRegistry.readRecoveryDigest(path.join(fence.instanceHome, 'data/daemon-state.db')) !== fence.registryDigest ||
-      facts.record.state.ticket.ownerId !== fence.owner.id || !same(facts.record.state.ticket.to, fence.controller) || !same(facts.record.state.ticket, fence.pending))
+      facts.record.state.ticket.ownerId !== fence.owner.id || !same(facts.record.state.ticket, fence.pending) ||
+      !same(fence.preparedSource ? facts.record.state.ticket.from : facts.record.state.ticket.to, fence.controller))
     throw Error('Reviewed checkpoint, activation, selection, original grant or registry changed');
-  if (certificate && (await lineage(fence.activation.checkpoint, fence.instanceHome)).certifiedRecoveryRecordSha256 !== fence.certifiedRecoveryRecordSha256)
+  if (certificate && fence.preparedSource) await assertSourceExited(facts.record);
+  if (certificate && (await lineage(fence.activation.checkpoint, fence.instanceHome, fence.preparedSource)).certifiedRecoveryRecordSha256 !== fence.certifiedRecoveryRecordSha256)
     throw Error('Reviewed recovery certificate changed before admission');
   return facts;
 }
@@ -496,7 +658,8 @@ async function assertRestoredCertificate(directory: string, fence: ReviewedBacke
     try { state = journal.read(); } finally { await journal.close(); }
     const candidate = state?.status === 'ready' ? state.record : state?.previous;
     if (candidate) {
-      const expected = matchesAdmittedWriter(candidate, fence, admitted, pid, entry);
+      const expected = matchesAdmittedWriter(candidate, fence, admitted, pid, entry) &&
+        (!fence.preparedSource || same(candidate.environment, admitted.environment));
       // Startup may retain the old certificate while its new writer is pending.
       // A different writer or contradictory new certificate is never a wait condition.
       if (!expected && !(state?.status === 'invalid' && digest(candidate) === fence.certifiedRecoveryRecordSha256))
@@ -523,8 +686,20 @@ export async function checkReviewedBackendRecovery(fence: ReviewedBackendRecover
   const facts = await checkStatic(fence);
   if (new PidManager(facts.record.daemonConfig.pidFile).isRunning()) throw Error('A backend still owns the daemon marker');
   await retiredBackend(facts.record, fence.retiredBackendLifetime, options.afterGuardianStop);
-  await checkOwner(fence, facts.directory);
+  await checkOwner(fence, facts.directory, fence, fence.preparedSource ? 'prepared' : 'active');
   await checkStatic(fence);
+}
+
+/** Check the original writer's adoption logic on its frozen infrastructure
+ * before any holder may withdraw the pending ticket. Never validate the
+ * failed candidate in place of the backend being restored. */
+export async function checkPreparedSourceAdoption(fence: ReviewedBackendRecoveryFence, artifact: BackendArtifact): Promise<void> {
+  assertReviewedBackendRecoveryFence(fence);
+  const { record } = await checkStatic(fence);
+  if (!fence.preparedSource || artifact.runtimeHash !== fence.activation.previous || artifact.entry !== record.previousEntry)
+    throw Error('Expected the original prepared source backend for infrastructure verification');
+  await checkBackendAdoption(artifact, record);
+  await checkReviewedBackendRecovery(fence);
 }
 
 /** Only the new guardian executes this operation, under both its command guard
@@ -545,24 +720,39 @@ export async function recoverReviewedBackend(config: ManagedRuntime, input: { pl
       throw Error('Reviewed recovery is not held by this exact plan, or an earlier attempt is unresolved');
     await checkReviewedBackendRecovery(fence, { afterGuardianStop: true });
     const artifact = await installation.artifact(fence.activation.previous);
-    await checkReviewedBackendRecovery(fence, { afterGuardianStop: true });
+    if (fence.preparedSource) await checkPreparedSourceAdoption(fence, artifact);
+    else await checkReviewedBackendRecovery(fence, { afterGuardianStop: true });
     const currentPlan = await readSupervisorTransition(input.plan);
     if (currentPlan.phase !== 'started' || supervisorTransitionIntentDigest(currentPlan) !== input.sha256)
       throw Error('Reviewed transition changed before recovery admission');
-    hold = installation.advanceReviewedRecovery(hold, { phase: 'applying' });
+    const candidateId = randomUUID();
+    hold = installation.advanceReviewedRecovery(hold, { phase: 'applying', ...(fence.preparedSource && { controllerId: candidateId }) });
     const owner = new ExecutionClient(path.join(config.directory, 'owner.sock'), createNullLogger());
     let candidate: ChildProcess | null = null, ticket: HandoffTicket | undefined;
     let spawned = false;
     try {
-      assertObserved(await owner.connect(), fence, () => fence.identity);
-      const prepared = await owner.prepareReviewedReplacement(fence.controller, randomUUID());
-      ticket = prepared.ticket;
-      if (!same(ticket.from, fence.controller) || ticket.ownerId !== fence.owner.id) throw Error('Reviewed recovery ticket came from a different controller or owner');
+      assertObserved(await owner.connect(), fence, () => fence.identity, fence.preparedSource ? 'prepared' : 'active');
+      if (fence.preparedSource) {
+        // This owner never granted the candidate control. The original writer
+        // is dead. Abort only its reviewed, still-pending ticket under the
+        // one-shot hold. A lost reply must never result in a second attempt.
+        const source = (await checkStatic(fence)).record.state.ticket;
+        await owner.cancelReplacement(source);
+        assertObserved(await owner.recoverySnapshot(), { ...fence, pending: null }, () => fence.identity);
+        await checkStatic(fence);
+      }
+      const prepared = await owner.prepareReviewedReplacement(fence.controller, candidateId);
+      const issued = prepared.ticket;
+      if (!text(issued.id) || !same(issued.from, fence.controller) || issued.ownerId !== fence.owner.id ||
+          issued.id === fence.pending?.id || candidateId === fence.pending?.to.controllerId ||
+          !same(issued.to, { ownerId: fence.owner.id, controllerId: candidateId, epoch: fence.controller.epoch + 1 }))
+        throw Error('Reviewed recovery ticket came from a different controller or owner, or reused an earlier ticket');
+      // Only an authenticated reply for this exact request may be cancelled on failure.
+      ticket = issued;
       assertObserved(prepared.snapshot, { ...fence, pending: ticket }, () => fence.identity, 'prepared');
       const original = (await checkStatic(fence)).record;
       const file = path.join(config.directory, `handoff-${ticket.id}.json`);
-      const boot: BackendBootRecord = { ...original, createdAt: new Date().toISOString(),
-        state: { ...original.state, ticket, executionInventory: fence.inventoryDigest } };
+      const boot = restoredBoot(original, fence, ticket, new Date().toISOString());
       await writePrivateRecord(file, { ...boot, reviewedRecovery: reviewedCheckpointOrigin(fence, plan.id, input.sha256) });
       hold = installation.advanceReviewedRecovery(hold, { phase: 'applying', checkpoint: file });
       const result = await spawnReplacement(artifact, file, boot, child => { candidate = child; spawned = true; }, async () => {

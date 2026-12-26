@@ -3,8 +3,10 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
+import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { renderLaunchdPlist, renderSystemdUnit } from '../commands/service-units.js';
+import { readServiceDefinition } from '../commands/service-definition.js';
 import { BACKEND_ACTIVITY_COUNTERS } from '../shared/dto/backend.js';
 import { assertReviewableBackendActivity, retainReviewedBackups } from '../shared/backup-admission.js';
 import type { OperationReceipt } from '../shared/dto/execution-operations.js';
@@ -16,7 +18,7 @@ import { createDaemonClient } from './daemon-client.js';
 import type { BackendRpcService } from './backend.rpc-service.js';
 import type { BackendControlService } from './backend-control.js';
 import type { BackendSupervisorService } from './backend-supervisor.js';
-import { checkBackendCandidate } from './backend-candidate.js';
+import { checkBackendCandidate, type BackendArtifact } from './backend-candidate.js';
 import { assertBackendHandoffReview, checkpointInstanceHome, readBackendBootRecord, type BackendHandoffAdmission } from './backend-handoff-types.js';
 import { readRuntimeUpdateReceipt } from './runtime-update.js';
 import { missingJournalDestination, sourceControllerJournalCheck } from './controller-journal-compatibility.js';
@@ -27,7 +29,7 @@ import { checkRootGuardianCredentials, checkSystemGuardian, guardianUnitProperti
 import type { GuardianStopFence } from './system-guardian-cgroup.js';
 import { expandPath } from '../shared/paths.js';
 import { projectExecutionIdentity, compareExecutionIdentityEvidence, describeExecutionIdentityDrift, type ExecutionIdentityEvidence } from '../shared/execution-identity.js';
-import { assertReviewedBackendRecoveryFence, checkReviewedBackendRecovery, prepareReviewedBackendRecovery, type ReviewedBackendRecoveryFence } from './reviewed-backend-recovery.js';
+import { assertReviewedBackendRecoveryFence, checkPreparedSourceAdoption, checkReviewedBackendRecovery, prepareReviewedBackendRecovery, type ReviewedBackendRecoveryFence } from './reviewed-backend-recovery.js';
 
 export interface SupervisorTransition {
   protocol: 1;
@@ -141,6 +143,36 @@ function assertSameOwner(plan: SupervisorTransition, current: Awaited<ReturnType
   }
 }
 
+function assertPreparedSourceHost(config: ManagedRuntime): void {
+  if (process.platform !== 'darwin' || config.scope !== 'user')
+    throw Error('Recovery of a dead prepared backend requires a managed macOS user instance');
+}
+
+function assertPreparedSourceGuardian(target: { preparedSourceRecoveryProtocol?: number }): void {
+  if (target.preparedSourceRecoveryProtocol !== 1)
+    throw Error('The guardian does not support prepared source recovery protocol 1');
+}
+
+function guardianInputs(config: ManagedRuntime, candidate: BackendArtifact) {
+  return { scope: 'user' as const, execPath: candidate.execPath,
+    entryPath: path.join(candidate.directory, 'daemon/managed-entry.js'), nodeArgs: [], args: ['backend'],
+    workdir: path.dirname(candidate.directory), path: config.environment['PATH'] ?? process.env['PATH'] ?? '/usr/bin:/bin',
+    environment: { OMNITRON_HOME: config.instanceHome,
+      ...(config.environment['TMPDIR'] ? { TMPDIR: config.environment['TMPDIR'] } : {}) }, label: config.backend.label,
+    stderrLog: path.join(config.directory, 'supervisor.log') };
+}
+
+/** The resident installer and a later guardian transition may carry different
+ * PATH or TMPDIR settings. Decode the old job with the installer grammar and
+ * bind its executable to the guardian artifact, not the selected backend. */
+function assertOriginalGuardianPlist(config: ManagedRuntime, body: string): void {
+  const job = readServiceDefinition(body, 'darwin', 'user', config.backend.label, config.instanceHome);
+  const root = path.join(config.instanceHome, 'runtime/releases', config.backend.artifact);
+  if (job.home !== config.instanceHome || job.role !== 'backend' ||
+      job.argv[0] !== path.join(root, 'node') || job.workdir !== path.join(root, 'packages/0'))
+    throw Error('The original launchd job does not match its managed guardian artifact');
+}
+
 export async function readSupervisorTransition(file: string): Promise<SupervisorTransition> {
   const stat = await fs.lstat(file);
   if (stat.size > 1024 * 1024) throw new Error('Supervisor transition record exceeds its size limit');
@@ -170,6 +202,11 @@ export async function readSupervisorTransition(file: string): Promise<Supervisor
     throw new Error('Supervisor transition record is outside its instance');
   }
   if (plan.recovery) assertReviewedBackendRecoveryFence(plan.recovery);
+  if (plan.recovery?.preparedSource) {
+    assertPreparedSourceHost(plan.before);
+    if (plan.linuxStop || plan.phase === 'preparing' || plan.prepareAdmission || plan.backupOperations?.length !== 0)
+      throw Error('Invalid prepared source guardian transition');
+  }
   if (plan.recovery && (plan.recovery.instanceHome !== plan.before.instanceHome ||
       plan.checkpoint !== plan.recovery.activation?.checkpoint || plan.backend.runtime !== plan.recovery.activation.previous ||
       plan.selectionRevision !== plan.recovery.selection?.revision || plan.owner.id !== plan.recovery.owner?.id ||
@@ -250,21 +287,27 @@ export async function prepareSupervisorTransition(directory: string, socket?: st
       controlAddress = await (await client.service<BackendRpcService>('OmnitronBackend')).controlAddress();
     } finally { await client.disconnect(); }
   }
-  const control = await privateControlClient<BackendControlService>(controlAddress.socket, 'OmnitronBackendControl');
+  // Socket failure never proves death. Only the prepared-source fence can
+  // replace live retirement evidence, and only for this checkpoint's PID.
+  const lifetime = retired && readProcessLifetime(backendPid);
+  if (lifetime?.state === 'unknown') throw Error('Cannot verify the original backend lifetime');
+  const exited = lifetime?.state === 'dead';
+  const control = exited ? null : await privateControlClient<BackendControlService>(controlAddress.socket, 'OmnitronBackendControl');
   let installation: RuntimeInstallation | null = null;
   try {
-    const current = await control.service.status();
-    const config = await readManagedRuntime(current.instanceHome);
+    const current = await control?.service.status();
+    const config = await readManagedRuntime(exited ? checkpointInstanceHome(retired!) : current!.instanceHome);
     if (!config) throw new Error('Automatic guardian replacement requires a managed instance');
+    if (exited) assertPreparedSourceHost(config);
     if (config.scope === 'system') requireSystemGuardianOperator();
-    if (path.dirname(controlAddress.socket) !== config.directory || !current.runtime.owner ||
+    if (path.dirname(controlAddress.socket) !== config.directory || (current && (!current.runtime.owner ||
         (retired ? (!current.retired || current.pid !== backendPid || current.ticketId !== retired.state.ticket.id ||
-          current.instanceHome !== checkpointInstanceHome(retired)) : (current.retired || current.ticketId))) {
+          current.instanceHome !== checkpointInstanceHome(retired)) : (current.retired || current.ticketId))))) {
       throw new Error('The backend is not ready for a guardian transition in this instance');
     }
-    const daemonSocket = retired ? expandPath(retired.daemonConfig.socketPath) : guardianBackendSocket(current, backendPid, config.instanceHome);
+    const daemonSocket = retired ? expandPath(retired.daemonConfig.socketPath) : guardianBackendSocket(current!, backendPid, config.instanceHome);
     const guardianPid = await managedJobPid(config, 'backend');
-    await verifyManagedIsolation(config, current.runtime.owner.pid, guardianPid, retired ? undefined : backendPid);
+    if (current) await verifyManagedIsolation(config, current.runtime.owner!.pid, guardianPid, retired ? undefined : backendPid);
     const file = await unitFile(config);
     if (config.scope === 'system') await assertSystemGuardianProcess(config, guardianPid);
     installation = await RuntimeInstallation.open(config.instanceHome, { existing: true });
@@ -272,10 +315,16 @@ export async function prepareSupervisorTransition(directory: string, socket?: st
     return await installation.exclusive(async () => {
       if (!retired && installation!.activation()) throw new Error('Finish the pending backend activation first');
       const recovery = recoveryCheckpoint ? await prepareReviewedBackendRecovery(recoveryCheckpoint, config.instanceHome) : undefined;
+      if (exited !== (recovery?.preparedSource === true))
+        throw Error('Original backend lifetime disagrees with the reviewed handoff');
+      if (recovery?.preparedSource) await verifyManagedIsolation(config, recovery.owner.pid, guardianPid);
       const selected = installation!.selection();
-      const running = await checkBackendCandidate(path.dirname(path.dirname(current.entry)));
+      const running = recovery?.preparedSource ? await installation!.artifact(recovery.activation.previous)
+        : await checkBackendCandidate(path.dirname(path.dirname(current!.entry)));
+      if (exited && running.entry !== retired!.previousEntry) throw Error('Checkpoint does not identify the selected backend entry');
       if (selected?.current !== running.runtimeHash) throw new Error('Running backend does not match the startup selection');
       const candidate = await installation!.install(path.resolve(directory));
+      if (exited) assertPreparedSourceGuardian(candidate);
       await fs.access(path.join(candidate.directory, 'daemon/managed-entry.js'));
       await fs.access(path.join(candidate.directory, 'daemon/backend-supervisor-entry.js'));
       const view = await inventory(config);
@@ -283,13 +332,9 @@ export async function prepareSupervisorTransition(directory: string, socket?: st
           view.status.owner.pid !== recovery.owner.pid)) throw Error('Reviewed ownership changed while preparing the guardian');
       const identity = projectExecutionIdentity(view);
       const after: ManagedRuntime = { ...config, backend: { ...config.backend, artifact: candidate.runtimeHash } };
-      const inputs = { scope: 'user' as const, execPath: candidate.execPath,
-        entryPath: path.join(candidate.directory, 'daemon/managed-entry.js'), nodeArgs: [], args: ['backend'],
-        workdir: path.dirname(candidate.directory), path: config.environment['PATH'] ?? process.env['PATH'] ?? '/usr/bin:/bin',
-        environment: { OMNITRON_HOME: config.instanceHome,
-          ...(config.environment['TMPDIR'] ? { TMPDIR: config.environment['TMPDIR'] } : {}) }, label: config.backend.label,
-        stderrLog: path.join(config.directory, 'supervisor.log') };
+      const inputs = guardianInputs(config, candidate);
       const beforeUnit = await fs.readFile(file, 'utf8');
+      if (exited) assertOriginalGuardianPlist(config, beforeUnit);
       const afterUnit = config.scope === 'system' ? replaceGuardianExec(beforeUnit, config, after) :
         process.platform === 'darwin' ? renderLaunchdPlist(inputs) : renderSystemdUnit(inputs);
       const plan: SupervisorTransition = { protocol: 1, id: randomUUID(), phase: 'prepared', createdAt: new Date().toISOString(),
@@ -297,8 +342,8 @@ export async function prepareSupervisorTransition(directory: string, socket?: st
         backend: { runtime: running.runtimeHash, pid: backendPid, control: controlAddress.socket,
           socket: daemonSocket },
         owner: { id: view.status.owner.id, pid: view.status.owner.pid, inventory: view.inventoryDigest, ...(identity ? { identity } : {}) }, guardianPid };
-      plan.backupOperations = retired ? [] : await guardianBackupReview(control.service, plan.owner, daemonSocket);
-      if (!retired && guardianBackendSocket(await control.service.status(), backendPid, config.instanceHome) !== daemonSocket)
+      plan.backupOperations = retired ? [] : await guardianBackupReview(control!.service, plan.owner, daemonSocket);
+      if (!retired && guardianBackendSocket(await control!.service.status(), backendPid, config.instanceHome) !== daemonSocket)
         throw Error('Serving backend address changed during guardian preparation');
       plan.selectionRevision = selected.revision;
       if (process.platform === 'linux') plan.linuxStop = await managedGuardianStopFence(config, guardianPid, backendPid);
@@ -312,7 +357,7 @@ export async function prepareSupervisorTransition(directory: string, socket?: st
       await writePrivateRecord(record, plan);
       return { file: record, plan: summarize(plan) };
     });
-  } finally { await installation?.close(); await control.close(); }
+  } finally { await installation?.close(); await control?.close(); }
 }
 
 async function verifyStopBoundary(plan: SupervisorTransition, retired: boolean): Promise<void> {
@@ -330,6 +375,7 @@ function summarize(plan: SupervisorTransition) {
     backupOperations: plan.backupOperations ?? null,
     unit: plan.unit.file, checkpoint: plan.checkpoint ?? null, result: plan.result ?? null,
     ...(plan.recovery ? { reviewedRecovery: { intentSha256: supervisorTransitionIntentDigest(plan),
+      ...(plan.recovery.preparedSource && { preparedSource: true as const }),
       originalCheckpointSha256: plan.recovery.originalCheckpointSha256,
       acceptedInventory: plan.recovery.inventoryDigest, historicalExecutionDelta: 'unknown' as const } } : {}) };
 }
@@ -354,8 +400,15 @@ export async function applySupervisorTransition(file: string, options: { checkOn
       const active = await readManagedRuntime(plan.before.instanceHome);
       if (hash(active) !== hash(plan.before) && hash(active) !== hash(plan.after)) throw new Error('Supervision configuration changed since preparation');
       // The selected backend, replacement guardian and its rollback may be three distinct runtimes.
-      for (const artifact of new Set([plan.backend.runtime, plan.before.backend.artifact, plan.after.backend.artifact])) {
-        await installation.artifact(artifact);
+      const backend = await installation.artifact(plan.backend.runtime);
+      for (const artifact of new Set([plan.before.backend.artifact, plan.after.backend.artifact])) {
+        const checked = artifact === plan.backend.runtime ? backend : await installation.artifact(artifact);
+        if (plan.recovery?.preparedSource && artifact === plan.after.backend.artifact) {
+          assertPreparedSourceGuardian(checked);
+          assertOriginalGuardianPlist(plan.before, plan.unit.before);
+          if (renderLaunchdPlist(guardianInputs(plan.before, checked)) !== plan.unit.after)
+            throw Error('The replacement launchd job does not match the verified guardian artifact');
+        }
       }
       const selected = options.checkOnly && !plan.recovery ? installation.settledSelection() : installation.selection();
       if (selected?.current !== plan.backend.runtime || (['prepared', 'preparing', 'retired'].includes(plan.phase) &&
@@ -365,10 +418,15 @@ export async function applySupervisorTransition(file: string, options: { checkOn
       if (plan.recovery && ['prepared', 'preparing', 'retired'].includes(plan.phase)) {
         await checkReviewedBackendRecovery(plan.recovery);
         const hold = installation.activation()?.reviewedRecovery;
+        if (plan.recovery.preparedSource && plan.phase === 'retired' && !hold)
+          throw Error('Prepared source recovery lost its hold before guardian replacement');
         if (hold && (hold.planId !== plan.id || hold.planFile !== file ||
             hold.planSha256 !== supervisorTransitionIntentDigest(plan) || hold.phase !== 'held')) {
           throw Error('Another reviewed recovery or an uncertain attempt owns this installation');
         }
+        // The original backend must adopt the frozen native resources itself.
+        // A capable replacement guardian alone cannot establish that fact.
+        if (plan.recovery.preparedSource) await checkPreparedSourceAdoption(plan.recovery, backend);
       }
       if (plan.before.scope === 'system') {
         await systemGuardianFile(plan.before, ['prepared', 'preparing', 'retired'].includes(plan.phase));
@@ -390,19 +448,28 @@ export async function applySupervisorTransition(file: string, options: { checkOn
         const intent = installation.activation();
         if (intent && intent.checkpoint !== plan.checkpoint) throw new Error('Another runtime activation is in progress');
         if (hash(active) !== hash(plan.before) || await managedJobPid(plan.before, 'backend') !== plan.guardianPid) throw new Error('The original guardian is no longer running');
-        const control = await privateControlClient<BackendControlService>(plan.backend.control, 'OmnitronBackendControl');
+        const control = plan.recovery?.preparedSource ? null :
+          await privateControlClient<BackendControlService>(plan.backend.control, 'OmnitronBackendControl');
         try {
-          const state = await control.service.status();
+          const state = await control?.service.status();
           let admission: BackendHandoffAdmission | undefined;
-          if (state.pid !== undefined && state.pid !== plan.backend.pid) throw new Error('The original backend changed');
-          if (options.checkOnly && plan.phase === 'preparing' && state.ticketId)
+          if (state?.pid !== undefined && state.pid !== plan.backend.pid) throw new Error('The original backend changed');
+          if (options.checkOnly && plan.phase === 'preparing' && state?.ticketId)
             throw Error('Guardian transition already has a ticket; reconcile its checkpoint');
           if (plan.recovery) {
             const record = await readBackendBootRecord(plan.checkpoint);
-            if (!state.retired || state.pid !== plan.backend.pid || state.ticketId !== record.state.ticket.id ||
+            if (plan.recovery.preparedSource) {
+              if (record.previousPid !== plan.backend.pid || checkpointInstanceHome(record) !== plan.before.instanceHome ||
+                  record.previousEntry !== path.join(installation.releasePath(plan.backend.runtime), 'packages/0/dist/daemon/daemon-entry.js') ||
+                  plan.backend.socket !== expandPath(record.daemonConfig.socketPath) || readProcessLifetime(record.previousPid).state !== 'dead')
+                throw Error('Prepared source no longer identifies the dead backend of this installation');
+              await verifyManagedIsolation(plan.before, plan.owner.pid, plan.guardianPid);
+            } else if (!state?.retired || state.pid !== plan.backend.pid || state.ticketId !== record.state.ticket.id ||
                 state.instanceHome !== plan.before.instanceHome || record.previousPid !== plan.backend.pid) {
               throw Error('The checkpoint backend is not the verified retired controller');
             }
+          } else if (!control || !state) {
+            throw Error('The original backend did not report its handoff status');
           } else if (plan.phase === 'prepared' || !state.ticketId) {
             const retry = plan.phase === 'preparing';
             if (retry && (state.backendHandoffReviewProtocol !== 1 || intent || owner.status.phase !== 'active' ||
@@ -448,13 +515,13 @@ export async function applySupervisorTransition(file: string, options: { checkOn
             return;
           }
           if (plan.recovery) {
-            // The existing controller already retired. The immutable checkpoint
-            // remains the failed activation's evidence; it is never rewritten.
+            // The previous controller has retired or its exit is proven.
+            // The failed activation's immutable checkpoint is never rewritten.
             installation.holdReviewedRecovery(plan.recovery.activation, plan.recovery.selection,
               { planId: plan.id, planFile: file, planSha256: supervisorTransitionIntentDigest(plan) });
             plan.phase = 'retired';
             await writePrivateRecord(file, plan);
-          } else {
+          } else if (control && state) {
             if (admission) plan.prepareAdmission = 'verified-destination';
             plan.phase = 'preparing'; await writePrivateRecord(file, plan);
             const prepared = state.ticketId ? { ticketId: state.ticketId, file: path.join(plan.before.directory, `handoff-${state.ticketId}.json`) }
@@ -495,12 +562,18 @@ export async function applySupervisorTransition(file: string, options: { checkOn
             await control.service.retire({ ticketId: prepared.ticketId });
             plan.phase = 'retired'; await writePrivateRecord(file, plan);
           }
-        } finally { await control.close(); }
+        } finally { await control?.close(); }
       }
       if (plan.phase === 'retired') {
         // After a crash during bootout, both recorded processes may already be gone.
         if (PidManager.isProcessAlive(plan.guardianPid)) {
           if (await managedJobPid(plan.before, 'backend') !== plan.guardianPid) throw new Error('A different guardian now owns the OS job');
+          if (plan.recovery?.preparedSource) {
+            if (await unitFile(plan.before) !== plan.unit.file || await fs.readFile(plan.unit.file, 'utf8') !== plan.unit.before)
+              throw Error('The loaded guardian unit changed before replacement');
+            await verifyManagedIsolation(plan.before, plan.owner.pid, plan.guardianPid);
+            await checkReviewedBackendRecovery(plan.recovery);
+          }
           if (process.platform === 'darwin') await native('/bin/launchctl', ['bootout', `${domain()}/${plan.before.backend.label}`]);
           else {
             if (plan.before.scope === 'system') {
@@ -576,6 +649,7 @@ export async function applySupervisorTransition(file: string, options: { checkOn
       finally { await supervisor?.close(); }
       if (state) {
         if (state.pid !== guardianPid || guardianPid === plan.guardianPid) throw new Error('Guardian identity disagrees with the replacement OS job');
+        if (plan.recovery?.preparedSource) assertPreparedSourceGuardian(state);
         if (plan.recovery && state.state === 'blocked' && !recoveryRequested) {
           if (state.reviewedRecovery !== 1) throw Error('The installed guardian cannot atomically verify reviewed recovery; no recovery was requested');
           recoveryRequested = true;

@@ -110,6 +110,7 @@ export interface BackendArtifact {
   preservationRenewalProtocol?: 1;
   coldConsoleProtocol?: 1;
   preparedConsoleProtocol?: 1;
+  preparedSourceRecoveryProtocol?: 1;
   runtimeRestartProtocol?: 1;
   executionRequirements?: ExecutionCapabilities;
 }
@@ -222,6 +223,7 @@ export async function checkBackendCandidate(directory: string, currentEntry?: st
     ...(answer.preservationRenewalProtocol === 1 ? { preservationRenewalProtocol: 1 } : {}),
     ...(answer.coldConsoleProtocol === 1 ? { coldConsoleProtocol: 1 } : {}),
     ...(answer.preparedConsoleProtocol === 1 ? { preparedConsoleProtocol: 1 } : {}),
+    ...(answer.preparedSourceRecoveryProtocol === 1 ? { preparedSourceRecoveryProtocol: 1 } : {}),
     ...(answer.runtimeRestartProtocol === 1 ? { runtimeRestartProtocol: 1 } : {}),
     ...(answer.coldInfrastructureProtocol === 1 ? { coldInfrastructureProtocol: 1 } : {}),
     ...(answer.schemaExpansionProtocol === 1 ? { schemaExpansionProtocol: 1 } : {}),
@@ -255,6 +257,7 @@ interface BackendPreflightResponse {
   coldStackAdmissionProtocol?: number; coldConsoleProtocol?: number; coldInfrastructureProtocol?: number; coldInfrastructure?: ColdInfrastructurePreview;
   preservationRenewalProtocol?: number;
   preparedConsoleProtocol?: number;
+  preparedSourceRecoveryProtocol?: number;
   infrastructureAdoption?: { protocol?: number; digest?: string };
   build?: BuildStamp; executionRequirements?: unknown;
 }

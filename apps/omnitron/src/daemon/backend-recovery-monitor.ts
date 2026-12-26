@@ -1,5 +1,5 @@
 import type { BackendArtifact } from './backend-candidate.js';
-import { BackendRecoveryJournal, type BackendRecoveryRecord } from './backend-recovery-journal.js';
+import { BACKEND_SHUTDOWN_INVALIDATION, BackendRecoveryJournal, type BackendRecoveryRecord } from './backend-recovery-journal.js';
 import { recoveryState, RecoveryBusyError } from './recovery-state.js';
 import type { ExecutionClient } from './execution-client.js';
 import type { IEcosystemConfig, IDaemonConfig } from '../config/types.js';
@@ -137,7 +137,7 @@ export class BackendRecoveryMonitor {
     this.timer = null;
     if (this.busyRetry) clearTimeout(this.busyRetry);
     this.busyRetry = null;
-    if (invalidate) this.journal.invalidate('Explicit application shutdown or backend replacement');
+    if (invalidate) this.journal.invalidate(BACKEND_SHUTDOWN_INVALIDATION);
     this.detach();
     await this.journal.close();
   }

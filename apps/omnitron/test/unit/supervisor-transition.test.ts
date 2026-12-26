@@ -5,21 +5,26 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const fake = vi.hoisted(() => ({ config: null as any, selection: null as any, activation: null as any, snapshot: null as any,
+  lifetime: vi.fn(), prepareReview: vi.fn(), adoption: vi.fn(), backendStatus: vi.fn(),
   control: vi.fn(), opened: vi.fn(), job: vi.fn(), stopFence: vi.fn(), stopped: vi.fn(), readBoot: vi.fn(), recoveryCheck: vi.fn(), hold: vi.fn(),
   native: vi.fn(), isolation: vi.fn(), candidate: vi.fn(), ping: vi.fn(), publicService: vi.fn() }));
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(),
   execFile: Object.assign(vi.fn(), { [Symbol.for('nodejs.util.promisify.custom')]: (...args: unknown[]) => fake.native(...args) }),
 }));
+vi.mock('@omnitron-dev/common/process-identity', async original => ({
+  ...await original<typeof import('@omnitron-dev/common/process-identity')>(), readProcessLifetime: fake.lifetime,
+}));
 vi.mock('../../src/daemon/daemon-client.js', () => ({ createDaemonClient: () => ({
-  ping: fake.ping, service: fake.publicService, disconnect: vi.fn(),
+  ping: fake.ping, service: fake.publicService, status: fake.backendStatus, disconnect: vi.fn(),
 }) }));
 vi.mock('../../src/daemon/backend-candidate.js', async original => ({
   ...await original<typeof import('../../src/daemon/backend-candidate.js')>(), checkBackendCandidate: fake.candidate,
 }));
 vi.mock('../../src/daemon/reviewed-backend-recovery.js', async original => ({
   ...await original<typeof import('../../src/daemon/reviewed-backend-recovery.js')>(),
-  checkReviewedBackendRecovery: fake.recoveryCheck, prepareReviewedBackendRecovery: vi.fn(),
+  checkReviewedBackendRecovery: fake.recoveryCheck, prepareReviewedBackendRecovery: fake.prepareReview,
+  checkPreparedSourceAdoption: fake.adoption,
 }));
 vi.mock('../../src/daemon/managed-runtime.js', async original => ({
   ...await original<typeof import('../../src/daemon/managed-runtime.js')>(),
@@ -41,6 +46,7 @@ vi.mock('../../src/daemon/private-control-client.js', async original => ({
 }));
 import { checkRootGuardianCredentials, checkSystemGuardian, guardianUnitProperties, replaceGuardianExec } from '../../src/daemon/system-guardian-unit.js';
 import type { ManagedRuntime } from '../../src/daemon/managed-runtime.js';
+import { renderLaunchdPlist } from '../../src/commands/service-units.js';
 import { applySupervisorTransition, prepareSupervisorTransition, readSupervisorTransition, supervisorTransitionIntentDigest, type SupervisorTransition } from '../../src/daemon/supervisor-transition.js';
 import { writePrivateRecord } from '../../src/daemon/execution-journal.js';
 import { projectExecutionIdentity } from '../../src/shared/execution-identity.js';
@@ -508,6 +514,192 @@ it('checks explicit retired recovery without rewriting the failed checkpoint, ta
   expect(control.prepare).not.toHaveBeenCalled(); expect(control.retire).not.toHaveBeenCalled();
   expect(await fs.readFile(file)).toEqual(before);
 });
+
+async function withPlatform(platform: 'linux' | 'darwin', run: () => Promise<void>) {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  try {
+    Object.defineProperty(process, 'platform', { ...original, value: platform });
+    await run();
+  } finally { Object.defineProperty(process, 'platform', original); }
+}
+
+async function preparedSourceFixture() {
+  const { file, plan } = await reviewedFixture();
+  delete plan.linuxStop;
+  const fence = plan.recovery!;
+  const from = { ownerId: plan.owner.id, controllerId: 'previous', epoch: 1 };
+  fence.preparedSource = true;
+  fence.preparedGenerationsSha256 = 'a'.repeat(64);
+  fence.pending = { id: randomUUID(), ownerId: plan.owner.id, from, to: fence.controller };
+  fence.controller = from;
+  fence.retiredBackendLifetime = null;
+  plan.backend.control = path.join(plan.before.directory, 'c-previous.sock');
+  const runtime = path.join(plan.before.instanceHome, 'runtime');
+  const releasePath = (hash: string) => path.join(runtime, 'releases', hash);
+  const previousEntry = path.join(releasePath(plan.backend.runtime), 'packages/0/dist/daemon/daemon-entry.js');
+  const original = releasePath(plan.before.backend.artifact);
+  plan.unit.before = renderLaunchdPlist({ scope: 'user', label: plan.before.backend.label,
+    execPath: path.join(original, 'node'), entryPath: path.join(original, 'packages/0/dist/daemon/managed-entry.js'),
+    workdir: path.join(original, 'packages/0'), path: '/usr/bin:/bin', nodeArgs: [], args: ['backend'],
+    environment: { OMNITRON_HOME: plan.before.instanceHome }, stderrLog: path.join(plan.before.directory, 'supervisor.log') });
+  await fs.writeFile(plan.unit.file, plan.unit.before);
+  const target = { runtimeHash: plan.after.backend.artifact, execPath: path.join(releasePath(plan.after.backend.artifact), 'node'),
+    directory: path.join(releasePath(plan.after.backend.artifact), 'packages/0/dist'), preparedSourceRecoveryProtocol: 1 };
+  await fs.mkdir(path.join(target.directory, 'daemon'), { recursive: true });
+  for (const entry of ['managed-entry.js', 'backend-supervisor-entry.js']) await fs.writeFile(path.join(target.directory, 'daemon', entry), '');
+  const installation = await fake.opened();
+  Object.assign(installation, { directory: runtime, releasePath, install: vi.fn(async () => target),
+    artifact: vi.fn(async (runtimeHash: string) => runtimeHash === target.runtimeHash ? target : { runtimeHash, entry: previousEntry }) });
+  fake.snapshot.status = { owner: fence.owner, controller: from, pending: fence.pending, phase: 'prepared', inFlight: 0 };
+  fake.lifetime.mockReturnValue({ state: 'dead' });
+  fake.readBoot.mockResolvedValue({ environment: plan.before.environment, previousPid: plan.backend.pid, previousEntry,
+    state: { ticket: fence.pending }, daemonConfig: { socketPath: plan.backend.socket } });
+  fake.prepareReview.mockResolvedValue(fence);
+  fake.native.mockResolvedValue({ stdout: `path = ${plan.unit.file}\n` });
+  await writePrivateRecord(file, plan);
+  const prepare = () => prepareSupervisorTransition(target.directory, undefined, { recoveryCheckpoint: plan.checkpoint! });
+  return { file, plan, target, installation, prepare };
+}
+
+it('reviews a proven dead prepared source on macOS without opening its control socket or taking a hold', () =>
+  withPlatform('darwin', async () => {
+    const { prepare, plan, installation } = await preparedSourceFixture();
+    const result = await prepare();
+    const saved = await readSupervisorTransition(result.file);
+    expect(saved.recovery).toEqual(plan.recovery);
+    expect(saved.backend).toEqual(plan.backend);
+    expect(saved.owner).toMatchObject(plan.owner);
+    expect(saved.unit.after).toContain('managed-entry.js');
+    expect(saved.after.owner).toEqual(saved.before.owner);
+    const before = await fs.readFile(result.file);
+    installation.exclusive.mockClear();
+    await expect(applySupervisorTransition(result.file, { checkOnly: true })).resolves.toMatchObject({
+      checked: true, reviewedRecovery: { preparedSource: true, acceptedInventory: plan.owner.inventory },
+    });
+    expect(await fs.readFile(result.file)).toEqual(before);
+    expect(fake.prepareReview).toHaveBeenCalledWith(plan.checkpoint, plan.before.instanceHome);
+    expect(fake.adoption).toHaveBeenCalledExactlyOnceWith(plan.recovery, expect.objectContaining({ runtimeHash: plan.backend.runtime }));
+    expect(fake.recoveryCheck).toHaveBeenCalledWith(plan.recovery);
+    expect(fake.isolation).toHaveBeenCalledWith(plan.before, plan.owner.pid, plan.guardianPid);
+    expect(fake.control).not.toHaveBeenCalled(); expect(fake.ping).not.toHaveBeenCalled();
+    expect(installation.exclusive).not.toHaveBeenCalled(); expect(fake.hold).not.toHaveBeenCalled();
+    expect(fake.native.mock.calls.every(([, args]) => args[0] === 'print')).toBe(true);
+  }));
+
+it('refuses prepared source recovery on Linux both at preparation and admission', () =>
+  withPlatform('linux', async () => {
+    const { prepare, file } = await preparedSourceFixture();
+    await expect(prepare()).rejects.toThrow('macOS user instance');
+    await expect(applySupervisorTransition(file)).rejects.toThrow('macOS user instance');
+    expect(fake.native).not.toHaveBeenCalled(); expect(fake.control).not.toHaveBeenCalled();
+    expect(fake.hold).not.toHaveBeenCalled();
+  }));
+
+it('rejects an old management artifact before any hold, even on a previously saved prepared source plan', () =>
+  withPlatform('darwin', async () => {
+    const { prepare, target, file } = await preparedSourceFixture();
+    Reflect.deleteProperty(target, 'preparedSourceRecoveryProtocol');
+    await expect(prepare()).rejects.toThrow('prepared source recovery protocol');
+    await expect(applySupervisorTransition(file, { checkOnly: true })).rejects.toThrow('prepared source recovery protocol');
+    await expect(applySupervisorTransition(file)).rejects.toThrow('prepared source recovery protocol');
+    expect(fake.native.mock.calls.every(([, args]) => args[0] === 'print')).toBe(true);
+    expect(fake.control).not.toHaveBeenCalled(); expect(fake.hold).not.toHaveBeenCalled();
+  }));
+
+it.each(['alive', 'unknown'])('rejects a prepared source whose PID is now %s before holding the installation', state =>
+  withPlatform('darwin', async () => {
+    const { prepare } = await preparedSourceFixture();
+    const { file } = await prepare();
+    fake.native.mockClear();
+    fake.lifetime.mockReturnValue({ state });
+    await expect(applySupervisorTransition(file)).rejects.toThrow('dead backend');
+    expect(fake.native).not.toHaveBeenCalled(); expect(fake.control).not.toHaveBeenCalled();
+    expect(fake.hold).not.toHaveBeenCalled();
+  }));
+
+it('refuses an altered launchd target even when the reviewed guardian artifact is capable', () =>
+  withPlatform('darwin', async () => {
+    const { prepare, target } = await preparedSourceFixture();
+    const { file } = await prepare();
+    const plan = await readSupervisorTransition(file);
+    plan.unit.after = plan.unit.after.replace(target.execPath, '/other/node');
+    await writePrivateRecord(file, plan);
+    await expect(applySupervisorTransition(file, { checkOnly: true })).rejects.toThrow('replacement launchd job');
+    await expect(applySupervisorTransition(file)).rejects.toThrow('replacement launchd job');
+    expect(fake.hold).not.toHaveBeenCalled(); expect(fake.control).not.toHaveBeenCalled();
+    expect(fake.native.mock.calls.every(([, args]) => args[0] === 'print')).toBe(true);
+  }));
+
+it('blocks both inspection and application before holding or unloading launchd if the old backend refuses native adoption', () =>
+  withPlatform('darwin', async () => {
+    const { prepare, plan } = await preparedSourceFixture();
+    const { file } = await prepare();
+    const before = await fs.readFile(file);
+    fake.adoption.mockRejectedValue(Error('Native resource identity changed'));
+    await expect(applySupervisorTransition(file, { checkOnly: true })).rejects.toThrow('Native resource identity changed');
+    await expect(applySupervisorTransition(file)).rejects.toThrow('Native resource identity changed');
+    expect(fake.adoption).toHaveBeenCalledTimes(2);
+    expect(fake.adoption).toHaveBeenCalledWith(plan.recovery, expect.objectContaining({ runtimeHash: plan.backend.runtime }));
+    expect(await fs.readFile(file)).toEqual(before);
+    expect(fake.hold).not.toHaveBeenCalled(); expect(fake.control).not.toHaveBeenCalled();
+    expect(fake.native.mock.calls.every(([, args]) => args[0] === 'print')).toBe(true);
+  }));
+
+it.each([false, true])('requires the loaded macOS guardian to confirm prepared source support (advertised=%s)', supported =>
+  withPlatform('darwin', async () => {
+    const { prepare, plan } = await preparedSourceFixture();
+    const result = await prepare();
+    const { PidManager } = await import('../../src/daemon/pid-manager.js');
+    let job = plan.guardianPid;
+    const alive = vi.spyOn(PidManager, 'isProcessAlive').mockImplementation(pid => pid === job);
+    fake.hold.mockImplementation((activation, _selection, hold) => {
+      fake.activation = { ...activation, reviewedRecovery: { ...hold, phase: 'held' } };
+    });
+    fake.job.mockImplementation(async () => {
+      if (!job) throw Error('No job loaded');
+      return job;
+    });
+    const events: string[] = [];
+    fake.native.mockImplementation(async (command, args) => {
+      expect(command).toBe('/bin/launchctl');
+      if (args[0] === 'print') return { stdout: `path = ${plan.unit.file}\n` };
+      events.push(args[0]);
+      if (args[0] === 'bootout') {
+        expect(args[1]).toBe(`gui/${process.getuid!()}/${plan.before.backend.label}`);
+        expect(fake.activation.reviewedRecovery).toMatchObject({ phase: 'held', planFile: result.file });
+        job = 0;
+      } else if (args[0] === 'bootstrap') {
+        expect(args[2]).toBe(plan.unit.file);
+        fake.config = JSON.parse(await fs.readFile(path.join(plan.before.instanceHome, 'runtime/supervision.json'), 'utf8'));
+        expect(fake.config).toEqual(plan.after);
+        job = 4002;
+      } else throw Error('Unexpected job operation');
+      return { stdout: '' };
+    });
+    const recoverReviewed = vi.fn(async () => { fake.activation = null; });
+    fake.control.mockImplementation(async (_socket, name) => {
+      expect(name).toBe('OmnitronSupervisor');
+      return { close: vi.fn(), service: { recoverReviewed, status: async () => ({
+        pid: job, state: fake.activation ? 'blocked' : 'ready', backendPid: fake.activation ? null : 4001,
+        reviewedRecovery: 1, ...(supported && { preparedSourceRecoveryProtocol: 1 }),
+      }) } };
+    });
+    fake.backendStatus.mockResolvedValue({ pid: 4001 });
+    try {
+      const action = applySupervisorTransition(result.file);
+      if (supported) {
+        await expect(action).resolves.toMatchObject({ phase: 'complete', backendRuntime: plan.backend.runtime,
+          result: { ownerPid: plan.owner.pid, guardianPid: 4002, backendPid: 4001 } });
+        expect(recoverReviewed).toHaveBeenCalledExactlyOnceWith({ plan: result.file, sha256: result.plan.reviewedRecovery!.intentSha256 });
+      } else {
+        await expect(action).rejects.toThrow('prepared source recovery protocol');
+        expect(recoverReviewed).not.toHaveBeenCalled();
+        expect(fake.activation.reviewedRecovery.phase).toBe('held');
+      }
+      expect(events).toEqual(['bootout', 'bootstrap']);
+      expect(fake.hold).toHaveBeenCalledOnce();
+    } finally { alive.mockRestore(); }
+  }));
 
 it('refuses changed reviewed ownership before inspecting or stopping OS jobs', async () => {
   const { file } = await reviewedFixture();

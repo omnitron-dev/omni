@@ -338,7 +338,35 @@ export async function backendRecoverCommand(file?: string, options: { certifiedC
       } finally { await installation.close(); }
       return;
     }
-    if (options.check || options.review) throw Error('--check and --review require --current-state or --certified-candidate');
+    if (file && options.check && options.review === undefined) {
+      const { inspectInterruptedActivation, prepareReviewedBackendRecovery, checkPreparedSourceAdoption } =
+        await import('../daemon/reviewed-backend-recovery.js');
+      const checkpoint = path.resolve(file);
+      const report = await inspectInterruptedActivation(checkpoint, OMNITRON_HOME);
+      let previousAdoptionChecked = false;
+      if (report.phase === 'prepared' && report.writer === 'previous' && report.previousProcess === 'dead' &&
+          report.durable && report.originalTicket && !report.held && !report.markedPid && !report.inFlight) {
+        const fence = await prepareReviewedBackendRecovery(checkpoint, OMNITRON_HOME);
+        if (!fence.preparedSource || report.inventory !== fence.inventoryDigest)
+          throw Error('Execution inventory changed during prepared source inspection');
+        const installation = await RuntimeInstallation.openReadOnly(OMNITRON_HOME);
+        if (!installation) throw Error('Original backend installation is unavailable');
+        try {
+          await checkPreparedSourceAdoption(fence, await installation.artifact(fence.activation.previous));
+          previousAdoptionChecked = true;
+        } finally { await installation.close(); }
+      }
+      const result = { ...report, previousAdoptionChecked };
+      if (!emitJson(result)) {
+        emitInfo(`Owner PID ${result.ownerPid}, epoch ${result.epoch}, phase ${result.phase}, controller ${result.writer}. Inventory matches checkpoint: ${result.inventoryMatches}.`);
+        for (const app of result.applications) emitInfo(`${app.name}  ${app.pid ?? '—'}  ${app.status}`);
+        if (result.preparationOutcome) emitInfo(`Held preparation: ${result.preparationOutcome}. Do not resubmit the request.`);
+        if (previousAdoptionChecked) emitInfo('The previous runtime verified infrastructure adoption from the original checkpoint.');
+        emitInfo('Diagnostic snapshot only. No recovery was requested or approved.');
+      }
+      return;
+    }
+    if (options.check || options.review) throw Error('Use --check with a checkpoint. --review requires --current-state or --certified-candidate');
     const config = { ...DEFAULT_DAEMON_CONFIG, ...savedDaemonOverrides(readSavedDaemonConfig()) };
     const result = file ? await recoverBackend(path.resolve(file)) : await recoverBackendAfterCrash(executionDirectory(config));
     if (!emitJson(result)) emitInfo(`Backend recovered as PID ${result.pid}; execution owner ${result.ownerPid}`);

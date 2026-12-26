@@ -116,7 +116,7 @@ export class DatabaseTestManager {
    * });
    *
    * const port = container.ports.get(3306)!;
-   * const connStr = `mysql://testuser:testpass@localhost:${port}/testdb`;
+   * const options = { host: container.host, port, serverPublicKey: container.serverPublicKey };
    * ```
    */
   static async createMySQLContainer(options?: {
@@ -132,14 +132,15 @@ export class DatabaseTestManager {
     password?: string;
     /** Root password (default: 'rootpass') */
     rootPassword?: string;
-  }): Promise<DockerContainer> {
+  }): Promise<DockerContainer & { serverPublicKey: string }> {
     const port = options?.port || 'auto';
     const database = options?.database || 'testdb';
     const user = options?.user || 'testuser';
     const password = options?.password || 'testpass';
     const rootPassword = options?.rootPassword || 'rootpass';
 
-    return DatabaseTestManager.getDockerManager().createContainer({
+    const docker = DatabaseTestManager.getDockerManager();
+    const container = await docker.createContainer({
       name: options?.name,
       image: 'mysql:8.0',
       ports: { 3306: port },
@@ -160,6 +161,38 @@ export class DatabaseTestManager {
         healthcheck: true,
         timeout: 90000, // MySQL 8.0 can take longer to initialize
       },
+    });
+    try {
+      // Read via Docker's trusted channel, never from the server handshake.
+      return Object.assign(container, { serverPublicKey: await docker.readMySQLPublicKey(container) });
+    } catch (error) {
+      await container.cleanup();
+      throw error;
+    }
+  }
+
+  /** Create a MariaDB server, accessed with the MySQL dialect. */
+  static async createMariaDBContainer(
+    options: Parameters<typeof DatabaseTestManager.createMySQLContainer>[0] = {},
+  ): Promise<DockerContainer> {
+    return DatabaseTestManager.getDockerManager().createContainer({
+      name: options.name,
+      image: 'mariadb:11',
+      ports: { 3306: options.port ?? 'auto' },
+      environment: {
+        MARIADB_DATABASE: options.database ?? 'testdb',
+        MARIADB_USER: options.user ?? 'testuser',
+        MARIADB_PASSWORD: options.password ?? 'testpass',
+        MARIADB_ROOT_PASSWORD: options.rootPassword ?? 'rootpass',
+      },
+      healthcheck: {
+        test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized'],
+        interval: '2s',
+        timeout: '10s',
+        retries: 25,
+        startPeriod: '20s',
+      },
+      waitFor: { healthcheck: true, timeout: 90_000 },
     });
   }
 
@@ -213,14 +246,14 @@ export class DatabaseTestManager {
    * @example
    * ```typescript
    * await DatabaseTestManager.withMySQL(async (container, connectionString) => {
-   *   const connection = await mysql.createConnection(connectionString);
+   *   const connection = await mysql.createConnection({ uri: connectionString, serverPublicKey: container.serverPublicKey });
    *   // Run tests...
    *   await connection.end();
    * });
    * ```
    */
   static async withMySQL<T>(
-    testFn: (container: DockerContainer, connectionString: string) => Promise<T>,
+    testFn: (container: DockerContainer & { serverPublicKey: string }, connectionString: string) => Promise<T>,
     options?: Parameters<typeof DatabaseTestManager.createMySQLContainer>[0]
   ): Promise<T> {
     const container = await DatabaseTestManager.createMySQLContainer(options);
@@ -229,7 +262,7 @@ export class DatabaseTestManager {
     const database = options?.database || 'testdb';
     const user = options?.user || 'testuser';
     const password = options?.password || 'testpass';
-    const connectionString = `mysql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@localhost:${port}/${encodeURIComponent(database)}`;
+    const connectionString = `mysql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${container.host}:${port}/${encodeURIComponent(database)}`;
 
     try {
       return await testFn(container, connectionString);

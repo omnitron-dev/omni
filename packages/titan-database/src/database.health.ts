@@ -6,13 +6,8 @@
 
 import { Injectable, Inject } from '@omnitron-dev/titan/decorators';
 import type { Pool } from 'pg';
-import { sql } from 'kysely';
-import { Errors } from '@omnitron-dev/titan/errors';
 import { DatabaseManager } from './database.manager.js';
-import {
-  DATABASE_MANAGER,
-  DEFAULT_TIMEOUTS,
-} from './database.constants.js';
+import { DATABASE_MANAGER } from './database.constants.js';
 import type {
   DatabaseHealthCheckResult,
   ConnectionHealthStatus,
@@ -33,15 +28,10 @@ export class DatabaseHealthIndicator {
   }
 
   async check(): Promise<DatabaseHealthCheckResult> {
-    const connections: Record<string, ConnectionHealthStatus> = {};
-    const connectionNames = this.manager.getConnectionNames();
-
-    for (const name of connectionNames) {
-      connections[name] = await this.checkConnection(name);
-    }
-
-    const statuses = Object.values(connections).map((c) => c.status);
-    const hasError = statuses.some((s) => s === 'error' || s === 'disconnected');
+    const checks = await Promise.all(this.manager.getConnectionNames().map(name => this.checkConnection(name)));
+    const connections = Object.fromEntries(checks.map(check => [check.name, check]));
+    const statuses = checks.map(check => check.status);
+    const hasError = !statuses.length || statuses.some((s) => s === 'error' || s === 'disconnected');
     const allHealthy = statuses.every((s) => s === 'connected');
     const status = hasError ? 'unhealthy' : allHealthy ? 'healthy' : 'degraded';
 
@@ -58,15 +48,11 @@ export class DatabaseHealthIndicator {
         return { name, status: 'disconnected', error: 'Connection not established' };
       }
 
-      const db = await this.manager.getConnection(name);
-      const timeout = DEFAULT_TIMEOUTS.health;
-
-      await Promise.race([
-        sql`SELECT 1`.execute(db),
-        new Promise((_, reject) => setTimeout(() => reject(Errors.timeout('database health check', timeout)), timeout)),
-      ]);
-
-      const latency = Date.now() - startTime;
+      // Manual and periodic checks share the manager's one in-flight query,
+      // deadline cleanup and check against a concurrent connection replacement.
+      const probe = await this.manager.checkConnectionHealth(name);
+      if (!probe.healthy) return { name, status: 'error', latency: probe.latency, error: probe.error };
+      const latency = probe.latency ?? Date.now() - startTime;
       const pool = this.manager.getPool(name);
       const poolStats = this.getPoolStatistics(pool);
 
@@ -98,8 +84,15 @@ export class DatabaseHealthIndicator {
       }
 
       if (pool && typeof (pool as { _allConnections?: unknown })._allConnections !== 'undefined') {
-        const allConnections = (pool as unknown as { _allConnections?: unknown[] })._allConnections;
-        return { total: allConnections?.length || 0, active: 0, idle: 0, waiting: 0 };
+        const mysql = pool as {
+          _allConnections?: { length: number };
+          _freeConnections?: { length: number };
+          _connectionQueue?: { length: number };
+        };
+        const total = mysql._allConnections?.length ?? 0;
+        const idle = mysql._freeConnections?.length;
+        return { total, active: idle === undefined ? 0 : Math.max(0, total - idle),
+          idle: idle ?? 0, waiting: mysql._connectionQueue?.length ?? 0 };
       }
 
       return undefined;
@@ -143,9 +136,8 @@ export class DatabaseHealthIndicator {
 
   async testConnection(name?: string): Promise<boolean> {
     try {
-      const db = await this.manager.getConnection(name);
-      await sql`SELECT 1`.execute(db);
-      return true;
+      await this.manager.getConnection(name);
+      return (await this.manager.checkConnectionHealth(name)).healthy;
     } catch (error) {
       this.logger.error({ name, error }, 'Connection test failed');
       return false;

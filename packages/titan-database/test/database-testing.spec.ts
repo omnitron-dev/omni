@@ -11,6 +11,9 @@ import { isDockerAvailable } from '@omnitron-dev/testing/titan';
 const skipIntegrationTests =
   process.env.SKIP_DOCKER_TESTS === 'true' || process.env.SKIP_DATABASE_TESTS === 'true' || !isDockerAvailable();
 
+if (skipIntegrationTests && process.env['TEST_REQUIRE_DATABASE_DOCKER'] === 'true') {
+  throw new Error('Database integration tests require Docker and cannot be skipped');
+}
 if (skipIntegrationTests) {
   console.log('⏭️ Skipping database-testing.spec.ts - requires Docker/PostgreSQL');
 }
@@ -299,7 +302,7 @@ class BlogService {
   }
 }
 
-describeOrSkip('DatabaseTestingModule', () => {
+describe.skipIf(process.env['SKIP_DATABASE_TESTS'] === 'true')('DatabaseTestingModule', () => {
   let app: Application;
   let testService: DatabaseTestingService;
   let _blogService: BlogService;
@@ -335,6 +338,8 @@ describeOrSkip('DatabaseTestingModule', () => {
 
       // Create tables
       const db = await testService.getTestConnection();
+      const { rows } = await sql<{ name: string; file: string }>`PRAGMA database_list`.execute(db);
+      expect(rows.find(row => row.name === 'main')?.file).toBe('');
       await sql`
         CREATE TABLE users (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -647,7 +652,7 @@ describeOrSkip('DatabaseTestingModule', () => {
   });
 
   describeOrSkip('MySQL Integration', () => {
-    let mysqlContainer: DockerContainer;
+    let mysqlContainer: Awaited<ReturnType<typeof DatabaseTestManager.createMySQLContainer>>;
     let mysqlApp: Application;
     let mysqlTestService: DatabaseTestingService;
 
@@ -669,7 +674,8 @@ describeOrSkip('DatabaseTestingModule', () => {
             connection: {
               dialect: 'mysql',
               connection: {
-                host: 'localhost',
+                host: mysqlContainer.host,
+                serverPublicKey: mysqlContainer.serverPublicKey,
                 port,
                 database: 'testdb',
                 user: 'testuser',

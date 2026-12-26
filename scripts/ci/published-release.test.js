@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import test from 'node:test';
-import { confirmBatch, packageIdentity, publicationMarker, publishedPlatform } from '../../.xec/release/published.js';
+import { anonymousMetadata, packageIdentity, publicationMarker, publishedPlatform, verifyGithubBatch, verifyRegistryBatch } from '../../.xec/release/published.js';
 
 const commit = 'a'.repeat(40), version = '1.2.3', moved = 'b'.repeat(40);
 const artifacts = ['@omnitron-dev/omnitron', '@omnitron-dev/titan'].map((name, i) => ({
@@ -40,6 +42,29 @@ test('published marker binds every name and SHA-512 to one commit, independent o
   assert.equal(remote.calls.filter(([cmd]) => cmd === 'npm').length, 2);
 });
 
+test('unsealed metadata uses an isolated home and never needs a controller account', async () => {
+  const remote = provider();
+  const homes = [];
+  const run = async (cwd, executable, args, options) => {
+    if (executable === 'npm') {
+      assert.equal(options.envMode, 'replace');
+      assert.equal(options.env.HOME, cwd);
+      assert.equal(options.env.TMPDIR, cwd);
+      assert.equal(options.env.npm_config_userconfig, join(cwd, 'user.ini'));
+      assert.ok(!Object.keys(options.env).some(key => /token|password|auth/i.test(key)));
+      homes.push(cwd);
+    }
+    return remote.run(cwd, executable, args);
+  };
+  await publishedPlatform('.', version, { managedRegistry: true, run });
+  assert.equal(homes.length, artifacts.length);
+  for (const home of homes) await assert.rejects(stat(home), { code: 'ENOENT' });
+  const read = anonymousMetadata(run);
+  await assert.rejects(read('.', 'npm', ['publish', 'not-an-archive', '--access', 'public',
+    '--registry', 'https://registry.omnitron.dev/', '--@omnitron-dev:registry=https://registry.omnitron.dev/']), /metadata query/);
+  assert.equal(homes.length, artifacts.length);
+});
+
 test('reject draft, moved tag, missing or duplicate marker, partial and divergent publications', async () => {
   for (const change of [{ tag: moved }, { github: { isDraft: true } }, { github: { publishedAt: null } },
     { github: { isPrerelease: true } }, { github: { body: '' } }, { github: { body: marker + '\n' + marker } },
@@ -49,43 +74,38 @@ test('reject draft, moved tag, missing or duplicate marker, partial and divergen
   }
 });
 
-test('only the configured providers are read and unsupported policy fails closed', async () => {
-  for (const source of ['github', 'registry']) {
+test('an incomplete publication policy cannot authorize a release or host update', async () => {
+  for (const require of [undefined, [], ['github'], ['registry'], ['gitlab'], ['github', 'github'], ['github', 'registry', 'github']]) {
     const remote = provider();
-    await publishedPlatform('.', version, { ...remote, publication: { require: [source] } });
-    assert.ok(remote.calls.every(([cmd]) => cmd === (source === 'github' ? 'gh' : 'npm')));
+    await assert.rejects(publishedPlatform('.', version, { ...remote, publication: { require } }), /both registry and GitHub/);
+    assert.deepEqual(remote.calls, []);
   }
-  for (const require of [[], ['gitlab'], ['github', 'github']])
-    await assert.rejects(publishedPlatform('.', version, { publication: { require } }), /Invalid platform/);
 });
 
-test('publisher rechecks the exact accepted inventory before GitHub and rejects an old partial release', async () => {
-  let submissions = 0;
-  const notes = 'Release details\n\n' + marker + '\n';
-  const submitGithub = async body => {
-    assert.equal(body, notes);
-    submissions++;
-    return 'https://github.com/example/platform/releases/tag/v1.2.3';
-  };
-  await assert.rejects(confirmBatch('.', batch, { ...provider(), submitGithub }), /Missing accepted/);
+test('registry callback verifies every accepted gitHead and integrity without GitHub or uploads', async () => {
+  const accepted = packageIdentity(batch);
   for (const npm of [{ gitHead: moved }, { dist: { integrity: artifacts[0].integrity } }]) {
-    await assert.rejects(confirmBatch('.', batch, { ...provider({ npm }), submitGithub, notes }), /Registry/);
+    await assert.rejects(verifyRegistryBatch('.', accepted, provider({ npm })), /Registry/);
   }
-  assert.equal(submissions, 0);
+  const registry = provider();
+  assert.equal(await verifyRegistryBatch('.', accepted, registry), undefined);
+  assert.deepEqual(registry.calls, [['npm', 'view'], ['npm', 'view']]);
+});
+
+test('publisher independently decodes the accepted inventory and compares the complete release notes', async () => {
+  const accepted = packageIdentity(batch);
+  const notes = 'Release details\n\n' + marker + '\n';
+  await assert.rejects(verifyGithubBatch('.', accepted, provider()), /Missing accepted/);
   const subset = publicationMarker({ ...batch, artifacts: artifacts.slice(0, 1) });
   // The remaining archive and the published inventory agree with each other.
   const stale = provider({ github: { body: subset } });
   assert.equal((await publishedPlatform('.', version, stale)).packages, 1);
-  await assert.rejects(confirmBatch('.', batch, { ...stale, submitGithub, notes }), /GitHub inventory differs/);
+  await assert.rejects(verifyGithubBatch('.', accepted, { ...stale, notes }), /GitHub inventory differs/);
   const alteredNames = { ...packageIdentity(batch), names: [artifacts[0].name, '@omnitron-dev/other'] };
   const body = '<!-- omnitron-release-v1 ' + Buffer.from(JSON.stringify(alteredNames)).toString('base64url') + ' -->';
-  await assert.rejects(confirmBatch('.', batch, { ...provider({ github: { body } }), submitGithub, notes }), /GitHub inventory differs/);
-  await assert.rejects(confirmBatch('.', batch, { ...provider(), submitGithub, notes }), /release notes differ/);
-  const matching = provider({ github: { body: notes.trimEnd().replaceAll('\n', '\r\n') } });
-  const verified = await confirmBatch('.', batch, { ...matching, submitGithub, notes });
-  assert.deepEqual(verified.sources, ['registry', 'github']);
-  assert.equal(verified.sha256, packageIdentity(batch).sha256);
-  const registry = provider();
-  assert.deepEqual((await confirmBatch('.', batch, registry)).sources, ['registry']);
-  assert.ok(registry.calls.every(([cmd]) => cmd === 'npm'));
+  await assert.rejects(verifyGithubBatch('.', accepted, { ...provider({ github: { body } }), notes }), /GitHub inventory differs/);
+  await assert.rejects(verifyGithubBatch('.', accepted, { ...provider(), notes }), /release notes differ/);
+  const matching = provider({ github: { body: notes.replaceAll('\n', '\r\n') } });
+  await verifyGithubBatch('.', accepted, { ...matching, notes });
+  assert.deepEqual(matching.calls, [['gh', 'release'], ['gh', 'api']]);
 });

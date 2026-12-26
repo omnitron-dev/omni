@@ -4,27 +4,23 @@ import { dirname, join } from 'node:path';
 import { realpath, writeFile, rm } from 'node:fs/promises';
 
 export const registry = 'https://registry.omnitron.dev/';
-const user = 'omni_ci';
 
-export function requireTrustedRun(env) {
-  if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_REF !== 'refs/heads/main' ||
-      !['push', 'workflow_dispatch'].includes(env.GITHUB_EVENT_NAME) ||
+// Only the anonymous dependency checks accept PR merge refs. Preparation
+// and native qualification still require the reviewed main branch.
+export function requireRegistryRun(env, { allowPullRequest = false } = {}) {
+  const main = env.GITHUB_REF === 'refs/heads/main' && ['push', 'workflow_dispatch'].includes(env.GITHUB_EVENT_NAME);
+  const pull = allowPullRequest && env.GITHUB_EVENT_NAME === 'pull_request' && env.GITHUB_BASE_REF === 'main' &&
+    /^refs\/pull\/[1-9]\d*\/merge$/.test(env.GITHUB_REF);
+  if (env.GITHUB_ACTIONS !== 'true' || !(main || pull) ||
       env.GITHUB_REPOSITORY !== 'omnitron-dev/omni' || !env.RUNNER_TEMP || !env.GITHUB_ENV || !env.GITHUB_PATH)
-    throw Error('The private registry reader is restricted to reviewed main builds');
-}
-
-export async function login() {
-  requireTrustedRun(process.env);
-  const password = process.env.OMNITRON_REGISTRY_READ_PASSWORD;
-  delete process.env.OMNITRON_REGISTRY_READ_PASSWORD;
-  if (!password) throw Error('Missing Actions registry reader');
-  const token = await registryLogin(user, password);
-  console.log('::add-mask::' + token);
-  return token;
+    throw Error('Unexpected Actions source for registry access');
+  const secret = /^(?:OMNITRON_REGISTRY_(?:READER|PUBLISHER|.*(?:TOKEN|PASSWORD))|NODE_AUTH_TOKEN|NPM_TOKEN|NPM_AUTH_TOKEN|(?:NPM|PNPM)_CONFIG_(?:.*:)?(?:_?AUTH(?:_?TOKEN)?|_?PASSWORD|TOKEN))$/i;
+  if (Object.keys(env).some(key => secret.test(key) && env[key]))
+    throw Error('Actions must read the public registry without credentials');
 }
 
 // Homebrew installs npm outside Node's prefix. Follow the adjacent launcher
-// and use only npm's bundled client, including during a clean CI bootstrap.
+// and use only npm's bundled client for explicitly managed controller sessions.
 export async function registryClient() {
   const cli = await realpath(join(dirname(process.execPath), 'npm'));
   const base = dirname(dirname(cli));
@@ -37,7 +33,8 @@ export async function registryClient() {
 }
 
 export async function registryLogin(account, password) {
-  if (![user, 'reader', 'publisher'].includes(account)) throw Error('Unsupported registry account');
+  if (process.env.GITHUB_ACTIONS === 'true') throw Error('Registry login is unavailable in Actions');
+  if (!['reader', 'publisher'].includes(account)) throw Error('Unsupported registry account');
   const { token } = await (await registryClient()).loginCouch(account, password, {
     registry, cache: false, retry: { retries: 1 }, timeout: 30000,
   }).catch(() => { throw Error('Registry authentication failed'); });

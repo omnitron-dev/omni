@@ -34,6 +34,10 @@ export interface ConnectionConfig {
   database: string;
   user?: string;
   password?: string;
+  /** MySQL only. Pin a trusted server RSA public key for SHA-2 authentication without TLS. */
+  serverPublicKey?: string;
+  charset?: string;
+  timezone?: string;
   ssl?:
     | boolean
     | {
@@ -52,6 +56,8 @@ export interface PoolConfig {
   max?: number;
   idleTimeoutMillis?: number;
   acquireTimeoutMillis?: number;
+  /** MySQL only. Maximum queued acquires. Defaults to ten times the connection limit. */
+  queueLimit?: number;
   /**
    * NOT IMPLEMENTED — the four below are `tarn`/`knex` pool option names, and
    * the pools here are node-postgres and mysql2, which have no equivalent.

@@ -10,6 +10,8 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { detectDialect } from '@kysera/core';
+import { getPlugins, isKyseraExecutor, wrapTransaction } from '@kysera/executor';
+import { WithSchemaPlugin } from 'kysely';
 import type { TransactionIsolationLevel } from '../database.types.js';
 import type { Transaction, Kysely } from 'kysely';
 
@@ -56,13 +58,18 @@ export function getTransactionContext(): TransactionContextData | undefined {
   return transactionStorage.getStore();
 }
 
-export function isInTransactionContext(): boolean {
-  return transactionStorage.getStore() !== undefined;
+export function isInTransactionContext<DB>(db?: Kysely<DB>): boolean {
+  return db === undefined ? transactionStorage.getStore() !== undefined
+    : contextFor(db as Kysely<unknown>) !== undefined;
 }
 
-export function getCurrentTransaction<DB = unknown>(): Transaction<DB> | undefined {
-  const ctx = transactionStorage.getStore();
-  return ctx?.transaction as Transaction<DB> | undefined;
+export function getCurrentTransaction<DB = unknown>(db?: Kysely<DB>): Transaction<DB> | undefined {
+  if (db === undefined) return transactionStorage.getStore()?.transaction as Transaction<DB> | undefined;
+  const ctx = contextFor(db as Kysely<unknown>);
+  if (!ctx) return undefined;
+  const trx = ctx.transaction as Transaction<DB>;
+  if (db === trx || db === ctx.database) return trx;
+  return transactionView(db, trx);
 }
 
 // ============================================================================
@@ -92,13 +99,48 @@ function contextFor(db: Kysely<unknown>): TransactionContextData | undefined {
   return undefined;
 }
 
-export function getExecutor<DB>(db: Kysely<DB> | Transaction<DB>): Kysely<DB> | Transaction<DB> {
-  const ctx = contextFor(db as Kysely<unknown>);
-  if (ctx) {
-    return ctx.transaction as Transaction<DB>;
-  }
+// Cache only for the lifetime of this transaction. A pooled connection may
+// serve another request with a different schema or plugin configuration.
+const views = new WeakMap<object, WeakMap<object, Transaction<unknown>>>();
 
-  return db;
+function transactionView<DB>(db: Kysely<DB>, trx: Transaction<DB>): Transaction<DB> {
+  const cache = views.get(trx);
+  const cached = cache?.get(db);
+  if (cached) return cached as Transaction<DB>;
+
+  let view = trx;
+  // Keep the transaction's safeguards. Bind only missing instances, never
+  // replace two differently configured policies just because their names match.
+  if (isKyseraExecutor(db)) {
+    const active = isKyseraExecutor(trx) ? getPlugins(trx) : [];
+    const missing = getPlugins(db).filter(plugin => !active.includes(plugin));
+    if (missing.some(plugin => active.some(current => current.name === plugin.name))) {
+      throw new Error('Conflicting Kysera plugins for the current transaction');
+    }
+    if (missing.length) view = wrapTransaction(trx, missing);
+  }
+  const inherited = trx.getExecutor().plugins;
+  for (const plugin of db.getExecutor().plugins) {
+    if (inherited.includes(plugin)) continue;
+    if (plugin instanceof WithSchemaPlugin) {
+      if (inherited.some(current => current instanceof WithSchemaPlugin)) {
+        throw new Error('Cannot override an existing transaction schema');
+      }
+      if (isKyseraExecutor(db) && db.__schema) {
+        view = view.withSchema(db.__schema);
+        continue;
+      }
+    }
+    view = view.withPlugin(plugin);
+  }
+  const bindings = cache ?? new WeakMap<object, Transaction<unknown>>();
+  bindings.set(db, view as Transaction<unknown>);
+  if (!cache) views.set(trx, bindings);
+  return view;
+}
+
+export function getExecutor<DB>(db: Kysely<DB> | Transaction<DB>): Kysely<DB> | Transaction<DB> {
+  return getCurrentTransaction(db) ?? db;
 }
 
 // ============================================================================

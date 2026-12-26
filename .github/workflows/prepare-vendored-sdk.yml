@@ -64,9 +64,9 @@ jobs:
         with:
           node-version: '24.13.0'
           package-manager-cache: false
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the pinned manager and frozen workspace
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ secrets.OMNITRON_REGISTRY_READ_PASSWORD }}
         run: node .github/registry.js
       - name: Reproduce and verify vendored archives
         run: |

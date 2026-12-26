@@ -32,10 +32,10 @@ const bindingSchema = z.strictObject({
 // Pin the published Xec release independently of both incoming inventories.
 // The release archive and the extracted executable have different digests.
 const verifier = z.strictObject({
-  name: z.literal('@xec-sh/linux-fs'), version: z.literal('0.13.4'),
-  source: z.literal('9e731db982457fb948730e9cd38ac08705a2b6cb'),
-  integrity: z.literal('sha512-vhzeuVXom/mbKjG9rxZ7XdTLKO64ae8Ar6h1QJRv6Yo5d42j4oQ6f7BMQNzsvHTefnTu/19DZBKCWz7N0PnU0Q=='),
-  runId: z.literal(50798186759), attempt: z.literal(1), platform: z.literal('linux'), arch: z.literal('x64'),
+  name: z.literal('@xec-sh/linux-fs'), version: z.literal('0.13.10'),
+  source: z.literal('b2f94809ace6e17817f4991472a66c05000da1f3'),
+  integrity: z.literal('sha512-/wh3khwVn06m/UfxMf6qBiJNP2ZPs2zb2PopVTGbTlXM7vUorYN6LvfZlYYC++7UYu9PMXjCNbcQHapN2z+pRA=='),
+  runId: z.literal(51952731256), attempt: z.literal(1), platform: z.literal('linux'), arch: z.literal('x64'),
   sha256: z.literal('d2f8fa849507fac5b8a47f97bb6357b731970df8eced28af1403936313bbd99e'),
 });
 const inventory = z.strictObject({

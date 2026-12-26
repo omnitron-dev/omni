@@ -79,9 +79,9 @@ jobs:
           if [[ -z "$PREVIOUS_QUALIFICATION" ]]; then
             git worktree add --detach "$RUNNER_TEMP/source-$PREVIOUS" "$PREVIOUS"
           fi
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install frozen dependencies for the source builds
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ secrets.OMNITRON_REGISTRY_READ_PASSWORD }}
         run: |
           if [[ -z "$PREVIOUS_QUALIFICATION" ]]; then
             (cd "$RUNNER_TEMP/source-$PREVIOUS" && node "$GITHUB_WORKSPACE/.github/registry.js")

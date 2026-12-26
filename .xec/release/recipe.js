@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { releaseCommand } from '@xec-sh/ops/release';
-import { authenticatedRegistryCommand } from '../release-registry.js';
 import { checkPackageArchives } from './packages.js';
 import {
   assertReleaseProducerApi, preparationBuildDirectory, prepareReleaseArchive,
@@ -14,9 +13,8 @@ import {
 import policy from '../release-policy.mjs';
 
 /** Build, packing and acceptance have distinct inputs but one immutable archive batch. */
-export async function releasePreparation(root, commit, context, reader) {
+export async function releasePreparation(root, commit, context) {
   assertReleaseProducerApi();
-  const install = authenticatedRegistryCommand(reader);
   const cli = fileURLToPath(new URL('../bin/xec', import.meta.resolve('@xec-sh/cli')));
   return {
     build: { executable: process.execPath,
@@ -25,7 +23,7 @@ export async function releasePreparation(root, commit, context, reader) {
     run(cwd, executable, args, options) {
       const dependencies = executable === 'pnpm' && args[0] === 'install';
       if (dependencies) assert.deepEqual(args, releaseInstallArgs, 'Preparation install differs from the independent build contract');
-      return (dependencies ? install : releaseCommand)(cwd, executable, args,
+      return releaseCommand(cwd, executable, args,
         { ...options, envMode: 'replace', env: { ...context.env, ...options?.env } });
     },
     prepareArchive: archive => prepareReleaseArchive(archive, commit),
@@ -42,11 +40,9 @@ export async function releasePreparation(root, commit, context, reader) {
           await fs.writeFile(globalConfig, '', { flag: 'wx', mode: 0o600 });
           const env = { ...context.env, OMNITRON_HOME: path.join(temporary, 'home'), NPM_CONFIG_GLOBALCONFIG: globalConfig };
           await run(source, 'pnpm', releaseInstallArgs, { signal, env, timeoutMs: 600_000 });
-          // Keep the reader in memory. Only the script-free download phase
-          // receives an npm config and it is destroyed before any rebuild.
           const timeout = AbortSignal.timeout(policy.preparation.consumerTimeoutMs);
           await checkPackageArchives(source, artifacts, {
-            consumer, reader, env, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+            consumer, env, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
           });
           await run(source, process.execPath, ['scripts/ci/check-runtime-consumer.mjs', consumer],
             { signal, env, timeoutMs: 20 * 60_000 });

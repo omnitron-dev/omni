@@ -11,6 +11,9 @@ import { isDockerAvailable as isDockerAvailableUtil } from '@omnitron-dev/testin
 const skipIntegrationTests =
   process.env.SKIP_DOCKER_TESTS === 'true' || process.env.SKIP_DATABASE_TESTS === 'true' || !isDockerAvailableUtil();
 
+if (skipIntegrationTests && process.env['TEST_REQUIRE_DATABASE_DOCKER'] === 'true') {
+  throw new Error('Database integration tests require Docker and cannot be skipped');
+}
 if (skipIntegrationTests) {
   console.log('⏭️ Skipping docker-integration.spec.ts - requires Docker/PostgreSQL');
 }
@@ -152,6 +155,7 @@ describeOrSkip('Docker Database Integration', () => {
       // Create test database with automatic Docker detection
       context = await createTestDatabase({
         dialect: 'postgres',
+        requireDocker: true,
         verbose: true,
       });
 
@@ -191,8 +195,11 @@ describeOrSkip('Docker Database Integration', () => {
     });
 
     afterAll(async () => {
-      await app.stop();
-      await context.cleanup();
+      try {
+        await app?.stop();
+      } finally {
+        await context?.cleanup();
+      }
     });
 
     it('should create and retrieve users', async () => {
@@ -223,6 +230,7 @@ describeOrSkip('Docker Database Integration', () => {
       await withTestDatabase(
         {
           dialect: 'mysql',
+          requireDocker: true,
           verbose: true,
         },
         async (context) => {
@@ -265,17 +273,18 @@ describeOrSkip('Docker Database Integration', () => {
   });
 
   describe('Cross-Database Compatibility', () => {
-    it('should work with all supported databases', async () => {
-      const dialects: Array<'postgres' | 'mysql' | 'sqlite'> = ['postgres', 'mysql', 'sqlite'];
-
-      for (const dialect of dialects) {
+    it.each(['postgres', 'mysql', 'mariadb', 'sqlite'] as const)(
+      'round trips a user through %s',
+      async dialect => {
         await withTestDatabase(
           {
             dialect,
+            requireDocker: dialect !== 'sqlite',
             verbose: false,
           },
           async (context) => {
-            console.log(`Testing ${dialect} (Docker: ${context.isDocker})`);
+            expect(context.dialect).toBe(dialect);
+            expect(context.isDocker).toBe(dialect !== 'sqlite');
 
             @Module({
               imports: [
@@ -294,26 +303,27 @@ describeOrSkip('Docker Database Integration', () => {
               disableGracefulShutdown: true,
             });
 
-            const userService = await app.resolveAsync(UserService);
-            const dbManager = await app.resolveAsync(DatabaseManager);
-            const db = await dbManager.getConnection();
-
-            // Create schema
-            await createUserSchema(db, context.dialect);
-
-            // Test basic operations
-            const user = await userService.createUser(`${dialect}-test@example.com`, `${dialect} Test User`);
-            expect(user).toBeDefined();
-            expect(user.email).toBe(`${dialect}-test@example.com`);
-
-            const retrieved = await userService.findByEmail(`${dialect}-test@example.com`);
-            expect(retrieved).toBeDefined();
-
-            await app.stop();
+            try {
+              const userService = await app.resolveAsync(UserService);
+              const dbManager = await app.resolveAsync(DatabaseManager);
+              const db = await dbManager.getConnection();
+              if (dialect === 'mysql' || dialect === 'mariadb') {
+                const { rows } = await sql<{ version: string }>`SELECT VERSION() AS version`.execute(db);
+                expect(rows[0]?.version).toBeTruthy();
+                expect(/MariaDB/i.test(rows[0]!.version)).toBe(dialect === 'mariadb');
+              }
+              await createUserSchema(db, context.dialect);
+              const email = `${dialect}-test@example.com`;
+              const user = await userService.createUser(email, `${dialect} Test User`);
+              expect(user.email).toBe(email);
+              expect(await userService.findByEmail(email)).toBeDefined();
+            } finally {
+              await app.stop();
+            }
           }
         );
-      }
-    }, 240000); // Allow extra time for multiple containers (4 minutes for 3 databases including MySQL)
+      },
+    );
   });
 
   describe('Fallback Behavior', () => {

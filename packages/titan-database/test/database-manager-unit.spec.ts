@@ -14,7 +14,6 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vites
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isDockerAvailable } from '@omnitron-dev/testing/titan';
 
 // better-sqlite3 does not parse `file:...?mode=memory&cache=shared` URIs —
 // it creates a literal FILE with that name in cwd (which is also the only
@@ -24,14 +23,6 @@ const SQLITE_TMP_DIR = mkdtempSync(join(tmpdir(), 'titan-database-spec-'));
 const sqliteFile = (name: string): string => join(SQLITE_TMP_DIR, `${name}.sqlite`);
 afterAll(() => rmSync(SQLITE_TMP_DIR, { recursive: true, force: true }));
 
-const skipIntegrationTests =
-  process.env.SKIP_DOCKER_TESTS === 'true' || process.env.SKIP_DATABASE_TESTS === 'true' || !isDockerAvailable();
-
-if (skipIntegrationTests) {
-  console.log('⏭️ Skipping database-manager-unit.spec.ts - requires Docker/PostgreSQL');
-}
-
-const describeOrSkip = skipIntegrationTests ? describe.skip : describe;
 import { DatabaseManager } from '../src/database.manager.js';
 import { Kysely, sql } from 'kysely';
 
@@ -53,7 +44,7 @@ const createMockLogger = () => {
   return logger;
 };
 
-describeOrSkip('DatabaseManager - Unit Tests', () => {
+describe.skipIf(process.env['SKIP_DATABASE_TESTS'] === 'true')('DatabaseManager - Unit Tests', () => {
   let manager;
   let mockLogger;
 
@@ -69,6 +60,29 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
   });
 
   describe('Initialization', () => {
+    it.each(['table', 'auditTable'])('uses %s for the audit journal without creating a second table', async key => {
+      manager = new DatabaseManager({
+        connection: { dialect: 'sqlite', connection: ':memory:' },
+        plugins: { builtIn: { audit: { [key]: 'data_audit_logs' } } },
+      }, mockLogger);
+      await manager.init();
+      const executor = await manager.getExecutor();
+      const journal = await sql<{ name: string }>`SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name IN ('audit_logs', 'data_audit_logs')`.execute(executor);
+      expect(journal.rows).toEqual([{ name: 'data_audit_logs' }]);
+    });
+
+    it.each([{ table: 'log', auditTable: 'other' }, { table: null }, { auditTable: '  ' }])(
+      'rejects an ambiguous or invalid audit table %j',
+      async audit => {
+        manager = new DatabaseManager({
+          connection: { dialect: 'sqlite', connection: ':memory:' },
+          plugins: { builtIn: { audit } },
+        }, mockLogger);
+        await expect(manager.init()).rejects.toThrow(/audit table/i);
+      }
+    );
+
     it('should initialize with default SQLite in-memory database', async () => {
       manager = new DatabaseManager({}, mockLogger);
       await manager.init();
@@ -103,7 +117,7 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
             },
             secondary: {
               dialect: 'sqlite',
-              connection: 'file::memory:?cache=shared',
+              connection: ':memory:',
             },
           },
         },
@@ -186,7 +200,7 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
         {
           connections: {
             conn1: { dialect: 'sqlite', connection: ':memory:' },
-            conn2: { dialect: 'sqlite', connection: 'file::memory:?cache=shared' },
+            conn2: { dialect: 'sqlite', connection: ':memory:' },
           },
         },
         mockLogger
@@ -257,12 +271,12 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
       expect(manager.isConnected('default')).toBe(true);
     });
 
-    it('should parse SQLite file path', async () => {
+    it('should open a SQLite file under the temporary root', async () => {
       manager = new DatabaseManager(
         {
           connection: {
             dialect: 'sqlite',
-            connection: 'file::memory:?cache=shared',
+            connection: sqliteFile('parse-path'),
           },
         },
         mockLogger
@@ -272,19 +286,12 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
       expect(manager.isConnected('default')).toBe(true);
     });
 
-    it('should handle SQLite shared memory mode', async () => {
-      manager = new DatabaseManager(
-        {
-          connection: {
-            dialect: 'sqlite',
-            connection: sqliteFile('memdb1'),
-          },
-        },
-        mockLogger
-      );
-
+    it('uses an anonymous database for :memory:', async () => {
+      manager = new DatabaseManager({ connection: { dialect: 'sqlite', connection: ':memory:' } }, mockLogger);
       await manager.init();
-      expect(manager.isConnected('default')).toBe(true);
+      const db = await manager.getConnection('default');
+      const { rows } = await sql<{ name: string; file: string }>`PRAGMA database_list`.execute(db);
+      expect(rows.find(row => row.name === 'main')?.file).toBe('');
     });
   });
 
@@ -294,7 +301,7 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
         {
           connections: {
             conn1: { dialect: 'sqlite', connection: ':memory:' },
-            conn2: { dialect: 'sqlite', connection: 'file::memory:?cache=shared' },
+            conn2: { dialect: 'sqlite', connection: ':memory:' },
           },
         },
         mockLogger
@@ -313,7 +320,7 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
         {
           connections: {
             conn1: { dialect: 'sqlite', connection: ':memory:' },
-            conn2: { dialect: 'sqlite', connection: 'file::memory:?cache=shared' },
+            conn2: { dialect: 'sqlite', connection: ':memory:' },
           },
         },
         mockLogger
@@ -410,7 +417,7 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
         {
           connections: {
             conn1: { dialect: 'sqlite', connection: ':memory:' },
-            conn2: { dialect: 'sqlite', connection: 'file::memory:?cache=shared' },
+            conn2: { dialect: 'sqlite', connection: ':memory:' },
           },
         },
         mockLogger
@@ -821,7 +828,7 @@ describeOrSkip('DatabaseManager - Unit Tests', () => {
       expect(result.rows[0]?.timeout, 'busy_timeout is not the configured 5000ms').toBe(5000);
     });
 
-    it('should handle SQLite shared memory mode', async () => {
+    it('shares the same temporary file between two SQLite connections', async () => {
       // Use a unique database name for this test to avoid conflicts
       const uniqueDbName = `sharedmem_${Date.now()}`;
 

@@ -690,15 +690,10 @@ export class DatabaseTestingModule {
       ...options,
     };
 
-    // Override connection to use in-memory SQLite by default
-    // Use a named shared memory database so all connections within the same process
-    // share the same database instance
+    // A single SQLite handle is shared by the module. URI support is off by
+    // default in better-sqlite3, so a file: URL may create a literal file.
     if (!options.connection) {
-      const dbName = `test_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-      defaultOptions.connection = {
-        dialect: 'sqlite',
-        connection: `file:${dbName}?mode=memory&cache=shared`,
-      };
+      defaultOptions.connection = { dialect: 'sqlite', connection: ':memory:' };
     }
 
     const providers = [
@@ -768,16 +763,7 @@ export class DatabaseTestingModule {
       autoClean: options.autoClean ?? true,
     };
 
-    // Override connection to use unique database/schema if not provided
-    if (!isolatedOptions.connection) {
-      // Use unique file-based SQLite for true isolation
-      // :memory: databases are shared if the connection string is the same
-      isolatedOptions.connection = {
-        dialect: 'sqlite',
-        connection: `file:${isolatedSchemaName}?mode=memory&cache=shared`,
-      };
-    }
-
+    // forTest supplies an isolated in-memory SQLite handle when no connection is specified.
     const module = DatabaseTestingModule.forTest(isolatedOptions);
 
     // Store service reference for cleanup

@@ -14,13 +14,13 @@ export function starterConfiguration(app: string | null) {
 }
 
 const databaseDrivers = {
-  sqlite: { dependency: 'better-sqlite3', version: '13.0.3', dialect: 'SqliteDialect',
+  sqlite: { dependency: 'better-sqlite3', version: '13.2.0', dialect: 'SqliteDialect',
     imports: "import Database from 'better-sqlite3';\nimport { fileURLToPath } from 'node:url';",
     options: "{ database: new Database(fileURLToPath(new URL('./starter.sqlite', import.meta.url))) }" },
   postgresql: { dependency: 'pg', version: '8.23.1', dialect: 'PostgresDialect',
     imports: "import pg from 'pg';", options: '{ pool: new pg.Pool({ connectionString: databaseUrl }) }' },
-  mysql: { dependency: 'mysql2', version: '3.25.0', dialect: 'MysqlDialect',
-    imports: "import mysql from 'mysql2';", options: '{ pool: mysql.createPool(databaseUrl) }' },
+  mysql: { dependency: 'mysql2', version: '3.27.0', dialect: 'MysqlDialect',
+    imports: "import mysql from 'mysql2';", options: '{ pool: createMySQLPool(databaseUrl) }' },
 } as const;
 
 function installedTitanVersion(): string {
@@ -34,6 +34,22 @@ function installedTitanVersion(): string {
   return version;
 }
 
+const mysqlPoolSource = `
+
+export function createMySQLPool(databaseUrl) {
+  const url = new URL(databaseUrl);
+  const values = url.searchParams.getAll('ssl');
+  const ambiguous = [...url.searchParams.keys()].some(
+    key => key !== 'ssl' && /^(ssl|tls|allowPublicKeyRetrieval|serverPublicKey|uri)/i.test(key)
+  );
+  if (url.protocol !== 'mysql:' || !url.hostname || !url.pathname.slice(1) || url.hash ||
+      ambiguous || values.length > 1 || (values.length && !['true', 'false'].includes(values[0])))
+    throw Error('Invalid MySQL URL. Use ssl=true for verified TLS.');
+  url.searchParams.delete('ssl');
+  const ssl = values[0] === 'true' ? { rejectUnauthorized: true, verifyIdentity: true } : false;
+  return mysql.createPool({ uri: url.href, ssl });
+}`;
+
 function databaseModule(engine: keyof typeof databaseDrivers, connectionVariable: string): string {
   const driver = databaseDrivers[engine];
   const connection = engine === 'sqlite' ? '' : `
@@ -43,7 +59,7 @@ function databaseModule(engine: keyof typeof databaseDrivers, connectionVariable
   return `import { randomUUID } from 'node:crypto';
 import { Kysely, ${driver.dialect} } from 'kysely';
 import { createExecutor } from '@kysera/executor';
-${driver.imports}
+${driver.imports}${engine === 'mysql' ? mysqlPoolSource : ''}
 
 export async function recordEvent(source) {${connection}
   const db = new Kysely({ dialect: new ${driver.dialect}(${driver.options}) });
@@ -107,7 +123,7 @@ export function planStarter(name: string, input: ProjectStarterNeeds) {
   const finiteTask = needs.automation || needs.persistence !== 'none';
   const connectionVariable = 'PROJECT_' + name.toUpperCase().replaceAll('-', '_') + '_DATABASE_URL';
   if (needs.automation) {
-    manifest.dependencies['@xec-sh/core'] = '0.13.4';
+    manifest.dependencies['@xec-sh/core'] = '0.13.10';
     manifest.commands['automation'] = 'node starter-task.js';
     const programs = ['starter-task.js', 'starter-pipeline.js', ...(needs.persistence === 'none' ? [] : ['starter-database.js', 'starter-data.js']),
       ...(needs.service === 'none' ? [] : ['omnitron-worker.js'])];
@@ -127,7 +143,7 @@ ${needs.persistence === 'none' ? '  console.log(JSON.stringify({ checked, node: 
   }
   if (needs.persistence !== 'none') {
     const driver = databaseDrivers[needs.persistence];
-    Object.assign(manifest.dependencies, { '@kysera/executor': '0.10.2', kysely: '0.29.8', [driver.dependency]: driver.version });
+    Object.assign(manifest.dependencies, { '@kysera/executor': '0.10.7', kysely: '0.29.10', [driver.dependency]: driver.version });
     manifest.commands['data'] = 'node starter-data.js';
     files.push({ path: 'starter-database.js', content: databaseModule(needs.persistence, connectionVariable) },
       { path: 'starter-data.js', content: "import { recordEvent } from './starter-database.js';\nconsole.log(JSON.stringify(await recordEvent('command')));\n" });

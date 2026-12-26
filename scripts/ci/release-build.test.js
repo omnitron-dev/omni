@@ -30,6 +30,10 @@ test('release environment selects explicit build inputs without inheriting daemo
   assert.deepEqual(releaseEnvironment({ PATH: '/safe/bin', HOME: '/safe/home', VITE_PUBLIC_URL: 'https://example.invalid',
     OMNITRON_HOME: '/live/daemon', TURBO_TOKEN: 'private', ARBITRARY_SECRET: 'private', npm_lifecycle_event: 'test' }),
   { HOME: '/safe/home', PATH: '/safe/bin', VITE_PUBLIC_URL: 'https://example.invalid' });
+  const network = { PNPM_CONFIG_NETWORK_CONCURRENCY: '6', PNPM_CONFIG_FETCH_RETRIES: '4',
+    PNPM_CONFIG_FETCH_RETRY_FACTOR: '2', PNPM_CONFIG_FETCH_RETRY_MINTIMEOUT: '3000', PNPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: '20000' };
+  assert.deepEqual(releaseEnvironment({ ...network, PNPM_CONFIG_REGISTRY: 'https://other.invalid/',
+    PNPM_CONFIG_MINIMUM_RELEASE_AGE_EXCLUDE: '*', PNPM_CONFIG_VERIFY_STORE_INTEGRITY: 'false' }), network);
   assert.equal(releaseEnvironment({ NODE_OPTIONS: '--max-old-space-size=8192 --enable-source-maps' }).NODE_OPTIONS,
     '--max-old-space-size=8192 --enable-source-maps');
   for (const value of ['--require /external/unbound.js', '--import=/external/unbound.js', '--eval=code'])
@@ -89,7 +93,7 @@ async function fixture(t) {
   return { root, directory, runtime, sdk, receipt, proof, context };
 }
 
-async function publicationFixture(t) {
+async function publicationFixture(t, buildDependencies) {
   const f = await fixture(t), version = '0.4.9';
   const workspace = path.join(f.root, 'packages/example');
   await fs.mkdir(workspace, { recursive: true });
@@ -103,6 +107,7 @@ async function publicationFixture(t) {
   // The fixture deliberately records a producer different from the test process.
   // Publication verifies its provenance, rather than claiming another build.
   f.proof.identity.node = process.version === 'v22.18.0' ? 'v24.13.0' : 'v22.18.0';
+  if (buildDependencies) f.proof.identity.policy.buildDependencies = buildDependencies;
   const producer = { ...accepted, stage: 'producer', identity: { protocol: 1,
     policy: hash(JSON.stringify(f.proof.identity.policy)), inputs: { build: hash(JSON.stringify(f.proof.identity)) },
     runtime: { platform: f.proof.identity.platform, arch: f.proof.identity.arch,
@@ -142,6 +147,34 @@ test('npm publication verifies exact accepted bytes without runtime qualificatio
   assert.equal(result.prepared.artifacts.length, 1);
   assert.deepEqual(await fs.readFile(f.receipt), before, 'read-only publication cannot create or rewrite acceptance');
   assert.deepEqual(f.observed.map(([executable]) => executable), ['git', 'pnpm', 'git']);
+});
+
+test('GitHub recovery reads static dependency declarations from the tag without executing old policy code', async t => {
+  const name = '@xec-sh/core', range = '^0.12.0';
+  const f = await publicationFixture(t, [{ workspace: 'apps/omnitron', name, range }]);
+  const source = "const policy = { buildDependencies: [{ workspace: 'apps/omnitron', name: '@xec-sh/core', range: '^0.12.0' }] }; export default policy;";
+  let policySource = source, declared = '0.12.1';
+  const run = (root, bin, args) => {
+    if (bin !== 'git' || args[0] !== '--no-replace-objects') return f.execute(root, bin, args);
+    assert.equal(args[1], 'show');
+    if (args[2] === revision + ':.xec/release-policy.mjs') return policySource;
+    assert.equal(args[2], revision + ':apps/omnitron/package.json');
+    return JSON.stringify({ dependencies: { [name]: declared } });
+  };
+  const recover = () => verifyPublicationPreparation(f.root, f.version, run, { githubOnly: true });
+  assert.equal((await recover()).prepared.commit, revision);
+  await assert.rejects(verifyPublicationPreparation(f.root, f.version, run), /policy differs/);
+  for (policySource of [
+    source.replace(range, '^0.11.0'), source.replace('apps/omnitron', '../foreign'),
+    source.replace("'@xec-sh/core'", 'globalThis.untrusted()'), source + ' policy.buildDependencies = [];',
+  ]) await assert.rejects(recover(), /literal build dependencies|policy differs/);
+  policySource = source;
+  declared = '0.13.0';
+  await assert.rejects(recover(), /literal build dependencies/);
+  declared = '0.12.1';
+  f.proof.identity.policy.branch = 'other';
+  await writeJson(f.receipt, f.proof);
+  await assert.rejects(recover(), /policy differs/);
 });
 
 test('unaccepted, changed or incomplete release evidence cannot authorize npm publication', async t => {

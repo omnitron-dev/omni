@@ -74,8 +74,8 @@ async function readBundleAccount(root, run, signal) {
   }
 }
 
-// Explicit opt-in on a controller. CI uses its separate reader and can never
-// obtain the operator's publishing identity. Do not retain CLI output on errors.
+// Only a local operator may request a controller session. Actions reads
+// anonymously. Do not retain CLI output on errors.
 export async function controllerSession(root, target, role, run = releaseCommand, { bundleReader = false, signal } = {}) {
   if (target !== projectRegistry || !['reader', 'publisher'].includes(role) || process.env.GITHUB_ACTIONS === 'true')
     throw Error('Controller accounts require the managed private registry outside Actions');

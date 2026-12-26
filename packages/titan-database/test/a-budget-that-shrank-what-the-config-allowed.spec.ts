@@ -67,16 +67,17 @@ function sources(dir: string): string[] {
  * Anything under 1000 is not a millisecond budget — a `toBe(0)` or a slice index does not
  * appear in this shape, but the floor keeps the reader honest about what is being matched.
  */
+function readBudgets(code: string, file: string) {
+  return [...code.matchAll(/^[ \t]*\},\s*([0-9][0-9_]{3,8}),?\s*\);/gm)].map((m) => ({
+    file,
+    line: code.slice(0, m.index!).split('\n').length,
+    ms: Number(m[1]!.replace(/_/g, '')),
+  }));
+}
+
 const budgets = sources(join(PKG, 'test'))
   .filter((path) => path !== __filename)
-  .flatMap((path) => {
-    const code = readFileSync(path, 'utf8');
-    return [...code.matchAll(/^\s*\}, ([0-9_]{4,9})\);/gm)].map((m) => ({
-      file: relative(PKG, path),
-      line: code.slice(0, m.index!).split('\n').length,
-      ms: Number(m[1]!.replace(/_/g, '')),
-    }));
-  });
+  .flatMap(path => readBudgets(readFileSync(path, 'utf8'), relative(PKG, path)));
 
 /**
  * Budgets at or below the config's default that are deliberate, with the reason.
@@ -93,10 +94,11 @@ describe('a per-case budget, against the config that already allows one', () => 
     const { testTimeout, hookTimeout } = configuredDefaults();
     expect(testTimeout).toBeGreaterThan(0);
     expect(hookTimeout).toBeGreaterThan(0);
-    // If every override goes, this court is measuring an empty set and should say so
-    // rather than pass. The listed exception must still be there too: a deliberate short
-    // budget deleted is an assertion lost, and the list would then excuse nothing.
-    expect(budgets.length).toBeGreaterThanOrEqual(1 + DELIBERATE.length);
+    // Each Docker dialect now inherits the per-case budget. Exercise both
+    // spellings without requiring a redundant override in a real test.
+    const example = "it('a', () => {\n}, 60000);\nit('b', () => {\n},\n  240_000,\n);";
+    expect(readBudgets(example, 'sample').map(b => b.ms)).toEqual([60_000, 240_000]);
+    expect(budgets.length).toBeGreaterThan(0);
     expect(
       DELIBERATE.filter((d) => !budgets.some((b) => b.file === d.file && b.ms === d.ms)),
       'a listed exception that no longer exists — remove it from DELIBERATE'

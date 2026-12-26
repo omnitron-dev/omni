@@ -58,7 +58,7 @@ export {
   loadMigrationFiles,
   migrationLockKey,
 } from '../migration/index.js';
-export { createPostgresMigrationDatabase, migrationSqlClient, defineSqlMigration } from '../migration/postgres.js';
+export { createPostgresMigrationDatabase, migrationSqlClient, defineSqlMigration, type SqlMigration } from '../migration/postgres.js';
 export type { MigrationSqlClient } from '../migration/postgres.js';
 export { MigrationLockError as MigrationEngineLockError, MigrationChecksumError as MigrationEngineChecksumError } from '@kysera/migrations';
 export type {

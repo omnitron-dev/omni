@@ -37,7 +37,7 @@
   },
   "devDependencies": {
     "@omnitron-dev/testing": "workspace:*",
-    "better-sqlite3": "^13.0.3",
+    "better-sqlite3": "^13.2.0",
     "@omnitron-dev/titan": "workspace:*",
     "@types/node": "26.6.6",
     "@typescript/native": "npm:typescript@^7.0.2",

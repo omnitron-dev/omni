@@ -9,6 +9,7 @@
  * be thrown", five times per run of this package's suite. In the other
  * direction pg drops unknown keys without a word, so nothing ever pointed at it.
  */
+import { generateKeyPairSync } from 'node:crypto';
 import { describe, it, expect, vi } from 'vitest';
 
 import { DatabaseManager } from '../src/database.manager.js';
@@ -41,6 +42,40 @@ function parse(dialect: string) {
 }
 
 describe('DatabaseManager connection config', () => {
+  it('decodes MySQL URLs once and enables certificate and hostname verification', () => {
+    const manager = new DatabaseManager({}, logger);
+    const cfg = manager['parseConnectionConfig']({
+      dialect: 'mysql',
+      connection: 'mysql://t%40st:p%2525%23@[::1]:13306/a%20b?ssl=true',
+    });
+    expect(cfg).toMatchObject({
+      host: '::1', port: 13306, user: 't@st', password: 'p%25#', database: 'a b',
+      ssl: { rejectUnauthorized: true, verifyIdentity: true },
+    });
+  });
+
+  it('preserves the trusted RSA public key only for MySQL', () => {
+    const manager = new DatabaseManager({}, logger);
+    const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const serverPublicKey = publicKey.export({ type: 'spki', format: 'pem' }).toString().trim();
+    const connection = { database: 'db', serverPublicKey };
+    expect(manager['parseConnectionConfig']({ dialect: 'mysql', connection }).serverPublicKey).toBe(serverPublicKey);
+    expect(manager['parseConnectionConfig']({ dialect: 'postgres', connection })).not.toHaveProperty('serverPublicKey');
+    expect(() => manager['parseConnectionConfig']({
+      dialect: 'mysql', connection: { ...connection, serverPublicKey: '' },
+    })).toThrow(/RSA public key/);
+  });
+
+  it.each(['ssl=require', 'ssl=true&ssl=false', 'allowPublicKeyRetrieval=true', 'sslMode=required'])(
+    'rejects ambiguous MySQL security option %s',
+    query => {
+      const manager = new DatabaseManager({}, logger);
+      expect(() => manager['parseConnectionConfig']({
+        dialect: 'mysql', connection: `mysql://db/test?${query}`,
+      })).toThrow(/Invalid MySQL connection URL/);
+    },
+  );
+
   it('gives MySQL its own options and not PostgreSQL’s', () => {
     const cfg = parse('mysql');
 

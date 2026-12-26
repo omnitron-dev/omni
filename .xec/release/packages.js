@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { Pipeline } from '@xec-sh/ops/pipeline';
-import { releaseCommand, verifyReleaseArtifact, validatePackedPackage } from '@xec-sh/ops/release';
+import { releaseCommand, verifyReleaseArtifact, inspectPackedPackage } from '@xec-sh/ops/release';
 import semver from 'semver';
 import { assertConsumerArchives, inlinedDevDependencies, retainedBuildImports, workspaceReferenceFindings } from '../../scripts/lib/package-imports.mjs';
 import { auditDependencies } from './dependency-audit.js';
@@ -12,11 +12,11 @@ import { withRegistrySession } from './registry-reader.js';
 import { projectRegistry } from '../release-registry.js';
 import { assertPipelineSucceeded } from '../../scripts/lib/pipeline-result.mjs';
 
-/** Authentication is scoped to download commands. Rebuild runs after the session is destroyed. */
+/** Use the same script-free downloads and independent rebuild with or without a local reader. */
 export function consumerNpm(cwd, env, action, { file, lockOnly = false } = {}) {
   if (!['install', 'ci', 'rebuild'].includes(action) || (file && action === 'rebuild')) throw Error('Invalid npm consumer phase');
   return { command: 'npm', args: [action, ...(lockOnly ? ['--package-lock-only'] : []),
-    ...(file || lockOnly ? ['--ignore-scripts'] : []), ...(file ? ['--userconfig=' + file] : []),
+    ...(action === 'rebuild' ? [] : ['--ignore-scripts']), ...(file ? ['--userconfig=' + file] : []),
     '--omit=dev', '--no-audit', '--no-fund', '--registry=' + projectRegistry,
     ...['@omnitron-dev', '@xec-sh', '@kysera'].map(scope => '--' + scope + ':registry=' + projectRegistry)],
     cwd, shell: false, env: env ?? process.env, envMode: 'replace' };
@@ -86,8 +86,8 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
         if (locked) install.step(name + '-install', {
           dependsOn: [name + '-resolve'], run: consumerNpm(cwd, env, 'ci', { file }), timeout: 30 * 60_000,
         });
-        if (file) verify.step(name + '-rebuild', { run: consumerNpm(cwd, env, 'rebuild'), timeout: 10 * 60_000 });
-        verify.step(name + '-integrity', { dependsOn: file ? [name + '-rebuild'] : [], run: async () => {
+        verify.step(name + '-rebuild', { run: consumerNpm(cwd, env, 'rebuild'), timeout: 10 * 60_000 });
+        verify.step(name + '-integrity', { dependsOn: [name + '-rebuild'], run: async () => {
           const verified = assertConsumerArchives(cwd, archives);
           console.log(`npm consumer ${name}: ${verified} installed SDK archives verified`);
         } }).step(name + '-audit', { dependsOn: [name + '-integrity'],
@@ -121,12 +121,8 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
       const artifact = selected.get(workspace.name);
       if (!artifact || artifact.version !== workspace.version) throw new Error('Archive inventory differs: ' + workspace.name);
       await verifyReleaseArtifact(artifact);
-      const manifest = await validatePackedPackage(root, artifact.file, artifact, execute);
-      if (!manifest) throw new Error('Archive consumer verification requires the published @xec-sh/ops 0.13 metadata API');
+      const { manifest, files } = await inspectPackedPackage(root, artifact.file, artifact, execute);
       const packed = { filename: artifact.file };
-      // Read the selected archive, never another workspace pack.
-      const files = new Set((await execute(root, 'tar', ['-tzf', packed.filename])).split(/\r?\n/)
-        .filter(file => file && !file.endsWith('/')).map(file => file.replace(/^package\//, '')));
       // Public Omnitron packages arrive built. Check the manifest in the tarball
       // before npm installs it, including npm's implicit node-gyp install.
       const installHooks = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare',

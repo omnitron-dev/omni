@@ -38,6 +38,7 @@ import {
   DATABASE_MANAGER,
   DATABASE_MODULE_OPTIONS,
   DATABASE_CONNECTION,
+  getDatabaseConnectionToken,
   getRepositoryToken,
   DATABASE_DEFAULT_CONNECTION,
 } from './database.constants.js';
@@ -59,7 +60,7 @@ export class TitanDatabaseModule {
     try {
       const container = app?.container;
       if (!container?.has?.(DATABASE_MANAGER)) return;
-      const manager: DatabaseManager = container.resolve(DATABASE_MANAGER);
+      const manager: DatabaseManager = await container.resolve(DATABASE_MANAGER);
       await manager.closeAll();
     } catch {
       // Best-effort — process may already be tearing down
@@ -161,9 +162,7 @@ export class TitanDatabaseModule {
           // A live reference: repositories are Singletons and capture `db` in
           // their constructor, so they must not be handed an object that
           // reconnection replaces.
-          const globalPlugins = manager.getConnectionPlugins(metadata.connection);
-          const allPlugins = [...globalPlugins, ...plugins];
-          db = manager.getExecutorRef(metadata.connection, allPlugins) as Kysely<unknown>;
+          db = await manager.getRepositoryExecutorRef(metadata.connection, plugins);
         } else {
           // Same, for a repository with no plugins of its own.
           db = manager.getConnectionRef(metadata.connection);
@@ -199,7 +198,7 @@ export class TitanDatabaseModule {
 
       providers.push([
         getRepositoryToken(repository),
-        { useFactory: factoryFn, inject: [DATABASE_MANAGER], scope: Scope.Singleton },
+        { useFactory: async (instance: unknown) => instance, inject: [repository], scope: Scope.Singleton },
         { override: true },
       ]);
     }
@@ -279,6 +278,19 @@ export class TitanDatabaseModule {
       },
     ]);
 
+    // Tokens must be known when the module is registered. forRootAsync
+    // resolves dynamic names through DatabaseManager.
+    const named = 'connections' in moduleOptions ? Object.keys(moduleOptions.connections ?? {}) : [];
+    const connectionTokens = named.filter(name => name !== DATABASE_DEFAULT_CONNECTION).map(name => {
+      const token = getDatabaseConnectionToken(name);
+      providers.push([token, {
+        useFactory: async (manager: DatabaseManager) => manager.getConnectionRef(name),
+        inject: [DATABASE_MANAGER],
+        scope: Scope.Singleton,
+      }]);
+      return token;
+    });
+
     // Health indicator
     providers.push([
       DATABASE_HEALTH_INDICATOR,
@@ -305,6 +317,7 @@ export class TitanDatabaseModule {
       DATABASE_MANAGER,
       DatabaseManager,
       DATABASE_CONNECTION,
+      ...connectionTokens,
       DATABASE_HEALTH_INDICATOR,
       DatabaseHealthIndicator,
       DATABASE_MODULE_OPTIONS,

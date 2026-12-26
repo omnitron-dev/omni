@@ -2,7 +2,7 @@ import { checkUiVersions } from '../release/check-ui-versions.js';
 
 export function command(program) {
   program.command('check-ui-versions')
-    .description('Check Omnitron releases, Lumen and Prism dependencies and Xec against the managed registry without installing packages')
+    .description('Check Omnitron releases, Lumen and Prism dependencies, Xec and Kysera without installing packages')
     .addOption(program.createOption('--managed-registry', 'Read metadata with the controller reader').conflicts('offline'))
     .option('--offline', 'Inventory local manifests and the pnpm lock only')
     .allowExcessArguments(false)

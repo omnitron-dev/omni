@@ -252,8 +252,8 @@ omnitron --json fleet rollout import-receiver-catalog "$RECEIVER_DIR" \
 
 Use the existing controller SDK as the reader. Select a Linux catalog entry
 whose original receipt digest and runtime artifact have already been reviewed.
-The package pin in `linux-fs.json` is for the private Xec release qualified on
-both Linux architectures in [run 50798186759](https://github.com/xec-sh/xec/actions/runs/50798186759).
+The package pin in `linux-fs.json` is for the Xec 0.13.10 release qualified on
+both Linux architectures in [run 51952731256, attempt 1](https://github.com/xec-sh/xec/actions/runs/51952731256/attempts/1).
 Use those published bytes, including when building on another architecture.
 
 ```sh

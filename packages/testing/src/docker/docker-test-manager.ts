@@ -14,7 +14,8 @@
  */
 
 import { execSync, execFileSync, execFile } from 'child_process';
-import { randomBytes } from 'crypto';
+import { createPublicKey, randomBytes } from 'crypto';
+import { promisify } from 'node:util';
 import { hostname } from 'os';
 import * as net from 'net';
 import { EventEmitter } from 'events';
@@ -103,6 +104,7 @@ function parseDockerTimestamp(createdAt: string): number | null {
 export class DockerTestManager extends EventEmitter {
   private static instance: DockerTestManager;
   private containers: Map<string, DockerContainer> = new Map();
+  private readonly dockerIds = new WeakMap<DockerContainer, string>();
   private usedPorts: Set<number> = new Set();
   private networks = new Map<string, string>();
   private activeCleanup?: Promise<void>;
@@ -878,7 +880,28 @@ export class DockerTestManager extends EventEmitter {
     };
 
     this.containers.set(id, container);
+    this.dockerIds.set(container, containerId);
     return container;
+  }
+
+  /** Read only the generated public key of this manager's exact MySQL test container. */
+  async readMySQLPublicKey(container: DockerContainer): Promise<string> {
+    const id = this.dockerIds.get(container);
+    if (!id || this.containers.get(container.id) !== container || !container.image.startsWith('mysql:')) {
+      throw new Error('Expected an active MySQL test container owned by this manager');
+    }
+    const { stdout } = await promisify(execFile)(
+      this.dockerPath,
+      ['exec', id, 'cat', '/var/lib/mysql/public_key.pem'],
+      { encoding: 'utf8', timeout: 10_000, maxBuffer: 8192 },
+    );
+    const pem = stdout.replace(/\0+$/, '').trim();
+    if (!/^-----BEGIN (RSA )?PUBLIC KEY-----[\sA-Za-z0-9+/=]+-----END \1PUBLIC KEY-----$/.test(pem)) {
+      throw new Error('Expected a PEM-encoded RSA public key from the MySQL test container');
+    }
+    const key = createPublicKey(pem);
+    if (key.asymmetricKeyType !== 'rsa') throw new Error('Expected an RSA public key from the MySQL test container');
+    return key.export({ format: 'pem', type: 'spki' });
   }
 
   /**

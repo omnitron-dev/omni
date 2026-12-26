@@ -73,3 +73,74 @@ test('a different attempt or skipped job cannot be downloaded after the original
   await assert.rejects(skipped.download(accepted), /missing a required successful job/);
   await assert.rejects(skipped.download(), /missing a required successful job/);
 });
+
+test('source CI selects the latest matching main push and requires one result per gate', async () => {
+  const record = { head_branch: policy.branch, head_sha: commit, event: 'push', path: '.github/workflows/ci.yml',
+    status: 'completed', run_attempt: 2, conclusion: 'success', id: 12 };
+  const jobs = policy.qualification.jobs.map(name =>
+    ({ name, conclusion: 'success', run_id: record.id, run_attempt: record.run_attempt }));
+  let count = jobs.length;
+  const provider = githubQualification({ root: '.', policy, run: async (_root, cmd, [, route]) => {
+    assert.equal(cmd, 'gh');
+    if (route.includes('/runs?')) {
+      assert.ok(route.includes('event=push&head_sha=' + commit + '&branch=main'));
+      return JSON.stringify({ workflow_runs: [{ ...record, id: 10 }, record, { ...record, id: 20, event: 'pull_request' },
+        { ...record, id: 21, head_branch: 'other' }, { ...record, id: 22, head_sha: '0'.repeat(40) }] });
+    }
+    if (route.endsWith('/runs/12')) return JSON.stringify(record);
+    assert.ok(route.endsWith('/runs/12/attempts/2/jobs?per_page=100'));
+    return JSON.stringify({ total_count: count, jobs });
+  } });
+  const check = () => provider.ci({ commit, name: 'source', observeOnly: true });
+  assert.equal((await check()).id, 12);
+  record.conclusion = 'failure';
+  await assert.rejects(check(), /source failed/);
+  record.conclusion = 'success';
+  for (const field of ['run_id', 'run_attempt']) {
+    jobs[0][field]--;
+    await assert.rejects(check(), /required successful job/);
+    jobs[0][field]++;
+  }
+  count++;
+  await assert.rejects(check(), /required successful job/);
+  jobs.push({ ...jobs[0], conclusion: 'failure' });
+  await assert.rejects(check(), /required successful job/);
+});
+
+test('preparation download binds the attempt, immutable artifact ID and exact source across the transfer', async () => {
+  const record = { head_branch: policy.branch, head_sha: commit, event: 'workflow_dispatch',
+    path: '.github/workflows/prepare-npm.yml', status: 'completed', run_attempt: 3, conclusion: 'success', id: 21 };
+  const name = 'npm-' + context.version + '-' + commit + '-3';
+  const item = { id: 41, workflow_run: { head_sha: commit, id: record.id }, name, size_in_bytes: 100, expired: false };
+  let artifacts = [item], after = () => {}, transfers = 0;
+  const provider = githubQualification({ root: '.', policy, run: async (_root, cmd, args) => {
+    assert.equal(cmd, 'gh');
+    const route = args[1];
+    if (route.endsWith('/runs/21')) return JSON.stringify(record);
+    if (route.includes('/jobs?')) return JSON.stringify({ jobs: [{ name: 'prepare', conclusion: 'success' }] });
+    if (route.includes('/artifacts?')) {
+      assert.ok(route.endsWith('&name=' + name));
+      return JSON.stringify({ total_count: artifacts.length, artifacts });
+    }
+    assert.deepEqual(args, ['run', 'download', '21', '--repo', policy.repository, '--name', name, '--dir', '/unused']);
+    transfers++;
+    after();
+    return '';
+  } });
+  const download = () => provider.downloadPreparation(context, '21', '/unused');
+  for (const bad of [{ id: undefined }, { workflow_run: { head_sha: commit } },
+    { workflow_run: { head_sha: commit, id: 22 } }, { expired: true }, { size_in_bytes: 512 * 1024 ** 2 + 1 }]) {
+    artifacts = [{ ...item, ...bad }];
+    await assert.rejects(download(), /artifact is missing/);
+  }
+  artifacts = [item, { ...item, id: 42 }];
+  await assert.rejects(download(), /ambiguous/);
+  assert.equal(transfers, 0);
+  artifacts = [item];
+  await download();
+  after = () => { item.id++; };
+  await assert.rejects(download(), /artifact changed/);
+  after = () => { record.run_attempt++; };
+  await assert.rejects(download(), /attempt changed/);
+  assert.equal(transfers, 3);
+});

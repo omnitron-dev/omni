@@ -218,7 +218,7 @@ export abstract class TransactionAwareRepository<DB, Table extends string> {
     // check below makes the next occurrence self-diagnosing
     // (cost: one typeof + one `in` check per query, both O(1)).
     if (e == null || typeof (e as { selectFrom?: unknown }).selectFrom !== 'function') {
-      const inTransaction = isInTransactionContext();
+      const inTransaction = isInTransactionContext(this.db);
       const sample = {
         type: typeof e,
         constructorName: e?.constructor?.name ?? 'null',
@@ -242,11 +242,11 @@ export abstract class TransactionAwareRepository<DB, Table extends string> {
   }
 
   protected get inTransaction(): boolean {
-    return isInTransactionContext();
+    return isInTransactionContext(this.db);
   }
 
   protected get transaction(): Transaction<DB> | undefined {
-    return getCurrentTransaction<DB>();
+    return getCurrentTransaction(this.db);
   }
 
   protected get dynamicExecutor(): DynamicQueryBuilder {

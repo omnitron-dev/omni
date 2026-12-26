@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- On compatible hosts, `xec update stack-auto` can stage one existing OpenResty Lua module with `--stage-gateway-lua --stage-direct-gateway --until prepare`. The review binds the running gateway, workers, source and destination trees and the return release. Read the host upgrade guide before using this opt-in change.
+- The release command can repair a missing GitHub Release from a verified workspace with `--github-only --workspace <directory>`. It checks the tagged source, notes and registry archives before writing to GitHub.
+
+### Changed
+
+- Release automation uses Xec's shared registry and GitHub release checks. Package downloads during CI use anonymous access. Publication still requires the designated publisher.
+- Local runtime preparation seals the package once and gives offline verification a separate deadline.
+- Align database clients with Kysera 0.10.7 and Kysely 0.29.10. MySQL starters validate the connection URL and pass TLS options to mysql2.
+
+### Fixed
+
+- Lumen moves the Prism color initializer into the document head so a blocking stylesheet cannot expose an empty navigation shell on page changes.
+- Titan Database resolves repositories against their own transaction and preserves schema and plugin views. Native PostgreSQL callbacks can borrow an independent client with explicit lock release and failure cleanup.
+- Keep connection policies active across reconnects, release replaced plugins and reject conflicting audit journal names. SQL migrations accept a typed transaction without assuming a post-migration schema.
+- A retained deployment checks fresh HTTP samples before acting on a failed launch. Repeated reads of a cached health report cannot establish successive failures.
+- Offline bundle reuse rebuilds pnpm links from verified package content so stale installations cannot enter the new bundle.
+
 ## [0.4.37] - 2026-12-26
 
 ### Added

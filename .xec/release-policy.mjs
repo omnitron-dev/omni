@@ -1,10 +1,13 @@
 /** Repository policy. Xec supplies execution; Omnitron supplies the release recipe. */
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { findPackageJSON } from 'node:module';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import semver from 'semver';
 import { registry } from './release/registry-reader.js';
 
+// Align the runtime and the release driver on the shared managed registry contract.
+const xecRange = '^0.13.10';
 const policy = {
   repository: 'omnitron-dev/omni',
   branch: 'main',
@@ -12,12 +15,10 @@ const policy = {
   // Every listed source has to agree. No fallback to a branch or dist-tag.
   publication: { registry, require: ['registry', 'github'] },
   buildDependencies: [
-    // Require durable Docker identity registration after cancellation and the
-    // release driver's atomic version/changelog preparation contract.
-    { workspace: 'apps/omnitron', name: '@xec-sh/core', range: '^0.13.4' },
-    { workspace: 'apps/omnitron', name: '@xec-sh/ssh', range: '^0.13.4' },
-    { workspace: '.', section: 'devDependencies', name: '@xec-sh/cli', range: '^0.13.4' },
-    { workspace: '.', section: 'devDependencies', name: '@xec-sh/ops', range: '^0.13.4' },
+    ...['core', 'ssh', 'kit', 'loader', 'ops'].map(pkg =>
+      ({ workspace: 'apps/omnitron', name: '@xec-sh/' + pkg, range: xecRange })),
+    ...['cli', 'kit', 'ops'].map(pkg =>
+      ({ workspace: '.', section: 'devDependencies', name: '@xec-sh/' + pkg, range: xecRange })),
   ],
   preparation: {
     consumerTimeoutMs: 60 * 60_000,
@@ -38,17 +39,21 @@ export default policy;
 
 /** Refuse incompatible build inputs before version changes or expensive work. */
 export async function assertBuildDependencies(root) {
-  const inputs = [];
+  const inputs = [], manifests = new Map();
   for (const { workspace, name, range, section = 'dependencies' } of policy.buildDependencies) {
     const manifestPath = path.join(root, workspace, 'package.json');
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    if (!manifests.has(manifestPath)) manifests.set(manifestPath, JSON.parse(await readFile(manifestPath, 'utf8')));
+    const manifest = manifests.get(manifestPath);
     const declared = manifest[section]?.[name];
     if (!semver.validRange(declared) || !semver.subset(declared, range)) {
       throw new Error(`${workspace} requires ${name} ${range} for this source; declared ${declared ?? '(missing)'}. ` +
         'Publish the required Xec contract, then update the dependency and frozen lockfile before preparing Omnitron.');
     }
-    const require = createRequire(manifestPath);
-    const installed = JSON.parse(await readFile(require.resolve(`${name}/package.json`), 'utf8'));
+    // Resolve from the declaring workspace even when the package (e.g. loader)
+    // does not export its manifest as a public subpath.
+    const installedPath = findPackageJSON(name, pathToFileURL(manifestPath));
+    if (!installedPath) throw Error(workspace + ' cannot resolve ' + name);
+    const installed = JSON.parse(await readFile(installedPath, 'utf8'));
     if (installed.name !== name || !semver.satisfies(installed.version, range) || !semver.satisfies(installed.version, declared)) {
       throw new Error(`${workspace} resolves ${name}@${installed.version}, but this source requires ${range} ` +
         `and declares ${declared}. Install the reviewed frozen lockfile before building.`);

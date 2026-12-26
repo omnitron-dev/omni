@@ -41,6 +41,9 @@ export interface DatabaseTestOptions {
    */
   forceSqlite?: boolean;
 
+  /** Require the requested server. Fail on absence, startup or key retrieval errors. */
+  requireDocker?: boolean;
+
   /**
    * Verbose logging
    */
@@ -113,7 +116,10 @@ export async function createTestDatabase(options: DatabaseTestOptions = {}): Pro
   } = options;
 
   // Check if Docker is available
-  const dockerAvailable = !forceSqlite && isDockerAvailable(dockerPath);
+  const dockerAvailable = !forceSqlite && dialect !== 'sqlite' && isDockerAvailable(dockerPath);
+  if (options.requireDocker && !dockerAvailable) {
+    throw new Error(`Docker is required for ${dialect} integration tests`);
+  }
 
   if (dockerAvailable) {
     try {
@@ -150,18 +156,16 @@ export async function createTestDatabase(options: DatabaseTestOptions = {}): Pro
           break;
 
         case 'mysql':
-        case 'mariadb':
-          container = await DatabaseTestManager.createMySQLContainer({
-            port,
-            database,
-            user,
-            password,
-          });
+        case 'mariadb': {
+          const config = { port, database, user, password };
+          const mysql = dialect === 'mysql' ? await DatabaseTestManager.createMySQLContainer(config) : undefined;
+          container = mysql ?? await DatabaseTestManager.createMariaDBContainer(config);
           connectionConfig = {
             dialect: 'mysql',
             connection: {
               host: container.host,
               port: container.ports.get(3306)!,
+              ...(mysql && { serverPublicKey: mysql.serverPublicKey }),
               database,
               user,
               password,
@@ -172,6 +176,7 @@ export async function createTestDatabase(options: DatabaseTestOptions = {}): Pro
             },
           };
           break;
+        }
 
         default:
           throw new Error(`Unsupported dialect for Docker: ${dialect}`);
@@ -194,6 +199,7 @@ export async function createTestDatabase(options: DatabaseTestOptions = {}): Pro
         },
       };
     } catch (error) {
+      if (options.requireDocker) throw error;
       console.warn(`Failed to start Docker container, falling back to SQLite: ${error}`);
       // Fall through to SQLite fallback
     }
@@ -206,13 +212,10 @@ export async function createTestDatabase(options: DatabaseTestOptions = {}): Pro
     console.log('Using in-memory SQLite for testing (forced)');
   }
 
-  // Create unique in-memory database for each test to avoid conflicts
-  const uniqueId = `test_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-
   return {
     connection: {
       dialect: 'sqlite',
-      connection: `file:${uniqueId}?mode=memory&cache=shared`,
+      connection: ':memory:',
     },
     dialect: 'sqlite',
     isDocker: false,
@@ -327,7 +330,7 @@ export async function cleanupTestDatabaseConfigs(
 export async function getRecommendedTestDatabase(options: DatabaseTestOptions = {}): Promise<DatabaseTestContext> {
   const isCI = process.env['CI'] === 'true' || process.env['GITHUB_ACTIONS'] === 'true';
 
-  if (isCI) {
+  if (isCI && !options.requireDocker) {
     // Use SQLite in CI for speed and simplicity
     return createTestDatabase({
       ...options,

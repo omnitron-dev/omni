@@ -1,13 +1,12 @@
 import { fs, path, tmpdir } from '@xec-sh/ops';
 import * as release from '@xec-sh/ops/release';
-import { login } from '../release/registry-reader.js';
+import { requireRegistryRun } from '../release/registry-reader.js';
 import { checkPackageArchives } from '../release/packages.js';
 import { assertReleaseProducerApi, prepareReleaseArchive } from '../release/build.js';
 
 /** Never rebuild when acceptance names a retained archive batch or a qualified build. */
 export async function checkPackages(root, values = {}) {
-  // Consume the Actions password before any pack, verification or lifecycle subprocess.
-  const reader = process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined ? await login() : undefined;
+  if (process.env.GITHUB_ACTIONS === 'true') requireRegistryRun(process.env, { allowPullRequest: true });
   const sources = [values.archives, values.revision, values.qualification].filter(value => value !== undefined);
   if (sources.length > 1) throw Error('--qualification, --archives and --revision are mutually exclusive');
   if (sources.some(value => typeof value !== 'string' || !value.trim())) throw Error('Empty package verification source');
@@ -35,7 +34,7 @@ export async function checkPackages(root, values = {}) {
       typeof artifact.file !== 'string' || !path.isAbsolute(artifact.file) ||
       !/^sha512-[A-Za-z0-9+/]{86}==$/.test(artifact.integrity)))
       throw Error('Invalid release archive inventory');
-    await checkPackageArchives(root, artifacts, { consumer: values.installConsumer, reader });
+    await checkPackageArchives(root, artifacts, { consumer: values.installConsumer });
   } finally { if (temporary) await fs.remove(temporary); }
 }
 

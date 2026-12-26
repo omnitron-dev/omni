@@ -1,23 +1,22 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isCancel, password, text } from '@xec-sh/kit';
+import { isCancel, text } from '@xec-sh/kit';
 import { getExecutionSignal } from '@xec-sh/core';
 import {
   acquireReleaseLock, assertCleanReleaseTree, assertReleaseHead, commitReleaseVersion,
-  createGithubRelease, discoverReleasePackages, ensureReleaseTag, loadPreparedRelease,
-  planRelease, prepareReleaseArtifacts, publishPreparedRelease,
+  discoverReleasePackages, ensureReleaseTag, loadPreparedRelease,
+  planRelease, preflightPreparedRelease, prepareReleaseArtifacts, publishPreparedRelease,
   pushReleaseRefs, releaseCommand, ReleaseCommandError, verifyRemoteReleaseTag,
 } from '@xec-sh/ops/release';
 import semver from 'semver';
 import policy, { assertBuildDependencies } from '../release-policy.mjs';
 import { supersedeDraft } from '../supersede-draft.mjs';
 import { qualifyRelease, verifyQualifiedRevision } from '../qualification.mjs';
-import { assertReleaseVersionAvailable, authenticatedRegistryCommand, controllerSession, projectReleaseCommand, releaseRegistry } from '../release-registry.js';
-import { login } from '../release/registry-reader.js';
-import { confirmBatch, publicationSources, publishedPlatform } from '../release/published.js';
-import { preparationDispatch, reconcileUploads, releaseProgress } from '../release/progress.js';
-import { runStackProfile } from '../release/stack.js';
+import { assertReleaseVersionAvailable, projectRegistry, projectReleaseCommand, releaseRegistry } from '../release-registry.js';
+import { requireRegistryRun } from '../release/registry-reader.js';
+import { anonymousMetadata, bindPublishedSource, packageIdentity, publicationSources, publishedPlatform, verifyGithubBatch, verifyRegistryBatch } from '../release/published.js';
+import { preparationDispatch, releaseProgress } from '../release/progress.js';
 import { prepareVersionQualification } from '../version-qualification.js';
 import { releaseBuildContext, finalizePreparationBuild, assertReleaseProducerApi, verifyPublicationPreparation } from '../release/build.js';
 import { releasePreparation } from '../release/recipe.js';
@@ -32,10 +31,10 @@ const repository = policy.repository;
 /** Under the release lock, publish only the exact version commit to main.
  * The worker request survives a lost reply. An existing accepted batch is
  * never rebuilt just because the publisher lost its connection. */
-async function prepareOnGitHub(root, version, commit, retained) {
+async function prepareOnGitHub(root, version, commit, retained, run) {
   const ref = 'refs/heads/' + policy.branch;
   const context = { version, commit, signal: getExecutionSignal(), name: 'Source CI' };
-  const provider = githubQualification({ root, policy, run: releaseCommand, progress: console.error });
+  const provider = githubQualification({ root, policy, run, progress: console.error });
   const { file, saved } = await preparationDispatch(root, version, commit);
   const head = () => releaseCommand(root, 'git', ['ls-remote', '--refs', 'origin', ref]);
   const expected = commit + '\t' + ref;
@@ -49,7 +48,7 @@ async function prepareOnGitHub(root, version, commit, retained) {
   if (await head() !== expected || await releaseCommand(root, 'git', ['rev-parse', 'HEAD']) !== commit)
     throw Error('The release source changed during CI');
   await assertCleanReleaseTree(root);
-  if (prepared) await receivePreparation(root, { ...await planRelease(root, version), preparation: prepared }, String(prepared.id));
+  if (prepared) await receivePreparation(root, { ...await planRelease(root, version), preparation: prepared }, String(prepared.id), run);
   await verifyPublicationPreparation(root, version);
   await ensureReleaseTag(root, version);
 }
@@ -62,14 +61,23 @@ function publicationError(error) {
   return new Error(`${error.message}\nnpm ${detail.code}`, { cause: error });
 }
 
-async function runRelease(version, operation, values, root = defaultRoot) {
+async function runRelease(version, operation, values, source = defaultRoot, githubRun = releaseCommand) {
+  const actions = process.env.GITHUB_ACTIONS === 'true';
+  // Actions may prepare archives but cannot publish or confirm a release.
+  if (actions && (!['plan', 'list', 'status', 'prepare'].includes(operation) || values.managedRegistry ||
+      values.registry || values.pushSource || values.previous || values.fromQualified || values.profile !== undefined))
+    throw Error('Publishing or confirming a release requires the operator');
+  if (values.workspace !== undefined && (operation !== 'github' || !values.workspace.trim() || !version || values.profile !== undefined))
+    throw Error('--workspace requires --github-only, the exact version and a historical checkout');
+  const root = path.resolve(values.workspace ?? source);
   const intake = [values.issuer, values.out, values.destination];
   if (intake.some(value => value !== undefined) && (!values.profile || operation !== 'ship'))
     throw Error('Issuer intake requires a stack profile and --ship');
   if (values.profile !== undefined) {
     if (!['plan', 'finish', 'published', 'ship'].includes(operation) || values.registry || values.managedRegistry ||
-        values.previous || values.pushSource || values.fromQualified || process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined)
+        values.previous || values.pushSource || values.fromQualified)
       throw Error('Stack profiles accept only --dry-run, --ship, --finish or --published');
+    const { runStackProfile } = await import('../release/stack.js');
     if (operation === 'ship') {
       if (!version || !intake.every(Boolean)) throw Error('Supply a release ID, --issuer, --out and --destination for application shipping');
       const { collectCommand } = await import('../release/intake.js');
@@ -79,13 +87,21 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     return runStackProfile(values.profile, version, operation, values);
   }
   const registry = releaseRegistry(values.registry ?? policy.publication.registry);
-  const sources = publicationSources();
-  const ci = process.env.OMNITRON_REGISTRY_READ_PASSWORD !== undefined;
-  if (ci && (operation !== 'prepare' || values.managedRegistry || registry !== releaseRegistry()))
-    throw Error('Actions reader is only available to private preparation');
-  // Consume the Actions password before the first subprocess.
-  const reader = ci ? await login() : values.managedRegistry && ['plan', 'prepare', 'prepareSource', 'github', 'ship'].includes(operation)
-    ? await controllerSession(root, registry, 'reader') : undefined;
+  publicationSources();
+  // Refuse an older driver before credentials, version edits, CI or tag pushes.
+  // --resume uses the same operation as --publish. Both require a pushed tag.
+  const shipping = ['ship', 'finish', 'publish', 'github'].includes(operation);
+  const managed = registry === projectRegistry;
+  if (values.managedRegistry && !managed) throw Error('A loopback test cannot use --managed-registry');
+  if (shipping && managed && operation !== 'github') {
+    if (!values.managedRegistry) throw Error('Publishing to Verdaccio requires --managed-registry');
+    if (process.env.CI || process.env.GITHUB_ACTIONS) throw Error('Managed publication requires a local operator outside CI');
+  }
+  const { shipRelease, verifyPublishedRelease, omnitronRegistryCommand, omnitronRegistry } =
+    shipping ? await import('@xec-sh/ops/release') : {};
+  if (shipping && (typeof shipRelease !== 'function' || typeof verifyPublishedRelease !== 'function' ||
+      typeof omnitronRegistryCommand !== 'function' || omnitronRegistry !== projectRegistry))
+    throw Error('Complete publication requires the @xec-sh/ops 0.13.10 release API. Install the reviewed lockfile first.');
   if (values.pushSource && !['prepare', 'qualify'].includes(operation)) throw Error('--push-source requires --prepare or --qualify');
   if (values.previous && !['prepare', 'qualify'].includes(operation)) throw Error('--previous requires --prepare or --qualify');
   if (values.fromQualified && (!['prepare', 'qualify'].includes(operation) || values.previous || values.pushSource))
@@ -110,6 +126,8 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     }
   }
   if (!version || semver.valid(version) !== version) throw new Error('Supply an exact semantic version; see xec release --help');
+  if (shipping && managed && operation !== 'github' && !/^\d+\.\d+\.\d+$/.test(version))
+    throw Error('Managed publication requires a stable version');
   if (operation === 'published') {
     if (values.registry) throw Error('Publication reads use the configured release sources');
     console.log(JSON.stringify(await publishedPlatform(root, version, values), null, 2));
@@ -119,12 +137,19 @@ async function runRelease(version, operation, values, root = defaultRoot) {
     console.log(JSON.stringify(await supersedeDraft(root, version, values.supersede), null, 2));
     return;
   }
+  const recover = operation === 'github';
+  if (values.workspace !== undefined) {
+    await assertCleanReleaseTree(root);
+    if (!await assertReleaseHead(root, version)) throw Error('Historical recovery requires the exact local tag at HEAD');
+  }
   // Refuse unsupported installed build dependencies before changing versions or
   // starting costly qualification. Sealed resume/publication does not rebuild.
   const versioning = ['prepare', 'prepareSource', 'ship'].includes(operation);
-  if (operation === 'ship' && (values.registry || process.env.GITHUB_ACTIONS === 'true'))
+  if (operation === 'ship' && values.registry)
     throw Error('Ship from the publisher with the reviewed registry policy');
-  if (versioning || operation === 'plan' && reader) { await assertBuildDependencies(root); assertReleaseProducerApi(); }
+  const managedPlan = operation === 'plan' && values.managedRegistry;
+  if (versioning || managedPlan) { await assertBuildDependencies(root); assertReleaseProducerApi(); }
+  if (actions && versioning) requireRegistryRun(process.env);
   const plan = await planRelease(root, version);
   if (plan.blockers.length) throw new Error(plan.blockers.join('\n'));
   if (operation === 'status') {
@@ -134,11 +159,13 @@ async function runRelease(version, operation, values, root = defaultRoot) {
   console.log(`${plan.tag} · ${plan.npmTag} · ${plan.packages.length} packages · ${plan.commit}`);
   const pending = plan.packages.some(pkg => pkg.version !== version);
   if (operation === 'plan') await releaseSection(root, plan.commit, version, pending);
-  if (operation === 'plan' && reader) {
+  const checkAvailability = () => assertReleaseVersionAvailable(root, plan.packages, version,
+    { registry, run: managed ? anonymousMetadata() : projectReleaseCommand(registry) });
+  if (managedPlan) {
     if (await releaseCommand(root, 'git', ['branch', '--show-current']) !== policy.branch)
       throw new Error('Prepare from a clean ' + policy.branch + ' branch');
     await verifyRemoteReleaseTag(root, version);
-    await assertReleaseVersionAvailable(root, plan.packages, version, { registry, run: authenticatedRegistryCommand(reader) });
+    await checkAvailability();
     console.log(`${registry} confirmed availability for all ${plan.packages.length} packages`);
   }
   if (operation === 'plan') return;
@@ -174,13 +201,12 @@ async function runRelease(version, operation, values, root = defaultRoot) {
       const existing = path.join(root, '.release-artifacts', version, plan.commit, 'release.json');
       const sealed = await readFile(existing, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
       if (operation === 'ship') await verifyRemoteReleaseTag(root, version);
-      if (!sealed) await assertReleaseVersionAvailable(root, plan.packages, version,
-        { registry, run: authenticatedRegistryCommand(reader) });
+      if (!sealed) await checkAvailability();
       await commitReleaseVersion(root, version);
       const commit = await releaseCommand(root, 'git', ['rev-parse', 'HEAD']);
       await releaseSection(root, commit, version);
       if (operation === 'ship') {
-        await prepareOnGitHub(root, version, commit, !!sealed);
+        await prepareOnGitHub(root, version, commit, !!sealed, githubRun);
         operation = 'finish';
       }
       if (operation === 'prepareSource') {
@@ -189,13 +215,13 @@ async function runRelease(version, operation, values, root = defaultRoot) {
       }
       if (operation === 'prepare') {
         const buildContext = await releaseBuildContext(root, commit);
-        const prepared = await prepareReleaseArtifacts(root, version, await releasePreparation(root, commit, buildContext, reader));
+        const prepared = await prepareReleaseArtifacts(root, version, await releasePreparation(root, commit, buildContext));
         await finalizePreparationBuild(root, version, buildContext);
         const notes = await projectReleaseNotes(root, prepared, repository);
         await writeFile(path.join(root, '.release-artifacts', version, prepared.commit, 'NOTES.md'), notes);
         await ensureReleaseTag(root, version);
         if (values.previous || values.fromQualified) await qualify();
-        console.log(`Accepted ${prepared.artifacts.length} archives. Publish with xec release ${version} --finish.`);
+        console.log(`Accepted ${prepared.artifacts.length} archives. Publish with xec release ${version} --finish --managed-registry.`);
         if (!values.previous && !values.fromQualified)
           console.log(`Runtime activation is separate: xec release ${version} --qualify --previous <commit>.`);
         return;
@@ -204,41 +230,65 @@ async function runRelease(version, operation, values, root = defaultRoot) {
 
     if (operation === 'receive') {
       await releaseSection(root, plan.commit, version);
-      const { prepared } = await receivePreparation(root, plan, values.receive);
+      const { prepared } = await receivePreparation(root, plan, values.receive, githubRun);
       await ensureReleaseTag(root, version);
-      console.log(`Accepted ${prepared.artifacts.length} archives from GitHub run ${values.receive}. Publish with xec release ${version} --finish.`);
+      console.log(`Accepted ${prepared.artifacts.length} archives from GitHub run ${values.receive}. Publish with xec release ${version} --finish --managed-registry.`);
       return;
     }
-    const { prepared } = await verifyPublicationPreparation(root, version);
+    const { prepared } = await verifyPublicationPreparation(root, version, releaseCommand, { githubOnly: recover });
+    if (prepared.commit !== plan.commit) throw Error('Prepared source changed after planning');
     if (!await assertReleaseHead(root, version)) throw new Error('Missing local release tag; finish --prepare first');
     const notes = await projectReleaseNotes(root, prepared, repository);
+    const acceptedNotes = await readFile(path.join(root, '.release-artifacts', version, prepared.commit, 'NOTES.md'), 'utf8');
+    if (acceptedNotes !== notes) throw Error('Accepted release notes differ from the tagged changelog');
     if (operation === 'push') { await pushReleaseRefs(root, version); return; }
 
-    const session = values.managedRegistry && ['finish', 'publish'].includes(operation)
-      ? await controllerSession(root, registry, 'publisher') : reader;
+    const accepted = packageIdentity(prepared);
     if (operation !== 'finish') await verifyRemoteReleaseTag(root, version, true);
-    if (operation !== 'github') await publishPreparedRelease(root, version, {
-      registry, progress: console.log,
-      run: await reconcileUploads(root, prepared, registry,
-        projectReleaseCommand(registry, authenticatedRegistryCommand(session))),
-      beforeUpload: operation === 'finish' ? async () => {
-        await pushReleaseRefs(root, version);
+    // Source CI must cover the candidate even on a separately prepared host.
+    // Historical GitHub recovery never calls the publisher or starts a build.
+    if (!recover && !versioning) {
+      const provider = githubQualification({ root, policy, run: githubRun });
+      await provider.ci({ commit: accepted.commit, name: 'Source CI', observeOnly: true });
+    }
+    // The shared transport admits only the sealed files. Loopback fixtures
+    // use their own npm configuration and never select the controller.
+    const transport = readOnly => managed
+      ? omnitronRegistryCommand(root, prepared, { scope: '@omnitron-dev', readOnly })
+      : projectReleaseCommand(registry);
+    const upload = recover ? undefined : {
+      registry, progress: console.log, run: bindPublishedSource(prepared, transport(false)), interactive: false,
+      beforeUpload: async () => {
         await verifyRemoteReleaseTag(root, version, true);
-      } : undefined,
-      otp: async () => {
-        if (!process.stdin.isTTY) throw new Error('An npm one-time password requires an interactive terminal');
-        const answer = await password({ message: 'npm one-time password' });
-        if (isCancel(answer)) throw new Error('Publication interrupted. Preserve the archives and repeat the same command');
-        return answer;
+        if (await releaseCommand(root, 'git', ['rev-parse', 'HEAD']) !== accepted.commit)
+          throw Error('Release source changed before registry upload');
       },
-    }).catch(error => { throw publicationError(error); });
-    const github = operation === 'github' || (operation === 'finish' && sources.includes('github'));
-    const observer = values.managedRegistry && operation !== 'github' ? await controllerSession(root, registry, 'reader') : reader;
-    const observe = authenticatedRegistryCommand(observer);
-    const proof = await confirmBatch(root, prepared, { registry, run: observe, notes,
-      submitGithub: github ? body => createGithubRelease(root, version, repository, body, observe) : undefined,
+    };
+    const publish = async () => {
+      if (!upload) return; // --github has no publisher session or upload path.
+      await publishPreparedRelease(root, version, upload).catch(error => { throw publicationError(error); });
+    };
+    const verifyRegistry = async () => {
+      const run = transport(true);
+      await verifyPublishedRelease(root, prepared, { registry, run });
+      await verifyRegistryBatch(root, accepted, { registry, run });
+    };
+    if (operation === 'finish') {
+      // Preserve the all-archive preflight before exposing a tag. The shared
+      // publisher repeats it against the pushed source before any registry PUT.
+      const checked = await preflightPreparedRelease(root, version, upload).catch(error => { throw publicationError(error); });
+      if (packageIdentity(checked).sha256 !== accepted.sha256) throw Error('Prepared archives changed before tag push');
+      await pushReleaseRefs(root, version);
+    }
+    const proof = await shipRelease(root, {
+      version, commit: accepted.commit, repository, notes, publish, verifyRegistry, run: githubRun,
+      requiredCI: recover ? undefined : {
+        workflow: policy.qualification.workflow, branch: policy.branch, jobs: policy.qualification.jobs
+      },
+      artifacts: prepared.artifacts,
     });
-    console.log(JSON.stringify(proof, null, 2));
+    await verifyGithubBatch(root, accepted, { repository, notes, run: githubRun });
+    console.log(JSON.stringify({ ...proof, sha256: accepted.sha256, complete: true }, null, 2));
   } finally { await unlock(); }
 }
 
@@ -258,11 +308,12 @@ export function command(program, options = {}) {
     ['--qualify', 'Qualify runtime activation: independent builds, CI and native transition/rollback', 'qualify'],
     ['--status', 'Read local preparation, workflow and registry receipts as JSON, even during a run', 'status'],
     ['--published', 'Verify the remote tag, published release and configured registry inventory', 'published'],
-    ['--finish', 'Verify accepted archives and npm access, push the tag and publish', 'finish'],
+    ['--finish', 'Verify accepted archives, push the tag, publish and confirm both registry and GitHub', 'finish'],
     ['--push', 'Push the prepared commit and its single annotated tag atomically', 'push'],
-    ['--publish', 'Publish sealed archives from the exact remotely tagged commit', 'publish'],
-    ['--resume', 'Resume registry publication only. For a complete shipment repeat --ship', 'publish'],
-    ['--github', 'Create the GitHub release after verifying every npm archive', 'github'],
+    ['--publish', 'Publish to the registry and GitHub from the exact remote tag', 'publish'],
+    ['--resume', 'Resume publication to the registry and GitHub from the exact remote tag', 'publish'],
+    ['--github', 'Verify every registry archive and complete the GitHub release without uploading packages', 'github'],
+    ['--github-only', 'Alias for --github, matching the shared Xec workspace command', 'github'],
     ['--supersede <directory>', 'Archive an unsubmitted local draft from its preserved checkout', 'supersede'],
   ];
   const choices = operations.map(([flags, description, operation]) => ({
@@ -275,21 +326,24 @@ export function command(program, options = {}) {
   release.option('--previous <commit>', 'Exact previous backend for transition/rollback qualification')
     .option('--from-qualified <commit>', 'Reuse qualified code after an exact metadata-only version change')
     .option('--push-source', 'Push the exact source branch for CI before qualification, without tags')
-    .option('--registry <url>', 'Private Omnitron registry or an isolated loopback test registry')
-    .option('--managed-registry', 'Use the controller reader for preparation and publisher only for publication')
+    .option('--registry <url>', 'Omnitron registry or an isolated loopback test registry')
+    .option('--workspace <directory>', 'Use a clean historical tag checkout for --github-only')
+    .option('--managed-registry', 'Check public availability on dry run and authorize the local publisher for uploads')
     .option('--profile <file>', 'Publish a verified application build to its registered project Git remote')
     .option('--issuer <file>', 'Reviewed application intake request for --ship')
     .option('--out <file>', 'Retain the application issuer receipt used for recovery planning')
     .option('--destination <path>', 'Stage a qualified build through Files in the serving node’s releases directory')
     .addHelpText('after', `
 Prepare accepted npm bytes: xec release VERSION --prepare
-Publish accepted bytes: xec release VERSION --finish
+Publish accepted bytes: xec release VERSION --finish --managed-registry
+Resume after the tag is pushed: xec release VERSION --resume --managed-registry
+Recover only the GitHub release: xec release VERSION --github-only --workspace DIR
 Complete publisher workflow: xec release VERSION --ship --managed-registry
 Ship a private stack: xec release RELEASE_ID --profile FILE --ship --issuer INPUT --out RECEIPT --destination PATH
 Publish an already prepared stack: xec release RELEASE_ID --profile FILE --finish
 Qualify runtime activation: xec release VERSION --qualify --previous COMMIT --push-source
 Check local progress: xec release VERSION --status
-Verify published inventory: xec release VERSION --published --managed-registry
+Verify published inventory: xec release VERSION --published
 Repeat the original --ship or --finish on the same commit after interruption.
 Accepted archives are retained under .release-artifacts/ and never rebuilt.
 Npm acceptance does not qualify a runtime transition or activate applications.

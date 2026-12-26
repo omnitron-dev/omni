@@ -113,7 +113,7 @@ it('rejects fresh bindings that substitute any reviewed digest or name another i
 
 it('pins release provenance, helper integrity, architecture, platform and manifest even for reissued proofs', async () => {
   const f = await fixture();
-  for (const change of [{ version: '0.13.5' }, { source: 'a'.repeat(40) }, { runId: 1 }, { attempt: 2 },
+  for (const change of [{ version: release.version + '-different' }, { source: 'a'.repeat(40) }, { runId: release.runId + 1 }, { attempt: release.attempt + 1 },
     { integrity: 'sha512-other' }, { platform: 'darwin' }, { arch: 'arm64' }, { sha256: sha('unqualified helper') }]) {
     f.descriptor.verifier = f.ci.verifier = { ...verifier, ...change };
     f.issue();

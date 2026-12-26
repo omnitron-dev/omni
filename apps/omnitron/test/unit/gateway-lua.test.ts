@@ -105,6 +105,12 @@ it('binds a return to the same module, native container and swapped inputs with 
     ...outbound, from: to, to: from, generation: luaFingerprint('second'),
     previousInfrastructure: outbound.infrastructure, infrastructure: outbound.previousInfrastructure,
   };
+  for (const name of ['lua/1rule.lua', 'lua/two-words.lua', 'lua/' + 'x'.repeat(129) + '.lua']) {
+    expect(validLuaPair({ ...outbound, file: name })).toBe(false);
+    expect(() => gatewayDelta([file(name, 'return 0')], [file(name, 'return 1')]))
+      .toThrow(/Only one existing read-only gateway Lua module/);
+  }
+  expect(validLuaPair({ ...outbound, file: 'lua/' + 'x'.repeat(128) + '.lua' })).toBe(true);
   expect(reverseLuaPair()).toBe(true);
   expect(reverseLuaPair(outbound)).toBe(false);
   expect(reverseLuaPair(undefined, inbound)).toBe(false);
@@ -124,6 +130,6 @@ it('binds a return to the same module, native container and swapped inputs with 
   const extra = { ...outbound, content: 'unexpected' };
   expect(validLuaPair(extra)).toBe(false);
   expect(reverseLuaPair(extra, inbound)).toBe(false);
-  const { file, ...withoutFile } = extra;
-  expect(validLuaPair(Object.assign(Object.create({ file }), withoutFile))).toBe(false);
+  const { file: inheritedFile, ...withoutFile } = extra;
+  expect(validLuaPair(Object.assign(Object.create({ file: inheritedFile }), withoutFile))).toBe(false);
 });

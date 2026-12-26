@@ -6,6 +6,7 @@
  * plugin interception across Repository and DAL patterns.
  */
 
+import { createPublicKey } from 'node:crypto';
 import { Kysely, PostgresDialect, MysqlDialect, SqliteDialect, CamelCasePlugin, sql } from 'kysely';
 import { describeError } from './utils/describe-error.js';
 import { setTransactionIsolationDefault } from './transaction/transaction.context.js';
@@ -152,6 +153,67 @@ const DIALECT_SETTINGS: Record<string, { defaultPort: number | null }> = {
   mssql: { defaultPort: 1433 },
 };
 
+/** mysql2 expects a TLS options object and a decoded, unbracketed host. */
+function mysqlConnection(connection: DatabaseConnection['connection']): ParsedConnectionConfig {
+  if (typeof connection === 'string') {
+    try {
+      const url = new URL(connection);
+      const ssl = url.searchParams.getAll('ssl');
+      if (
+        !['mysql:', 'mariadb:'].includes(url.protocol) ||
+        !url.hostname ||
+        !url.pathname.slice(1) ||
+        url.hash ||
+        ssl.length > 1 ||
+        (ssl.length && ssl[0] !== 'true' && ssl[0] !== 'false') ||
+        [...url.searchParams.keys()].some(key => key !== 'ssl' && /^(ssl|tls|allowPublicKeyRetrieval|serverPublicKey)/i.test(key))
+      ) {
+        throw new Error();
+      }
+      return mysqlConnection({
+        host: url.hostname.replace(/^\[|\]$/g, ''),
+        port: url.port ? Number(url.port) : 3306,
+        database: decodeURIComponent(url.pathname.slice(1)),
+        user: decodeURIComponent(url.username),
+        password: decodeURIComponent(url.password),
+        ssl: ssl[0] === 'true',
+      });
+    } catch {
+      // URL parsing errors can carry the full input, including credentials.
+      throw Errors.badRequest('Invalid MySQL connection URL');
+    }
+  }
+
+  const { host, port, user, password, database, charset, timezone, ssl, serverPublicKey } = connection;
+  if ('allowPublicKeyRetrieval' in connection && connection.allowPublicKeyRetrieval) {
+    throw Errors.badRequest('Use TLS or a trusted MySQL serverPublicKey');
+  }
+  const result: ParsedConnectionConfig = { host, port, user, password, database, charset, timezone };
+  if (ssl !== undefined && ssl !== false) {
+    if (ssl !== true && (!ssl || typeof ssl !== 'object' || Array.isArray(ssl))) {
+      throw Errors.badRequest('Invalid MySQL TLS configuration');
+    }
+    const options = ssl === true ? {} : ssl;
+    if (options.rejectUnauthorized === false) {
+      throw Errors.badRequest('MySQL TLS requires certificate verification');
+    }
+    result.ssl = { ...options, rejectUnauthorized: true, verifyIdentity: true };
+  }
+  if (serverPublicKey !== undefined) {
+    try {
+      const pem = serverPublicKey.trim();
+      if (!/^-----BEGIN (RSA )?PUBLIC KEY-----[\sA-Za-z0-9+/=]+-----END \1PUBLIC KEY-----$/.test(pem) ||
+          createPublicKey(pem).asymmetricKeyType !== 'rsa') {
+        throw new Error();
+      }
+      result.serverPublicKey = pem;
+    } catch {
+      throw Errors.badRequest('Expected a trusted MySQL RSA public key in PEM format');
+    }
+  }
+  return result;
+}
+
 const DATABASE_EVENTS = {
   CONNECTED: 'database.connected',
   DISCONNECTED: 'database.disconnected',
@@ -197,6 +259,11 @@ interface ConnectionInfo {
   executor?: KyseraExecutor<unknown>;
   /** Plugins applied to this connection */
   plugins?: readonly Plugin[];
+  /** Repository-local plugin lifecycles are owned by this physical connection. */
+  features?: Set<KyseraExecutor<unknown>>;
+  changingPlugins?: boolean;
+  pluginsClosed?: Promise<void>;
+  disposal?: Promise<void>;
   pool?: Pool | mysql.Pool | Database;
   connected: boolean;
   connecting: boolean;
@@ -261,6 +328,7 @@ const PERMANENT_DRIVER_CODES = new Set([
   'SQLITE_CANTOPEN',
   'ER_ACCESS_DENIED_ERROR',
   'ER_BAD_DB_ERROR',
+  'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED',
   // A connection string that does not parse as a URL will not start parsing.
   // This is how an unrecognised dialect actually surfaces: the string goes to
   // URL parsing before the dialect switch is reached, so the `badRequest` the
@@ -331,16 +399,9 @@ export function isPermanentConnectionError(error: unknown): boolean {
 
 @Injectable()
 export class DatabaseManager implements IDatabaseManager {
-  /**
-   * Tracks how the BIGINT (int8/OID 20) → JS number parser was installed.
-   * `pg.types.setTypeParser` is process-global, so the parser shape must
-   * be the same across every pool. `null` means uninstalled; `true`/`false`
-   * means installed in coerce / no-coerce mode respectively. A second pool
-   * requesting a *different* mode triggers a warning instead of silently
-   * inheriting the first pool's choice (audit gap #22).
-   */
-  private static _bigintParserMode: boolean | null = null;
-
+  private lifecycle = 0;
+  private readonly openings = new Map<string, AbortController>();
+  private readonly repositoryPlugins = new Map<string, Set<readonly Plugin[]>>();
   private connections: Map<string, ConnectionInfo> = new Map();
   private circuitBreakers: Map<string, CircuitBreaker> = new Map();
   private connectionSchemas: Map<string, string> = new Map();
@@ -425,27 +486,29 @@ export class DatabaseManager implements IDatabaseManager {
       return;
     }
 
-    this.initPromise = this.doInit().finally(() => {
-      this.initPromise = null;
+    const lifecycle = this.lifecycle;
+    const opening = this.doInit(lifecycle).catch(async error => {
+      // No provider owns a manager whose factory rejected.
+      if (lifecycle === this.lifecycle) await this.closeAll();
+      throw error;
+    }).finally(() => {
+      if (this.initPromise === opening) this.initPromise = null;
     });
-    await this.initPromise;
+    this.initPromise = opening;
+    await opening;
   }
 
-  private async doInit(): Promise<void> {
+  private async doInit(lifecycle: number): Promise<void> {
     this.logger.info('Initializing database manager');
 
-    // Setup connections from configuration
-    const connections = this.getConnectionConfigs();
-
-    for (const [name, config] of Object.entries(connections)) {
-      await this.createConnectionWithRetry(name, config);
+    for (const [name, config] of Object.entries(this.getConnectionConfigs())) {
+      // Built-in plugins can hold dialect and policy state. Construct one
+      // chain per connection and install it before publishing the handle.
+      const plugins = await this.resolveGlobalPlugins();
+      if (this.lifecycle !== lifecycle) throw Error('Database initialization cancelled');
+      await this.createConnectionWithRetry(name, config, plugins);
+      if (this.lifecycle !== lifecycle) throw Error('Database initialization cancelled');
     }
-
-    // Note: Shutdown is managed by Application lifecycle via DatabaseModule.onStop()
-    // Do NOT register process signal handlers here - it causes double shutdown
-
-    // Auto-apply Kysera plugins to all connections if configured
-    await this.applyGlobalPlugins();
 
     this.initialized = true;
 
@@ -717,7 +780,7 @@ export class DatabaseManager implements IDatabaseManager {
    * Get configured connections
    */
   private getConnectionConfigs(): Record<string, DatabaseConnection> {
-    const configs: Record<string, DatabaseConnection> = {};
+    const configs: Record<string, DatabaseConnection> = Object.create(null);
 
     // Add default connection if specified
     if (this.options.connection) {
@@ -749,7 +812,10 @@ export class DatabaseManager implements IDatabaseManager {
   /**
    * Create a database connection with retry logic
    */
-  private async createConnectionWithRetry(name: string, config: DatabaseConnection): Promise<ConnectionInfo> {
+  private async createConnectionWithRetry(name: string, config: DatabaseConnection,
+    plugins: readonly Plugin[]): Promise<ConnectionInfo> {
+    const opening = new AbortController();
+    this.openings.set(name, opening);
     const retryConfig = this.defaultRetryConfig;
     let attempts = 0;
 
@@ -761,7 +827,8 @@ export class DatabaseManager implements IDatabaseManager {
             { name, attempt: attempts - 1, maxRetries: retryConfig.maxRetries },
             'Attempting database connection'
           );
-          return this.createConnection(name, config);
+          opening.signal.throwIfAborted();
+          return this.createConnection(name, config, plugins, opening.signal);
         },
         {
           maxAttempts: retryConfig.maxRetries + 1,
@@ -776,6 +843,7 @@ export class DatabaseManager implements IDatabaseManager {
           // `isPermanentConnectionError`: a wrong password or a missing
           // database used to spend 31 seconds being asked five more times.
           shouldRetry: (error) => {
+            if (opening.signal.aborted) return false;
             if (error instanceof TitanError && error.details?.['permanent'] === true) return false;
             return (
               isTransientError(error) ||
@@ -804,6 +872,7 @@ export class DatabaseManager implements IDatabaseManager {
 
       return info;
     } catch (error) {
+      opening.signal.throwIfAborted();
       const message = error instanceof Error ? error.message : String(error);
       this.logger.error({ name, attempts, error }, 'Database connection failed after all retries');
       throw new TitanError({
@@ -811,13 +880,20 @@ export class DatabaseManager implements IDatabaseManager {
         message: `Database connection ${name} failed after ${retryConfig.maxRetries} retries: ${message}`,
         details: { connection: name, error: message, maxRetries: retryConfig.maxRetries },
       });
+    } finally {
+      if (this.openings.get(name) === opening) {
+        this.openings.delete(name);
+        const info = this.connections.get(name);
+        if (info) info.connecting = false;
+      }
     }
   }
 
   /**
    * Create a database connection
    */
-  private async createConnection(name: string, config: DatabaseConnection): Promise<ConnectionInfo> {
+  private async createConnection(name: string, config: DatabaseConnection,
+    plugins: readonly Plugin[], signal: AbortSignal): Promise<ConnectionInfo> {
     this.logger.debug({ name, dialect: config.dialect }, 'Creating database connection');
 
     const poolConfig = config.pool || {};
@@ -825,6 +901,7 @@ export class DatabaseManager implements IDatabaseManager {
       name,
       config,
       instance: null as unknown as Kysely<unknown>,
+      plugins,
       pool: undefined,
       connected: false,
       connecting: true,
@@ -875,10 +952,27 @@ export class DatabaseManager implements IDatabaseManager {
         });
       }
 
+      signal.throwIfAborted();
+      try {
+        if (plugins.length) {
+          info.executor = await createExecutor(instance, plugins);
+          info.plugins = getPlugins(info.executor);
+        }
+        for (const local of this.repositoryPlugins.get(name) ?? []) {
+          signal.throwIfAborted();
+          (info.features ??= new Set()).add(await createExecutor(instance, local));
+        }
+      } catch (error) {
+        throw Errors.badRequest('Invalid database plugins: ' + describeError(error));
+      }
+      signal.throwIfAborted();
       info.connected = true;
       info.connecting = false;
 
       this.connections.set(name, info);
+      if (config.dialect === 'postgres' && this.options.defaultSchema) {
+        this.connectionSchemas.set(name, this.options.defaultSchema);
+      }
 
       // Create circuit breaker for this connection
       const cbOptions = this.options.circuitBreaker;
@@ -904,7 +998,12 @@ export class DatabaseManager implements IDatabaseManager {
 
       return info;
     } catch (error) {
-      info.connecting = false;
+      // A failed probe must not leak its pool into the next attempt. Keep
+      // only the registration available for recovery, never a usable driver.
+      info.connected = false;
+      if (info.instance) void this.disposeReleased(name, info);
+      signal.throwIfAborted();
+      info.connecting = true;
       info.lastError = error as Error;
       this.connections.set(name, info);
 
@@ -947,7 +1046,7 @@ export class DatabaseManager implements IDatabaseManager {
   ): Promise<{ instance: Kysely<unknown>; pool?: Pool | mysql.Pool | Database }> {
     switch (config.dialect) {
       case 'postgres': {
-        const { Pool, types: pgTypes } = await loadPg();
+        const { Pool } = await loadPg();
         const ResilientPgClient = await resilientPgClient();
 
         // pg owns URL decoding, socket paths, TLS modes and startup parameters.
@@ -968,36 +1067,9 @@ export class DatabaseManager implements IDatabaseManager {
           }
         }
 
-        // pg returns int8 (BIGINT, OID 20) as string by default to preserve
-        // precision for values > 2^53. For most apps that store sequence
-        // numbers, counters, or row IDs in BIGINT this footgun manifests
-        // as `Number.isFinite("5") === false` or arithmetic NaN. We make the
-        // safer default opt-out: coerce to JS number, but **only** for
-        // values that fit losslessly in a double (Number.MAX_SAFE_INTEGER).
-        // Out-of-range values fall back to BigInt so precision is preserved.
-        // Apps can disable this entirely via config.coerceBigint = false.
-        const coerceBigint = (config as { coerceBigint?: boolean }).coerceBigint !== false;
-        if (DatabaseManager._bigintParserMode === null) {
-          // First pool to start wins — install once per process. pg.types is
-          // global, so subsequent pools share this parser.
-          if (coerceBigint) {
-            pgTypes.setTypeParser(20 /* INT8 / BIGINT */, (val: string) => {
-              if (val === null) return null as unknown as number;
-              const n = Number(val);
-              if (Number.isSafeInteger(n)) return n as unknown as number;
-              return BigInt(val) as unknown as number;
-            });
-          }
-          DatabaseManager._bigintParserMode = coerceBigint;
-        } else if (DatabaseManager._bigintParserMode !== coerceBigint) {
-          // Second pool wants a different mode — pg.types is process-global,
-          // we can't honor it without breaking the first pool. Warn loudly
-          // so the conflict is visible instead of silently misconfiguring.
-          this.logger.warn(
-            { connection: config.name, requested: coerceBigint, active: DatabaseManager._bigintParserMode },
-            'pg BIGINT parser mode mismatch — pg.types.setTypeParser is process-global; first pool wins'
-          );
-        }
+        // A client-local override respects the policy of each pool and
+        // leaves unrelated consumers of node-postgres untouched.
+        const coerceBigint = config.coerceBigint !== false;
 
         const pgPoolConfig = { ...DEFAULT_POOL_CONFIG, ...config.pool } as typeof DEFAULT_POOL_CONFIG & {
           connectionTimeoutMillis?: number;
@@ -1012,13 +1084,6 @@ export class DatabaseManager implements IDatabaseManager {
             pgPoolConfig.connectionTimeoutMillis ?? pgPoolConfig.acquireTimeoutMillis,
           Client: ResilientPgClient,
         });
-
-        if (this.options.defaultSchema) {
-          this.connectionSchemas.set(
-            config.name || DATABASE_DEFAULT_CONNECTION,
-            this.options.defaultSchema
-          );
-        }
 
         // Add comprehensive error handlers with metrics collection
         const connectionName = config.name || DATABASE_DEFAULT_CONNECTION;
@@ -1042,7 +1107,7 @@ export class DatabaseManager implements IDatabaseManager {
           );
 
           const connInfo = this.connections.get(connectionName);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.errorCount++;
             connInfo.poolMetrics.lastError = err;
           }
@@ -1055,10 +1120,14 @@ export class DatabaseManager implements IDatabaseManager {
           });
         });
 
-        pool.on('connect', (_client) => {
+        pool.on('connect', client => {
+          if (coerceBigint) client.setTypeParser(20, (value: string) => {
+            const number = Number(value);
+            return Number.isSafeInteger(number) ? number : BigInt(value);
+          });
           this.logger.debug('PostgreSQL pool client connected');
           const connInfo = this.connections.get(config.name || DATABASE_DEFAULT_CONNECTION);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.totalConnections++;
             connInfo.poolMetrics.idleConnections++;
           }
@@ -1067,7 +1136,7 @@ export class DatabaseManager implements IDatabaseManager {
         pool.on('acquire', (_client) => {
           this.logger.debug('PostgreSQL pool client acquired');
           const connInfo = this.connections.get(config.name || DATABASE_DEFAULT_CONNECTION);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.acquireCount++;
             connInfo.poolMetrics.activeConnections++;
             connInfo.poolMetrics.idleConnections = Math.max(0, connInfo.poolMetrics.idleConnections - 1);
@@ -1078,7 +1147,7 @@ export class DatabaseManager implements IDatabaseManager {
         pool.on('release', (_client) => {
           this.logger.debug('PostgreSQL pool client released');
           const connInfo = this.connections.get(config.name || DATABASE_DEFAULT_CONNECTION);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.releaseCount++;
             connInfo.poolMetrics.activeConnections = Math.max(0, connInfo.poolMetrics.activeConnections - 1);
             connInfo.poolMetrics.idleConnections++;
@@ -1088,7 +1157,7 @@ export class DatabaseManager implements IDatabaseManager {
         pool.on('remove', (_client) => {
           this.logger.debug('PostgreSQL pool client removed');
           const connInfo = this.connections.get(config.name || DATABASE_DEFAULT_CONNECTION);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.totalConnections = Math.max(0, connInfo.poolMetrics.totalConnections - 1);
             connInfo.poolMetrics.idleConnections = Math.max(0, connInfo.poolMetrics.idleConnections - 1);
           }
@@ -1108,11 +1177,7 @@ export class DatabaseManager implements IDatabaseManager {
       case 'mysql': {
         const mysql = await loadMysql();
 
-        // Create a clean config object without ssl=false
-        const mysqlConfig = { ...this.parseConnectionConfig(config) } as Record<string, unknown>;
-        if (mysqlConfig['ssl'] === false) {
-          delete mysqlConfig['ssl'];
-        }
+        const mysqlConfig = this.parseConnectionConfig(config);
 
         // MySQL2 uses different pool parameter names than PostgreSQL.
         // Map PostgreSQL-style pool config to MySQL2 format.
@@ -1127,12 +1192,11 @@ export class DatabaseManager implements IDatabaseManager {
         // backlog produces a clear error instead of an unbounded memory
         // build-up. Callers can override via config.pool.queueLimit.
         const connectionLimit = config.pool?.max || DEFAULT_POOL_CONFIG.max;
-        const userPool = (config.pool ?? {}) as { queueLimit?: number };
         const mysqlPoolConfig = {
           connectionLimit,
           waitForConnections: true,
-          queueLimit: userPool.queueLimit ?? connectionLimit * 10,
-          connectTimeout: DEFAULT_POOL_CONFIG.acquireTimeoutMillis,
+          queueLimit: config.pool?.queueLimit ?? connectionLimit * 10,
+          connectTimeout: config.pool?.acquireTimeoutMillis ?? DEFAULT_POOL_CONFIG.acquireTimeoutMillis,
         };
 
         const pool = mysql.createPool({
@@ -1158,7 +1222,7 @@ export class DatabaseManager implements IDatabaseManager {
 
           // Update pool metrics
           const connInfo = this.connections.get(config.name || DATABASE_DEFAULT_CONNECTION);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.errorCount++;
             connInfo.poolMetrics.lastError = err;
           }
@@ -1175,7 +1239,7 @@ export class DatabaseManager implements IDatabaseManager {
         pool.on('connection', (_connection) => {
           this.logger.debug('MySQL pool connection established');
           const connInfo = this.connections.get(config.name || DATABASE_DEFAULT_CONNECTION);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.totalConnections++;
             connInfo.poolMetrics.idleConnections++;
           }
@@ -1184,7 +1248,7 @@ export class DatabaseManager implements IDatabaseManager {
         pool.on('acquire', (_connection) => {
           this.logger.debug('MySQL pool connection acquired');
           const connInfo = this.connections.get(config.name || DATABASE_DEFAULT_CONNECTION);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.acquireCount++;
             connInfo.poolMetrics.activeConnections++;
             connInfo.poolMetrics.idleConnections = Math.max(0, connInfo.poolMetrics.idleConnections - 1);
@@ -1195,7 +1259,7 @@ export class DatabaseManager implements IDatabaseManager {
         pool.on('release', (_connection) => {
           this.logger.debug('MySQL pool connection released');
           const connInfo = this.connections.get(config.name || DATABASE_DEFAULT_CONNECTION);
-          if (connInfo) {
+          if (connInfo?.pool === pool) {
             connInfo.poolMetrics.releaseCount++;
             connInfo.poolMetrics.activeConnections = Math.max(0, connInfo.poolMetrics.activeConnections - 1);
             connInfo.poolMetrics.idleConnections++;
@@ -1268,13 +1332,16 @@ export class DatabaseManager implements IDatabaseManager {
       throw Errors.badRequest('Database connection configuration is required');
     }
 
+    if (config.dialect === 'mysql' && config.connection != null) {
+      return mysqlConnection(config.connection);
+    }
+
     if (typeof config.connection === 'string') {
       // Parse connection string
       if (config.dialect === 'sqlite') {
         return { database: config.connection };
       }
 
-      // PostgreSQL URLs are passed directly to pg. MySQL uses discrete connection fields.
       const url = new URL(config.connection);
       const sslParam = url.searchParams.get('ssl');
       const result: ParsedConnectionConfig = {
@@ -1337,9 +1404,6 @@ export class DatabaseManager implements IDatabaseManager {
       ssl: connConfig.ssl,
     };
 
-    if (config.dialect === 'mysql') {
-      return { ...base, charset: connConfig.charset, timezone: connConfig.timezone };
-    }
     if (config.dialect === 'postgres') {
       return { ...base, searchPath: connConfig.searchPath };
     }
@@ -1516,7 +1580,9 @@ export class DatabaseManager implements IDatabaseManager {
   }
 
   /**
-   * The same guarantee for a plugin-specific executor.
+   * The same guarantee for a plugin-specific executor. The reference can be
+   * acquired before init. Synchronous additions must be stateless or already
+   * initialized by this connection. For owned hooks use getRepositoryExecutorRef.
    *
    * An executor wraps one Kysely instance, so it has to be rebuilt whenever the
    * instance behind it changes; that is done here rather than by the caller,
@@ -1526,13 +1592,45 @@ export class DatabaseManager implements IDatabaseManager {
     name: string = DATABASE_DEFAULT_CONNECTION,
     plugins: readonly Plugin[] = []
   ): KyseraExecutor<unknown> {
+    return this.liveExecutor(name, () => {
+      const active = this.getConnectionPlugins(name);
+      const local = plugins.filter(plugin => !active.includes(plugin));
+      if (local.some(plugin => plugin.onInit || plugin.onDestroy)) {
+        throw Errors.badRequest('Plugins with lifecycle hooks require await getRepositoryExecutorRef()');
+      }
+      return [...active, ...local];
+    });
+  }
+
+  /** Initialize the decorator chain once per physical pool. Already active
+   * connection plugins must not have their hooks run again per repository. */
+  async getRepositoryExecutorRef(name = DATABASE_DEFAULT_CONNECTION,
+    plugins: readonly Plugin[]): Promise<KyseraExecutor<unknown>> {
+    const info = this.connections.get(name);
+    if (!info || !this.isCurrentConnection(name, info)) throw this.unavailable(name);
+    const executor = await createExecutor(info.instance, plugins);
+    if (!this.isCurrentConnection(name, info)) {
+      await destroyExecutor(executor);
+      throw this.unavailable(name);
+    }
+    (info.features ??= new Set()).add(executor);
+    const groups = this.repositoryPlugins.get(name) ?? new Set<readonly Plugin[]>();
+    groups.add(plugins);
+    this.repositoryPlugins.set(name, groups);
+    return this.liveExecutor(name, () => [...this.getConnectionPlugins(name), ...plugins]);
+  }
+
+  private liveExecutor(name: string, chain: () => readonly Plugin[]): KyseraExecutor<unknown> {
     let builtFrom: Kysely<unknown> | undefined;
+    let builtFor: KyseraExecutor<unknown> | undefined;
     let executor: KyseraExecutor<unknown> | undefined;
 
     return createLiveConnectionRef(() => {
       const instance = this.requireLiveInstance(name);
-      if (builtFrom !== instance || !executor) {
-        executor = createExecutorSync(instance, plugins);
+      const active = this.connections.get(name)?.executor;
+      if (builtFrom !== instance || builtFor !== active || !executor) {
+        executor = createExecutorSync(instance, chain());
+        builtFor = active;
         builtFrom = instance;
       }
       return executor as object;
@@ -1625,13 +1723,46 @@ export class DatabaseManager implements IDatabaseManager {
       throw this.unavailable(name);
     }
 
-    this.logger.info({ connection: name, plugins: plugins.map((p) => p.name) }, 'Setting connection plugins');
+    if (info.changingPlugins) throw Errors.badRequest('A database plugin change is already in progress');
+    info.changingPlugins = true;
+    try {
+      const previous = info.plugins ?? [];
+      const retained = new Set(plugins.filter(plugin => previous.includes(plugin)));
+      // A retained plugin must still satisfy dependencies when Kysera sorts
+      // the graph. Only its lifecycle is already owned by this connection.
+      const lifecycle = (chain: readonly Plugin[]) => chain.map(plugin => {
+        if (!retained.has(plugin)) return plugin;
+        const { name: id, version, priority, dependencies, conflictsWith } = plugin;
+        return { name: id, version, priority, dependencies, conflictsWith };
+      });
+      const candidate = retained.size ? createExecutorSync(info.instance, plugins) : undefined;
+      if (candidate && info.executor && previous.length === plugins.length &&
+          getPlugins(candidate).every((plugin, index) => previous[index] === plugin)) return info.executor;
 
-    const executor = await createExecutor(info.instance, plugins);
-    info.executor = executor;
-    info.plugins = getPlugins(executor);
-
-    return executor;
+      // Keep the old executor serving until every new onInit has succeeded.
+      const added = await createExecutor(info.instance, retained.size ? lifecycle(plugins) : plugins);
+      if (!this.isCurrentConnection(name, info)) {
+        await destroyExecutor(added);
+        throw this.unavailable(name);
+      }
+      const prior = info.executor;
+      const next = candidate ?? added;
+      info.executor = next;
+      info.plugins = getPlugins(next);
+      if (prior && previous.length > retained.size) {
+        const removed = retained.size ? createExecutorSync(info.instance, lifecycle(previous)) : prior;
+        try {
+          await destroyExecutor(removed);
+        } catch (error) {
+          // The new policy is already live. Preserve it and report cleanup
+          // separately rather than inviting a duplicate activation.
+          this.logger.error({ name, error }, 'Failed to retire previous database plugins');
+        }
+      }
+      return next;
+    } finally {
+      info.changingPlugins = false;
+    }
   }
 
   /**
@@ -1677,24 +1808,8 @@ export class DatabaseManager implements IDatabaseManager {
 
     const config = info.config;
 
-    // The entry STAYS in the map, and this is the whole of the fix.
-    //
-    // `close()` means «this name is not wanted any more». `recoverConnection`'s
-    // docblock says so in as many words: an explicitly closed connection is
-    // DELETED from the map rather than marked, so «present and down» already
-    // means «wanted». Reconnect used that for a TEMPORARY teardown — and spent
-    // the name. Afterwards neither the health-check sweep (which visits the
-    // entries it can see) nor `getConnection` could find anything to rebuild,
-    // and every caller got the line the stands showed:
-    //
-    //     Database connection with id default not found
-    //
-    // dev, 2026-09-27 from 03:27Z: payments 1667 lines, quotes 1266,
-    // messaging 465, storage 153, until the apps were restarted. test,
-    // quotes: four reconnect attempts on 2026-09-20 at 12:53Z, then that
-    // line from 17:31Z on 09-20 to 21:49Z on 09-26 — SIX DAYS with no database,
-    // until a deployment restarted the app. Two pg sessions sat in
-    // `pg_stat_activity` with an empty `query` from the first minute.
+    // Keep the name registered throughout a rebuild. Concurrent callers
+    // receive unavailable, and a failed attempt remains eligible for recovery.
     info.connected = false;
     // Nothing may start a second rebuild while this one runs: `getConnection`
     // and the recovery sweep both skip an entry that is `connecting`.
@@ -1709,29 +1824,34 @@ export class DatabaseManager implements IDatabaseManager {
       timestamp: new Date(),
     });
 
-    // Released, not awaited. `closeAll` already records why a teardown cannot be
-    // waited on unconditionally — «a driver that never settles its destroy() — a
-    // pg client stuck mid-query, a socket with no keepalive — otherwise holds the
-    // process open forever … We stop waiting; we do not cancel, because the
-    // driver gives us no way to» — and the driver on this path is the same one.
-    // Awaiting it here is what turned one stuck client into a connection nothing
-    // could rebuild: the `try/catch` around it caught THROWS, and a destroy that
-    // never settles does not throw.
-    //
-    // The stale pool is still being given back, just not on anyone's critical
-    // path, which is what the old comment here actually wanted: «recreating over
-    // a live pool leaked one pool per cycle on a flapping database» is about
-    // failing to destroy at all, not about failing to wait.
+    // Do not wait for a stalled driver. Plugin teardown, however, must
+    // settle before reusing the same policy objects on the replacement.
     void this.disposeReleased(name, info);
+    if (info.pluginsClosed) await info.pluginsClosed.catch(() => undefined);
+    if (this.connections.get(name) !== info) throw this.unavailable(name);
+    await this.createConnectionWithRetry(name, config, info.plugins ?? []);
+  }
 
-    // A rebuild that FAILS needs nothing extra here: `createConnection`'s own
-    // catch puts its entry back with `connecting: false` and `lastError` set, so
-    // the name stays present and stays wanted either way. Measured — a reconnect
-    // onto a config that cannot work leaves the entry there, which is why the old
-    // code lost the name only when the teardown HUNG and this line was never
-    // reached at all. A `connecting = false` here looked prudent and was dead; a
-    // plant proved it, and it is gone.
-    await this.createConnectionWithRetry(name, config);
+  private releaseConnection(info: ConnectionInfo): Promise<void> {
+    // Failed attempts, reconnect and explicit close may all retire the
+    // same handle. Kysely alone owns the native pool.
+    return info.disposal ??= this.releaseResources(info);
+  }
+
+  private async releaseResources(info: ConnectionInfo): Promise<void> {
+    const executors = [...(info.features ?? [])];
+    if (info.executor) executors.push(info.executor);
+    try {
+      if (executors.length) {
+        info.pluginsClosed = Promise.allSettled(executors.map(executor => destroyExecutor(executor))).then(results => {
+          const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+          if (errors.length) throw new AggregateError(errors, 'Database plugin cleanup failed');
+        });
+        await info.pluginsClosed;
+      }
+    } finally {
+      await info.instance?.destroy();
+    }
   }
 
   /**
@@ -1753,10 +1873,7 @@ export class DatabaseManager implements IDatabaseManager {
     }, DISPOSE_WARN_MS);
     timer.unref?.();
     try {
-      if (info.executor && isKyseraExecutor(info.executor)) {
-        await destroyExecutor(info.executor);
-      }
-      await info.instance.destroy();
+      await this.releaseConnection(info);
       this.logger.info({ name, ms: Date.now() - started }, 'Replaced database connection closed');
     } catch (error) {
       this.logger.warn(
@@ -1772,6 +1889,9 @@ export class DatabaseManager implements IDatabaseManager {
    * Close a specific connection
    */
   async close(name: string = DATABASE_DEFAULT_CONNECTION): Promise<void> {
+    this.openings.get(name)?.abort();
+    this.openings.delete(name);
+    this.connectionSchemas.delete(name);
     const info = this.connections.get(name);
     if (!info) {
       return;
@@ -1788,16 +1908,7 @@ export class DatabaseManager implements IDatabaseManager {
     this.logger.info({ name }, 'Closing database connection');
 
     try {
-      // Destroy executor first to call plugin cleanup hooks
-      if (info.executor && isKyseraExecutor(info.executor)) {
-        await destroyExecutor(info.executor);
-      }
-
-      // Kysely owns the pool through its dialect: destroy() ends the
-      // pg/mysql pool and closes the sqlite handle. The manual pool.end()
-      // that used to follow was a DOUBLE close — it rejected on every PG
-      // shutdown, so `connected` never reset and DISCONNECTED never fired.
-      await info.instance.destroy();
+      await this.releaseConnection(info);
 
       this.logger.info({ name }, 'Database connection closed');
     } catch (error) {
@@ -1821,6 +1932,11 @@ export class DatabaseManager implements IDatabaseManager {
   async closeAll(): Promise<void> {
     // Stop proactive health checks first
     this.stopProactiveHealthChecks();
+    this.lifecycle++;
+    this.initPromise = null;
+    for (const opening of this.openings.values()) opening.abort();
+    this.openings.clear();
+    this.connectionSchemas.clear();
 
     // Reopen has to be possible. `init()` is idempotent on `initialized`, and
     // nothing ever cleared the flag, so after closeAll() a manager was
@@ -2237,17 +2353,22 @@ export class DatabaseManager implements IDatabaseManager {
       }
       case 'audit': {
         const { auditPlugin } = await import('@kysera/audit');
-        return auditPlugin(options as Parameters<typeof auditPlugin>[0]);
+        // @Audit and older module configs used table. Kysera accepts auditTable.
+        const { table, auditTable, ...rest } = options ?? {};
+        if (table !== undefined && auditTable !== undefined && table !== auditTable) {
+          throw Errors.badRequest('Conflicting audit table and auditTable options');
+        }
+        const journal = auditTable === undefined ? table : auditTable;
+        if (journal !== undefined && (typeof journal !== 'string' || !journal.trim())) {
+          throw Errors.badRequest('Audit table name must be a non-empty string');
+        }
+        return auditPlugin(journal === undefined ? rest : { ...rest, auditTable: journal });
       }
       case 'rls': {
         // Requires a schema — only reachable via the {plugin: 'rls', options}
         // config form; a bare 'rls' string cannot carry one.
         if (!options || typeof options !== 'object' || !('schema' in options)) {
-          this.logger.warn(
-            { plugin: name },
-            "RLS plugin requires options.schema (use { plugin: 'rls', options: { schema } }); skipping"
-          );
-          return null;
+          throw Errors.badRequest('RLS plugin requires options.schema');
         }
         const { rlsPlugin } = await import('@kysera/rls');
         return rlsPlugin(options as unknown as Parameters<typeof rlsPlugin>[0]);
@@ -2258,21 +2379,8 @@ export class DatabaseManager implements IDatabaseManager {
     }
   }
 
-  /**
-   * Apply global plugins from options.kysera.plugins to all connections.
-   * Called once during init() after all connections are established.
-   */
-  /**
-   * Attach every configured plugin to every live connection.
-   *
-   * `kysera.plugins` and the legacy `plugins.builtIn` are MERGED, not
-   * either/or. They used to be alternatives — the first `if` returned as soon
-   * as `kysera.plugins` was non-empty — which meant that adding one explicit
-   * plugin silently dropped `timestamps`, `softDelete` and `audit`. An option
-   * that turns another option off without saying so is the kind of thing
-   * nobody discovers until rows stop getting a `createdAt`.
-   */
-  private async applyGlobalPlugins(): Promise<void> {
+  /** Legacy built-ins and explicit Kysera plugins are additive. */
+  private async resolveGlobalPlugins(): Promise<Plugin[]> {
     const plugins: Plugin[] = [];
 
     const builtIn = this.options.plugins?.builtIn;
@@ -2302,18 +2410,12 @@ export class DatabaseManager implements IDatabaseManager {
       plugins.push(...(await this.resolvePlugins(pluginSpecs)));
     }
 
-    if (plugins.length === 0) return;
+    return plugins;
+  }
 
-    this.logger.info(
-      { plugins: plugins.map((p) => p.name) },
-      'Applying global Kysera plugins to all connections'
-    );
-
-    for (const [name, info] of this.connections) {
-      if (info.connected) {
-        await this.setConnectionPlugins(name, plugins);
-      }
-    }
+  /** Nexus tracks onDestroy for standalone containers as well as applications. */
+  async onDestroy(): Promise<void> {
+    await this.closeAll();
   }
 
   async onModuleDestroy(): Promise<void> {

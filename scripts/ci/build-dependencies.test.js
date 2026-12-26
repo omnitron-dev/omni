@@ -5,82 +5,85 @@ import path from 'node:path';
 import test from 'node:test';
 import { assertBuildDependencies } from '../../.xec/release-policy.mjs';
 
-async function fixture(t, declared, installed, name = '@xec-sh/core') {
+const version = '0.13.10';
+const app = 'apps/omnitron';
+const scopes = [
+  [app, 'dependencies', { core: '^0.13.10', ssh: '^0.13.10', kit: '^0.13.10', loader: '^0.13.10', ops: '^0.13.10' }],
+  ['.', 'devDependencies', { cli: version, kit: '^0.13.10', ops: version }],
+];
+
+async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'omnitron-build-contract-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({
-    devDependencies: { '@xec-sh/cli': '0.13.4', '@xec-sh/ops': '0.13.4' },
-  }));
-  for (const dependency of ['cli', 'ops']) {
-    const directory = path.join(root, 'node_modules/@xec-sh', dependency);
+  const expected = [];
+  const declare = async (workspace, section, entries) => {
+    const dependencies = Object.fromEntries(Object.entries(entries).map(([pkg, value]) => ['@xec-sh/' + pkg, value]));
+    await fs.writeFile(path.join(root, workspace, 'package.json'), JSON.stringify({ [section]: dependencies }));
+  };
+  const install = async (workspace, pkg, installed, name = '@xec-sh/' + pkg) => {
+    const directory = path.join(root, workspace, 'node_modules/@xec-sh', pkg);
     await fs.mkdir(directory, { recursive: true });
-    await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({
-      name: '@xec-sh/' + dependency, version: '0.13.4', exports: { './package.json': './package.json' },
-    }));
+    // The actual loader does not expose ./package.json through exports.
+    const exports = pkg === 'loader' ? { '.': './index.js' } : { './package.json': './package.json' };
+    await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({ name, version: installed, exports }));
+  };
+  for (const [workspace, section, entries] of scopes) {
+    for (const [pkg, declared] of Object.entries(entries)) {
+      await install(workspace, pkg, version);
+      expected.push({ workspace, name: '@xec-sh/' + pkg, declared, installed: version });
+    }
+    await declare(workspace, section, entries);
   }
-  const app = path.join(root, 'apps/omnitron');
-  const dependency = path.join(app, 'node_modules/@xec-sh/core');
-  await fs.mkdir(dependency, { recursive: true });
-  const ssh = path.join(app, 'node_modules/@xec-sh/ssh');
-  await fs.mkdir(ssh, { recursive: true });
-  await fs.writeFile(path.join(ssh, 'package.json'), JSON.stringify({
-    name: '@xec-sh/ssh', version: '0.13.4', exports: { './package.json': './package.json' },
-  }));
-  await fs.writeFile(path.join(app, 'package.json'), JSON.stringify({
-    dependencies: { '@xec-sh/core': declared, '@xec-sh/ssh': '^0.13.4' },
-  }));
-  await fs.writeFile(path.join(dependency, 'package.json'), JSON.stringify({
-    name, version: installed, exports: { './package.json': './package.json' },
-  }));
-  return root;
+  return { root, expected, declare, install };
 }
 
-test('rejects a declaration that permits the old execution contract even with a newer installed SDK', async t => {
-  const root = await fixture(t, '^0.13.0', '0.13.4');
-  await assert.rejects(assertBuildDependencies(root), /requires @xec-sh\/core \^0\.13\.4.*declared \^0\.13\.0/);
+test('rejects declarations allowing an older contract even when all installed Xec packages are current', async t => {
+  const { root, declare } = await fixture(t);
+  for (const [workspace, section, entries] of scopes) {
+    for (const pkg of Object.keys(entries)) {
+      await declare(workspace, section, { ...entries, [pkg]: '^0.13.9' });
+      await assert.rejects(assertBuildDependencies(root), error =>
+        error.message.includes(workspace + ' requires @xec-sh/' + pkg + ' ^0.13.10') &&
+        error.message.includes('declared ^0.13.9'));
+    }
+    await declare(workspace, section, entries);
+  }
 });
 
-test('rejects stale installed dependencies after changing only the manifest', async t => {
-  const root = await fixture(t, '^0.13.4', '0.13.3');
-  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/core@0\.13\.3/);
+test('rejects stale installations in every runtime and release workspace even after manifest updates', async t => {
+  const { root, install } = await fixture(t);
+  for (const [workspace, , entries] of scopes) {
+    for (const pkg of Object.keys(entries)) {
+      await install(workspace, pkg, '0.13.9');
+      await assert.rejects(assertBuildDependencies(root), error =>
+        error.message.includes(workspace + ' resolves @xec-sh/' + pkg + '@0.13.9'));
+      await install(workspace, pkg, version);
+    }
+  }
 });
 
-test('reports the compatible declared and resolved inputs without creating build state', async t => {
-  const root = await fixture(t, '^0.13.4', '0.13.5');
-  assert.deepEqual(await assertBuildDependencies(root), [{
-    workspace: 'apps/omnitron', name: '@xec-sh/core', declared: '^0.13.4', installed: '0.13.5',
-  }, {
-    workspace: 'apps/omnitron', name: '@xec-sh/ssh', declared: '^0.13.4', installed: '0.13.4',
-  }, { workspace: '.', name: '@xec-sh/cli', declared: '0.13.4', installed: '0.13.4' },
-  { workspace: '.', name: '@xec-sh/ops', declared: '0.13.4', installed: '0.13.4' }]);
+test('reports each declared and resolved input without creating build state', async t => {
+  const { root, expected, install } = await fixture(t);
+  assert.deepEqual(await assertBuildDependencies(root), expected);
+  await install(app, 'core', '0.13.11');
+  expected[0].installed = '0.13.11';
+  assert.deepEqual(await assertBuildDependencies(root), expected);
   assert.deepEqual((await fs.readdir(root)).sort(), ['apps', 'node_modules', 'package.json']);
 });
 
-test('rejects a substituted package and an installed version outside the declaration', async t => {
-  const foreign = await fixture(t, '^0.13.4', '0.13.4', '@foreign/core');
-  await assert.rejects(assertBuildDependencies(foreign), /resolves @xec-sh\/core@0\.13\.4/);
-  const mismatch = await fixture(t, '0.13.4', '0.13.5');
-  await assert.rejects(assertBuildDependencies(mismatch), /declares 0\.13\.4/);
+test('rejects a substituted package and versions outside either the exact pin or the SDK range', async t => {
+  const { root, install } = await fixture(t);
+  await install(app, 'core', version, '@foreign/core');
+  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/core@0\.13\.10/);
+  await install(app, 'core', '0.14.0');
+  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/core@0\.14\.0/);
+  await install(app, 'core', version);
+  await install('.', 'ops', '0.13.11');
+  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/ops@0\.13\.11.*declares 0\.13\.10/);
 });
 
-test('requires a direct declared SSH contract and refuses a stale installed client', async t => {
-  const root = await fixture(t, '^0.13.4', '0.13.4');
-  const manifest = path.join(root, 'apps/omnitron/package.json');
-  await fs.writeFile(manifest, JSON.stringify({ dependencies: { '@xec-sh/core': '^0.13.4' } }));
-  await assert.rejects(assertBuildDependencies(root), /requires @xec-sh\/ssh \^0\.13\.4.*missing/);
-  await fs.writeFile(manifest, JSON.stringify({
-    dependencies: { '@xec-sh/core': '^0.13.4', '@xec-sh/ssh': '^0.13.4' },
-  }));
-  await fs.writeFile(path.join(root, 'apps/omnitron/node_modules/@xec-sh/ssh/package.json'), JSON.stringify({
-    name: '@xec-sh/ssh', version: '0.12.0', exports: { './package.json': './package.json' },
-  }));
-  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/ssh@0\.12\.0/);
-});
-
-test('refuses an older repository CLI even when runtime libraries are current', async t => {
-  const root = await fixture(t, '^0.13.4', '0.13.4');
-  await fs.writeFile(path.join(root, 'node_modules/@xec-sh/cli/package.json'), JSON.stringify({
-    name: '@xec-sh/cli', version: '0.13.3', exports: { './package.json': './package.json' },
-  }));
-  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/cli@0\.13\.3/);
+test('requires a direct SSH declaration even when the package is resolvable', async t => {
+  const { root, declare } = await fixture(t);
+  await declare(app, 'dependencies', { ...scopes[0][2], ssh: undefined });
+  await assert.rejects(assertBuildDependencies(root), /requires @xec-sh\/ssh \^0\.13\.10.*missing/);
 });

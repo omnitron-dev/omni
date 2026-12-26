@@ -1,60 +1,43 @@
-/**
- * `kysera.plugins` and `plugins.builtIn` are merged, not alternatives.
- *
- * `applyGlobalPlugins` used to return as soon as `kysera.plugins` was
- * non-empty, so configuring one explicit plugin silently dropped `timestamps`,
- * `softDelete` and `audit`. An option that turns another option off without
- * saying so is the kind of thing nobody discovers until rows stop getting a
- * `createdAt`.
- *
- * This matters beyond tidiness: the global plugin list is the ONLY delivery
- * path in this package that runs a plugin's async `onInit`, which
- * `@kysera/rls` requires before it will intercept anything. Anything that
- * wants RLS has to go through here — and would have taken timestamps out with
- * it.
- */
-import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { describe, expect, it, vi } from 'vitest';
+import { DatabaseManager } from '../src/database.manager.js';
 
-const source = readFileSync(
-  fileURLToPath(new URL('../src/database.manager.ts', import.meta.url)),
-  'utf8',
-);
+const connection = { dialect: 'sqlite', connection: ':memory:' } as const;
 
-/** Comments stripped: the prose explains the fix in the words being searched. */
-const code = source
-  .replace(/\/\*[\s\S]*?\*\//g, ' ')
-  .replace(/(^|[^:])\/\/[^\n]*/g, (_m, p: string) => p);
-
-describe('applyGlobalPlugins', () => {
-  const body = (() => {
-    const at = code.indexOf('private async applyGlobalPlugins');
-    expect(at, 'applyGlobalPlugins is gone — re-point this test').toBeGreaterThan(0);
-    return code.slice(at, code.indexOf('\n  }', at));
-  })();
-
-  it('reads both sources', () => {
-    expect(body).toContain('this.options.plugins?.builtIn');
-    expect(body).toContain('this.options.kysera?.plugins');
+describe('global connection plugins', () => {
+  it('applies both declarations once to each connection before publication, including recovery', async () => {
+    const onInit = vi.fn(), onDestroy = vi.fn();
+    const db = new DatabaseManager({
+      connection,
+      connections: { replica: connection },
+      healthCheck: false,
+      plugins: { builtIn: { timestamps: true } },
+      kysera: { plugins: ['soft-delete', { name: 'observer', version: '1.0.0', onInit, onDestroy }] },
+    }, createNullLogger());
+    const chains: string[][] = [];
+    db.on('database.connected', event => {
+      chains.push(db.getConnectionPlugins(event.connection).map(plugin => plugin.name).sort());
+    });
+    try {
+      await db.init();
+      const replica = db.getConnectionPlugins('replica');
+      for (const plugin of db.getConnectionPlugins().filter(p => p.name !== 'observer')) {
+        expect(replica).not.toContain(plugin);
+      }
+      await db['reconnect']('default');
+      const expected = ['@kysera/soft-delete', '@kysera/timestamps', 'observer'];
+      expect(chains).toEqual([expected, expected, expected]);
+      expect(onInit).toHaveBeenCalledTimes(3);
+      expect(onDestroy).toHaveBeenCalledOnce();
+    } finally { await db.closeAll(); }
+    expect(onDestroy).toHaveBeenCalledTimes(3);
   });
 
-  it('does not return between them', () => {
-    // The bug was an early `return` after the builtIn branch. Only one return
-    // may remain: the "nothing configured at all" guard.
-    const returns = [...body.matchAll(/\breturn\b/g)];
-    expect(returns.length, 'a second return is how the two became alternatives').toBe(1);
-
-    const guard = body.indexOf('if (plugins.length === 0) return;');
-    expect(guard, 'the only return must be the empty guard').toBeGreaterThan(0);
-  });
-
-  it('applies one merged list', () => {
-    const setAt = body.indexOf('setConnectionPlugins');
-    expect(setAt).toBeGreaterThan(0);
-    // A single application site, fed by the merged array.
-    expect([...body.matchAll(/setConnectionPlugins/g)].length).toBe(1);
-    expect(body).toMatch(/plugins\.push\(\.\.\.legacyPlugins\)/);
-    expect(body).toMatch(/plugins\.push\(\.\.\.\(await this\.resolvePlugins\(pluginSpecs\)\)\)/);
+  it('refuses an explicitly requested RLS plugin without a schema', async () => {
+    const db = new DatabaseManager({ connection, kysera: { plugins: ['rls'] } }, createNullLogger());
+    try {
+      await expect(db.init()).rejects.toThrow(/schema/);
+      expect(db.getConnectionNames()).toEqual([]);
+    } finally { await db.closeAll(); }
   });
 });

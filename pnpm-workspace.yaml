@@ -10,18 +10,19 @@ overrides:
   "minimatch@9": ^11.0.10
   "glob@10": ^14.0.7
   "htmlparser2@10.1.0>domutils": 4.1.1
-  "@kysera/audit": 0.10.2
-  "@kysera/core": 0.10.2
-  "@kysera/dal": 0.10.2
-  "@kysera/dialects": 0.10.2
-  "@kysera/executor": 0.10.2
-  "@kysera/infra": 0.10.2
-  "@kysera/migrations": 0.10.2
-  "@kysera/repository": 0.10.2
-  "@kysera/rls": 0.10.2
-  "@kysera/soft-delete": 0.10.2
-  "@kysera/testing": 0.10.2
-  "@kysera/timestamps": 0.10.2
+  "mysql2@3.27.0>sql-escaper": 1.10.6
+  "@kysera/audit": 0.10.7
+  "@kysera/core": 0.10.7
+  "@kysera/dal": 0.10.7
+  "@kysera/dialects": 0.10.7
+  "@kysera/executor": 0.10.7
+  "@kysera/infra": 0.10.7
+  "@kysera/migrations": 0.10.7
+  "@kysera/repository": 0.10.7
+  "@kysera/rls": 0.10.7
+  "@kysera/soft-delete": 0.10.7
+  "@kysera/testing": 0.10.7
+  "@kysera/timestamps": 0.10.7
   web-worker: 1.5.0
   rollup-plugin-dts: 6.5.1
   "@typescript-eslint/eslint-plugin": 8.72.1
@@ -36,11 +37,11 @@ overrides:
   "@types/react": 19.3.3
   mdast-util-to-markdown@2: 2.2.6
   react-router-dom: 7.18.7
-  "@xec-sh/core": 0.13.4
-  "@xec-sh/kit": 0.13.4
-  "@xec-sh/loader": 0.13.4
-  "@xec-sh/ops": 0.13.4
-  "@xec-sh/ssh": 0.13.4
+  "@xec-sh/core": 0.13.10
+  "@xec-sh/kit": 0.13.10
+  "@xec-sh/loader": 0.13.10
+  "@xec-sh/ops": 0.13.10
+  "@xec-sh/ssh": 0.13.10
 patchedDependencies:
   "@mui/material@9.6.0": patches/mui-material@9.6.0.patch
   "@ts-morph/common@0.29.0": patches/ts-morph-common@0.29.0.patch
@@ -86,9 +87,9 @@ minimumReleaseAgeExclude:
   - "@aws-sdk/signature-v4-multi-region@3.996.50"
   - "@aws-sdk/token-providers@3.1159.0"
   - "@aws-sdk/xml-builder@3.972.42"
-  - "@isaacs/nonrecursive-glob-match@1.0.2 || 1.0.3"
+  - "@isaacs/nonrecursive-glob-match@1.0.2 || 1.0.3 || 1.1.13"
   - msgpackr@2.1.3
-  - path-scurry@3.0.0
+  - path-scurry@3.0.0 || 4.1.6
   - systeminformation@5.33.18
   - react-router@7.18.7
   - "@tiptap/core@3.32.1"
@@ -126,32 +127,30 @@ minimumReleaseAgeExclude:
   - "@tiptap/extension-strike@3.32.1"
   - "@tiptap/extension-text@3.32.1"
   - "@tiptap/extensions@3.32.1"
-  - "@kysera/audit@0.10.2"
-  - "@kysera/core@0.10.2"
-  - "@kysera/dal@0.10.2"
-  - "@kysera/dialects@0.10.2"
-  - "@kysera/executor@0.10.2"
-  - "@kysera/infra@0.10.2"
-  - "@kysera/migrations@0.10.2"
-  - "@kysera/repository@0.10.2"
-  - "@kysera/rls@0.10.2"
-  - "@kysera/soft-delete@0.10.2"
-  - "@kysera/testing@0.10.2"
-  - "@kysera/timestamps@0.10.2"
-  - "@xec-sh/core@0.13.4"
-  - "@xec-sh/kit@0.13.4"
-  - "@xec-sh/loader@0.13.4"
-  - "@xec-sh/ops@0.13.4"
-  - "@xec-sh/ssh@0.13.4"
+  - "@kysera/audit@0.10.7"
+  - "@kysera/core@0.10.7"
+  - "@kysera/dal@0.10.7"
+  - "@kysera/dialects@0.10.7"
+  - "@kysera/executor@0.10.7"
+  - "@kysera/infra@0.10.7"
+  - "@kysera/migrations@0.10.7"
+  - "@kysera/repository@0.10.7"
+  - "@kysera/rls@0.10.7"
+  - "@kysera/soft-delete@0.10.7"
+  - "@kysera/testing@0.10.7"
+  - "@kysera/timestamps@0.10.7"
+  - "@xec-sh/core@0.13.10"
+  - "@xec-sh/kit@0.13.10"
+  - "@xec-sh/loader@0.13.10"
+  - "@xec-sh/ops@0.13.10"
+  - "@xec-sh/ssh@0.13.10"
   # Exact reviewed PDF glyph-validation dependency; no install scripts.
   - fontkit@3.0.0
-  # Verdaccio dates these archives by import. The locked SHA-512 values match
-  # the upstream releases of 2026-11-29 and 2026-12-12. Neither has install scripts.
-  - mysql2@3.25.0
-  - sql-escaper@1.10.5
   # Imported on 2026-12-22. SHA-512 matches the 2026-12-03 release, with no install scripts.
   - domutils@4.1.1
-  - "@xec-sh/cli@0.13.4"
+  - "@xec-sh/cli@0.13.10"
+  - glob@15.0.15
+  - minimatch@11.0.27
 # SQON ships JavaScript and declarations without a Compiler API dependency.
 # Its types compile with our TypeScript 7 build; the tooling alias is API 6.
 peerDependencyRules:

@@ -75,9 +75,9 @@ jobs:
         with:
           node-version: ${{ env.TARGET_NODE }}
           package-manager-cache: false
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install frozen harness and operator dependencies
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ secrets.OMNITRON_REGISTRY_READ_PASSWORD }}
         run: |
           set -euo pipefail
           node .github/registry.js --tree-verifier

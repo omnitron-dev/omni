@@ -77,8 +77,13 @@ for (const width of [1280, 360]) {
           manifest: {
             name: request.name,
             needs: request.needs,
-            dependencies: { '@xec-sh/core': '0.13.2', '@kysera/executor': '0.10.2' },
-            commands: { task: 'node task.js' },
+            version: 1,
+            dependencies: {
+              '@xec-sh/core': '0.13.10', '@kysera/executor': '0.10.7', kysely: '0.29.10', 'better-sqlite3': '13.2.0',
+            },
+            commands: {
+              automation: 'node starter-task.js', data: 'node starter-data.js', pipeline: 'node starter-pipeline.js',
+            },
             stack: null,
             app: null,
           },

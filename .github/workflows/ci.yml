@@ -41,9 +41,9 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the frozen workspace from Verdaccio
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.OMNITRON_REGISTRY_READ_PASSWORD || '' }}
         run: node .github/registry.js
       - name: Verify workspace versions, archive contracts, build and types
         run: pnpm exec xec verify --ci
@@ -252,9 +252,9 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the frozen workspace from Verdaccio
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.OMNITRON_REGISTRY_READ_PASSWORD || '' }}
         run: node .github/registry.js
       # The Console uses Prism's browser packages. The flow tests open an in-memory SQLite ledger.
       - name: Build browser and flow test dependencies
@@ -296,9 +296,9 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the frozen workspace from Verdaccio
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.OMNITRON_REGISTRY_READ_PASSWORD || '' }}
         run: node .github/registry.js
       - run: pnpm build
       # Owns a unique Compose project and tears it down on success or failure.
@@ -308,9 +308,15 @@ jobs:
       - run: pnpm test:ci --only --filter="$SUITE_FILTER" --filter='!@omnitron/console' --log-order=stream --log-prefix=task
         env:
           SUITE_FILTER: ${{ matrix.filter }}
+          OMNITRON_TEST_GATEWAY_LUA: ${{ matrix.suite == 'application' && 'true' || 'false' }}
+          TEST_REQUIRE_DATABASE_DOCKER: 'true'
           OMNITRON_HOME: ${{ runner.temp }}/omnitron-test-home
           OMNITRON_TEST_EVIDENCE_DIR: ${{ runner.temp }}/omnitron-verification
           OMNITRON_TEST_SOURCE_COMMIT: ${{ github.sha }}
+      - name: Require the Linux gateway round trip for this commit
+        if: matrix.suite == 'application'
+        run: |
+          test "$(cat "$RUNNER_TEMP/omnitron-verification/gateway-lua-linux.sha")" = "$GITHUB_SHA"
       - name: Preserve bounded verification receipts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -360,9 +366,9 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the frozen workspace from Verdaccio
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.OMNITRON_REGISTRY_READ_PASSWORD || '' }}
         run: node .github/registry.js
       - name: Lint every workspace
         run: |
@@ -382,9 +388,9 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the frozen workspace from Verdaccio
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.OMNITRON_REGISTRY_READ_PASSWORD || '' }}
         run: node .github/registry.js
       - name: Verify build diagnostics and package consumer checks
         run: node --test scripts/ci/reproducibility.test.mjs scripts/ci/release-packages.test.js scripts/ci/adopt-sdk.test.js
@@ -400,8 +406,6 @@ jobs:
       # Check the exact archives from the two matching builds on this runner.
       # The package consumer and its Node compatibility checks share one installation.
       - name: Verify all archive exports, Lumen Node APIs and browser assets; install the packed CLI
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.OMNITRON_REGISTRY_READ_PASSWORD || '' }}
         run: pnpm exec xec check-packages --qualification "$RUNNER_TEMP/qualified" --install-consumer "$RUNNER_TEMP/omnitron-npm-consumer"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -440,10 +444,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
+      - run: node .github/registry.js --preflight
+      - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the frozen workspace from Verdaccio
         id: scan_dependencies
-        env:
-          OMNITRON_REGISTRY_READ_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.OMNITRON_REGISTRY_READ_PASSWORD || '' }}
         run: node .github/registry.js
       - name: Audit locked dependencies (including build tools and Console)
         run: pnpm exec xec check-audit

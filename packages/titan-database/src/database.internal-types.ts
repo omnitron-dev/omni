@@ -49,6 +49,7 @@ export interface ParsedConnectionConfig {
   searchPath?: string;
 
   // Additional MySQL specific
+  serverPublicKey?: string;
   charset?: string;
   timezone?: string;
 }

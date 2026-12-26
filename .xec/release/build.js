@@ -8,6 +8,7 @@ import * as releaseOps from '@xec-sh/ops/release';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { findPackageJSON } from 'node:module';
 import { devNull } from 'node:os';
+import semver from 'semver';
 import policy from '../release-policy.mjs';
 import { transferEnvironment } from './registry-transfer.js';
 import { saveEvidence } from '../evidence.js';
@@ -25,6 +26,8 @@ const inheritedEnvironment = new Set([
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TMP', 'TEMP', 'COMSPEC',
   'SystemRoot', 'windir', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'PNPM_HOME', 'COREPACK_HOME',
   'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'NPM_CONFIG_CACHE', 'npm_config_cache', 'PNPM_CONFIG_STORE_DIR',
+  'PNPM_CONFIG_NETWORK_CONCURRENCY', 'PNPM_CONFIG_FETCH_RETRIES', 'PNPM_CONFIG_FETCH_RETRY_FACTOR',
+  'PNPM_CONFIG_FETCH_RETRY_MINTIMEOUT', 'PNPM_CONFIG_FETCH_RETRY_MAXTIMEOUT',
   'NPM_CONFIG_USERCONFIG', 'npm_config_userconfig', 'NPM_CONFIG_REGISTRY', 'npm_config_registry',
   'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'CI', 'FORCE_COLOR', 'NO_COLOR', 'TERM',
@@ -289,8 +292,53 @@ async function publicationReceipts(root, prepared, identity) {
   return Object.fromEntries(Object.entries(records).map(([name, record]) => [name, record.sha256]));
 }
 
+// Historical producers declared the build inputs as a literal array. Read
+// only those declarations from the tagged Git object. No imports, evaluation
+// or scripts from the old checkout are allowed to select the publication policy.
+async function recoveryPolicy(root, commit, run) {
+  const blob = file => run(root, 'git', ['--no-replace-objects', 'show', commit + ':' + file]);
+  const file = '.xec/release-policy.mjs';
+  const source = await blob(file);
+  if (source === (await fs.readFile(new URL('../release-policy.mjs', import.meta.url), 'utf8')).trim()) return policy;
+  const { ts } = await import('../../scripts/lib/package-imports.mjs');
+  const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const literal = value => assert.ok(value, 'Expected literal build dependencies in the tagged policy');
+  literal(!tree.parseDiagnostics.length);
+  literal(tree.statements.every(s => ts.isImportDeclaration(s) || ts.isVariableStatement(s) ||
+    ts.isFunctionDeclaration(s) || (ts.isExportAssignment(s) && s.expression.text === 'policy')));
+  const definitions = tree.statements.filter(ts.isVariableStatement)
+    .filter(stmt => stmt.declarationList.flags & ts.NodeFlags.Const)
+    .flatMap(stmt => [...stmt.declarationList.declarations]).filter(decl => decl.name.text === 'policy');
+  literal(definitions.length === 1 && definitions[0].initializer && ts.isObjectLiteralExpression(definitions[0].initializer));
+  const properties = definitions[0].initializer.properties;
+  literal(properties.every(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)));
+  const fields = properties.filter(p => p.name.text === 'buildDependencies');
+  literal(fields.length === 1 && ts.isArrayLiteralExpression(fields[0].initializer));
+  const dependencies = fields[0].initializer.elements.map(entry => {
+    literal(ts.isObjectLiteralExpression(entry));
+    const slot = {};
+    for (const p of entry.properties) {
+      literal(ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) &&
+        ['workspace', 'section', 'name', 'range'].includes(p.name.text) && !Object.hasOwn(slot, p.name.text) &&
+        ts.isStringLiteral(p.initializer));
+      slot[p.name.text] = p.initializer.text;
+    }
+    return slot;
+  });
+  literal(dependencies.length > 0);
+  const manifests = new Map();
+  for (const { workspace, section = 'dependencies', name, range } of dependencies) {
+    literal(policy.buildDependencies.some(d => d.name === name && d.workspace === workspace &&
+      (d.section ?? 'dependencies') === section) && range && semver.validRange(range));
+    if (!manifests.has(workspace)) manifests.set(workspace, JSON.parse(await blob(path.posix.join(workspace, 'package.json'))));
+    const spec = manifests.get(workspace)[section]?.[name];
+    literal(spec && semver.validRange(spec) && semver.subset(spec, range));
+  }
+  return { ...policy, buildDependencies: dependencies };
+}
+
 /** Reobserve accepted npm bytes; runtime transition authority belongs to qualification. */
-export async function verifyPublicationPreparation(root, version, run = releaseCommand) {
+export async function verifyPublicationPreparation(root, version, run = releaseCommand, { githubOnly = false } = {}) {
   const prepared = await releaseOps.loadPreparedRelease(root, version, run);
   const receipt = path.join(preparationBuildDirectory(root, prepared.commit), 'PREPARATION.json');
   // A publishing host receives only the archives and the portable producer
@@ -308,7 +356,8 @@ export async function verifyPublicationPreparation(root, version, run = releaseC
   assert.equal(proof.consumerVerified, true, 'Preparation consumer acceptance is incomplete');
   assert.equal(identity?.schema, 2, 'Accepted producer identity is missing');
   assert.equal(identity.revision, prepared.commit, 'Accepted producer source differs');
-  assert.deepEqual(identity.policy, policy, 'Accepted publication policy differs');
+  const expected = githubOnly === true ? await recoveryPolicy(root, prepared.commit, run) : policy;
+  assert.deepEqual(identity.policy, expected, 'Accepted publication policy differs');
   assert.deepEqual(identity.recipe, recipe, 'Accepted producer recipe differs');
   assert.equal(identity.packageManager, (await json(path.join(root, 'package.json'))).packageManager, 'Accepted package manager differs');
   assert.equal(identity.lockfile, hash(await fs.readFile(path.join(root, 'pnpm-lock.yaml'))), 'Accepted dependency lockfile differs');

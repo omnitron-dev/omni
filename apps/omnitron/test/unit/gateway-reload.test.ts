@@ -96,7 +96,8 @@ async function mounted() {
 }
 
 it('rejects invalid IDs, checksums and all paths except one Lua basename before touching Docker', async () => {
-  for (const name of ['../lua/test.lua', 'lua/dir/test.lua', 'lua/../test.lua', '/lua/test.lua', 'lua/test.sh', 'lua/$(id).lua'])
+  for (const name of ['../lua/test.lua', 'lua/dir/test.lua', 'lua/../test.lua', '/lua/test.lua', 'lua/test.sh', 'lua/$(id).lua',
+    'lua/1rule.lua', 'lua/two-words.lua', 'lua/' + 'x'.repeat(129) + '.lua'])
     await expect(observeGateway(id, name, old)).rejects.toThrow('Invalid gateway');
   await expect(observeGateway(id.slice(1), file, old)).rejects.toThrow('Invalid gateway');
   await expect(observeGateway(id, file, 'X'.repeat(64))).rejects.toThrow('Invalid gateway');

@@ -150,6 +150,29 @@ it.each(['postgresql', 'mysql'] as const)('loads the %s driver and requires a se
   delete env[connectionVariable];
   await expect(execute(process.execPath, ['starter-data.js'], { cwd: review.path, env, timeout: 10_000 }))
     .rejects.toThrow('Set ' + connectionVariable + ' for the selected ' + persistence + ' database');
+  if (persistence === 'mysql') {
+    await execute(process.execPath, ['--input-type=module', '--eval', `
+      import assert from 'node:assert/strict';
+      import { createMySQLPool } from './starter-database.js';
+      // A lazy callback pool parses the real options without opening a socket.
+      const pool = createMySQLPool('mysql://u%40t:p%23@[::1]:14306/db?ssl=true&charset=utf8mb4');
+      try {
+        const config = pool.config.connectionConfig;
+        assert.equal(config.host, '::1');
+        assert.equal(config.port, 14306);
+        assert.equal(config.user, 'u@t');
+        assert.equal(config.password, 'p#');
+        assert.equal(config.ssl.rejectUnauthorized, true);
+        assert.equal(config.ssl.verifyIdentity, true);
+        assert.equal(config.allowPublicKeyRetrieval, false);
+      } finally {
+        await new Promise((resolve, reject) => pool.end(error => error ? reject(error) : resolve()));
+      }
+      for (const option of ['ssl=require', 'ssl=true&ssl=false', 'allowPublicKeyRetrieval=true', 'sslMode=disabled']) {
+        assert.throws(() => createMySQLPool('mysql://db/test?' + option), /Invalid MySQL URL/);
+      }
+    `], { cwd: review.path, env, timeout: 10_000 });
+  }
 });
 
 it.each([

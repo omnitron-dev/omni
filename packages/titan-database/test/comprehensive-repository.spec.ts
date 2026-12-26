@@ -16,6 +16,9 @@ import { isDockerAvailable } from '@omnitron-dev/testing/titan';
 const skipIntegrationTests =
   process.env.SKIP_DOCKER_TESTS === 'true' || process.env.SKIP_DATABASE_TESTS === 'true' || !isDockerAvailable();
 
+if (skipIntegrationTests && process.env['TEST_REQUIRE_DATABASE_DOCKER'] === 'true') {
+  throw new Error('Database integration tests require Docker and cannot be skipped');
+}
 if (skipIntegrationTests) {
   console.log('⏭️ Skipping comprehensive-repository.spec.ts - requires Docker/PostgreSQL');
 }
@@ -803,7 +806,7 @@ class BlogService {
 class TestModule {}
 
 describe('Comprehensive Repository Tests', () => {
-  const describeSqlite = skipIntegrationTests ? describe.skip : describe;
+  const describeSqlite = process.env['SKIP_DATABASE_TESTS'] === 'true' ? describe.skip : describe;
   describeSqlite('SQLite In-Memory Tests', () => {
     let app: Application;
     let testService: DatabaseTestingService;
@@ -1534,7 +1537,7 @@ describe('Comprehensive Repository Tests', () => {
   });
 
   describeDocker('MySQL Tests', () => {
-    let container: DockerContainer;
+    let container: Awaited<ReturnType<typeof DatabaseTestManager.createMySQLContainer>>;
     let app: Application;
     let testService: DatabaseTestingService;
     let userRepo: UserRepository;
@@ -1563,7 +1566,8 @@ describe('Comprehensive Repository Tests', () => {
               connection: {
                 dialect: 'mysql',
                 connection: {
-                  host: 'localhost',
+                  host: container.host,
+                  serverPublicKey: container.serverPublicKey,
                   port,
                   database: 'test_repo',
                   user: 'test',

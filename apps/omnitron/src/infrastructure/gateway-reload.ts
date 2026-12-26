@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { ExecutionEngine } from '@xec-sh/core';
+import { gatewayLuaModule } from './gateway-lua-pair.js';
 
 type Worker = { pid: number; start: string };
 
@@ -207,7 +208,7 @@ class Gateway {
 
 async function withGateway(id: string, file: string, sha256: string, mode: 'observe' | 'reload',
   operation: (gateway: Gateway) => Promise<GatewayWorkers>) {
-  if (!hash(id) || !hash(sha256) || typeof file !== 'string' || !/^lua\/[A-Za-z_][A-Za-z0-9_-]{0,127}\.lua$/.test(file))
+  if (!hash(id) || !hash(sha256) || typeof file !== 'string' || !gatewayLuaModule.test(file))
     throw Error('Invalid gateway ID, Lua path or checksum');
   const active = inFlight.get(id) ?? { readers: 0, writer: false };
   if (active.writer || (mode === 'reload' && active.readers > 0))

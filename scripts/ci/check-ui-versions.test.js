@@ -85,6 +85,9 @@ async function fixture(t) {
 }
 
 test('UI version checks require one explicit mode, without registry or credential options', async () => {
+  const program = new Command();
+  command(program);
+  assert.match(program.commands[0].description(), /Xec and Kysera/);
   for (const flags of [['--offline', '--managed-registry'], ['--registry', 'https://other.invalid/'], ['--offline', 'extra']]) {
     const cli = new Command().exitOverride().configureOutput({ writeOut() {}, writeErr() {} });
     command(cli);
@@ -145,6 +148,64 @@ test('tracks release siblings without reading their unrelated dependencies or pr
   assert.equal(report.rows.find(r => r.name === '@omnitron-dev/example').status, 'current');
   assert(!calls.names.includes('unrelated'));
   assert(!calls.names.includes('@omnitron-dev/local'));
+});
+
+test('inventories direct, optional, peer and aliased Kysera declarations across workspaces exactly once per package', async t => {
+  const { adapter, manifests, graph, save, calls } = await fixture(t);
+  const importer = 'packages/database';
+  const core = '@kysera/core', dal = '@kysera/dal';
+  const ref = '0.10.2(kysely@0.29.8)';
+  manifests[importer] = { name: '@omnitron-dev/database', version: '1.1.0',
+    dependencies: { [core]: '^0.10.2', unrelated: '*' }, optionalDependencies: { [dal]: '^0.10.2' },
+    peerDependencies: { [core]: '^0.10.0' } };
+  graph.importers[importer] = {
+    dependencies: { [core]: edge('^0.10.2', ref) },
+    optionalDependencies: { [dal]: edge('^0.10.2', ref) },
+  };
+  manifests['.'].devDependencies.database = 'npm:@kysera/core@^0.10.2';
+  graph.importers['.'].devDependencies.database = edge('npm:@kysera/core@^0.10.2', core + '@' + ref);
+  for (const name of [core, dal]) {
+    graph.packages[name + '@0.10.2'] = {};
+    graph.snapshots[name + '@' + ref] = {};
+  }
+  await save();
+  const rows = report => report.rows.filter(row => row.name.startsWith('@kysera/'));
+  const local = await checkUiVersions({ offline: true }, adapter);
+  assert.equal(local.complete, true);
+  assert.equal(calls.sessions, 0);
+  assert.deepEqual(rows(local).map(row => row.section).sort(), ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']);
+  assert(rows(local).every(row => row.current === '0.10.2'));
+  const report = await checkUiVersions(online, { ...adapter, request: async (url, options) => {
+    const fallback = await adapter.request(url, options);
+    const name = decodeURIComponent(url.pathname.slice(1));
+    if (name !== core && name !== dal) return fallback;
+    return response(url, JSON.stringify({ name, versions: { '0.10.2': {}, '0.10.4': {}, '0.10.5-rc.1': {} } }));
+  } });
+  assert(rows(report).every(row => row.status === 'new-stable' && row.latestAllowed === '0.10.4'));
+  assert.deepEqual(calls.names.filter(name => name.startsWith('@kysera/')), [core, dal]);
+  assert(!calls.names.includes('unrelated'));
+  delete graph.importers[importer].optionalDependencies[dal];
+  await save();
+  assert.equal((await checkUiVersions({ offline: true }, adapter)).counts['lock-missing'], 1);
+});
+
+test('protected Xec and Kysera names cannot be redirected by either manifest or lockfile aliases', async t => {
+  const { adapter, manifests, graph, save, calls } = await fixture(t);
+  for (const slot of ['@kysera/core', '@xec-sh/cli']) {
+    const declared = manifests['.'].devDependencies;
+    const selected = graph.importers['.'].devDependencies;
+    const foreign = 'npm:@other/substitute@^1.0.0';
+    declared[slot] = foreign;
+    await save();
+    await assert.rejects(checkUiVersions(online, adapter), /Unsupported declaration/);
+    declared[slot] = '^1.0.0';
+    selected[slot] = edge(foreign, '1.0.0');
+    await save();
+    await assert.rejects(checkUiVersions(online, adapter), /Unsupported declaration/);
+    delete declared[slot];
+    delete selected[slot];
+  }
+  assert.equal(calls.sessions, 0);
 });
 
 test('flags exact lock patches and a candidate requiring a different direct peer', async t => {

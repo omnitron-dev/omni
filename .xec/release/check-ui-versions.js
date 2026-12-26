@@ -8,6 +8,7 @@ import { readRegular, sha256 } from './xec-archives.js';
 const yaml = createRequire(new URL('../../apps/omnitron/package.json', import.meta.url))('yaml');
 const platform = path.resolve(import.meta.dirname, '../..');
 const packages = ['lumen', 'lumen-ast', 'lumen-migrate', 'lumen-ui', 'prism'];
+const sdkScopes = ['@xec-sh/', '@kysera/'];
 const sections = ['dependencies', 'devDependencies', 'optionalDependencies'];
 const packageName = /^(?:@[a-z0-9_][a-z0-9._-]*\/)?[a-z0-9_][a-z0-9._-]*$/;
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -35,7 +36,7 @@ function declaration(slot, specifier) {
   const name = alias?.[1] ?? slot;
   const workspace = specifier.startsWith('workspace:');
   const range = alias?.[2] ?? specifier.replace(/^workspace:/, '');
-  if (!packageName.test(name) || (slot.startsWith('@xec-sh/') && name !== slot) ||
+  if (!packageName.test(name) || (sdkScopes.some(scope => slot.startsWith(scope)) && name !== slot) ||
       !range || !semver.validRange(range)) throw Error('Unsupported declaration for ' + slot);
   return { name, range, workspace };
 }
@@ -99,7 +100,7 @@ async function inventory(root, signal) {
     const locked = graph.importers[importer];
     for (const section of [...sections, 'peerDependencies']) {
       for (const [slot, specifier] of Object.entries(manifest[section] ?? {})) {
-        if (!ui && !slot.startsWith('@xec-sh/') && !String(specifier).startsWith('npm:@xec-sh/')) continue;
+        if (!ui && !sdkScopes.some(scope => slot.startsWith(scope) || String(specifier).startsWith('npm:' + scope))) continue;
         const dependency = declaration(slot, specifier);
         // A peer can be supplied by a direct dev dependency or auto-installed by pnpm.
         const edge = section === 'peerDependencies'

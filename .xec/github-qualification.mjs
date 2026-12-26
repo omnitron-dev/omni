@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { verifyReleaseJobs } from '@xec-sh/ops/release';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export function verifyPreparationRequest(request, { commit, version }) {
@@ -23,9 +24,9 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
   async function verifyJobs(record, name, required) {
     if (!Number.isSafeInteger(record.run_attempt) || record.run_attempt < 1)
       throw Error(name + ' has no valid workflow attempt');
-    const jobs = await api('actions/runs/' + record.id + '/attempts/' + record.run_attempt + '/jobs?per_page=100');
-    if (!Array.isArray(required) || required.some(job => !jobs.jobs.some(item => item.name === job && item.conclusion === 'success')))
-      throw Error(name + ' is missing a required successful job: ' + record.html_url);
+    await verifyReleaseJobs(root, {
+      repository: repo, id: record.id, attempt: record.run_attempt, jobs: required
+    }, run);
   }
   async function wait(record, context, workflow, event, jobsRequired) {
     let last;
@@ -58,7 +59,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     const { workflow } = policy.qualification;
     // The latest push run is authoritative; an old green rerun cannot mask a newer failure.
     const reply = await api('actions/workflows/' + encodeURIComponent(workflow) +
-      '/runs?event=push&head_sha=' + context.commit + '&per_page=100');
+      '/runs?event=push&head_sha=' + context.commit + '&branch=' + encodeURIComponent(policy.branch) + '&per_page=100');
     const runs = reply.workflow_runs.filter(item => item.head_sha === context.commit &&
       item.head_branch === policy.branch && item.event === 'push')
       .sort((a, b) => b.id - a.id);
@@ -202,17 +203,31 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     return wait(record, { ...context, name: 'Prepare npm archives', timeoutMs: policy.preparation.recipeTimeoutMs },
       workflow, 'workflow_dispatch', ['prepare']);
   }
-  async function downloadArtifact(context, evidence, directory, name, limit) {
-    const reply = await api('actions/runs/' + evidence.id + '/artifacts?per_page=100');
-    const matches = reply.artifacts.filter(artifact => artifact.name === name);
-    const artifact = matches[0];
-    if (matches.length !== 1 || artifact.expired || !Number.isSafeInteger(artifact.size_in_bytes) ||
-        artifact.size_in_bytes < 1 || artifact.size_in_bytes > limit || artifact.workflow_run?.head_sha !== context.commit ||
-        ((context.receiver || artifact.workflow_run.id !== undefined) && artifact.workflow_run.id !== evidence.id))
-      throw Error('Qualified artifact is missing, expired or ambiguous');
+  async function downloadArtifact(context, evidence, directory, name, limit, preparation = false) {
+    // A workflow can retain many earlier attempts. Filter on the server, then
+    // bind the result to the immutable ID as well as the attempt-specific name.
+    const select = async () => {
+      const route = 'actions/runs/' + evidence.id + '/artifacts?per_page=100';
+      const reply = await api(preparation ? route + '&name=' + encodeURIComponent(name) : route);
+      const matches = reply.artifacts.filter(artifact => artifact.name === name);
+      const artifact = matches[0];
+      if (matches.length !== 1 || artifact.expired || !Number.isSafeInteger(artifact.size_in_bytes) ||
+          artifact.size_in_bytes < 1 || artifact.size_in_bytes > limit || artifact.workflow_run?.head_sha !== context.commit ||
+          ((preparation || context.receiver || artifact.workflow_run.id !== undefined) && artifact.workflow_run.id !== evidence.id) ||
+          (preparation && (artifact.expired !== false || !Number.isSafeInteger(artifact.id) || artifact.id < 1 ||
+            (reply.total_count !== undefined && reply.total_count !== reply.artifacts.length))))
+        throw Error('Qualified artifact is missing, expired or ambiguous');
+      return artifact;
+    };
+    const artifact = await select();
     progress('Receiving ' + name + ' · ' + artifact.size_in_bytes + ' bytes');
     await run(root, 'gh', ['run', 'download', String(evidence.id), '--repo', repo, '--name', name, '--dir', directory],
       { timeoutMs: policy.qualification.timeoutMs, signal: context.signal });
+    if (preparation) {
+      const current = await select();
+      if (current.id !== artifact.id || current.size_in_bytes !== artifact.size_in_bytes || current.digest !== artifact.digest)
+        throw Error('Preparation artifact changed during download');
+    }
   }
   async function downloadNative(context, evidence, directory) {
     const workflowCommit = evidence.workflowCommit ?? context.commit;
@@ -246,7 +261,11 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
       throw Error('The preparation run does not match the saved dispatch request');
     await verifyJobs(record, 'Prepare npm archives', ['prepare']);
     await downloadArtifact(context, record, directory,
-      'npm-' + context.version + '-' + context.commit + '-' + record.run_attempt, 512 * 1024 ** 2);
+      'npm-' + context.version + '-' + context.commit + '-' + record.run_attempt, 512 * 1024 ** 2, true);
+    const after = check(await api('actions/runs/' + runId), context.commit, 'prepare-npm.yml', 'workflow_dispatch');
+    if (after.id !== record.id || after.run_attempt !== record.run_attempt || after.display_title !== record.display_title ||
+        after.status !== 'completed' || after.conclusion !== 'success')
+      throw Error('Preparation attempt changed during download');
   }
   return { ci, native, prepare, downloadNative, downloadPreparation };
 }

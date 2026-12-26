@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Kysely, SqliteDialect, sql } from 'kysely';
 import Database from 'better-sqlite3';
-import { getExecutor, getTransactionContext, runInTransaction } from '../../src/transaction/transaction.context.js';
+import { createExecutorSync } from '@kysera/executor';
+import { TransactionAwareRepository } from '../../src/repository/transaction-aware.repository.js';
+import { getCurrentTransaction, getExecutor, getTransactionContext, runInTransaction } from '../../src/transaction/transaction.context.js';
+
+class Records extends TransactionAwareRepository<unknown, 'records'> {
+  constructor(db: Kysely<unknown>) { super(db, 'records'); }
+  scope() { return { active: this.inTransaction, transaction: this.transaction, executor: this.executor }; }
+}
 
 describe('ambient transaction connection boundaries', () => {
   let first: Kysely<unknown>;
@@ -13,6 +20,48 @@ describe('ambient transaction connection boundaries', () => {
   });
   afterEach(async () => { await first.destroy(); await second.destroy(); });
   const rows = async (db: Kysely<unknown>) => (await sql<{ value: string }>`select value from records`.execute(db)).rows.map(row => row.value);
+
+  it('reports the transaction owned by each repository even under an unrelated nested call', async () => {
+    const a = new Records(first);
+    const b = new Records(second);
+    await runInTransaction(first, async () => {
+      const outer = getCurrentTransaction();
+      expect(a.scope().transaction).toBe(outer);
+      expect(b.scope()).toEqual({ active: false, transaction: undefined, executor: second });
+      await runInTransaction(second, async () => {
+        expect(a.scope().transaction).toBe(outer);
+        expect(b.scope().transaction).toBe(getCurrentTransaction());
+        expect(getCurrentTransaction()).not.toBe(outer);
+      });
+    });
+    expect(a.scope().active).toBe(false);
+  });
+
+  it('retains the schema, native transforms and Kysera interceptors without leaving the transaction', async () => {
+    await sql`attach database ':memory:' as tenant`.execute(first);
+    await sql`create table tenant.records (value text)`.execute(first);
+    const db = first.withTables<{ records: { value: string } }>();
+    let native = 0;
+    let intercepts = 0;
+    const scoped = createExecutorSync(db, [{
+      name: 'counter', version: '1.0.0',
+      interceptQuery(qb) { intercepts++; return qb; },
+    }]).withSchema('tenant').withPlugin({
+      transformQuery({ node }) { native++; return node; },
+      async transformResult({ result }) { return result; },
+    });
+    await expect(runInTransaction(db, async () => {
+      const bound = getExecutor(scoped);
+      expect(bound).toBe(getExecutor(scoped));
+      await bound.insertInto('records').values({ value: 'temporary' }).execute();
+      expect(intercepts).toBe(1);
+      expect(native).toBe(1);
+      expect(await rows(getExecutor(first))).toEqual([]);
+      expect(await bound.selectFrom('records').selectAll().execute()).toEqual([{ value: 'temporary' }]);
+      throw new Error('undo tenant insert');
+    })).rejects.toThrow('undo tenant insert');
+    expect(await scoped.selectFrom('records').selectAll().execute()).toEqual([]);
+  });
 
   it('keeps independent databases separate and restores their enclosing contexts', async () => {
     await expect(runInTransaction(first, async () => {

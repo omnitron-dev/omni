@@ -1,7 +1,7 @@
 import { ApplicationHealthStatus } from 'src/components/stack-health-status';
 import { stackHref } from 'src/routes/workspace';
 import { Can, useAccess } from 'src/auth/access';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link as RouterLink } from 'react-router-dom';
 import Typography from '@mui/material/Typography';
 import Stack from '@mui/material/Stack';
@@ -24,8 +24,9 @@ import { useStackContext } from 'src/hooks/use-stack-context';
 import { useRealtimeStore } from 'src/stores/realtime.store';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { deploymentsIn, isLocal, qualifiedAppHandle } from 'src/utils/app-address';
+import { isRpcTimeout } from 'src/utils/rpc-error';
 
-import type { IProjectAppStatus } from '@omnitron-dev/omnitron/dto/services';
+import { isLostRpcAcknowledgement, type IProjectAppStatus } from '@omnitron-dev/omnitron/dto/services';
 
 // ---------------------------------------------------------------------------
 // Apps List Page
@@ -34,9 +35,10 @@ import type { IProjectAppStatus } from '@omnitron-dev/omnitron/dto/services';
 export default function AppsListPage() {
   const navigate = useNavigate();
   const { can } = useAccess();
-  const [actionError, setError] = useState<string | null>(null);
+  const [errors, setErrors] = useState(new Map<string, string>());
   const [filters, setFilters] = useState<FilterValues>({ search: '', status: '' });
-  const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const inFlight = useRef(new Set<string>());
+  const [pending, setPending] = useState(new Set<string>());
 
   // The route is behind ProjectRoute: there is always a project here.
   const { activeProject, activeStack } = useStackContext();
@@ -77,48 +79,49 @@ export default function AppsListPage() {
     if (lastEvent) fetchApps();
   }, [lastEvent, fetchApps]);
 
-  const handleRestart = async (name: string) => {
-    setActionLoading(name);
-    try {
-      await daemon.restartApp({ name });
-      await fetchApps();
-    } catch (err: any) {
-      setError(`Failed to restart ${name}: ${err?.message ?? 'Unknown error'}`);
-    } finally {
-      setActionLoading(null);
-    }
+  // The public workspace can differ from the runtime namespace in the handle.
+  // Keep failures with their visible deployment, but lock commands by the real handle.
+  const errorKey = (app: IProjectAppStatus) => JSON.stringify([activeProject, app.stack, app.handleKey]);
+  const actionError = (key: string, message?: string) => {
+    setErrors(previous => {
+      const next = new Map(previous);
+      if (message) next.set(key, message);
+      else next.delete(key);
+      return next;
+    });
   };
 
-  const handleStop = async (name: string) => {
-    setActionLoading(name);
+  const handleAction = async (app: IProjectAppStatus, action: 'start' | 'stop' | 'restart') => {
+    const name = app.handleKey;
+    // Guard synchronously as well as disabling the row. Another handle can still proceed.
+    if (!qualifiedAppHandle(name) || inFlight.current.has(name)) return;
+    const key = errorKey(app);
+    inFlight.current.add(name);
+    setPending(new Set(inFlight.current));
+    actionError(key);
     try {
-      // `stopApp` does NOT throw on failure — it answers
-      // `{ success: false, error }` on purpose, so a Netron client can render
-      // the reason. The `catch` below is therefore on the wrong path: it
-      // exists, reads as error handling, and never runs, so a stop that
-      // failed looked exactly like one that worked.
-      const result = await daemon.stopApp({ name });
-      if (!result.success) {
-        setError(`Failed to stop ${name}: ${result.error ?? 'the daemon reported failure'}`);
-        return;
+      if (action === 'stop') {
+        const result = await daemon.stopApp({ name });
+        if (!result.success) {
+          actionError(key, `Failed to stop ${name}: ${result.error ?? 'the daemon reported failure'}`);
+          return;
+        }
+      } else if (action === 'start') {
+        await daemon.startApp({ name });
+      } else {
+        await daemon.restartApp({ name });
       }
       await fetchApps();
-    } catch (err: any) {
-      setError(`Failed to stop ${name}: ${err?.message ?? 'Unknown error'}`);
+    } catch (error) {
+      if (isRpcTimeout(error) || isLostRpcAcknowledgement(error)) {
+        actionError(key, `Could not confirm ${action} for ${name}. Check the process before retrying.`);
+        await fetchApps();
+      } else {
+        actionError(key, `Failed to ${action} ${name}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      }
     } finally {
-      setActionLoading(null);
-    }
-  };
-
-  const handleStart = async (name: string) => {
-    setActionLoading(name);
-    try {
-      await daemon.startApp({ name });
-      await fetchApps();
-    } catch (err: any) {
-      setError(`Failed to start ${name}: ${err?.message ?? 'Unknown error'}`);
-    } finally {
-      setActionLoading(null);
+      inFlight.current.delete(name);
+      setPending(new Set(inFlight.current));
     }
   };
 
@@ -204,8 +207,8 @@ export default function AppsListPage() {
                     size="small"
                     color="success"
                     aria-label={`Start ${app.handleKey}`}
-                    disabled={actionLoading === app.handleKey}
-                    onClick={() => handleStart(app.handleKey)}
+                    disabled={pending.has(app.handleKey)}
+                    onClick={() => void handleAction(app, 'start')}
                   >
                     <PlayIcon sx={{ fontSize: 18 }} />
                   </IconButton>
@@ -219,8 +222,8 @@ export default function AppsListPage() {
                       size="small"
                       color="warning"
                       aria-label={`Restart ${app.handleKey}`}
-                      disabled={actionLoading === app.handleKey}
-                      onClick={() => handleRestart(app.handleKey)}
+                      disabled={pending.has(app.handleKey)}
+                      onClick={() => void handleAction(app, 'restart')}
                     >
                       <RestartIcon sx={{ fontSize: 18 }} />
                     </IconButton>
@@ -232,8 +235,8 @@ export default function AppsListPage() {
                       size="small"
                       color="error"
                       aria-label={`Stop ${app.handleKey}`}
-                      disabled={actionLoading === app.handleKey}
-                      onClick={() => handleStop(app.handleKey)}
+                      disabled={pending.has(app.handleKey)}
+                      onClick={() => void handleAction(app, 'stop')}
                     >
                       <StopIcon sx={{ fontSize: 18 }} />
                     </IconButton>
@@ -258,11 +261,15 @@ export default function AppsListPage() {
         }
       />
       {readError && <Alert severity="error" variant="outlined" sx={{ mb: 2 }}>Application inventory unavailable · {readError}</Alert>}
-      {actionError && (
-        <Alert closable severity="error" variant="outlined" sx={{ mb: 2 }} onClose={() => setError(null)}>
-          {actionError}
-        </Alert>
-      )}
+      {errors.size > 0 && visibleApps.map(app => {
+        const key = errorKey(app);
+        const message = isLocal(app) && errors.get(key);
+        return message ? (
+          <Alert key={key} closable severity="error" variant="outlined" sx={{ mb: 2 }} onClose={() => actionError(key)}>
+            {message}
+          </Alert>
+        ) : null;
+      })}
       {/*
         prism's Table, not a hand-built one: the header, the hover/selected
         row styling, the empty state and the loading placeholders are the

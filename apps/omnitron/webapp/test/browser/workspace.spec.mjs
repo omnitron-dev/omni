@@ -99,6 +99,7 @@ test('a project stack selection filters inventory, follows details and survives 
       { name: 'example', displayName: 'Example', path: '/example', totalStacks: 0, runningStacks: 0 },
     ],
     'OmnitronProject.listStacks': ({ project }) => project === 'sample' ? stacks : [],
+    'OmnitronAudit.available': { available: true },
     'OmnitronAudit.list': [],
     'OmnitronDaemon.list': [],
     'OmnitronMetrics.getSnapshot': { apps: {} },
@@ -367,7 +368,10 @@ for (const direction of ['ltr', 'rtl']) {
       const edge = direction === 'ltr' ? 0 : width;
       await expect.poll(async () => Math.round(side * (start(await menu.boundingBox()) - edge))).toBe(expected);
       expect(Math.round(side * (start(await content.boundingBox()) - edge))).toBe(expected);
-      const last = await page.getByRole('button', { name: 'Sign out' }).boundingBox();
+      const workspaceName = workspace.locator('span').first();
+      await expect(workspaceName).toBeVisible();
+      expect((await workspaceName.boundingBox()).width).toBeGreaterThan(28);
+      const last = await page.getByRole('button', { name: 'Account menu' }).boundingBox();
       expect(Math.round(direction === 'ltr' ? width - last.x - last.width : last.x)).toBe(expected);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
     }
@@ -399,6 +403,15 @@ test('Overview separates observed health from process state and scopes expensive
   await expect(attention).toHaveAttribute('aria-pressed', 'true');
   await attention.click();
   await expect(rows).toHaveCount(4);
+  const filter = page.getByRole('textbox', { name: 'Filter applications' });
+  await filter.fill('PORTAL');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(1)).toContainText('portal');
+  await filter.fill('missing');
+  await expect(page.getByText('No applications match this filter.')).toBeVisible();
+  await filter.press('Escape');
+  await expect(filter).toBeFocused();
+  await expect(rows).toHaveCount(4);
   const disclosure = page.getByRole('button', { name: 'Show resource distribution' });
   const title = page.getByText('Resource distribution', { exact: true });
   const header = page.getByTestId('prism-dashboard-block-header').filter({ has: title });
@@ -410,6 +423,10 @@ test('Overview separates observed health from process state and scopes expensive
     expect(Math.abs(center(text) - center(row))).toBeLessThanOrEqual(1);
     expect(Math.abs(center(icon) - center(row))).toBeLessThanOrEqual(1);
     expect((await disclosure.boundingBox()).height).toBeGreaterThanOrEqual(44);
+    const selected = page.getByRole('combobox', { name: 'Stack filter' });
+    await expect(selected).toHaveText('All stacks');
+    expect(await selected.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await page.screenshot({ path: test.info().outputPath('overview-' + width + '.png') });
     await title.click();
     await expect(page.getByRole('combobox', { name: 'Resource' })).toBeVisible();
     await page.getByRole('button', { name: 'Hide resource distribution' }).locator('svg').click();
@@ -422,6 +439,13 @@ test('Overview separates observed health from process state and scopes expensive
   await expect(disclosure).toBeFocused();
   await expect(table.getByRole('rowheader', { name: /storage/ })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await page.setViewportSize({ width: 320, height: 740 });
+  await filter.fill('dev');
+  await expect(rows).toHaveCount(4);
+  await page.getByRole('button', { name: 'Clear application filter' }).click();
+  await expect(filter).toHaveValue('');
+  await expect(filter).toBeFocused();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
   expect(processLists).toBe(0);
 });
 

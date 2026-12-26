@@ -2,14 +2,42 @@
 
 The management UI for Omnitron. This private workspace application uses React, Vite and Prism, and communicates with Omnitron services through Netron.
 
-## Capabilities
+## Operator map
 
-- Project, stack and application status and lifecycle controls.
-- Logs, metrics, health and pipeline run inspection.
-- Runtime catalogs, reviewed backend rollouts and reconciliation.
-- Shared permission-aware actions and operational receipts.
+Choose **Omnitron** in the header for the controller, or choose a project and optionally a stack. The sidebar and command palette (Ctrl or ⌘ K) use the same destinations.
+
+| Task | Where to start | What to check |
+| --- | --- | --- |
+| Find a running application | **Overview** in either workspace, or **Applications** in a project | Confirm the stack and full process handle. Inspect readiness, logs and metrics. Manage remote applications through their stack. |
+| Change a stack | **Projects** → choose a project → **Stacks** | Inspect prerequisites and the selected release. Review the stop and infrastructure choice before confirmation. |
+| Build and deploy | **Releases** → **Deployments** in the target project | Match the project and SDK commits to the release. Select the stack to inspect progress, recovery and the running revision. |
+| Investigate automation | **Pipelines** → **Runs** | Project history requires `listWorkspace`. Switch to **Omnitron** for global history if authorized. Check the existing run before requesting more work. |
+| Inspect a host | **Omnitron** → **Nodes**, **System**, **Files** or **SSH workspace** | Verify the node ID and the account that owns a transfer or terminal. |
+| Check permissions and changes | **Omnitron** → **Access** or **Audit** | Access shows effective methods. Audit needs both availability and list permissions. |
+
+Viewer, operator and administrator describe the usual progression from observation through application operations to account and host administration. Console uses the signed-in account's allowed methods from `OmnitronAccess.describe`. Netron checks each invocation. A detail link can work without list access. A refresh that cannot verify access withdraws the grants. An operation already submitted may still complete.
+
+### Check backups before maintenance
+
+In the system workspace open **Infrastructure → Backups**. Each tab makes its own read when opened. Use **Refresh** for a new observation. An unavailable reading hides the previous rows.
+
+- **Coverage** shows admission, last pass, next run and database names reported by this host. Retained stacks can appear. A configured name alone cannot establish reachability. An empty or excluded pass gives no evidence of a completed backup. Check skipped stacks and policy exclusions even after a successful pass. The last indexed match can include a legacy archive without recorded ownership.
+- **Archives** filters the host index by project, stack, database, bucket or archive ID. Confirm the origin and date. A database name can occur in several stacks. An index entry alone cannot establish restore readiness.
+- **Operations** lists pending and reviewed backups and restores. Keep the operation ID for reconciliation. A reviewed attempt with an unknown outcome remains unknown.
+
+The three tabs require `OmnitronBackups.getBackupStatus`, `OmnitronBackups.listBackups` and `OmnitronBackups.listOperations` respectively. Only tabs available to the current account appear.
+
+### Where the CLI is required
+
+**Releases** can build with the project's SDK source. A source override needs administrator access and controller support. To switch the SDK installed in a working tree, prepare a recovery snapshot or reconcile an uncertain launch, use [Omnitron SDK commands](../README.md#preparing-rollback-before-a-registry-sdk-update). Keep the previous checkout and receipt. A lost start reply requires inspection before further action.
+
+Console has no dedicated controls for creating or restoring database backups, managing secret values, running discovery scans or administering Kubernetes. Use the corresponding operator tools. Keep controller installation changes and execution owner handoffs in the [reviewed update workflow](../HOST-UPGRADES.md).
 
 ## Workspace selection
+
+Open **Commands** with Ctrl+K or ⌘K. Open the account menu to see your identity and role, choose Light, Dark or Use system theme, view keyboard shortcuts or sign out. The theme choice persists across reloads.
+
+Use the Overview search and issue filter together to narrow a fleet. In a stack, start with Runtime and open the other tabs for details. The selected project and stack stay in the address when clearing log filters. Loading older entries keeps the same time window. Refresh after a change to the log history.
 
 The address identifies the workspace. Open `/` for the controller overview or `/projects/<project>` for a project. Choose a project in the header, then select **All stacks** or a stack. A filtered list has an address such as `/projects/sample/apps?stack=research`. Only an explicit workspace switch uses the last page visited in that workspace. Bookmarks, new tabs, reload, Back and Forward use the address of the selected history entry.
 
@@ -33,7 +61,7 @@ On the local application card, **Overview** separates the process status from re
 
 **Metrics** shows the exact local handle’s aggregate and, with permission, its CPU and memory history. Choose a window and open **Data** to inspect the latest, mean and peak readings without relying on the plot. A dash means no current sample. A measured zero is shown as zero.
 
-**Stacks** and **Applications** belong to projects. **Projects**, **Nodes**, **SSH workspace**, **Files**, **Traces**, **Alerts**, **Access**, **Audit**, **System** and **Settings** belong to the controller. Overview, Agent Studio, Dashboard Builder, Flows, Logs, Metrics, Pipelines, Releases, Deployments, Topology and Containers support both workspaces. The sidebar follows the current workspace and account permissions. Project release catalogs stay available across stack selections. The selected stack narrows deployment observations and the proposed deployment target.
+**Stacks** and **Applications** belong to projects. **Projects**, **Nodes**, **SSH workspace**, **Files**, **Backups**, **Traces**, **Alerts**, **Access**, **Audit**, **System** and **Settings** belong to the controller. Overview, Agent Studio, Dashboard Builder, Flows, Logs, Metrics, Pipelines, Releases, Deployments, Topology and Containers support both workspaces. The sidebar follows the current workspace and account permissions. Project release catalogs stay available across stack selections. The selected stack narrows deployment observations and the proposed deployment target.
 
 **Pipelines** shows automations with a release or deployment step targeting the selected project or stack. A graph with several targets appears in each relevant workspace. **Runs** uses the targets and name saved when each request was prepared, including runs of a definition that has since moved. The **Omnitron** workspace also includes shell-only automations and older runs with no recorded targets. Older receipts with just a project name appear under **All stacks** for that project.
 

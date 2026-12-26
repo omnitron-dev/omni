@@ -1,10 +1,10 @@
 import { workspaceHref } from 'src/routes/workspace';
 import { processWorkspace } from 'src/utils/project-scope';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
-import { Button, Chip, Grid, Stack, Typography, useMediaQuery } from '@omnitron-dev/prism/ui';
+import { Box, Button, Chip, Stack, Typography, useMediaQuery } from '@omnitron-dev/prism/ui';
 import { Alert } from '@omnitron-dev/prism/components/alert';
-import { StatCard, type StatCardProps } from '@omnitron-dev/prism/components/card';
+import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
 import { ApplicationHealthStatus } from 'src/components/stack-health-status';
 import { useAccess } from 'src/auth/access';
@@ -41,27 +41,39 @@ function ApplicationInventory({
   stack: string | null;
 }) {
   const [onlyAttention, setOnlyAttention] = useState(false);
+  const [query, setQuery] = useState('');
+  const search = useRef<HTMLDivElement>(null);
   const { can } = useAccess();
-  const projects = useProjectStore(s => s.projects);
-  const issues = apps.filter(attention);
   const compact = useMediaQuery('(max-width: 699px)');
-  const restarts = (app: ShownApp) => Number.isFinite(app.restarts) && app.restarts >= 0 ? app.restarts : '—';
+  const scope = (app: ShownApp) => project ? app.stack ?? '' : app.workspace
+    ? app.workspace.project + '/' + app.workspace.stack
+    : app.key.split('/').slice(0, -1).join('/');
+  const filter = query.trim().toLowerCase();
+  const matching = filter
+    ? apps.filter(app => app.name.toLowerCase().includes(filter) || scope(app).toLowerCase().includes(filter))
+    : apps;
+  const issues = matching.filter(attention);
+  // A stopped deployment can carry placeholder zeros even when no process exists.
+  const hasProcess = (app: ShownApp) => app.status === 'online' || (app.status === 'degraded' && !!app.instances);
+  const cpu = (app: ShownApp) => formatCpu(hasProcess(app) ? app.cpu : null);
+  const memory = (app: ShownApp) => formatBytes(hasProcess(app) ? app.memory : null);
+  const uptime = (app: ShownApp) => hasProcess(app) ? formatUptime(app.uptime) : '—';
+  const restarts = (app: ShownApp) =>
+    Number.isFinite(app.restarts) && (app.restarts > 0 || (hasProcess(app) && app.restarts === 0)) ? app.restarts : '—';
   const columns: TableColumn<ShownApp>[] = [
     {
       id: 'name',
       label: 'Application',
       rowHeader: true,
       render: (app) => {
-        const owner = project && app.stack ? { project, stack: app.stack }
-          : app.workspace === undefined ? processWorkspace(projects, app.key) : app.workspace;
+        const owner = project && app.stack ? { project, stack: app.stack } : app.workspace;
         const destination = applicationDestination(app.name, app.key, owner, app.remote, can);
-        const scope = project ? app.stack : owner ? owner.project + '/' + owner.stack : app.key.split('/').slice(0, -1).join('/');
         const processes = app.processes?.length
           ? `${app.processes.filter((process) => process.status === 'online').length}/${app.processes.length} processes online`
           : app.instances && app.instances > 1
             ? `${app.instances} instances`
             : '';
-        const detail = [!stack && scope, app.remote && 'Remote', processes].filter(Boolean).join(' · ');
+        const detail = [!stack && scope(app), app.remote && 'Remote', processes].filter(Boolean).join(' · ');
         return (
           <>
             <ApplicationLink name={app.name} destination={destination} />
@@ -70,9 +82,8 @@ function ApplicationInventory({
                 {detail}
               </Typography>
             )}
-            {compact && <Typography component="span" variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-              CPU {formatCpu(app.cpu)} · {formatBytes(app.memory)}<br />
-              Up {formatUptime(app.uptime)} · Restarts {restarts(app)}
+            {compact && (hasProcess(app) || app.restarts > 0) && <Typography component="span" variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+              {hasProcess(app) && <>CPU {cpu(app)} · {memory(app)}<br />Up {uptime(app)} · </>}Restarts {restarts(app)}
             </Typography>}
           </>
         );
@@ -91,9 +102,9 @@ function ApplicationInventory({
   ];
   if (!compact) columns.push(
     { id: 'health', label: 'Health', render: app => <ApplicationHealthStatus status={app.health} /> },
-    { id: 'cpu', label: 'CPU', align: 'right', render: (app) => formatCpu(app.cpu) },
-    { id: 'memory', label: 'Memory', align: 'right', render: (app) => formatBytes(app.memory) },
-    { id: 'uptime', label: 'Uptime', align: 'right', render: (app) => formatUptime(app.uptime) },
+    { id: 'cpu', label: 'CPU', align: 'right', render: cpu },
+    { id: 'memory', label: 'Memory', align: 'right', render: memory },
+    { id: 'uptime', label: 'Uptime', align: 'right', render: uptime },
     {
       id: 'restarts',
       label: 'Restarts',
@@ -102,16 +113,16 @@ function ApplicationInventory({
     },
   );
 
-  const rows = (onlyAttention ? issues : [...apps]).sort(
+  const rows = (onlyAttention ? issues : [...matching]).sort(
     (a, b) => Number(attention(b)) - Number(attention(a)) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
   );
   return (
     <Stack component="section" aria-labelledby="overview-applications" spacing={1}>
-      <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap' }}>
-        <Typography component="h2" variant="h6" id="overview-applications">
+      <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+        <Typography component="h2" variant="h6" id="overview-applications" sx={{ marginInlineEnd: 'auto' }}>
           Applications
         </Typography>
-        {(issues.length > 0 || onlyAttention) && (
+        {(onlyAttention || apps.some(attention)) && (
           <Button
             size="small"
             variant={onlyAttention ? 'contained' : 'outlined'}
@@ -121,7 +132,32 @@ function ApplicationInventory({
             Needs attention ({issues.length})
           </Button>
         )}
+        <Box ref={search} sx={{ minWidth: 0, width: { xs: '100%', sm: 260 } }}>
+          <SearchInput
+            value={query}
+            aria-label="Filter applications"
+            placeholder="Application or stack"
+            clearTooltip="Clear application filter"
+            onChange={value => {
+              setQuery(value);
+              if (!value) search.current?.querySelector('input')?.focus();
+            }}
+            onKeyDown={event => {
+              if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setQuery('');
+              search.current?.querySelector('input')?.focus();
+            }}
+            sx={{ '&.Mui-focused': { outline: '2px solid', outlineColor: 'primary.main' } }}
+          />
+        </Box>
       </Stack>
+      {(filter || onlyAttention) && (
+        <Typography variant="caption" color="text.secondary" role="status">
+          Showing {rows.length} of {apps.length} applications
+        </Typography>
+      )}
       <Table
         aria-label="Applications"
         scrollLabel="Application inventory"
@@ -130,10 +166,10 @@ function ApplicationInventory({
         data={rows}
         dense
         emptyContent={
-          onlyAttention ? 'No applications currently need attention.' : 'No applications in this selection.'
+          matching.length ? 'No matching applications need attention.' : 'No applications match this filter.'
         }
         sx={{ '& td, & th': { whiteSpace: compact ? 'normal' : 'nowrap', fontVariantNumeric: 'tabular-nums' },
-          '& tbody th': { overflowWrap: 'anywhere', minWidth: compact ? 0 : 120 },
+          '& tbody th': { whiteSpace: 'normal', overflowWrap: 'anywhere', minWidth: compact ? 0 : 120 },
           ...(compact && { '& td, & th.MuiTableCell-head:last-child': { width: 128, px: 1 } }),
         }}
       />
@@ -172,11 +208,11 @@ function DashboardReader({
   readProcesses: boolean;
   readMetrics: boolean;
 }) {
-  const { can } = useAccess();
   // The shell owns the project's inventory subscription. All project counts and rows
   // use that same observation, including a failed refresh and the last good result.
   const inventory = useProjectStore((s) => (readStacks && project ? s.stacksByProject[project] : undefined));
   const inventoryError = useProjectStore((s) => (readStacks && project ? s.stackReadErrors[project] : null));
+  const projects = useProjectStore((s) => s.projects);
   const connected = useRealtimeStore((s) => s.connected);
   const lastAppEvent = useRealtimeStore((s) => s.appEvents[0]);
   const intervalMs = connected ? 15_000 : 5_000;
@@ -187,21 +223,24 @@ function DashboardReader({
   }, [readProcesses, lastAppEvent, refreshProcesses]);
 
   const selected = inventory && stacksInScope(inventory, stack);
+  const missingStack = !!stack && selected?.length === 0;
   const apps = project
-    ? selected
+    ? selected && !missingStack
       ? shownApps(project, stack, stackApps(selected), [])
       : null
     : processes.data && shownApps(null, null, null, processes.data);
-  const hasLocalReadings = !!apps?.some((app) => !app.remote && app.status === 'online');
+  const local = apps?.filter(app => !app.remote && app.status === 'online') ?? [];
   const sample = usePolledResource(() => metrics.getSnapshot(), {
     intervalMs,
-    enabled: readMetrics && hasLocalReadings,
+    enabled: readMetrics && local.length > 0,
+    resourceKey: JSON.stringify(local.map(app => [app.key, app.pid])),
   });
   const readings = apps?.map((app) => {
     const value = !app.remote && app.status === 'online' ? sample.data?.apps?.[app.key] : undefined;
-    return value ? { ...app, cpu: value.cpu ?? app.cpu, memory: value.memory ?? app.memory } : app;
+    const row = value ? { ...app, cpu: value.cpu ?? app.cpu, memory: value.memory ?? app.memory } : app;
+    return !project && app.workspace === undefined ? { ...row, workspace: processWorkspace(projects, app.key) } : row;
   });
-  const online = apps?.filter((app) => app.status === 'online').length ?? 0;
+  const online = readings?.filter((app) => app.status === 'online') ?? [];
   const counts = selected && stackCounts(selected);
   const loading = readStacks ? !inventory && !inventoryError : readProcesses && processes.loading;
   const failure = inventoryError || processes.error;
@@ -209,33 +248,26 @@ function DashboardReader({
     if (project && readStacks) void useProjectStore.getState().fetchStacks(project);
     if (readProcesses) void processes.refresh();
   };
-  const summary: Pick<StatCardProps, 'label' | 'value' | 'subtitle'>[] = [
-    { label: 'Applications', value: apps ? `${online}/${apps.length}` : '—', subtitle: 'Online / total' },
-    {
-      label: 'Stacks',
-      value:
-        selected && counts
-          ? `${counts.runningStacks}/${selected.length}`
-          : apps
-            ? new Set(apps.map((app) => app.key.split('/').slice(0, -1).join('/') || 'local')).size
-            : '—',
-      subtitle: project
-        ? counts?.unknownStacks
-          ? `Running / configured · ${counts.unknownStacks} unknown`
-          : 'Running / configured'
-        : 'On this daemon',
-    },
-    {
-      label: 'CPU',
-      value: formatCpu(readings && resourceTotal(readings.map((app) => app.cpu))),
-      subtitle: 'Across selected apps',
-    },
-    {
-      label: 'Memory',
-      value: formatBytes(readings && resourceTotal(readings.map((app) => app.memory))),
-      subtitle: 'Resident memory',
-    },
+  const summary = [
+    { label: 'Apps online', value: readings?.length ? `${online.length}/${readings.length}` : '—' },
+    counts
+      ? {
+          label: 'Stacks running',
+          value: `${counts.runningStacks}/${counts.totalStacks}`,
+          note: counts.unknownStacks ? `${counts.unknownStacks} unknown` : null,
+        }
+      : {
+          label: 'Known stacks',
+          value: new Set(readings?.flatMap(app => app.workspace ? [app.workspace.project + '/' + app.workspace.stack] : [])).size,
+        },
+    { label: 'Online CPU', value: formatCpu(online.length ? resourceTotal(online.map(app => app.cpu)) : null) },
+    { label: 'Online memory', value: formatBytes(online.length ? resourceTotal(online.map(app => app.memory)) : null) },
   ];
+  const viewStacks = readStacks && (
+    <Button size="small" component={RouterLink} to={workspaceHref({ project, stack: null }, '/stacks')}>
+      View all stacks
+    </Button>
+  );
 
   return (
     <Stack spacing={2} sx={{ minWidth: 0 }}>
@@ -243,7 +275,7 @@ function DashboardReader({
         heading="Overview"
         links={[{ name: 'Overview' }]}
         action={
-          project && can('OmnitronMetrics.getSnapshot') ? (
+          readMetrics ? (
             <Button size="small" component={RouterLink} to={workspaceHref({ project, stack }, '/metrics')}>
               Metrics
             </Button>
@@ -259,7 +291,7 @@ function DashboardReader({
       {!readStacks && !readProcesses && (
         <Alert severity="info">Application inventory is unavailable with your current access.</Alert>
       )}
-      {readMetrics && hasLocalReadings && sample.error && (
+      {readMetrics && local.length > 0 && sample.error && (
         <Alert
           severity="warning"
           variant="outlined"
@@ -269,19 +301,41 @@ function DashboardReader({
           {sample.error}
         </Alert>
       )}
-      <Grid container spacing={1} aria-label="Workspace summary">
-        {summary.map((stat) => (
-          <Grid key={stat.label} size={{ xs: 6, sm: 3 }}>
-            <StatCard
-              {...stat}
-              loading={loading}
-              sx={{ height: '100%', '& h4': { fontSize: { xs: 22, sm: 26 }, fontVariantNumeric: 'tabular-nums' } }}
-            />
-          </Grid>
-        ))}
-      </Grid>
-      {readings && <ApplicationInventory apps={readings} stack={stack} project={project} />}
-      {!!readings?.length && <ResourceBreakdown apps={readings} />}
+      {loading && !failure && !readings && <Typography role="status">Loading application inventory…</Typography>}
+      {missingStack && !failure && (
+        <Alert severity="warning" variant="outlined" action={viewStacks}>
+          The selected stack is missing from this project.
+        </Alert>
+      )}
+      {readings && (readings.length > 0 || !!counts?.totalStacks) && (
+        <Box
+          component="section"
+          aria-label="Workspace summary"
+          sx={{
+            display: 'grid',
+            gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(4, minmax(0, 1fr))' },
+            bgcolor: 'divider', border: 1, borderColor: 'divider', borderRadius: 1.5, gap: '1px', overflow: 'hidden',
+          }}
+        >
+          {summary.map((stat, index) => (
+            <Box key={stat.label} sx={{ bgcolor: 'background.paper', px: 1.5, py: 1, overflowWrap: 'anywhere' }}>
+              <Typography variant="caption" color="text.secondary" id={`overview-stat-${index}`}>{stat.label}</Typography>
+              <Typography component="h2" variant="h6" aria-describedby={`overview-stat-${index}`} sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                {stat.value}
+              </Typography>
+              {stat.note && <Typography variant="caption" color="text.secondary">{stat.note}</Typography>}
+            </Box>
+          ))}
+        </Box>
+      )}
+      {readings?.length === 0 && (
+        <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          <Typography role="status">{project ? 'No applications in this selection.' : 'No applications on this daemon.'}</Typography>
+          {viewStacks}
+        </Stack>
+      )}
+      {!!readings?.length && <ApplicationInventory apps={readings} stack={stack} project={project} />}
+      {online.length > 0 && <ResourceBreakdown apps={online} />}
     </Stack>
   );
 }

@@ -1,5 +1,5 @@
 import { OperationStatus } from 'src/components/operation-status';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -134,13 +134,17 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
       if (mounted.current) setDiscovery({ pending: false, error: describeFileError(e) });
     }
   }, []);
-  useEffect(() => {
+  // A hidden panel keeps its work. On actual removal (e.g. revoked access),
+  // close admission synchronously before any pending promise can issue the next request.
+  useLayoutEffect(() => {
     mounted.current = true;
-    void loadHosts();
     return () => {
       mounted.current = false;
       cancelled.current = true;
     };
+  }, []);
+  useEffect(() => {
+    void loadHosts();
   }, [loadHosts]);
   useEffect(() => {
     setRefreshKey((k) => k + 1);
@@ -156,7 +160,7 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
     return () => window.removeEventListener('beforeunload', warn);
   }, [browserTransfer]);
   const act = async (label: string, run: () => Promise<void>) => {
-    if (acting.current) return;
+    if (!mounted.current || acting.current) return;
     acting.current = true;
     setOperation(label);
     setError('');
@@ -246,6 +250,7 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
       return;
     }
     setName(key === 'rename' ? (pane.entries[0]?.name ?? '') : '');
+    setError('');
     setCopyArchive(undefined);
     setCopyReady(true);
     setPending({ action: key, pane, ...(destination ? { destination } : {}) });
@@ -273,8 +278,25 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
           setQueueOpen(true);
           await jobs.refresh();
         } else if (pending.action === 'trash') {
-          for (const entry of pane.entries)
-            await files.trash({ ...pane.location, path: entry.path, version: entry.version });
+          for (const [confirmed, entry] of pane.entries.entries()) {
+            if (!mounted.current) return;
+            const target = { ...pane.location, path: entry.path, version: entry.version };
+            try {
+              await files.trash(target);
+            } catch (reason) {
+              // Each move commits separately. A lost response may also follow a successful move.
+              setPending(null);
+              refresh();
+              const remaining = pane.entries.length - confirmed - 1;
+              setError(
+                `Moved to trash: ${confirmed} of ${pane.entries.length} confirmed. ` +
+                  `Move not confirmed for ${label(target)}. ${describeFileError(reason)} ` +
+                  (remaining ? `${remaining} not attempted. ` : '') +
+                  'Check the folder and trash before selecting files again.'
+              );
+              return;
+            }
+          }
         } else {
           const path = joinPath(pane.location.path, fileName(name));
           if (pending.action === 'mkdir') await files.mkdir({ ...pane.location, path });
@@ -306,7 +328,7 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
     );
   const upload = async (file: File) => {
     const pane = uploadTarget.current;
-    if (!pane || browserTransfer) return;
+    if (!mounted.current || !pane || browserTransfer) return;
     let id: string | undefined,
       committing = false;
     cancelled.current = false;
@@ -324,11 +346,13 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
       for (let offset = 0; offset < file.size;) {
         if (cancelled.current) throw new Error('Upload cancelled');
         const bytes = new Uint8Array(await file.slice(offset, offset + 256 * 1024).arrayBuffer());
+        const chunk = await encodeChunk(bytes);
+        if (cancelled.current) throw new Error('Upload cancelled');
         const ack = await files.uploadChunk({
           nodeId: pane.location.nodeId,
           id,
           offset,
-          ...(await encodeChunk(bytes)),
+          ...chunk,
         });
         offset = ack.offset;
         setBrowserTransfer({ label: `Upload ${file.name}`, bytes: offset, total: file.size, committing: false });
@@ -337,9 +361,12 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
       committing = true;
       setBrowserTransfer({ label: `Publishing ${file.name}`, bytes: file.size, total: file.size, committing: true });
       await files.finishUpload({ nodeId: pane.location.nodeId, id });
+      if (!mounted.current) return;
       await files.acknowledgeUpload({ nodeId: pane.location.nodeId, id }).catch(() => undefined);
       refresh();
     } catch (e) {
+      // Unfinished writes do not expire. Only release this upload's staging
+      // after cancellation, never cancel a publication with an unknown outcome.
       if (id && !committing) {
         try {
           await files.abortUpload({ nodeId: pane.location.nodeId, id });
@@ -357,7 +384,7 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
   };
   const download = async (pane: PaneSelection) => {
     const entry = pane.entries[0];
-    if (!entry || browserTransfer) return;
+    if (!mounted.current || !entry || browserTransfer) return;
     // The portable browser fallback is bounded; server-to-server transfers never buffer the file here.
     if (entry.size > 32 * 1024 * 1024) {
       setError('Browser downloads are limited to 32 MiB. Use server-to-server copy or the CLI for larger files.');
@@ -369,16 +396,21 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
     try {
       const chunks: ArrayBuffer[] = [];
       let offset = 0;
-      while (offset < entry.size) {
+      // The first read verifies the selected version and records the download, even for an empty file.
+      do {
         if (cancelled.current) throw new Error('Download cancelled');
         const frame = await files.readChunk({ ...pane.location, path: entry.path, version: entry.version, offset });
+        if (cancelled.current) throw new Error('Download cancelled');
         const bytes = Uint8Array.from(atob(frame.data), (c) => c.charCodeAt(0));
-        if (!bytes.length || frame.offset !== offset || (await encodeChunk(bytes)).sha256 !== frame.sha256)
+        const end = offset + bytes.length;
+        if (frame.offset !== offset || end > entry.size || (!bytes.length && !frame.eof) ||
+          frame.eof !== (end === entry.size) || (await encodeChunk(bytes)).sha256 !== frame.sha256)
           throw new Error('Download checksum or sequence mismatch');
         chunks.push(bytes.buffer);
-        offset += bytes.length;
+        offset = end;
         setBrowserTransfer({ label: `Download ${entry.name}`, bytes: offset, total: entry.size, committing: false });
-      }
+      } while (offset < entry.size);
+      if (cancelled.current) throw new Error('Download cancelled');
       const url = URL.createObjectURL(new Blob(chunks, { type: 'application/octet-stream' })),
         a = document.createElement('a');
       a.href = url;
@@ -876,6 +908,7 @@ export default function FilesPage({ visible = true }: { visible?: boolean }) {
                 onClick={() =>
                   void act('Restoring file', async () => {
                     await files.restore({ nodeId: trash.pane.location.nodeId, id: item.id });
+                    if (!mounted.current) return;
                     setTrash({ ...trash, items: await files.trashList(trash.pane.location) });
                     refresh();
                   })

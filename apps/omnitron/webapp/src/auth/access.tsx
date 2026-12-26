@@ -3,8 +3,8 @@ import { Alert, Button } from '@mui/material';
 import { LoadingScreen } from '@omnitron-dev/prism/components/loading-screen';
 import { RoleBasedGuard, hasPermission, type AuthState } from '@omnitron-dev/prism/auth';
 import type { ConsoleAccess } from '@omnitron-dev/omnitron/dto/services';
-import { useLocation } from 'react-router-dom';
-import { consoleRoute, type PagePermission } from 'src/routes/navigation';
+import { Link, useLocation } from 'react-router-dom';
+import { consoleRoute, mayOpen, pageRequirements, workspaceLanding, type PagePermission } from 'src/routes/navigation';
 import { access, type OmnitronConsoleSchema } from 'src/netron/client';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { useAuthStore } from './store';
@@ -67,8 +67,10 @@ export function ConsoleAccessProvider({ children }: { children: ReactNode }) {
   }, [projectReader, stackReader, account]);
   useLayoutEffect(() => () => useProjectStore.getState().setInventoryReaders(null, null), []);
   useEffect(() => {
-    if (account) useProjectStore.getState().saveCurrentRoute(pathname + search + hash, account);
-  }, [account, pathname, search, hash]);
+    const route = consoleRoute(pathname, search);
+    if (account && !route.invalid && mayOpen(route.permission, value.can))
+      useProjectStore.getState().saveCurrentRoute(pathname + search + hash, account);
+  }, [account, pathname, search, hash, value.can]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export const useAccess = () => useContext(Context);
@@ -82,6 +84,21 @@ export function Can({ permission, children }: { permission: RpcPermission; child
   return can(permission) ? children : null;
 }
 
+/** A direct link keeps its URL. Let the reader choose a reachable list without replaying the old query. */
+function UnavailablePage({ invalid = false }: { invalid?: boolean }) {
+  const { can } = useAccess();
+  const { pathname, search } = useLocation();
+  const route = consoleRoute(pathname, search);
+  const system = { project: null, stack: null };
+  const destination = (!invalid && workspaceLanding(route, can, route.parent)) || workspaceLanding(system, can);
+  return (
+    <Alert severity={invalid ? 'warning' : 'info'} action={destination &&
+      <Button component={Link} to={destination.path}>Open {destination.title}</Button>}>
+      {invalid ? 'Invalid project or stack address.' : 'Your account does not have access to this area.'}
+    </Alert>
+  );
+}
+
 export function AccessBoundary({ permission, children }: { permission: PagePermission; children: ReactNode }) {
   const { error, refresh } = useAccess();
   if (error)
@@ -93,14 +110,9 @@ export function AccessBoundary({ permission, children }: { permission: PagePermi
   return (
     <RoleBasedGuard
       useAuth={useAuthorization}
-      permissions={Array.isArray(permission) ? permission : [permission]}
-      permissionStrategy="any"
+      {...pageRequirements(permission)}
       loadingComponent={<LoadingScreen />}
-      accessDeniedComponent={
-        <Alert severity="info">
-          Your account does not have access to this area. See Access for your current permissions.
-        </Alert>
-      }
+      accessDeniedComponent={<UnavailablePage />}
     >
       {children}
     </RoleBasedGuard>
@@ -109,6 +121,7 @@ export function AccessBoundary({ permission, children }: { permission: PagePermi
 
 export function PageAccess({ children }: { children: ReactNode }) {
   const { pathname, search } = useLocation();
-  const { permission } = consoleRoute(pathname, search);
+  const { permission, invalid } = consoleRoute(pathname, search);
+  if (invalid) return <UnavailablePage invalid />;
   return permission ? <AccessBoundary permission={permission}>{children}</AccessBoundary> : children;
 }

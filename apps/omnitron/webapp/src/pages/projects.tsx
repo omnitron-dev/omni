@@ -49,7 +49,7 @@ function ProjectCard({
   project: IProjectInfo;
   onEdit: (p: IProjectInfo) => void;
   onRemove: (name: string) => void;
-  href: string;
+  href: string | null;
   onImport: (p: IProjectInfo) => void;
 }) {
   const titleId = useId();
@@ -63,37 +63,43 @@ function ProjectCard({
   const canImport = can('OmnitronProject.importConfiguration');
   const canEdit = can('OmnitronProject.updateProject');
 
+  const details = (
+    <CardContent sx={{ width: '100%', minWidth: 0 }}>
+      <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mb: 1.5 }}>
+        <ProjectIcon sx={{ fontSize: 24, color: hasRunning ? 'primary.main' : 'text.secondary', flexShrink: 0 }} />
+        <Box sx={{ minWidth: 0 }}>
+          <Typography id={titleId} component="h2" variant="subtitle1" title={title} noWrap>{title}</Typography>
+          {showIdentifier && <Typography component="p" variant="caption" color="text.secondary" noWrap title={project.name}>
+            {project.name}
+          </Typography>}
+        </Box>
+      </Stack>
+      <Label color={hasRunning ? 'success' : 'default'}>
+        {project.runningStacks} of {project.totalStacks} registered {project.totalStacks === 1 ? 'stack' : 'stacks'} active
+      </Label>
+      {imported > 0 && imported <= project.totalStacks && (
+        <Typography component="p" variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
+          {project.totalStacks - imported} in primary configuration · {imported} imported
+        </Typography>
+      )}
+      <Divider sx={{ my: 1.5 }} />
+      <Stack spacing={0.5}>
+        <DetailRow label="Path" value={project.path} mono />
+        {project.enabledStacks?.length > 0 && <DetailRow label="Enabled stacks" value={project.enabledStacks.join(', ')} />}
+        {project.registeredAt && <DetailRow label="Registered" value={timeAgo(project.registeredAt)} />}
+      </Stack>
+    </CardContent>
+  );
+
   return (
     <Card component="article" aria-labelledby={titleId} variant="outlined"
       sx={{ display: 'flex', flexDirection: 'column', height: '100%', minWidth: 0 }}>
-      <CardActionArea component={RouterLink} to={href} aria-labelledby={titleId}
-        sx={{ flex: 1, display: 'flex', alignItems: 'flex-start', justifyContent: 'flex-start', textAlign: 'start' }}>
-        <CardContent sx={{ width: '100%', minWidth: 0 }}>
-          <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mb: 1.5 }}>
-            <ProjectIcon sx={{ fontSize: 24, color: hasRunning ? 'primary.main' : 'text.secondary', flexShrink: 0 }} />
-            <Box sx={{ minWidth: 0 }}>
-              <Typography id={titleId} component="h2" variant="subtitle1" title={title} noWrap>{title}</Typography>
-              {showIdentifier && <Typography component="p" variant="caption" color="text.secondary" noWrap title={project.name}>
-                {project.name}
-              </Typography>}
-            </Box>
-          </Stack>
-          <Label color={hasRunning ? 'success' : 'default'}>
-            {project.runningStacks} of {project.totalStacks} registered {project.totalStacks === 1 ? 'stack' : 'stacks'} active
-          </Label>
-          {imported > 0 && imported <= project.totalStacks && (
-            <Typography component="p" variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
-              {project.totalStacks - imported} in primary configuration · {imported} imported
-            </Typography>
-          )}
-          <Divider sx={{ my: 1.5 }} />
-          <Stack spacing={0.5}>
-            <DetailRow label="Path" value={project.path} mono />
-            {project.enabledStacks?.length > 0 && <DetailRow label="Enabled stacks" value={project.enabledStacks.join(', ')} />}
-            {project.registeredAt && <DetailRow label="Registered" value={timeAgo(project.registeredAt)} />}
-          </Stack>
-        </CardContent>
-      </CardActionArea>
+      {href ? (
+        <CardActionArea component={RouterLink} to={href} aria-labelledby={titleId}
+          sx={{ flex: 1, display: 'flex', alignItems: 'flex-start', justifyContent: 'flex-start', textAlign: 'start' }}>
+          {details}
+        </CardActionArea>
+      ) : details}
       {(canRemove || canImport || canEdit) && (
         <CardActions sx={{ px: 2, pb: 1.5, gap: 1, flexWrap: 'wrap' }}>
           {canRemove && <Tooltip title={hasRunning ? 'Stop the running stacks before removing this project' : 'Remove project'}>
@@ -343,6 +349,7 @@ export default function ProjectsPage() {
   const updateProject = useProjectStore((s) => s.updateProject);
   const removeProject = useProjectStore((s) => s.removeProject);
   const routes = useProjectStore((s) => s.workspaceRoutes);
+  const stacks = useProjectStore((s) => s.stacksByProject);
   const snackbar = useSnackbar();
   const { can } = useAccess();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -486,7 +493,8 @@ export default function ProjectsPage() {
         <Grid container spacing={3}>
           {projects.map((p) => (
             <Grid key={p.name} size={{ xs: 12, sm: 6, md: 4 }}>
-              <ProjectCard project={p} onEdit={setEditProject} onRemove={setConfirmRemove} href={workspaceBookmark(routes, p.name)} onImport={setImportProject} />
+              <ProjectCard project={p} onEdit={setEditProject} onRemove={setConfirmRemove}
+                href={workspaceBookmark(routes, p.name, can, stacks?.[p.name])} onImport={setImportProject} />
             </Grid>
           ))}
         </Grid>

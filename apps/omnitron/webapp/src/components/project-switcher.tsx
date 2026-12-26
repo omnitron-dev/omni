@@ -33,9 +33,13 @@ export function ProjectSwitcher() {
   const menuId = useId();
   const { can, snapshot } = useAccess();
   const canList = can('OmnitronProject.listProjects');
+  const canAdd = canList && can('OmnitronProject.addProject');
+  const canCreate = canList && can('OmnitronProject.reviewProjectCreation') && can('OmnitronProject.createProject');
   const { project: activeProject, stack: activeStack } = useWorkspace();
   const inventory = useProjectStore((s) => s.projects);
   const routes = useProjectStore((s) => s.workspaceRoutes);
+  const stacks = useProjectStore((s) => s.stacksByProject);
+  const system = workspaceBookmark(routes, null, can);
   const projects = canList ? inventory : [];
   const fetchProjects = useProjectStore((s) => s.fetchProjects);
 
@@ -46,7 +50,7 @@ export function ProjectSwitcher() {
   const activeInfo = projects.find((p) => p.name === activeProject);
   const isOmnitron = !activeProject;
   const stackReadError = useProjectStore(s => activeProject ? s.stackReadErrors?.[activeProject] : null);
-  const observed = useProjectStore(s => activeProject ? s.stacksByProject?.[activeProject] : undefined);
+  const observed = activeProject ? stacks?.[activeProject] : undefined;
   const activeCounts = observed ? stackCounts(observed) : activeInfo;
   const observedStatus = stackReadError ? ' · stale' : observed?.some(stack => stack.status === 'unknown') ? ' · unknown' : '';
 
@@ -85,7 +89,7 @@ export function ProjectSwitcher() {
         onClick={onOpen}
         sx={{ minWidth: 0, maxWidth: '100%', py: 0.5, gap: { xs: 0.5, sm: 1 }, '&::before': buttonBg }}
       >
-        <Box sx={{ width: 24, height: 24, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <Box sx={{ width: 24, height: 24, flexShrink: 0, display: { xs: isOmnitron ? 'flex' : 'none', sm: 'flex' }, alignItems: 'center', justifyContent: 'center' }}>
           {isOmnitron ? <ChipIcon sx={{ fontSize: 20 }} /> : <FolderIcon sx={{ fontSize: 20 }} />}
         </Box>
 
@@ -93,9 +97,9 @@ export function ProjectSwitcher() {
           component="span"
           sx={{
             typography: 'subtitle2',
-            display: { xs: 'none', sm: 'block' },
+            display: 'block',
             minWidth: 0,
-            maxWidth: { sm: 180, md: 240 },
+            maxWidth: { xs: 'min(32vw, 140px)', sm: 180, md: 240 },
             whiteSpace: 'nowrap',
             overflow: 'hidden',
             textOverflow: 'ellipsis',
@@ -131,7 +135,7 @@ export function ProjectSwitcher() {
         }}
       >
         {/* Omnitron — always first, system-level context */}
-        <MenuItem component={RouterLink} to={workspaceBookmark(routes, null)} selected={isOmnitron} onClick={onClose} sx={{ height: 48, gap: 1.5 }}>
+        {system && <MenuItem component={RouterLink} to={system} selected={isOmnitron} onClick={onClose} sx={{ height: 48, gap: 1.5 }}>
           <ChipIcon sx={isOmnitron ? menuIconActiveSx : menuIconSx} />
 
           <Box sx={{ flexGrow: 1, minWidth: 0 }}>
@@ -142,12 +146,17 @@ export function ProjectSwitcher() {
               System
             </Typography>
           </Box>
-        </MenuItem>
+        </MenuItem>}
 
         {projects.length > 0 && <Divider />}
 
         {/* Registered projects */}
         {projects.map((p) => {
+          const href = workspaceBookmark(routes, p.name, can, stacks?.[p.name]);
+          if (!href) return <MenuItem key={p.name} disabled sx={{ gap: 1 }}>
+            <Typography noWrap variant="body2">{p.displayName}</Typography>
+            <Typography variant="caption">No accessible pages</Typography>
+          </MenuItem>;
           const isActive = p.name === activeProject;
           const counts = isActive && activeCounts ? activeCounts : p;
 
@@ -155,7 +164,7 @@ export function ProjectSwitcher() {
             <MenuItem
               key={p.name}
               selected={isActive}
-              component={RouterLink} to={workspaceBookmark(routes, p.name)} onClick={onClose}
+              component={RouterLink} to={href} onClick={onClose}
               sx={{ height: 48, gap: 1.5 }}
             >
               <FolderIcon sx={isActive ? menuIconActiveSx : menuIconSx} />
@@ -174,11 +183,11 @@ export function ProjectSwitcher() {
             </MenuItem>
           );
         })}
-        {(can('OmnitronProject.addProject') || can('OmnitronProject.reviewProjectCreation') && can('OmnitronProject.createProject')) && <Divider />}
-        {can('OmnitronProject.addProject') && <MenuItem component={RouterLink} to="/projects?add=1" onClick={onClose} sx={{ minHeight: 44, gap: 1.5 }}>
+        {(canAdd || canCreate) && <Divider />}
+        {canAdd && <MenuItem component={RouterLink} to="/projects?add=1" onClick={onClose} sx={{ minHeight: 44, gap: 1.5 }}>
           <PlusIcon sx={{ fontSize: 22 }} /> Add existing project
         </MenuItem>}
-        {can('OmnitronProject.reviewProjectCreation') && can('OmnitronProject.createProject') && (
+        {canCreate && (
           <MenuItem
             component={RouterLink} to="/projects?create=1" onClick={onClose}
             sx={{ minHeight: { xs: 44, sm: 44 }, gap: 1.5, color: 'primary.main' }}

@@ -330,7 +330,8 @@ test('an older controller cannot mix global history into a project', async ({ pa
   await page.addInitScript(() => localStorage.setItem('omnitron_active_project', 'example'));
   await page.route('**/pipelines', async route => route.fulfill({ response: await route.fetch({ url: url + '/workspace.html' }) }));
   await page.goto(url + '/projects/example/pipelines');
-  await expect(page.getByText(/Workspace pipeline history is unavailable/)).toBeVisible();
+  await expect(page.getByText(/Your account does not have access to this area/)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Pipelines', exact: true })).toHaveCount(0);
   expect(globalReads).toBe(0);
 });
 

@@ -1,0 +1,179 @@
+// @vitest-environment happy-dom
+import { type ReactNode } from 'react';
+import { createRoutesFromElements, matchRoutes, MemoryRouter } from 'react-router-dom';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { ThemeProvider, createTheme } from '@mui/material/styles';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { ConsoleAccess } from '@omnitron-dev/omnitron/dto/services';
+import type { LayoutNavData } from '@omnitron-dev/prism/layouts';
+import { useAccess, type RpcPermission } from 'src/auth/access';
+import { useAuthStore } from 'src/auth/store';
+import { Router, protectedRoutes } from './index';
+import { consoleNavigation, consoleRoute } from './navigation';
+import { workspaceLocation } from './workspace';
+
+const system = { project: null, stack: null };
+const project = { project: 'Example', stack: 'East' };
+const links = (nav: LayoutNavData) => nav.flatMap(section => section.items.map(item => item.path));
+
+it('connects every list and overview to its own protected route in each workspace', () => {
+  const routes = createRoutesFromElements(protectedRoutes);
+  const children = routes[0]!.children!;
+  const nested = children.find(route => route.path === 'projects/:project')!;
+  for (const scope of [system, project]) {
+    const pages = (scope.project ? nested.children! : children).filter(route => !route.path?.includes(':'));
+    const matched = links(consoleNavigation(scope, () => true)).map(path => {
+      const current = new URL(path!, 'https://console.invalid');
+      expect(workspaceLocation(current)).toMatchObject(scope);
+      const route = matchRoutes(routes, current)?.at(-1)?.route;
+      expect(route, path).toBeDefined();
+      if (route?.path !== 'settings') expect(consoleRoute(current.pathname).permission, path).toBeDefined();
+      return route?.id;
+    });
+    expect(matched.sort()).toEqual(pages.map(page => page.id).sort());
+  }
+});
+
+it('keeps detail-only grants on the exact resource without exposing its catalogue', () => {
+  const details: [string, RpcPermission][] = [
+    ['/processes/Example%2FEast%2Fapi', 'OmnitronDaemon.getApp'],
+    ['/projects/Example/apps/East/api?tab=logs', 'OmnitronDaemon.getApp'],
+    ['/projects/Example/releases/BuildOne', 'OmnitronRelease.get'],
+    ['/nodes?node=worker', 'OmnitronNodes.getNodeDaemonStatus'],
+    ['/pipelines?view=runs&run=one', 'OmnitronPipelines.getRunStatus'],
+    ['/projects/Example/flows?team=one&proposal=two', 'OmnitronStudio.flowProposal'],
+  ];
+  for (const [path, permission] of details) {
+    const location = new URL(path, 'https://console.invalid');
+    expect(matchRoutes(createRoutesFromElements(protectedRoutes), location), path).not.toBeNull();
+    const scope = workspaceLocation(location);
+    const can = (grant: RpcPermission) => grant === permission;
+    expect(links(consoleNavigation(scope, can, location.pathname, location.search)), path).toContain(path);
+    expect(links(consoleNavigation(scope, can)), path).toEqual(scope.project ? [] : ['/settings']);
+  }
+});
+
+it('does not offer global history as project history or a partially authorized audit trail', () => {
+  const global = (grant: RpcPermission) => grant === 'OmnitronPipelines.listRuns' || grant === 'OmnitronPipelines.listPipelines';
+  expect(links(consoleNavigation(system, global))).toContain('/pipelines');
+  expect(links(consoleNavigation(project, global))).toEqual([]);
+  expect(links(consoleNavigation(project, grant => grant === 'OmnitronPipelines.listWorkspace')))
+    .toEqual(['/projects/Example/pipelines?stack=East']);
+  for (const partial of ['OmnitronAudit.available', 'OmnitronAudit.list']) {
+    expect(links(consoleNavigation(system, grant => grant === partial, '/audit'))).not.toContain('/audit');
+  }
+});
+
+// Keep the router, session guard, role checks, polling and page actions real.
+// Replace the transport and the dashboard chrome, which makes unrelated reads.
+const rpc = vi.hoisted(() => ({
+  access: { describe: vi.fn<() => Promise<ConsoleAccess>>() },
+  project: { getProjectApps: vi.fn() },
+  daemon: { startApp: vi.fn(), getApp: vi.fn() },
+  audit: { available: vi.fn(), list: vi.fn() },
+}));
+vi.mock('src/netron/client', () => rpc);
+vi.mock('src/stores/realtime.store', () => ({
+  useRealtimeStore: (select: (state: object) => unknown) => select({ initialize: subscribe }),
+}));
+function subscribe() { return () => {}; }
+vi.mock('@omnitron-dev/prism/layouts', () => ({
+  DashboardLayout: ({ children }: { children: ReactNode }) => {
+    const { refresh } = useAccess();
+    return <><button onClick={() => void refresh()}>Check access</button>{children}</>;
+  },
+}));
+vi.mock('src/components/console-keyboard', () => ({
+  ConsoleKeyboard: ({ children }: { children: ReactNode }) => children,
+}));
+vi.mock('src/pages/terminal', () => ({ default: () => <span>SSH pane</span> }));
+vi.mock('src/pages/files', () => ({ default: () => <span>Files pane</span> }));
+
+function grants(...allowed: RpcPermission[]): ConsoleAccess {
+  return {
+    userId: 'reader', role: 'admin', roles: [],
+    capabilities: allowed.map(key => {
+      const [service, method] = key.split('.');
+      return { service: service!, method: method!, allowed: true, conditional: false, roles: ['admin'] };
+    }),
+  };
+}
+
+function visit(path: string) {
+  render(<ThemeProvider theme={createTheme()}><MemoryRouter initialEntries={[path]}><Router /></MemoryRouter></ThemeProvider>);
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  useAuthStore.setState({
+    initialized: true, sessionId: 'session',
+    user: { id: 'reader', username: 'reader', displayName: 'Reader', role: 'admin' },
+  });
+});
+afterEach(cleanup);
+
+it('waits for live grants, scopes the read and withdraws the exact handle action on revocation', async () => {
+  let authorize!: (value: ConsoleAccess) => void;
+  rpc.access.describe.mockReturnValueOnce(new Promise(resolve => { authorize = resolve; }));
+  rpc.project.getProjectApps.mockResolvedValue([
+    { name: 'api', stack: 'East', stackType: 'local', status: 'stopped', handleKey: 'Example/East/api' },
+    { name: 'api', stack: 'West', stackType: 'local', status: 'stopped', handleKey: 'Example/West/api' },
+  ]);
+  visit('/PROjects/Ex%61mple/%41pps/?stack=East');
+  expect(rpc.project.getProjectApps).not.toHaveBeenCalled();
+  await act(async () => authorize(grants('OmnitronProject.getProjectApps', 'OmnitronDaemon.startApp')));
+  const start = await screen.findByRole('button', { name: 'Start Example/East/api' }, { timeout: 10_000 });
+  expect(rpc.project.getProjectApps).toHaveBeenCalledWith({ project: 'Example' });
+  expect(screen.queryByRole('button', { name: 'Start Example/West/api' })).toBeNull();
+  fireEvent.click(start);
+  await waitFor(() => expect(rpc.daemon.startApp).toHaveBeenCalledWith({ name: 'Example/East/api' }));
+  rpc.access.describe.mockResolvedValue(grants('OmnitronProject.getProjectApps'));
+  fireEvent.click(screen.getByText('Check access'));
+  await waitFor(() => expect(start.isConnected).toBe(false));
+  expect(screen.getByText('api')).toBeTruthy();
+  expect(rpc.daemon.startApp).toHaveBeenCalledTimes(1);
+});
+
+it('blocks a malformed project rather than reading a global inventory', async () => {
+  rpc.access.describe.mockResolvedValue(grants('OmnitronProject.getProjectApps'));
+  visit('/projects/Example%2FOther/apps');
+  await screen.findByText('Invalid project or stack address.');
+  expect(rpc.project.getProjectApps).not.toHaveBeenCalled();
+});
+
+it('offers a permitted exit from a revoked bookmark without fetching the detail or overwriting the last good URL', async () => {
+  const key = 'omnitron_workspace_routes:reader';
+  const last = { Example: '/projects/Example/apps?stack=West' };
+  localStorage.setItem(key, JSON.stringify(last));
+  rpc.access.describe.mockResolvedValue(grants('OmnitronProject.getProjectApps'));
+  rpc.project.getProjectApps.mockResolvedValue([]);
+  visit('/projects/Example/apps/East/api?tab=logs');
+  const exit = await screen.findByRole('link', { name: 'Open Applications' });
+  expect(exit.getAttribute('href')).toBe('/projects/Example/apps?stack=East');
+  expect(localStorage.getItem(key)).toBe(JSON.stringify(last));
+  expect(rpc.project.getProjectApps).not.toHaveBeenCalled();
+  fireEvent.click(exit);
+  await waitFor(() => expect(rpc.project.getProjectApps).toHaveBeenCalledWith({ project: 'Example' }), { timeout: 10_000 });
+  expect(rpc.daemon.getApp).not.toHaveBeenCalled();
+  expect(localStorage.getItem(key)).toBe(JSON.stringify({ Example: '/projects/Example/apps?stack=East' }));
+});
+
+it('checks both audit capabilities before asking whether the ledger is available', async () => {
+  rpc.access.describe.mockResolvedValue(grants('OmnitronAudit.list'));
+  visit('/%41UDIT/');
+  await screen.findByText(/does not have access/);
+  expect(rpc.audit.available).not.toHaveBeenCalled();
+  rpc.audit.available.mockResolvedValue({ available: true });
+  rpc.audit.list.mockResolvedValue([]);
+  rpc.access.describe.mockResolvedValue(grants('OmnitronAudit.available', 'OmnitronAudit.list'));
+  fireEvent.click(screen.getByText('Check access'));
+  await waitFor(() => expect(rpc.audit.list).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+  expect(rpc.audit.available).toHaveBeenCalledTimes(1);
+});
+
+it.each([['/FILES/', 'Files pane'], ['/term%69nal/', 'SSH pane']])('shows the retained pane at %s', async (path, expected) => {
+  rpc.access.describe.mockResolvedValue(grants('OmnitronFiles.roots', 'OmnitronTerminal.open'));
+  visit(path);
+  await screen.findByText(expected);
+});

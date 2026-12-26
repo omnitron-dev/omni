@@ -9,7 +9,9 @@ import { useShallow } from 'zustand/shallow';
 import { invokeStackLifecycle, project as projectRpc } from '../netron/client';
 import { readStoredJson, removeStored, writeStoredJson } from '../utils/storage';
 import { stacksInScope } from '../utils/stack-inventory';
-import { useWorkspace, workspaceHref, workspaceLocation } from '../routes/workspace';
+import { useWorkspace, workspaceLocation } from '../routes/workspace';
+import { consoleRoute, mayOpen, workspaceLanding } from '../routes/navigation';
+import type { RpcPermission } from '../auth/access';
 import type {
   DeploymentRecoveryInput,
   IProjectInfo,
@@ -75,13 +77,30 @@ function routesForAccount(account: string): Record<string, string> {
   return routes && typeof routes === 'object' && !Array.isArray(routes) ? routes : {};
 }
 
-export function workspaceBookmark(routes: Record<string, string>, project: string | null): string {
+/** Browser storage can outlive a permission, a route or an entire stack. Never probe a saved target. */
+export function workspaceBookmark(
+  routes: Record<string, string>,
+  project: string | null,
+  can: (permission: RpcPermission) => boolean,
+  inventory?: readonly Pick<IStackInfo, 'name'>[],
+): string | null {
   const saved = routes[project ?? '__omnitron__'];
-  if (typeof saved === 'string' && saved.startsWith('/') && !saved.startsWith('//') && !saved.includes('\\')) {
-    const pathname = saved.split(/[?#]/)[0]!;
-    if (workspaceLocation({ pathname }).project === project) return saved;
+  const home = { project, stack: null };
+  if (typeof saved === 'string' && saved.startsWith('/') && !saved.includes('\\') && !/[\r\n\t]/.test(saved)) {
+    const raw = saved.split(/[?#]/)[0]!;
+    // Reject ambiguous paths, including encoded dot segments that a browser would resolve elsewhere.
+    if (!raw.includes('//')) {
+      const { pathname, search } = new URL(saved, 'https://console.invalid');
+      const route = consoleRoute(pathname, search);
+      if (raw === pathname && !route.invalid && route.project === project) {
+        if (route.stack && can('OmnitronProject.listStacks') && inventory && !inventory.some(s => s.name === route.stack))
+          return workspaceLanding(home, can, '/stacks')?.path ?? null;
+        if (mayOpen(route.permission, can)) return saved;
+        return workspaceLanding(route, can, route.parent)?.path ?? null;
+      }
+    }
   }
-  return workspaceHref({ project, stack: null });
+  return workspaceLanding(home, can)?.path ?? null;
 }
 
 // =============================================================================

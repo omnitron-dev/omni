@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { test, expect, stubInventory } from './fixtures.mjs';
 
 const area = id => ({ id, label: id.toUpperCase(), readOnly: true });
@@ -5,7 +6,7 @@ const node = (id, name) => ({ id, name, host: id + '.test', isLocal: false });
 
 const availableNodes = [node('east', 'East region'), node('west', 'West region')];
 
-async function fileInventory(page, { beforeList = () => {}, listNodes = availableNodes } = {}) {
+async function fileInventory(page, { beforeList = () => {}, listNodes = availableNodes, readings = {} } = {}) {
   const roots = { local: [area('home')], east: [area('logs')], west: [area('assets'), area('reports')] };
   const calls = [];
   page.on('request', request => {
@@ -23,6 +24,7 @@ async function fileInventory(page, { beforeList = () => {}, listNodes = availabl
       return { revision: 'fixture', next: null, entries: [{ name, path: name, kind: 'file', size: 23,
         modifiedAt: '2026-01-01T00:00:00Z', mode: 0o444, version: 'fixture-1' }] };
     },
+    ...readings,
   });
   return { calls, roots };
 }
@@ -39,6 +41,81 @@ async function chooseNode(page, panel, name) {
   await add(panel).click();
   await page.getByRole('menuitem', { name: new RegExp(name) }).click();
 }
+
+async function leftAction(page, name) {
+  await pane(page, 'left').getByRole('button', { name: 'left panel actions' }).click();
+  await page.getByRole('menuitem', { name }).click();
+}
+
+const emptyFile = name => ({ name, path: name, kind: 'file', size: 0, mode: 0o600,
+  modifiedAt: '2026-01-01T00:00:00Z', version: 'a'.repeat(64) });
+const chunk = bytes => ({ data: bytes.toString('base64'), offset: 0, eof: true,
+  sha256: createHash('sha256').update(bytes).digest('hex') });
+
+test('a zero-byte download still checks the selected version and requires a verified EOF', async ({ page, url }) => {
+  const file = emptyFile('local-home.txt');
+  const empty = chunk(Buffer.alloc(0));
+  const replies = [new Error('File changed'), { ...empty, eof: false }, empty];
+  const downloads = [];
+  page.on('download', item => downloads.push(item.suggestedFilename()));
+  const { calls } = await fileInventory(page, { readings: {
+    'OmnitronFiles.list': { revision: 'one', next: null, entries: [file] },
+    'OmnitronFiles.readChunk': () => replies.shift(),
+  } });
+  await openFiles(page, url, 1440);
+  for (const message of [/File changed/, /Download checksum or sequence mismatch/]) {
+    await leftAction(page, 'Download to this computer');
+    await expect(page.getByRole('alert').filter({ hasText: message })).toBeVisible();
+  }
+  const download = page.waitForEvent('download');
+  await leftAction(page, 'Download to this computer');
+  expect(await (await download).failure()).toBeNull();
+  expect(downloads).toEqual([file.name]);
+  expect(calls.filter(call => call.method === 'readChunk')).toEqual(Array(3).fill({
+    method: 'readChunk', nodeId: 'local', rootId: 'home', path: file.path, version: file.version, offset: 0,
+  }));
+});
+
+test('cancelling while the final chunk is in flight prevents a browser download', async ({ page, url }) => {
+  const reply = Promise.withResolvers();
+  const downloads = [];
+  page.on('download', item => downloads.push(item.suggestedFilename()));
+  const { calls } = await fileInventory(page, { readings: { 'OmnitronFiles.readChunk': () => reply.promise } });
+  await openFiles(page, url, 1440);
+  try {
+    await leftAction(page, 'Download to this computer');
+    await expect.poll(() => calls.filter(call => call.method === 'readChunk').length).toBe(1);
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  } finally {
+    reply.resolve(chunk(Buffer.alloc(23)));
+  }
+  await expect(page.getByText('Download cancelled')).toBeVisible();
+  expect(downloads).toEqual([]);
+});
+
+test('a partial trash failure refreshes the folder and retires the original confirmation', async ({ page, url }) => {
+  const entries = ['local-home.txt', 'second.txt', 'third.txt'].map(emptyFile);
+  const { calls, roots } = await fileInventory(page, { readings: {
+    'OmnitronFiles.list': () => ({ revision: String(entries.length), next: null, entries }),
+    'OmnitronFiles.trash': ({ path }) => {
+      if (path !== 'local-home.txt') return new Error('Move response lost');
+      entries.shift();
+      return { id: 'first', path, rootId: 'home', removedAt: '2026-01-01T00:00:00Z', restored: false };
+    },
+  } });
+  roots.local[0].readOnly = false;
+  await openFiles(page, url, 1440);
+  const left = pane(page, 'left');
+  await left.getByRole('checkbox', { name: 'Select loaded left entries' }).check();
+  await leftAction(page, /Move to trash/);
+  const dialog = page.getByRole('dialog', { name: 'Move to trash' });
+  await dialog.getByRole('button', { name: 'Move to trash' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('alert').filter({ hasText: /1 of 3 confirmed/ })).toContainText(/second.txt.*1 not attempted/);
+  await expect(left.getByRole('row', { name: 'file third.txt' })).toBeVisible();
+  await expect(row(left, 'local', 'home')).toHaveCount(0);
+  expect(calls.filter(call => call.method === 'trash').map(call => call.path)).toEqual(['local-home.txt', 'second.txt']);
+});
 
 for (const width of [1440, 390]) {
   test('file locations open only after an explicit node choice at ' + width + 'px', async ({ page, url }) => {

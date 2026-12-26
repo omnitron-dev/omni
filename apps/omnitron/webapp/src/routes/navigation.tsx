@@ -7,6 +7,7 @@ import {
   AlertIcon,
   AppsIcon,
   AuditIcon,
+  BackupIcon,
   ContainersIcon,
   DashboardBuilderIcon,
   DashboardIcon,
@@ -26,7 +27,21 @@ import {
   TraceIcon,
 } from 'src/assets/icons';
 
-export type PagePermission = RpcPermission | [RpcPermission, ...RpcPermission[]];
+type Grants = [RpcPermission, ...RpcPermission[]];
+export type PagePermission = RpcPermission | Grants | { all: Grants };
+
+/** Shared by Prism's route guard and the links offered in both navigation surfaces. */
+export function pageRequirements(grant: PagePermission) {
+  if (typeof grant === 'string') return { permissions: [grant], permissionStrategy: 'all' as const };
+  if (Array.isArray(grant)) return { permissions: grant, permissionStrategy: 'any' as const };
+  return { permissions: grant.all, permissionStrategy: 'all' as const };
+}
+
+export function mayOpen(grant: PagePermission | undefined, can: (permission: RpcPermission) => boolean) {
+  if (!grant) return true;
+  const { permissions, permissionStrategy } = pageRequirements(grant);
+  return permissionStrategy === 'all' ? permissions.every(can) : permissions.some(can);
+}
 
 interface Destination {
   path: string;
@@ -84,7 +99,7 @@ const sections: { title: string; items: Destination[] }[] = [
       },
       { path: '/flows', title: 'Flows', icon: <TopologyIcon />, permission: ['OmnitronFlows.list', 'OmnitronFlows.catalog'], stackFilter: true },
       { path: '/pipelines', title: 'Pipelines', icon: <PipelineIcon />, permission: ['OmnitronPipelines.listPipelines', 'OmnitronPipelines.listRuns'],
-        projectPermission: ['OmnitronPipelines.listWorkspace', 'OmnitronPipelines.listPipelines'], stackFilter: true },
+        projectPermission: 'OmnitronPipelines.listWorkspace', stackFilter: true },
     ],
   },
   {
@@ -140,13 +155,18 @@ const sections: { title: string; items: Destination[] }[] = [
       },
       { path: '/terminal', scope: 'system', title: 'SSH workspace', icon: <TerminalIcon />, permission: 'OmnitronTerminal.open' },
       { path: '/files', scope: 'system', title: 'Files', icon: <FolderIcon />, permission: 'OmnitronFiles.roots' },
+      {
+        path: '/backups', scope: 'system', title: 'Backups', icon: <BackupIcon />,
+        permission: ['OmnitronBackups.getBackupStatus', 'OmnitronBackups.listBackups', 'OmnitronBackups.listOperations'],
+      },
     ],
   },
   {
     title: 'Administration',
     items: [
       { path: '/access', scope: 'system', title: 'Access', icon: <AccessIcon />, permission: 'OmnitronAccess.describe' },
-      { path: '/audit', scope: 'system', title: 'Audit', icon: <AuditIcon />, permission: 'OmnitronAudit.list' },
+      { path: '/audit', scope: 'system', title: 'Audit', icon: <AuditIcon />,
+        permission: { all: ['OmnitronAudit.available', 'OmnitronAudit.list'] } },
       { path: '/system', scope: 'system', title: 'System', icon: <SystemInfoIcon />, permission: 'OmnitronSystemInfo.getSnapshot' },
       { path: '/settings', scope: 'system', title: 'Settings', icon: <SettingsIcon /> },
     ],
@@ -155,12 +175,30 @@ const sections: { title: string; items: Destination[] }[] = [
 
 const byPath = new Map(sections.flatMap((section) => section.items.map((item) => [item.path, item] as const)));
 
+function inWorkspace(scope: Destination['scope'], project: string | null) {
+  return !scope || scope === (project ? 'project' : 'system');
+}
+
+/** Prefer the parent list of a denied detail, then the first readable page in this workspace. */
+export function workspaceLanding(workspace: Workspace, can: (permission: RpcPermission) => boolean, parent = '/') {
+  const readable = (item: Destination) => inWorkspace(item.scope, workspace.project) &&
+    mayOpen(workspace.project ? item.projectPermission ?? item.permission : item.permission, can);
+  const preferred = byPath.get(parent);
+  const item = preferred && readable(preferred) ? preferred : [...byPath.values()].find(readable);
+  return item ? { title: item.title, path: workspaceHref(workspace, item.path) } : null;
+}
+
 export function consoleRoute(pathname: string, search = '') {
-  const { pagePath, project, appDetail, stackDetail } = workspaceLocation({ pathname });
-  const [page = '', detail] = pagePath.split('/').filter(Boolean);
-  const process = page === 'processes' && !project && !!detail;
-  const item = byPath.get('/' + page);
-  const release = page === 'releases' && !!detail;
+  const location = workspaceLocation({ pathname, search });
+  const { pagePath, project, appDetail, stackDetail } = location;
+  const parts = pagePath.split('/').filter(Boolean);
+  const [page = ''] = parts;
+  const process = page === 'processes' && !project && parts.length === 2;
+  const parent = process ? '/' : '/' + page;
+  const item = byPath.get(parent);
+  const release = page === 'releases' && parts.length === 2;
+  const invalid = location.invalid || !item || !inWorkspace(item.scope, project) ||
+    (parts.length > 1 && !(process || release || appDetail || stackDetail));
   const params = new URLSearchParams(search);
   const proposal = page === 'flows' && !!params.get('team') && !!params.get('proposal') && !params.has('flow') && !params.has('new');
   let permission = project ? item?.projectPermission ?? item?.permission : item?.permission;
@@ -174,7 +212,7 @@ export function consoleRoute(pathname: string, search = '') {
     permission,
     scope: item?.scope,
     stackFilter: Boolean(project && item?.stackFilter),
-    appDetail, stackDetail,
+    ...location, parent, invalid,
   };
 }
 
@@ -188,12 +226,12 @@ export function consoleNavigation(workspace: Workspace, can: (permission: RpcPer
       subheader: sectionTitle,
       items: items
         .flatMap(({ title, path, icon, scope, permission, projectPermission }) => {
-          if (scope === 'project' && !project || scope === 'system' && project) return [];
+          if (!inWorkspace(scope, project)) return [];
           const grant = project ? projectPermission ?? permission : permission;
-          const mayList = !grant || (Array.isArray(grant) ? grant.some(can) : can(grant));
+          const mayList = mayOpen(grant, can);
           const selected = current.pagePath === path || path !== '/' && current.pagePath.startsWith(path + '/')
             || path === '/' && current.pagePath.startsWith('/processes/');
-          const mayReadDetail = selected && typeof detailGrant === 'string' && can(detailGrant);
+          const mayReadDetail = selected && !current.invalid && typeof detailGrant === 'string' && can(detailGrant);
           if (!mayList && !mayReadDetail) return [];
           return [{ id: path.slice(1) || 'dashboard', title, icon, deepMatch: path !== '/',
             path: mayList ? workspaceHref(workspace, path) : pathname + search,

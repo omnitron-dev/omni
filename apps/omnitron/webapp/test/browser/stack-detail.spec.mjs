@@ -51,11 +51,13 @@ for (const width of [1440, 360]) {
       { name: 'worker', handleKey: 'source/dev/worker', status: 'online', health: 'degraded', pid: 412, uptime: 120_000, instances: 2, restarts: 1 },
       { name: 'portal', handleKey: 'source/dev/portal', status: 'online', health: 'healthy', pid: 423, uptime: 600_000, instances: 1, restarts: 0 },
     ];
-    let historyReads = 0;
+    let historyReads = 0, inspections = 0;
+    const inspection = Promise.withResolvers();
+    await page.clock.install();
     await stubInventory(page, {
       'OmnitronProject.listProjects': [{ name: 'sample', displayName: 'Sample', path: '/example', totalStacks: 1, runningStacks: 1 }],
       'OmnitronProject.listStacks': [{
-        name: 'dev', type: 'local', status: 'running', config: { type: 'local' }, nodes: [], apps, infrastructureMode: 'preserve',
+        name: 'dev', type: 'local', status: 'running', config: { type: 'local' }, nodes: [], apps, startedAt: at, infrastructureMode: 'preserve',
         health: { status: 'degraded', observedAt: at, apps: [
           { name: 'worker', node: 'local', status: 'degraded', checks: [{ name: 'consumer', status: 'warn', message: 'Consumer lag exceeds 30 seconds' }] },
           { name: 'portal', node: 'local', status: 'healthy', checks: [] },
@@ -65,6 +67,7 @@ for (const width of [1440, 360]) {
         stopOperation: { id: 'receipt-dev', phase: 'stopped', nodes: [], startedAt: at, completedAt: at, supersededAt: at, keepInfrastructure: true },
       }],
       'OmnitronDaemon.getApp': {},
+      'OmnitronProject.inspectInstalledArtifacts': () => { inspections++; return inspection.promise; },
       'OmnitronAudit.available': { available: true },
       'OmnitronRelease.deployments': () => {
         historyReads++;
@@ -88,14 +91,24 @@ for (const width of [1440, 360]) {
     await expect(summary.getByText('Not ready')).toBeVisible();
     await expect(summary.getByText('queue · Queue setup failed')).toBeVisible();
     await expect(summary.getByText(/Consumer lag exceeds 30 seconds/)).toBeVisible();
+    await expect(summary.locator('time')).toHaveAttribute('datetime', at);
+    await expect(page.getByRole('region', { name: 'Nodes', exact: true })).toHaveCount(0);
     const appList = page.getByRole('region', { name: 'Applications', exact: true });
     await expect(appList.getByRole('link', { name: 'worker' })).toHaveAttribute('href', '/projects/sample/apps/dev/worker');
     await expect(page.getByRole('region', { name: 'Stack infrastructure' }).getByText('Queue setup failed')).toBeVisible();
+    await expect(appList.getByText('2 instances · 1 restart')).toBeVisible();
+    await expect(appList.getByText(/PID 412/)).toHaveCount(0);
     expect(historyReads).toBe(0);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow).toBeLessThanOrEqual(1);
     await page.screenshot({ path: testInfo.outputPath('stack-runtime.png') });
 
+    const details = appList.getByRole('button', { name: 'Process details' });
+    await details.focus();
+    await details.press('Space');
+    await expect(details).toHaveAttribute('aria-pressed', 'true');
+    await expect(details).toBeFocused();
+    await expect(appList.getByText(/PID 412/)).toBeVisible();
     await tabs.getByRole('tab', { name: 'Runtime', exact: true }).focus();
     await page.keyboard.press('ArrowRight');
     await page.keyboard.press('Enter');
@@ -108,8 +121,61 @@ for (const width of [1440, 360]) {
     await disclosure.press('Enter');
     await expect(history.getByText('Operation receipt-dev')).toBeVisible();
     await expect(summary.getByText(/Consumer lag exceeds 30 seconds/)).toBeVisible();
-    await tabs.getByRole('tab', { name: 'Configuration', exact: true }).click();
+    await history.getByRole('button', { name: 'Inspect installed files' }).click();
+    await expect.poll(() => inspections).toBe(1);
+    const configuration = tabs.getByRole('tab', { name: 'Configuration', exact: true });
+    await configuration.focus();
+    await configuration.press('Enter');
     await expect(page.getByText('Preserve existing infrastructure')).toBeVisible();
     await expect(page.getByRole('button', { name: /Review stop|Deploy release|Delete stack/ })).toHaveCount(0);
+    const hiddenAt = historyReads;
+    inspection.resolve({ observedAt: at, apps: [], nodes: [], catalogComplete: true, limitations: [] });
+    await page.clock.fastForward(21_000);
+    await expect(configuration).toBeFocused();
+    expect(historyReads).toBe(hiddenAt);
+    await tabs.getByRole('tab', { name: 'Releases & history' }).click();
+    await expect(history.getByText('Operation receipt-dev')).toBeVisible();
+    await expect(history.getByText('No application installation handles were reported.')).toBeVisible();
+    await expect.poll(() => historyReads).toBeGreaterThan(hiddenAt);
+    expect(inspections).toBe(1);
+    await tabs.getByRole('tab', { name: 'Runtime', exact: true }).click();
+    await expect(appList.getByText(/PID 412/)).toBeVisible();
+    await details.click();
+    await expect(appList.getByText(/PID 412/)).toHaveCount(0);
+    await expect(appList.getByText('2 instances · 1 restart')).toBeVisible();
   });
 }
+
+test('a partial remote inventory never certifies the entire stack or suppresses replication warnings', async ({ page, url }) => {
+  const infrastructure = { ready: true, services: { queue: { status: 'running', containerName: 'queue', port: 4222 } } };
+  const app = { name: 'main', handleKey: 'sample/prod/main', status: 'online', health: 'healthy', instances: 1, restarts: 0 };
+  const nodes = ['east', 'west'].map(host => ({ host, port: 9700, connected: true,
+    syncStatus: { pendingItems: 0, lastSyncAt: null, reconciliationError: host === 'west' ? 'Receipt scan unavailable' : undefined } }));
+  const placements = nodes.map(({ host, port }) => ({
+    host, port, nodeKey: host + ':' + port, apps: [], appsObserved: host === 'east', errors: [],
+    infrastructureObserved: true, infrastructure: host === 'east' ? infrastructure : {
+      ready: false, services: {}, preservationIssues: [{ resource: 'gateway', code: 'bind', state: 'blocked', message: 'Changed bind' }],
+    },
+  }));
+  await stubInventory(page, {
+    'OmnitronProject.listProjects': [{ name: 'sample', displayName: 'Sample', path: '/sample', totalStacks: 1, runningStacks: 1 }],
+    'OmnitronProject.listStacks': [{ name: 'prod', type: 'cluster', status: 'degraded', config: { type: 'cluster' },
+      apps: [app], nodes, placements, infrastructure }],
+    'OmnitronDaemon.getApp': {},
+  });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto(url + '/projects/sample/stacks/prod');
+  const summary = page.getByRole('region', { name: 'Runtime summary' });
+  await expect(summary.getByText('1/1 online')).toBeVisible();
+  await expect(summary.getByText('Inventory incomplete · 1/2 nodes observed')).toBeVisible();
+  await expect(summary.getByText('Not ready')).toBeVisible();
+  await expect(summary.getByText('west:9700 / gateway: Changed bind')).toBeVisible();
+  const peers = page.getByRole('region', { name: 'Nodes', exact: true });
+  await expect(peers.getByText(/1\/2 node inventories observed/)).toBeVisible();
+  await expect(peers.getByText('Inventory unavailable', { exact: true })).toBeVisible();
+  await expect(peers.getByText(/Check replication on 1 node/)).toBeVisible();
+  await expect(peers.getByText(/replication in sync/)).toHaveCount(0);
+  await expect(peers.getByText(/Receipt scan unavailable/)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'main', exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+});

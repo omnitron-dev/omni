@@ -4,23 +4,54 @@ test('Console keeps each theme choice after full reload and follows system chang
   await stubInventory(page);
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto(url + '/workspace.html');
-  const selection = async (next, palette) => {
-    await expect(page.getByRole('button', { name: `Switch to ${next} mode` })).toBeVisible();
-    await expect(page.locator('html')).toHaveAttribute('data-prism-color-scheme', palette);
+  const trigger = page.getByRole('button', { name: 'Account menu' });
+  const palette = value => expect(page.locator('html')).toHaveAttribute('data-prism-color-scheme', value);
+  const theme = name => page.getByRole('menuitemradio', { name, exact: true });
+  const selection = async (name, value) => {
+    await trigger.click();
+    await expect(theme(name)).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+    await palette(value);
   };
-  await selection('system', 'dark');
-  for (const [mode, next, palette] of [['system', 'light', 'dark'], ['light', 'dark', 'light'], ['dark', 'system', 'dark']]) {
-    await page.getByRole('button', { name: `Switch to ${mode} mode` }).click();
-    await selection(next, palette);
+  await selection('Dark', 'dark');
+  for (const [name, value] of [['Use system theme', 'dark'], ['Light', 'light'], ['Dark', 'dark']]) {
+    await trigger.click();
+    await theme(name).click();
+    await selection(name, value);
     await page.reload();
-    await selection(next, palette);
-    if (mode === 'system') {
+    await selection(name, value);
+    if (name === 'Use system theme') {
       await page.emulateMedia({ colorScheme: 'light' });
-      await selection(next, 'light');
+      await palette('light');
       await page.emulateMedia({ colorScheme: 'dark' });
-      await selection(next, 'dark');
+      await palette('dark');
     }
   }
+});
+
+test('Account and commands stay accessible by keyboard on a narrow screen', async ({ page, url }) => {
+  await stubInventory(page);
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto(url + '/workspace.html?path=/projects/example');
+  const trigger = page.getByRole('button', { name: 'Account menu' });
+  await expect(page.getByText('Sign out', { exact: true })).toBeHidden();
+  await trigger.press('Enter');
+  const menu = page.getByRole('menu', { name: 'Account menu' });
+  await expect(menu.getByText('viewer')).toBeVisible();
+  await expect(menu.getByRole('menuitemradio', { name: 'Light' })).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(menu.getByRole('menuitem', { name: 'Sign out' })).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog', { name: 'Keyboard' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  await page.getByRole('button', { name: 'Open Console commands' }).click();
+  await expect(page.getByPlaceholder('Search Console commands…')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.getByPlaceholder('Search Console commands…')).toBeHidden();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
 for (const mode of ['light', 'dark']) {

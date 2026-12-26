@@ -2,7 +2,7 @@ import { useWorkspace, workspaceHref } from 'src/routes/workspace';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Box, Button, Card, CardContent, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle,
-  IconButton, Stack, Typography } from '@mui/material';
+  IconButton, Stack, Typography } from '@omnitron-dev/prism/ui';
 import { Alert, FormAlert } from '@omnitron-dev/prism/components/alert';
 import { PageContent } from '@omnitron-dev/prism/components/page-content';
 import { Tabs } from '@omnitron-dev/prism/components/tabs';
@@ -46,6 +46,8 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
   const clearNotice = useProjectStore(state => state.clearStackNotice);
   const pending = useProjectStore(state => state.pendingOps[key] ?? null);
   const [dialog, setDialog] = useState<DialogName | null>(null);
+  const [tab, setTab] = useState('runtime');
+  const [historyOpened, setHistoryOpened] = useState(false);
 
   usePollingEffect(() => { if (project) void fetchStacks(project); }, {
     intervalMs: pending ? 3_000 : 10_000, enabled: Boolean(project), resourceKey: project,
@@ -87,11 +89,12 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
   const configuration = <Card component="section" aria-label="Stack configuration" variant="outlined">
     <CardContent>
       <Typography component="h2" variant="subtitle1">Start configuration</Typography>
-      <Box component="dl" sx={{ my: 1.5, display: 'grid', gridTemplateColumns: 'minmax(7em, auto) minmax(0, 1fr)',
-        gap: 1.25, typography: 'body2', '& dt': { color: 'text.secondary' }, '& dd': { m: 0, overflowWrap: 'anywhere' } }}>
+      <Box component="dl" sx={{ my: 1.5, display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'auto minmax(0, 1fr)' },
+        gap: { xs: 0.25, sm: 1.25 }, typography: 'body2', '& dt': { color: 'text.secondary' },
+        '& dd': { m: 0, mb: { xs: 1, sm: 0 }, overflowWrap: 'anywhere' } }}>
         {owner && <><dt>Managed by</dt><dd>{owner.project}/{owner.stack}</dd></>}
         <dt>Release policy</dt><dd>{requiresRelease ? 'Required' : 'Optional'}</dd>
-        {stack.selectedRelease && <><dt>Selected release</dt><dd>{stack.selectedRelease.id}</dd></>}
+        {stack.selectedRelease && <><dt>Release for next start</dt><dd>{stack.selectedRelease.id}</dd></>}
         <dt>Infrastructure at start</dt><dd>{stack.infrastructureMode === 'preserve' ? 'Preserve existing infrastructure'
           : stack.infrastructureMode === 'reconcile' ? 'Reconcile infrastructure' : 'Not reported'}</dd>
         {stack.portRange && <><dt>Port range</dt><dd>{stack.portRange.start}–{stack.portRange.end}</dd></>}
@@ -103,7 +106,7 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
           onResume={() => void resumeInstalled(project, stack.name)} onReviewStop={() => setDialog('stop')} />
         {canSelectSource && !primaryDeploy && <Button size="small" startIcon={<DeployIcon />} onClick={() => setDialog('deploy')}>Deploy release…</Button>}
         {canUseTree && <Button size="small" onClick={() => setDialog('working-tree')}>Use working tree…</Button>}
-        {canDelete && <Button size="small" color="error" startIcon={<DeleteIcon />} onClick={() => setDialog('delete')}>Delete stack…</Button>}
+        {canDelete && <Button size="small" color="error" sx={{ ml: 'auto' }} startIcon={<DeleteIcon />} onClick={() => setDialog('delete')}>Delete stack…</Button>}
       </Stack>
     </CardContent>
   </Card>;
@@ -118,18 +121,21 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
     {pending && !activeStop && <OperationStatus active label={pending === 'starting' ? 'Starting stack' :
       pending === 'resuming' ? 'Resuming installed applications' : 'Stopping stack'} />}
     <RuntimeSummary stack={stack} />
-    <Tabs defaultValue="runtime" variant="scrollable" scrollButtons="auto" aria-label="Stack details" tabs={[
+    <Tabs value={tab} keepMounted variant="scrollable" scrollButtons="auto" aria-label="Stack details" onChange={value => {
+      setTab(value);
+      if (value === 'history') setHistoryOpened(true);
+    }} tabs={[
       { value: 'runtime', label: 'Runtime', content: <StackRuntime stack={stack} /> },
-      { value: 'history', label: 'Releases & history', content: <Stack spacing={2}>
-        <StackReleaseCard project={project} stack={stack} />
+      { value: 'history', label: 'Releases & history', content: historyOpened && <Stack spacing={2}>
+        <StackReleaseCard project={project} stack={stack} active={tab === 'history'} />
         {(historyStop || historyResume) && <Card component="section" aria-label="Operation receipts" variant="outlined">
           <CardContent><Typography component="h2" variant="subtitle1" sx={{ mb: 1 }}>Operation receipts</Typography>
-            {historyStop && <StackStopNotice operation={stack.stopOperation} />}
-            {historyResume && <StackResumeNotice stack={stack} />}
+            {historyStop && <StackStopNotice key={`stop-${stack.stopOperation?.id}`} operation={stack.stopOperation} />}
+            {historyResume && <StackResumeNotice key={`resume-${stack.resumeOperation?.operationId}`} stack={stack} />}
           </CardContent>
         </Card>}
       </Stack> },
-      { value: 'configuration', label: canChange ? 'Configuration & actions' : 'Configuration', content: configuration },
+      { value: 'configuration', label: canChange ? 'Configuration & actions' : 'Configuration', content: tab === 'configuration' && configuration },
     ]} />
 
     {dialog === 'diagnose' && can('OmnitronProject.diagnoseStack') &&

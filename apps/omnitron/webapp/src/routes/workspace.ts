@@ -16,12 +16,17 @@ function segment(value?: string): string | null {
 /** Detail paths carry their owner. Only lists use the optional stack filter. */
 export function workspaceLocation({ pathname, search = '' }: { pathname: string; search?: string }) {
   const parts = pathname.split('/').filter(Boolean);
-  const project = parts[0] === 'projects' ? segment(parts[1]) : null;
-  const page = project ? parts.slice(2) : parts;
+  // React Router decodes path segments and matches static names without regard
+  // to case. Keep identifiers case sensitive and opaque handles encoded.
+  const inProject = segment(parts[0])?.toLowerCase() === 'projects' && parts.length > 1;
+  const project = inProject ? segment(parts[1]) : null;
+  const page = parts.slice(inProject ? 2 : 0);
+  if (page[0]) page[0] = segment(page[0])?.toLowerCase() ?? page[0];
   const stackDetail = page[0] === 'stacks' && page.length === 2;
   const appDetail = page[0] === 'apps' && page.length === 3;
   const stack = project && (stackDetail || appDetail ? segment(page[1]) : new URLSearchParams(search).get('stack') || null);
-  return { project, stack, pagePath: '/' + page.join('/'), stackDetail, appDetail };
+  const invalid = inProject && (!project || ((stackDetail || appDetail) && !stack));
+  return { project, stack, pagePath: '/' + page.join('/'), stackDetail, appDetail, invalid };
 }
 
 export function useWorkspace() {

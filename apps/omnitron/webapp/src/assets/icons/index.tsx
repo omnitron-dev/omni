@@ -1253,27 +1253,6 @@ export const MoreVertIcon = (props?: SvgIconProps) => (
   </DuotoneIcon>
 );
 
-// ---------------------------------------------------------------------------
-// 41. ConstructionIcon — wrench + gear (HugeIcons duotone)
-// ---------------------------------------------------------------------------
-
-export const ConstructionIcon = (props?: SvgIconProps) => (
-  <DuotoneIcon {...props}>
-    <path
-      fill="currentColor"
-      opacity="0.4"
-      d="M17.28 3.27C15.36 2.1 12.88 2.5 11.44 4.18L10.5 5.27L5.27 10.5L4.18 11.44C2.5 12.88 2.1 15.36 3.27 17.28C4.44 19.2 7.02 19.9 8.96 18.94L10.5 18.17L15.73 12.94L18.17 10.5L18.94 8.96C19.9 7.02 19.2 4.44 17.28 3.27Z"
-    />
-    <path
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      d="M6 6L18 18M2.5 8.5L4 7L7 4L8.5 2.5M15.5 21.5L17 20L20 17L21.5 15.5M13 7L17 11"
-    />
-  </DuotoneIcon>
-);
 
 // ---------------------------------------------------------------------------
 // 42. CircleIcon — filled circle status indicator (HugeIcons duotone)

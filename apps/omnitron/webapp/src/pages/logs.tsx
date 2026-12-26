@@ -74,6 +74,19 @@ const TIME_RANGES = [
 ] as const;
 
 type TimeRangeKey = (typeof TIME_RANGES)[number]['key'];
+type HistoryPage = LogQueryResult & { bounds: { from?: string; to: string } };
+
+function historyBounds(range: TimeRangeKey, from: string, to: string): HistoryPage['bounds'] {
+  const now = Date.now();
+  if (range === 'custom') {
+    return {
+      ...(from && { from: new Date(from).toISOString() }),
+      to: new Date(to || now).toISOString(),
+    };
+  }
+  const { minutes } = TIME_RANGES.find(item => item.key === range)!;
+  return { from: new Date(now - minutes * 60_000).toISOString(), to: new Date(now).toISOString() };
+}
 
 const PAGE_SIZE = 100;
 const STREAM_INTERVAL = 2000;
@@ -233,21 +246,25 @@ function LogsReader() {
 
   // Pagination is an explicit continuation of this exact page. A refresh or
   // a new scope starts at offset zero and cannot consume an old continuation.
-  const append = useRef<LogQueryResult | null>(null);
+  const append = useRef<HistoryPage | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const history = usePolledResource<LogQueryResult>(async previous => {
+  const history = usePolledResource<HistoryPage>(async previous => {
     const page = previous && append.current === previous ? previous : null;
     append.current = null;
-    const range = TIME_RANGES.find(item => item.key === timeRangeKey);
-    const from = timeRangeKey === 'custom'
-      ? customFrom && new Date(customFrom).toISOString()
-      : range && new Date(Date.now() - range.minutes * 60_000).toISOString();
+    // Keep both ends of the original window. An offset alone cannot detect a
+    // delayed insert or retention inside that window, so reread one boundary row.
+    const bounds = page?.bounds ?? historyBounds(timeRangeKey, customFrom, customTo);
+    const boundary = page?.entries.at(-1);
     const result = await logs.queryLogs({
-      ...filter, limit: PAGE_SIZE, offset: page?.entries.length ?? 0,
-      ...(from && { from }),
-      ...(timeRangeKey === 'custom' && customTo && { to: new Date(customTo).toISOString() }),
+      ...filter, ...bounds,
+      limit: boundary ? PAGE_SIZE + 1 : PAGE_SIZE,
+      offset: page && boundary ? page.entries.length - 1 : 0,
     });
-    return page ? { ...result, entries: [...page.entries, ...result.entries] } : result;
+    if (!page || !boundary) return { ...result, bounds };
+    if (result.entries[0]?.id !== boundary.id || result.total !== page.total) {
+      throw new Error('Log history changed during pagination. Refresh logs to read the updated list.');
+    }
+    return { ...result, bounds, entries: [...page.entries, ...result.entries.slice(1)] };
   }, { intervalMs: STREAM_INTERVAL, paused: true, enabled: ready && !isLive, resourceKey: isLive ? null : key });
 
   const loadMore = async () => {
@@ -302,7 +319,15 @@ function LogsReader() {
 
   // ---- Clear all filters ----
   const clearFilters = () => {
-    setParams({ app: '' }, { replace: true });
+    setParams(previous => {
+      const next = new URLSearchParams(previous);
+      next.delete('level');
+      next.delete('node');
+      // An absent app defaults to this daemon's own logs in the global view.
+      if (daemonMode) next.set('app', '');
+      else next.delete('app');
+      return next;
+    }, { replace: true });
     setSearchInput('');
     setLabelInput('');
     setTimeRangeKey('1h');

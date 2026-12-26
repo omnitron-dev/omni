@@ -39,7 +39,9 @@ function StackFilter({ onChange }: { onChange: (name: string | null) => void }) 
   const stacks = useActiveProjectStacks();
   const sortedStacks = useMemo(() => [...stacks].sort((a, b) => a.name.localeCompare(b.name)), [stacks]);
   if (!activeProject) return null;
-  if (!can('OmnitronProject.listStacks')) return activeStack ? <Typography variant="caption">Stack: {activeStack}</Typography> : null;
+  if (!can('OmnitronProject.listStacks')) return activeStack
+    ? <Typography variant="caption" noWrap title={activeStack} sx={{ minWidth: 0, maxWidth: '100%' }}>Stack: {activeStack}</Typography>
+    : null;
   const unverified = Boolean(activeStack && !stacks.some(stack => stack.name === activeStack));
 
   return (
@@ -68,7 +70,7 @@ function StackFilter({ onChange }: { onChange: (name: string | null) => void }) 
         ) : 'All stacks'}
         MenuProps={{ slotProps: { paper: { sx: { maxHeight: 360, maxWidth: 'calc(100vw - 24px)' } } } }}
         sx={{
-          minWidth: 104, maxWidth: { xs: 112, sm: 210 }, height: 30,
+          minWidth: activeStack ? 104 : 122, maxWidth: { xs: 128, sm: 210 }, height: 30,
           fontSize: '0.75rem', flexShrink: 1,
           '& .MuiSelect-select': { py: 0.5 },
           ...(readError || unverified ? { color: 'warning.main' } : {}),

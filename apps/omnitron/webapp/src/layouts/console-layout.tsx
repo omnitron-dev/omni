@@ -1,6 +1,13 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import Box from '@mui/material/Box';
+import ButtonBase from '@mui/material/ButtonBase';
+import Divider from '@mui/material/Divider';
+import ListItemIcon from '@mui/material/ListItemIcon';
+import ListItemText from '@mui/material/ListItemText';
+import ListSubheader from '@mui/material/ListSubheader';
+import Menu from '@mui/material/Menu';
+import MenuItem from '@mui/material/MenuItem';
 import Typography from '@mui/material/Typography';
 import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
@@ -9,7 +16,8 @@ import { ErrorBoundary } from '@omnitron-dev/prism/components/error-boundary';
 import { DashboardLayout, useLayoutConfig } from '@omnitron-dev/prism/layouts';
 import { OmnitronBrand, OmnitronMark, OmnitronSplash } from '@omnitron-dev/prism/identity';
 import { usePrismContext } from '@omnitron-dev/prism/core';
-import { ThemeModeIcon } from '@omnitron-dev/prism/icons';
+import { usePopover } from '@omnitron-dev/prism/components/popover';
+import { CheckIcon, KeyboardIcon, ThemeModeIcon } from '@omnitron-dev/prism/icons';
 import { consoleNavigation } from 'src/routes/navigation';
 import { StatusBar } from 'src/components/status-bar';
 import { DaemonOfflineBanner } from 'src/components/daemon-offline-banner';
@@ -17,7 +25,7 @@ import { ConsoleUpdateBanner } from 'src/components/console-update-banner';
 import { isVisible } from 'src/components/keyboard-model';
 import { ConsoleKeyboard, useConsoleKeyboard } from 'src/components/console-keyboard';
 
-import { LogoutIcon, SearchIcon } from 'src/assets/icons';
+import { LogoutIcon, SearchIcon, UserIcon } from 'src/assets/icons';
 
 import { useAuthStore } from 'src/auth/store';
 import { useAccess, PageAccess, AccessBoundary } from 'src/auth/access';
@@ -46,51 +54,106 @@ function ConsoleLogo() {
 // Header
 // =============================================================================
 
-const nextThemeMode = { light: 'dark', dark: 'system', system: 'light' } as const;
-
-/** Header controls retain the same quiet hover and focus states as the workspace. */
-const headerIconBtnSx = {
-  p: 0.75,
-  '&:hover': { bgcolor: 'action.hover' },
-} as const;
+const themes = ['light', 'dark', 'system'] as const;
 
 function HeaderRight() {
   const { openCommands, openHelp } = useConsoleKeyboard();
   const signOut = useAuthStore((s) => s.signOut);
+  const user = useAuthStore((s) => s.user);
+  const { snapshot } = useAccess();
   const { settings: { mode }, setMode } = usePrismContext();
-  const nextMode = nextThemeMode[mode];
-  const themeTooltip = `Switch to ${nextMode} mode`;
+  const { anchorEl, open, onClose, onOpen } = usePopover();
+  const menuId = useId();
+  const showHelp = useRef(false);
 
   return (
-    <Stack
-      direction="row"
-      spacing={0.5}
-      sx={{
-        alignItems: 'center',
-      }}
-    >
+    <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
       <Tooltip title="Commands · Ctrl / ⌘ K">
-        <IconButton aria-label="Open Console commands" onClick={openCommands} sx={headerIconBtnSx}>
+        <ButtonBase
+          aria-label="Open Console commands"
+          aria-keyshortcuts="Control+k Meta+k"
+          onClick={openCommands}
+          sx={{
+            minHeight: 36, minWidth: 36, gap: 1, px: { md: 1.25 }, borderRadius: 1.5,
+            color: 'text.secondary', typography: 'body2',
+            bgcolor: { md: 'action.hover' },
+            '&:hover': { bgcolor: 'action.selected' },
+            '&.Mui-focusVisible': { outline: '2px solid', outlineColor: 'primary.main' },
+          }}
+        >
           <SearchIcon sx={{ fontSize: 20 }} />
-        </IconButton>
-      </Tooltip>
-      <Tooltip title="Keyboard · Ctrl / ⌘ /">
-        <IconButton aria-label="Keyboard shortcuts" onClick={openHelp} sx={headerIconBtnSx}>
-          <Typography component="span" sx={{ fontWeight: 600, fontSize: 18 }}>
-            ?
+          <Box component="span" sx={{ display: { xs: 'none', md: 'inline' } }}>Commands</Box>
+          <Typography component="kbd" variant="caption" sx={{
+            display: { xs: 'none', lg: 'inline' }, border: 1, borderColor: 'divider', px: 0.75, borderRadius: 0.75,
+          }}>
+            Ctrl / ⌘ K
           </Typography>
+        </ButtonBase>
+      </Tooltip>
+      <Tooltip title={open ? '' : 'Account and appearance'}>
+        <IconButton
+          id={menuId + '-trigger'}
+          aria-label="Account menu"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? menuId : undefined}
+          onClick={onOpen}
+          sx={{ p: 0.75, color: open ? 'primary.main' : 'text.secondary' }}
+        >
+          <UserIcon />
         </IconButton>
       </Tooltip>
-      <Tooltip title={themeTooltip}>
-        <IconButton disableRipple aria-label={themeTooltip} onClick={() => setMode(nextMode)} sx={headerIconBtnSx}>
-          <ThemeModeIcon mode={mode} sx={{ fontSize: 20 }} />
-        </IconButton>
-      </Tooltip>
-      <Tooltip title="Sign out">
-        <IconButton aria-label="Sign out" disableRipple onClick={() => signOut()} sx={headerIconBtnSx}>
-          <LogoutIcon sx={{ fontSize: 20 }} />
-        </IconButton>
-      </Tooltip>
+      <Menu
+        id={menuId}
+        open={open}
+        anchorEl={anchorEl}
+        onClose={onClose}
+        variant="menu"
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+        transformOrigin={{ vertical: 'top', horizontal: 'right' }}
+        slotProps={{
+          paper: { sx: { mt: 0.5, width: 264, maxWidth: 'calc(100vw - 24px)' } },
+          list: { 'aria-labelledby': menuId + '-trigger' },
+          // Let the menu restore focus to its trigger before the dialog acquires it.
+          transition: { onExited: () => {
+            if (showHelp.current) {
+              showHelp.current = false;
+              openHelp();
+            }
+          } },
+        }}
+      >
+        <ListSubheader disableSticky role="presentation" sx={{ py: 1, overflowWrap: 'anywhere', lineHeight: 1.5 }}>
+          <Typography variant="subtitle2" color="text.primary">{user?.displayName || user?.username || 'Account'}</Typography>
+          {snapshot && <Typography variant="caption" color="text.secondary">{snapshot.role}</Typography>}
+        </ListSubheader>
+        <Divider />
+        <ListSubheader disableSticky role="presentation" sx={{ typography: 'overline' }}>
+          Appearance
+        </ListSubheader>
+        {themes.map(theme => (
+          <MenuItem
+            key={theme}
+            role="menuitemradio"
+            aria-checked={mode === theme}
+            selected={mode === theme}
+            onClick={() => { setMode(theme); onClose(); }}
+          >
+            <ListItemIcon><ThemeModeIcon mode={theme} fontSize="small" /></ListItemIcon>
+            <ListItemText>{theme === 'system' ? 'Use system theme' : theme === 'dark' ? 'Dark' : 'Light'}</ListItemText>
+            {mode === theme && <CheckIcon fontSize="small" color="primary" />}
+          </MenuItem>
+        ))}
+        <Divider />
+        <MenuItem onClick={() => { showHelp.current = true; onClose(); }}>
+          <ListItemIcon><KeyboardIcon fontSize="small" /></ListItemIcon>
+          Keyboard shortcuts
+        </MenuItem>
+        <MenuItem onClick={() => { onClose(); void signOut(); }}>
+          <ListItemIcon><LogoutIcon fontSize="small" /></ListItemIcon>
+          Sign out
+        </MenuItem>
+      </Menu>
     </Stack>
   );
 }
@@ -110,8 +173,8 @@ export function ConsoleLayout() {
     () => consoleNavigation({ project, stack }, can, location.pathname, location.search),
     [project, stack, can, location.pathname, location.search]
   );
-  const terminalVisible = location.pathname === '/terminal';
-  const filesVisible = location.pathname === '/files';
+  const terminalVisible = !project && pagePath === '/terminal';
+  const filesVisible = !project && pagePath === '/files';
   const [filesVisited, setFilesVisited] = useState(filesVisible);
   useEffect(() => {
     if (filesVisible) setFilesVisited(true);

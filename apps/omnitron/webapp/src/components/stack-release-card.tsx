@@ -1,5 +1,5 @@
 import { Link as RouterLink } from 'react-router-dom';
-import { Box, Button, Card, CardContent, Stack, Typography } from '@mui/material';
+import { Box, Button, Card, CardContent, Stack, Typography } from '@omnitron-dev/prism/ui';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { readStackRelease, stackDeploymentHistory } from '@omnitron-dev/omnitron/release-reading';
 import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
@@ -10,11 +10,12 @@ import { OperationStatus } from './operation-status';
 import { LaunchEvidence, RecordedDeployment, useCanReadDeploymentHistory } from './release-deployment-state';
 
 /** The detail page already owns the live stack observation. Only its journal needs a separate read. */
-export function StackReleaseCard({ project, stack }: { project: string; stack: IStackInfo }) {
+export function StackReleaseCard({ project, stack, active }: { project: string; stack: IStackInfo; active: boolean }) {
   const { can } = useAccess();
   const permitted = useCanReadDeploymentHistory();
   const trail = usePolledResource(() => releaseApi.deployments(), {
-    intervalMs: 20_000, enabled: permitted, resourceKey: JSON.stringify([project, stack.name, permitted]),
+    // Keep explicit inspections and open receipts across tab changes, but only poll the visible history.
+    intervalMs: 20_000, enabled: active && permitted, resourceKey: JSON.stringify([project, stack.name, permitted]),
   });
   const history = permitted && trail.data ? stackDeploymentHistory(project, stack, trail.data) : null;
   return <Card component="section" aria-label="Release and deployment evidence" variant="outlined">

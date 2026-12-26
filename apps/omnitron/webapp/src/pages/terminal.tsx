@@ -46,6 +46,7 @@ type RemoteNode = { id: string; name: string; host: string; sshUser: string };
 const MAX_WORKSPACE_TABS = 32;
 const CONNECTING_TAB = 'pending-ssh-connection';
 type ConnectionAttempt = { node: RemoteNode; state: 'connecting' | 'failed'; error?: string; unconfirmed?: boolean };
+type PaneLayout = 'hidden' | 'single' | 'primary' | 'secondary';
 
 /** Kept mounted by ConsoleLayout: navigating to logs does not destroy SSH tabs. */
 export default function TerminalPage({ visible = true }: { visible?: boolean }) {
@@ -57,7 +58,7 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
   const [nodeId, setNodeId] = useState(params.get('node') ?? '');
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
   const [active, setActive] = useState('');
-  const [split, setSplit] = useState(false);
+  const [splitPeer, setSplitPeer] = useState<string>();
   const [error, setError] = useState('');
   const [operation, setOperation] = useState<string | null>(null);
   const busy = operation !== null;
@@ -101,6 +102,7 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
     setSessions([]);
     setConnection(null);
     setActive('');
+    setSplitPeer(undefined);
     setPolicy(null);
     setPendingClose(null);
     setHost(null);
@@ -197,7 +199,7 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
     setSessions(remaining);
     setActive((current) => (current === id ? ((remaining[index] ?? remaining[index - 1])?.id ?? '') : current));
     tabNumbers.current.delete(id);
-    if (remaining.length < 2) setSplit(false);
+    if (remaining.length < 2) setSplitPeer(undefined);
     setPendingClose(null);
     if (!remaining.length) requestAnimationFrame(() => newTabButton.current?.focus());
   }, []);
@@ -220,7 +222,18 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
         Open this Console over HTTPS to use SSH terminals. Plain HTTP is allowed only on loopback for local development.
       </Alert>
     );
-  const second = split ? sessions.find((s) => s.id !== active)?.id : undefined;
+  const alternate = sessions.find((s) => s.id !== active)?.id;
+  const second = splitPeer && (splitPeer !== active && sessions.some((s) => s.id === splitPeer) ? splitPeer : alternate);
+  const selectTab = (id: string) => {
+    // Focusing the other shell should swap selection without replacing its neighbour with a third tab.
+    if (id === second && active !== CONNECTING_TAB) setSplitPeer(active);
+    setActive(id);
+  };
+  const paneLayout = (id: string): PaneLayout => {
+    if (!visible) return 'hidden';
+    if (id === active) return second ? 'primary' : 'single';
+    return id === second ? 'secondary' : 'hidden';
+  };
   return (
     <Box
       sx={{
@@ -326,7 +339,7 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
                 aria-label="Split view"
                 selected={Boolean(second)}
                 disabled={sessions.length < 2}
-                onClick={() => setSplit((v) => !v)}
+                onClick={() => setSplitPeer(second ? undefined : alternate)}
                 color="primary"
                 sx={{ whiteSpace: 'nowrap', height: 36, px: 1 }}
               >
@@ -380,7 +393,7 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
         <>
           <Tabs
             value={active}
-            onChange={setActive}
+            onChange={selectTab}
             onClose={(id) => {
               if (id === CONNECTING_TAB) {
                 if (connection?.state === 'connecting') return;
@@ -485,7 +498,8 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
                 key={session.id}
                 session={session}
                 label={`${session.nodeName} ${tabNumbers.current.get(session.id)}`}
-                visible={visible && (session.id === active || session.id === second)}
+                layout={paneLayout(session.id)}
+                onActivate={() => selectTab(session.id)}
                 update={update}
               />
             ))}
@@ -561,14 +575,17 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
 function TerminalPane({
   session,
   label,
-  visible,
+  layout,
+  onActivate,
   update,
 }: {
   session: TerminalSession;
   label: string;
-  visible: boolean;
+  layout: PaneLayout;
+  onActivate: () => void;
   update: (s: TerminalSession) => void;
 }) {
+  const visible = layout !== 'hidden';
   const host = useRef<HTMLDivElement>(null);
   const emulator = useRef<Terminal | null>(null);
   const fitter = useRef<FitAddon | null>(null);
@@ -750,15 +767,9 @@ function TerminalPane({
   }, [session.id, update]);
 
   useEffect(() => {
-    if (visible) {
-      const frame = requestAnimationFrame(() => {
-        fitter.current?.fit();
-        emulator.current?.focus();
-      });
-      return () => cancelAnimationFrame(frame);
-    }
-    return undefined;
-  }, [visible]);
+    // Both emulators fit their panes. Only the selected session owns automatic keyboard focus.
+    if (layout === 'primary' || layout === 'single') emulator.current?.focus();
+  }, [layout]);
   useEffect(() => {
     if (emulator.current)
       emulator.current.options.disableStdin = readOnly || session.state !== 'open' || Boolean(error);
@@ -976,6 +987,7 @@ function TerminalPane({
       )}
       <Box
         ref={host}
+        onFocus={layout === 'secondary' ? onActivate : undefined}
         aria-label={`Terminal on ${session.nodeName}`}
         sx={{
           flex: 1,

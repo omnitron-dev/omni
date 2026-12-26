@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.39] - 2026-12-26
+
 ### Added
 
 - Prism exposes `createUpdateMonitor`, `useUpdateMonitor` and `UpdateNotice` from `@omnitron-dev/prism/components/alert`. Console uses the same monitor to announce updates while protecting in-progress work.

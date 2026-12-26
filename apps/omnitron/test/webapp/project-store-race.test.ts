@@ -236,3 +236,32 @@ describe('fetchStacks arriving late', () => {
     expect(store.getState().workspaceRoutes.beta).toBe('/projects/beta/logs?stack=test');
   });
 });
+
+it('discards only the denied inventory and reads it again after access returns', async () => {
+  const store = await freshStore();
+  const { project } = await import('../../webapp/src/netron/client.js');
+  const entry = { name: 'alpha', displayName: 'Alpha', path: '/alpha', registeredAt: '',
+    enabledStacks: [], runningStacks: 0, totalStacks: 1 };
+  vi.mocked(project.listProjects).mockResolvedValueOnce([entry]);
+  await store.getState().fetchProjects();
+  for (const name of ['alpha', 'beta']) {
+    const read = store.getState().fetchStacks(name);
+    pending.get(name)!([stack(name)]);
+    await read;
+  }
+  vi.mocked(project.listStacks).mockRejectedValueOnce(new Error('Connection lost'));
+  await store.getState().fetchStacks('alpha');
+  expect(store.getState().stacksByProject.alpha).toHaveLength(1);
+  vi.mocked(project.listStacks).mockRejectedValueOnce(Object.assign(new Error('Denied'), { code: '403' }));
+  await store.getState().fetchStacks('alpha');
+  expect(store.getState().stacksByProject).toEqual({ beta: [stack('beta')] });
+  expect(store.getState().stackReadErrors.alpha).toBe('Denied');
+  expect(store.getState().projects).toEqual([entry]);
+  vi.mocked(project.listProjects).mockRejectedValueOnce({ status: 401, message: 'Expired' });
+  await store.getState().fetchProjects();
+  expect(store.getState()).toMatchObject({ projects: [], hasProjectSnapshot: false, error: 'Expired' });
+  vi.mocked(project.listStacks).mockResolvedValueOnce([]);
+  await store.getState().fetchStacks('alpha');
+  expect(store.getState().stacksByProject.alpha).toEqual([]);
+  expect(store.getState().stackReadErrors.alpha).toBeNull();
+});

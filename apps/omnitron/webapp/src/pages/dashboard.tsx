@@ -2,11 +2,11 @@ import { workspaceHref } from 'src/routes/workspace';
 import { processWorkspace } from 'src/utils/project-scope';
 import { useEffect, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
-import { Button, Chip, Grid, Stack, Typography } from '@mui/material';
+import { Button, Chip, Grid, Stack, Typography, useMediaQuery } from '@omnitron-dev/prism/ui';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { StatCard, type StatCardProps } from '@omnitron-dev/prism/components/card';
 import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
-import { healthLabel } from '@omnitron-dev/omnitron/stack-reading';
+import { ApplicationHealthStatus } from 'src/components/stack-health-status';
 import { useAccess } from 'src/auth/access';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { ApplicationLink, applicationDestination } from 'src/components/application-link';
@@ -44,6 +44,8 @@ function ApplicationInventory({
   const { can } = useAccess();
   const projects = useProjectStore(s => s.projects);
   const issues = apps.filter(attention);
+  const compact = useMediaQuery('(max-width: 699px)');
+  const restarts = (app: ShownApp) => Number.isFinite(app.restarts) && app.restarts >= 0 ? app.restarts : '—';
   const columns: TableColumn<ShownApp>[] = [
     {
       id: 'name',
@@ -68,29 +70,27 @@ function ApplicationInventory({
                 {detail}
               </Typography>
             )}
+            {compact && <Typography component="span" variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+              CPU {formatCpu(app.cpu)} · {formatBytes(app.memory)}<br />
+              Up {formatUptime(app.uptime)} · Restarts {restarts(app)}
+            </Typography>}
           </>
         );
       },
     },
     {
       id: 'status',
-      label: 'Process',
-      render: (app) => <Chip size="small" variant="outlined" label={app.status} color={statusColor(app.status)} />,
-    },
-    {
-      id: 'health',
-      label: 'Health',
+      label: compact ? 'Process / health' : 'Process',
       render: (app) => (
-        <Typography
-          variant="body2"
-          color={
-            app.health === 'unhealthy' ? 'error.main' : app.health === 'degraded' ? 'warning.main' : 'text.secondary'
-          }
-        >
-          {healthLabel(app.health)}
-        </Typography>
+        <Stack spacing={0.5} sx={{ alignItems: 'flex-start' }}>
+          <Chip size="small" variant="outlined" label={app.status} color={statusColor(app.status)} />
+          {compact && <ApplicationHealthStatus status={app.health} />}
+        </Stack>
       ),
     },
+  ];
+  if (!compact) columns.push(
+    { id: 'health', label: 'Health', render: app => <ApplicationHealthStatus status={app.health} /> },
     { id: 'cpu', label: 'CPU', align: 'right', render: (app) => formatCpu(app.cpu) },
     { id: 'memory', label: 'Memory', align: 'right', render: (app) => formatBytes(app.memory) },
     { id: 'uptime', label: 'Uptime', align: 'right', render: (app) => formatUptime(app.uptime) },
@@ -98,9 +98,9 @@ function ApplicationInventory({
       id: 'restarts',
       label: 'Restarts',
       align: 'right',
-      render: (app) => (Number.isFinite(app.restarts) && app.restarts >= 0 ? app.restarts : '—'),
+      render: restarts,
     },
-  ];
+  );
 
   const rows = (onlyAttention ? issues : [...apps]).sort(
     (a, b) => Number(attention(b)) - Number(attention(a)) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
@@ -132,7 +132,10 @@ function ApplicationInventory({
         emptyContent={
           onlyAttention ? 'No applications currently need attention.' : 'No applications in this selection.'
         }
-        sx={{ '& td, & th': { whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' } }}
+        sx={{ '& td, & th': { whiteSpace: compact ? 'normal' : 'nowrap', fontVariantNumeric: 'tabular-nums' },
+          '& tbody th': { overflowWrap: 'anywhere', minWidth: compact ? 0 : 120 },
+          ...(compact && { '& td, & th.MuiTableCell-head:last-child': { width: 128, px: 1 } }),
+        }}
       />
     </Stack>
   );

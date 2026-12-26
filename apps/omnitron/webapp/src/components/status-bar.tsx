@@ -15,6 +15,7 @@ import Typography from '@mui/material/Typography';
 import { alpha } from '@mui/material/styles';
 import { daemon, alerts, nodes as nodesRpc } from 'src/netron/client';
 import { useRealtimeStore } from 'src/stores/realtime.store';
+import { isAccessDenied } from 'src/utils/rpc-error';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { useProjectStore, useActiveProjectStacks } from 'src/stores/project.store';
 import { tally } from 'src/utils/app-address';
@@ -174,6 +175,14 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
       const nd = nodesList.status === 'fulfilled' ? nodesList.value : null;
       const al = alertsResult.status === 'fulfilled' ? alertsResult.value : null;
 
+      // These RPCs settle independently. A rejected grant invalidates only
+      // its own cached count, even if other readings timed out.
+      if (status.status === 'rejected' && isAccessDenied(status.reason))
+        Object.assign(lastKnown.current, { appsKnown: false, appsOnline: 0, appsTotal: 0 });
+      if (nodesList.status === 'rejected' && isAccessDenied(nodesList.reason))
+        Object.assign(lastKnown.current, { nodesOnline: 0, nodesTotal: null });
+      if (alertsResult.status === 'rejected' && isAccessDenied(alertsResult.reason))
+        lastKnown.current.firingAlerts = null;
       const apps = st?.apps ?? null;
       if (apps) Object.assign(lastKnown.current, tally(apps), { appsKnown: true });
 

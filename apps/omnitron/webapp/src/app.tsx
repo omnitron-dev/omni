@@ -14,11 +14,11 @@ import { reportCrash } from 'src/utils/report-crash';
 import { omnitronTheme } from '@omnitron-dev/prism/identity';
 
 function AppContent() {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
 
   return (
     <>
-      <NavigationProgress pathname={pathname} />
+      <NavigationProgress pathname={pathname} search={search} />
       <ScrollToTop pathname={pathname} />
       <ErrorBoundary showDetails onError={reportCrash}>
         <Router />

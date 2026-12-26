@@ -29,6 +29,7 @@ import { audit } from 'src/netron/client';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { useAuthStore } from 'src/auth/store';
 import { useAccess } from 'src/auth/access';
+import { isAccessDenied } from 'src/utils/rpc-error';
 import { LOCAL_CALLER } from 'src/utils/audit-actor';
 
 type AuditRow = Awaited<ReturnType<IOmnitronAuditService['list']>>[number];
@@ -89,24 +90,30 @@ export default function AuditPage() {
     if (!available.available) return { available: false, rows: [] as AuditRow[] };
     return { available: true, rows: await audit.list(query) };
   }, [query]);
-  const { data, error, loading, refresh } = usePolledResource(fetcher, {
+  const latest = usePolledResource(fetcher, {
     intervalMs: 15_000,
     paused,
-    enabled: permitted,
-    resourceKey: scope,
+    enabled: permitted && !currentHistory,
+    resourceKey: currentHistory ? null : scope,
     describeError: (err) => `Could not read the audit trail: ${err instanceof Error ? err.message : String(err)}`,
   });
-  const rows = currentHistory?.rows ?? data?.rows ?? [];
+  // While browsing history, retire the latest poll (including its cached first
+  // page). Returning to the live view must make a fresh authorized read.
+  const { error, refresh } = latest;
+  const loading = !currentHistory && latest.loading;
+  const data = currentHistory
+    ? currentHistory.rows.length ? { available: true, rows: currentHistory.rows } : null
+    : latest.data;
+  const rows = data?.rows ?? [];
   const refreshLatest = () => {
     historyRequest.current = null;
-    setHistory(null);
-    void refresh();
+    if (currentHistory) setHistory(null);
+    else void refresh();
   };
   const toggleUpdates = () => {
     if (paused) {
       historyRequest.current = null;
       setHistory(null);
-      void refresh();
     }
     setPaused((value) => !value);
   };
@@ -136,7 +143,7 @@ export default function AuditPage() {
       if (historyRequest.current !== token || scopeRef.current !== scope) return;
       setHistory({
         scope,
-        rows: snapshot,
+        rows: isAccessDenied(failure) ? [] : snapshot,
         pending: false,
         exhausted: false,
         error: `Could not read older events: ${failure instanceof Error ? failure.message : String(failure)}`,

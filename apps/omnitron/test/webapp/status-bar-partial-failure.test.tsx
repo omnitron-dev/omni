@@ -280,3 +280,20 @@ describe('StatusBar', () => {
     await waitFor(() => expect(alertChip()).toEqual([]));
   });
 });
+
+it('denied poll results erase just the corresponding status counts', async () => {
+  const refusal = { details: { error: { code: '403' } } };
+  status.mockResolvedValueOnce({ apps: [{ status: 'online' }], uptime: 10 }).mockRejectedValueOnce(refusal);
+  listNodes.mockResolvedValueOnce([{ status: { omnitronConnected: true } }]).mockRejectedValueOnce(Error('Temporary'));
+  getSummary.mockResolvedValueOnce({ firing: 3 }).mockRejectedValueOnce(refusal);
+  const { rerender } = render(<StatusBar />);
+  await screen.findByLabelText(/applications 1\/1, nodes 1\/1, 3 alerts/);
+  realtime = { connected: true, lastEvent: { channel: 'alert.fired' } };
+  rerender(<StatusBar />);
+  await screen.findByLabelText(/applications unknown, nodes 1\/1 stale, Alerts unknown/);
+  listNodes.mockRejectedValueOnce({ status: 401 });
+  getSummary.mockResolvedValueOnce({ firing: 4 });
+  realtime = { connected: true, lastEvent: { channel: 'app.started' } };
+  rerender(<StatusBar />);
+  await screen.findByLabelText(/nodes unknown, 4 alerts/);
+});

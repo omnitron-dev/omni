@@ -14,12 +14,12 @@
 import { describe, it, expect, vi } from 'vitest';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import '@testing-library/jest-dom/vitest';
 import userEvent from '@testing-library/user-event';
 
 
-const { queryLogs, getLogStats } = vi.hoisted(() => {
+const { queryLogs, getLogStats, streamLogs } = vi.hoisted(() => {
   const entry = (i: number, level: string) => ({
     id: `l${i}`,
     timestamp: new Date(Date.now() - i * 1_000).toISOString(),
@@ -66,6 +66,7 @@ const { queryLogs, getLogStats } = vi.hoisted(() => {
   };
 
   return {
+    streamLogs: vi.fn(async (): Promise<ReturnType<typeof entry>[]> => []),
     queryLogs: vi.fn(async (filter: { level?: string[] }) => (filter.level?.includes('error') ? errors : hour)),
     getLogStats: vi.fn(async () => wholeTable),
   };
@@ -73,7 +74,7 @@ const { queryLogs, getLogStats } = vi.hoisted(() => {
 
 vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: () => true }) }));
 vi.mock('src/netron/client', () => ({
-  logs: { queryLogs, getLogStats, streamLogs: vi.fn(async () => []) },
+  logs: { queryLogs, getLogStats, streamLogs },
   daemon: { list: vi.fn(async () => []) },
   nodes: { listNodes: vi.fn(async () => []) },
   project: {},
@@ -84,6 +85,7 @@ async function renderPage(initial = '/') {
   render(
     <ThemeProvider theme={createTheme()}>
       <MemoryRouter initialEntries={['/projects/sample/logs' + (initial.split('?')[1] ? '?' + initial.split('?')[1] : '')]}>
+        <Link to="/projects/another/logs">Another workspace</Link>
         <LogsPage />
       </MemoryRouter>
     </ThemeProvider>
@@ -144,4 +146,57 @@ describe('a breakdown beside a total it did not add up to', () => {
     expect(screen.getByRole('button', { name: 'Filters · 2' })).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getByText('Showing 1 of 149')).toBeInTheDocument();
   });
+});
+
+it('drops the complete history page, its levels and pagination when access is denied', async () => {
+  await renderPage();
+  queryLogs.mockRejectedValueOnce(new Error('Brief outage'));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Load older/ })); });
+  expect(await screen.findByText(/Brief outage/)).toBeVisible();
+  expect(screen.getByText('Showing 2 of 48,991')).toBeVisible();
+  queryLogs.mockRejectedValueOnce(Object.assign(new Error('History denied'), { details: { error: { code: '403' } } }));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Load older/ })); });
+  expect(await screen.findByText(/History denied/)).toBeVisible();
+  expect(screen.queryByText('Showing 2 of 48,991')).toBeNull();
+  expect(screen.queryByText('line 1')).toBeNull();
+  expect(screen.queryByRole('button', { name: /Load older/ })).toBeNull();
+  expect(breakdown()).toEqual([]);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh logs' })); });
+  await screen.findByText('Showing 2 of 48,991');
+  expect(queryLogs).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }));
+});
+
+it('withdraws the live tail after a denied refresh and starts the next read without a cursor', async () => {
+  await renderPage();
+  const record = {
+    id: 'row', timestamp: '2026-01-01T00:00:00.000Z', app: 'sample/dev/main', level: 'warn',
+    message: 'First live event', nodeId: null, traceId: null, spanId: null, metadata: null, labels: null,
+  };
+  streamLogs.mockResolvedValueOnce([record]);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Live' })); });
+  await screen.findByText(record.message);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Pause streaming' })); });
+  const refresh = screen.getByRole('button', { name: 'Refresh logs' });
+  const pages = queryLogs.mock.calls.length;
+  streamLogs.mockRejectedValueOnce(Object.assign(new Error('Live access revoked'), { status: 401 }));
+  await act(async () => { fireEvent.click(refresh); });
+  await screen.findByText(/Live access revoked/);
+  expect(screen.queryByText(record.message)).toBeNull();
+  expect(streamLogs).toHaveBeenLastCalledWith(expect.objectContaining({ since: record.timestamp }));
+  await act(async () => { fireEvent.click(refresh); });
+  expect(streamLogs).toHaveBeenLastCalledWith({ tail: 100, appPrefixes: ['sample/'] });
+  expect(queryLogs.mock.calls.length).toBe(pages);
+});
+
+it('a failed read of another workspace cannot show the previous history or its level counts', async () => {
+  await renderPage();
+  const denied = Object.assign(new Error('This workspace is restricted'), { code: '403' });
+  // Both API methods are refused. No result from the previous route is relevant.
+  streamLogs.mockRejectedValueOnce(denied);
+  queryLogs.mockRejectedValueOnce(denied);
+  await act(async () => { fireEvent.click(screen.getByRole('link', { name: 'Another workspace' })); });
+  await screen.findByText(/This workspace is restricted/);
+  expect(breakdown()).toEqual([]);
+  expect(screen.queryByText('line 1')).toBeNull();
+  queryLogs.mockReset();
 });

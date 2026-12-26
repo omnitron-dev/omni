@@ -250,3 +250,22 @@ it('settles a synchronous refresh failure and allows the next explicit retry', a
   await runner.refresh();
   expect(runner.current).toEqual({ data: 'recovered', error: null, loading: false });
 });
+
+
+it.each([{ status: 401 }, { details: { error: { code: '403' } } }])(
+  'forgets the retained reading and its cursor on access denial %o',
+  async denial => {
+    const blocked = deferred<string>();
+    const fetcher = vi.fn().mockResolvedValueOnce('private row').mockReturnValueOnce(blocked.promise)
+      .mockResolvedValueOnce('authorized again');
+    const runner = new PollRunner<string>({ fetcher, onState: vi.fn() });
+    await runner.tick();
+    const rejected = runner.tick();
+    const queued = runner.refresh();
+    blocked.reject(denial);
+    await rejected;
+    await queued;
+    expect(fetcher.mock.calls).toEqual([[null], ['private row'], [null]]);
+    expect(runner.current.data).toBe('authorized again');
+  },
+);

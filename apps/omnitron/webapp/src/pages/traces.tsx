@@ -18,6 +18,7 @@ import { Alert } from '@omnitron-dev/prism/components/alert';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { traces } from 'src/netron/client';
 import { formatDate } from 'src/utils/formatters';
+import { isAccessDenied } from 'src/utils/rpc-error';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 
 // ---------------------------------------------------------------------------
@@ -199,7 +200,10 @@ export default function TracesPage() {
       const failures = [tracesResult, mapResult]
         .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
         .map((r) => (r.reason as { message?: string })?.message ?? 'request failed');
-      if (failures.length === 2) throw new Error(failures[0]);
+      if (tracesResult.status === 'rejected' && mapResult.status === 'rejected') {
+        // Preserve a denial's status for PollRunner even when the other call timed out.
+        throw isAccessDenied(mapResult.reason) ? mapResult.reason : tracesResult.reason;
+      }
 
       return {
         traceList:

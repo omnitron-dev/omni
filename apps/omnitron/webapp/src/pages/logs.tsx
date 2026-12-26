@@ -1,6 +1,6 @@
 import { ArrowUpIcon } from '@omnitron-dev/prism/icons';
 import { readLogIngestion } from '../../../src/shared/log-ingestion-reading';
-import type { LogIngestionStats } from '@omnitron-dev/omnitron/dto/services';
+import { readLogTail, type LogTail } from 'src/utils/log-tail';
 /**
  * Logs Page — Production-grade streaming log viewer.
  *
@@ -31,7 +31,7 @@ import { Alert } from '@omnitron-dev/prism/components/alert';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { LogEntryRowView, logLevelColor } from 'src/components/log-entry-row';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
-import { useCopyToClipboard } from '@omnitron-dev/prism/core';
+import { useCopyToClipboard, useDebounce } from '@omnitron-dev/prism/core';
 import { logs, daemon, nodes as nodesRpc } from 'src/netron/client';
 import { useStackContext } from 'src/hooks/use-stack-context';
 import { useActiveProjectStacks } from 'src/stores/project.store';
@@ -42,7 +42,7 @@ import { LogLevelFilter } from 'src/components/log-level-filter';
 import { DEFAULT_LOG_LEVELS } from 'src/utils/log-levels';
 import { legacyLogTargets, logCommand } from 'src/utils/log-location';
 
-import type { LogEntryRow, LevelCount } from '@omnitron-dev/omnitron/dto/services';
+import type { LogQueryResult, LevelCount } from '@omnitron-dev/omnitron/dto/services';
 
 // =============================================================================
 // Constants
@@ -77,7 +77,6 @@ type TimeRangeKey = (typeof TIME_RANGES)[number]['key'];
 
 const PAGE_SIZE = 100;
 const STREAM_INTERVAL = 2000;
-const LIVE_TAIL_SIZE = 50;
 const SEARCH_DEBOUNCE = 300;
 const SCROLL_THRESHOLD = 80; // px from bottom to consider "at bottom"
 
@@ -110,27 +109,20 @@ function shortAppName(name: string): string {
 // =============================================================================
 
 export default function LogsPage() {
+  const { snapshot } = useAccess();
+  const { activeProject, activeStack } = useStackContext();
+  return <LogsReader key={JSON.stringify([snapshot?.userId, activeProject, activeStack])} />;
+}
+
+function LogsReader() {
   const { can } = useAccess();
   const canStream = can('OmnitronLogs.streamLogs');
   const canIngestion = can('OmnitronLogs.getIngestionStats');
   const canStats = can('OmnitronLogs.getLogStats');
-  const [ingestion, setIngestion] = useState<LogIngestionStats | null>(null);
-  const ingestionReading = readLogIngestion(ingestion);
-  useEffect(() => {
-    if (!canIngestion) return undefined;
-    let active = true;
-    let inFlight = false;
-    const poll = async () => {
-      if (inFlight) return;
-      inFlight = true;
-      try { const value = await logs.getIngestionStats(); if (active) setIngestion(value); }
-      catch { if (active) setIngestion(null); }
-      finally { inFlight = false; }
-    };
-    void poll();
-    const timer = setInterval(() => { void poll(); }, 5000);
-    return () => { active = false; clearInterval(timer); };
-  }, [canIngestion]);
+  const ingestion = usePolledResource(() => logs.getIngestionStats(), {
+    enabled: canIngestion, intervalMs: 5_000, resourceKey: Number(canIngestion),
+  });
+  const ingestionReading = readLogIngestion(ingestion.error ? null : ingestion.data);
   const theme = useTheme();
   const { activeProject, activeStack, namespacePrefixes, matchesNamespace } = useStackContext();
   const stacks = useActiveProjectStacks();
@@ -175,7 +167,7 @@ export default function LogsPage() {
   );
   const selectedLevels = useMemo(() => [...new Set(params.getAll('level'))], [params]);
   const [searchInput, setSearchInput] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const debouncedSearch = useDebounce(searchInput.trim(), SEARCH_DEBOUNCE);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [labelInput, setLabelInput] = useState('');
   const [selectedTimeRange, setTimeRangeKey] = useState<TimeRangeKey>('live');
@@ -183,93 +175,18 @@ export default function LogsPage() {
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
 
-  // ---- Data ----
-  const [logRows, setLogRows] = useState<LogEntryRow[]>([]);
-  const [levelCounts, setLevelCounts] = useState<LevelCount[]>([]);
-  // The app filter has two sources, kept apart because they mean different
-  // things: what is RUNNING in the active project, and what has LOGGED at any
-  // point. Both hold fully-namespaced names — the value the daemon actually
-  // stores in `logs.app` — and the short form is a display concern only.
-  const [loggedApps, setLoggedApps] = useState<string[]>([]);
-  const [total, setTotal] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // ---- Streaming ----
-  const [streaming, setStreaming] = useState(false);
-  const [tailLimited, setTailLimited] = useState(false);
+  const isLive = timeRangeKey === 'live';
   const [paused, setPaused] = useState(false);
   const [newCount, setNewCount] = useState(0);
-  const streamRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastTimestampRef = useRef<string | null>(null);
-  const newIdsRef = useRef<Set<string>>(new Set());
-  const viewGeneration = useRef(0);
-
-  // A late answer for another node must never appear under the new node's name.
-  useEffect(() => {
-    const generation = viewGeneration;
-    generation.current++;
-    setLogRows([]);
-    setTotal(0);
-    setHasMore(false);
-    setNewCount(0);
-    lastTimestampRef.current = null;
-    setTailLimited(false);
-    return () => { generation.current++; };
-  }, [app, logNamespaces, nodeFilter, selectedLevels, debouncedSearch, labelInput, timeRangeKey, customFrom, customTo]);
-
-  // ---- Scroll ----
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const isAtTopRef = useRef(true);
 
-  // ---- Search debounce ----
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-    searchTimerRef.current = setTimeout(() => {
-      setDebouncedSearch(searchInput);
-    }, SEARCH_DEBOUNCE);
-    return () => {
-      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-    };
-  }, [searchInput]);
-
-  // ---- Computed: is live mode ----
-  const isLive = timeRangeKey === 'live';
-
-  // Start streaming when entering live mode
-  useEffect(() => {
-    if (isLive && !paused) {
-      setStreaming(true);
-    } else {
-      setStreaming(false);
-    }
-  }, [isLive, paused]);
-
-  // ---- Apps that have logged ----
-  //
-  // `getLogStats` groups the whole table, so it is asked when the page opens
-  // and on Refresh — not on every change of filter, which it answers nothing
-  // about.
-  const fetchLoggedApps = useCallback(async () => {
-    if (!canStats) return;
-    try {
-      const s = await logs.getLogStats();
-      // Replaced, not unioned: `byApp` is the complete grouping of the log
-      // table, so a union only ever accumulated names that had already gone.
-      setLoggedApps(s.byApp.map((a) => a.app));
-    } catch {
-      /* the running apps still fill the filter */
-    }
-  }, [canStats]);
-
-  useEffect(() => {
-    fetchLoggedApps();
-  }, [fetchLoggedApps]);
+  // Grouping the entire store is only needed at entry and on explicit refresh.
+  const stats = usePolledResource(async () => (await logs.getLogStats()).byApp.map(item => item.app), {
+    enabled: canStats, paused: true, intervalMs: 15_000, resourceKey: Number(canStats),
+  });
+  const loggedApps = stats.data;
 
   // ---- App filter options ----
   //
@@ -278,7 +195,7 @@ export default function LogsPage() {
     const known = daemonMode
       ? (canListDaemonApps ? daemonApps.data ?? [] : []).map(item => item.name)
       : stacksInScope(stacks, activeStack).flatMap(stack => stack.apps.map(item => item.handleKey));
-    const values = [...new Set([...known, ...loggedApps, ...legacy.available, ...(app ? [app] : [])])]
+    const values = [...new Set([...known, ...(loggedApps ?? []), ...legacy.available, ...(app ? [app] : [])])]
       .filter(name => matchesNamespace(name) || legacy.available.has(name)).sort();
 
     // Two values can render to one label — `main` and `acme/dev/main` both
@@ -297,203 +214,56 @@ export default function LogsPage() {
     });
   }, [daemonMode, canListDaemonApps, daemonApps.data, stacks, activeStack, loggedApps, legacy, app, matchesNamespace]);
 
-  // ---- Build filter ----
-  const buildFilter = useCallback(
-    (offset = 0) => {
-      const filter: Record<string, unknown> = {
-        limit: PAGE_SIZE,
-        offset,
-      };
-      if (app) filter['app'] = app;
-      if (activeProject) filter['appPrefixes'] = logNamespaces;
-      if (selectedLevels.length > 0) filter['level'] = selectedLevels;
-      if (debouncedSearch.trim()) filter['search'] = debouncedSearch.trim();
-
-      // The node filter is a COLUMN, not a label. It used to be folded into
-      // `labels` — where the daemon ignored the whole field, so choosing a
-      // node narrowed nothing while its chip stayed lit.
-      if (nodeFilter) filter['nodeId'] = nodeFilter;
-
-      const labels = parseLabelInput(labelInput);
-      if (labels && Object.keys(labels).length > 0) filter['labels'] = labels;
-
-      if (timeRangeKey === 'custom') {
-        if (customFrom) filter['from'] = new Date(customFrom).toISOString();
-        if (customTo) filter['to'] = new Date(customTo).toISOString();
-      } else if (timeRangeKey !== 'live') {
-        const range = TIME_RANGES.find((r) => r.key === timeRangeKey);
-        if (range && range.minutes > 0) {
-          filter['from'] = new Date(Date.now() - range.minutes * 60 * 1000).toISOString();
-        }
-      }
-
-      return filter;
-    },
-    [app, activeProject, logNamespaces, nodeFilter, selectedLevels, debouncedSearch, labelInput, timeRangeKey, customFrom, customTo],
-  );
-
-  // ---- Fetch logs (paginated mode) ----
-  const fetchLogs = useCallback(async () => {
-    const generation = viewGeneration.current;
-    try {
-      setLoading(true);
-      const result = await logs.queryLogs(buildFilter(0) as any);
-      if (generation !== viewGeneration.current) return;
-      setLogRows(result.entries);
-      setTotal(result.total);
-      setLevelCounts(result.byLevel);
-      setHasMore(result.hasMore);
-      setError(null);
-      newIdsRef.current.clear();
-
-      // Set last timestamp for streaming transition
-      if (result.entries.length > 0) {
-        lastTimestampRef.current = new Date(result.entries[0]!.timestamp).toISOString();
-      }
-    } catch (err: any) {
-      if (generation !== viewGeneration.current) return;
-      setError(err?.message ?? 'Failed to query logs');
-    } finally {
-      if (generation === viewGeneration.current) setLoading(false);
-    }
-  }, [buildFilter]);
-
-  // ---- Load more (older entries) ----
-  const loadMore = async () => {
-    const generation = viewGeneration.current;
-    setLoadingMore(true);
-    try {
-      const result = await logs.queryLogs(buildFilter(logRows.length) as any);
-      if (generation !== viewGeneration.current) return;
-      setLogRows((prev) => [...prev, ...result.entries]);
-      setHasMore(result.hasMore);
-    } catch (err: any) {
-      if (generation !== viewGeneration.current) return;
-      setError(err?.message ?? 'Failed to load more');
-    } finally {
-      setLoadingMore(false);
-    }
+  // Rows, counts and the inclusive live cursor share one identity. A denied
+  // read clears them together, including when loading the next history page.
+  const labels = parseLabelInput(labelInput);
+  const filter = {
+    ...(app && { app }),
+    ...(activeProject && { appPrefixes: logNamespaces }),
+    ...(selectedLevels.length && { level: selectedLevels }),
+    ...(debouncedSearch && { search: debouncedSearch }),
+    ...(nodeFilter && { nodeId: nodeFilter }),
+    ...(labels && { labels }),
   };
+  const ready = searchInput.trim() === debouncedSearch;
+  const key = ready ? JSON.stringify([filter, timeRangeKey, customFrom, customTo]) : null;
+  const live = usePolledResource<LogTail>(previous => readLogTail({ ...filter, tail: 100 }, previous), {
+    intervalMs: STREAM_INTERVAL, enabled: ready && isLive, paused, resourceKey: isLive ? key : null,
+  });
 
-  // ---- Initial fetch + re-fetch on filter change (non-live mode) ----
+  // Pagination is an explicit continuation of this exact page. A refresh or
+  // a new scope starts at offset zero and cannot consume an old continuation.
+  const append = useRef<LogQueryResult | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const history = usePolledResource<LogQueryResult>(async previous => {
+    const page = previous && append.current === previous ? previous : null;
+    append.current = null;
+    const range = TIME_RANGES.find(item => item.key === timeRangeKey);
+    const from = timeRangeKey === 'custom'
+      ? customFrom && new Date(customFrom).toISOString()
+      : range && new Date(Date.now() - range.minutes * 60_000).toISOString();
+    const result = await logs.queryLogs({
+      ...filter, limit: PAGE_SIZE, offset: page?.entries.length ?? 0,
+      ...(from && { from }),
+      ...(timeRangeKey === 'custom' && customTo && { to: new Date(customTo).toISOString() }),
+    });
+    return page ? { ...result, entries: [...page.entries, ...result.entries] } : result;
+  }, { intervalMs: STREAM_INTERVAL, paused: true, enabled: ready && !isLive, resourceKey: isLive ? null : key });
+
+  const loadMore = async () => {
+    append.current = history.data;
+    setLoadingMore(true);
+    try { await history.refresh(); } finally { setLoadingMore(false); }
+  };
+  const { loading, error, refresh } = isLive ? live : history;
+  const logRows = useMemo(() => live.data?.rows ?? history.data?.entries ?? [], [live.data, history.data]);
+  const { total = 0, hasMore = false, byLevel: levelCounts = [] } = history.data ?? {};
+  const tailLimited = live.data?.limited;
   useEffect(() => {
-    if (!isLive) {
-      fetchLogs();
-    }
-  }, [fetchLogs, isLive]);
-
-  // ---- Live streaming ----
-  const streamFilter = useMemo(() => {
-    // Every filter the paginated view applies, minus the time range, which
-    // a live tail has no use for. It used to carry app, level and search
-    // only — so pressing Live silently widened the node and label filters
-    // while their chips stayed on screen, and the viewer answered a
-    // different question than the one it was showing.
-    const f: Record<string, unknown> = { tail: 100 };
-    if (app) f['app'] = app;
-    if (activeProject) f['appPrefixes'] = logNamespaces;
-    if (selectedLevels.length > 0) f['level'] = selectedLevels;
-    if (debouncedSearch.trim()) f['search'] = debouncedSearch.trim();
-    if (nodeFilter) f['nodeId'] = nodeFilter;
-
-    const labels = parseLabelInput(labelInput);
-    if (labels && Object.keys(labels).length > 0) f['labels'] = labels;
-
-    return f;
-  }, [app, activeProject, logNamespaces, selectedLevels, debouncedSearch, nodeFilter, labelInput]);
-
-  // Initial live fetch
-  useEffect(() => {
-    if (!isLive) return undefined;
-    let active = true;
-    (async () => {
-      try {
-        setLoading(true);
-        const entries: LogEntryRow[] = await logs.streamLogs(streamFilter as any);
-        if (!active) return;
-        // Newest first
-        const reversed = [...entries].reverse();
-        setLogRows(reversed);
-        setTotal(entries.length);
-        setHasMore(false);
-        setError(null);
-        newIdsRef.current.clear();
-        if (entries.length > 0) {
-          lastTimestampRef.current = new Date(entries[entries.length - 1]!.timestamp).toISOString();
-        }
-      } catch (err: any) {
-        if (!active) return;
-        setError(err?.message ?? 'Failed to stream logs');
-      } finally {
-        if (active) setLoading(false);
-      }
-    })();
-    return () => { active = false; };
-  }, [isLive, streamFilter]);
-
-  // Polling interval for live mode
-  useEffect(() => {
-    if (streamRef.current) {
-      clearInterval(streamRef.current);
-      streamRef.current = null;
-    }
-
-    if (!streaming || paused) return undefined;
-
-    let active = true;
-    let pending = false;
-
-    streamRef.current = setInterval(async () => {
-      if (pending) return;
-      pending = true;
-      try {
-        const since = lastTimestampRef.current;
-        const filter = { ...streamFilter, tail: LIVE_TAIL_SIZE, ...(since ? { since } : {}) };
-
-        const entries: LogEntryRow[] = await logs.streamLogs(filter);
-        if (!active) return;
-        setError(null);
-        if (entries.length === LIVE_TAIL_SIZE) setTailLimited(true);
-        if (entries.length === 0) return;
-
-        // Deduplicate by id
-        const existingIds = new Set(logRows.map((l) => l.id));
-        const fresh = entries.filter((e) => !existingIds.has(e.id));
-        if (fresh.length === 0) return;
-
-        // Track new entries for animation
-        fresh.forEach((e) => newIdsRef.current.add(e.id));
-        // Auto-clear animation markers after 2s
-        setTimeout(() => {
-          fresh.forEach((e) => newIdsRef.current.delete(e.id));
-        }, 2000);
-
-        lastTimestampRef.current = new Date(fresh[fresh.length - 1]!.timestamp).toISOString();
-
-        setLogRows((prev) => {
-          // Newest first — prepend fresh entries (reversed so newest is at index 0)
-          const merged = [...fresh.reverse(), ...prev];
-          // Keep first 2000 entries to avoid memory bloat
-          return merged.length > 2000 ? merged.slice(0, 2000) : merged;
-        });
-
-        setTotal((prev) => prev + fresh.length);
-
-        if (!isAtTopRef.current) {
-          setNewCount((prev) => prev + fresh.length);
-        }
-      } catch {
-        if (active) setError('Live log stream unavailable. Retrying.');
-      } finally {
-        pending = false;
-      }
-    }, STREAM_INTERVAL);
-
-    return () => {
-      active = false;
-      if (streamRef.current) clearInterval(streamRef.current);
-    };
-  }, [streaming, paused, streamFilter, logRows]);
+    const fresh = live.data?.newIds.size;
+    if (!live.data) setNewCount(0);
+    else if (fresh && !isAtTopRef.current) setNewCount(value => value + fresh);
+  }, [live.data]);
 
   // Auto-scroll to top when new entries arrive (newest first)
   useEffect(() => {
@@ -534,7 +304,6 @@ export default function LogsPage() {
   const clearFilters = () => {
     setParams({ app: '' }, { replace: true });
     setSearchInput('');
-    setDebouncedSearch('');
     setLabelInput('');
     setTimeRangeKey('1h');
     setCustomFrom('');
@@ -619,14 +388,11 @@ export default function LogsPage() {
                 </Tooltip>
               )}
               <Tooltip title="Refresh (R)">
-                <IconButton data-console-command="refresh" aria-label="Refresh logs"
+                <IconButton data-console-command="refresh" aria-label="Refresh logs" disabled={!ready || loadingMore}
                   size="small"
                   onClick={() => {
-                    if (isLive) {
-                      lastTimestampRef.current = null;
-                    }
-                    fetchLogs();
-                    fetchLoggedApps();
+                    void refresh();
+                    if (canStats) void stats.refresh();
                     if (canListDaemonApps) void daemonApps.refresh();
                   }}
                 >
@@ -914,7 +680,7 @@ export default function LogsPage() {
           )}
         </Stack>
 
-        {streaming && !paused && (
+        {isLive && !paused && !error && (
           <Typography
             variant="caption"
             sx={{
@@ -932,13 +698,12 @@ export default function LogsPage() {
       {/* Error banner                                                       */}
       {/* ================================================================== */}
       {error && (
-        <Alert closable
+        <Alert
           severity="error"
           variant="outlined"
-          onClose={() => setError(null)}
           sx={{ mb: 1, fontFamily: MONO, fontSize: 12 }}
         >
-          {error}
+          {error}{logRows.length > 0 && " Showing the last received entries."}
         </Alert>
       )}
       {/* ================================================================== */}
@@ -1012,7 +777,7 @@ export default function LogsPage() {
                 />
               ))}
             </Stack>
-          ) : logRows.length === 0 ? (
+          ) : error && !logRows.length ? null : logRows.length === 0 ? (
             <Stack
               sx={{
                 alignItems: "center",
@@ -1071,7 +836,7 @@ export default function LogsPage() {
 
               {/* Log rows — newest at bottom for live, newest at top for paginated */}
               {logRows.map((log) => (
-                <LogEntryRowView key={log.id} log={log} selectedApp={app} isNew={newIdsRef.current.has(log.id)} nodeNames={nodeNameById} />
+                <LogEntryRowView key={log.id} log={log} selectedApp={app} isNew={live.data?.newIds.has(log.id) ?? false} nodeNames={nodeNameById} />
               ))}
             </>
           )}

@@ -52,6 +52,7 @@ import type {
   INodeStatus, INodeWithStatus, IMeshNodeStatus, INodeIndicators, INodeSyncStatus, INodeRelayStats, INodeClusterState,
   INodeDaemonAnswer, DaemonStatusDto, AggregatedHealthDto, NodeUpgradeProgress as INodeUpgradeProgress,
 } from '@omnitron-dev/omnitron/dto/services';
+import { isAccessDenied } from 'src/utils/rpc-error';
 import { verdictOf, omnitronVerdict, firstReason, clusterDisagreement, clusterAuthorityProblems, clusterParticipation, type LayerVerdict } from 'src/utils/node-diagnosis';
 import { omnitronFinding } from '@omnitron-dev/omnitron/node-check';
 import { runtimeRoleVersions } from '@omnitron-dev/omnitron/dto/services';
@@ -130,6 +131,7 @@ function isStale(iso: string | undefined): boolean {
 // =============================================================================
 
 interface SshKeyInfo { name: string; path: string; type: string }
+const NO_SSH_KEYS: SshKeyInfo[] = [];
 
 /** The operator-tunable half of how the fleet is checked. */
 interface NodeCheckConfig {
@@ -1763,8 +1765,15 @@ function NodeDialog({ open, onClose, onSubmit, editNode, sshKeys, loading, error
         runtime: editNode.runtime, daemonPort: editNode.daemonPort, tags: editNode.tags.join(', '),
       });
     } else {
-      setForm({ ...INITIAL_FORM, sshPrivateKey: sshKeys[0]?.path ?? '' });
+      setForm(INITIAL_FORM);
     }
+  }, [editNode, open]);
+
+  // A change in discovery rights cannot discard an unrelated draft.
+  useEffect(() => {
+    if (!open || editNode) return;
+    setForm(previous => sshKeys.some(key => key.path === previous.sshPrivateKey)
+      ? previous : { ...previous, sshPrivateKey: sshKeys[0]?.path ?? '' });
   }, [editNode, sshKeys, open]);
 
   const up = (f: keyof NodeFormData, v: string | number) => setForm((p) => ({ ...p, [f]: v }));
@@ -2042,7 +2051,9 @@ function NodeDirectory() {
   const readUptime = can('OmnitronNodes.getUptimeBar');
   const readHistoryConfig = readUptime && can('OmnitronNodes.getHistoryConfig');
   const [nodeList, setNodeList] = useState<INodeWithStatus[]>([]);
-  const [sshKeys, setSshKeys] = useState<SshKeyInfo[]>([]);
+  const keys = usePolledResource(async () => nodesRpc.listSshKeys(), {
+    enabled: mayListSshKeys, paused: true, intervalMs: 0, resourceKey: Number(mayListSshKeys),
+  });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const refreshInFlight = useRef(false);
@@ -2074,13 +2085,16 @@ function NodeDirectory() {
   const nodeListRef = useRef<INodeWithStatus[]>([]);
   nodeListRef.current = nodeList;
 
-  const [mesh, setMesh] = useState<Record<string, IMeshNodeStatus>>({});
+  const directoryReading = useRef(0);
+  const uptimeReading = useRef(0);
   const clusterReading = useRef(0);
   const [clusterStates, setClusterStates] = useState<Record<string, INodeClusterState>>({});
 
   const fetchNodes = useCallback(async () => {
+    const generation = ++directoryReading.current;
     try {
       const list: INodeWithStatus[] = await nodesRpc.listNodes();
+      if (generation !== directoryReading.current) return nodeListRef.current;
       setNodeList(list);
       setListError(null);
       if (!readChecks) return list;
@@ -2090,37 +2104,42 @@ function NodeDirectory() {
         id: node.id,
         at: (await nodesRpc.getCheckHistory({ nodeId: node.id, limit: 1 }))[0]?.checkedAt ?? null,
       })));
+      if (generation !== directoryReading.current) return nodeListRef.current;
       const recorded: Record<string, string | null> = {};
       let failure: string | null = null;
-      for (const result of latest) {
+      latest.forEach((result, index) => {
         if (result.status === 'fulfilled') recorded[result.value.id] = result.value.at;
-        else failure ??= result.reason?.message ?? 'Could not read the latest recorded checks';
-      }
+        else {
+          if (isAccessDenied(result.reason)) recorded[list[index]!.id] = null;
+          failure ??= result.reason?.message ?? 'Could not read the latest recorded checks';
+        }
+      });
       setLastCheckAt(previous => ({ ...previous, ...recorded }));
       setChecksError(failure);
       return list;
     } catch (err) {
-      // Keep whatever was on screen. This page polls, so blanking the list
-      // on a failed call means one bad poll reports an EMPTY FLEET — on the
-      // page whose entire job is to show the fleet, and indistinguishably
-      // from a fleet with nothing registered. The last good answer plus a
-      // visible reason is strictly more information than an empty grid.
+      if (generation !== directoryReading.current) return nodeListRef.current;
       setListError((err as Error)?.message ?? 'Could not reach the daemon');
-      return nodeListRef.current;
-    } finally { setLoading(false); }
+      if (!isAccessDenied(err)) return nodeListRef.current;
+      // An earlier poll may still be waiting for this directory's per-node history.
+      ++uptimeReading.current;
+      ++clusterReading.current;
+      setNodeList([]);
+      setLastCheckAt({});
+      setUptimeBars({});
+      setClusterStates({});
+      setDiagnoseNode(null);
+      setConfirmRemoveId(null);
+      return [];
+    } finally {
+      if (generation === directoryReading.current) setLoading(false);
+    }
   }, [readChecks]);
 
-  const fetchMesh = useCallback(async () => {
-    if (!readMesh) return;
-    try {
-      const rows: IMeshNodeStatus[] = await nodesRpc.getMeshStatus();
-      setMesh(Object.fromEntries(rows.map((r) => [r.nodeId, r])));
-    } catch {
-      // Left as it was. An unanswered call says nothing about whether a node
-      // is replicating, and showing "not joined" because the daemon was busy
-      // reports an outage this page invented.
-    }
-  }, [readMesh]);
+  const mesh = usePolledResource(async () => {
+    const rows = await nodesRpc.getMeshStatus();
+    return Object.fromEntries(rows.map(row => [row.nodeId, row]));
+  }, { enabled: readMesh, intervalMs: 15_000, resourceKey: Number(readMesh) });
 
   // Sample each participant directly. A newer manual refresh supersedes any slower previous poll.
   const fetchClusterStates = useCallback(async (nodes: INodeWithStatus[]) => {
@@ -2142,7 +2161,9 @@ function NodeDirectory() {
 
   const fetchUptimeBars = useCallback(async (nodes: INodeWithStatus[]) => {
     if (!readUptime) return;
+    const generation = ++uptimeReading.current;
     const results: Record<string, UptimeBucket[]> = {};
+    const denied: string[] = [];
     let failure: string | null = null;
     await Promise.allSettled(nodes.map(async (node) => {
       try {
@@ -2160,20 +2181,18 @@ function NodeDirectory() {
         // made on the strength of one failed call. And it swallowed the
         // reason entirely: a bar that is empty because the query failed and
         // one that is empty because the node is new are the same picture.
+        if (isAccessDenied(err)) denied.push(node.id);
         failure ??= (err as Error)?.message ?? 'Could not load uptime history';
       }
     }));
-    // Merge, so a node whose call failed keeps the bars it had.
-    setUptimeBars((previous) => ({ ...previous, ...results }));
+    if (generation !== uptimeReading.current) return;
+    setUptimeBars(previous => {
+      const next = { ...previous, ...results };
+      for (const id of denied) delete next[id];
+      return next;
+    });
     setBarsError(failure);
   }, [readUptime]);
-
-  const fetchSshKeys = useCallback(async () => {
-    if (!mayListSshKeys) { setSshKeys([]); return; }
-    // Same reasoning, higher stakes: the key list feeds the Add Node dialog,
-    // and "no keys" invites an operator to add one that already exists.
-    try { setSshKeys(await nodesRpc.listSshKeys()); } catch { /* keep the last good list */ }
-  }, [mayListSshKeys]);
 
   // The shared daemon socket. The store's refcount keeps it alive across
   // page changes; this page used to poll blind while the daemon pushed a
@@ -2187,12 +2206,6 @@ function NodeDirectory() {
   // With the socket up the poll is only a safety net. Without it, it is the
   // whole mechanism — so it keeps the old cadence.
   usePollingEffect(() => void fetchNodes(), { intervalMs: wsConnected ? 120_000 : 30_000 });
-
-  // Mesh membership on its own tick, and a faster one than the node list.
-  // It changes for reasons the node list never hears about — a tunnel drops,
-  // a credential expires, a reconnect succeeds — and none of those produce
-  // the events that refresh the list.
-  usePollingEffect(() => void fetchMesh(), { intervalMs: 15_000 });
 
   // Who each node thinks leads the fleet. Slower than the mesh tick: an
   // election settles in seconds and a disagreement that outlives a minute is
@@ -2223,11 +2236,6 @@ function NodeDirectory() {
     void fetchClusterStates(nodeListRef.current);
     if (nodeIdKey) void fetchUptimeBars(nodeListRef.current);
   }, [nodeIdKey, fetchClusterStates, fetchUptimeBars]);
-
-  useEffect(() => {
-    // SSH keys change only when an operator edits them; once is enough.
-    void fetchSshKeys();
-  }, [fetchSshKeys]);
 
   useEffect(() => {
     // Daemon configuration; it changes when the daemon is reconfigured, which
@@ -2323,6 +2331,10 @@ function NodeDirectory() {
   const handleOpenEdit = useCallback((n: INodeWithStatus) => { setEditNode(n); setSubmitError(null); setDialogOpen(true); }, []);
   const handleCloseDialog = useCallback(() => { setDialogOpen(false); setEditNode(null); setSubmitError(null); }, []);
 
+  useEffect(() => {
+    if (editNode && !nodeList.some(node => node.id === editNode.id)) handleCloseDialog();
+  }, [editNode, nodeList, handleCloseDialog]);
+
   const handleSubmit = useCallback(async (form: NodeFormData) => {
     setSubmitting(true);
     setSubmitError(null);
@@ -2379,7 +2391,7 @@ function NodeDirectory() {
               onClick={async () => {
                 if (refreshInFlight.current) return;
                 refreshInFlight.current = true; setRefreshing(true);
-                try { const n = await fetchNodes(); await Promise.all([fetchUptimeBars(n), fetchMesh(), fetchClusterStates(n)]); }
+                try { const n = await fetchNodes(); await Promise.all([fetchUptimeBars(n), readMesh && mesh.refresh(), fetchClusterStates(n)]); }
                 finally { refreshInFlight.current = false; setRefreshing(false); }
               }}><RefreshIcon sx={{ fontSize: 18 }} /></IconButton></Tooltip>
             <Can permission="OmnitronNodes.addNode"><Button variant="contained" size="small" startIcon={<PlusIcon sx={{ fontSize: 18 }} />} onClick={handleOpenAdd}>
@@ -2402,15 +2414,16 @@ function NodeDirectory() {
 
       {listError && (
         <FormAlert severity="warning" onClose={() => setListError(null)}>
-          Could not refresh the node list — {listError}. The cards below are the
-          last state the daemon reported.
+          Could not refresh the node list — {listError}.
+          {nodeList.length > 0 && ' The cards below are the last state the daemon reported.'}
         </FormAlert>
       )}
 
+      {mesh.error && <FormAlert severity="warning">Could not refresh mesh membership — {mesh.error}.</FormAlert>}
+
       {historyError && (
         <FormAlert severity="warning" onClose={() => { setBarsError(null); setChecksError(null); }}>
-          Could not refresh the uptime history — {historyError}. The strips below are
-          the last aggregation that arrived, and may be behind the cards.
+          Could not refresh the uptime history — {historyError}. Available strips may be out of date.
         </FormAlert>
       )}
 
@@ -2434,7 +2447,7 @@ function NodeDirectory() {
               <NodeCard node={node} onEdit={handleOpenEdit} onRemove={setConfirmRemoveId}
                 onCheckSsh={handleCheckSsh} onDiagnose={setDiagnoseNode} checking={checkingId === node.id}
                 uptimeData={uptimeBars[node.id] ?? []} lastCheckAt={readChecks ? lastCheckAt[node.id] ?? null : null}
-                newest={newestInFleet} mesh={mesh[node.id]} />
+                newest={newestInFleet} mesh={mesh.data?.[node.id]} />
             </Grid>
           ))}
         </Grid>
@@ -2464,7 +2477,7 @@ function NodeDirectory() {
       </Dialog>
 
       <Can permission={editNode ? "OmnitronNodes.updateNode" : "OmnitronNodes.addNode"}><NodeDialog open={dialogOpen} onClose={handleCloseDialog} onSubmit={handleSubmit}
-        editNode={editNode} sshKeys={sshKeys} loading={submitting}
+        editNode={editNode} sshKeys={keys.data ?? NO_SSH_KEYS} loading={submitting}
         error={submitError} onDismissError={() => setSubmitError(null)} /></Can>
 
       <Can permission="OmnitronNodes.setCheckConfig"><CheckSettingsDialog

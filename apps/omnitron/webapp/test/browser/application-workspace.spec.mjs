@@ -299,3 +299,194 @@ test('a remote topology placement opens only its own registry log stream', async
   await expect(page.getByText('The log stream for this placement is unconfirmed.')).toBeVisible();
   expect(calls.filter(c => c.method === 'OmnitronLogs.streamLogs' && c.arg.app === 'alpha/deployed/api' && !c.arg.nodeId)).toEqual([]);
 });
+
+test('readiness follows the current launch and sends keyboard focus to the scoped log tab', async ({ page, context, url }) => {
+  const local = { ...processes[2], generation: 'launch-b' };
+  let generation = 'launch-a';
+  let healthCalls = 0;
+  const calls = await setup(context, ['OmnitronDaemon.getApp', 'OmnitronDaemon.getHealth', 'OmnitronLogs.streamLogs'], {
+    'OmnitronDaemon.getApp': () => local,
+    'OmnitronDaemon.getHealth': () => {
+      healthCalls++;
+      return { timestamp: Date.now(), apps: { [local.name]: {
+        generation, status: generation === 'launch-b' ? 'unhealthy' : 'healthy',
+        checks: generation === 'launch-b'
+          ? [{ name: 'cache', status: 'pass' }, { name: 'queue', status: 'fail', message: 'No free workers' }]
+          : [{ name: 'previous launch', status: 'pass' }],
+      } } };
+    },
+    'OmnitronLogs.streamLogs': [],
+  });
+  await page.setViewportSize({ width: 320, height: 850 });
+  await page.goto(url + resource);
+  const readiness = page.getByRole('region', { name: 'Application readiness' });
+  await expect(readiness).toContainText('Unverified');
+  await expect(readiness).not.toContainText('previous launch');
+  generation = 'launch-b';
+  await readiness.getByRole('button', { name: 'Retry' }).click();
+  await expect(readiness).toContainText('No free workers');
+  await expect(readiness).toContainText('1/2 checks passed');
+  await expect(readiness.getByText('cache', { exact: true })).not.toBeVisible();
+  await readiness.getByText('Passed checks (1)').press('Enter');
+  await expect(readiness.getByText('cache', { exact: true })).toBeVisible();
+  await readiness.getByRole('button', { name: 'View logs' }).press('Enter');
+  await expect(page.getByRole('tab', { name: 'Logs' })).toBeFocused();
+  await expect(page).toHaveURL(url + resource + '?tab=logs');
+  await expect(page.locator('#nprogress')).toHaveCount(0);
+  await expect(page.getByText(/No log entries from this application/)).toBeVisible();
+  const before = healthCalls;
+  await page.getByRole('button', { name: 'Refresh logs' }).click();
+  await expect.poll(() => calls.filter(c => c.method === 'OmnitronLogs.streamLogs').length).toBeGreaterThanOrEqual(2);
+  expect(healthCalls).toBe(before);
+  await page.goBack();
+  await expect(readiness).toContainText('unhealthy');
+  expect(await page.getByRole('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+});
+
+test('a changed log filter discards the old response, cursor and disclosure', async ({ page, context, url }) => {
+  const event = (id, message) => ({ id, app: processes[2].name, timestamp: '2026-01-11T12:00:00.000Z', level: 'info', message });
+  let done;
+  const pending = new Promise(resolve => { done = resolve; });
+  let blocked = false;
+  const queries = [];
+  await setup(context, ['OmnitronDaemon.getApp', 'OmnitronLogs.streamLogs'], {
+    'OmnitronLogs.streamLogs': query => {
+      queries.push(query);
+      if (!query.search) return [event('one', 'Initial event')];
+      if (query.search === 'old') return pending;
+      if (blocked) return new Error('Log storage busy');
+      return [event('two', 'New event'), { ...event('three', 'Remote event'), nodeId: 'remote', timestamp: '2026-01-11T14:00:00.000Z' }];
+    },
+  });
+  await page.goto(url + resource + '?tab=logs');
+  const logs = page.getByRole('region', { name: 'Application log entries' });
+  await logs.getByText('Initial event').click();
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  const search = page.getByRole('searchbox', { name: 'Search application logs' });
+  await search.fill('old');
+  await expect.poll(() => queries.at(-1)?.search).toBe('old');
+  await search.fill('new');
+  await expect(logs).toContainText('New event');
+  done([event('four', 'Late event')]);
+  expect(queries.at(-1)).toEqual({ app: 'archive/local/api', tail: 200, search: 'new' });
+  blocked = true;
+  await page.getByRole('button', { name: 'Refresh logs' }).click();
+  await expect(page.getByText(/Log refresh failed/)).toBeVisible();
+  await expect(logs).toContainText('New event');
+  await expect(logs).not.toContainText(/Initial event|Late event|Remote event/);
+  expect(queries.at(-1)).toMatchObject({ since: '2026-01-11T12:00:00.000Z', tail: 50, search: 'new' });
+
+  await page.route('**/netron/invoke', route => {
+    const { id, method } = route.request().postDataJSON();
+    return method !== 'streamLogs' ? route.fallback() : route.fulfill({
+      json: { id, success: false, error: { code: '403', message: 'Access revoked' } },
+    });
+  });
+  await page.getByRole('button', { name: 'Refresh logs' }).click();
+  await expect(page.getByText(/Application logs unavailable/)).toBeVisible();
+  await expect(page.getByText('New event')).toHaveCount(0);
+});
+
+test('metrics use one exact local history, preserve measured zero and clear a successful empty refresh', async ({ page, context, url }) => {
+  const history = [];
+  let empty = false;
+  const local = processes[2].name;
+  const calls = await setup(context, ['OmnitronDaemon.getApp', 'OmnitronDaemon.getMetrics', 'OmnitronMetrics.querySeries'], {
+    'OmnitronDaemon.getMetrics': () => ({ apps: empty ? {} : { [local]: { cpu: 0, memory: 0, traffic: 'not-reported' } } }),
+    'OmnitronMetrics.querySeries': query => {
+      history.push(query);
+      const row = { app: local, name: 'cpu_percent', points: [{ timestamp: query.to - 1000, value: 7.1 }] };
+      return empty ? [] : [row, { ...row, labels: { node: 'another' } }, { ...row, app: 'beta/dev/api' }];
+    },
+  });
+  await page.setViewportSize({ width: 320, height: 850 });
+  await page.goto(url + resource + '?tab=metrics');
+  const panel = page.getByRole('tabpanel', { name: 'Metrics' });
+  await expect(panel.getByRole('heading', { name: '0.0%', exact: true })).toBeVisible();
+  await expect(panel.getByRole('heading', { name: '0 B', exact: true })).toBeVisible();
+  await expect(panel.getByRole('button', { name: /api, 7.1%/ })).toHaveCount(1);
+  expect(history).toHaveLength(1);
+  expect(history[0]).toMatchObject({ apps: [local], names: ['cpu_percent', 'memory_bytes'], interval: '10s' });
+  expect(calls.filter(call => call.method === 'OmnitronDaemon.getMetrics')).toHaveLength(1);
+  await panel.getByRole('button', { name: 'Data', exact: true }).first().press('Enter');
+  await expect(panel.getByRole('region', { name: 'CPU usage data' })).toContainText('7.1%');
+  expect(await page.getByRole('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  empty = true;
+  await panel.getByRole('button', { name: 'Refresh metrics' }).click();
+  await expect(panel.getByText(/no current readings/)).toBeVisible();
+  await expect(panel.getByRole('heading', { name: '0.0%', exact: true })).toHaveCount(0);
+  await expect(panel.getByText('No samples in this window')).toHaveCount(2);
+  await expect(panel.getByText('7.1%')).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: 'Logs' })).toHaveCount(0);
+});
+
+test('a new launch retires outstanding diagnostics and health checks for the same handle', async ({ page, context, url }) => {
+  let generation = 'prior';
+  let release;
+  const prior = new Promise(resolve => { release = resolve; });
+  const handle = processes[2].name;
+  const calls = await setup(context, ['OmnitronDaemon.getApp', 'OmnitronDaemon.getHealth', 'OmnitronDaemon.inspect'], {
+    'OmnitronDaemon.getApp': () => ({ ...processes[2], generation }),
+    'OmnitronDaemon.getHealth': async () => {
+      const atStart = generation;
+      if (atStart === 'prior') await prior;
+      return { timestamp: Date.now(), apps: { [handle]: {
+        generation: atStart, status: 'healthy', checks: [{ name: 'probe-' + atStart, status: 'pass' }],
+      } } };
+    },
+    'OmnitronDaemon.inspect': async () => {
+      const atStart = generation;
+      if (atStart === 'prior') await prior;
+      return { name: handle, status: 'online', pid: processes[2].pid, memory: { rss: 0, heapTotal: 0 }, pools: [],
+        children: [{ name: 'worker', serviceName: 'service-' + atStart }] };
+    },
+  });
+  await page.goto(url + resource);
+  await expect.poll(() => calls.filter(call => ['OmnitronDaemon.inspect', 'OmnitronDaemon.getHealth'].includes(call.method)).length).toBe(2);
+  generation = 'current';
+  await page.getByRole('button', { name: 'Refresh application' }).click();
+  await expect(page.getByText('service-current')).toBeVisible();
+  await expect(page.getByText('probe-current')).toBeVisible();
+  release();
+  await page.getByRole('button', { name: 'Refresh application' }).click();
+  await expect.poll(() => calls.filter(call => call.method === 'OmnitronDaemon.inspect').length).toBeGreaterThanOrEqual(3);
+  await expect(page.getByText(/service-prior|probe-prior/)).toHaveCount(0);
+  await expect(page.getByText('service-current')).toBeVisible();
+});
+
+test('a late log reply cannot cross workspaces with the same application name', async ({ page, context, url }) => {
+  const [first, second] = [processes[2].name, processes[1].name];
+  const entry = app => ({ id: '1', app, timestamp: '2026-01-11T09:12:34.000Z', level: 'info', message: 'Message from ' + app });
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const calls = await setup(context, undefined, {
+    'OmnitronLogs.streamLogs': ({ app }) => app === first ? pending : [entry(app)],
+  });
+
+  await page.goto(url);
+  const table = page.getByRole('table', { name: 'Applications' });
+  const visit = async workspace => {
+    await table.getByRole('row', { name: workspace }).getByRole('link', { name: 'api' }).click();
+    await page.getByRole('tab', { name: 'Logs' }).click();
+  };
+  await visit(/alpha\/research/);
+  const read = handle => calls.filter(call => call.method === 'OmnitronLogs.streamLogs' && call.arg.app === handle);
+  await expect.poll(() => read(first).length).toBe(1);
+  await page.goBack();
+  await expect(page).toHaveURL(url + resource);
+  await page.goBack();
+  await visit(/beta\/dev/);
+  await expect(page.getByText('Message from ' + second)).toBeVisible();
+  const completed = page.waitForResponse(response => {
+    if (!response.url().endsWith('/netron/invoke')) return false;
+    const { method, input } = response.request().postDataJSON();
+    return method === 'streamLogs' && input[0].app === first;
+  });
+  release([entry(first)]);
+  await completed;
+  await page.getByRole('button', { name: 'Refresh logs' }).click();
+  await expect.poll(() => read(second).length).toBeGreaterThanOrEqual(2);
+  await expect(page.getByText('Message from ' + first)).toHaveCount(0);
+  await expect(page.getByText('Message from ' + second)).toBeVisible();
+  expect(read(second)[0].arg).toEqual({ app: second, tail: 200 });
+});

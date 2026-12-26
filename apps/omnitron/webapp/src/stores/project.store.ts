@@ -3,7 +3,7 @@
 import { isLostRpcAcknowledgement } from '@omnitron-dev/omnitron/dto/services';
 import { readStackStart } from '@omnitron-dev/omnitron/release-reading';
 import { create } from 'zustand';
-import { isRpcTimeout } from '../utils/rpc-error';
+import { isAccessDenied, isRpcTimeout } from '../utils/rpc-error';
 export { isRpcTimeout } from '../utils/rpc-error';
 import { useShallow } from 'zustand/shallow';
 import { invokeStackLifecycle, project as projectRpc } from '../netron/client';
@@ -203,7 +203,10 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     const request = projectRpc.listProjects().then(projects => {
       if (generation === projectGeneration) set({ projects, hasProjectSnapshot: true, loading: false });
     }).catch((err: Error) => {
-      if (generation === projectGeneration) set({ error: err.message, loading: false });
+      if (generation === projectGeneration) set({
+        error: err.message, loading: false,
+        ...(isAccessDenied(err) && { projects: [], hasProjectSnapshot: false }),
+      });
     });
     projectRequest = request;
     try { await request; } finally {
@@ -253,7 +256,15 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       return stacks;
     } catch (err) {
       if (generation === inventoryGeneration) {
-        set(state => ({ stackReadErrors: { ...state.stackReadErrors, [projectName]: (err as Error).message } }));
+        set(state => {
+          const stackReadErrors = { ...state.stackReadErrors, [projectName]: (err as Error).message };
+          if (!isAccessDenied(err)) return { stackReadErrors };
+          // The caller may still read other projects. An absent observation is
+          // different from a successful response with no configured stacks.
+          const stacksByProject = { ...state.stacksByProject };
+          delete stacksByProject[projectName];
+          return { stackReadErrors, stacksByProject };
+        });
       }
       return null;
     }

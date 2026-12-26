@@ -117,7 +117,7 @@ export function usePollingEffect(
 }
 
 export function usePolledResource<T>(
-  fetcher: () => Promise<T>,
+  fetcher: (previous: NoInfer<T> | null) => Promise<T>,
   { intervalMs, enabled = true, paused = false, describeError, pauseWhileHidden = true, resourceKey = null }: UsePolledResourceOptions
 ): PolledResource<T> {
   // The fetcher is read through a ref so a caller need not memoise it: an
@@ -132,7 +132,7 @@ export function usePolledResource<T>(
   const resource = useMemo(() => {
     let notify: (() => void) | undefined;
     const runner = new PollRunner<T>({
-      fetcher: () => fetcherRef.current(),
+      fetcher: previous => fetcherRef.current(previous),
       onState: () => notify?.(),
       ...(describeRef.current && { describeError: (err) => describeRef.current!(err) }),
     });

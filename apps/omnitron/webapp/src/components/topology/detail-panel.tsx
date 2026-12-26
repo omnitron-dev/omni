@@ -3,7 +3,7 @@
  * Slides in when a node is selected in the topology view.
  */
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import Box from '@mui/material/Box';
 import Drawer from '@mui/material/Drawer';
 import Typography from '@mui/material/Typography';
@@ -26,9 +26,8 @@ import { serviceState, useTopologyStore } from './topology-store';
 import { getStatusColor } from './shared-styles';
 import { formatUptime, formatTimestamp } from 'src/utils/formatters';
 import { daemon, logs, metrics } from 'src/netron/client';
-import { usePolledResource, usePollingEffect } from 'src/hooks/use-polled-resource';
+import { usePolledResource } from 'src/hooks/use-polled-resource';
 import type { AppNodeData, InfraNodeData, GatewayNodeData, ServerNodeData } from './topology-store';
-import type { LogEntryRow } from '@omnitron-dev/omnitron/dto/services';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
 
 // ---------------------------------------------------------------------------
@@ -359,27 +358,11 @@ function ServerOverview({ data }: { data: ServerNodeData }) {
 // ---------------------------------------------------------------------------
 
 function LogsTab({ app, nodeId }: TopologyLogTarget) {
-  const [logEntries, setLogEntries] = useState<LogEntryRow[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const fetchLogs = useCallback(async () => {
-    try {
-      const result = await logs.streamLogs({ app, ...(nodeId && { nodeId }), tail: 30 });
-      setLogEntries(result);
-      setError(null);
-    } catch (err) {
-      // Not `[]`. An empty log panel says "this app has been quiet", which
-      // is a statement an operator acts on by looking elsewhere. A failed
-      // fetch says nothing of the kind, and this polls every five seconds —
-      // so one bad call used to erase thirty lines someone was reading.
-      setError((err as Error)?.message ?? 'Could not read the log');
-    } finally {
-      setLoading(false);
-    }
-  }, [app, nodeId]);
-
-  usePollingEffect(() => void fetchLogs(), { intervalMs: 5_000 });
+  const { data, loading, error } = usePolledResource(
+    () => logs.streamLogs({ app, ...(nodeId && { nodeId }), tail: 30 }),
+    { intervalMs: 5_000, resourceKey: JSON.stringify([app, nodeId]) },
+  );
+  const logEntries = data ?? [];
 
   if (loading) {
     return (
@@ -728,6 +711,7 @@ function InfoRow({ label, children }: { label: string; children: React.ReactNode
         {label}
       </Typography>
       <Typography
+        component="div"
         variant="body2"
         sx={{
           fontSize: 13,

@@ -33,6 +33,12 @@ export function errorStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+/** A rejected read revokes the retained result for that resource. */
+export function isAccessDenied(error: unknown): boolean {
+  const status = errorStatus(error);
+  return status === 401 || status === 403;
+}
+
 /** A transport deadline is not evidence that the remote operation failed. */
 export function isRpcTimeout(err: unknown): boolean {
   const status = errorStatus(err);

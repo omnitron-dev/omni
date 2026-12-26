@@ -39,7 +39,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   rpc.permitted = true;
   rpc.available.mockResolvedValue({ available: true });
-  rpc.list.mockResolvedValue(rows);
+  rpc.list.mockReset().mockResolvedValue(rows);
   useAuthStore.setState({ user: { id: 'reader', username: 'admin', displayName: 'Admin', role: 'admin' } });
 });
 afterEach(cleanup);
@@ -177,4 +177,37 @@ it('discards an in-flight historical page after a filter change, even when retur
   await waitFor(() => expect(rpc.list).toHaveBeenLastCalledWith({ limit: 100 }));
   expect(screen.queryByText('stack · obsolete/project')).not.toBeInTheDocument();
   expect(screen.getByRole('status')).not.toHaveTextContent('Reading history');
+});
+
+it('denied history discards all audit pages and details without confusing denial with an empty trail', async () => {
+  const first = Array.from({ length: 100 }, (_, i) => ({ ...base, id: 'row-' + i }));
+  rpc.list.mockResolvedValueOnce(first).mockRejectedValueOnce(Error('Brief outage'))
+    .mockRejectedValueOnce(Object.assign(Error('Access withdrawn'), { code: '403' }))
+    .mockResolvedValueOnce([{ ...base, resourceId: 'current/event' }]);
+  render(view());
+  const older = await screen.findByRole('button', { name: 'Load older' });
+  await act(async () => { fireEvent.click(older); });
+  expect(screen.getByRole('table', { name: 'Audit events' })).toBeInTheDocument();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry older events' })); });
+  expect(await screen.findByText(/Access withdrawn/)).toBeInTheDocument();
+  expect(screen.queryByRole('table', { name: 'Audit events' })).toBeNull();
+  expect(screen.queryByText('Nothing recorded yet')).toBeNull();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh audit' })); });
+  expect(await screen.findByText('stack · current/event')).toBeInTheDocument();
+  expect(rpc.list).toHaveBeenLastCalledWith({ limit: 100 });
+});
+
+it('a denied historical read superseded by Refresh cannot erase newer audit data', async () => {
+  let refuse!: (reason: unknown) => void;
+  rpc.list.mockResolvedValueOnce(Array.from({ length: 100 }, (_, i) => ({ ...base, id: 'old-' + i })))
+    .mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; }))
+    .mockResolvedValueOnce([{ ...base, resourceId: 'new/event' }]);
+  render(view());
+  const older = await screen.findByRole('button', { name: 'Load older' });
+  await act(async () => { fireEvent.click(older); });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh audit' })); });
+  await screen.findByText('stack · new/event');
+  await act(async () => { refuse({ status: 403, message: 'Old refusal' }); });
+  expect(screen.getByText('stack · new/event')).toBeInTheDocument();
+  expect(screen.queryByText(/Old refusal/)).toBeNull();
 });

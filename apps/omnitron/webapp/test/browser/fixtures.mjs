@@ -27,7 +27,7 @@ export const test = base.extend({
     let server;
     try {
       await build(config);
-      server = await preview({ ...config, preview: { host: '127.0.0.1', port: 0 } });
+      server = await preview({ ...config, preview: { proxy: {}, host: '127.0.0.1', port: 0 } });
       await provide('http://127.0.0.1:' + server.httpServer.address().port);
     } finally {
       await server?.close();

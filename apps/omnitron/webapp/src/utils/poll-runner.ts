@@ -22,8 +22,10 @@
  * timers rather than a renderer.
  */
 
+import { isAccessDenied } from './rpc-error';
+
 export interface PollState<T> {
-  /** Last successful result. Kept across failures. */
+  /** Last successful result. Transient failures retain it. Access denials discard it. */
   data: T | null;
   /** Message from the most recent failure, cleared by the next success. */
   error: string | null;
@@ -32,8 +34,8 @@ export interface PollState<T> {
 }
 
 export interface PollRunnerOptions<T> {
-  /** Performs one fetch. */
-  readonly fetcher: () => Promise<T>;
+  /** A cursor may advance only from this runner’s last accepted result. */
+  readonly fetcher: (previous: NoInfer<T> | null) => Promise<T>;
   /** Called whenever the state changes. */
   readonly onState: (state: PollState<T>) => void;
   /** Turns an unknown throw into something worth showing. */
@@ -117,13 +119,15 @@ export class PollRunner<T> {
 
   private async read(): Promise<boolean> {
     try {
-      const data = await this.options.fetcher();
+      const data = await this.options.fetcher(this.state.data);
       if (this.stopped) return false;
       this.emit({ data, error: null, loading: false });
     } catch (err) {
       if (this.stopped) return false;
-      // Keep `data`: a failed poll must not blank a table someone is reading.
-      this.emit({ data: this.state.data, error: this.describeError(err), loading: false });
+      // An expired session or revoked grant invalidates previously authorized data,
+      // including the cursor used by a queued incremental read.
+      const data = isAccessDenied(err) ? null : this.state.data;
+      this.emit({ data, error: this.describeError(err), loading: false });
     }
 
     return true;

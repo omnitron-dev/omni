@@ -35,6 +35,29 @@ closes the reader session before building approved dependencies. After
 editing manifests, run it first with `--lockfile-only`, inspect the lockfile
 diff, then repeat without that option to install.
 
+### Verify a checkout
+
+Run these commands from the repository root after the frozen install.
+
+```sh
+pnpm exec xec verify --dry-run
+pnpm exec xec verify
+pnpm exec xec verify --ci --dry-run
+pnpm exec xec verify --ci
+```
+
+The local command checks the UI and Xec version inventory against the lockfile.
+It then runs the verification, archive and version comparison tests with local
+fixtures. It needs no network, controller, registry session or running services.
+
+`--ci` adds the Turbo workspace build and recursive package and application
+typechecks. It writes normal build outputs. Source scans, dependency audits,
+integration and browser suites, and release qualification remain separate jobs.
+
+Use `--dry-run` with either mode to print a JSON plan without executing steps.
+The plan includes `mode` and ordered `steps`, each with `name`, `command`,
+`args` and `timeoutMs`. A failed or cancelled step stops the sequence.
+
 ### Check UI package versions
 
 Use `pnpm exec xec check-ui-versions --offline` to inventory public Omnitron

@@ -20,12 +20,15 @@ import { RuntimeInstallation } from '../../src/daemon/runtime-installation.js';
 import { ExecutionJournal, writePrivateRecord } from '../../src/daemon/execution-journal.js';
 import { ProjectRegistry } from '../../src/project/registry.js';
 import { supervisorTransitionIntentDigest, type SupervisorTransition } from '../../src/daemon/supervisor-transition.js';
-import { prepareCertifiedRollback, inspectCandidateRollback, rollbackCertifiedCandidate, prepareReviewedBackendRecovery, checkReviewedBackendRecovery, inspectInterruptedActivation, inspectHeldBackendRecovery, acceptColdBackendRecovery, recoverReviewedBackend } from '../../src/daemon/reviewed-backend-recovery.js';
+import { prepareCertifiedRollback, inspectCandidateRollback, rollbackCertifiedCandidate, prepareReviewedBackendRecovery, checkReviewedBackendRecovery, checkPreparedSourceAdoption, inspectInterruptedActivation, inspectHeldBackendRecovery, acceptColdBackendRecovery, recoverReviewedBackend } from '../../src/daemon/reviewed-backend-recovery.js';
 
 const fake = vi.hoisted(() => ({ config: undefined as ManagedRuntime | undefined, artifact: undefined as BackendArtifact | undefined,
   snapshot: vi.fn(), prepare: vi.fn(), cancel: vi.fn(), launch: vi.fn(), daemon: vi.fn(), proof: vi.fn(), candidate: vi.fn(),
   children: [] as ChildProcess[], native: vi.fn(), certificate: vi.fn(), verifyEntry: vi.fn(), unchanged: vi.fn(), shutdown: vi.fn(),
-  userServices: vi.fn(), stoppedGroups: vi.fn(), adoption: vi.fn() }));
+  userServices: vi.fn(), stoppedGroups: vi.fn(), adoption: vi.fn(), loaded: vi.fn(), jobPid: vi.fn() }));
+vi.mock('../../src/commands/service-registration.js', async original => ({
+  ...await original<typeof import('../../src/commands/service-registration.js')>(), nativeLoaded: fake.loaded,
+}));
 vi.mock('../../src/daemon/user-service-recovery.js', () => ({
   readColdUserServices: fake.userServices, verifyColdUserServicesStopped: fake.stoppedGroups,
 }));
@@ -34,7 +37,7 @@ vi.mock('../../src/daemon/owner-reconciliation.js', async original => ({
 }));
 vi.mock('../../src/daemon/managed-runtime.js', async original => ({
   ...await original<typeof import('../../src/daemon/managed-runtime.js')>(), readManagedRuntime: async () => fake.config,
-  managedJobPid: async () => process.pid, verifyManagedIsolation: vi.fn(),
+  managedJobPid: fake.jobPid, verifyManagedIsolation: vi.fn(),
 }));
 vi.mock('@omnitron-dev/common/process-identity', async original => ({
   ...await original<typeof import('@omnitron-dev/common/process-identity')>(), readProcessLifetime: fake.native,
@@ -65,6 +68,7 @@ const instances: RuntimeInstallation[] = [];
 const stores: DaemonStateStore[] = [];
 beforeEach(() => {
   vi.resetAllMocks(); fake.native.mockReturnValue({ state: 'dead' }); fake.certificate.mockImplementation(async record => record);
+  fake.jobPid.mockResolvedValue(process.pid);
   fake.userServices.mockResolvedValue({ binding: 'c'.repeat(64), services: [] });
   // This fixture substitutes artifact verification, including reuse of its proof.
   // runtime-installation.test.ts exercises the real sealed bytes and private proof.
@@ -652,6 +656,44 @@ it('leaves the original ticket and hold untouched when native adoption refuses t
   expect(fake.cancel).not.toHaveBeenCalled();
   expect(fake.prepare).not.toHaveBeenCalled();
   expect(fake.children).toHaveLength(0);
+});
+
+it('checks the prepared grant, journal and native owner across adoption without requiring the unloaded guardian', async () => {
+  const f = await fixture('prepared');
+  const source = { pid: f.plan.guardianPid, file: f.plan.unit.file, body: f.plan.unit.before };
+  fake.loaded.mockReturnValue(false);
+  fake.jobPid.mockImplementation(async (_config, role) => {
+    if (role !== 'owner') throw Error('Guardian is not loaded');
+    return process.pid;
+  });
+  const inspect = () => checkPreparedSourceAdoption(f.fence, fake.artifact!, source);
+  const original = f.handoff.status();
+  await inspect();
+  expect(fake.loaded).toHaveBeenCalledWith({ scope: 'user', name: f.plan.before.backend.label, file: source.file, body: source.body });
+  expect(fake.adoption).toHaveBeenCalledWith(fake.artifact, f.boot);
+  // Ordinary checks may not reuse the exceptional gap between the OS jobs.
+  await expect(checkReviewedBackendRecovery(f.fence)).rejects.toThrow('Guardian is not loaded');
+  fake.loaded.mockReturnValueOnce({ state: 'waiting' });
+  await expect(inspect()).rejects.toThrow('must both be absent');
+  fake.proof.mockResolvedValueOnce({ lifetime: 'different-owner' });
+  await expect(inspect()).rejects.toThrow('native owner');
+  const snapshot = fake.snapshot.getMockImplementation()!;
+  fake.adoption.mockImplementationOnce(async () => {
+    fake.snapshot.mockImplementation(async () => ({ ...await snapshot(), watchEnabled: true }));
+  });
+  await expect(inspect()).rejects.toThrow('watch registration');
+  fake.snapshot.mockImplementation(snapshot);
+  fake.adoption.mockImplementationOnce(async () => {
+    fake.snapshot.mockImplementation(async () => {
+      const value = await snapshot();
+      return { ...value, status: { ...value.status, pending: null } };
+    });
+  });
+  await expect(inspect()).rejects.toThrow('ticket changed');
+  expect(f.handoff.status()).toEqual(original);
+  expect(f.instance.activation()?.reviewedRecovery?.phase).toBe('held');
+  expect(fake.cancel).not.toHaveBeenCalled();
+  expect(fake.prepare).not.toHaveBeenCalled();
 });
 
 it('aborts only the reviewed preparation under the hold, then observes the idle source before a fresh handoff', async () => {

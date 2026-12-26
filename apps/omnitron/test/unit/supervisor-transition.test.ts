@@ -5,11 +5,12 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const fake = vi.hoisted(() => ({ config: null as any, selection: null as any, activation: null as any, snapshot: null as any,
-  lifetime: vi.fn(), prepareReview: vi.fn(), adoption: vi.fn(), backendStatus: vi.fn(),
+  lifetime: vi.fn(), prepareReview: vi.fn(), adoption: vi.fn(), backendStatus: vi.fn(), launchctl: vi.fn(), supervision: vi.fn(),
   control: vi.fn(), opened: vi.fn(), job: vi.fn(), stopFence: vi.fn(), stopped: vi.fn(), readBoot: vi.fn(), recoveryCheck: vi.fn(), hold: vi.fn(),
   native: vi.fn(), isolation: vi.fn(), candidate: vi.fn(), ping: vi.fn(), publicService: vi.fn() }));
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(),
+  execFileSync: fake.launchctl,
   execFile: Object.assign(vi.fn(), { [Symbol.for('nodejs.util.promisify.custom')]: (...args: unknown[]) => fake.native(...args) }),
 }));
 vi.mock('@omnitron-dev/common/process-identity', async original => ({
@@ -28,7 +29,7 @@ vi.mock('../../src/daemon/reviewed-backend-recovery.js', async original => ({
 }));
 vi.mock('../../src/daemon/managed-runtime.js', async original => ({
   ...await original<typeof import('../../src/daemon/managed-runtime.js')>(),
-  readManagedRuntime: async () => fake.config, managedJobPid: fake.job, managedGuardianStopFence: fake.stopFence, assertGuardianStopped: fake.stopped,
+  readManagedRuntime: async () => fake.supervision() ?? fake.config, managedJobPid: fake.job, managedGuardianStopFence: fake.stopFence, assertGuardianStopped: fake.stopped,
   verifyManagedIsolation: fake.isolation,
 }));
 vi.mock('../../src/daemon/backend-handoff-types.js', async original => ({
@@ -556,6 +557,12 @@ async function preparedSourceFixture() {
     state: { ticket: fence.pending }, daemonConfig: { socketPath: plan.backend.socket } });
   fake.prepareReview.mockResolvedValue(fence);
   fake.native.mockResolvedValue({ stdout: `path = ${plan.unit.file}\n` });
+  fake.launchctl.mockImplementation((command, args) => {
+    expect(command).toBe('/bin/launchctl');
+    expect(args).toEqual(['print', `gui/${process.getuid!()}/${plan.before.backend.label}`]);
+    throw Object.assign(Error('Missing job'), { status: 113,
+      stderr: `Could not find service "${plan.before.backend.label}" in domain gui/${process.getuid!()}` });
+  });
   await writePrivateRecord(file, plan);
   const prepare = () => prepareSupervisorTransition(target.directory, undefined, { recoveryCheckpoint: plan.checkpoint! });
   return { file, plan, target, installation, prepare };
@@ -645,10 +652,14 @@ it('blocks both inspection and application before holding or unloading launchd i
     expect(fake.native.mock.calls.every(([, args]) => args[0] === 'print')).toBe(true);
   }));
 
-it.each([false, true])('requires the loaded macOS guardian to confirm prepared source support (advertised=%s)', supported =>
+it.each(['unsupported', 'supported', 'lost bootout', 'lost bootstrap'] as const)('requires one verified guardian on macOS with %s', scenario =>
   withPlatform('darwin', async () => {
     const { prepare, plan } = await preparedSourceFixture();
     const result = await prepare();
+    const configFile = path.join(plan.before.instanceHome, 'runtime/supervision.json');
+    await writePrivateRecord(configFile, plan.before);
+    fake.supervision.mockImplementation(async () => JSON.parse(await fs.readFile(configFile, 'utf8')));
+    const supported = scenario !== 'unsupported';
     const { PidManager } = await import('../../src/daemon/pid-manager.js');
     let job = plan.guardianPid;
     const alive = vi.spyOn(PidManager, 'isProcessAlive').mockImplementation(pid => pid === job);
@@ -668,10 +679,11 @@ it.each([false, true])('requires the loaded macOS guardian to confirm prepared s
         expect(args[1]).toBe(`gui/${process.getuid!()}/${plan.before.backend.label}`);
         expect(fake.activation.reviewedRecovery).toMatchObject({ phase: 'held', planFile: result.file });
         job = 0;
+        if (scenario === 'lost bootout') throw Error('Bootout response lost');
       } else if (args[0] === 'bootstrap') {
         expect(args[2]).toBe(plan.unit.file);
-        fake.config = JSON.parse(await fs.readFile(path.join(plan.before.instanceHome, 'runtime/supervision.json'), 'utf8'));
-        expect(fake.config).toEqual(plan.after);
+        expect(await fake.supervision()).toEqual(plan.after);
+        if (scenario === 'lost bootstrap') throw Error('Bootstrap response lost');
         job = 4002;
       } else throw Error('Unexpected job operation');
       return { stdout: '' };
@@ -686,11 +698,34 @@ it.each([false, true])('requires the loaded macOS guardian to confirm prepared s
     });
     fake.backendStatus.mockResolvedValue({ pid: 4001 });
     try {
+      if (scenario === 'lost bootout') {
+        await expect(applySupervisorTransition(result.file)).rejects.toThrow('Bootout response lost');
+        expect((await readSupervisorTransition(result.file)).phase).toBe('retired');
+        expect(events).toEqual(['bootout']);
+        expect(fake.activation.reviewedRecovery.phase).toBe('held');
+        fake.recoveryCheck.mockClear();
+      }
+      if (scenario === 'lost bootstrap') {
+        await expect(applySupervisorTransition(result.file)).rejects.toThrow('Bootstrap response lost');
+        expect((await readSupervisorTransition(result.file)).phase).toBe('started');
+        await expect(applySupervisorTransition(result.file)).rejects.toThrow('no repeat was issued');
+        expect(events).toEqual(['bootout', 'bootstrap']);
+        expect(fake.activation.reviewedRecovery.phase).toBe('held');
+        expect(recoverReviewed).not.toHaveBeenCalled();
+        return;
+      }
       const action = applySupervisorTransition(result.file);
       if (supported) {
         await expect(action).resolves.toMatchObject({ phase: 'complete', backendRuntime: plan.backend.runtime,
           result: { ownerPid: plan.owner.pid, guardianPid: 4002, backendPid: 4001 } });
         expect(recoverReviewed).toHaveBeenCalledExactlyOnceWith({ plan: result.file, sha256: result.plan.reviewedRecovery!.intentSha256 });
+        if (scenario === 'lost bootout') {
+          expect(fake.adoption).toHaveBeenCalledWith(plan.recovery, expect.objectContaining({ runtimeHash: plan.backend.runtime }),
+            { pid: plan.guardianPid, file: plan.unit.file, body: plan.unit.before });
+          expect(fake.recoveryCheck).toHaveBeenCalledExactlyOnceWith(plan.recovery, {
+            afterGuardianStop: true, unloaded: { pid: plan.guardianPid, file: plan.unit.file, body: expect.stringContaining('managed-entry.js') },
+          });
+        }
       } else {
         await expect(action).rejects.toThrow('prepared source recovery protocol');
         expect(recoverReviewed).not.toHaveBeenCalled();
@@ -699,6 +734,40 @@ it.each([false, true])('requires the loaded macOS guardian to confirm prepared s
       expect(events).toEqual(['bootout', 'bootstrap']);
       expect(fake.hold).toHaveBeenCalledOnce();
     } finally { alive.mockRestore(); }
+  }));
+
+it.each(['live PID', 'unknown PID', 'registered job', 'wrong label', 'timeout', 'hold', 'unit', 'configuration', 'native drift'])
+('does not repeat a guardian action when bootout lacks proof due to %s', reason =>
+  withPlatform('darwin', async () => {
+    const { prepare } = await preparedSourceFixture();
+    const { file } = await prepare();
+    const plan = await readSupervisorTransition(file);
+    plan.phase = 'retired';
+    await writePrivateRecord(file, plan);
+    fake.activation = { ...plan.recovery!.activation, reviewedRecovery: {
+      planId: plan.id, planFile: file, planSha256: supervisorTransitionIntentDigest(plan), phase: 'held',
+    } };
+    fake.native.mockClear();
+    fake.recoveryCheck.mockClear();
+    if (reason === 'live PID' || reason === 'unknown PID') fake.lifetime.mockImplementation(pid =>
+      ({ state: pid === plan.guardianPid ? (reason === 'live PID' ? 'alive' : 'unknown') : 'dead' }));
+    if (reason === 'registered job') fake.launchctl.mockReturnValue('state = waiting');
+    if (reason === 'timeout' || reason === 'wrong label') fake.launchctl.mockImplementation(() => {
+      throw Object.assign(Error('Cannot observe job'), { status: reason === 'timeout' ? null : 113,
+        stderr: 'Could not find service "other" in domain gui/123' });
+    });
+    if (reason === 'hold') fake.activation.reviewedRecovery.planSha256 = '0'.repeat(64);
+    if (reason === 'unit') await fs.appendFile(plan.unit.file, 'changed');
+    if (reason === 'configuration') fake.config = plan.after;
+    if (reason === 'native drift') fake.adoption.mockRejectedValueOnce(Error('Resource identity changed'));
+    const before = await fs.readFile(file);
+    await expect(applySupervisorTransition(file)).rejects.toThrow();
+    expect(await fs.readFile(file)).toEqual(before);
+    expect(fake.activation.reviewedRecovery.phase).toBe('held');
+    expect(fake.hold).not.toHaveBeenCalled();
+    expect(fake.control).not.toHaveBeenCalled();
+    expect(fake.native).not.toHaveBeenCalled();
+    expect(fake.recoveryCheck).not.toHaveBeenCalled();
   }));
 
 it('refuses changed reviewed ownership before inspecting or stopping OS jobs', async () => {

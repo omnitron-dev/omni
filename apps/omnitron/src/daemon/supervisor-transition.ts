@@ -29,7 +29,7 @@ import { checkRootGuardianCredentials, checkSystemGuardian, guardianUnitProperti
 import type { GuardianStopFence } from './system-guardian-cgroup.js';
 import { expandPath } from '../shared/paths.js';
 import { projectExecutionIdentity, compareExecutionIdentityEvidence, describeExecutionIdentityDrift, type ExecutionIdentityEvidence } from '../shared/execution-identity.js';
-import { assertReviewedBackendRecoveryFence, checkPreparedSourceAdoption, checkReviewedBackendRecovery, prepareReviewedBackendRecovery, type ReviewedBackendRecoveryFence } from './reviewed-backend-recovery.js';
+import { assertGuardianUnloaded, assertReviewedBackendRecoveryFence, checkPreparedSourceAdoption, checkReviewedBackendRecovery, prepareReviewedBackendRecovery, type ReviewedBackendRecoveryFence } from './reviewed-backend-recovery.js';
 
 export interface SupervisorTransition {
   protocol: 1;
@@ -380,10 +380,39 @@ function summarize(plan: SupervisorTransition) {
       acceptedInventory: plan.recovery.inventoryDigest, historicalExecutionDelta: 'unknown' as const } } : {}) };
 }
 
+/** An unloaded job has no PID or control socket to authenticate. Admit only
+ * exact states reachable between bootout and bootstrap under the original lease. */
+async function verifyUnloadedTransition(file: string, plan: SupervisorTransition, installation: RuntimeInstallation) {
+  const fence = plan.recovery;
+  const { reviewedRecovery, ...activation } = installation.activation() ?? {};
+  const hold = { planId: plan.id, planFile: file, planSha256: supervisorTransitionIntentDigest(plan), phase: 'held' };
+  if (!fence?.preparedSource || !isDeepStrictEqual(reviewedRecovery, hold) ||
+      !isDeepStrictEqual(activation, fence.activation) || !isDeepStrictEqual(installation.selection(), fence.selection) ||
+      !isDeepStrictEqual(await readSupervisorTransition(file), plan))
+    throw Error('Prepared source recovery lost its exact held transition');
+  if (readProcessLifetime(plan.backend.pid).state !== 'dead')
+    throw Error('The recorded backend is not confirmed dead after guardian bootout');
+  const config = await readManagedRuntime(plan.before.instanceHome);
+  await assertUnitFile(plan.unit.file);
+  const body = await fs.readFile(plan.unit.file, 'utf8');
+  const before = isDeepStrictEqual(config, plan.before) && body === plan.unit.before;
+  const after = isDeepStrictEqual(config, plan.after) && body === plan.unit.after;
+  // The unit is replaced before the configuration is published.
+  const replacing = isDeepStrictEqual(config, plan.before) && body === plan.unit.after;
+  if (!(plan.phase === 'retired' && before || plan.phase === 'stopped' && (before || replacing || after) ||
+        plan.phase === 'configured' && after))
+    throw Error('Guardian configuration or service definition changed after bootout');
+  const unloaded = { pid: plan.guardianPid, file: plan.unit.file, body };
+  assertGuardianUnloaded(plan.before, unloaded);
+  return unloaded;
+}
+
 /** Resume a private plan. Only the backend OS job is stopped; its owner is never signalled. */
 export async function applySupervisorTransition(file: string, options: { checkOnly?: boolean } = {}) {
   file = path.resolve(file);
   let plan = await readSupervisorTransition(file);
+  const requestedIntent = plan.recovery?.preparedSource ? supervisorTransitionIntentDigest(plan) : undefined;
+  let bootstrapIssued = false;
   if (plan.phase === 'complete') return options.checkOnly ? { ...summarize(plan), checked: false } : summarize(plan);
   if (plan.before.scope === 'system') requireSystemGuardianOperator();
   const checkable = async (value: SupervisorTransition) => value.phase === 'prepared' ||
@@ -395,6 +424,8 @@ export async function applySupervisorTransition(file: string, options: { checkOn
   try {
     const inspectOrApply = async () => {
       plan = await readSupervisorTransition(file);
+      if ((plan.recovery?.preparedSource || requestedIntent) && supervisorTransitionIntentDigest(plan) !== requestedIntent)
+        throw Error('Prepared source intent changed before admission');
       if (options.checkOnly && !await checkable(plan)) throw Error('Guardian transition changed during inspection; reconcile its checkpoint');
       if (plan.phase === 'complete') return;
       const active = await readManagedRuntime(plan.before.instanceHome);
@@ -415,11 +446,16 @@ export async function applySupervisorTransition(file: string, options: { checkOn
           plan.selectionRevision !== undefined && selected.revision !== plan.selectionRevision)) throw new Error('Backend selection changed since preparation');
       const owner = await inventory(plan.before);
       assertSameOwner(plan, owner);
-      if (plan.recovery && ['prepared', 'preparing', 'retired'].includes(plan.phase)) {
+      // A saved retired phase cannot tell whether bootout was submitted. Never
+      // issue it again, even if a launchd observation fails or still sees a job.
+      const resumeUnloaded = plan.recovery?.preparedSource && ['retired', 'stopped', 'configured'].includes(plan.phase);
+      if (resumeUnloaded && plan.recovery) {
+        const unloaded = await verifyUnloadedTransition(file, plan, installation);
+        await checkPreparedSourceAdoption(plan.recovery, backend, unloaded);
+        await verifyUnloadedTransition(file, plan, installation);
+      } else if (plan.recovery && ['prepared', 'preparing', 'retired'].includes(plan.phase)) {
         await checkReviewedBackendRecovery(plan.recovery);
         const hold = installation.activation()?.reviewedRecovery;
-        if (plan.recovery.preparedSource && plan.phase === 'retired' && !hold)
-          throw Error('Prepared source recovery lost its hold before guardian replacement');
         if (hold && (hold.planId !== plan.id || hold.planFile !== file ||
             hold.planSha256 !== supervisorTransitionIntentDigest(plan) || hold.phase !== 'held')) {
           throw Error('Another reviewed recovery or an uncertain attempt owns this installation');
@@ -566,7 +602,7 @@ export async function applySupervisorTransition(file: string, options: { checkOn
       }
       if (plan.phase === 'retired') {
         // After a crash during bootout, both recorded processes may already be gone.
-        if (PidManager.isProcessAlive(plan.guardianPid)) {
+        if (!resumeUnloaded && PidManager.isProcessAlive(plan.guardianPid)) {
           if (await managedJobPid(plan.before, 'backend') !== plan.guardianPid) throw new Error('A different guardian now owns the OS job');
           if (plan.recovery?.preparedSource) {
             if (await unitFile(plan.before) !== plan.unit.file || await fs.readFile(plan.unit.file, 'utf8') !== plan.unit.before)
@@ -591,6 +627,7 @@ export async function applySupervisorTransition(file: string, options: { checkOn
         }
         if (PidManager.isProcessAlive(plan.guardianPid) || PidManager.isProcessAlive(plan.backend.pid)) throw new Error('Old guardian/backend still exists; no replacement will be started');
         if (process.platform === 'linux') await assertGuardianStopped(plan.before, plan.linuxStop);
+        if (plan.recovery?.preparedSource && !resumeUnloaded) await verifyUnloadedTransition(file, plan, installation);
         assertSameOwner(plan, await inventory(plan.before));
         plan.phase = 'stopped'; await writePrivateRecord(file, plan);
       }
@@ -606,9 +643,18 @@ export async function applySupervisorTransition(file: string, options: { checkOn
         plan.phase = 'configured'; await writePrivateRecord(file, plan);
       }
       if (plan.phase === 'configured') {
-        // Publish intent before bootstrapping. If the CLI dies, resume observes
-        // the same job before deciding whether another start is necessary.
+        if (plan.recovery?.preparedSource) {
+          const unloaded = await verifyUnloadedTransition(file, plan, installation);
+          await checkReviewedBackendRecovery(plan.recovery, { afterGuardianStop: true, unloaded });
+          await verifyUnloadedTransition(file, plan, installation);
+        }
+        // Persist the dispatch boundary first. A resumed prepared-source plan
+        // may observe the replacement job but must never bootstrap it again.
         plan.phase = 'started'; await writePrivateRecord(file, plan);
+        if (plan.recovery?.preparedSource) {
+          await native('/bin/launchctl', ['bootstrap', domain(), plan.unit.file]);
+          bootstrapIssued = true;
+        }
       }
     };
     if (options.checkOnly) {
@@ -618,10 +664,17 @@ export async function applySupervisorTransition(file: string, options: { checkOn
     await installation.exclusive(inspectOrApply);
   } finally { await installation.close(); }
   plan = await readSupervisorTransition(file);
+  if ((plan.recovery?.preparedSource || requestedIntent) &&
+      (supervisorTransitionIntentDigest(plan) !== requestedIntent || !['started', 'complete'].includes(plan.phase)))
+    throw Error('Prepared source intent changed after guardian admission');
   if (plan.phase === 'complete') return summarize(plan);
   // The installation lease is released before the new guardian recovers the backend.
-  let guardianPid = await managedJobPid(plan.after, 'backend').catch(() => null);
-  if (!guardianPid) {
+  let guardianPid = await managedJobPid(plan.after, 'backend').catch(error => {
+    if (plan.recovery?.preparedSource && !bootstrapIssued)
+      throw Error('Guardian bootstrap outcome is unconfirmed; no repeat was issued', { cause: error });
+    return null;
+  });
+  if (!guardianPid && !plan.recovery?.preparedSource) {
     if (PidManager.isProcessAlive(plan.guardianPid) || PidManager.isProcessAlive(plan.backend.pid)) throw new Error('Recorded old processes still exist; refusing bootstrap');
     if (process.platform === 'darwin') await native('/bin/launchctl', ['bootstrap', domain(), plan.unit.file]);
     else {

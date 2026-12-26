@@ -2106,6 +2106,68 @@ PostgreSQL restart to restore port forwarding. Recovery checks the cluster
 identifier through the container and its published SQL port, and retains the
 original transition error.
 
+## Recovery when the previous backend exits before grant transfer
+
+A backend can exit while the owner still holds its original replacement ticket.
+If a watched application rebuilt in the meantime, ordinary recovery can refuse
+the original inventory. Pause writes to watched entry points **and their
+imports**, including shared workspace libraries. Record any expected changes to
+application and worker generations. Keep the original checkpoint intact.
+
+Use the CLI from the qualified, sealed guardian runtime. The launcher on
+`PATH` can still select a version that predates this inspection. Keep the
+original instance home. These commands read the installation, the resident
+owner and the original checkpoint while the public backend API is unavailable.
+
+```sh
+cli="$guardian_root/packages/0/dist/cli/omnitron.js"
+"$guardian_root/node" "$cli" --json backend installation
+"$guardian_root/node" "$cli" --json backend recover "$original_checkpoint" --check
+```
+
+On a managed macOS user installation, review the following evidence together.
+
+| Observation | Required for this path |
+| --- | --- |
+| Previous process | `previousProcess` is `dead` and `markedPid` is null |
+| Owner | The expected owner PID and epoch, `phase` is `prepared`, `writer` is `previous` |
+| Journal | `durable` and `originalTicket` are true, `held` is false and `inFlight` is zero |
+| Infrastructure | `previousAdoptionChecked` is true after the previous runtime verifies the native resources |
+| Execution | Each running application, worker and generation matches the operator's intended current state |
+
+A successful diagnostic can report `previousAdoptionChecked: false`. Stop in
+that case. Compare the current inventory with preflight even if all checks
+pass. A new review accepts the observed inventory and leaves the interval
+since the checkpoint unverified. A timeout, an absent socket or a missing
+PID file alone does not prove that a process exited.
+
+Preparing a guardian plan **installs a sealed runtime** and writes a private
+plan. Use the root of a qualified runtime advertising
+`preparedSourceRecoveryProtocol: 1`. The previous backend remains selected.
+Use the exact `file` returned by preparation as `guardian_plan`.
+
+```sh
+"$guardian_root/node" "$cli" --json backend guardian prepare "$guardian_root" --recovery-checkpoint "$original_checkpoint"
+"$guardian_root/node" "$cli" --json backend guardian apply "$guardian_plan" --check
+```
+
+Review the plan, owner, selected backend and intended supervision change
+before authorizing the replacement. Keep the plan private. After approval,
+apply that plan once and inspect the outcome.
+
+```sh
+"$guardian_root/node" "$cli" --json backend guardian apply "$guardian_plan"
+"$guardian_root/node" "$cli" --json backend installation
+"$guardian_root/node" "$cli" --json status
+```
+
+Verify the previous backend release, cleared activation, new guardian, ready
+certificate and unchanged owner. Recheck generations, health, watches and
+native container IDs against the reviewed state. If a reply is lost, inspect
+the installation and the original checkpoint first. A held preparation can
+report `preparationOutcome` before a replacement checkpoint exists. Do not
+resubmit a ticket operation or edit either checkpoint.
+
 ## Rollback after a candidate publishes its own certificate
 
 During a hot replacement an application can restart after the original backend

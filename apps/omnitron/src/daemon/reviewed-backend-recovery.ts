@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ChildProcess } from 'node:child_process';
 import type { ControllerGrant, ExecutionOwnerIdentity, HandoffTicket } from '@omnitron-dev/titan-pm';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
+import { nativeLoaded } from '../commands/service-registration.js';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { DomainError } from '@omnitron-dev/titan/errors';
 import { ProjectRegistry } from '../project/registry.js';
@@ -556,8 +557,19 @@ function assertObserved(snapshot: ExecutionSnapshot, expected: ReviewedObservati
   if (status.inFlight > 0) throw new RecoveryBusyError(`Execution owner has ${status.inFlight} operations in flight`);
 }
 
+interface UnloadedGuardian { pid: number; file: string; body: string }
+
+/** Only the gap between the two user jobs can lack a guardian. A failed
+ * lookup, an idle loaded job, or a reused PID cannot prove this gap. */
+export function assertGuardianUnloaded(config: ManagedRuntime, unloaded: UnloadedGuardian): void {
+  if (process.platform !== 'darwin' || config.scope !== 'user' ||
+      readProcessLifetime(unloaded.pid).state !== 'dead' ||
+      nativeLoaded({ scope: config.scope, name: config.backend.label, file: unloaded.file, body: unloaded.body }) !== false)
+    throw Error('The original guardian process and launchd job must both be absent');
+}
+
 async function observeOwner(home: string, directory: string, phase: 'active' | 'prepared' | 'original' = 'active',
-  reviewed?: { observation: ReviewedObservation; identity: ExecutionIdentityEvidence }) {
+  reviewed?: { observation: ReviewedObservation; identity: ExecutionIdentityEvidence; unloaded?: UnloadedGuardian }) {
   const config = await readManagedRuntime(home);
   if (!config || config.directory !== directory) throw Error('Reviewed recovery requires the existing managed instance');
   const client = new ExecutionClient(path.join(directory, 'owner.sock'), createNullLogger());
@@ -570,12 +582,18 @@ async function observeOwner(home: string, directory: string, phase: 'active' | '
     const journal = await new ExecutionJournal(path.join(directory, 'controller.json')).read();
     if (!journal || !same(journal.owner, snapshot.status.owner) || !same(journal.grant, snapshot.status.controller))
       throw Error('Execution journal disagrees with the current owner grant');
-    const guardianPid = await managedJobPid(config, 'backend');
     const ownerPid = new PidManager(path.join(directory, 'owner.pid')).getPid();
     if (ownerPid !== snapshot.status.owner.pid) throw Error('Owner marker differs from the current owner');
-    await verifyManagedIsolation(config, ownerPid, guardianPid);
+    if (reviewed?.unloaded) {
+      if (phase !== 'prepared' || ownerPid === reviewed.unloaded.pid || await managedJobPid(config, 'owner') !== ownerPid)
+        throw Error('Resident owner changed while the guardian was unloaded');
+      assertGuardianUnloaded(config, reviewed.unloaded);
+    } else {
+      await verifyManagedIsolation(config, ownerPid, await managedJobPid(config, 'backend'));
+    }
     const native = await attestManagedOwnerRuntime(home, snapshot.status.owner);
     assertObserved(await client.recoverySnapshot(), expected, identity, expectedPhase);
+    if (reviewed?.unloaded) assertGuardianUnloaded(config, reviewed.unloaded);
     return { snapshot, config, native };
   } finally { await client.close(); }
 }
@@ -675,31 +693,35 @@ async function assertRestoredCertificate(directory: string, fence: ReviewedBacke
 
 async function checkOwner(fence: ReviewedBackendRecoveryFence, directory: string,
   expected: ReviewedObservation = fence,
-  phase: 'active' | 'prepared' = 'active'): Promise<void> {
-  const observed = await observeOwner(fence.instanceHome, directory, phase, { observation: expected, identity: fence.identity });
+  phase: 'active' | 'prepared' = 'active', unloaded?: UnloadedGuardian): Promise<void> {
+  const observed = await observeOwner(fence.instanceHome, directory, phase, { observation: expected, identity: fence.identity, ...(unloaded && { unloaded }) });
   if (observed.native.lifetime !== fence.ownerLifetime || observed.config.owner.artifact !== fence.ownerArtifact ||
       managedOwnerDigest(observed.config) !== fence.managedOwnerSha256) throw Error('Reviewed native owner or instance configuration changed');
 }
 
-export async function checkReviewedBackendRecovery(fence: ReviewedBackendRecoveryFence, options: { afterGuardianStop?: boolean } = {}): Promise<void> {
+export async function checkReviewedBackendRecovery(fence: ReviewedBackendRecoveryFence, options: { afterGuardianStop?: boolean; unloaded?: UnloadedGuardian } = {}): Promise<void> {
   assertReviewedBackendRecoveryFence(fence);
+  if (options.unloaded && (!fence.preparedSource || !options.afterGuardianStop))
+    throw Error('Only a prepared source may be checked between guardian jobs');
   const facts = await checkStatic(fence);
   if (new PidManager(facts.record.daemonConfig.pidFile).isRunning()) throw Error('A backend still owns the daemon marker');
   await retiredBackend(facts.record, fence.retiredBackendLifetime, options.afterGuardianStop);
-  await checkOwner(fence, facts.directory, fence, fence.preparedSource ? 'prepared' : 'active');
+  await checkOwner(fence, facts.directory, fence, fence.preparedSource ? 'prepared' : 'active', options.unloaded);
   await checkStatic(fence);
 }
 
 /** Check the original writer's adoption logic on its frozen infrastructure
  * before any holder may withdraw the pending ticket. Never validate the
  * failed candidate in place of the backend being restored. */
-export async function checkPreparedSourceAdoption(fence: ReviewedBackendRecoveryFence, artifact: BackendArtifact): Promise<void> {
+export async function checkPreparedSourceAdoption(fence: ReviewedBackendRecoveryFence, artifact: BackendArtifact, unloaded?: UnloadedGuardian): Promise<void> {
   assertReviewedBackendRecoveryFence(fence);
   const { record } = await checkStatic(fence);
   if (!fence.preparedSource || artifact.runtimeHash !== fence.activation.previous || artifact.entry !== record.previousEntry)
     throw Error('Expected the original prepared source backend for infrastructure verification');
+  const options = unloaded ? { afterGuardianStop: true, unloaded } : undefined;
+  if (unloaded) await checkReviewedBackendRecovery(fence, options);
   await checkBackendAdoption(artifact, record);
-  await checkReviewedBackendRecovery(fence);
+  await checkReviewedBackendRecovery(fence, options);
 }
 
 /** Only the new guardian executes this operation, under both its command guard

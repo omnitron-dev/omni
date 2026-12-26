@@ -4894,14 +4894,22 @@ export class ProjectService extends EventEmitter {
         throw Error('The original reviewed stop is unconfirmed; inspect its receipt before continuing');
       advance({ phase: 'stopped', stopId: stop.id });
     }
+    let inspected: Awaited<ReturnType<ProjectService['inspectRemotePlacement']>> | undefined;
     if (op.phase === 'stopped') {
+      this.assertDeploymentOwner(request, digest);
+      await this.requireNoColdBatch();
       if (route()?.receipt.digest !== op.priorSelection) throw Error('Placement changed after stopping');
-      const placement = originalRecovery || plan.preservation ? (await this.inspectRemotePlacement(request, digest)).value.receipt : await this.reviewRemotePlacement(request);
+      inspected = await this.inspectRemotePlacement(request, digest);
+      const placement = inspected.value.receipt;
       if (placement.stopId !== op.stopId) throw Error('The stop receipt changed before release selection');
       advance({ phase: 'selecting', selectionDigest: placement.digest });
     }
     if (op.phase === 'selecting') {
-      await this.selectRemotePlacement({ ...request, review: op.selectionDigest! }, digest);
+      const selection = { ...request, review: op.selectionDigest! };
+      // Commit the fresh inspection synchronously. Only a resumed operation
+      // needs to distinguish a lost selection reply from a pending write.
+      if (inspected) this.commitRemotePlacement(selection, inspected, digest);
+      else await this.selectRemotePlacement(selection, digest);
       advance({ phase: 'selected' });
     }
     // The selected manifest can outlive this operation. A new stop or a new
@@ -4978,7 +4986,12 @@ export class ProjectService extends EventEmitter {
       await this.verifyPendingPlacementHistory(request, previous);
       return previous.receipt;
     }
-    const { value, revision, recheck } = await this.inspectRemotePlacement(request, deployment);
+    const inspected = await this.inspectRemotePlacement(request, deployment);
+    return this.commitRemotePlacement(request, inspected, deployment);
+  }
+
+  private commitRemotePlacement(request: PlacementRequest & { review: string },
+    { value, revision, recheck }: Awaited<ReturnType<ProjectService['inspectRemotePlacement']>>, deployment?: string): PlacementReceipt {
     if (value.receipt.digest !== request.review) throw Error('Remote placement review changed; inspect the current stop and recipient again');
     new StackTargets(this.daemonStateStore).select(request, revision, value, () => {
       this.assertDeploymentOwner(request, deployment);

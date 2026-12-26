@@ -1651,8 +1651,13 @@ describe('prepared source of one registered remote release', () => {
           await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/review changed/i);
           nativeReview = proof.infrastructure;
           expect(stopCount()).toBe(0);
+          const inspect = vi.fn(Reflect.get(service, 'inspectRemotePlacement').bind(service));
+          Object.assign(service, { inspectRemotePlacement: inspect });
           loseLaunchReply = true;
           await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/transport lost/i);
+          expect(inspect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            destination: { release: second, prepared: plan.prepared },
+          }), plan.digest);
           expect(stopCount()).toBe(1);
           expect(launches).toHaveLength(2);
           expect(launches[1]!.provisioning).toBeUndefined();
@@ -1664,13 +1669,38 @@ describe('prepared source of one registered remote release', () => {
           expect(launches).toHaveLength(2);
           nativeReview = proof.infrastructure;
           await expect(rpc.deployReviewedRelease(confirm)).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed' } });
+          expect(inspect).toHaveBeenCalledOnce();
           expect(launches).toHaveLength(2);
           const back = await rpc.checkRelease({ ...keep, release: id });
           expect(back, back.because).toMatchObject({ ok: true, deployment: { prepared: ready.digest, rollback: { prepared: plan.prepared },
             preservation: { forward: proof.rollback, rollback: proof.forward, owner: proof.owner, inventory: proof.inventory } } });
-          await expect(rpc.deployReviewedRelease({ ...keep, release: id, review: back.deployment!.digest })).resolves.toMatchObject({
+          const reverse = { ...keep, release: id, review: back.deployment!.digest };
+          const db = store.initSync(), operation = 'release:deployment:sample/test:' + reverse.review;
+          inspect.mockClear();
+          // Change the durable stop after inspection, just before the target selection CAS.
+          db.exec(`CREATE TRIGGER change_stop AFTER UPDATE ON state_kv
+            WHEN NEW.key = '${operation}' AND json_extract(NEW.value, '$.phase') = 'selecting'
+            BEGIN UPDATE state_kv SET value = json_set(value, '$.supersededAt', '2026-01-02T00:00:00Z') WHERE key = '${stopKey}'; END;`);
+          await expect(rpc.deployReviewedRelease(reverse)).rejects.toThrow(/stop receipt changed during placement review/i);
+          expect(inspect).toHaveBeenCalledOnce();
+          expect(journal.inspect(scope).placement?.selected?.release).toBe(second);
+          expect(launches).toHaveLength(2);
+          db.exec(`DROP TRIGGER change_stop;
+            UPDATE state_kv SET value = json_remove(value, '$.supersededAt') WHERE key = '${stopKey}';`);
+          expect((await rpc.getStack(scope)).deploymentOperation).toMatchObject({ phase: 'selecting', review: reverse.review });
+          // Resume must inspect again. Lose the acknowledgement after the real selection commits.
+          db.exec(`CREATE TRIGGER lose_selection BEFORE UPDATE ON state_kv
+            WHEN NEW.key = '${operation}' AND json_extract(NEW.value, '$.phase') = 'selected'
+            BEGIN SELECT RAISE(ABORT, 'lost selection acknowledgement'); END;`);
+          await expect(rpc.deployReviewedRelease(reverse)).rejects.toThrow(/lost selection acknowledgement/i);
+          db.exec('DROP TRIGGER lose_selection');
+          expect(inspect).toHaveBeenCalledTimes(2);
+          expect(journal.inspect(scope).placement?.selected?.release).toBe(id);
+          expect(launches).toHaveLength(2);
+          await expect(rpc.deployReviewedRelease(reverse)).resolves.toMatchObject({
             launchConfirmation: { id, manifestSha256: f.input.manifestSha256 },
           });
+          expect(inspect).toHaveBeenCalledTimes(2);
           expect(launches).toHaveLength(3);
           expect(stopCount()).toBe(2);
           for (const [method, call] of read.mock.calls) if (method === 'executeNodeStackStop') expect(call?.keepInfrastructure).toBe(true);

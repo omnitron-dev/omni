@@ -1157,6 +1157,9 @@ describe('prepared source of one registered remote release', () => {
               fs.chmodSync(location, 0o644);
             }
             fs.cpSync(path.join(dir, configDir), mounted, { recursive: true });
+            // The receiver installs the declared modes. A local copy can inherit the runner's umask.
+            for (const file of [modulePath, 'nginx.conf', 'docker-entrypoint.sh', 'maintenance.html'])
+              fs.chmodSync(path.join(mounted, file), 0o644);
           }
           git(dir, 'add', configDir);
           const managed = { ...await f.owner(), managed: { applicationAccount: { uid: 1111, gid: 1111, instanceHome: '/home/service' } } };

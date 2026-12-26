@@ -58,14 +58,6 @@ jobs:
       - name: Verify the host database through its published PostgreSQL port across a bridge transition
         working-directory: apps/omnitron
         run: node test/runtime/control-plane-network.js dist
-      - name: Verify offline application delivery and owner-bound launch receipts
-        working-directory: apps/omnitron
-        run: |
-          node test/runtime/application-closure.mjs dist
-          node test/runtime/release-provenance.mjs dist
-          node test/runtime/installed-runtime-context.mjs dist dist ../.. --reconcile-stack
-          pnpm exec vitest run --maxWorkers 2 test/integration/execution-connection.test.ts
-          node test/runtime/execution-host.mjs dist
       - name: Verify fresh daemon migration history through the CLI
         working-directory: apps/omnitron
         env:
@@ -301,6 +293,17 @@ jobs:
       - name: Install the frozen workspace from Verdaccio
         run: node .github/registry.js
       - run: pnpm build
+      # Balance the long offline rehearsal across the existing runners. The
+      # package runner has a full build and no concurrent application suite.
+      - name: Verify offline application delivery and owner-bound launch receipts
+        if: matrix.suite == 'packages'
+        working-directory: apps/omnitron
+        run: |
+          node test/runtime/application-closure.mjs dist
+          node test/runtime/release-provenance.mjs dist
+          node test/runtime/installed-runtime-context.mjs dist dist ../.. --reconcile-stack
+          pnpm exec vitest run --maxWorkers 2 test/integration/execution-connection.test.ts
+          node test/runtime/execution-host.mjs dist
       # Owns a unique Compose project and tears it down on success or failure.
       # The Console test command selects UI tests already included by the Omnitron suite.
       # Packages are already built; keep forced tests without rebuilding prerequisites.

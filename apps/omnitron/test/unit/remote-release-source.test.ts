@@ -9,6 +9,12 @@ import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js
 import { StateStore } from '../../src/daemon/state-store.js';
 import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
 import * as containers from '../../src/infrastructure/container-runtime.js';
+import { gatewayDelta } from '../../src/infrastructure/gateway-lua.js';
+import { nodeConfigRoot, type ConfigFile } from '../../src/infrastructure/config-payload.js';
+import { previewGatewayModule, selectGatewayModule, type GatewayModuleRequest } from '../../src/infrastructure/gateway-lua-selection.js';
+import { observeGateway, reloadGateway, type GatewayWorkers } from '../../src/infrastructure/gateway-reload.js';
+import { resolveGateway } from '../../src/infrastructure/service-resolver.js';
+import { homeDir, resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
 import { StackTargets } from '../../src/project/stack-targets.js';
 import { topologyRevision } from '../../src/project/topology-plan.js';
 import type { HandoffRequest, HandoffExecution } from '../../src/project/release-handoff.js';
@@ -36,6 +42,9 @@ const root = await vi.hoisted(async () => {
 });
 vi.mock('../../src/config/defaults.js', async original => ({
   ...await original<typeof import('../../src/config/defaults.js')>(), OMNITRON_HOME: root,
+}));
+vi.mock(import('../../src/infrastructure/gateway-reload.js'), async original => ({
+  ...await original(), observeGateway: vi.fn(), reloadGateway: vi.fn(),
 }));
 const original = path.join(root, 'serving'), source = path.join(root, 'qualified'), store = path.join(root, 'releases');
 const marker = path.join(root, 'bootstrap-reads');
@@ -805,14 +814,42 @@ describe('prepared source of one registered remote release', () => {
     expect(fs.existsSync(path.join(scope, '.remote-sources'))).toBe(false);
   });
 
+  async function publishGatewayRelease(db: DaemonStateStore, directory: string, release: string, manifest: string) {
+    const [{ FileNode }, { FilesRpcService }, { runWithAuth }] = await Promise.all([
+      import('../../src/files/file-node.js'), import('../../src/files/files.rpc-service.js'), import('../../src/services/auth-context.js'),
+    ]);
+    const output = directory + '-publication';
+    fs.mkdirSync(output);
+    const from = new FileNode([{ id: 'store', label: 'Producer', path: directory }], db, directory + '-source-cache');
+    const to = new FileNode([{ id: 'store', label: 'Receiver', path: output }], db, directory + '-target-cache');
+    const admin = { userId: 'tester', roles: ['admin'], permissions: [], metadata: { sessionId: 'session' } };
+    const files = new FilesRpcService(from, async (node, actor, request) => {
+      expect(node).toBe(nodeId); return to.invoke(actor, request);
+    }, { validateSession: async () => ({ id: 'tester', role: 'admin' }) } as never, { record: async () => {} }, db);
+    try {
+      const sourceFile = { nodeId: 'local', rootId: 'store', path: release };
+      const { version } = await runWithAuth(admin, () => files.stat(sourceFile));
+      const transfer = await runWithAuth(admin, () => files.copy({ sources: [{ ...sourceFile, version }],
+        destination: { nodeId, rootId: 'store', path: '' }, archive: { format: 'tar', output: 'directory', name: release } }));
+      await vi.waitFor(async () => {
+        const [row] = await runWithAuth(admin, () => files.transfers());
+        expect(row).toMatchObject({ id: transfer.id, state: 'completed', publication: 'complete' });
+      }, { timeout: 10_000 });
+      expect(sha(fs.readFileSync(path.join(output, release, 'manifest.json')))).toBe(manifest);
+      return transfer.id;
+    } finally { await files.dispose(); await from.dispose(); await to.dispose(); }
+  }
+
   async function exercisePlacement(registrationMode: string) {
     const f = fixture();
     const service = f.service;
     const handoff = registrationMode === 'seamless';
     const qualified = registrationMode === 'qualified' || registrationMode === 'cold-refusal';
-    const retainedRefusal = registrationMode === 'retained-installation';
+    const gatewayRoundTrip = registrationMode === 'retained-gateway-roundtrip';
+    const gatewayLua = registrationMode === 'retained-gateway' || gatewayRoundTrip;
+    const directGateway = registrationMode === 'retained-installation' || gatewayLua;
     let managementIdentity = f.recipient().managementIdentity;
-    const retainedDeployment = registrationMode === 'retained' || retainedRefusal || handoff;
+    const retainedDeployment = registrationMode === 'retained' || directGateway || handoff;
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     const store = new DaemonStateStore(log as never, path.join(root, 'placement-' + registrationMode + '.db'));
     Object.assign(service, { daemonStateStore: store });
@@ -872,10 +909,18 @@ describe('prepared source of one registered remote release', () => {
     const handoffReceipts = new Map<string, object>();
     let attempts = 0;
     const expiresAt = Date.now() + 120_000;
-    const builds = path.join(root, 'gateway-builds'), link = 'current-sample-test', a = '1'.repeat(16), b = '2'.repeat(16);
+    const builds = path.join(root, 'gateway-builds-' + registrationMode), link = 'current-sample-test', a = '1'.repeat(16), b = '2'.repeat(16);
+    const modulePath = 'lua/rule.lua', configDir = 'infra/nginx';
+    const moduleChanges: GatewayModuleRequest[] = [];
+    const receiver = path.join(root, registrationMode + '-receiver');
+    const gatewayScope = { project: 'sample', stack: 'test' };
+    const member = { id: '8'.repeat(64), fingerprint: 'a'.repeat(64) };
+    const mounted = nodeConfigRoot(receiver, gatewayScope.project, gatewayScope.stack, 'gateway');
+    const mountedModule = path.join(mounted, modulePath);
     const directDigest = (build: string) => (build === a ? 'd' : 'e').repeat(64);
     const read = vi.fn(async (method: string, body?: { operationId: string; stoppedReleaseFor?: string; keepInfrastructure?: boolean;
-      staticDigests?: { gateway?: string }; previewGatewayTree?: string }) => {
+      staticDigests?: { gateway?: string }; previewGatewayTree?: string; previewGatewayLua?: ConfigFile[];
+      configFiles?: { gateway?: ConfigFile[] } }) => {
       if ((handoff || qualified) && method === 'getHealth') {
         const unhealthy = inv.execution.stack === 'deployed-b' || launched?.id === unhealthyRelease;
         return { apps: Object.fromEntries(inv.execution.apps.map(app =>
@@ -910,10 +955,32 @@ describe('prepared source of one registered remote release', () => {
           plan: inv.execution, digest: ticket.digest });
         throw Error('Lost the handoff reply');
       }
+      if (gatewayLua && method === 'selectGatewayModule') {
+        const change = body as unknown as GatewayModuleRequest;
+        moduleChanges.push(change);
+        const result = gatewayRoundTrip ? await selectGatewayModule(change, async () => {
+          expect(inv.execution.phase).toBe('stopped');
+          expect(change.stop).toBe('reviewed-stop-' + (inv.execution.revision - 1));
+        }) : { operation: change.operation, phase: 'refused' };
+        if (moduleChanges.length === 1) throw Error('Lost gateway selection reply');
+        return result;
+      }
+      const projected = directDigest(nativeReview === directDigest(a) ? b : a);
+      let gatewayPair;
+      if (body?.previewGatewayLua) {
+        const old = body.previewGatewayLua, next = body.configFiles!.gateway!;
+        const delta = gatewayRoundTrip
+          ? await previewGatewayModule(gatewayScope, resolveGateway({ port: 8080, configDir: '.' },
+            { host: 'cache', port: 6379, db: 0 }, mounted), member, old, next)
+          : { ...gatewayDelta(old, next), generation: sha('initial workers') };
+        gatewayPair = { file: delta.file, from: delta.from, to: delta.to, container: member.id, native: member.fingerprint,
+          generation: delta.generation, previousInfrastructure: nativeReview, infrastructure: projected };
+      }
       if (method === 'reviewStack') return { protocol: 1, mode: 'preserve', scope: { project: 'sample', stack: 'test' },
         digest: nativeReview, checks: [], containers: inv.containers.map(c => ({ ...c, fingerprint: 'a'.repeat(64) })),
+        ...(gatewayPair && { gatewayLua: gatewayPair }),
         ...(body?.previewGatewayTree && { gatewayPreview: { sourceTree: body.staticDigests?.gateway, targetTree: body.previewGatewayTree,
-          previousInfrastructure: nativeReview, infrastructure: directDigest(nativeReview === directDigest(a) ? b : a) } }) };
+          previousInfrastructure: nativeReview, infrastructure: projected } }) };
       if (method === 'status') {
         const generation = inv.execution.apps[0]!.generation;
         return { apps: launched && inv.execution.phase === 'running' ? [{
@@ -930,7 +997,7 @@ describe('prepared source of one registered remote release', () => {
       const hold = body?.keepInfrastructure ? { keepInfrastructure: true } : {};
       if (method === 'inspectNodeStackStop') return { ...structuredClone(inv), ...hold, ...(body?.stoppedReleaseFor && retained && { stoppedRelease: retained }) };
       if (method === 'prepareNodeStackStop') return { ...structuredClone(inv),
-        ...hold, operationId: qualified || retainedRefusal || ['deployment', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
+        ...hold, operationId: qualified || directGateway || ['deployment', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
       if (method === 'executeNodeStackStop') {
         if (body?.keepInfrastructure) receiverMode = 'preserve';
         inv.execution.revision++;
@@ -1071,13 +1138,40 @@ describe('prepared source of one registered remote release', () => {
       const file = path.join(target, 'manifest.json'), manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
       const bytes = fs.readFileSync(archive);
       Object.assign(manifest.artifacts[0], { sha256: sha(bytes), bytes: bytes.length });
-      if (retainedRefusal) {
+      if (directGateway) {
         const { meshManagementIdentity } = await import('../../src/cluster/mesh-link.js');
         managementIdentity = meshManagementIdentity(nodeId, await f.credentials(candidateNode.host, candidateNode.port, nodeId));
         service.setReleaseRecipientResolver(key => key === oldNode.nodeId ? serving : { ...f.recipient(), managementIdentity });
-        const dir = path.join(root, 'direct-release');
+        const dir = path.join(root, 'direct-release-' + registrationMode);
         git(root, 'clone', '-q', '--no-local', source, dir);
-        const infra = { gateway: { staticDir: 'frontend', port: 8080 } };
+        const infra = { gateway: { staticDir: 'frontend', port: 8080, ...(gatewayLua && { configDir }) } };
+        if (gatewayLua) {
+          const module = path.join(dir, configDir, modulePath);
+          fs.mkdirSync(path.dirname(module), { recursive: true });
+          fs.writeFileSync(module, 'return "old"\n');
+          fs.chmodSync(module, 0o644);
+          if (gatewayRoundTrip) {
+            for (const file of ['nginx.conf', 'docker-entrypoint.sh', 'maintenance.html']) {
+              const location = path.join(dir, configDir, file);
+              fs.writeFileSync(location, file + '\n');
+              fs.chmodSync(location, 0o644);
+            }
+            fs.cpSync(path.join(dir, configDir), mounted, { recursive: true });
+          }
+          git(dir, 'add', configDir);
+          const managed = { ...await f.owner(), managed: { applicationAccount: { uid: 1111, gid: 1111, instanceHome: '/home/service' } } };
+          Object.assign(Reflect.get(service, 'deployer'), {
+            inspectInstalledBundle: async () => managed,
+            checkRecipientApplicationArchives: async (_: unknown, _owner: unknown, artifacts: unknown[]) => {
+              expect(artifacts).toMatchObject([{ app: 'main', size: bytes.length, tarballSha256: sha(bytes) }]);
+            },
+            preparePublishedApplications: async () => [{ app: 'main', directory: 'installation', treeSha256: sha('installed') }],
+            stageDirectGateway: async (_: unknown, folder: string) => {
+              expect(fs.readFileSync(path.join(folder, 'index.html'), 'utf8')).toBe('B');
+              return b;
+            },
+          });
+        }
         const config = stacks(candidateNode);
         Object.assign(config.test, { infrastructure: infra });
         fs.writeFileSync(path.join(dir, 'omnitron.stacks.json'), JSON.stringify(config));
@@ -1129,6 +1223,22 @@ describe('prepared source of one registered remote release', () => {
       Object.assign(f.input, await qualifiedSource(id, dir));
     }
     try {
+      if (gatewayRoundTrip) {
+        setEnvOverride({ HOME: receiver });
+        expect(homeDir()).toBe(receiver);
+        const bytes = () => sha(fs.readFileSync(mountedModule));
+        let workers: GatewayWorkers = { id: member.id, file: modulePath, sha256: bytes(), masterPid: 91, masterStart: '123',
+          startedAt: '2026-01-01T00:00:00Z', workers: [{ pid: 52, start: '124' }], configSha256: sha('rendered') };
+        vi.mocked(observeGateway).mockImplementation(async (id, file, digest) => {
+          expect([id, file, digest]).toEqual([member.id, modulePath, bytes()]);
+          return { ...workers, sha256: digest };
+        });
+        vi.mocked(reloadGateway).mockImplementation(async (id, file, digest, before) => {
+          expect([id, file, digest, before]).toEqual([member.id, modulePath, bytes(), workers]);
+          workers = { ...workers, sha256: digest, workers: [{ pid: workers.workers[0]!.pid + 1, start: String(Date.now()) }] };
+          return workers;
+        });
+      }
       const ready = await service.prepareRemoteReleaseSource('sample', 'test', id, f.input);
       const req = {
         project: 'sample',
@@ -1631,6 +1741,14 @@ describe('prepared source of one registered remote release', () => {
       if (registrationMode === 'deployment' || retainedDeployment) {
         const second = 'sample-next', secondSource = path.join(root, 'second-release-' + registrationMode);
         git(root, 'clone', '-q', '--no-local', f.input.sourceRoot, secondSource);
+        if (gatewayLua) {
+          const module = path.join(secondSource, configDir, modulePath);
+          fs.writeFileSync(module, 'return "new"\n');
+          fs.chmodSync(module, 0o644);
+          if (gatewayRoundTrip) for (const file of ['nginx.conf', 'docker-entrypoint.sh', 'maintenance.html'])
+            fs.chmodSync(path.join(secondSource, configDir, file), 0o644);
+          git(secondSource, 'add', configDir);
+        }
         fs.writeFileSync(path.join(secondSource, 'revision.txt'), 'second revision');
         git(secondSource, 'add', 'revision.txt');
         git(secondSource, 'commit', '-qm', 'new release');
@@ -1639,7 +1757,7 @@ describe('prepared source of one registered remote release', () => {
         const file = path.join(newRelease, 'manifest.json'), manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
         manifest.id = second;
         manifest.project.commit = git(secondSource, 'rev-parse', 'HEAD');
-        if (retainedRefusal) fs.writeFileSync(path.join(newRelease, 'statics/index.html'), 'B');
+        if (directGateway) fs.writeFileSync(path.join(newRelease, 'statics/index.html'), 'B');
         const raw = JSON.stringify(manifest);
         fs.writeFileSync(file, raw);
         const captured = await captureRemoteSource('sample', 'test', second, secondSource, f.input.storeRoot);
@@ -1652,12 +1770,21 @@ describe('prepared source of one registered remote release', () => {
         const scope = { project: 'sample', stack: 'test' }, request = { ...scope, release: second };
         const stopCount = () => read.mock.calls.filter(([method]) => method === 'executeNodeStackStop').length;
         await expect(rpc.checkRelease(request)).resolves.toMatchObject({ ok: false, state: 'replacement-unavailable' });
+        const transfer = gatewayLua ? await publishGatewayRelease(store, f.input.storeRoot, second, sha(raw)) : undefined;
         const incoming = await service.prepareRemoteReleaseSource('sample', 'test', second, { ...f.input, sourceRoot: secondSource,
-          manifestSha256: sha(raw), declarationsSha256: captured.declarationsSha256 });
+          manifestSha256: sha(raw), declarationsSha256: captured.declarationsSha256,
+          ...(gatewayLua && { stageDirectGateway: true, stageGatewayLua: true }) }, transfer);
         if (retainedDeployment) {
           inv.containers.push({ name: 'sample-test-redis', id: '7'.repeat(64) });
+          if (gatewayLua) inv.containers.push({ name: 'sample-test-gateway', id: member.id });
           const keep = { ...request, infrastructure: 'preserve' as const };
-          if (retainedRefusal) {
+          if (gatewayLua) {
+            expect(await service.listRemoteReleasePreparations(scope)).toContainEqual(expect.objectContaining({
+              stageGatewayLua: true, state: 'prepared', fileTransferId: transfer, preparedDigest: incoming.digest,
+            }));
+            expect(fs.readlinkSync(path.join(builds, link))).toBe(a);
+            expect(stopCount()).toBe(0);
+          } else if (directGateway) {
             await expect(rpc.checkRelease(keep)).resolves.toMatchObject({ ok: false, because: expect.stringMatching(/Stage the changed gateway/) });
             expect(stopCount()).toBe(0);
             store.kvSetSync('release:prepared-gateway:' + incoming.digest, b);
@@ -1666,7 +1793,7 @@ describe('prepared source of one registered remote release', () => {
           expect(inspected, inspected.because).toMatchObject({ ok: true, deployment: { preservation: {
             mode: 'applications-only', continuity: 'interrupted', sourcePlacement: journal.inspect(scope).placement!.receipt.digest,
             forward: expect.stringMatching(/^[a-f0-9]{64}$/), rollback: expect.stringMatching(/^[a-f0-9]{64}$/),
-            infrastructure: retainedRefusal ? directDigest(b) : nativeReview, inventory: expect.any(String), owner: expect.any(String),
+            infrastructure: directGateway ? directDigest(b) : nativeReview, inventory: expect.any(String), owner: expect.any(String),
           }, rollback: { release: id, prepared: ready.digest } } });
           const plan = inspected.deployment!, proof = plan.preservation!;
           if (handoff) {
@@ -1713,9 +1840,104 @@ describe('prepared source of one registered remote release', () => {
             return;
           }
           expect(plan.stop.containers).toEqual([]);
-          expect(plan.stop.retainedContainers).toEqual(['sample-test-redis']);
+          expect(plan.stop.retainedContainers?.toSorted()).toEqual(inv.containers.map(item => item.name).sort());
           const confirm = { ...keep, review: plan.digest };
-          if (retainedRefusal) {
+          if (gatewayLua) {
+            expect(proof.gatewayLua).toMatchObject({ file: modulePath, previousInfrastructure: directDigest(a), infrastructure: directDigest(b) });
+            expect(proof).toMatchObject({ direct: { previous: a, digest: b } });
+            const before = structuredClone(inv.containers);
+            const reverse = { ...keep, release: id };
+            await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow('Lost gateway selection reply');
+            const pending = await rpc.getStack(scope);
+            expect(pending.deploymentOperation?.phase).toBe('selected');
+            expect(pending.deploymentOperation?.startRefusal).toBeUndefined();
+            await expect(rpc.checkRelease(reverse)).resolves.toMatchObject({ ok: false });
+            expect(launches).toHaveLength(1);
+            expect(stopCount()).toBe(1);
+            expect(fs.readlinkSync(path.join(builds, link))).toBe(a);
+            if (gatewayRoundTrip) {
+              if (proof.mode !== 'applications-only' || !proof.direct || !proof.gatewayLua) throw Error('Missing gateway pair');
+              expect(fs.readFileSync(mountedModule, 'utf8')).toBe('return "new"\n');
+              expect(reloadGateway).toHaveBeenCalledTimes(1);
+              // The next response is lost after the static link CAS. Both
+              // selectors have committed, so another submission only observes them.
+              await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow('Lost selector reply');
+              expect(fs.readlinkSync(path.join(builds, link))).toBe(b);
+              expect(reloadGateway).toHaveBeenCalledTimes(1);
+              await expect(rpc.deployReviewedRelease(confirm)).resolves.toMatchObject({
+                deploymentOperation: { phase: 'confirmed' }, selectedRelease: { id: second },
+                launchConfirmation: { id: second, manifestSha256: incoming.manifestSha256 },
+              });
+              expect(moduleChanges).toStrictEqual([moduleChanges[0], moduleChanges[0], moduleChanges[0]]);
+              expect(reloadGateway).toHaveBeenCalledTimes(1);
+              const inspect = () => service.reviewStackStart(scope.project, scope.stack, { infrastructure: 'preserve' });
+              expect((await inspect()).digest).toBe(proof.forward);
+              const inverse = await rpc.checkRelease(reverse);
+              expect(inverse, inverse.because).toMatchObject({ ok: true, deployment: { preservation: {
+                forward: proof.rollback, rollback: proof.forward, owner: proof.owner, inventory: proof.inventory,
+                infrastructure: proof.gatewayLua.previousInfrastructure,
+                gatewayLua: { from: proof.gatewayLua.to, to: proof.gatewayLua.from, previousInfrastructure: proof.infrastructure },
+                direct: { previous: b, digest: a, sourceTree: proof.direct.targetTree, targetTree: proof.direct.sourceTree },
+              } } });
+              const back = inverse.deployment!.preservation!;
+              if (back.mode !== 'applications-only' || !back.direct || !back.gatewayLua) throw Error('Missing inverse gateway pair');
+              expect(back.direct.sourceGeneration).not.toEqual(proof.direct.sourceGeneration);
+              expect(back.gatewayLua.generation).not.toEqual(proof.gatewayLua.generation);
+              const undo = { ...reverse, review: inverse.deployment!.digest };
+              await expect(rpc.deployReviewedRelease(undo)).resolves.toMatchObject({
+                deploymentOperation: { phase: 'confirmed' }, selectedRelease: { id }, launchConfirmation: { id },
+              });
+              await expect(rpc.deployReviewedRelease(undo)).resolves.toMatchObject({ selectedRelease: { id } });
+              expect((await inspect()).digest).toBe(back.forward);
+              expect(fs.readlinkSync(path.join(builds, link))).toBe(a);
+              expect(fs.readFileSync(mountedModule, 'utf8')).toBe('return "old"\n');
+              const fresh = await rpc.checkRelease(keep);
+              expect(fresh, fresh.because).toMatchObject({ ok: true, deployment: { prepared: incoming.digest, preservation: {
+                forward: proof.forward, rollback: proof.rollback, owner: proof.owner, inventory: proof.inventory,
+                gatewayLua: { from: proof.gatewayLua.from, to: proof.gatewayLua.to }, direct: { previous: a, digest: b },
+              } } });
+              const next = fresh.deployment!.preservation!;
+              if (next.mode !== 'applications-only' || !next.direct || !next.gatewayLua) throw Error('Missing fresh gateway pair');
+              expect(new Set([proof.direct, back.direct, next.direct].map(pair => pair.sourceGeneration)).size).toBe(3);
+              expect(new Set([proof.gatewayLua, back.gatewayLua, next.gatewayLua].map(pair => pair.generation)).size).toBe(3);
+              expect(fresh.deployment!.digest).not.toBe(plan.digest);
+              await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/superseded/i);
+              expect(reloadGateway).toHaveBeenCalledTimes(2);
+              expect(moduleChanges).toHaveLength(4);
+              expect(launches.map(start => start.commit)).toEqual([ready.commit, incoming.commit, ready.commit]);
+              expect(inv.containers).toStrictEqual(before);
+              expect(stopCount()).toBe(2);
+              return;
+            }
+            await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/verified restoration before reload/);
+            const failed = await rpc.getStack(scope);
+            expect(failed.deploymentOperation).toMatchObject({ phase: 'selected', startRefusal: 'gateway', review: plan.digest });
+            expect(failed.stopOperation).toMatchObject({ id: pending.stopOperation!.id, phase: 'stopped', keepInfrastructure: true });
+            expect(moduleChanges[0]).toMatchObject({ pair: proof.gatewayLua, operation: plan.digest, inventory: proof.inventory,
+              stop: failed.stopOperation!.nodes[0]!.operationId, target: [{ path: modulePath, content: 'return "new"\n' }] });
+            expect(moduleChanges[1]).toStrictEqual(moduleChanges[0]);
+            await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/failed before launch/);
+            const inverse = await rpc.checkRelease(reverse);
+            expect(inverse, inverse.because).toMatchObject({ ok: true, deployment: { recoveryOf: plan.digest,
+              reuseStopId: failed.stopOperation!.id, preservation: { forward: proof.rollback, rollback: proof.forward,
+                owner: proof.owner, inventory: proof.inventory, unchangedGateway: plan.digest, infrastructure: directDigest(a) } } });
+            expect(inverse.deployment!.preservation).not.toHaveProperty('direct');
+            expect(inverse.deployment!.preservation).not.toHaveProperty('gatewayLua');
+            const undo = { ...reverse, review: inverse.deployment!.digest };
+            await expect(rpc.deployReviewedRelease(undo)).resolves.toMatchObject({
+              deploymentOperation: { phase: 'confirmed' }, selectedRelease: { id } });
+            await expect(rpc.deployReviewedRelease(undo)).resolves.toMatchObject({ selectedRelease: { id } });
+            expect(launches.map(start => start.commit)).toEqual([ready.commit, ready.commit]);
+            expect(journal.inspect(scope).placement?.sourceStop).toMatchObject({
+              id: pending.stopOperation!.id, returnedFrom: plan.digest, deploymentReview: undo.review, keepInfrastructure: true,
+            });
+            expect(moduleChanges).toHaveLength(2);
+            expect(stopCount()).toBe(1);
+            expect(inv.containers).toStrictEqual(before);
+            expect(fs.readlinkSync(path.join(builds, link))).toBe(a);
+            return;
+          }
+          if (directGateway) {
             failInstallation = true;
             await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/Lost selector reply/);
             expect(fs.readlinkSync(path.join(builds, link))).toBe(b);
@@ -1948,12 +2170,18 @@ describe('prepared source of one registered remote release', () => {
         /explicitly verified immutable release/,
       );
     } finally {
+      if (gatewayRoundTrip) {
+        vi.mocked(observeGateway).mockReset();
+        vi.mocked(reloadGateway).mockReset();
+        resetEnvCache();
+      }
       await store.dispose();
     }
   }
 
   // Every placement verifies real Git checkouts and launches isolated declaration readers.
-  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'cold-refusal', 'retained', 'retained-installation', 'seamless'])(
+  it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'cold-refusal',
+    'retained', 'retained-installation', 'retained-gateway', 'retained-gateway-roundtrip', 'seamless'])(
     'routes a selected placement with a %s registered declaration', exercisePlacement, 120_000);
 
   it('refuses a source digest on the mutating public start before resolving the incumbent stack', async () => {

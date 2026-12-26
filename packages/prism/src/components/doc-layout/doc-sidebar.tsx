@@ -2,7 +2,7 @@
 
 import { ChevronDownIcon, ChevronRightIcon } from '../../icons/controls.js';
 
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { createContext, useContext, type ReactElement, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import List from '@mui/material/List';
@@ -68,7 +68,7 @@ function scrollableNavigation(root: HTMLElement) {
   return candidate;
 }
 
-function revealCurrentRow(root: HTMLElement, owner: HTMLElement, savedPosition?: number) {
+function revealCurrentRow(root: HTMLElement, owner: HTMLElement, savedPosition?: number | null) {
   const railTop = owner.getBoundingClientRect().top + owner.clientTop;
   const railBottom = railTop + owner.clientHeight;
   const top = Math.max(0, railTop);
@@ -77,6 +77,7 @@ function revealCurrentRow(root: HTMLElement, owner: HTMLElement, savedPosition?:
   // A header above a sticky rail can leave its lower edge outside the viewport.
   // Keep the last document reachable by scrolling this rail alone.
   root.style.paddingBottom = railBottom > bottom ? `${railBottom - bottom}px` : '';
+  if (savedPosition === null) return;
   if (savedPosition !== undefined) owner.scrollTop = savedPosition;
   let nearest = Infinity;
   for (const row of root.querySelectorAll<HTMLElement>('[aria-current="page"]')) {
@@ -90,11 +91,89 @@ function revealCurrentRow(root: HTMLElement, owner: HTMLElement, savedPosition?:
   if (Number.isFinite(nearest)) owner.scrollTop += nearest < 0 ? Math.floor(nearest) : Math.ceil(nearest);
 }
 
+// The head initializer and the live sidebar run the very same DOM helpers.
+// Keep these functions self-contained and keep titles, paths and IDs in the
+// escaped document attributes, never in the executable source.
+function sidebarKeys(title?: string, firstItem?: string) {
+  const scope = 'prism:doc-sidebar:' + JSON.stringify([document.documentElement.lang, title, firstItem]);
+  return { scope, pageKey: scope + ':' + location.pathname + location.search };
+}
+
+function initialPosition(owner: HTMLElement, scope: string, pageKey: string): number | undefined | null {
+  if (owner.scrollTop !== 0 || owner.contains(owner.ownerDocument.activeElement)) return null;
+  try {
+    if (location.hash && owner.contains(document.getElementById(decodeURIComponent(location.hash.slice(1))))) return null;
+    const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    const key = navigation?.type === 'reload' || navigation?.type === 'back_forward' ? pageKey : scope;
+    const saved = sessionStorage.getItem(key);
+    if (saved !== null && Number.isFinite(Number(saved))) return Number(saved);
+  } catch {
+    // A blocked storage area must not prevent revealing the current row.
+  }
+  return undefined;
+}
+
+function prepareSidebars(
+  findOwner: typeof scrollableNavigation, keys: typeof sidebarKeys,
+  position: typeof initialPosition, reveal: typeof revealCurrentRow
+) {
+  let pending = false;
+  const measure = () => {
+    pending = false;
+    for (const root of document.querySelectorAll<HTMLElement>('[data-prism-doc-sidebar]')) {
+      if (!root.querySelector('[aria-current="page"]')) continue;
+      const owner = findOwner(root);
+      if (!owner?.clientHeight || owner.dataset.prismSidebarReady !== undefined) continue;
+      const { scope, pageKey } = keys(root.dataset.prismTitle, root.dataset.prismFirst);
+      reveal(root, owner, position(owner, scope, pageKey));
+      owner.dataset.prismSidebarReady = scope;
+    }
+  };
+  // A streamed page may yield before its sidebar arrives. Measure at most
+  // once per frame, and stop watching at the end of parsing, before modules.
+  const schedule = () => {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(measure);
+  };
+  if (document.readyState === 'loading') {
+    const observer = new MutationObserver(schedule);
+    observer.observe(document, { subtree: true, childList: true });
+    document.addEventListener('readystatechange', () => {
+      observer.disconnect();
+      schedule();
+    }, { once: true });
+  }
+  schedule();
+}
+
+/** Document renderers can collect the static rail initializer once per page. */
+export const DocSidebarScriptContext = createContext<((script: typeof DocSidebarScript) => void) | null>(null);
+
+function DocSidebarScript({ nonce }: { nonce?: string }): ReactElement {
+  const source = '(' + prepareSidebars + ')(' + [scrollableNavigation, sidebarKeys, initialPosition, revealCurrentRow].join(',') + ');';
+  return <script nonce={nonce} data-prism-sidebar-init="" dangerouslySetInnerHTML={{ __html: source }} />;
+}
+
 export interface DocSidebarScrollOptions {
   title?: string;
   firstItem?: string;
   activeId?: string;
   enabled?: boolean;
+}
+
+/**
+ * Spread onto a native server-rendered index inside its scrollable landmark.
+ * Use the same title and firstItem as useDocSidebarScroll on the client.
+ * Only a collecting document renderer needs prepaint attributes.
+ */
+export function useDocSidebarPrepaint({
+  title, firstItem, enabled = true,
+}: Pick<DocSidebarScrollOptions, 'title' | 'firstItem' | 'enabled'>) {
+  const register = useContext(DocSidebarScriptContext);
+  if (!enabled || !register) return {};
+  register(DocSidebarScript);
+  return { 'data-prism-doc-sidebar': '', 'data-prism-title': title, 'data-prism-first': firstItem };
 }
 
 /** Restore a documentation rail without replacing its native links or disclosures.
@@ -120,29 +199,15 @@ function useSidebarScroll(
     setHasScrollOwner(!!landmark);
     if (!root || !landmark) return undefined;
 
-    const scope = 'prism:doc-sidebar:' + JSON.stringify([document.documentElement.lang, title, firstItem]);
-    const pageKey = scope + ':' + location.pathname + location.search;
+    const { scope, pageKey } = sidebarKeys(title, firstItem);
     let frame = 0;
     let observer: ResizeObserver | undefined;
     const update = () => {
       const owner = scrollableNavigation(root);
       if (!owner?.clientHeight) return;
       observer?.disconnect();
-      let savedPosition: number | undefined;
-      if (restoredOwner.current !== owner) {
-        restoredOwner.current = owner;
-        // The static rail may be usable long before the module loads. A
-        // reader's position or keyboard focus wins over stored history.
-        if (owner.scrollTop !== 0 || root.contains(root.ownerDocument.activeElement)) return;
-        try {
-          const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
-          const key = navigation?.type === 'reload' || navigation?.type === 'back_forward' ? pageKey : scope;
-          const saved = sessionStorage.getItem(key);
-          if (saved !== null && Number.isFinite(Number(saved))) savedPosition = Number(saved);
-        } catch {
-          // The current row is still revealed when tab storage is unavailable.
-        }
-      }
+      const savedPosition = restoredOwner.current === owner ? undefined : initialPosition(owner, scope, pageKey);
+      restoredOwner.current = owner;
       revealCurrentRow(root, owner, savedPosition);
     };
     const schedule = () => {
@@ -167,7 +232,16 @@ function useSidebarScroll(
       observer.observe(landmark);
     }
     scheduleReveal.current = schedule;
-    schedule();
+    if (landmark.dataset.prismSidebarReady === scope) {
+      // Keep even a deliberate scroll back to zero. Carry over the bottom
+      // allowance before the portal removes the preview, without moving focus.
+      // Strict Mode can replay layout effects in the same commit.
+      queueMicrotask(() => {
+        if (landmark.dataset.prismSidebarReady === scope) delete landmark.dataset.prismSidebarReady;
+      });
+      restoredOwner.current = landmark;
+      revealCurrentRow(root, landmark, null);
+    } else schedule();
     window.addEventListener('pagehide', save);
     return () => {
       cancelAnimationFrame(frame);
@@ -183,7 +257,9 @@ function useSidebarScroll(
 export function DocSidebar({ items, activeId, onItemClick, onCurrentPageClick, title, compact = false }: DocSidebarProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const hasActivePage = activeId !== undefined && containsPage(items, activeId);
-  const revealAfterExpansion = useSidebarScroll(rootRef, { activeId, title, firstItem: items[0]?.id }, compact, hasActivePage);
+  const firstItem = items[0]?.id;
+  const prepaint = useDocSidebarPrepaint({ title, firstItem, enabled: hasActivePage });
+  const revealAfterExpansion = useSidebarScroll(rootRef, { activeId, title, firstItem }, compact, hasActivePage);
   const compactIndex = () => {
     const leaves = (nodes: DocSidebarItem[], path: string[] = []): { item: DocSidebarItem; path: string }[] =>
       nodes.flatMap((item) => [
@@ -224,7 +300,7 @@ export function DocSidebar({ items, activeId, onItemClick, onCurrentPageClick, t
     );
   };
   return (
-    <Box ref={rootRef}>
+    <Box ref={rootRef} {...prepaint}>
       {compact && compactIndex()}
       <Box hidden={compact}>
         {title && (

@@ -81,11 +81,19 @@ Every CLI command evaluates the project's executable configuration with Vite, in
 
 SSR and custom client builds share the consumer's installed React, Emotion, React Hook Form and React Router contexts with linked SDK packages. Install a provider in the website when composing its public API with Prism components. Integrations absent from the website keep their ordinary package resolution.
 
+A page layout can preload a local font already emitted by its configured client entry. Resolve its original file in the server layout with `const source = new URL(import.meta.resolve('./book.woff2'))`. Use `const href = clientAssetUrl?.(source)` from the layout props and render `<link rel="preload" as="font" type="font/woff2" crossOrigin="anonymous" href={href} />` only when the URL is present. The URL includes the deployment prefix and the client fingerprint. This lookup emits no files. Inline assets, ambiguous outputs, missing sources and prebuilt clients without Vite metadata have no matching URL.
+
 The static compiler preserves lazy module boundaries. Imported server styles and their relative fonts or images join the same verified output generation as client assets; conflicting bytes at one output path fail the build. CSS resources work below `baseUrl`. JavaScript resource URL imports in the server graph require an inline import or an explicit public URL, because executable configuration determines the base path only after module evaluation.
 
 Critical Emotion CSS retains each cache key, independently owned `Global` block and CSP nonce so the browser can reuse the server styles. Extraction runs once per page and fails on an invalid cache. Markup class names alone never mark a style as inserted. Lumen's static baseline has its own style block outside Emotion's ownership.
 
 For a persistent color scheme, put `PrismThemeScript` inside the layout's `PrismProvider` and share the same `modeStorageKey` and `defaultMode` with the client. Lumen collects the resolved initializer once per document. It runs in the head before blocking styles, so the browser can parse the navigation without pausing at a script in an empty shell. A policy supplied via an HTTP-equivalent meta element stays ahead of the initializer. Use a matching CSP hash or nonce when required. Conflicting initializers fail the build. No additional client entry, storage reader or stylesheet is needed.
+
+For the standard data attribute or class selector, Prism emits the canvas color from both resolved palettes in a low-priority layer. This covers the gap before external CSS arrives, including a saved preference opposite to the system theme. A background defined by a variable still needs its stylesheet. Pass a nonce accepted by both your script and style policies. The page's own CSS remains authoritative.
+
+When a static `DocSidebar` has a current link, Lumen also collects a single initializer to position its scroll area before activation. It preserves the reader's scroll position on history navigation. The selected link, keyboard focus and fragment targets keep their native behavior. Without JavaScript, the server renders the links and the current item remains marked with `aria-current="page"`.
+
+For a custom server-rendered index, spread the props from `useDocSidebarPrepaint({ title, firstItem, enabled })` on the navigation root inside its scrolling container. Import this hook from `@omnitron-dev/prism/components/doc-layout`. Mark the selected link with `aria-current="page"` and pass the same title and first item ID to the client hook `useDocSidebarScroll`. Setting `enabled` to false skips registration for an inactive index.
 
 Use `lumen pdf --outDir pdf` for PDF files, `lumen types --outDir generated` for corpus types, and `lumen mcp --stdio` for a local read-only corpus server. PDF and type exports require `--outDir`. Each export replaces its complete prior generation through the same verified publisher as the site; compilation failure preserves the last valid output. Choose a dedicated directory for each export, outside the static site's directory and its ancestors. Existing directories without Lumen ownership evidence are never replaced.
 
@@ -162,6 +170,8 @@ Both optimizations are opt-in. External styles share fingerprinted CSS between p
 With `externalSsrStyles`, syntax highlighting in document code blocks shares the generated `lumen-styles` stylesheet across languages. Lumen includes only token styles used by rendered articles. Prism applies the light and dark colors to the static markup before hydration. Copying, line numbers and Twoslash annotations use the same source as inline highlighting. Custom layouts calling `renderCodeBlockHtml` directly keep inline token styles by default.
 
 For a custom `clientEntry` with site-wide CSS, enable `singleClientStylesheet` together with `externalSsrStyles`. Vite includes lazy modules' styles in the initial bundle. Use this only if the styles can share one cascade and namespace. Lumen appends the adjacent bundle to the fingerprinted stylesheet before hashing. Intervening stylesheet links, leading-only rules and references to the original asset prevent concatenation. Emotion keeps its own style nodes for hydration.
+
+When a server and client stylesheet on one page have identical bytes in the same asset directory, Lumen can reference one URL at both positions. This avoids a duplicate transfer while preserving the order of declarations around intervening styles. Styles with different URL bases stay separate.
 
 Set `compactCodeLines` when the site does not target `.line` or `[data-line]` in ordinary code blocks. Lumen then emits highlighted tokens and newlines directly. Blocks with directives or Twoslash retain the original wrappers. Both options default to `false`.
 

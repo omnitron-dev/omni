@@ -123,13 +123,33 @@ export async function buildStaticSite(
   const siteWideClient = Boolean(config.clientEntry || options?.clientScripts || (config.theme.layout && islandPages.size > 0));
   const pages = new Map<string, string>();
   const assets = new Map<string, string | Uint8Array>(options?.serverAssets);
-  const addClientAssets = (files: Map<string, string | Uint8Array>) => {
+  // SSR and client builds can emit the same sheet under different names.
+  // Keep both positions in the cascade (including first @layer declarations)
+  // but use Vite's client URL so later dynamic imports find the existing link.
+  const sharedStyleUrls = new Map<string, string>();
+  const addClientAssets = (files: Map<string, string | Uint8Array>, styles: readonly string[]) => {
     for (const [name, content] of files) {
       const existing = assets.get(name);
       if (existing === undefined) assets.set(name, content);
       else if (!options?.serverAssets?.has(name) || !Buffer.from(existing).equals(Buffer.from(content))) {
         throw new Error(`Conflicting server and client asset: ${name}`);
       }
+    }
+    if (!options?.serverStyles?.length || !styles.length) return;
+    const byContent = new Map<string, string>();
+    for (const name of styles) {
+      const content = files.get(name);
+      if (content !== undefined && /^assets\/[\w.-]+\.css$/.test(name))
+        byContent.set(computeContentHash(content, 0), name);
+    }
+    for (const name of options.serverStyles) {
+      const content = options.serverAssets?.get(name);
+      // Limit sharing to emitted siblings. Relative imports and font URLs
+      // would resolve differently if the stylesheet moved to another directory.
+      if (content === undefined || !/^assets\/server\.[\w-]+\.css$/.test(name)) continue;
+      const match = byContent.get(computeContentHash(content, 0));
+      if (match && match !== name && Buffer.from(content).equals(Buffer.from(files.get(match)!)))
+        sharedStyleUrls.set(name, match);
     }
   };
   // Only a site-wide entry can join the render-blocking sheet. A server
@@ -142,12 +162,12 @@ export async function buildStaticSite(
   let bundle: ReturnType<typeof buildClientAssets> | undefined;
   const loadClient = () => {
     bundle ??= buildClientAssets(options?.rootDir ?? process.cwd(), config, adjacent).then(result => {
-      addClientAssets(result.assets);
+      addClientAssets(result.assets, result.styles);
       return result;
     });
     return bundle;
   };
-  if (options?.clientAssets) addClientAssets(options.clientAssets);
+  if (options?.clientAssets) addClientAssets(options.clientAssets, options.clientStyles ?? []);
   const client = !options?.clientAssets && needsClient
     ? await loadClient()
     : { scripts: options?.clientScripts, styles: [], preloads: [] };
@@ -159,6 +179,11 @@ export async function buildStaticSite(
   const normalizedBase = normalizeBaseUrl(config.baseUrl);
   const assetUrl = (path: string) =>
     /^(https?:)?\/\//.test(path) ? path : `${normalizedBase}${path.replace(/^\/+/, '')}`;
+
+  const clientAssetUrl = 'sourceAssets' in client ? (source: URL) => {
+    const path = client.sourceAssets.get(source.href);
+    return path === undefined ? undefined : assetUrl(path);
+  } : undefined;
 
   if (config.publicDir) {
     const publicDir = resolve(options?.rootDir ?? process.cwd(), config.publicDir);
@@ -249,7 +274,7 @@ export async function buildStaticSite(
       themeScope,
       islands: config.islands,
       renderLayout: config.theme.layout
-        ? (children) => React.createElement(config.theme.layout!, { children, document: doc, documents, config })
+        ? (children) => React.createElement(config.theme.layout!, { children, document: doc, documents, config, clientAssetUrl })
         : undefined,
       ...audience,
     });
@@ -263,7 +288,11 @@ export async function buildStaticSite(
     const page = prepareHtmlPage({
       ...shell,
       extraHead: [
-        ...[...styles].map(path => `<link rel="stylesheet" href="${escapeHtml(assetUrl(path))}" />`),
+        ...[...styles].map(path => {
+          const shared = sharedStyleUrls.get(path);
+          const url = assetUrl(shared && styles.has(shared) ? shared : path);
+          return `<link rel="stylesheet" href="${escapeHtml(url)}" />`;
+        }),
         ...(scripts.length ? pageClient.preloads.map(
           path => `<link rel="modulepreload" href="${escapeHtml(assetUrl(path))}" />`
         ) : []),

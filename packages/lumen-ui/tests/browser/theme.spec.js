@@ -26,9 +26,16 @@ const test = createBrowserTest('theme.html', {
   contentSecurityPolicy: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'",
   plugins: [{
     name: 'native-theme-ssr',
+    // Chrome requests /favicon.ico even in fixtures. Keep the same-origin
+    // policy and keep treating all resource failures as errors.
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'theme.svg',
+        source: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/></svg>' });
+    },
     async transformIndexHtml(html) {
       const { markup, extract } = await renderProbe();
-      return extract(html.replace('<!--theme-ssr-->', markup)).html;
+      const source = html.replace('</head>', '<link rel="icon" href="/theme.svg"></head>');
+      return extract(source.replace('<!--theme-ssr-->', markup)).html;
     },
   }],
 });
@@ -84,6 +91,81 @@ for (const system of ['light', 'dark']) for (const saved of [null, 'light', 'dar
     expect(errors).toEqual([]);
   });
 }
+
+test('saved dark canvas survives a cold stylesheet on full navigation', async ({ page }) => {
+  const files = new Map();
+  await withBrowserModules(async load => {
+    const [React, { renderDocumentHtml }, { parseDocument }, { PrismProvider, PrismThemeScript }, { omnitronTheme }] =
+      await Promise.all([load('react'), load('@omnitron-dev/lumen'), load('@omnitron-dev/lumen-ast'),
+        load('@omnitron-dev/prism/core'), load('@omnitron-dev/prism/identity')]);
+    const modeStorageKey = 'prism-test-theme';
+    for (const path of ['/guide', '/next']) {
+      files.set(path, await renderDocumentHtml(await parseDocument('# ' + path), {
+        currentPath: path,
+        // Observe the actual head synchronously. A render-blocking sheet can
+        // suppress animation frames until long after the body has been parsed.
+        extraHead: ['<script>window.beforeBody = [!!document.body, ...window.canvas()]</script>'],
+        writeStyle(css) {
+          const href = '/style-' + files.size + '.css';
+          files.set(href, css);
+          return href;
+        },
+        renderLayout: content => React.createElement(PrismProvider, { modeStorageKey, themeOverrides: omnitronTheme },
+          React.createElement(PrismThemeScript, { modeStorageKey }),
+          React.createElement('a', { href: '/next' }, 'Next'), content),
+      }));
+    }
+  });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.addInitScript(() => {
+    if (location.pathname === '/guide') localStorage.setItem('prism-test-theme', 'dark');
+    window.canvas = () => {
+      const style = getComputedStyle(document.documentElement);
+      return [style.colorScheme, style.backgroundColor];
+    };
+    // Include frames on the outgoing page after the link was clicked.
+    window.framesSeen = JSON.parse(sessionStorage.getItem('frames') ?? '[]');
+    addEventListener('pagehide', () => sessionStorage.setItem('frames', JSON.stringify(window.framesSeen)));
+    const tick = () => {
+      if (document.head) window.framesSeen.push([location.pathname, ...window.canvas()]);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  const origin = 'https://guide.test';
+  const expected = ['dark', 'rgb(11, 15, 18)'];
+  for (const path of ['/guide', '/next']) {
+    const gate = Promise.withResolvers();
+    const serve = async route => {
+      const key = new URL(route.request().url()).pathname;
+      if (!files.has(key)) return route.fulfill({ status: 404 });
+      const css = key.endsWith('.css');
+      if (css) await gate.promise;
+      await route.fulfill({ contentType: css ? 'text/css' : 'text/html', body: files.get(key) });
+    };
+    await page.route(origin + '/**', serve);
+    try {
+      await Promise.all([
+        page.waitForRequest('**/*.css'),
+        page.waitForURL(origin + path, { waitUntil: 'commit' }),
+        path === '/guide' ? page.goto(origin + path, { waitUntil: 'commit' })
+          : page.getByRole('link', { name: 'Next' }).click({ noWaitAfter: true }),
+      ]);
+      await expect.poll(() => page.evaluate(() => window.beforeBody)).toEqual([false, ...expected]);
+    } finally { gate.resolve(); }
+    await page.waitForLoadState();
+    await expect(page.getByRole('heading')).toHaveText(path);
+    await page.unroute(origin + '/**', serve);
+  }
+  const frames = await page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.framesSeen)))));
+  expect([...new Set(frames.map(([path]) => path))]).toEqual(['/guide', '/next']);
+  for (const [, ...sample] of frames) expect(sample).toEqual(expected);
+  await page.evaluate(() => document.documentElement.setAttribute('data-prism-color-scheme', 'light'));
+  expect(await page.evaluate(() => window.canvas()[0])).toBe('light');
+  await page.addStyleTag({ content: '@layer application { html { background-color: #246 } }' });
+  expect(await page.evaluate(() => window.canvas()[1])).toBe('rgb(34, 68, 102)');
+});
 
 test('native persistence and operating-system changes share the same provider', async ({ page, url }) => {
   await page.emulateMedia({ colorScheme: 'light' });

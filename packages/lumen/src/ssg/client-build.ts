@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { extname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { LumenConfig } from '../config/schema.js';
 import { hydrateStyles } from './hydrate-styles.js';
 
@@ -26,11 +26,13 @@ export async function buildClientAssets(
   singleStylesheet = false,
 ): Promise<{
   assets: Map<string, string | Uint8Array>;
+  sourceAssets: ReadonlyMap<string, string | undefined>;
   scripts: string[];
   preloads: string[];
   styles: string[];
 }> {
   const assets = new Map<string, string | Uint8Array>();
+  const sourceAssets = new Map<string, string | undefined>();
   const scripts: string[] = [];
   const staticImports = new Map<string, readonly string[]>();
   const styles: string[] = [];
@@ -92,6 +94,14 @@ export async function buildClientAssets(
       if (file.type === 'chunk') {
         staticImports.set(file.fileName, file.imports);
         if (file.isEntry) scripts.push(file.fileName);
+      } else if (config.clientEntry && typeof file.source !== 'string') {
+        // Vite may give one binary several source files, or one source
+        // several outputs. Only the former has an unambiguous public URL.
+        for (const original of file.originalFileNames) {
+          const source = pathToFileURL(resolve(rootDir, original)).href;
+          const conflict = sourceAssets.has(source) && sourceAssets.get(source) !== file.fileName;
+          sourceAssets.set(source, conflict ? undefined : file.fileName);
+        }
       }
       if (file.fileName.endsWith('.css')) styles.push(file.fileName);
     }
@@ -107,7 +117,7 @@ export async function buildClientAssets(
       preloads.push(dependency);
     }
   }
-  return { assets, scripts, preloads, styles };
+  return { assets, sourceAssets, scripts, preloads, styles };
 }
 
 /** The static renderer may append one adjacent sheet in the same URL

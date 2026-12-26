@@ -7,6 +7,7 @@ import { CacheProvider, ClassNames, Global } from '@emotion/react';
 import createEmotionServer from '@emotion/server/create-instance';
 import { LumenShell, type IslandRegistry } from '@omnitron-dev/lumen-ui';
 import { mixins } from '@omnitron-dev/prism/theme';
+import { DocSidebarScriptContext } from '@omnitron-dev/prism/components/doc-layout';
 import { PrismThemeScriptContext } from '@omnitron-dev/prism/core';
 import {
   createDocumentAccessPredicate,
@@ -148,13 +149,23 @@ export async function renderDocumentShell(
   // can visit the same initializer more than once.
   const initializers: React.ReactElement[] = [];
   const collect = (script: React.ReactElement) => { initializers.push(script); };
+  let sidebarScript: React.ComponentType<{ nonce?: string }> | undefined;
+  const registerSidebar = (script: React.ComponentType<{ nonce?: string }>) => { sidebarScript = script; };
   const content = options?.themeScope ? React.createElement(options.themeScope, null, shell) : shell;
   const documentHtml = await prerenderDocument(React.createElement('html', null,
     React.createElement('head'),
-    React.createElement('body', null, React.createElement(PrismThemeScriptContext.Provider, { value: collect }, content)),
+    React.createElement('body', null, React.createElement(PrismThemeScriptContext.Provider, { value: collect },
+      React.createElement(DocSidebarScriptContext.Provider, { value: registerSidebar }, content))),
   ), options);
   const scripts = new Set(initializers.map(script => renderToStaticMarkup(script)));
   if (scripts.size > 1) throw new Error('Conflicting PrismThemeScript settings in one document');
+  // One early document initializer per page with a Prism rail. Never block
+  // the body parser on pending styles or infer executable markup from HTML.
+  const themeInit = scripts.values().next().value;
+  const nonce = (initializers[0]?.props as { nonce?: string } | undefined)?.nonce;
+  const prepaint = sidebarScript
+    ? (themeInit ?? '') + renderToStaticMarkup(React.createElement(sidebarScript, { nonce }))
+    : themeInit;
   const start = documentHtml.indexOf('<head>');
   const separator = '</head><body>';
   const boundary = documentHtml.indexOf(separator);
@@ -177,7 +188,7 @@ export async function renderDocumentShell(
     lang: locale,
     theme,
     contentHtml: renderedShellHtml,
-    themeScript: scripts.values().next().value,
+    themeScript: prepaint,
     baseUrl: options?.baseUrl,
     extraHead: [...(options?.extraHead ?? []), ...(head ? [head] : [])],
     writeStyle: options?.writeStyle,

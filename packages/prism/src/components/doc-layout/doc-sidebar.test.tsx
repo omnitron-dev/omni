@@ -1,7 +1,8 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { DocSidebar } from './doc-sidebar.js';
+import { DocSidebar, DocSidebarScriptContext, useDocSidebarPrepaint } from './doc-sidebar.js';
 let cleanup: (() => void) | undefined;
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -148,4 +149,59 @@ it('compact navigation keeps destinations and active identity while retaining ex
   expect(onItemClick).toHaveBeenLastCalledWith(items[0]!.children[0]);
   await act(async () => root.render(draw(false)));
   expect(host.querySelector('button')!.getAttribute('aria-expanded')).toBe('false');
+});
+
+it('does not move the live rail after a reader returns to the top of its prepositioned preview', async () => {
+  const owner = document.body.appendChild(document.createElement('aside'));
+  const preview = owner.appendChild(document.createElement('nav'));
+  const host = owner.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const height = Object.getOwnPropertyDescriptor(document.documentElement, 'clientHeight');
+  const scope = 'prism:doc-sidebar:' + JSON.stringify([document.documentElement.lang, 'Guide', 'part']);
+  cleanup = () => {
+    act(() => root.unmount());
+    owner.remove();
+    if (height) Object.defineProperty(document.documentElement, 'clientHeight', height);
+    else Reflect.deleteProperty(document.documentElement, 'clientHeight');
+  };
+  Object.defineProperty(document.documentElement, 'clientHeight', { value: 600, configurable: true });
+  Object.defineProperties(owner, { clientHeight: { value: 240 }, scrollHeight: { value: 800 } });
+  owner.style.overflowY = 'auto';
+  owner.dataset.prismSidebarReady = scope;
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (handler: FrameRequestCallback) => frames.push(handler));
+  owner.scrollTop = 180;
+  owner.scrollTop = 0;
+  await act(async () => root.render(
+    <DocSidebar title="Guide" activeId="part" items={[{ id: 'part', label: 'Part', href: '/part' }]} />
+  ));
+  preview.remove();
+  const row = host.querySelector('a')!;
+  row.getBoundingClientRect = () => new DOMRect(10, 400, 90, 20);
+  await act(async () => { for (const frame of frames.splice(0)) frame(0); });
+  expect(owner.scrollTop).toBe(0);
+  expect(owner.dataset.prismSidebarReady).toBeUndefined();
+  expect(row.getAttribute('aria-current')).toBe('page');
+});
+
+it('opts a native index into the same prepaint contract without replacing its links or disclosures', () => {
+  const collect = vi.fn();
+  function Index({ enabled = true }) {
+    const props = useDocSidebarPrepaint({ title: 'Books & guides', firstItem: '/guide', enabled });
+    return <nav {...props}><details open><summary>Parts</summary><a href="/guide" aria-current="page">Guide</a></details></nav>;
+  }
+  const plain = renderToStaticMarkup(<Index />);
+  expect(plain).not.toContain('data-prism-doc-sidebar');
+  const render = (enabled: boolean) => renderToStaticMarkup(
+    <DocSidebarScriptContext.Provider value={collect}><Index enabled={enabled} /></DocSidebarScriptContext.Provider>
+  );
+  expect(render(false)).toBe(plain);
+  expect(collect).not.toHaveBeenCalled();
+  const host = document.createElement('div');
+  host.innerHTML = render(true);
+  expect(collect).toHaveBeenCalledTimes(1);
+  const index = host.querySelector('nav[data-prism-doc-sidebar]')!;
+  expect(index.getAttribute('data-prism-title')).toBe('Books & guides');
+  expect(index.getAttribute('data-prism-first')).toBe('/guide');
+  expect(index.querySelector('details[open] a[aria-current="page"]')?.getAttribute('href')).toBe('/guide');
 });

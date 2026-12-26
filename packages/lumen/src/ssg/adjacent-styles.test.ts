@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createElement } from 'react';
 import { expect, it } from 'vitest';
 import { parseDocument } from '@omnitron-dev/lumen-ast';
 import { defineLumenConfig } from '../config/define.js';
@@ -35,7 +37,7 @@ it('publishes adjacent site styles once without breaking lazy imports, base path
     const css = assets.get(sheet)!;
     expect(css).toContain('.probe');
     expect(css).toContain('.secondary');
-    expect(manifest[sheet]!.sri).toBe('sha256-' + createHash('sha256').update(css).digest('base64'));
+    expect(manifest[sheet]).toMatchObject({ sri: 'sha256-' + createHash('sha256').update(css).digest('base64') });
     expect(pages.size).toBe(2);
     for (const html of pages.values()) {
       expect(html.match(/rel="stylesheet"/g)).toHaveLength(1);
@@ -59,6 +61,47 @@ it('publishes adjacent site styles once without breaking lazy imports, base path
         expect(split.assets.get(links[2]!)).toContain('.probe');
       }
     }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+it('exposes only emitted client binaries to a layout at their actual stylesheet URLs', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'lumen-font-'));
+  try {
+    const font = Buffer.alloc(6000, 42);
+    writeFileSync(join(rootDir, 'client.js'), "import './type.css'");
+    writeFileSync(join(rootDir, 'type.css'), '@font-face{font-family:test;src:url(./type.woff2)}.icon{background:url(./dot.png)}');
+    writeFileSync(join(rootDir, 'type.woff2'), font);
+    writeFileSync(join(rootDir, 'dot.png'), 'small');
+    const source = (name: string) => pathToFileURL(join(rootDir, name));
+    const graph = new CorpusGraph();
+    graph.addDocument({
+      id: 'home', path: 'index.md', title: 'Home', hash: 'home', anchors: [], mathObjects: [], backlinks: [],
+      ast: await parseDocument('# Home'),
+    });
+    const config = defineLumenConfig({
+      title: 'Fixture', baseUrl: '/manual', clientEntry: 'client.js', externalSsrStyles: true,
+      singleClientStylesheet: true, theme: {
+        layout: ({ clientAssetUrl, children }) => {
+          expect(clientAssetUrl?.(source('dot.png'))).toBeUndefined();
+          expect(clientAssetUrl?.(source('unused/type.woff2'))).toBeUndefined();
+          expect(clientAssetUrl?.(source('client.js'))).toBeUndefined();
+          return createElement('main', null, createElement('link', {
+            rel: 'preload', as: 'font', href: clientAssetUrl?.(source('type.woff2')), crossOrigin: 'anonymous',
+          }), children);
+        },
+      },
+    });
+    const { assets, pages } = await buildStaticSite(graph, config, { rootDir });
+    const fonts = [...assets.keys()].filter(path => path.endsWith('.woff2'));
+    expect(fonts).toHaveLength(1);
+    expect(Buffer.from(assets.get(fonts[0]!)!)).toEqual(font);
+    const href = '/manual/' + fonts[0]!;
+    const html = [...pages.values()][0]!;
+    expect(html.split('</head>')[0]).toContain('href="' + href + '"');
+    expect(html.match(/as="font"/g)).toHaveLength(1);
+    expect([...assets.values()].some(body => typeof body === 'string' && body.includes('url(' + href + ')'))).toBe(true);
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
   }

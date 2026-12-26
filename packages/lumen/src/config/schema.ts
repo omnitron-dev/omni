@@ -11,6 +11,8 @@ export interface LumenPageLayoutProps {
   document: CorpusDocument;
   documents: readonly CorpusDocument[];
   config: LumenConfig;
+  /** URL of a binary emitted by the declared client entry, keyed by its exact source file URL. */
+  clientAssetUrl?: (source: URL) => string | undefined;
 }
 
 /** Ordered IDs of visible documents to append to a Markdown export. */

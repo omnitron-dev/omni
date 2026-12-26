@@ -51,6 +51,34 @@ describe('complete static React rendering', () => {
     })).rejects.toThrow('Conflicting server and client asset: assets/shared.css');
   });
 
+  it('shares the client CSS URL after ordering links and keeps every cascade position', async () => {
+    const graph = new CorpusGraph();
+    graph.addDocument({ id: 'guide', path: 'guide.md', title: 'Guide', hash: 'guide', anchors: [],
+      mathObjects: [], backlinks: [], ast: await parseDocument('# Guide') });
+    const config = defineLumenConfig({ title: 'Resources', baseUrl: '/manual/' });
+    const css = '@layer view{.a{color:blue}}.b{color:red;background:url(./image.png)}';
+    const server = 'assets/server.first.css';
+    const widget = 'assets/widget.second.css';
+    const middle = 'assets/site.css';
+    const result = await buildStaticSite(graph, config, {
+      serverAssets: new Map([[server, css], ['assets/server.other.css', css + ' '], ['elsewhere/server.old.css', css]]),
+      serverStyles: [server, 'assets/server.other.css', 'elsewhere/server.old.css'],
+      clientAssets: new Map<string, string | Uint8Array>([
+        [middle, '@layer other{.a{color:green}}.b{color:purple}'], [widget, Buffer.from(css)],
+        ['assets/entry.js', 'export const load=()=>import("./widget.js")'],
+      ]),
+      clientStyles: [middle, widget], clientScripts: ['assets/entry.js'],
+    });
+    const html = result.pages.get('/guide')!;
+    const links = [...html.matchAll(/<link rel="stylesheet" href="\/manual\/([^"]+)"/g)]
+      .map(match => match[1]).filter(path => !path!.startsWith('assets/lumen-'));
+    expect(links).toEqual([widget, 'assets/server.other.css', 'elsewhere/server.old.css', middle, widget]);
+    expect(html).toContain('src="/manual/assets/entry.js"');
+    // Public resources and their integrity records remain addressable.
+    expect(result.assets.get(server)).toBe(css);
+    for (const path of [server, widget]) expect(result.manifest[path]).toMatchObject({ path, sri: expect.stringMatching(/^sha256-/) });
+  });
+
   it('renders registered Markdown widgets inside the original layout and Lumen contexts', async () => {
     const Context = createContext('MISSING CONTEXT');
     function Counter({ initial }: { initial: number }) {

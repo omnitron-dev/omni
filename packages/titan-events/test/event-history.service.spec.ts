@@ -4,6 +4,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import 'reflect-metadata';
+import { EnhancedEventEmitter } from '@omnitron-dev/eventemitter';
 import { EventHistoryService } from '../src/event-history.service';
 
 describe('EventHistoryService', () => {
@@ -20,12 +21,43 @@ describe('EventHistoryService', () => {
       listeners: vi.fn().mockReturnValue([]),
       eventNames: vi.fn().mockReturnValue([]),
       enableHistory: vi.fn(),
+      isHistoryMetadataOnly: vi.fn().mockReturnValue(false),
       disableHistory: vi.fn(),
       getHistory: vi.fn().mockReturnValue([]),
       clearHistory: vi.fn(),
     };
 
     historyService = new EventHistoryService(mockEmitter);
+  });
+
+  it('preserves metadata-only policy across recording restarts, imports and both replay paths', async () => {
+    const emitter = new EnhancedEventEmitter();
+    const service = new EventHistoryService(emitter);
+    const input = { event: 'item', timestamp: 12, data: 'private', metadata: { id: 'id', userId: 'private' } };
+    const consume = vi.fn();
+    emitter.on('item', consume);
+    service.startRecording();
+    service.record(input);
+    emitter.enableHistory({ metadataOnly: true });
+    service.stopRecording();
+    service.startRecording({ metadataOnly: false });
+    service.record(input);
+    expect(service.getHistorySync('item')).toHaveLength(2);
+    expect(JSON.stringify(service.getHistorySync())).not.toContain('private');
+    expect(emitter.isHistoryMetadataOnly()).toBe(true);
+    await service.importHistory(JSON.stringify([input]));
+    for (const format of ['json', 'csv'] as const) {
+      const output = await service.exportHistory(format);
+      expect(output).not.toContain('private');
+      const destination = new EnhancedEventEmitter().enableHistory();
+      const reader = new EventHistoryService(destination);
+      destination.on('item', consume);
+      await reader.importHistory(output, format);
+      expect(await reader.getFilteredHistory()).toMatchObject([{ metadataOnly: true, metadata: { id: 'id' } }]);
+      await expect(reader.replay()).rejects.toThrow('metadata-only');
+      await expect(destination.replay()).rejects.toThrow('metadata-only');
+    }
+    expect(consume).not.toHaveBeenCalled();
   });
 
   afterEach(() => {

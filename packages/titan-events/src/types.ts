@@ -18,6 +18,7 @@ export interface IEventEmitterOptions {
   concurrency?: number;
   history?: {
     enabled: boolean;
+    metadataOnly?: boolean;
     maxSize?: number;
     ttl?: number;
   };

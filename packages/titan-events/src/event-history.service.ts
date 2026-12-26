@@ -4,9 +4,9 @@
  * Manages event history and replay functionality
  */
 
-import type { EventRecord, EventFilter } from '@omnitron-dev/eventemitter';
+import type { EventRecord, EventFilter, EventHistoryOptions } from '@omnitron-dev/eventemitter';
 
-import { EnhancedEventEmitter } from '@omnitron-dev/eventemitter';
+import { EnhancedEventEmitter, EventHistory } from '@omnitron-dev/eventemitter';
 import { Inject, Injectable, Optional } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
 
@@ -25,6 +25,7 @@ export class EventHistoryService {
   private isPaused = false;
   private customStorage?: any;
   private historyStore: Map<string, EventRecord[]> = new Map();
+  private metadataOnly = false;
   private maxHistorySize = 1000;
   private initialized = false;
   private destroyed = false;
@@ -80,9 +81,16 @@ export class EventHistoryService {
     };
   }
 
-  /**
-   * Record an event in history
-   */
+  /** The synchronous compatibility store must obey the emitter's policy too. */
+  private syncHistoryPolicy(): void {
+    if (this.metadataOnly || !this.emitter.isHistoryMetadataOnly()) return;
+    this.metadataOnly = true;
+    for (const [event, records] of this.historyStore) {
+      this.historyStore.set(event, records.map(EventHistory.metadataRecord));
+    }
+  }
+
+  /** Record an event in history. */
   record(record: {
     event: string;
     data: any;
@@ -90,8 +98,10 @@ export class EventHistoryService {
     metadata?: any;
     duration?: number;
     error?: Error;
+    metadataOnly?: boolean;
   }): void {
     if (!this.isRecording || this.isPaused) return;
+    this.syncHistoryPolicy();
 
     const fullRecord: EventRecord = {
       event: record.event,
@@ -104,7 +114,7 @@ export class EventHistoryService {
 
     // Get or create event history array
     const eventHistory = this.historyStore.get(record.event) || [];
-    eventHistory.push(fullRecord);
+    eventHistory.push(this.metadataOnly || record.metadataOnly ? EventHistory.metadataRecord(fullRecord) : fullRecord);
 
     // Limit history size
     if (eventHistory.length > this.maxHistorySize) {
@@ -118,8 +128,10 @@ export class EventHistoryService {
    * Get event history (synchronous)
    */
   getHistorySync(event?: string): EventRecord[] {
+    this.syncHistoryPolicy();
     if (event) {
-      return this.historyStore.get(event) || [];
+      const entries = this.historyStore.get(event) || [];
+      return this.metadataOnly ? entries.map(EventHistory.metadataRecord) : entries;
     }
 
     // Return all history
@@ -129,7 +141,8 @@ export class EventHistoryService {
     }
 
     // Sort by timestamp
-    return allHistory.sort((a, b) => a.timestamp - b.timestamp);
+    allHistory.sort((a, b) => a.timestamp - b.timestamp);
+    return this.metadataOnly ? allHistory.map(EventHistory.metadataRecord) : allHistory;
   }
 
   /**
@@ -181,12 +194,14 @@ export class EventHistoryService {
   /**
    * Start recording events
    */
-  startRecording(options?: { filter?: (event: string) => boolean; maxSize?: number; ttl?: number }): void {
+  startRecording(options?: Pick<EventHistoryOptions, 'filter' | 'maxSize' | 'ttl' | 'metadataOnly'>): void {
     this.emitter.enableHistory({
       maxSize: options?.maxSize || this.maxHistorySize,
       ttl: options?.ttl,
       filter: options?.filter,
+      metadataOnly: options?.metadataOnly,
     });
+    this.syncHistoryPolicy();
     this.isRecording = true;
   }
 
@@ -293,13 +308,16 @@ export class EventHistoryService {
     if (records.length === 0) return '';
 
     const headers = ['timestamp', 'event', 'data', 'metadata', 'duration', 'error'];
+    const includePolicy = records.some(record => record.metadataOnly);
+    if (includePolicy) headers.push('metadataOnly');
     const rows = records.map((record) => [
       record.timestamp,
       record.event,
-      JSON.stringify(record.data),
+      JSON.stringify(record.data) ?? '',
       JSON.stringify(record.metadata),
       record.duration || '',
       record.error?.message || '',
+      ...(includePolicy ? [record.metadataOnly ? 'true' : 'false'] : []),
     ]);
 
     return [headers.join(','), ...rows.map((row) => row.map((cell) => `"${cell}"`).join(','))].join('\n');
@@ -324,7 +342,9 @@ export class EventHistoryService {
 
         headers?.forEach((header, index) => {
           const value = values[index];
-          if (value && (header === 'timestamp' || header === 'duration')) {
+          if (header === 'metadataOnly') {
+            record.metadataOnly = value === 'true';
+          } else if (value && (header === 'timestamp' || header === 'duration')) {
             record[header] = parseInt(value);
           } else if (value && (header === 'data' || header === 'metadata')) {
             record[header] = JSON.parse(value);
@@ -362,6 +382,7 @@ export class EventHistoryService {
       return;
     }
 
+    if (records.some(record => record.metadataOnly)) throw new Error('Cannot replay metadata-only history');
     for (const record of records) {
       // Skip failed events if configured
       if (options?.skipErrors && record.error) {

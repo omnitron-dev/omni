@@ -324,6 +324,32 @@ export class EventsService implements ILifecycle {
   }
 
   /**
+   * Await a local delivery, including discovered handlers, with one history record.
+   * Reject on missing consumers, deferred work or any handler failure. A caller
+   * retrying across a process boundary must keep metadata.id stable and ensure
+   * consumers are idempotent. No broker or durable exactly-once guarantee.
+   */
+  async emitAcknowledged<T>(event: string, data: T, options?: Pick<EmitOptions, 'metadata'>): Promise<void> {
+    const started = Date.now();
+    try {
+      if (this.bubblingEnabled && event.includes('.')) throw new Error('Cannot acknowledge bubbling events');
+      const subscriptions = [];
+      for (const [key, entries] of this.subscriptions) {
+        if (key !== event && (!key.includes('*') || !this.compileWildcardPattern(key).test(event))) continue;
+        for (const { subscription, priority } of entries) {
+          const handler = subscription.wrappedHandler;
+          if (handler) subscriptions.push({ handler, priority });
+        }
+      }
+      await this.emitter.emitAcknowledged(event, data, this.createMetadataLazy(options), subscriptions);
+      this.updateStats(event, true, Date.now() - started);
+    } catch (error) {
+      this.updateStats(event, false, Date.now() - started, error as Error);
+      throw error;
+    }
+  }
+
+  /**
    * Emit an event asynchronously in parallel
    */
   async emitAsync<T = any>(event: string, data?: T, options?: EmitOptions): Promise<any[]> {
@@ -614,6 +640,9 @@ export class EventsService implements ILifecycle {
     let unsubscribe: () => void;
 
     const onceWrapper = (...args: any[]) => {
+      if (options?.timeout && EnhancedEventEmitter.isAcknowledgedDelivery(args[1])) {
+        throw new Error('Cannot acknowledge timed listeners');
+      }
       if (!executed) {
         executed = true;
         // Clean up synchronously
@@ -622,7 +651,7 @@ export class EventsService implements ILifecycle {
         this.removeFromHandlerSet(event, handler);
         return wrappedHandler(...args);
       }
-      return undefined;
+      return EnhancedEventEmitter.isAcknowledgedDelivery(args[1]) ? EnhancedEventEmitter.filtered : undefined;
     };
 
     // Register with emitter for async operations support
@@ -874,12 +903,15 @@ export class EventsService implements ILifecycle {
           }, timeout)
         : null;
 
-      const unsubscribe = this.emitter.subscribe(event, (data: T) => {
+      const unsubscribe = this.emitter.subscribe(event, (data: T, metadata: EventMetadata) => {
+        // Observers do not own delivery and must never acknowledge an outbox row.
+        if (EnhancedEventEmitter.isAcknowledgedDelivery(metadata)) return EnhancedEventEmitter.filtered;
         if (!filter || filter(data)) {
           if (timer) clearTimeout(timer);
           unsubscribe();
           resolve(data);
         }
+        return undefined;
       });
     });
   }
@@ -1076,10 +1108,12 @@ export class EventsService implements ILifecycle {
       // Extract data (first argument) - for compatibility with standard EventEmitter pattern
       const [initialData, metadata, ...restArgs] = args;
       let data = initialData;
+      const acknowledged = EnhancedEventEmitter.isAcknowledgedDelivery(metadata);
+      if (acknowledged && options.timeout) throw new Error('Cannot acknowledge timed listeners');
 
       // Apply filter if specified
       if (options?.filter && !options.filter(data, metadata)) {
-        return undefined;
+        return acknowledged ? EnhancedEventEmitter.filtered : undefined;
       }
 
       // Apply transformation if specified
@@ -1089,8 +1123,9 @@ export class EventsService implements ILifecycle {
 
       // Create the base handler execution
       let handlerExecution = async () => {
-        // Handle with retry if specified
-        if (options?.retry) {
+        // The outbox owns retries. A second execution in the same transaction
+        // could commit side effects left by the first failed attempt.
+        if (!acknowledged && options?.retry) {
           let attempts = 0;
           // Two defects in one expression. `||` discarded a configured
           // `attempts: 0`; and zero would then have meant "never run the
@@ -1166,6 +1201,7 @@ export class EventsService implements ILifecycle {
             } else if (options.errorHandling === 'log') {
               this.logger?.error(`Error in event handler:`, error);
             }
+            if (acknowledged) throw error;
             // 'ignore' does nothing
             return undefined;
           }

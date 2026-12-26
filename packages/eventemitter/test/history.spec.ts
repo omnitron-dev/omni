@@ -2,6 +2,44 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { EventHistory, MemoryEventStorage } from '../src/history.js';
 import type { EventRecord, EventFilter } from '../src/types.js';
 
+describe('metadata-only history', () => {
+  const full = {
+    event: 'created', timestamp: 100, duration: 4,
+    data: 'private', result: 'private', error: new Error('private'),
+    metadata: { id: 'stable', tags: ['private'], correlationId: 'private' },
+  };
+
+  it('projects an existing store on read and export without leaking metadata via filters', async () => {
+    const storage = new MemoryEventStorage();
+    await storage.save(full);
+    const options = { storage, metadataOnly: true };
+    const history = new EventHistory(options);
+    options.metadataOnly = false;
+    expect(history.isMetadataOnly()).toBe(true);
+    for (const rows of [await history.getHistory(), await history.export()]) {
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.metadataOnly).toBe(true);
+      expect(rows[0]?.metadata).toEqual({ id: 'stable' });
+      expect(rows[0]?.error?.message).toBe('Delivery failed');
+      expect(JSON.stringify(rows)).not.toContain('private');
+    }
+    expect(await history.getHistory({ tags: ['private'] })).toEqual([]);
+    expect(await history.getHistory({ correlationId: 'private' })).toEqual([]);
+    expect((await storage.load())[0]).toBe(full);
+  });
+
+  it('sanitizes imported records before writing, including foreign redacted snapshots', async () => {
+    const storage = new MemoryEventStorage();
+    const history = new EventHistory({ storage, metadataOnly: true });
+    await history.import([full, { ...full, metadata: {} }]);
+    expect(JSON.stringify(await storage.load())).not.toContain('private');
+    const other = new EventHistory();
+    await other.import([{ ...full, metadataOnly: true }]);
+    expect(await other.export()).toMatchObject([{ metadataOnly: true, metadata: { id: 'stable' } }]);
+    expect(JSON.stringify(await other.export())).not.toContain('private');
+  });
+});
+
 describe('MemoryEventStorage', () => {
   let storage: MemoryEventStorage;
 

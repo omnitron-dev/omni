@@ -22,6 +22,12 @@ export const events = EventsModule.forRoot({});
 
 Add this dynamic module to the `imports` of an existing Titan application.
 
+## Acknowledging a local outbox event
+
+Use `await events.emitAcknowledged(topic, payload, { metadata: { id: row.id } })` before marking a row processed. This waits for immediate listeners in priority order, including matching decorators and wildcard subscriptions. At least one consumer must accept the event. A rejected listener fails the delivery after the remaining listeners settle. Deferred, timed and bubbling delivery cannot provide this acknowledgement.
+
+Keep the row lock, database effects and conditional acknowledgement in one transaction. Check that exactly one row changed. Retain the same ID for retries and deduplicate external effects by that ID. A crash after an external call can still cause another attempt. Configure `history: { enabled: true, metadataOnly: true }` for sensitive payloads. This history retains the topic, ID, timing and failure status and cannot be replayed.
+
 Await `emitAsync` when the producer must observe handler failures. Regular and wildcard handlers propagate failures; multiple failed groups use `AggregateError`. Handler error policies still apply. Event delivery is not a transaction and cannot undo completed side effects.
 
 Decorated methods on resolved singleton providers are registered during application startup. Each `@BatchEvents({ event, maxSize, maxWait })` subscriber receives an array of payloads in arrival order. The first limit reached triggers delivery. Other handlers on the same event continue to receive individual payloads. Removing the provider’s handlers discards its pending partial batches. Applications that resolve further listeners after startup can call `EventDiscoveryService.discoverAllHandlers()` to register them.

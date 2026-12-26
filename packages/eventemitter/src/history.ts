@@ -67,7 +67,7 @@ export class EventHistory {
   private filter?: (event: string) => boolean;
 
   constructor(options: EventHistoryOptions = {}) {
-    this.options = options;
+    this.options = { ...options };
     this.storage = options.storage || new MemoryEventStorage(options.maxSize);
     this.filter = options.filter;
   }
@@ -93,6 +93,34 @@ export class EventHistory {
     return this.enabled;
   }
 
+  isMetadataOnly(): boolean {
+    return this.options.metadataOnly === true;
+  }
+
+  /** Allowlist scalar fields on every boundary, including external storage and snapshots. */
+  static metadataRecord(record: EventRecord): EventRecord {
+    return {
+      metadataOnly: true,
+      event: typeof record.event === 'string' ? record.event : '',
+      timestamp: Number.isFinite(record.timestamp) ? record.timestamp : 0,
+      duration: Number.isFinite(record.duration) ? record.duration : undefined,
+      metadata: typeof record.metadata?.id === 'string' ? { id: record.metadata.id } : {},
+      data: undefined,
+      ...(record.error && { error: new Error('Delivery failed') }),
+    };
+  }
+
+  private project(record: EventRecord): EventRecord {
+    return this.isMetadataOnly() || record.metadataOnly ? EventHistory.metadataRecord(record) : record;
+  }
+
+  private async load(filter?: EventFilter): Promise<EventRecord[]> {
+    // A storage adapter may still hold older, full records. Even the existence
+    // of a match on a private tag or correlation id would disclose metadata.
+    if (this.isMetadataOnly() && (filter?.tags?.length || filter?.correlationId)) return [];
+    return (await this.storage.load(filter)).map(record => this.project(record));
+  }
+
   /**
    * Record an event
    */
@@ -109,14 +137,14 @@ export class EventHistory {
       if (age > this.options.ttl) return;
     }
 
-    await this.storage.save(record);
+    await this.storage.save(this.project(record));
   }
 
   /**
    * Get event history
    */
   async getHistory(filter?: EventFilter): Promise<EventRecord[]> {
-    const records = await this.storage.load(filter);
+    const records = await this.load(filter);
 
     // Apply TTL filter if configured
     if (this.options.ttl) {
@@ -141,15 +169,16 @@ export class EventHistory {
    * Export history for backup/testing
    */
   async export(): Promise<EventRecord[]> {
-    return this.storage.load();
+    return this.load();
   }
 
   /**
    * Import history from backup/testing
    */
   async import(records: EventRecord[]): Promise<void> {
+    const safe = records.map(record => this.project(record));
     await this.clear();
-    for (const record of records) {
+    for (const record of safe) {
       await this.storage.save(record);
     }
   }
@@ -164,7 +193,7 @@ export class EventHistory {
     avgDuration: number;
     eventCounts: Map<string, number>;
   }> {
-    const records = await this.storage.load();
+    const records = await this.load();
     const eventCounts = new Map<string, number>();
     let totalDuration = 0;
     let errorCount = 0;

@@ -74,6 +74,7 @@ export interface EventInterceptor {
 
 // Event history record
 export interface EventRecord {
+  metadataOnly?: boolean;
   event: string;
   data: any;
   metadata: EventMetadata;
@@ -85,6 +86,8 @@ export interface EventRecord {
 
 // Event history options
 export interface EventHistoryOptions {
+  /** Record only topic, id, timing and failure status. These records cannot be replayed. */
+  metadataOnly?: boolean;
   maxSize?: number;
   ttl?: number;
   filter?: (event: string) => boolean;

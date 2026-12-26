@@ -99,6 +99,8 @@ export interface IEventsModuleOptions {
    */
   history?: {
     enabled: boolean;
+    /** Drop payloads, custom metadata and error text from non-replayable audit history. */
+    metadataOnly?: boolean;
     maxSize?: number;
     ttl?: number;
   };
@@ -159,6 +161,7 @@ export interface IEventsModuleOptions {
             emitter.enableHistory({
               maxSize: options.history.maxSize || 1000,
               ttl: options.history.ttl,
+              metadataOnly: options.history.metadataOnly,
             });
           }
 
@@ -323,6 +326,7 @@ export class EventsModule {
                 emitter.enableHistory({
                   maxSize: opts.history.maxSize || 1000,
                   ttl: opts.history.ttl,
+                  metadataOnly: opts.history.metadataOnly,
                 });
               }
 
@@ -490,6 +494,7 @@ export class EventsModule {
                 emitter.enableHistory({
                   maxSize: opts.history.maxSize || 1000,
                   ttl: opts.history.ttl,
+                  metadataOnly: opts.history.metadataOnly,
                 });
               }
 

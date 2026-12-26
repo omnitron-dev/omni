@@ -145,7 +145,7 @@ export class EventEmitter {
         fired = true;
         return fn.apply(context || this, args);
       }
-      return undefined;
+      return this.skippedOnce(args[1]);
     };
 
     this.on(event, onceListener);
@@ -313,6 +313,16 @@ export class EventEmitter {
   /**
    * Private method to execute a listener with optional concurrency control
    */
+  protected skippedOnce(_metadata: unknown): unknown {
+    return undefined;
+  }
+
+  /** Snapshot registrations with context and once semantics for acknowledged delivery. */
+  protected deliveryListeners(event: string): EventListener[] {
+    const handlers = this._events.get(event);
+    return handlers ? [handlers].flat() : [];
+  }
+
   private _executeListener(listener: ListenerLike, args: any[]): Promise<any> {
     try {
       if (this.limiter) {

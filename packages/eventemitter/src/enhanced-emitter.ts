@@ -217,48 +217,125 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
         handled = this.emitWithMetadata(event, data, metadata);
       }
 
-      // Apply after interceptors
       this.applyAfterInterceptors(event, data, metadata, undefined);
-
-      // Record metrics
-      const duration = Date.now() - startTime;
-      this.metrics.recordEmission(event, true, duration);
-
-      // Record history
-      if (this.history.isEnabled()) {
-        const record: EventRecord = {
-          event,
-          data,
-          metadata,
-          timestamp: Date.now(),
-          duration,
-        };
-        this.history.record(record);
-      }
-
+      void this.afterDelivery(event, data, metadata, startTime);
       return handled;
     } catch (error) {
-      // Handle errors
       this.handleError(event, error as Error, data, metadata);
-
-      // Record failed metrics
-      this.metrics.recordEmission(event, false);
-
-      // Record error in history
-      if (this.history.isEnabled()) {
-        const record: EventRecord = {
-          event,
-          data,
-          metadata,
-          timestamp: Date.now(),
-          error: error as Error,
-          duration: Date.now() - startTime,
-        };
-        this.history.record(record);
-      }
-
+      void this.failedDelivery(event, data, metadata, startTime, error as Error);
       throw error;
     }
+  }
+
+  // An internal delivery capability, independent of user-provided metadata fields.
+  private static readonly deliveries = new WeakSet<EventMetadata>();
+  static readonly filtered = Symbol('event filtered');
+
+  protected override skippedOnce(metadata: EventMetadata): unknown {
+    return EnhancedEventEmitter.isAcknowledgedDelivery(metadata) ? EnhancedEventEmitter.filtered : undefined;
+  }
+
+  static isAcknowledgedDelivery(metadata: EventMetadata): boolean {
+    return EnhancedEventEmitter.deliveries.has(metadata);
+  }
+
+  /**
+   * Resolve only after all immediate consumers settle, with at least one delivery.
+   * Services can supply prioritized subscriptions in addition to emitter listeners.
+   * The same installed wrapper in both lists is one registration.
+   */
+  async emitAcknowledged(
+    event: string,
+    data: unknown,
+    input?: Partial<EventMetadata>,
+    subscriptions: ReadonlyArray<{ handler: ListenerLike; priority: number }> = []
+  ): Promise<void> {
+    const startTime = Date.now();
+    const metadata = this.createMetadata({ ...input, event });
+    Object.defineProperty(metadata, 'id', { value: metadata.id, writable: false, configurable: false });
+    EnhancedEventEmitter.deliveries.add(metadata);
+    try {
+      const validation = this.schemas.get(event)?.validate(data);
+      if (validation && !validation.valid) throw new Error(`Validation failed for ${event}`);
+      const interceptors = [...this.matchingInterceptors(event)];
+      for (const interceptor of interceptors) {
+        if (interceptor.before) data = await interceptor.before(event, data, metadata);
+      }
+
+      // A subscription can change while an interceptor is awaiting I/O.
+      const keys = this.wildcardEnabled
+        ? this.eventNames().filter((key): key is string =>
+          typeof key === 'string' && key !== event && this.wildcardMatcher.match(event, key))
+        : [];
+      keys.push(event);
+      if (this.throttleConfigs.has(event) || this.debounceConfigs.has(event) ||
+          this.batches.has(event) || [...this.batchSubscriptions.values()].some(key => keys.includes(key))) {
+        throw new Error(`Cannot acknowledge deferred delivery of ${event}`);
+      }
+      const listeners = [...subscriptions];
+      const installed = new Set(subscriptions.map(entry => entry.handler));
+      for (const key of keys) {
+        for (const { fn, context, once } of this.deliveryListeners(key)) {
+          if (installed.has(fn)) continue;
+          if (once) this.removeListener(key, fn);
+          listeners.push({ handler: fn.bind(context), priority: 0 });
+        }
+      }
+      listeners.sort((a, b) => b.priority - a.priority);
+      // A caller may be holding a transaction on a single connection.
+      // Never interleave two savepoints, even when a prior consumer failed.
+      let accepted = false;
+      const failures: unknown[] = [];
+      for (const { handler } of listeners) {
+        try {
+          const result = await handler(data, metadata);
+          if (result !== EnhancedEventEmitter.filtered) accepted = true;
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length) throw new AggregateError(failures, `Event ${event} delivery failed`);
+      if (!accepted) {
+        throw new Error(`No consumer accepted ${event}`);
+      }
+      for (const interceptor of interceptors) {
+        if (interceptor.after) await interceptor.after(event, data, metadata);
+      }
+      // Returning the save promise keeps the acknowledgement pending without
+      // counting a storage failure as a second delivery of the same event.
+      return this.afterDelivery(event, data, metadata, startTime);
+    } catch (error) {
+      try {
+        for (const interceptor of this.matchingInterceptors(event)) {
+          if (interceptor.error) await interceptor.error(event, error as Error, metadata);
+        }
+        await this.globalErrorHandler?.(error as Error, event, data, metadata);
+        await this.failedDelivery(event, data, metadata, startTime, error as Error);
+      } catch (observerError) {
+        throw new AggregateError([error, observerError], `Event ${event} delivery and reporting failed`, { cause: observerError });
+      }
+      throw error;
+    } finally {
+      EnhancedEventEmitter.deliveries.delete(metadata);
+    }
+  }
+
+  private afterDelivery(event: string, data: unknown, metadata: EventMetadata, startTime: number): Promise<void> | undefined {
+    const duration = Date.now() - startTime;
+    this.metrics.recordEmission(event, true, duration);
+    if (this.history.isEnabled()) {
+      return this.history.record({ event, data, metadata, timestamp: Date.now(), duration });
+    }
+    return undefined;
+  }
+
+  private failedDelivery(event: string, data: unknown, metadata: EventMetadata, startTime: number, error: Error): Promise<void> | undefined {
+    this.metrics.recordEmission(event, false);
+    if (this.history.isEnabled()) {
+      return this.history.record({ event, data, metadata, timestamp: Date.now(), error, duration: Date.now() - startTime });
+    }
+    return undefined;
   }
 
   /**
@@ -281,7 +358,8 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
           if (options.onError) {
             options.onError(error as Error, args[0], args[1]);
           }
-          // Don't re-throw error when error boundary is enabled
+          if (EnhancedEventEmitter.isAcknowledgedDelivery(args[1])) throw error;
+          // Ordinary delivery keeps the listener's error boundary.
           return undefined;
         }
       };
@@ -290,11 +368,13 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
     // Add timeout if specified
     if (options?.timeout) {
       const originalListener = listener;
-      listener = async (...args: any[]) =>
-        Promise.race([
+      listener = async (...args: any[]) => {
+        if (EnhancedEventEmitter.isAcknowledgedDelivery(args[1])) throw new Error('Cannot acknowledge timed listeners');
+        return Promise.race([
           originalListener(...args),
           new Promise((_, reject) => setTimeout(() => reject(new Error('Listener timeout')), options.timeout)),
         ]);
+      };
     }
 
     return super.subscribe(event, listener);
@@ -386,11 +466,12 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
     return this;
   }
 
-  /**
-   * Enable event history
-   */
+  isHistoryMetadataOnly(): boolean {
+    return this.history.isMetadataOnly();
+  }
+
   enableHistory(options?: EventHistoryOptions): this {
-    this.history = new EventHistory(options);
+    this.history = new EventHistory({ ...options, metadataOnly: this.history.isMetadataOnly() || options?.metadataOnly });
     this.history.enable();
     return this;
   }
@@ -428,6 +509,7 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
    */
   async replay(filter?: EventFilter): Promise<void> {
     const records = await this.history.getHistory(filter);
+    if (records.some(record => record.metadataOnly)) throw new Error('Cannot replay metadata-only history');
     for (const record of records) {
       this.emit(record.event, record.data);
     }
@@ -539,27 +621,17 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
     };
   }
 
-  /**
-   * Apply before interceptors
-   */
-  private applyBeforeInterceptors(event: string, data: any, metadata: EventMetadata): any {
-    // Apply global interceptors
-    for (const interceptor of this.globalInterceptors) {
-      if (interceptor.before) {
-        data = interceptor.before(event, data, metadata);
-      }
+  private *matchingInterceptors(event: string): IterableIterator<EventInterceptor> {
+    yield* this.globalInterceptors;
+    for (const [pattern, interceptors] of this.eventInterceptors) {
+      if (this.wildcardMatcher.match(event, pattern)) yield* interceptors;
     }
+  }
 
-    // Apply event-specific interceptors (including wildcard patterns)
-    for (const [pattern, interceptors] of this.eventInterceptors.entries()) {
-      // Check if the pattern matches the event (handles wildcards)
-      if (this.wildcardMatcher.match(event, pattern)) {
-        for (const interceptor of interceptors) {
-          if (interceptor.before) {
-            data = interceptor.before(event, data, metadata);
-          }
-        }
-      }
+  private applyBeforeInterceptors(event: string, data: any, metadata: EventMetadata): any {
+    if (!this.globalInterceptors.length && !this.eventInterceptors.size) return data;
+    for (const interceptor of this.matchingInterceptors(event)) {
+      if (interceptor.before) data = interceptor.before(event, data, metadata);
     }
 
     return data;
@@ -569,23 +641,9 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
    * Apply after interceptors
    */
   private applyAfterInterceptors(event: string, data: any, metadata: EventMetadata, result?: any): void {
-    // Apply global interceptors
-    for (const interceptor of this.globalInterceptors) {
-      if (interceptor.after) {
-        interceptor.after(event, data, metadata, result);
-      }
-    }
-
-    // Apply event-specific interceptors (including wildcard patterns)
-    for (const [pattern, interceptors] of this.eventInterceptors.entries()) {
-      // Check if the pattern matches the event (handles wildcards)
-      if (this.wildcardMatcher.match(event, pattern)) {
-        for (const interceptor of interceptors) {
-          if (interceptor.after) {
-            interceptor.after(event, data, metadata, result);
-          }
-        }
-      }
+    if (!this.globalInterceptors.length && !this.eventInterceptors.size) return;
+    for (const interceptor of this.matchingInterceptors(event)) {
+      interceptor.after?.(event, data, metadata, result);
     }
   }
 

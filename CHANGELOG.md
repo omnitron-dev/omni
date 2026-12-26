@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Titan Events supports `emitAcknowledged` for immediate local consumers and metadata-only event history. Producers can wait for delivery before committing an outbox acknowledgement.
+
 - On compatible hosts, `xec update stack-auto` can stage one existing OpenResty Lua module with `--stage-gateway-lua --stage-direct-gateway --until prepare`. The review binds the running gateway, workers, source and destination trees and the return release. Read the host upgrade guide before using this opt-in change.
 - The release command can repair a missing GitHub Release from a verified workspace with `--github-only --workspace <directory>`. It checks the tagged source, notes and registry archives before writing to GitHub.
 

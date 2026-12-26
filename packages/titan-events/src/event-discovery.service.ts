@@ -302,6 +302,17 @@ export class EventDiscoveryService {
     let detach: () => void;
     if (metadata.batch) {
       detach = this.emitter.subscribeBatch(event, metadata.batch, items => { void handler(items, { event }); });
+    } else if (once && options?.timeout) {
+      // Check before consuming the one-shot registration. A rejected outbox
+      // delivery must leave the ordinary timed observer intact.
+      let fired = false;
+      detach = this.emitter.subscribe(event, (data, meta) => {
+        if (EnhancedEventEmitter.isAcknowledgedDelivery(meta)) throw new Error('Cannot acknowledge timed listeners');
+        if (fired) return undefined;
+        fired = true;
+        detach();
+        return handler(data, meta);
+      });
     } else if (once) {
       detach = this.emitter.subscribe(event, handler, true);
     } else {
@@ -397,7 +408,7 @@ export class EventDiscoveryService {
       try {
         // Apply filter if specified
         if (options?.filter && !options.filter(data, metadata)) {
-          return undefined;
+          return EnhancedEventEmitter.isAcknowledgedDelivery(metadata) ? EnhancedEventEmitter.filtered : undefined;
         }
 
         // Apply transformation if specified
@@ -418,6 +429,9 @@ export class EventDiscoveryService {
 
         return result;
       } catch (error) {
+        // A discovered boundary is already wrapped by subscribeEnhanced. Let
+        // that boundary report the rejection once and then propagate it.
+        if (EnhancedEventEmitter.isAcknowledgedDelivery(metadata) && options?.errorBoundary) throw error;
         // Handle error based on options
         if (options?.onError) {
           options.onError(error as Error, data, metadata);
@@ -426,6 +440,7 @@ export class EventDiscoveryService {
         } else if (options?.errorHandling === 'log') {
           this.logger?.error(`Error in event handler ${target.constructor.name}.${method}:`, error);
         }
+        if (EnhancedEventEmitter.isAcknowledgedDelivery(metadata)) throw error;
         // 'ignore' does nothing
         return undefined;
       }

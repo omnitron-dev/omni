@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.37] - 2026-12-26
+
 ### Added
 
 - `xec update stack-auto <policy> --until prepare --stage-direct-gateway` can stage static assets while the current site stays online. The switch and its return verify both sets of files and the gateway selection.

@@ -24,6 +24,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import 'reflect-metadata';
 
+import { ReadinessMonitor } from '../../src/health/readiness.js';
 import BootstrapProcess from '../../src/orchestrator/bootstrap-process.js';
 import { combineProcessHealth, poolHealth, notRunningHealth, worstVerdict } from '../../src/orchestrator/app-health.js';
 import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
@@ -116,6 +117,7 @@ describe('the orchestrator asks every process of the app, by the name the operat
     const handle = {
       status,
       mode: 'bootstrap',
+      entry: { name: 'sample/dev/main' },
       lastHealth: null,
       topologyPools: new Map(Object.entries(pools).map(([name, metrics]) => [name, { metrics }])),
       supervisor: {
@@ -128,6 +130,8 @@ describe('the orchestrator asks every process of the app, by the name the operat
     };
     const self = {
       handles: new Map([['sample/dev/main', handle]]),
+      standby: new WeakMap(),
+      readinessMonitor: new ReadinessMonitor(),
       resolveAppName: (name: string) => OrchestratorService.prototype.resolveAppName.call(self as never, name),
     };
     const getHealth = (name?: string) => OrchestratorService.prototype.getHealth.call(self as never, name);

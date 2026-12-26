@@ -59,7 +59,7 @@ async function verifyBuild(path: string, expected: string, freshlyExtracted = fa
     const item = await lstat(entry.file);
     const required = entry.directory ? 0o005 : 0o004;
     if ((item.mode & required) !== required) {
-      // A private receiver umask must not make the newly extracted public
+      // A restrictive umask must not make the newly extracted public
       // bundle unreadable to nginx. Never repair an already published tree.
       if (!freshlyExtracted || item.uid !== stat.uid || !(item.isDirectory() || (item.isFile() && item.nlink === 1)))
         throw Error('Public gateway content requires readable files and traversable directories');

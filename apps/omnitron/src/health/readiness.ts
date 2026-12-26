@@ -1,5 +1,7 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { get } from 'node:http';
+import type { Socket } from 'node:net';
 import path from 'node:path';
 import type { IHealthCheck, IHealthStatus } from '@omnitron-dev/titan-pm';
 import type { IEcosystemAppEntry } from '../config/types.js';
@@ -13,11 +15,48 @@ const verdict = (checks: IHealthCheck[]): IHealthStatus['status'] =>
 
 export type ReadinessMeasurement = IHealthStatus & { failedProbes?: FailedReadinessProbe[] };
 
-async function httpProbe(probe: Extract<ReadinessProbe, { type: 'http' }>, timeout: number, failures: FailedReadinessProbe[]): Promise<IHealthCheck[]> {
+type HttpProbe = Extract<ReadinessProbe, { type: 'http' }>;
+
+/** An independent failure sample needs a completed reply on the exact socket
+ * inspected by the recipient. Never reconnect, redirect or reuse a pool. */
+export async function connectedReadinessFailure(probe: HttpProbe, socket: Socket, signal: AbortSignal) {
+  if (socket.remoteAddress !== '127.0.0.1' || !socket.remotePort || socket.destroyed ||
+      probe.url !== `http://127.0.0.1:${socket.remotePort}/health`) return undefined;
+  const response = await new Promise<Response>((resolve, reject) => {
+    const request = get({
+      host: '127.0.0.1', port: socket.remotePort, path: '/health', signal, createConnection: () => socket,
+      headers: { Connection: 'close', 'Cache-Control': 'no-cache' }, maxHeaderSize: 8192,
+    }, message => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      message.on('error', reject);
+      message.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_BODY) message.destroy(Error('Oversized HTTP observation'));
+        else chunks.push(chunk);
+      });
+      message.on('end', () => {
+        if (!message.complete || !message.statusCode || message.headers['content-encoding'] || message.headers.age) {
+          reject(Error('Unusable HTTP observation'));
+          return;
+        }
+        try { resolve(new Response(size ? Buffer.concat(chunks) : null, { status: message.statusCode })); }
+        catch (error) { reject(error); }
+      });
+    });
+    request.on('error', reject);
+    request.on('upgrade', (_reply, stream) => { stream.destroy(); reject(Error('Unexpected upgrade')); });
+  });
+  const failures: FailedReadinessProbe[] = [];
+  await httpProbe(probe, 0, failures, response);
+  return signal.aborted ? undefined : failures[0];
+}
+
+async function httpProbe(probe: HttpProbe, timeout: number, failures: FailedReadinessProbe[], received?: Response): Promise<IHealthCheck[]> {
   const url = new URL(probe.url);
   const target = url.origin + url.pathname; // Query strings can contain credentials; never return them.
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const timer = received ? undefined : setTimeout(() => controller.abort(), timeout);
   const fail = (message: string): IHealthCheck[] => {
     failures.push({ probe: probe.name, measuredAt: Date.now() });
     return [{ name: probe.name, status: 'fail', message }];
@@ -25,7 +64,7 @@ async function httpProbe(probe: Extract<ReadinessProbe, { type: 'http' }>, timeo
   let response: Response | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
-    response = await fetch(probe.url, { signal: controller.signal, redirect: 'manual' });
+    response = received ?? await fetch(probe.url, { signal: controller.signal, redirect: 'manual' });
     if (response.status !== (probe.expectedStatus ?? 200)) return fail(`http_status: ${target} returned ${response.status}; expected ${probe.expectedStatus ?? 200}. Inspect the application's health endpoint and logs.`);
     if (probe.expect) {
       reader = response.body?.getReader();

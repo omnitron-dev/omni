@@ -22,6 +22,7 @@ import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
 import { assertExecutionCapabilities, readExecutionCapabilities, STANDBY_OWNER_CAPABILITIES, type ExecutionCapabilities } from './execution-capabilities.js';
 import type { BuildStamp } from '../shared/build-stamp.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
+import { observeInstalledFailures } from './installed-probe-evidence.js';
 
 /** One controller's connection to a resident process owner. Disconnect never stops applications. */
 export class ExecutionClient {
@@ -423,7 +424,12 @@ export class ExecutionClient {
       this.requireInstalledStart();
       return this.rpc().read({ method, args });
     }
-    return withControlDeadline(this.rpc().read({ method, args }), 15_000, `Execution read ${method} timed out; application state is unknown`);
+    const answer = await withControlDeadline(this.rpc().read({ method, args }), 15_000, `Execution read ${method} timed out; application state is unknown`);
+    if (method !== 'getHealth' || process.platform !== 'linux' ||
+        this.inventory?.capabilities?.['readinessFailureSamples'] !== undefined) return answer;
+    const health = answer as Awaited<ReturnType<OrchestratorService['getHealth']>>;
+    return withControlDeadline(observeInstalledFailures(this, health), 5000, 'No independent readiness observation')
+      .catch(() => answer);
   }
 
   private requireSourceWatchControl(): void {

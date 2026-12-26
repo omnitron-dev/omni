@@ -366,7 +366,8 @@ export async function backendRecoverCommand(file?: string, options: { certifiedC
       }
       return;
     }
-    if (options.check || options.review) throw Error('Use --check with a checkpoint. --review requires --current-state or --certified-candidate');
+    if (options.check || options.review !== undefined)
+      throw Error('Use --check with a checkpoint. --review requires --current-state or --certified-candidate');
     const config = { ...DEFAULT_DAEMON_CONFIG, ...savedDaemonOverrides(readSavedDaemonConfig()) };
     const result = file ? await recoverBackend(path.resolve(file)) : await recoverBackendAfterCrash(executionDirectory(config));
     if (!emitJson(result)) emitInfo(`Backend recovered as PID ${result.pid}; execution owner ${result.ownerPid}`);

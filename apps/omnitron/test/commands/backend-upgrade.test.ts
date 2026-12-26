@@ -2,16 +2,20 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { backendUpgradeCommand } from '../../src/commands/backend.js';
+import { backendRecoverCommand, backendUpgradeCommand } from '../../src/commands/backend.js';
 
-const api = vi.hoisted(() => ({ replace: vi.fn(), error: vi.fn(), connect: vi.fn() }));
-vi.mock('../../src/daemon/backend-upgrade.js', () => ({ replaceBackend: api.replace }));
+const api = vi.hoisted(() => ({ replace: vi.fn(), error: vi.fn(), connect: vi.fn(), recover: vi.fn(),
+  inspect: vi.fn(), fence: vi.fn(), adoption: vi.fn(), output: vi.fn(), installation: vi.fn() }));
+vi.mock('../../src/daemon/backend-upgrade.js', () => ({ replaceBackend: api.replace, recoverBackend: api.recover }));
+vi.mock('../../src/daemon/reviewed-backend-recovery.js', () => ({
+  inspectInterruptedActivation: api.inspect, prepareReviewedBackendRecovery: api.fence, checkPreparedSourceAdoption: api.adoption,
+}));
 vi.mock('../../src/daemon/daemon-client.js', async original => ({
   ...await original<typeof import('../../src/daemon/daemon-client.js')>(), createDaemonClient: api.connect,
 }));
-vi.mock('../../src/commands/output.js', () => ({ emitJson: () => true, emitError: api.error, emitStep: vi.fn() }));
+vi.mock('../../src/commands/output.js', () => ({ emitJson: api.output, emitError: api.error, emitStep: vi.fn() }));
 vi.mock('../../src/daemon/runtime-installation.js', () => ({
-  RuntimeInstallation: { openReadOnly: async () => null }, assertOrdinaryRecoveryAllowed: async () => undefined,
+  RuntimeInstallation: { openReadOnly: api.installation }, assertOrdinaryRecoveryAllowed: async () => undefined,
 }));
 
 const admission = { targetRuntimeHash: 'a'.repeat(64), backend: {
@@ -23,6 +27,8 @@ let directory: string;
 let file: string;
 beforeEach(async () => {
   vi.resetAllMocks();
+  api.output.mockReturnValue(true);
+  api.installation.mockResolvedValue(null);
   directory = await fs.mkdtemp(path.join(os.tmpdir(), 'backend-review-'));
   file = path.join(directory, 'review.json');
   api.connect.mockReturnValue({ status: async () => ({ execution: { handoffSupported: true } }),
@@ -32,6 +38,41 @@ beforeEach(async () => {
 afterEach(async () => {
   process.exitCode = previousExit;
   await fs.rm(directory, { recursive: true, force: true });
+});
+
+const interrupted = { phase: 'prepared', writer: 'previous', previousProcess: 'dead', durable: true,
+  originalTicket: true, held: false, markedPid: null, inFlight: 0, inventory: '1'.repeat(64) };
+
+it('checks adoption only with the original runtime and never requests recovery during inspection', async () => {
+  const source = { runtimeHash: '2'.repeat(64) };
+  const fence = { preparedSource: true, activation: { previous: source.runtimeHash }, inventoryDigest: interrupted.inventory };
+  const artifact = vi.fn().mockResolvedValue(source), close = vi.fn();
+  api.inspect.mockResolvedValue(interrupted);
+  api.fence.mockResolvedValue(fence);
+  api.installation.mockResolvedValue({ artifact, close });
+  await backendRecoverCommand(file, { check: true });
+  expect(api.error).not.toHaveBeenCalled();
+  expect(artifact).toHaveBeenCalledWith(source.runtimeHash);
+  expect(api.adoption).toHaveBeenCalledWith(fence, source);
+  expect(api.output).toHaveBeenCalledWith({ ...interrupted, previousAdoptionChecked: true });
+  expect(close).toHaveBeenCalledOnce();
+  expect(api.recover).not.toHaveBeenCalled();
+});
+
+it.each([{ held: true }, { durable: false }, { writer: 'candidate' }, { originalTicket: false },
+  { previousProcess: 'unknown' }, { markedPid: 1024 }, { inFlight: 1 }])('only reports a blocked inspection for %o', async change => {
+  api.inspect.mockResolvedValue({ ...interrupted, ...change });
+  await backendRecoverCommand(file, { check: true });
+  expect(api.output).toHaveBeenCalledWith(expect.objectContaining({ previousAdoptionChecked: false }));
+  expect(api.fence).not.toHaveBeenCalled();
+  expect(api.installation).not.toHaveBeenCalled();
+  expect(api.recover).not.toHaveBeenCalled();
+});
+
+it('rejects an empty review instead of falling through to ordinary recovery', async () => {
+  await backendRecoverCommand(file, { review: '' });
+  expect(api.error).toHaveBeenCalledOnce();
+  expect(api.recover).not.toHaveBeenCalled();
 });
 
 it('hands the saved check to the native supervisor with its original cancellation scope', async () => {

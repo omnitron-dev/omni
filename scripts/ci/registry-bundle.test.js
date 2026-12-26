@@ -374,6 +374,19 @@ test('pnpm staging links, local clone caches and prior policy decisions stay beh
   assert.equal((await fs.lstat(oldProject)).isSymbolicLink(), true);
 });
 
+test('offline reuse rebuilds the pnpm global virtual store without traversing prior materializations', async t => {
+  const { next, root, offline } = await reuseFixture(t);
+  const tree = path.join('store', 'v11', 'links', '@', 'example', '1.0.0', 'node_modules');
+  const old = path.join(root, tree);
+  await fs.mkdir(old, { recursive: true });
+  await fs.writeFile(path.join(old, 'stale.js'), 'stale');
+  await fs.symlink('../../deleted-stage', path.join(old, 'dependency'));
+  const { directory } = await prepareRegistryBundle(next, offline);
+  await assert.rejects(fs.lstat(path.join(directory, tree)), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(old, 'stale.js'), 'utf8'), 'stale');
+  assert.equal(await fs.readlink(path.join(old, 'dependency')), '../../deleted-stage');
+});
+
 test('private pnpm objects support empty files and executables without sharing writes', async t => {
   const { next, root, offline } = await reuseFixture(t);
   const blobs = ['', 'executable', 'x'.repeat(1024 * 1024 + 1)];

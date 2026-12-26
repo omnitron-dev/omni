@@ -12,10 +12,11 @@ export const archivePath = (input, pin) => pin === input.native ? 'pnpm.tgz'
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const within = (root, name) => name === root || name.startsWith(root + path.sep);
-// The pnpm 12 store contains links to discarded staging directories and a
-// platform-local clone cache. Neither is an input to an offline installation.
+// pnpm 12 can materialize a global virtual store in links/. Rebuild it from
+// the verified content objects instead of carrying over a previous install,
+// discarded project links or the platform-local clone cache.
 // Force a new policy check instead of inheriting a previous verification hit.
-const ephemeral = new Set(['store/v11/projects', 'store/v11/dir-clone-cache',
+const ephemeral = new Set(['store/v11/projects', 'store/v11/links', 'store/v11/dir-clone-cache',
   'cache/pnpm/lockfile-verified.jsonl'].map(name => path.normalize(name)));
 const config = ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', 'pnpmfile.*', '.pnpmfile.*',
   '.npmrc', '.pnpmrc', '.yarnrc*', '.node-version', '.nvmrc', 'patches/**', '*.patch', '*.tgz',

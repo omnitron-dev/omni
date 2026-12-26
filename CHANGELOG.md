@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Prism exposes `createUpdateMonitor`, `useUpdateMonitor` and `UpdateNotice` from `@omnitron-dev/prism/components/alert`. Console uses the same monitor to announce updates while protecting in-progress work.
+- Lumen layouts can look up the public URL of a local binary emitted by the client build with `clientAssetUrl`. A font preload can now use the same fingerprinted URL as the stylesheet, including on a subpath.
+- Automatic stack updates can review a published branch ahead of the running checkout with an explicit `builder.publishedSource` policy. The review binds the local and published revisions independently.
+
+### Changed
+
+- Lumen evaluates compiled server modules in memory during preview and production builds. Identical server and client styles in the same asset directory share a request without reordering the cascade.
+- Console separates live readings, readiness, log history and metrics by application generation. A failed route load leaves retained editors and terminals mounted.
+- Titan Events transaction batches are single-use. Commit awaits each acknowledgement in order and stops at the first failure. Previously acknowledged effects can persist. Use a transactional outbox and idempotent consumers for durable retries.
+
+### Fixed
+
+- Prism uses the selected palette for the document canvas before external styles load. The documentation sidebar restores the current row before activation and respects keyboard focus, anchors and manual scrolling. Custom indexes can opt in with `useDocSidebarPrepaint`.
+- Console clears protected snapshots on access denial and ignores late replies from previous views.
+- Infrastructure checks can validate an entire historical mount receipt from one current Docker observation while retaining the original proof for rollback. Changed mounted configuration still prevents an unverified handoff.
+- Native delivery accounts for both local archive passes when budgeting extraction time.
+
 ## [0.4.38] - 2026-12-26
 
 ### Added

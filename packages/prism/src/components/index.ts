@@ -385,6 +385,14 @@ export { Tooltip, type TooltipProps } from './tooltip/index.js';
 
 // Alert
 export {
+  createUpdateMonitor,
+  useUpdateMonitor,
+  UpdateNotice,
+  type UpdateMonitor,
+  type UpdateMonitorOptions,
+  type UpdateObservation,
+  type UpdateSnapshot,
+  type UpdateNoticeProps,
   Alert,
   InlineAlert,
   FormAlert,

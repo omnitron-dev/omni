@@ -457,11 +457,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     this.props.onError?.(error, errorInfo, parsedStack);
   }
 
-  componentDidUpdate(prevProps: ErrorBoundaryProps): void {
+  componentDidUpdate(prevProps: ErrorBoundaryProps, prevState: ErrorBoundaryState): void {
     const { resetKeys } = this.props;
     const { hasError } = this.state;
 
-    if (hasError && resetKeys) {
+    // A new key may have caused this failure. Only retry a previously displayed fallback.
+    if (prevState.hasError && hasError && resetKeys) {
       const previous = prevProps.resetKeys;
       // Length first: `some` walks the CURRENT array, so a key list that
       // shrinks — `[userId, postId]` to `[userId]` — compares only the keys

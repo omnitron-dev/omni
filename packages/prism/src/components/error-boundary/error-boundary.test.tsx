@@ -136,6 +136,25 @@ describe('ErrorBoundary', () => {
     expect(onError.mock.calls[0]![2]).toHaveProperty('frames');
   });
 
+  it('reports a failure on a new reset key once and waits for the next key to recover', () => {
+    const onError = vi.fn();
+    const onReset = vi.fn();
+    const page = (key: string, explode: boolean) => (
+      <ErrorBoundary resetKeys={[key]} onError={onError} onReset={onReset}>
+        <Boom explode={explode} />
+      </ErrorBoundary>
+    );
+    const view = render(page('first', false));
+    quietly(() => view.rerender(page('broken', true)));
+    expect(screen.getByText('child exploded')).toBeInTheDocument();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onReset).not.toHaveBeenCalled();
+
+    view.rerender(page('next', false));
+    expect(screen.getByText('all good')).toBeInTheDocument();
+    expect(onReset).toHaveBeenCalledTimes(1);
+  });
+
   it('recovers when a reset key changes', () => {
     let view!: ReturnType<typeof render>;
     quietly(() => {

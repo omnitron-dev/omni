@@ -76,6 +76,57 @@ The documentation catalog pairs rendered examples with their checked-in TypeScri
 
 `CursorPagination` in `@omnitron-dev/prism/components/table` provides controlled first, previous and next actions for opaque server cursors. The application supplies available actions, pending state, localized labels and observed item counts. Keyboard focus survives a pending request and the final page. Applications can use the same control for page replacement or appending results.
 
+## Application updates
+
+Use one monitor per application, above the router. The reader interprets your
+server's status contract and returns `null` when it cannot establish a state.
+The following example expects an explicit `holding` boolean and an immutable
+build ID from a same-origin endpoint.
+
+```tsx
+import { createUpdateMonitor, UpdateNotice, useUpdateMonitor } from '@omnitron-dev/prism/components/alert';
+
+const updates = createUpdateMonitor<void>({
+  intervalMs: 30_000,
+  async read(signal) {
+    const res = await fetch('/service-status', { signal, cache: 'no-store' });
+    if (!res.ok || res.redirected) return null;
+    const value = await res.json();
+    if (value?.holding === true) return { kind: 'holding', data: undefined };
+    const current = document.querySelector<HTMLMetaElement>('meta[name="build"]')?.content;
+    if (value?.holding !== false || !current || typeof value.build !== 'string' || !value.build) return null;
+    return { kind: value.build === current ? 'current' : 'available', data: undefined };
+  },
+});
+
+export function UpdateStatus() {
+  const { kind } = useUpdateMonitor(updates);
+  if (kind === 'current') return null;
+  if (kind === 'holding' || kind === 'unconfirmed') {
+    return (
+      <UpdateNotice kind={kind} title={kind === 'holding' ? 'Update in progress' : 'Checking service status'}
+        action={<button onClick={() => void updates.refresh()}>Check again</button>}>
+        Keep this tab open. Check pending operations when service returns.
+      </UpdateNotice>
+    );
+  }
+  return (
+    <UpdateNotice kind={kind} action={<button onClick={() => window.location.reload()}>Reload</button>}>
+      {kind === 'available' ? 'A new version is available.' : 'A resource failed to load.'} Save your edits first.
+    </UpdateNotice>
+  );
+}
+```
+
+Use `scheduled` with an optional `checkAt` in local epoch milliseconds for
+announcements. The deadline triggers a read. Only an affirmative response or
+an explicit `updates.hold(data)` from an authenticated maintenance refusal
+opens the blocking dialog. Pass operator messages as plain text and keep the
+form mounted behind it. A transport error alone cannot establish or clear a
+hold. The observer suspends while hidden or offline and verifies status on
+return. It never reloads the page or replays an application request. The
+application owns the reload action and the wording for each localised state.
+
 ## Navigation and focus
 
 For a native anchor marked `aria-current="page"`, call

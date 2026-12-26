@@ -179,14 +179,8 @@ export function ConsoleLayout() {
           },
         }}
       >
-        <ErrorBoundary showDetails onError={reportCrash}>
-          {/*
-          A route chunk, not the app — so this stays contained rather than
-          full-screen, and the chrome around it (sidebar, header) keeps
-          rendering. What it gains is a message: measured on this host, a cold
-          route took thirty seconds to arrive, and for all thirty a bare
-          progress bar is indistinguishable from a page that broke.
-        */}
+        {/* A failed route import must leave retained drafts and SSH sessions mounted. */}
+        <ErrorBoundary resetKeys={[location.key]} showDetails onError={reportCrash}>
           <Suspense fallback={<OmnitronSplash message="Loading…" />}>
             {!terminalVisible && !filesVisible && (
               <PageAccess>
@@ -194,41 +188,45 @@ export function ConsoleLayout() {
               </PageAccess>
             )}
           </Suspense>
-          {filesVisited && (
-            <Box
-              sx={{
-                display: filesVisible ? 'flex' : 'none',
-                flexDirection: 'column',
-                flex: 1,
-                minHeight: 0,
-                minWidth: 0,
-              }}
-            >
+        </ErrorBoundary>
+        {filesVisited && (
+          <Box
+            sx={{
+              display: filesVisible ? 'flex' : 'none',
+              flexDirection: 'column',
+              flex: 1,
+              minHeight: 0,
+              minWidth: 0,
+            }}
+          >
+            <ErrorBoundary showDetails onError={reportCrash}>
               <Suspense fallback={<OmnitronSplash message="Loading files…" />}>
                 <AccessBoundary permission="OmnitronFiles.roots">
                   <FilesPage visible={filesVisible} />
                 </AccessBoundary>
               </Suspense>
-            </Box>
-          )}
-          {terminalVisited && (
-            <Box
-              sx={{
-                display: terminalVisible ? 'flex' : 'none',
-                flexDirection: 'column',
-                flex: 1,
-                minHeight: 0,
-                minWidth: 0,
-              }}
-            >
+            </ErrorBoundary>
+          </Box>
+        )}
+        {terminalVisited && (
+          <Box
+            sx={{
+              display: terminalVisible ? 'flex' : 'none',
+              flexDirection: 'column',
+              flex: 1,
+              minHeight: 0,
+              minWidth: 0,
+            }}
+          >
+            <ErrorBoundary showDetails onError={reportCrash}>
               <Suspense fallback={<OmnitronSplash message="Loading SSH workspace…" />}>
                 <AccessBoundary permission="OmnitronTerminal.open">
                   <TerminalPage visible={terminalVisible} />
                 </AccessBoundary>
               </Suspense>
-            </Box>
-          )}
-        </ErrorBoundary>
+            </ErrorBoundary>
+          </Box>
+        )}
       </DashboardLayout>
     </ConsoleKeyboard>
   );

@@ -327,7 +327,7 @@ export async function handoff(profile, projects, intent, save, progress, options
     }
     // Re-read the branch after the final admission, immediately before the
     // first mutation. Once the stop is recorded we always finish that operation.
-    if (!intent.returnOf && !owns(info.deploymentOperation, intent, profile) && options.stale && await options.stale())
+    if (!intent.returnOf && !owns(info.deploymentOperation, intent, profile) && options.stale && await options.stale(attempt))
       return { superseded: true };
     if (intent.returnOf && !owns(info.deploymentOperation, intent, profile)) {
       const current = !options.admitted || attempt > 0 ? await projects.getStack(scope) : info;

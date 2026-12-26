@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { command } from '../../.xec/commands/update.js';
@@ -1137,17 +1137,213 @@ test('only an unambiguous exact rehearsal can authorize an added migration and a
   assert.equal(starts.length, 0);
 });
 
-test('issuer snapshot really transports only the branch update and never pushes Git', async t => {
-  const { first, second, policy } = await fixture(t);
+async function snapshotBuilder(policy, base) {
   const input = join(policy.directory, 'input'), store = join(policy.directory, 'store');
   await Promise.all([mkdir(input), mkdir(store), writeFile(join(policy.directory, 'STORE.json'), 'marker')]);
-  const builder = { store, input, base: first.commit,
+  return { store, input, base,
     issuer: { kind: 'lima', exchange: policy.directory, backing: policy.directory, markerSha256: hash('marker') } };
+}
+
+test('issuer snapshot really transports only the branch update and never pushes Git', async t => {
+  const { first, second, policy } = await fixture(t);
+  const builder = await snapshotBuilder(policy, first.commit);
   const pin = await snapshot(policy.profile, builder, second.commit);
-  assert.equal((await readFile(join(input, second.commit + '.bundle'), 'utf8')).includes('-' + first.commit), true);
+  assert.equal((await readFile(join(builder.input, second.commit + '.bundle'), 'utf8')).includes('-' + first.commit), true);
   assert.deepEqual(await snapshot(policy.profile, builder, second.commit), pin);
   await assert.rejects(snapshot(policy.profile, { ...builder, base: second.commit }, second.commit), /mounted/);
 });
+
+// A private file transport exercises both advertised and tracking refs. The
+// registered checkout stays on its earlier main throughout the operation.
+async function publishedSource(policy, localCommit, commit) {
+  const { profile, directory, builder } = policy;
+  const remote = join(directory, 'upstream.git');
+  const git = (...args) => releaseCommand(profile.repository, 'git', args, { env: { GIT_ALLOW_PROTOCOL: 'file' } });
+  await git('clone', '--quiet', '--bare', '--no-local', '--', profile.repository, remote);
+  await git('branch', '-m', 'published');
+  await git('checkout', '-qb', 'main', localCommit);
+  await git('remote', 'add', 'origin', remote);
+  await git('fetch', '--quiet', '--no-tags', 'origin');
+  const tracking = 'refs/remotes/origin/main';
+  assert.equal(await git('rev-parse', tracking), commit);
+  builder.publishedSource = { localCommit, commit, remoteSha256: hash(remote) };
+  return { git, remote, tracking,
+    moveRemote: () => git('-C', remote, 'update-ref', 'refs/heads/main', localCommit, commit) };
+}
+
+test('published snapshot carries the advertised main without switching the serving checkout', async t => {
+  const { policy, second, add } = await fixture(t);
+  const { profile, builder } = policy;
+  const path = join(profile.repository, 'published.txt');
+  await writeFile(path, 'candidate');
+  await releaseCommand(profile.repository, 'git', ['add', '--', 'published.txt']);
+  const { commit } = await add('three');
+  const { git, tracking, moveRemote } = await publishedSource(policy, second.commit, commit);
+  Object.assign(builder, await snapshotBuilder(policy, second.commit));
+  const refs = await git('show-ref', '--head');
+  const capture = () => snapshot(profile, builder, commit);
+  const pin = await capture();
+  assert.equal(await readFile(join(pin.sourceRoot, 'published.txt'), 'utf8'), 'candidate');
+  assert.equal(pin.tree, await git('rev-parse', commit + '^{tree}'));
+  assert.equal(await git('bundle', 'list-heads', join(builder.input, commit + '.bundle')), commit + ' refs/heads/main');
+  assert.deepEqual(await capture(), pin);
+  assert.equal(await git('symbolic-ref', 'HEAD'), 'refs/heads/main');
+  assert.equal(await git('rev-parse', 'HEAD'), second.commit);
+  assert.equal(await git('show-ref', '--head'), refs);
+  assert.equal(await git('status', '--porcelain'), '');
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  // Even a complete prior capture cannot authorize a different selection.
+  await assert.rejects(snapshot(profile, builder, second.commit), /published source/i);
+  await writeFile(join(pin.sourceRoot, 'published.txt'), 'changed');
+  await assert.rejects(capture(), /immutable controller source/i);
+  await writeFile(join(pin.sourceRoot, 'published.txt'), 'candidate');
+  await git('update-ref', tracking, second.commit, commit);
+  await assert.rejects(capture(), /published source/i);
+  await git('update-ref', tracking, commit, second.commit);
+  await moveRemote();
+  await assert.rejects(capture(), /published source/i);
+});
+
+test('published source rejects watch, changed pins, ambiguous remotes and dirty input before issue', async t => {
+  const { policy, first, second, run, issued, starts } = await fixture(t);
+  const { git, remote } = await publishedSource(policy, first.commit, second.commit);
+  const pin = policy.builder.publishedSource;
+  const build = () => run({ until: 'build' });
+  await assert.rejects(run({ watch: true, until: 'prepare' }), /published source/i);
+  await assert.rejects(run({ head: async () => second.commit, until: 'build' }), /published source/i);
+  policy.builder.publishedSource = { ...pin, commit: first.commit };
+  await assert.rejects(build(), /published source/i);
+  policy.builder.publishedSource = { ...pin, remoteSha256: hash('other') };
+  await assert.rejects(build(), /published source/i);
+  policy.builder.publishedSource = pin;
+  await git('remote', 'set-url', '--push', 'origin', policy.profile.repository);
+  await assert.rejects(build(), /published source/i);
+  await git('config', '--unset-all', 'remote.origin.pushurl');
+  await git('config', '--add', 'remote.origin.pushurl', remote);
+  await git('config', '--add', 'remote.origin.pushurl', remote);
+  await assert.rejects(build(), /published source/i);
+  await git('config', '--unset-all', 'remote.origin.pushurl');
+  await git('config', '--add', 'remote.origin.url', remote);
+  await assert.rejects(build(), /published source/i);
+  await git('config', '--replace-all', 'remote.origin.url', remote);
+  await writeFile(join(policy.profile.repository, 'untracked'), 'unexpected');
+  await assert.rejects(build(), /clean registered checkout|published source/i);
+  assert.deepEqual(issued, []);
+  assert.deepEqual(starts, []);
+});
+
+test('the published commit must descend from the exact serving main', async t => {
+  const { policy, first, second, run, issued, add } = await fixture(t);
+  await publishedSource(policy, first.commit, second.commit);
+  const divergent = await add('local-only');
+  await assert.rejects(run({ until: 'build' }), /published source|clean registered checkout/i);
+  policy.builder.publishedSource.localCommit = divergent.commit;
+  await assert.rejects(run({ until: 'build' }));
+  assert.deepEqual(issued, []);
+});
+
+test('a changed remote after preparation prevents a reviewed deployment before the first stop', async t => {
+  const { policy, first, second, projects, run, issued, copied, starts } = await retained(t);
+  const { git, tracking, moveRemote } = await publishedSource(policy, first.commit, second.commit);
+  const candidate = await run({ until: 'prepare', stageDirectGateway: true });
+  assert.equal(candidate.state, 'prepared');
+  assert.equal(candidate.commit, second.commit);
+  assert.equal((await run({ dryRun: true })).release, second.release);
+  const check = projects.checkRelease;
+  let moved = false;
+  projects.checkRelease = async request => {
+    const review = await check(request);
+    if (!moved) { await moveRemote(); moved = true; }
+    return review;
+  };
+  await assert.rejects(run(), /published source/i);
+  assert.ok(moved);
+  assert.equal(await git('rev-parse', tracking), second.commit);
+  assert.equal(await git('rev-parse', 'HEAD'), first.commit);
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(copied, [second.release]);
+  assert.deepEqual(starts, []);
+});
+
+test('published drift after journaling but before first dispatch leaves no pending deployment', async t => {
+  const { policy, first, second, projects, run, starts } = await retained(t);
+  const { moveRemote } = await publishedSource(policy, first.commit, second.commit);
+  const observe = projects.getStack;
+  const journal = placementFile(policy);
+  let moved = false;
+  projects.getStack = async request => {
+    if (!moved && (await readdir(policy.directory)).includes(basename(journal))) {
+      assert.equal(JSON.parse(await readFile(journal, 'utf8')).state, 'deploying');
+      await moveRemote();
+      moved = true;
+    }
+    return observe(request);
+  };
+  await assert.rejects(run(), /Remote branch differs from the published source pin/);
+  assert.equal(moved, true);
+  assert.equal(JSON.parse(await readFile(journal, 'utf8')).state, 'superseded');
+  delete policy.builder.publishedSource;
+  assert.equal((await run()).state, 'current');
+  assert.deepEqual(starts, []);
+});
+
+test('published drift cannot retire a pending dispatch with an unknown outcome', async t => {
+  const { policy, first, second, projects, run } = await retained(t);
+  const { moveRemote } = await publishedSource(policy, first.commit, second.commit);
+  let dispatches = 0;
+  projects.deployReviewedRelease = async () => {
+    dispatches++;
+    await moveRemote();
+    throw Error('lost response');
+  };
+  await assert.rejects(run(), /lost response/);
+  const journal = placementFile(policy);
+  const pending = await readFile(journal, 'utf8');
+  assert.equal(JSON.parse(pending).state, 'deploying');
+  await assert.rejects(run(), /Remote branch differs from the published source pin/);
+  assert.equal(await readFile(journal, 'utf8'), pending);
+  delete policy.builder.publishedSource;
+  await assert.rejects(run(), /Policy changed during a deployment/);
+  assert.equal(dispatches, 1);
+});
+
+for (const outcome of ['confirmed', 'resumed', 'rolled-back']) {
+  test('published deployment reconciles a lost reply after remote drift: ' + outcome, async t => {
+    const { policy, first, second, projects, run, starts } = await retained(t, info =>
+      outcome === 'rolled-back' && info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {});
+    const { moveRemote } = await publishedSource(policy, first.commit, second.commit);
+    const deploy = projects.deployReviewedRelease;
+    const observe = projects.getStack;
+    let offline = false;
+    projects.getStack = async request => {
+      if (offline) throw Error('offline');
+      return observe(request);
+    };
+    projects.deployReviewedRelease = async request => {
+      if (request.release === second.release) {
+        await moveRemote();
+        offline = outcome === 'resumed';
+      }
+      return deploy(request);
+    };
+    if (outcome === 'resumed') {
+      await assert.rejects(run(), /offline/);
+      assert.equal((await run({ dryRun: true })).state, 'pending');
+      offline = false;
+    }
+    if (outcome === 'rolled-back') {
+      await assert.rejects(run(), /rollback confirmed: one/);
+      assert.deepEqual(starts, ['two', 'one']);
+    } else {
+      const result = await run();
+      assert.equal(result.state, 'confirmed');
+      assert.equal(result.commit, second.commit);
+      assert.deepEqual(starts, ['two']);
+    }
+    const record = JSON.parse(await readFile(placementFile(policy), 'utf8'));
+    assert.equal(record.state, outcome === 'rolled-back' ? 'rolled-back' : 'confirmed');
+  });
+}
 
 test('watch waits for a missing volume and rechecks pinned input before opening the controller', async t => {
   const { policy } = await fixture(t);

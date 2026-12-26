@@ -8,7 +8,7 @@ import { Pipeline } from '@xec-sh/ops/pipeline';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
 import { gitFor, stackProfile, stackTransition, verifiedPreparation } from './stack.js';
-import { issueCandidate, renewIssuer, validateIssuer } from './stack-issuer.js';
+import { issueCandidate, renewIssuer, sourceTip, validateIssuer } from './stack-issuer.js';
 import { handoff, pinnedSource, requireServing, reviewSwitch } from './stack-handoff.js';
 import { deliver, inspectRefusedDelivery } from './deliver.js';
 
@@ -62,16 +62,6 @@ export async function waitForAutomationInputs(readInputs, progress, signal, wait
       delay = Math.min(30_000, delay * 2);
     }
   }
-}
-
-async function tip(profile) {
-  const git = gitFor(profile);
-  const ref = 'refs/heads/' + profile.publication.branch;
-  const commit = await git('rev-parse', '--verify', ref + '^{commit}');
-  if (!sha(commit) || await git('symbolic-ref', 'HEAD') !== ref ||
-      await git('status', '--porcelain') || await git('rev-parse', '--verify', 'HEAD') !== commit)
-    throw Error('Expected a clean registered checkout on the configured branch');
-  return commit;
 }
 
 function result(receipt, running, state) {
@@ -175,7 +165,10 @@ export async function updateBranch(policy, services, options = {}) {
   const { profile, builder, destination } = policy;
   const { project, stack, nodeId } = profile;
   const { projects, pipelines, files } = services;
-  const { dryRun, until, transition: requested, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
+  const { dryRun, until, transition: requested, progress = () => {}, head = () => sourceTip(profile, builder), issue = issueCandidate, stage = deliver } = options;
+  const published = builder.publishedSource !== undefined;
+  if (published && (options.watch || options.head !== undefined))
+    throw Error('A published source requires one-shot verification of the pinned branch');
   checkGatewayStaging(options);
   if (until !== undefined && !['build', 'prepare'].includes(until)) throw Error('Expected build or prepare');
   const recovering = options.retryCapacity !== undefined || options.retryPreflight !== undefined;
@@ -206,8 +199,18 @@ export async function updateBranch(policy, services, options = {}) {
       entry.intent = intent;
       await saveEvidence(active, entry);
     };
+    const stale = async attempt => {
+      try { return await head() !== entry.commit; }
+      catch (error) {
+        // Only this invocation's first pre-dispatch check proves no request
+        // was sent. A resumed journal may already have lost its reply.
+        if (published && admitted && attempt === 0)
+          await saveEvidence(active, { ...entry, state: 'superseded' });
+        throw error;
+      }
+    };
     const outcome = await handoff(profile, projects, entry.intent, record, progress,
-      { stale: async () => await head() !== entry.commit, wait: options.wait, admitted });
+      { stale, wait: options.wait, admitted });
     if (outcome.superseded) {
       await saveEvidence(active, { ...entry, state: 'superseded' });
       return;
@@ -223,7 +226,7 @@ export async function updateBranch(policy, services, options = {}) {
     if (previous?.state === 'deploying') {
       if (until) throw Error('A pending deployment requires the ordinary update to reconcile it');
       const response = await resume(previous);
-      if (dryRun || response?.commit === await head()) return response;
+      if (dryRun || (published && response) || response?.commit === await head()) return response;
     }
     for (;;) {
       signal?.throwIfAborted();
@@ -383,7 +386,9 @@ export async function updateBranch(policy, services, options = {}) {
       const entry = { state: 'deploying', pin, commit, intent };
       await saveEvidence(active, entry);
       const response = await resume(entry, next);
-      if (response && response.commit === await head()) return response;
+      // A published request has one target. Once confirmed, a later change
+      // to the advertised branch cannot change the outcome of that request.
+      if (response && (published || response.commit === await head())) return response;
     }
   };
   return dryRun ? execute() : withKernelFileLock(active + '.lock', execute);
@@ -402,6 +407,8 @@ export async function stackAuto(file, values) {
     const policy = values.watch
       ? await waitForAutomationInputs(() => loadAutomation(file), progress, signal)
       : await loadAutomation(file);
+    if (values.watch && policy.builder.publishedSource !== undefined)
+      throw Error('A published source cannot be watched');
     const commit = await gitFor(policy.profile)('rev-parse', '--verify', 'refs/heads/' + policy.profile.publication.branch);
     if (commit !== last) {
       const client = createDaemonClient(undefined, 60 * 60_000);

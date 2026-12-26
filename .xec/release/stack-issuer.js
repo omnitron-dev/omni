@@ -127,6 +127,39 @@ export async function validateIssuer(profile, builder) {
 
 const physicalReserve = 4 * 1024 ** 3;
 
+// A published pin binds the *two* checkouts independently. Keep the live
+// branch clean and stationary, even when the isolated issuer builds ahead.
+export async function sourceTip(profile, { publishedSource: pin }) {
+  const git = gitFor(profile);
+  const { branch, remote } = profile.publication;
+  const ref = 'refs/heads/' + branch;
+  const local = async () => {
+    const head = await git('rev-parse', '--verify', ref + '^{commit}');
+    if (!sha(head) || await git('symbolic-ref', 'HEAD') !== ref ||
+        await git('status', '--porcelain') || await git('rev-parse', '--verify', 'HEAD') !== head)
+      throw Error('Expected a clean registered checkout on the configured branch');
+    return head;
+  };
+  if (pin === undefined) return local();
+  if (!pin || Object.keys(pin).length !== 3 || !sha(pin.localCommit) || !sha(pin.commit) ||
+      pin.localCommit === pin.commit || !digest(pin.remoteSha256))
+    throw Error('Expected an exact published source pin');
+  const verifyLocal = async () => {
+    const url = await git('remote', 'get-url', '--all', remote);
+    if (!url || /[\r\n]/.test(url) || createHash('sha256').update(url).digest('hex') !== pin.remoteSha256 ||
+        await git('remote', 'get-url', '--push', '--all', remote) !== url ||
+        await git('rev-parse', '--verify', 'refs/remotes/' + remote + '/' + branch) !== pin.commit ||
+        await local() !== pin.localCommit)
+      throw Error('Registered checkout or remote differs from the published source pin');
+  };
+  await verifyLocal();
+  await git('merge-base', '--is-ancestor', pin.localCommit, pin.commit);
+  if (await git('ls-remote', '--refs', remote, ref) !== pin.commit + '\t' + ref)
+    throw Error('Remote branch differs from the published source pin');
+  await verifyLocal();
+  return pin.commit;
+}
+
 export async function checkReleaseCapacity({ input, store, issuer, base }, commit, required = physicalReserve) {
   if (!sha(commit) || !sha(base) || commit === base || issuer.kind !== 'lima' ||
       !store.startsWith(issuer.exchange + '/') || await realpath(store) !== store || await realpath(input) !== input ||
@@ -143,6 +176,11 @@ export async function checkReleaseCapacity({ input, store, issuer, base }, commi
 export async function snapshot(profile, builder, commit, signal = getExecutionSignal()) {
   const { input, store, base } = builder;
   const git = gitFor(profile);
+  const checkSource = async () => {
+    if (builder.publishedSource !== undefined && await sourceTip(profile, builder) !== commit)
+      throw Error('Invalid published source revision for the issuer');
+  };
+  await checkSource();
   await checkReleaseCapacity(builder, commit);
   const ref = 'refs/heads/' + profile.publication.branch;
   await git('merge-base', '--is-ancestor', base, commit);
@@ -151,8 +189,21 @@ export async function snapshot(profile, builder, commit, signal = getExecutionSi
   if (!await exists(sourceRoot)) {
     const temporary = await mkdtemp(join(store, '.checkout-'));
     try {
-      await git('clone', '--no-local', '--no-tags', '--single-branch', '--branch', profile.publication.branch,
-        '--quiet', '--', profile.repository, temporary);
+      const { branch, remote } = profile.publication;
+      if (builder.publishedSource === undefined) {
+        await git('clone', '--no-local', '--no-tags', '--single-branch', '--branch', branch,
+          '--quiet', '--', profile.repository, temporary);
+      } else {
+        // Fetch only from the registered repository into an empty private
+        // store. Check the exact object before materializing any files.
+        await git('init', '-q', '--initial-branch=' + branch, temporary);
+        await git('-C', temporary, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules',
+          '--', profile.repository, 'refs/remotes/' + remote + '/' + branch);
+        if (await git('-C', temporary, 'rev-parse', '--verify', 'FETCH_HEAD') !== commit)
+          throw Error('Tracking branch changed during published source capture');
+        await git('-C', temporary, 'switch', '--quiet', '-c', branch, commit);
+        await checkSource();
+      }
       if (await git('-C', temporary, 'rev-parse', 'HEAD') !== commit) throw Error('Branch moved during capture');
       await rename(temporary, sourceRoot);
     } finally { await rm(temporary, { recursive: true, force: true }); }
@@ -174,6 +225,7 @@ export async function snapshot(profile, builder, commit, signal = getExecutionSi
       ((await lstat(bundle)).mode & 0o222) || await git('bundle', 'list-heads', bundle) !== commit + ' ' + ref)
     throw Error('Issuer bundle is not the selected branch snapshot');
   await git('bundle', 'verify', bundle);
+  await checkSource();
   return { tree, bundleSha256: await hash(bundle), sourceRoot };
 }
 

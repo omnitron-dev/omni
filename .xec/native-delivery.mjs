@@ -5,6 +5,11 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { readRuntimeManifest, runtimeArtifactDigest, verifyRuntimeArtifact } from '../apps/omnitron/src/shared/runtime-artifact.ts';
+import { workspaceOperationMs } from './local-runtime-cleanup.js';
+
+// The offline reader first validates every archive entry and then materializes
+// the tree. Give each pass the local workspace budget. No fleet RPC runs here.
+const readerTimeoutMs = 2 * workspaceOperationMs;
 
 const json = async file => JSON.parse(await fs.readFile(file, 'utf8'));
 async function sha256(file) {
@@ -57,7 +62,9 @@ export async function retainNativeRuntime({ directory, localRuntime, readerCommi
   }
   const temporary = await fs.mkdtemp(path.join(path.dirname(directory), '.native-'));
   try {
+    context.signal?.throwIfAborted();
     await download(temporary);
+    context.signal?.throwIfAborted();
     const proof = await verify(temporary);
     const runtime = path.join(temporary, 'runtime');
     await fs.mkdir(runtime, { mode: 0o700 });
@@ -78,9 +85,10 @@ const [reader, archive, root] = process.argv.slice(1);
 await (await import(reader)).extractFrozenArchive(archive, root);`;
       await releaseCommand(temporary, process.execPath,
         ['--input-type=module', '-e', worker, readerUrl, path.join(temporary, 'runtime.tgz'), runtime],
-        { envMode: 'replace', env: {}, signal: context.signal, timeoutMs: 600_000 });
+        { envMode: 'replace', env: {}, signal: context.signal, timeoutMs: readerTimeoutMs });
     }
     await verifyExtracted(temporary, proof);
+    context.signal?.throwIfAborted();
     await fs.rename(temporary, directory);
     return path.join(directory, 'runtime');
   } finally {

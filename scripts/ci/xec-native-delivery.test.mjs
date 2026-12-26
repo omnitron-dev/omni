@@ -54,19 +54,30 @@ test('native delivery binds the run and verifies bytes before calling the truste
   await assert.rejects(retainNativeRuntime(options), /checksum differs/);
   await assert.rejects(fs.access(directory), { code: 'ENOENT' });
   corrupt = false;
+  const cancel = new AbortController();
+  const aborted = { ...options, context: { ...options.context, signal: cancel.signal },
+    download: async destination => {
+      await options.download(destination);
+      cancel.abort(Error('Cancelled before extraction'));
+    } };
+  await assert.rejects(retainNativeRuntime(aborted), /Cancelled before extraction/);
+  await assert.rejects(retainNativeRuntime(aborted), /Cancelled before extraction/);
+  assert.equal(downloads, 2, 'an already cancelled operation must not download again');
+  assert.equal((await fs.readdir(root)).some(file => file.startsWith('.native-')), false);
+  await assert.rejects(fs.access(directory), { code: 'ENOENT' });
   const originalMask = process.umask(0o077);
   try {
     assert.equal(await retainNativeRuntime(options), path.join(directory, 'runtime'));
     assert.equal(process.umask(), 0o077);
     assert.equal((await fs.stat(path.join(directory, 'runtime/node'))).mode & 0o777, 0o711);
   } finally { process.umask(originalMask); }
-  assert.equal(downloads, 2);
+  assert.equal(downloads, 3);
   await retainNativeRuntime({ ...options, observeOnly: true });
-  assert.equal(downloads, 2);
+  assert.equal(downloads, 3);
   await assert.rejects(retainNativeRuntime({ ...options, evidence: { id: 8, attempt: 2 } }), /qualified transition/);
   await fs.writeFile(path.join(directory, 'runtime.tgz'), 'changed');
   await assert.rejects(retainNativeRuntime(options), /checksum differs/);
-  assert.equal(downloads, 2, 'corruption must not be hidden by replacement');
+  assert.equal(downloads, 3, 'corruption must not be hidden by replacement');
 });
 
 test('native delivery refuses a changed local extractor before import or download', async t => {

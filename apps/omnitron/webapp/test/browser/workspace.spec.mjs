@@ -378,6 +378,35 @@ for (const direction of ['ltr', 'rtl']) {
   });
 }
 
+test('resizing an open mobile menu releases desktop focus and scroll without reopening on return', async ({ page, url }) => {
+  await stubInventory(page);
+  const mobile = { width: 360, height: 840 };
+  await page.setViewportSize(mobile);
+  await page.goto(url + '/workspace.html');
+  const menu = page.getByRole('button', { name: 'Open menu' });
+  const drawer = page.getByRole('dialog', { name: 'Main navigation' });
+  const workspace = page.getByRole('button', { name: 'Switch workspace: Omnitron' });
+  await expect(menu).toBeVisible();
+  const initialOverflow = await page.evaluate(() => document.body.style.overflow);
+  await menu.click();
+  await expect(drawer).toBeVisible();
+  await expect(workspace).toHaveCount(0);
+
+  await page.setViewportSize({ width: 1440, height: 840 });
+  await expect(page.getByRole('main')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => document.body.style.overflow)).toBe(initialOverflow);
+  await workspace.focus();
+  await expect(workspace).toBeFocused();
+
+  await page.setViewportSize(mobile);
+  await expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await expect(drawer).toHaveCount(0);
+  await menu.press('Enter');
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeFocused();
+});
+
 test('Overview separates observed health from process state and scopes expensive reads', async ({ page, url }) => {
   let processLists = 0;
   const app = (name, health) => ({ name, health, handleKey: 'sample/dev/' + name, status: 'online',

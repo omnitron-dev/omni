@@ -240,18 +240,20 @@ export function MobileSidenav({
   const labels = { ...dashboardLabels, ...customLabels };
   const { config, setConfig } = useLayoutContext();
   const location = useLocation();
+  const desktop = useMediaQuery((theme: Theme) => theme.breakpoints.up(layoutQuery));
   const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
   const close = () => setConfig({ drawerOpen: false });
   useEffect(() => {
+    // Hiding a modal with CSS leaves the rest of the app inert and scroll-locked.
     setConfig({ drawerOpen: false });
-  }, [location.key, setConfig]);
+  }, [location.key, desktop, setConfig]);
   const { drawerOpen } = config;
 
   return (
     <Drawer
-      open={drawerOpen}
+      open={drawerOpen && !desktop}
       onClose={close}
-      transitionDuration={reducedMotion ? 0 : undefined}
+      transitionDuration={desktop || reducedMotion ? 0 : undefined}
       slotProps={{ paper: { role: 'dialog', 'aria-modal': true, 'aria-label': ariaLabel } }}
       aria-label={ariaLabel}
       sx={[

@@ -11,7 +11,7 @@ import { OrchestratorService } from '../../src/orchestrator/orchestrator.service
 import * as containers from '../../src/infrastructure/container-runtime.js';
 import { gatewayDelta } from '../../src/infrastructure/gateway-lua.js';
 import { nodeConfigRoot, type ConfigFile } from '../../src/infrastructure/config-payload.js';
-import { previewGatewayModule, selectGatewayModule, type GatewayModuleRequest } from '../../src/infrastructure/gateway-lua-selection.js';
+import { previewGatewayModule, selectGatewayModule } from '../../src/infrastructure/gateway-lua-selection.js';
 import { observeGateway, reloadGateway, type GatewayWorkers } from '../../src/infrastructure/gateway-reload.js';
 import { resolveGateway } from '../../src/infrastructure/service-resolver.js';
 import { homeDir, resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
@@ -30,7 +30,7 @@ import { releaseMigrationSources } from '../../src/release/migrations.js';
 import { validateRecoveryQualification } from '../../src/services/recovery-qualification.js';
 import { confirmRegisteredReleaseNode, confirmReleaseRecipient, verifyRemoteSourceTree } from '../../src/release/remote-source.js';
 import { resolveProjectStacks } from '../../src/config/project-stacks.js';
-import type { PlacementProvisionIntent, PreparedRemoteReleaseSource } from '../../src/shared/dto/project.js';
+import type { GatewayModuleRequest, PlacementProvisionIntent, PreparedRemoteReleaseSource } from '../../src/shared/dto/project.js';
 import type { StoppedReleaseEvidence } from '../../src/project/node-stack-stop.js';
 import type { InspectPhysicalRestore, PhysicalRestoreEvidence } from '../../src/shared/dto/physical-restore.js';
 import type { RehearsalCopyPlan, RehearsalCopyReceipt } from '../../src/shared/dto/first-write.js';

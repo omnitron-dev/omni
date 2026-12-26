@@ -4,7 +4,8 @@ import path from 'node:path';
 import { expect, it } from 'vitest';
 import { readConfigDirectory, type ConfigFile } from '../../src/infrastructure/config-payload.js';
 import { gatewayDelta, gatewayFiles, gatewayMount, luaFingerprint } from '../../src/infrastructure/gateway-lua.js';
-import { reverseLuaPair, validLuaPair, type GatewayLuaPair } from '../../src/infrastructure/gateway-lua-pair.js';
+import { reverseLuaPair, validLuaPair } from '../../src/infrastructure/gateway-lua-pair.js';
+import type { GatewayLuaPair } from '../../src/shared/dto/project.js';
 import { mountedConfigDigest, resolveGateway } from '../../src/infrastructure/service-resolver.js';
 
 const file = (name: string, content: string, mode = '0644'): ConfigFile => ({ path: name, content, mode });

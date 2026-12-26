@@ -164,8 +164,13 @@ export function nativeFingerprint(native: Native): string {
   // Health probe timestamps and counters are observations, not resource identity.
   const { Labels: labels, ...config } = native['Config'];
   const { ["omnitron.spec-hash"]: _hash, ...ownership } = labels ?? {};
+  // Docker enumerates mounts from a destination-keyed map. Keep every field
+  // and duplicate intact for verification, without reordering the observation.
+  const mounts = native['Mounts'] as Native[] | null | undefined;
+  const byTarget = mounts && mounts.length > 1 ? [...mounts].sort((a, b) =>
+    a['Destination'] < b['Destination'] ? -1 : a['Destination'] > b['Destination'] ? 1 : 0) : mounts;
   return stackDefinitionFingerprint([native['Id'], native['Image'], native['State'].StartedAt,
-    { ...config, Labels: ownership }, native['HostConfig'], native['Mounts'], native['NetworkSettings']]);
+    { ...config, Labels: ownership }, native['HostConfig'], byTarget, native['NetworkSettings']]);
 }
 
 /** Read the same native evidence for preview and apply, including the complete predicted configuration. */

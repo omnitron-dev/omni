@@ -24,7 +24,7 @@ import type { InfrastructureState, ContainerState } from '../infrastructure/type
 import type { IOmnitronInfraService } from '../shared/dto/services.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
 import { existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, preservationDigest, reviewExistingContainers } from '../infrastructure/existing-containers.js';
-import type { StackInfrastructureInput, ExistingInfrastructureReview } from '../shared/dto/project.js';
+import type { StackInfrastructureInput, ExistingInfrastructureReview, GatewayModuleRequest } from '../shared/dto/project.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
 import {
   startContainer,
@@ -202,7 +202,7 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   // principal it exists for — `Missing required role`, from a node that had
   // just authenticated that credential.
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
-  async selectGatewayModule(data: import('../infrastructure/gateway-lua-selection.js').GatewayModuleRequest) {
+  async selectGatewayModule(data: GatewayModuleRequest) {
     const scope = infrastructureScope(data);
     if (!scope) throw Errors.badRequest('Missing gateway owner');
     const fence = this.gatewayFence;

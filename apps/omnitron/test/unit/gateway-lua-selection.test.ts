@@ -9,8 +9,9 @@ import { nodeConfigRoot, type ConfigFile } from '../../src/infrastructure/config
 import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
 import { gatewayFiles, luaFingerprint } from '../../src/infrastructure/gateway-lua.js';
 import { reverseLuaPair } from '../../src/infrastructure/gateway-lua-pair.js';
+import type { GatewayModuleInput } from '../../src/shared/dto/project.js';
 import {
-  attestGatewayModule, previewGatewayModule, selectGatewayModule, type GatewayModuleInput,
+  attestGatewayModule, previewGatewayModule, selectGatewayModule,
 } from '../../src/infrastructure/gateway-lua-selection.js';
 import {
   GatewayValidationRefused, observeGateway, reloadGateway, type GatewayWorkers,

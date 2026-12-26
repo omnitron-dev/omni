@@ -135,6 +135,7 @@ import type {
 } from '../config/types.js';
 import type { InfrastructureConfig, IServiceRequirement, PostgresDatabaseConfig } from '../infrastructure/types.js';
 import type {
+  GatewayModuleRequest,
   IProjectInfo,
   IStackInfo,
   StackDeploymentProgress,
@@ -5125,7 +5126,7 @@ export class ProjectService extends EventEmitter {
         };
         // The receiver persists the outcome before replying. Reconciliation after
         // a lost reply must use exactly this operation and never redispatch HUP.
-        const change: import('../infrastructure/gateway-lua-selection.js').GatewayModuleRequest = {
+        const change: GatewayModuleRequest = {
           ...scope, operation: digest, pair: modulePair, target, inventory: plan.preservation.inventory, stop: authority(),
         };
         const result = await this.callStackTarget(scope, selected, 'OmnitronInfra', 'selectGatewayModule', change);

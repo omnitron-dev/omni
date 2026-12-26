@@ -4,15 +4,15 @@ import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { readPrivateRecord, writePrivateRecord } from '../daemon/execution-journal.js';
+import type { GatewayLuaPair, GatewayModuleInput, RuntimeStackScope as Scope } from '../shared/dto/project.js';
 import { homeDir } from '../shared/env-config.js';
 import { nodeConfigRoot, readConfigDirectory, type ConfigFile } from './config-payload.js';
 import { containerSpecHash } from './container-runtime.js';
 import { gatewayDelta, gatewayFiles, gatewayMount, luaFingerprint } from './gateway-lua.js';
-import { validLuaPair, type GatewayLuaPair } from './gateway-lua-pair.js';
+import { validLuaPair } from './gateway-lua-pair.js';
 import { observeGateway, reloadGateway, GatewayValidationRefused, type GatewayWorkers } from './gateway-reload.js';
 import type { ResolvedContainer } from './types.js';
 
-type Scope = { project: string; stack: string };
 type Receipt = {
   protocol: 1;
   phase: 'writing' | 'reloading' | 'confirmed' | 'refused';
@@ -168,17 +168,6 @@ async function install(root: string, source: ConfigFile[], target: ConfigFile[])
     expected = gatewayFiles([...expected.filter(f => f.path !== path), ...(next ? [next] : [])]);
   }
   if (!isDeepStrictEqual(await readTree(root), delta.next)) throw Error('Gateway config publication unconfirmed');
-}
-
-export interface GatewayModuleRequest extends GatewayModuleInput {
-  stop: string;
-  inventory: string;
-}
-
-export interface GatewayModuleInput extends Scope {
-  pair: GatewayLuaPair;
-  operation: string;
-  target: ConfigFile[];
 }
 
 /** The caller has a live stop lease and a reviewed, immutable pair. Neither a

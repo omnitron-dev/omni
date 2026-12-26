@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { existingContainerMismatch, inspectExistingInfrastructure, preservationIssues, reconcileLegacyContainer, reviewExistingContainers } from '../../src/infrastructure/existing-containers.js';
+import { existingContainerMismatch, inspectExistingInfrastructure, nativeFingerprint, preservationIssues, reconcileLegacyContainer, reviewExistingContainers } from '../../src/infrastructure/existing-containers.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
 
@@ -120,6 +120,26 @@ describe('preservation from actual Docker resources', () => {
     f.native.Mounts.push(volume);
     return { ...f, volume };
   }
+
+  it('binds every mount but ignores Docker inspect enumeration order without mutating the evidence', async () => {
+    const f = imageVolume();
+    const initial = await reviewExistingContainers([f.desired], f.probes);
+    expect(initial.digest).toMatch(/^[a-f0-9]{64}$/);
+    const fingerprint = nativeFingerprint(f.native);
+    f.native.Mounts.reverse();
+    const snapshot = structuredClone(f.native);
+    expect(nativeFingerprint(f.native)).toBe(fingerprint);
+    expect((await reviewExistingContainers([f.desired], f.probes)).digest).toBe(initial.digest);
+    expect(f.native).toEqual(snapshot);
+    for (const change of [{ Source: '/other' }, { RW: false }, { Destination: '/other' }, { Propagation: 'shared' }]) {
+      const altered = structuredClone(snapshot);
+      Object.assign(altered.Mounts[0]!, change);
+      expect(nativeFingerprint(altered)).not.toBe(fingerprint);
+    }
+    f.native.Mounts.push({ ...f.volume });
+    expect(nativeFingerprint(f.native)).not.toBe(fingerprint);
+    expect(existingContainerMismatch(f.desired, f.native, f.image)).not.toBeNull();
+  });
 
   it('preserves the exact anonymous image volume across a stack restart review', async () => {
     const f = imageVolume();

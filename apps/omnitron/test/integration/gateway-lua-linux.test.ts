@@ -14,8 +14,9 @@ import {
 import { luaFingerprint } from '../../src/infrastructure/gateway-lua.js';
 import { reverseLuaPair } from '../../src/infrastructure/gateway-lua-pair.js';
 import {
-  attestGatewayModule, previewGatewayModule, selectGatewayModule, type GatewayModuleInput,
+  attestGatewayModule, previewGatewayModule, selectGatewayModule,
 } from '../../src/infrastructure/gateway-lua-selection.js';
+import type { GatewayModuleInput } from '../../src/shared/dto/project.js';
 import { observeGateway, type GatewayWorkers } from '../../src/infrastructure/gateway-reload.js';
 import { selectDirectGatewayBuild } from '../../src/infrastructure/gateway-static-selector.js';
 import { resolveGateway, withInfrastructureScope } from '../../src/infrastructure/service-resolver.js';
@@ -145,8 +146,9 @@ it.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')(
       if (!review.digest || !member || member.id !== id) throw Error('Missing preserved gateway identity');
       const verify = async () => {
         const [native] = await existingContainerProbes.inspect([id]);
-        if (!native || native['Id'] !== id || nativeFingerprint(native) !== member.fingerprint ||
-            native['State']?.Health?.Status !== 'healthy') throw Error('Gateway identity or health changed');
+        if (!native || native['Id'] !== id) throw Error('Gateway container changed');
+        if (native['State']?.Health?.Status !== 'healthy') throw Error('Gateway is not healthy');
+        expect(nativeFingerprint(native), 'Gateway resource fingerprint').toBe(member.fingerprint);
       };
       const receipt = () => readPrivateRecord<{ phase: string; operation: string; group: GatewayWorkers }>(
         path.join(home, '.omnitron', 'gateway-reloads', id, 'selection.json'));

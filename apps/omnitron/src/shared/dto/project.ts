@@ -169,6 +169,30 @@ export interface IStackAccountRemoved {
 
 export type StackStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'degraded' | 'error' | 'unknown';
 
+/** The review contains identities and digests only. It never carries file contents or absolute paths. */
+export interface GatewayLuaPair {
+  container: string;
+  native: string;
+  file: string;
+  from: string;
+  to: string;
+  generation: string;
+  previousInfrastructure: string;
+  infrastructure: string;
+}
+
+export interface GatewayModuleInput extends RuntimeStackScope {
+  pair: GatewayLuaPair;
+  operation: string;
+  target: import('../../infrastructure/config-payload.js').ConfigFile[];
+}
+
+/** The receiver verifies the stopped inventory before applying the reviewed module. */
+export interface GatewayModuleRequest extends GatewayModuleInput {
+  stop: string;
+  inventory: string;
+}
+
 export interface ExistingInfrastructureReview {
   protocol: 1;
   mode: 'preserve';
@@ -183,7 +207,7 @@ export interface ExistingInfrastructureReview {
   gateway?: { route: string; tree: string; retained: string };
   /** Read-only projection. A start always needs a new observation of the selected bytes. */
   gatewayPreview?: { sourceTree: string; targetTree: string; previousInfrastructure: string; infrastructure: string };
-  gatewayLua?: import('../../infrastructure/gateway-lua-pair.js').GatewayLuaPair;
+  gatewayLua?: GatewayLuaPair;
 }
 
 /** A local observation can change without granting permission to launch new application bytes. */
@@ -546,7 +570,7 @@ export interface ReleasePreservation {
   direct?: DirectGatewayPair & { previousInfrastructure: string };
   /** An exact stopped return after the gateway retained the incumbent configuration. */
   unchangedGateway?: string;
-  gatewayLua?: import('../../infrastructure/gateway-lua-pair.js').GatewayLuaPair;
+  gatewayLua?: GatewayLuaPair;
 }
 
 /** The proposed route binds an immutable build and a slot. Its actual

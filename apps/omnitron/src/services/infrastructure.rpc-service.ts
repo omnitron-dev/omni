@@ -23,7 +23,7 @@ import { receiverGatewayRedis, withInfrastructureScope } from '../infrastructure
 import type { InfrastructureState, ContainerState } from '../infrastructure/types.js';
 import type { IOmnitronInfraService } from '../shared/dto/services.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
-import { inspectExistingInfrastructure, reviewExistingContainers } from '../infrastructure/existing-containers.js';
+import { existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, preservationDigest, reviewExistingContainers } from '../infrastructure/existing-containers.js';
 import type { StackInfrastructureInput, ExistingInfrastructureReview } from '../shared/dto/project.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
 import {
@@ -55,8 +55,11 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   private readonly activeMutations = new Map<string | undefined, Set<Promise<unknown>>>();
   private stackOperationGate?: (scope?: StackExecutionScope) => void;
 
-  setStackOperationGate(gate: (scope?: StackExecutionScope) => void): void {
+  private gatewayFence?: import('./project.service.js').ProjectService['withStoppedGateway'];
+  setStackOperationGate(gate: (scope?: StackExecutionScope) => void,
+    fence?: import('./project.service.js').ProjectService['withStoppedGateway']): void {
     this.stackOperationGate = gate;
+    if (fence) this.gatewayFence = fence;
   }
 
   async drainStackProvisioning(scope: StackExecutionScope): Promise<void> {
@@ -199,6 +202,35 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   // principal it exists for — `Missing required role`, from a node that had
   // just authenticated that credential.
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async selectGatewayModule(data: import('../infrastructure/gateway-lua-selection.js').GatewayModuleRequest) {
+    const scope = infrastructureScope(data);
+    if (!scope) throw Errors.badRequest('Missing gateway owner');
+    const fence = this.gatewayFence;
+    if (!fence || this.activeMutations.has(undefined) || this.activeMutations.has(stackExecutionKey(scope)))
+      throw Error('Gateway requires an idle, fenced recipient');
+    return this.trackMutation(scope, () => fence(scope, data.stop, data.pair.container, data.inventory, async () => {
+      const { selectGatewayModule } = await import('../infrastructure/gateway-lua-selection.js');
+      const { nodeConfigRoot } = await import('../infrastructure/config-payload.js');
+      const { homeDir } = await import('../shared/env-config.js');
+      const bind = nodeConfigRoot(homeDir(), scope.project, scope.stack, 'gateway') + '/lua';
+      const verify = async () => {
+        const id = data.pair.container;
+        const inventory = await existingContainerProbes.inventory(scope);
+        const members = await existingContainerProbes.inspect([id]);
+        const member = members[0], labels = member?.['Config']?.Labels;
+        if (members.length !== 1 || !member || member['Id'] !== id || nativeFingerprint(member) !== data.pair.native ||
+            !inventory.containers.some(c => c.id === id && '/' + c.name === member['Name']) ||
+            labels?.['omnitron.project'] !== scope.project || labels['omnitron.stack'] !== scope.stack ||
+            labels['omnitron.service'] !== 'gateway' || labels['omnitron.managed'] !== 'true' ||
+            !member['Mounts']?.some((m: { Destination: string; Source: string; Type: string; RW: boolean }) =>
+              m.Destination === '/etc/nginx/lua' && m.Source === bind && m.Type === 'bind' && m.RW === false))
+          throw Error('Gateway no longer belongs to this placement');
+      };
+      return selectGatewayModule(data, verify);
+    }));
+  }
+
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
   async reviewStack(data: StackInfrastructureInput): Promise<ExistingInfrastructureReview> {
     const scope = infrastructureScope(data);
     if (!scope || data.infrastructure !== 'preserve') throw Errors.badRequest('Review requires a stack owner and infrastructure=preserve');
@@ -329,7 +361,10 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     // path that does not exist yet mounts an empty directory and then has to
     // be recreated to pick the files up — and before the applications'
     // containers are resolved, because they may mount those copies too.
-    const configRoots = preserving ? await this.checkStackConfigs(data) : await this.writeStackConfigs(data.configFiles, data.project, data.stack);
+    if (data.previewGatewayLua !== undefined && (!reviewOnly || !preserving || !data.configFiles?.['gateway'] ||
+        !Array.isArray(data.previewGatewayLua))) throw Error('Lua projection requires two verified gateway sources');
+    const currentFiles = data.previewGatewayLua ? { ...data.configFiles, gateway: data.previewGatewayLua } : data.configFiles;
+    const configRoots = preserving ? await this.checkStackConfigs({ ...data, configFiles: currentFiles }) : await this.writeStackConfigs(data.configFiles, data.project, data.stack);
     const staticBinding = preserving ? await this.checkStackStatics(data) : undefined;
     const staticRoots = staticBinding?.roots ?? await this.acceptStaticRoots(data.staticRoots);
     const staticLinkRoots = preserving ? new Map([...staticRoots].map(([name]) => [name, `/opt/omnitron/stack-static/${name}`])) : await this.acceptStaticRoots(data.staticLinkRoots);
@@ -357,17 +392,27 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
         route, tree, retained: stackDefinitionFingerprint(['omnitron/retained-gateway/v1',
           scope, native.digest, data.configFiles ?? {}, hostServices]),
       } : undefined;
-      const fingerprint = (statics: Record<string, string>) => stackDefinitionFingerprint([native.digest, data.configFiles ?? {},
+      const fingerprint = (statics: Record<string, string>, files = currentFiles, receipt = native.digest) => stackDefinitionFingerprint([receipt, files ?? {},
         statics, ...(route ? [route] : []), ...(hostServices.length ? [hostServices] : [])]);
       const digest = native.digest && fingerprint(data.staticDigests ?? {});
       const targetTree = data.previewGatewayTree;
-      // Only the static bytes may differ. The normal review and provision
-      // digest still describes the actual selection at the time of inspection.
+      let gatewayLua: ExistingInfrastructureReview['gatewayLua'];
+      if (data.previewGatewayLua) {
+        const desired = definition.containers.find(item => item.labels['omnitron.service'] === 'gateway');
+        const member = native.containers.find(item => item.name === desired?.name);
+        if (!desired || !member || !digest || route || !tree || !data.configFiles?.['gateway'])
+          throw Error('An active direct gateway is required for a Lua projection');
+        const { previewGatewayModule } = await import('../infrastructure/gateway-lua-selection.js');
+        const { projected, ...pair } = await previewGatewayModule(scope, desired, member, data.previewGatewayLua, data.configFiles['gateway']);
+        const receipt = preservationDigest(definition.containers.map(item => item === desired ? projected : item), native);
+        gatewayLua = { ...pair, previousInfrastructure: digest,
+          infrastructure: fingerprint({ ...data.staticDigests, gateway: targetTree ?? tree }, data.configFiles, receipt) };
+      }
       const gatewayPreview = reviewOnly && digest && tree && !route && targetTree && targetTree !== tree ? {
         sourceTree: tree, targetTree, previousInfrastructure: digest,
-        infrastructure: fingerprint({ ...data.staticDigests, gateway: targetTree }),
+        infrastructure: gatewayLua?.infrastructure ?? fingerprint({ ...data.staticDigests, gateway: targetTree }),
       } : undefined;
-      const preservation = { ...native, ...(hostServices.length && { hostServices }),
+      const preservation = { ...native, ...(hostServices.length && { hostServices }), ...(gatewayLua && { gatewayLua }),
         ...(gateway && { gateway }), ...(gatewayPreview && { gatewayPreview }), digest };
       if (!reviewOnly) {
         if (!preservation.digest || preservation.digest !== data.review) throw Error('Native infrastructure changed since review');

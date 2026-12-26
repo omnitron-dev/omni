@@ -299,6 +299,8 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .addOption(transitionOption().conflicts('until'))
     .addOption(program.createOption('--stage-direct-gateway', 'Stage the direct gateway for a later preserve activation with --until prepare')
       .conflicts(['transition', 'dryRun', 'retryCapacity', 'retryPreflight', 'reviewInstallation', 'retryInstallation']))
+    .addOption(program.createOption('--stage-gateway-lua', 'Stage one gateway Lua module with --stage-direct-gateway --until prepare')
+      .conflicts(['transition', 'dryRun', 'retryCapacity', 'retryPreflight', 'reviewInstallation', 'retryInstallation']))
     .addOption(program.createOption('--retry-capacity <run/step>', 'Queue one new isolated attempt for the preparation watcher after resolving a proven disk shortage')
       .conflicts(['watch', 'transition', 'dryRun']))
     .addOption(program.createOption('--retry-preflight <run/digest>', 'Queue one isolated attempt after a journal disconnect during source verification, before publisher dispatch')

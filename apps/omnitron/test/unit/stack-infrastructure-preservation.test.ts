@@ -10,7 +10,7 @@ import { localStackInventory } from '../../src/project/local-stack-inventory.js'
 import { retainedGatewayPair } from '../../src/project/release-handoff.js';
 import { assertRenewalAuthority, assertRenewalReceipt, preservedLaunchMaterial, renewalOwnerInventory, reviewRetainedPreservation, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
 import { provisionedInventory, stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
-import { reviewReleasePreservation } from '../../src/project/remote-placement.js';
+import { reviewReleasePreservation, reviewUnchangedGatewayReturn } from '../../src/project/remote-placement.js';
 import { stackNodeKey } from '../../src/project/stack-placement.js';
 import type { RuntimeRestartStack, RuntimeUpdateStack } from '../../src/shared/dto/runtime-update.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
@@ -490,6 +490,37 @@ describe('stack preservation admission', () => {
       provisionedInventory(containers)!, digest, report({ ...candidate, digest: candidate.gatewayPreview!.infrastructure }, 'two', treeB),
       report(first, 'one', treeA), { ...pair, link });
     expect(review(projected).direct).toEqual({ ...pair, previousInfrastructure: first.digest });
+    const lua = { container: containers[0]!.id, native: containers[0]!.fingerprint, file: 'lua/filter.lua',
+      from: treeA, to: treeB, generation: digest, previousInfrastructure: first.digest!, infrastructure: second.digest! };
+    const moduleReview = (change = lua) => reviewReleasePreservation(scope, selected, digest,
+      provisionedInventory(containers)!, digest, report({ ...second, gatewayLua: change }, 'two', treeB),
+      report(first, 'one', treeA));
+    expect(moduleReview().gatewayLua).toEqual(lua);
+    const rejected = { ...selected, release: 'two', prepared: treeB };
+    const refusal = { phase: 'selected', startRefusal: 'gateway', selectionDigest: treeB, review: {
+      digest, release: 'two', prepared: treeB, rollback: { release: 'one', prepared: treeA },
+      preservation: moduleReview(),
+    } } as import('../../src/project/remote-release-deployment.js').RemoteDeploymentOperation;
+    const restore = (op = refusal, active = first) => reviewUnchangedGatewayReturn(scope, rejected, treeB,
+      provisionedInventory(containers)!, digest, report(active, 'one', treeA), op);
+    expect(restore()).toEqual({ mode: 'applications-only', continuity: 'interrupted', owner: digest, sourcePlacement: treeB,
+      inventory: provisionedInventory(containers), infrastructure: first.digest, forward: treeA, rollback: treeB,
+      unchangedGateway: digest });
+    const unknown = { ...refusal };
+    delete unknown.startRefusal;
+    expect(() => restore(unknown)).toThrow();
+    expect(() => restore({ ...refusal, startRefusal: 'installation' })).toThrow();
+    expect(() => restore({ ...refusal, phase: 'starting' })).toThrow();
+    expect(() => restore({ ...refusal, selectionDigest: treeA })).toThrow();
+    expect(() => restore(refusal, second)).toThrow();
+    expect(() => restore(refusal, projected)).toThrow();
+    expect(() => restore(refusal, { ...first, containers: [{ ...containers[0]!, fingerprint: treeB }] })).toThrow();
+    expect(review({ ...projected, gatewayLua: lua }).gatewayLua).toEqual(lua);
+    for (const change of [{ container: treeA }, { native: treeB }, { previousInfrastructure: treeA },
+      { infrastructure: treeB }, { from: treeB }, { file: 'nginx.conf' }]) {
+      expect(() => moduleReview({ ...lua, ...change })).toThrow();
+      expect(() => review({ ...projected, gatewayLua: { ...lua, ...change } })).toThrow();
+    }
     expect(() => review(projected, 'current-other-prod')).toThrow();
     const changed = await rpc.reviewStack({ ...input(treeA, 'changed'), previewGatewayTree: treeB });
     expect(() => review(changed)).toThrow();

@@ -4,6 +4,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { getExecutionSignal } from '@xec-sh/core';
 import { saveEvidence } from '../evidence.js';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { validLuaPair } from '../../apps/omnitron/src/infrastructure/gateway-lua-pair.ts';
 
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -90,7 +91,7 @@ export async function publishTag(profile, receipt, operation, run = releaseComma
   return { ...record, tag, object, published: Boolean(object) };
 }
 
-export async function verifiedPreparation(service, profile, release) {
+export async function verifiedPreparation(service, profile, release, luaPreparation) {
   const { project, stack, nodeId } = profile;
   const scope = { project, stack };
   if (!name(release)) throw Error('Supply an exact application release ID');
@@ -102,7 +103,9 @@ export async function verifiedPreparation(service, profile, release) {
     a.release === release && a.state === 'prepared' && digest(a.preparedDigest));
   const distinct = new Set(matching.map(a => a.preparedDigest));
   if (distinct.size !== 1) throw Error('Expected one verified source for this release and recipient');
-  const attempt = matching.find(a => a.fileTransferId && a.producer?.gates?.length &&
+  const attempt = matching.find(a => a.fileTransferId && (luaPreparation === undefined ||
+    (a.stageGatewayLua === true && a.attemptId && a.attemptId === luaPreparation?.attemptId &&
+      a.fileTransferId === luaPreparation.fileTransferId)) && a.producer?.gates?.length &&
     a.producer.gates.every(gate => gate.status === 'passed'));
   if (!attempt) throw Error('Release requires a confirmed Files transfer and all producer checks');
   const receipt = await service.checkRemoteReleaseSource({ ...scope, release, digest: attempt.preparedDigest });
@@ -197,7 +200,7 @@ export function stackTransition(mode = 'preserve') {
 const names = list => Array.isArray(list) && list.length > 0 && list.every(name => typeof name === 'string' && name.trim()) &&
   new Set(list).size === list.length;
 
-export function preservationFor(plan, transition) {
+export function preservationFor(plan, transition, cause) {
   const p = plan.preservation;
   if (!transition && !p) return {};
   if (!transition || !p || plan.postWriteRecovery || p.forward === p.rollback ||
@@ -206,7 +209,7 @@ export function preservationFor(plan, transition) {
   // A keep-containers review still stops applications. Never reinterpret
   // its receipt as permission for a traffic switch.
   if (transition === 'seamless') {
-    if (p.mode !== 'overlap' || p.direct !== undefined || p.continuity !== 'uninterrupted' || !digest(p.previousRoute) ||
+    if (p.mode !== 'overlap' || p.direct !== undefined || p.gatewayLua !== undefined || p.continuity !== 'uninterrupted' || !digest(p.previousRoute) ||
         !digest(p.nextRoute) || p.previousRoute === p.nextRoute || !digest(p.workerFence) ||
         !Array.isArray(plan.stop.applications) || plan.stop.applications.length !== 0 ||
         !Array.isArray(plan.stop.containers) || plan.stop.containers.length !== 0)
@@ -217,11 +220,30 @@ export function preservationFor(plan, transition) {
     throw Error('Unexpected preservation mode');
   }
   const d = p.direct;
+  const unchanged = cause?.refusal?.reason === 'gateway';
+  // A negative configuration test can leave the original gateway serving.
+  // This is only a return on the original stopped allocation, never a new deployment.
+  if (unchanged || p.unchangedGateway !== undefined) {
+    const original = cause?.plan;
+    if (!unchanged || transition !== 'preserve' || cause.partial || cause.failure || !digest(original?.digest) ||
+        p.unchangedGateway !== original.digest || plan.recoveryOf !== original.digest ||
+        !cause.refusal.stopId || plan.reuseStopId !== cause.refusal.stopId ||
+        d !== undefined || p.gatewayLua !== undefined || original.recoveryOf !== undefined || original.reuseStopId !== undefined)
+      throw Error('Unexpected unchanged gateway return');
+    const prior = preservationFor(original, transition).preservation;
+    if (!prior.gatewayLua || prior.gatewayLua.previousInfrastructure !== p.infrastructure ||
+        prior.owner !== p.owner || prior.inventory !== p.inventory || prior.forward !== p.rollback || prior.rollback !== p.forward)
+      throw Error('The unchanged gateway differs from the reviewed owner, infrastructure or release pair');
+  }
   if (d !== undefined && (!d || d.mode !== 'direct' || d.link !== 'current-' + plan.project + '-' + plan.stack ||
       ![d.previous, d.digest].every(id => typeof id === 'string' && /^[0-9a-f]{16}$/.test(id)) || d.previous === d.digest ||
       ![d.sourceGeneration, d.sourceTree, d.targetTree, d.previousInfrastructure].every(digest) ||
       d.sourceTree === d.targetTree || d.previousInfrastructure === p.infrastructure))
     throw Error('Missing or incompatible direct gateway pair');
+  const lua = p.gatewayLua;
+  if (lua !== undefined && (!validLuaPair(lua) || lua.infrastructure !== p.infrastructure ||
+      (d !== undefined && d.previousInfrastructure !== lua.previousInfrastructure)))
+    throw Error('Missing or incompatible gateway Lua pair');
   return { transition, preservation: p };
 }
 

@@ -151,7 +151,8 @@ export async function installationEvidence({ profile, builder, destination }, se
   const apps = running.apps.map(({ name, generation, pid }) => ({ name, generation, pid }))
     .sort((a, b) => a.name.localeCompare(b.name));
   return { protocol: 1, project, stack, nodeId, pin, commit, release, manifestSha256, runId, pipelineId, revision,
-    checkpoint: hash(state), serving: incumbent.digest, apps, attemptId, fileTransferId, startedAt, finishedAt, refusal };
+    checkpoint: hash(state), serving: incumbent.digest, apps, attemptId, fileTransferId, startedAt, finishedAt, refusal,
+    ...(failed.stageGatewayLua && { stageGatewayLua: true }) };
 }
 
 export function placementFile({ directory, profile: { project, stack, nodeId } }) {
@@ -162,6 +163,12 @@ export function issuerFile(policy, commit) {
   return join(policy.directory, hash([hash(policy), commit]) + '.issuer.json');
 }
 
+function checkGatewayStaging(options) {
+  if (options.stageGatewayLua !== undefined && (options.stageGatewayLua !== true || options.stageDirectGateway !== true ||
+      options.until !== 'prepare'))
+    throw Error('Lua staging requires --stage-direct-gateway --until prepare');
+}
+
 // Keep build evidence per source pin. Only one handoff can own a placement,
 // even if the local branch advances while the controller is restarting.
 export async function updateBranch(policy, services, options = {}) {
@@ -169,6 +176,7 @@ export async function updateBranch(policy, services, options = {}) {
   const { project, stack, nodeId } = profile;
   const { projects, pipelines, files } = services;
   const { dryRun, until, transition: requested, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
+  checkGatewayStaging(options);
   if (until !== undefined && !['build', 'prepare'].includes(until)) throw Error('Expected build or prepare');
   const recovering = options.retryCapacity !== undefined || options.retryPreflight !== undefined;
   const reviewing = options.reviewInstallation !== undefined;
@@ -325,11 +333,19 @@ export async function updateBranch(policy, services, options = {}) {
           if (await stale()) return;
           if (!state.target) {
             const publication = await stage(profile, state.issued, destination, {
-              projects, files, resume: true, ...(stageDirectGateway && { stageDirectGateway }), ...retry,
+              projects, files, resume: true, ...(stageDirectGateway && { stageDirectGateway }),
+              ...(options.stageGatewayLua && { stageGatewayLua: true }), ...retry,
               onVerified: receipt => { next = receipt; },
             }, progress);
-            await save({ target: { release: state.issued.release, prepared: publication.digest } });
+            const { attemptId, fileTransferId, stageGatewayLua } = publication;
+            if ((options.stageGatewayLua && stageGatewayLua !== true) ||
+                (stageGatewayLua !== undefined && (stageGatewayLua !== true || !uuid(attemptId) || !uuid(fileTransferId))))
+              throw Error('Missing gateway Lua preparation proof');
+            await save({ target: { release: state.issued.release, prepared: publication.digest,
+              ...(stageGatewayLua && { luaPreparation: { attemptId, fileTransferId } }) } });
           }
+          if (options.stageGatewayLua && !state.target.luaPreparation)
+            throw Error('This publication was already prepared without gateway Lua staging');
           next = await verifyCandidate(next);
         } });
       }
@@ -374,6 +390,7 @@ export async function updateBranch(policy, services, options = {}) {
 }
 
 export async function stackAuto(file, values) {
+  checkGatewayStaging(values);
   if (values.watch && values.dryRun) throw Error('Choose either observation or automatic updates');
   if (values.watch && (values.retryPreflight !== undefined || values.retryCapacity !== undefined))
     throw Error('Issuer recovery is a one-shot request');
@@ -394,7 +411,7 @@ export async function stackAuto(file, values) {
         const files = values.until === 'build' || values.dryRun ? undefined : await client.service('OmnitronFiles');
         const response = await updateBranch(policy, { projects, pipelines, files }, {
           watch: values.watch, dryRun: values.dryRun, until: values.until, transition: values.transition,
-          stageDirectGateway: values.stageDirectGateway,
+          stageDirectGateway: values.stageDirectGateway, stageGatewayLua: values.stageGatewayLua,
           retryCapacity: values.retryCapacity, retryPreflight: values.retryPreflight, progress,
           reviewInstallation: values.reviewInstallation, retryInstallation: values.retryInstallation,
         });

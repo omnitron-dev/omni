@@ -11,7 +11,7 @@ import type { RemoteReleasePreparationAttempt, RuntimeStackScope } from '../shar
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvUpdateSync' | 'kvKeys' | 'initSync'>;
-type Identity = Pick<RemoteReleasePreparationAttempt, 'project' | 'stack' | 'release' | 'nodeId' | 'manifestSha256'>;
+type Identity = Pick<RemoteReleasePreparationAttempt, 'project' | 'stack' | 'release' | 'nodeId' | 'manifestSha256' | 'stageGatewayLua'>;
 export interface InstallationRetry {
   predecessorAttemptId: string;
   fileTransferId: string;
@@ -110,6 +110,7 @@ export function beginPreparation(store: Store, identity: Identity, registration:
       const prior = readAttempt(store, identity, prefix(identity) + predecessorAttemptId,
         (reg, node, pin) => reg === registration && node === identity.nodeId && pin === recipient);
       if (!prior || prior.view.release !== identity.release || prior.view.manifestSha256 !== identity.manifestSha256 ||
+          prior.view.stageGatewayLua !== identity.stageGatewayLua ||
           !retryable(store, prior, retry)) throw Error('No matching legacy installation refusal for this publication');
       store.kvSetSync<AttemptRecord>(key, { ...attempt, files: prior.files, source: prior.source,
         view: { ...attempt.view, fileTransferId: transfer, predecessorAttemptId, installationReview } });

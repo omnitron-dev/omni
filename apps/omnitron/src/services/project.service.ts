@@ -56,7 +56,8 @@ import { currentActor, describeFailure } from './audit.service.js';
 import { publicLaunchFailure } from '../project/launch-failure.js';
 import { nodeApplicationNames, resolveNodePlacements, stackNodeKey } from '../project/stack-placement.js';
 import { StackTargets, type StackTarget } from '../project/stack-targets.js';
-import { confirmStoppedPlacement, placementProvisionIntent, remotePlacementReview, reviewReleasePreservation, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
+import { confirmStoppedPlacement, placementProvisionIntent, remotePlacementReview, reviewReleasePreservation, reviewUnchangedGatewayReturn, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
+import { reverseLuaPair } from '../infrastructure/gateway-lua-pair.js';
 import { cleanRegisteredCommit, committedStackDeclaration, confirmRegisteredReleaseNode, confirmReleaseRecipient, previousStackDeclaration, registeredStackAtCommit, remoteReleaseSourceKey, remoteReleaseSourcePrefix, type ReleaseRecipient } from '../release/remote-source.js';
 import { accountsForPartialStart, confirmsRelease, launchConfirmation, DeploymentMigrationRefusal, InstallationIncomplete, verifyDeploymentMigrations, verifyRegisteredDeploymentMigrations, type RemoteDeploymentOperation } from '../project/remote-release-deployment.js';
 import { checkRehearsalCopy, confirmFirstWriteCopy, inspectFirstWriteOwner, missingFirstWriteAuthorities, rehearsalCopyPlan } from '../project/first-write-inspection.js';
@@ -203,6 +204,7 @@ interface PreparedRemoteSourceRecord {
 type RecordedStackRelease = { id: string; manifestSha256?: string };
 const preparedApplicationsKey = (digest: string) => 'release:prepared-applications:' + digest;
 const preparedGatewayKey = (digest: string) => 'release:prepared-gateway:' + digest;
+const preparedModuleKey = (digest: string) => 'release:prepared-gateway-module:' + digest;
 type AdmittedRelease = LoadedRelease & {
   readonly ownerFingerprint?: string;
   readonly remoteDefinitions?: Map<string, IAppDefinition>;
@@ -626,6 +628,13 @@ export class ProjectService extends EventEmitter {
     this.migrations.assertIdle(scope);
     if (this.clusterStop) throw new Error('Direct cluster lifecycle changes require recipient-fenced authority. Use a reviewed stack stop or resume the installed applications.');
     this.nodeStackStop.assertMutable(scope);
+  }
+
+  withStoppedGateway<T>(scope: StackExecutionScope, stop: string, id: string, inventory: string, work: () => Promise<T>) {
+    if (this.ownershipFrozen || this.reconcilingStacks || this.startsInFlight.size || this.stopsInFlight.size)
+      throw Error('The gateway cannot change during a lifecycle operation');
+    this.assertInfrastructureMutable(scope);
+    return this.nodeStackStop.withStoppedGateway(scope, stop, id, inventory, work);
   }
 
   setClusterStop(recipient: StopRecipient, election?: LeaderElection): void {
@@ -2403,6 +2412,7 @@ export class ProjectService extends EventEmitter {
     remoteSource?: Awaited<ReturnType<ProjectService['preparedRemoteRelease']>>;
     gatewayPair?: GatewayPairReview;
     directPreview?: { serving: string; pair: import('../shared/dto/project.js').DirectGatewayPair };
+    previewGatewayLua?: import('../infrastructure/config-payload.js').ConfigFile[];
     /** Only the caller's current inspection; never cached between preparations or starts. */
     installation?: Awaited<ReturnType<ProjectService['installedRelease']>> | undefined;
   } = {}): Promise<StackStartReview> {
@@ -2486,7 +2496,10 @@ export class ProjectService extends EventEmitter {
           const observation = await this.reviewNodeInfrastructure(node, mergeInfrastructure(config, stack) ?? {}, services,
             { project, stack: stackName, overrides: await this.resolveOverrideSecrets(project, stack.serviceOverrides) }, remote?.opened.sourceRoot ?? this.registry.get(project)!.path,
             gateway?.serving ?? context.directPreview?.serving ?? release?.staticsDir ?? undefined,
-            remote?.target.managementIdentity, context.directPreview?.pair.targetTree);
+            remote?.target.managementIdentity, context.directPreview?.pair.targetTree, context.previewGatewayLua);
+          const lua = observation.gatewayLua;
+          if (!!context.previewGatewayLua !== !!lua || (lua && (gateway || lua.previousInfrastructure !== observation.digest)))
+            throw Error('The recipient did not verify both gateway configurations');
           const preview = observation.gatewayPreview;
           if (context.directPreview && (!preview || preview.previousInfrastructure !== observation.digest ||
               preview.sourceTree !== context.directPreview.pair.sourceTree || preview.targetTree !== context.directPreview.pair.targetTree ||
@@ -2496,7 +2509,8 @@ export class ProjectService extends EventEmitter {
           // still requires its original route-specific digest for provisionStack.
           const infrastructure = gateway ? { ...observation,
             digest: retainedGatewayPair(observation, gateway.route, gateway.statics) }
-            : context.directPreview && preview ? { ...observation, digest: preview.infrastructure } : observation;
+            : lua ? { ...observation, digest: lua.infrastructure }
+              : context.directPreview && preview ? { ...observation, digest: preview.infrastructure } : observation;
           const proofs = infrastructure.hostServices ?? [];
           if (!isDeepStrictEqual(profiles, proofs.map(proof => proof.name)) ||
               proofs.some(proof => typeof proof.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(proof.fingerprint)))
@@ -3497,7 +3511,7 @@ export class ProjectService extends EventEmitter {
     const uuid = (value: string) => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
     if (!uuid(fileTransferId) || !uuid(predecessorAttemptId) || typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) ||
         typeof review !== 'string' || !/^[a-f0-9]{64}$/.test(review) || !input ||
-        Object.keys(input).some(key => !['storeRoot', 'sourceRoot', 'nodeId', 'manifestSha256', 'declarationsSha256', 'stageDirectGateway'].includes(key)))
+        Object.keys(input).some(key => !['storeRoot', 'sourceRoot', 'nodeId', 'manifestSha256', 'declarationsSha256', 'stageDirectGateway', 'stageGatewayLua'].includes(key)))
       throw Error('Expected an exact reviewed installation refusal');
     if (this.activeReleasePreparationCount) throw Error('Release preparation is in progress');
     this.retryingInstallation = true;
@@ -3542,7 +3556,9 @@ export class ProjectService extends EventEmitter {
   ): Promise<import('../shared/dto/project.js').RemoteReleasePreparationResult> {
     // Reject malformed scope before looking up a filesystem input.
     remoteReleaseSourceKey(project, stack, input?.manifestSha256);
-    const { stageDirectGateway, ...sourceInput } = input;
+    const { stageDirectGateway, stageGatewayLua, ...sourceInput } = input;
+    if (stageGatewayLua !== undefined && (stageGatewayLua !== true || !stageDirectGateway || !fileTransferId))
+      throw Error('Gateway Lua requires an explicit direct gateway publication');
     if (stageDirectGateway !== undefined && (stageDirectGateway !== true || !fileTransferId))
       throw Error('Gateway staging requires an explicit Files publication');
     const { assertReleaseId } = await import('../release/load.js');
@@ -3551,7 +3567,8 @@ export class ProjectService extends EventEmitter {
     const registration = this.registeredRemoteScope(project, stack).fingerprint, target = this.releaseRecipient?.(input.nodeId);
     if (!target) throw Error('Registered recipient proof unavailable');
     const { verifiedReleasePublication } = await import('../files/files.rpc-service.js');
-    const scope = { project, stack }, identity = { ...scope, release, nodeId: input.nodeId, manifestSha256: input.manifestSha256 };
+    const scope = { project, stack }, identity = { ...scope, release, nodeId: input.nodeId, manifestSha256: input.manifestSha256,
+      ...(stageGatewayLua && { stageGatewayLua: true as const }) };
     retry?.check();
     const claim = retry && { predecessorAttemptId: retry.predecessorAttemptId, commit: retry.commit, review: retry.review,
       fileTransferId: retry.fileTransferId, storeRoot: input.storeRoot,
@@ -3590,6 +3607,10 @@ export class ProjectService extends EventEmitter {
           }
           this.daemonStateStore.kvSetSync(preparedApplicationsKey(digest), installation.prepared);
           if (installation.gateway) this.daemonStateStore.kvSetSync(preparedGatewayKey(digest), installation.gateway);
+          if (stageGatewayLua) {
+            if (!installation.gateway) throw Error('No immutable direct gateway publication');
+            this.daemonStateStore.kvSetSync(preparedModuleKey(digest), inspected.receipt.manifestSha256);
+          }
         }
         attempt.preparedInTransaction(digest);
       });
@@ -4119,6 +4140,7 @@ export class ProjectService extends EventEmitter {
     const acknowledgement = stop.nodes[0]!;
     const sourceStop: StackStopProgress = { id: stop.id, phase: 'stopped', startedAt: stop.startedAt, completedAt: stop.completedAt!,
       ...(preservation && { keepInfrastructure: true, deploymentReview: deployment! }),
+      ...(preservation && stop.returnedFrom && { returnedFrom: stop.returnedFrom }),
       intentCommitted: true, nodes: [{ node: acknowledgement.node, outcome: 'stopped', operationId: acknowledgement.operationId!,
         ...(preservation && { nodeId: fromNodeId, retainedInventory: preservation.inventory }),
         observedAt: acknowledgement.observedAt!, definition: acknowledgement.definition!, execution: acknowledgement.execution! }] };
@@ -4342,40 +4364,71 @@ export class ProjectService extends EventEmitter {
           !stop.keepInfrastructure || before.nodes.length !== 1 || !node?.applications || node.host !== selected.host ||
           node.nodeId !== selected.nodeId || node.port !== selected.port)
         throw Error('Preservation requires the same running allocation, execution owner and unchanged registration');
-      const serves = (source: typeof next) => this.staticDirOf(mergeInfrastructure(source.opened.config, source.opened.stackConfig), source.opened.sourceRoot);
-      const oldPortal = serves(previous), newPortal = serves(next);
-      if (oldPortal || newPortal) {
-        const serving = previous.admitted.staticsDir, incoming = next.admitted.staticsDir;
-        if (!oldPortal || !newPortal || !serving || !incoming) throw Error('A gateway handoff requires both immutable static builds');
-        const { releaseTreeDigest } = await import('../release/runtime-provenance.js');
-        const [sourceTree, targetTree] = await Promise.all([releaseTreeDigest(serving, true), releaseTreeDigest(incoming, true)]);
-        if (live) gatewayPair = { route: live.route, serving, statics: { source: sourceTree, target: targetTree } };
-        else if (sourceTree !== targetTree) {
-          // A retained release selected by an earlier full reconciliation
-          // need not have a staging receipt. Its backlink is in this exact
-          // placement, independently rechecked against both release trees.
-          const prior = placement.receipt.preservation?.direct;
-          const origin = placement.receipt.migrationBaseline;
-          const returning = prior && prior.targetTree === sourceTree && prior.sourceTree === targetTree &&
-            origin && 'release' in origin && origin.release === next.receipt.release && origin.manifestSha256 === next.receipt.manifestSha256;
-          const digest = returning ? prior.previous :
-            this.daemonStateStore.kvGetSync<string>(preparedGatewayKey(next.receipt.digest), { strict: true });
-          if (!digest) throw Error('Stage the changed gateway build with the Files publication before preserving infrastructure');
-          const recipient = confirmReleaseRecipient(next.opened.stackConfig, selected.nodeId, next.target);
-          const admin = await this.enrolledPublisher(selected.nodeId, next.target,
-            await this.publicationTarget(recipient, selected.nodeId, next.target));
-          const pair = await this.deployer.directGatewayPair(admin, gatewayStaticLinkName(project, stack),
-            { digest, sourceTree, targetTree });
-          if (returning && pair.previous !== prior.digest) throw Error('Gateway selection changed before return');
-          directPreview = { serving, pair };
+      const failedReview = returningStopped && placement.sourceStop.deploymentReview;
+      const failed = failedReview && this.recordedDeployment(project, stack, failedReview);
+      if (failed && failed.startRefusal === 'gateway') {
+        const candidate = await this.reviewStackStartIntent(project, stack,
+          { release: next.receipt.release, infrastructure: 'preserve' }, { remoteSource: next });
+        preservation = reviewUnchangedGatewayReturn(scope, selected, placement.receipt.digest, target.inventorySha256,
+          next.admitted.ownerFingerprint, candidate, failed);
+      } else {
+        const serves = (source: typeof next) => this.staticDirOf(mergeInfrastructure(source.opened.config, source.opened.stackConfig), source.opened.sourceRoot);
+        const oldPortal = serves(previous), newPortal = serves(next);
+        if (oldPortal || newPortal) {
+          const serving = previous.admitted.staticsDir, incoming = next.admitted.staticsDir;
+          if (!oldPortal || !newPortal || !serving || !incoming) throw Error('A gateway handoff requires both immutable static builds');
+          const { releaseTreeDigest } = await import('../release/runtime-provenance.js');
+          const [sourceTree, targetTree] = await Promise.all([releaseTreeDigest(serving, true), releaseTreeDigest(incoming, true)]);
+          if (live) gatewayPair = { route: live.route, serving, statics: { source: sourceTree, target: targetTree } };
+          else if (sourceTree !== targetTree) {
+            // A retained release selected by an earlier full reconciliation
+            // need not have a staging receipt. Its backlink is in this exact
+            // placement, independently rechecked against both release trees.
+            const prior = placement.receipt.preservation?.direct;
+            const origin = placement.receipt.migrationBaseline;
+            const returning = prior && prior.targetTree === sourceTree && prior.sourceTree === targetTree &&
+              origin && 'release' in origin && origin.release === next.receipt.release && origin.manifestSha256 === next.receipt.manifestSha256;
+            const digest = returning ? prior.previous :
+              this.daemonStateStore.kvGetSync<string>(preparedGatewayKey(next.receipt.digest), { strict: true });
+            if (!digest) throw Error('Stage the changed gateway build with the Files publication before preserving infrastructure');
+            const recipient = confirmReleaseRecipient(next.opened.stackConfig, selected.nodeId, next.target);
+            const admin = await this.enrolledPublisher(selected.nodeId, next.target,
+              await this.publicationTarget(recipient, selected.nodeId, next.target));
+            const pair = await this.deployer.directGatewayPair(admin, gatewayStaticLinkName(project, stack),
+              { digest, sourceTree, targetTree });
+            if (returning && pair.previous !== prior.digest) throw Error('Gateway selection changed before return');
+            directPreview = { serving, pair };
+          }
         }
+        let previewGatewayLua: import('../infrastructure/config-payload.js').ConfigFile[] | undefined;
+        let expectedModule: { file: string; from: string; to: string } | undefined;
+        const priorModule = placement.receipt.preservation?.gatewayLua;
+        const origin = placement.receipt.migrationBaseline;
+        const returningModule = priorModule && origin && 'release' in origin &&
+          origin.release === next.receipt.release && origin.manifestSha256 === next.receipt.manifestSha256;
+        const stagedModule = !live && oldPortal && newPortal &&
+          this.daemonStateStore.kvGetSync<string>(preparedModuleKey(next.receipt.digest), { strict: true }) === next.receipt.manifestSha256;
+        if (returningModule || stagedModule) {
+          if (live || !oldPortal || !newPortal) throw Error('Gateway Lua cannot change during a listener handoff');
+          const [priorFiles, after] = await Promise.all([this.gatewayFilesFor(previous), this.gatewayFilesFor(next)]);
+          const { gatewayDelta } = await import('../infrastructure/gateway-lua.js');
+          const delta = gatewayDelta(priorFiles, after);
+          expectedModule = delta;
+          if (returningModule && (priorModule.to !== delta.from || priorModule.from !== delta.to))
+            throw Error('Gateway return no longer inverts the approved module');
+          previewGatewayLua = priorFiles;
+        }
+        const inspect = (remoteSource: typeof next) => this.reviewStackStartIntent(project, stack,
+          { release: remoteSource.receipt.release, infrastructure: 'preserve' }, { remoteSource, ...(gatewayPair && { gatewayPair }),
+            ...(remoteSource === next && previewGatewayLua && { previewGatewayLua }),
+            ...(remoteSource === next && directPreview && { directPreview }) });
+        const [candidate, incumbent] = await Promise.all([inspect(next), inspect(previous)]);
+        preservation = reviewReleasePreservation(scope, selected, placement.receipt.digest,
+          target.inventorySha256, next.admitted.ownerFingerprint, candidate, incumbent, directPreview?.pair);
+        const projected = preservation.gatewayLua;
+        if (projected?.file !== expectedModule?.file || projected?.from !== expectedModule?.from || projected?.to !== expectedModule?.to)
+          throw Error('The recipient projected a different gateway module');
       }
-      const inspect = (remoteSource: typeof next) => this.reviewStackStartIntent(project, stack,
-        { release: remoteSource.receipt.release, infrastructure: 'preserve' }, { remoteSource, ...(gatewayPair && { gatewayPair }),
-          ...(remoteSource === next && directPreview && { directPreview }) });
-      const [candidate, incumbent] = await Promise.all([inspect(next), inspect(previous)]);
-      preservation = reviewReleasePreservation(scope, selected, placement.receipt.digest,
-        target.inventorySha256, next.admitted.ownerFingerprint, candidate, incumbent, directPreview?.pair);
     }
     let recoveryOf: string | undefined;
     let reuseStopId: string | undefined;
@@ -4389,7 +4442,7 @@ export class ProjectService extends EventEmitter {
       if (parent && parent.startRefusal) {
         const prior = parent.review, original = placement.sourceStop;
         const refusal = (parent.phase === 'starting' && parent.startRefusal === 'frontend') ||
-          (parent.phase === 'selected' && parent.startRefusal === 'installation');
+          (parent.phase === 'selected' && (parent.startRefusal === 'installation' || (returningStopped && parent.startRefusal === 'gateway')));
         if (!refusal || !!prior.preservation !== returningStopped || prior.recoveryOf || !last || last.phase !== 'stopped' ||
             !last.intentCommitted || last.supersededAt || last.returnedFrom || !!last.keepInfrastructure !== returningStopped || !last.completedAt ||
             last.id !== original.id || last.id !== parent.stopId || last.completedAt !== original.completedAt ||
@@ -4406,15 +4459,24 @@ export class ProjectService extends EventEmitter {
           throw Error('The stopped deployment does not match its reviewed return');
         if (returningStopped) {
           const out = prior.preservation, back = preservation;
-          if (parent.startRefusal !== 'installation' || out?.mode !== 'applications-only' || !back ||
+          if (out?.mode !== 'applications-only' || !back ||
               !isDeepStrictEqual(out, placement.receipt.preservation) || prior.postWriteRecovery ||
               out.forward !== back.rollback || out.rollback !== back.forward || out.owner !== back.owner ||
-              out.inventory !== back.inventory || out.inventory !== last.nodes[0].retainedInventory ||
+              out.inventory !== back.inventory || out.inventory !== last.nodes[0].retainedInventory)
+            throw Error('Preserved installation refusal does not authorize this return');
+          if (parent.startRefusal === 'gateway') {
+            if (back.unchangedGateway !== prior.digest || !out.gatewayLua || back.gatewayLua || back.direct ||
+                back.infrastructure !== out.gatewayLua.previousInfrastructure)
+              throw Error('The gateway refusal did not retain the approved release');
+          } else if (parent.startRefusal !== 'installation' || back.unchangedGateway ||
+              !reverseLuaPair(out.gatewayLua, back.gatewayLua) ||
+              (out.gatewayLua && (out.gatewayLua.previousInfrastructure !== back.infrastructure ||
+                back.gatewayLua?.previousInfrastructure !== out.infrastructure)) ||
               (out.direct ? !back.direct || back.direct.sourceGeneration === out.direct.sourceGeneration ||
                 out.direct.link !== back.direct.link || out.direct.previous !== back.direct.digest || out.direct.digest !== back.direct.previous ||
                 out.direct.sourceTree !== back.direct.targetTree || out.direct.targetTree !== back.direct.sourceTree ||
                 out.direct.previousInfrastructure !== back.infrastructure || back.direct.previousInfrastructure !== out.infrastructure
-                : back.direct || out.infrastructure !== back.infrastructure))
+                : back.direct || (!out.gatewayLua && out.infrastructure !== back.infrastructure)))
             throw Error('Preserved installation refusal does not authorize this return');
           reuseStopId = last.id;
         }
@@ -4990,7 +5052,9 @@ export class ProjectService extends EventEmitter {
             if (!plan.preservation || !current || !isDeepStrictEqual(current, original) || current.id !== plan.reuseStopId ||
                 !current.keepInfrastructure || current.returnedFrom || current.supersededAt || !current.completedAt ||
                 current.phase !== 'stopped' || !current.intentCommitted || !parent || parent.phase !== 'selected' ||
-                parent.startRefusal !== 'installation' || parent.selectionDigest !== op!.priorSelection ||
+                (plan.preservation.unchangedGateway !== undefined
+                  ? parent.startRefusal !== 'gateway' || plan.preservation.unchangedGateway !== parent.review.digest
+                  : parent.startRefusal !== 'installation') || parent.selectionDigest !== op!.priorSelection ||
                 parent.stopId !== current.id || current.deploymentReview !== parent.review.digest ||
                 parent.review.rollback.prepared !== plan.prepared || parent.review.prepared !== plan.rollback.prepared ||
                 current.nodes[0]?.retainedInventory !== plan.preservation.inventory || route()?.receipt.digest !== op!.priorSelection)
@@ -5041,6 +5105,38 @@ export class ProjectService extends EventEmitter {
     };
     const { selected } = currentDeployment(op.phase);
     if (op.phase === 'selected') {
+      const modulePair = plan.preservation?.gatewayLua;
+      if (modulePair && plan.preservation) {
+        const source = await this.preparedRemoteRelease(project, stack, release, selected.prepared);
+        const target = await this.gatewayFilesFor(source);
+        const placement = currentDeployment('selected').live;
+        await this.checkReceiverStart(scope, placement, undefined, true);
+        await this.verifyPlacementDonor(scope, placement);
+        const authority = () => {
+          const { live } = currentDeployment('selected');
+          const stop = currentStop(), node = stop?.nodes[0];
+          if (stop?.supersededAt || !stop?.completedAt || !stop.keepInfrastructure || live.activated || live.confirmation ||
+              stop.nodes.length !== 1 || node?.outcome !== 'stopped' || !node.operationId ||
+              node.operationId !== live.sourceStop.nodes[0]?.operationId || node.nodeId !== selected.nodeId ||
+              source.admitted.ownerFingerprint !== plan.preservation?.owner || source.target.pin !== selected.pin ||
+              !this.preparationCurrent(scope)(source.record.registration, selected.nodeId, selected.pin))
+            throw Error('Gateway module selection no longer owns this preserved stop');
+          return node.operationId;
+        };
+        // The receiver persists the outcome before replying. Reconciliation after
+        // a lost reply must use exactly this operation and never redispatch HUP.
+        const change: import('../infrastructure/gateway-lua-selection.js').GatewayModuleRequest = {
+          ...scope, operation: digest, pair: modulePair, target, inventory: plan.preservation.inventory, stop: authority(),
+        };
+        const result = await this.callStackTarget(scope, selected, 'OmnitronInfra', 'selectGatewayModule', change);
+        authority();
+        if (isDeepStrictEqual(result, { operation: digest, phase: 'refused' })) {
+          advance({ phase: 'selected', startRefusal: 'gateway' });
+          throw Error('Gateway rejected the staged module and verified restoration before reload');
+        }
+        if (!isDeepStrictEqual(result, { operation: digest, phase: 'confirmed' }))
+          throw Error('The selected gateway module has not been confirmed');
+      }
       const direct = plan.preservation?.direct;
       if (direct) {
         // A lost reply leaves the operation in selected. Only the exact
@@ -7944,13 +8040,16 @@ export class ProjectService extends EventEmitter {
       : `${projectRoot.replace(/\/$/, '')}/${staticDir.replace(/^\.\//, '')}`;
   }
 
-  /**
-   * The config files the stack's services need, read from this master.
-   *
-   * Only services that name a directory to ship (`shippedDirOf`) — the
-   * gateway's nginx tree, Nominatim's import scripts. A stack that names none
-   * sends nothing, so this costs nothing where it is not needed.
-   */
+  private async gatewayFilesFor(source: Awaited<ReturnType<ProjectService['preparedRemoteRelease']>>) {
+    const { opened } = source;
+    const files = await this.readStackConfigFiles(mergeInfrastructure(opened.config, opened.stackConfig) ?? {},
+      opened.sourceRoot, undefined, undefined, true);
+    if (!files['gateway']?.length) throw Error('Expected a shipped gateway directory');
+    await opened.verifyTree();
+    return files['gateway'];
+  }
+
+  /** Read only services with a shipped directory, such as gateway nginx configuration or import scripts. */
   private async readStackConfigFiles(
     infrastructure: import('../infrastructure/types.js').InfrastructureConfig,
     projectRoot: string,
@@ -8010,9 +8109,11 @@ export class ProjectService extends EventEmitter {
     services: Record<string, IServiceRequirement>,
     owner: { project: string; stack: string; overrides?: Record<string, import('../infrastructure/types.js').IServiceOverride> | undefined },
     projectRoot: string, releasedStatics?: string, managementIdentity?: string, previewGatewayTree?: string,
+    previewGatewayLua?: import('../infrastructure/config-payload.js').ConfigFile[],
   ): Promise<import('../shared/dto/project.js').ExistingInfrastructureReview> {
     const result = await this.provisionNodeInfrastructure(this.getSlaveConnector(), node, infrastructure, services, owner, projectRoot, releasedStatics,
-      { mode: 'review', ...(managementIdentity && { managementIdentity }), ...(previewGatewayTree && { previewGatewayTree }) });
+      { mode: 'review', ...(managementIdentity && { managementIdentity }), ...(previewGatewayTree && { previewGatewayTree }),
+        ...(previewGatewayLua && { previewGatewayLua }) });
     if (!result.preservation || result.preservation.protocol !== 1 || result.preservation.mode !== 'preserve')
       throw Error('Recipient does not confirm infrastructure preservation capability; update or inspect the node before recovery');
     return result.preservation;
@@ -8043,6 +8144,7 @@ export class ProjectService extends EventEmitter {
     /** A release's static bundle, shipped as it was built — see `shipStackStatics`. */
     releasedStatics?: string | undefined,
     authority?: { mode: 'review' | 'preserve' | 'reconcile'; review?: string | undefined; managementIdentity?: string; leasedTarget?: DeployTarget; previewGatewayTree?: string;
+      previewGatewayLua?: import('../infrastructure/config-payload.js').ConfigFile[];
       placement?: PlacementProvisionIntent; progress?: (message: string) => void; confirmLease?: () => Promise<void> },
   ): Promise<{ ready: boolean; detail: string; preservation?: import('../shared/dto/project.js').ExistingInfrastructureReview }> {
     const host = node.host;
@@ -8093,6 +8195,7 @@ export class ProjectService extends EventEmitter {
       // reconciler, so applying it twice is applying it once.
       const request = { config: configForNode, services: servicesForNode, ...(owner ?? {}), configFiles, staticRoots, staticLinkRoots,
         ...(authority?.mode === 'review' && authority.previewGatewayTree && { previewGatewayTree: authority.previewGatewayTree }),
+        ...(authority?.mode === 'review' && authority.previewGatewayLua && { previewGatewayLua: authority.previewGatewayLua }),
         ...(authority?.placement && { placement: authority.placement }),
         ...(preserving ? { infrastructure: 'preserve', staticDigests, ...(authority?.review && { review: authority.review }) }
           : authority?.mode === 'reconcile' ? { infrastructure: 'reconcile' } : {}) };

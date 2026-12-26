@@ -17,7 +17,7 @@ export interface RemoteDeploymentOperation {
   stopId?: string;
   selectionDigest?: string;
   /** A settled failure before application migrations or launch. Absence is inconclusive. */
-  startRefusal?: 'frontend' | 'installation';
+  startRefusal?: 'frontend' | 'installation' | 'gateway';
 }
 
 /** Every transfer settled before the migration and launch phases were entered. */

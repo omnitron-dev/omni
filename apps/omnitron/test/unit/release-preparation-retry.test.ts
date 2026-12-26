@@ -64,6 +64,28 @@ describe('one successor for a legacy refused installation', () => {
     fs.rmSync(f.root, { recursive: true, force: true });
   });
 
+  it('cannot add Lua staging to a legacy refusal or consume its retry claim on mismatch', async () => {
+    const { store, retry } = f;
+    const staged = { ...identity, stageGatewayLua: true as const };
+    expect(() => beginPreparation(store, staged, registration, recipient, retry)).toThrow(/matching legacy/);
+    expect(await store.kvKeys(claims)).toEqual([]);
+    const ordinary = f.start();
+    expect((await f.list()).find(a => a.attemptId === ordinary.attemptId)).not.toHaveProperty('stageGatewayLua');
+  });
+
+  it('records explicit Lua staging in both the pending and confirmed preparation', async () => {
+    const { store, retry, loaded } = f;
+    const transfer = randomUUID();
+    const staged = beginPreparation(store, { ...identity, stageGatewayLua: true }, registration, recipient, undefined, transfer);
+    const observed = async () => (await f.list()).find(a => a.attemptId === staged.attemptId);
+    expect(await observed()).toMatchObject({ state: 'checking', stageGatewayLua: true });
+    staged.producer(loaded, retry.storeRoot);
+    staged.publication(transfer, files);
+    const digest = hash('staged');
+    store.kvUpdateSync('staged-grant', () => { staged.preparedInTransaction(digest); return digest; });
+    expect(await observed()).toMatchObject({ state: 'prepared', stageGatewayLua: true, fileTransferId: transfer, preparedDigest: digest });
+  });
+
   it('binds the review and Files before work starts and commits the grant without changing the refusal', async () => {
     const { store, retry, legacy, key, loaded } = f;
     expect(await f.list()).toEqual([{ ...legacy.view, retryableInstallation: true }]);

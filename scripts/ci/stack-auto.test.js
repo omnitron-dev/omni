@@ -9,6 +9,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { command } from '../../.xec/commands/update.js';
 import { installationEvidence, placementFile, updateBranch, waitForAutomationInputs } from '../../.xec/release/stack-auto.js';
 import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
+import { preservationFor } from '../../.xec/release/stack.js';
 import { bindIssuer, buildRun, capacitySuccessor, issuerTemplate, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -32,6 +33,10 @@ test('stack-auto CLI keeps activation flags out of preparation and accepts expli
   assert.deepEqual(await auto('--until', 'build'), { until: 'build' });
   assert.deepEqual(await auto('--until', 'prepare', '--stage-direct-gateway'),
     { until: 'prepare', stageDirectGateway: true });
+  assert.deepEqual(await auto('--until', 'prepare', '--stage-direct-gateway', '--stage-gateway-lua'),
+    { until: 'prepare', stageDirectGateway: true, stageGatewayLua: true });
+  await assert.rejects(auto('--stage-gateway-lua', '--dry-run'), /cannot be used with/);
+  await assert.rejects(auto('--stage-gateway-lua', '--transition', 'preserve'), /cannot be used with/);
   for (const transition of ['preserve', 'seamless', 'reconcile']) {
     assert.equal((await auto('--transition', transition)).transition, transition);
     assert.deepEqual(await manual('--transition', transition, '--review', hash('plan')), { transition, review: hash('plan') });
@@ -161,18 +166,47 @@ test('build and prepare checkpoints never activate and the ordinary update reuse
 
 test('gateway staging accompanies preserve activation or a specifically requested preparation', async t => {
   const { run, starts, issued } = await fixture(t);
-  const flags = [];
+  const flags = [], lua = [];
   const stage = async (_, __, ___, services) => {
     flags.push(services.stageDirectGateway);
+    lua.push(services.stageGatewayLua);
     throw Error('Observed before preparation');
   };
   for (const options of [{}, { until: 'build' }, { until: 'prepare', retryCapacity: 'run/step' }])
     await assert.rejects(run({ ...options, stageDirectGateway: true, stage }), /Gateway staging requires/);
+  for (const options of [{}, { until: 'build', stageDirectGateway: true }, { until: 'prepare' },
+    { transition: 'preserve' }, { until: 'prepare', stageDirectGateway: true, stageGatewayLua: false }])
+    await assert.rejects(run({ stageGatewayLua: true, ...options, stage }), /Lua staging requires/);
   assert.deepEqual(issued, []);
   for (const options of [{}, { watch: true }, { transition: 'preserve' }, { transition: 'seamless' },
-    { transition: 'reconcile' }, { until: 'prepare' }, { until: 'prepare', stageDirectGateway: true }])
+    { transition: 'reconcile' }, { until: 'prepare' }, { until: 'prepare', stageDirectGateway: true },
+    { until: 'prepare', stageDirectGateway: true, stageGatewayLua: true }])
     await assert.rejects(run({ ...options, stage }), /Observed before preparation/);
-  assert.deepEqual(flags, [true, true, true, undefined, undefined, undefined, true]);
+  assert.deepEqual(flags, [true, true, true, undefined, undefined, undefined, true, true]);
+  assert.deepEqual(lua, [...Array(7).fill(undefined), true]);
+  assert.deepEqual(starts, []);
+});
+
+test('Lua preparation pins its own attempt and transfer and cannot reuse a prior ordinary checkpoint', async t => {
+  const options = { until: 'prepare', stageDirectGateway: true, stageGatewayLua: true };
+  const ordinary = await fixture(t);
+  await ordinary.run({ until: 'prepare', stageDirectGateway: true });
+  await assert.rejects(ordinary.run(options), /already prepared without gateway Lua/);
+  assert.deepEqual(ordinary.copied, ['two']);
+  const { run, projects, starts } = await fixture(t);
+  const proof = { attemptId: randomUUID(), fileTransferId: randomUUID(), stageGatewayLua: true };
+  const attempts = await projects.listRemoteReleasePreparations();
+  projects.listRemoteReleasePreparations = async () => attempts;
+  const stage = async (_, receipt) => ({ ...receipt, ...proof });
+  await assert.rejects(run(options), /Missing gateway Lua preparation proof/);
+  Object.assign(attempts[1], proof);
+  assert.equal((await run({ ...options, stage })).state, 'prepared');
+  for (const drift of [{ attemptId: randomUUID() }, { fileTransferId: randomUUID() }, { stageGatewayLua: undefined }]) {
+    Object.assign(attempts[1], proof, drift);
+    await assert.rejects(run(options), /confirmed Files transfer/);
+  }
+  Object.assign(attempts[1], proof);
+  assert.equal((await run(options)).state, 'prepared');
   assert.deepEqual(starts, []);
 });
 
@@ -777,16 +811,152 @@ test('preserve requires an application stop, a retained inventory and zero conta
   assert.deepEqual(starts, ['two']);
 });
 
+function directPair(a, b) {
+  const link = 'current-' + scope.project + '-' + scope.stack;
+  a.direct = { mode: 'direct', link, previous: hash('a').slice(0, 16), digest: hash('b').slice(0, 16),
+    sourceGeneration: hash('generation-a'), sourceTree: hash('tree-a'), targetTree: hash('tree-b'), previousInfrastructure: b.infrastructure };
+  b.direct = { mode: 'direct', link, previous: a.direct.digest, digest: a.direct.previous,
+    sourceGeneration: hash('generation-b'), sourceTree: a.direct.targetTree, targetTree: a.direct.sourceTree, previousInfrastructure: a.infrastructure };
+}
+
+function gatewayPair(a, b) {
+  a.gatewayLua = { file: 'lua/rule.lua', container: hash('gateway'), native: hash('native'), generation: hash('first'),
+    from: hash('old'), to: hash('new'), infrastructure: a.infrastructure, previousInfrastructure: b.infrastructure };
+  b.gatewayLua = { ...a.gatewayLua, generation: hash('second'), from: hash('new'), to: hash('old'),
+    infrastructure: b.infrastructure, previousInfrastructure: a.infrastructure };
+}
+
+async function refusedGateway(t) {
+  const f = await retainedRefusal(t);
+  const a = f.forward.preservation, b = f.reverse.preservation;
+  b.infrastructure = hash('unchanged');
+  directPair(a, b);
+  gatewayPair(a, b);
+  delete b.direct;
+  delete b.gatewayLua;
+  b.unchangedGateway = f.forward.digest;
+  f.stopped.deploymentOperation.startRefusal = 'gateway';
+  return f;
+}
+
+test('a confirmed gateway refusal can resume a return on its original stop without switching either selector', async t => {
+  const f = await refusedGateway(t);
+  const { forward, reverse, run, starts, requests, stopped } = f;
+  await interruptSavedReturn(f);
+  stopped.deploymentOperation.startRefusal = 'installation';
+  await assert.rejects(run(), /recorded refusal changed/);
+  assert.deepEqual(starts, ['two']);
+  stopped.deploymentOperation.startRefusal = 'gateway';
+  await assert.rejects(run(), /rollback confirmed: one/);
+  await assert.rejects(run(), /already rolled back/);
+  assert.deepEqual(starts, ['two', 'one']);
+  assert.deepEqual(requests.map(r => r.review), [forward.digest, reverse.digest]);
+});
+
+test('no ordinary update or installation refusal grants an unchanged gateway return', async t => {
+  const { forward, reverse, stopped, run, starts } = await refusedGateway(t);
+  forward.preservation.unchangedGateway = hash('other');
+  await assert.rejects(run(), /Unexpected unchanged gateway/);
+  assert.deepEqual(starts, []);
+  delete forward.preservation.unchangedGateway;
+  stopped.deploymentOperation.startRefusal = 'installation';
+  await assert.rejects(run(), /Unexpected unchanged gateway/);
+  assert.throws(() => preservationFor(reverse, 'preserve'), /Unexpected unchanged gateway/);
+  assert.deepEqual(starts, ['two']);
+});
+
+test('an unchanged gateway return requires the original preserved Lua review, inventory, stop and release pair', async t => {
+  const { run, forward, reverse, stopped, starts } = await refusedGateway(t);
+  const p = reverse.preservation;
+  const conflict = /Conflicting pre-launch refusal/;
+  const wrongGateway = /unchanged gateway/;
+  for (const [record, key, value, error] of [
+    [stopped.deploymentOperation, 'phase', 'starting', conflict],
+    [stopped.stopOperation, 'keepInfrastructure', undefined, conflict],
+    [reverse, 'recoveryOf', undefined, /No verified return/],
+    [reverse, 'reuseStopId', randomUUID(), /confirmed application stop/],
+    [p, 'unchangedGateway', undefined, wrongGateway],
+    [p, 'unchangedGateway', hash('other'), wrongGateway],
+    [p, 'infrastructure', hash('other'), wrongGateway],
+    [p, 'owner', hash('other'), wrongGateway],
+    [p, 'inventory', hash('other'), wrongGateway],
+    [p, 'forward', hash('other'), wrongGateway],
+    [p, 'rollback', hash('other'), wrongGateway],
+    [p, 'direct', forward.preservation.direct, wrongGateway],
+    [p, 'gatewayLua', forward.preservation.gatewayLua, wrongGateway],
+  ]) {
+    const before = record[key];
+    record[key] = value;
+    await assert.rejects(run(), error);
+    if (before === undefined) delete record[key];
+    else record[key] = before;
+    assert.deepEqual(starts, ['two']);
+  }
+  await assert.rejects(run(), /rollback confirmed: one/);
+  assert.deepEqual(starts, ['two', 'one']);
+});
+
+test('an ordinary preservation cannot be classified as a gateway refusal', async t => {
+  const { run, starts, stopped } = await retainedRefusal(t);
+  stopped.deploymentOperation.startRefusal = 'gateway';
+  await assert.rejects(run(), /Conflicting pre-launch refusal/);
+  assert.deepEqual(starts, ['two']);
+});
+
+test('Lua review binds both infrastructure proofs and rejects unrecognized data or overlap', async t => {
+  const { forward, reverse } = await retained(t);
+  const a = forward.preservation, b = reverse.preservation;
+  b.infrastructure = hash('original');
+  directPair(a, b);
+  gatewayPair(a, b);
+  const pair = a.gatewayLua;
+  for (const drift of [{ container: 'bad' }, { from: pair.to }, { contents: 'unexpected' }, { file: '../rule.lua' },
+    { infrastructure: hash('other') }, { previousInfrastructure: hash('other') }]) {
+    a.gatewayLua = { ...pair, ...drift };
+    assert.throws(() => preservationFor(forward, 'preserve'), /gateway Lua pair/);
+  }
+  a.gatewayLua = null;
+  assert.throws(() => preservationFor(forward, 'preserve'), /gateway Lua pair/);
+  a.gatewayLua = pair;
+  delete a.direct;
+  Object.assign(a, { mode: 'overlap', continuity: 'uninterrupted', previousRoute: hash('before'), nextRoute: hash('after'),
+    workerFence: hash('workers') });
+  forward.stop.applications = [];
+  assert.throws(() => preservationFor(forward, 'seamless'), /overlapping generations/);
+  delete a.gatewayLua;
+  assert.equal(preservationFor(forward, 'seamless').transition, 'seamless');
+});
+
+for (const direct of [false, true]) {
+  test('rollback requires reversed Lua and infrastructure' + (direct ? ' with statics' : ' without statics'), async t => {
+    const { forward, reverse, run, starts } = await retained(t, info =>
+      info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {});
+    const a = forward.preservation, b = reverse.preservation;
+    b.infrastructure = hash('original');
+    if (direct) directPair(a, b);
+    gatewayPair(a, b);
+    const back = b.gatewayLua;
+    delete b.gatewayLua;
+    await assert.rejects(run(), /reviewed owner/);
+    for (const drift of [{ native: hash('other') }, { container: hash('other') }, { generation: a.gatewayLua.generation },
+      { from: hash('other') }, { to: hash('other') }, { file: 'lua/other.lua' }, { previousInfrastructure: hash('other') }]) {
+      b.gatewayLua = { ...back, ...drift };
+      await assert.rejects(run(), /reviewed owner|gateway Lua pair/);
+    }
+    assert.deepEqual(starts, ['two']);
+    b.gatewayLua = back;
+    await assert.rejects(run(), /rollback confirmed/);
+    assert.deepEqual(starts, ['two', 'one']);
+  });
+}
+
 test('direct gateway rollback binds both routes, trees and infrastructure before dispatch', async t => {
   const { forward, reverse, run, starts } = await retained(t, info =>
     info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {});
-  const link = 'current-' + scope.project + '-' + scope.stack;
   const a = forward.preservation, b = reverse.preservation;
   b.infrastructure = hash('original');
-  a.direct = { mode: 'direct', link, previous: hash('a').slice(0, 16), digest: hash('b').slice(0, 16),
-    sourceGeneration: hash('generation-a'), sourceTree: hash('tree-a'), targetTree: hash('tree-b'), previousInfrastructure: b.infrastructure };
-  const back = { mode: 'direct', link, previous: a.direct.digest, digest: a.direct.previous,
-    sourceGeneration: hash('generation-b'), sourceTree: a.direct.targetTree, targetTree: a.direct.sourceTree, previousInfrastructure: a.infrastructure };
+  directPair(a, b);
+  const back = b.direct;
   b.direct = { ...back, link: 'current-other-production' };
   await assert.rejects(run(), /direct gateway pair/);
   for (const mismatch of [{ previous: hash('c').slice(0, 16) }, { targetTree: hash('foreign') },

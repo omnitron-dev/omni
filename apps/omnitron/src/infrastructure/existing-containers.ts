@@ -95,7 +95,7 @@ function healthMismatch(desired: ResolvedContainer, native: Native, image: Nativ
   return requiresHealth && health?.Status !== 'healthy' ? 'native health is not ready' : null;
 }
 
-function configurationMismatch(desired: ResolvedContainer, native: Native, image: Native): string | null {
+function configurationMismatch(desired: ResolvedContainer, native: Native, image: Native, moduleAttested = false): string | null {
   const config = native['Config'], runtime = native['HostConfig'];
   if (!config || !runtime || !image['Config'] || image['Id'] !== native['Image']) return 'native configuration is incomplete';
   if (!/^sha256:[a-f0-9]{64}$/.test(image['Id'] ?? '')) return 'native image identity is unavailable';
@@ -112,7 +112,7 @@ function configurationMismatch(desired: ResolvedContainer, native: Native, image
   if (Object.entries(desired.labels).some(([key, value]) => config.Labels?.[key] !== value)) return 'stack ownership differs';
   // Native mount paths cannot prove which bytes a daemon loaded at creation.
   // Existing intent is usable only when its complete current spec reproduces the receipt.
-  if (desired.configDigest && config.Labels?.['omnitron.spec-hash'] !== containerSpecHash(desired))
+  if (desired.configDigest && !moduleAttested && config.Labels?.['omnitron.spec-hash'] !== containerSpecHash(desired))
     return 'mounted configuration content cannot be proved from this spec receipt';
   if (!isDeepStrictEqual(environment(config.Env), { ...environment(image['Config'].Env ?? []), ...desired.environment })) return 'environment differs';
   const entrypoint = desired.entrypoint ? [desired.entrypoint[0]] : image['Config'].Entrypoint ?? null;
@@ -160,7 +160,7 @@ function configurationMismatch(desired: ResolvedContainer, native: Native, image
   return null;
 }
 
-function nativeFingerprint(native: Native): string {
+export function nativeFingerprint(native: Native): string {
   // Health probe timestamps and counters are observations, not resource identity.
   const { Labels: labels, ...config } = native['Config'];
   const { ["omnitron.spec-hash"]: _hash, ...ownership } = labels ?? {};
@@ -327,7 +327,12 @@ export async function inspectExistingInfrastructure(desired: readonly ResolvedCo
       let mismatch: string | null = 'native container is missing, replaced or ambiguous';
       if (native) {
         const image = await probes.image(declaration.image);
-        mismatch = configurationMismatch(declaration, native, image);
+        // A module-only reload never changes the creation label. Prove the
+        // linked native lifetime and active workers, even on return to origin.
+        const moduleAttested = declaration.labels['omnitron.service'] === 'gateway' && !!declaration.configDigest &&
+          !!project && !!stack && await (await import('./gateway-lua-selection.js')).attestGatewayModule(
+            { project, stack }, declaration, native['Id'], nativeFingerprint(native), native['Config']?.Labels?.['omnitron.spec-hash']);
+        mismatch = configurationMismatch(declaration, native, image, moduleAttested);
         if (!mismatch) {
           mismatch = healthMismatch(declaration, native, image);
           verifiedContainers.push({ name: declaration.name, id: native['Id'] });

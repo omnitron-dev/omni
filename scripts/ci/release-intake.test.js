@@ -162,6 +162,7 @@ async function delivery(t) {
     listRemoteReleasePreparations: async () => attempts,
     prepareRemoteReleaseSource: async request => {
       attempts.push({ ...scope, release: request.release, fileTransferId: request.fileTransferId, state: 'prepared',
+        ...(request.input.stageGatewayLua && { stageGatewayLua: true }),
         preparedDigest: input.revision, attemptId: 'attempt', manifestSha256: request.input.manifestSha256,
         producer: { gates: [{ status: 'passed' }] } });
       throw Error('ack lost');
@@ -244,10 +245,48 @@ test('a lost install reply observes the bound pending operation without a second
   assert.equal(attempts.length, 1);
 });
 
-async function refusedInstallation(t) {
-  const { projects, files, rows, issued, attempts, run } = await delivery(t);
+const gatewayStaging = { stageDirectGateway: true, stageGatewayLua: true };
+
+test('Lua staging is explicit, requires statics and survives a lost preparation response', async t => {
+  const { projects, files, rows, issued, attempts } = await delivery(t);
+  const prepare = flags => deliver(scope, issued, target, { projects, files, ...flags });
+  issued.statics = 0;
+  await assert.rejects(prepare(gatewayStaging), /published statics/);
+  issued.statics = 1;
+  await assert.rejects(prepare({ stageGatewayLua: true }), /direct gateway staging/);
+  assert.equal(rows.length, 0);
+  const publication = await prepare(gatewayStaging);
+  assert.equal(publication.stageGatewayLua, true);
+  assert.deepEqual(await prepare({}), publication);
+  assert.deepEqual(await prepare(gatewayStaging), publication);
+  assert.equal(attempts.length, 1);
+  delete attempts[0].stageGatewayLua;
+  await assert.rejects(prepare({}), /Lua staging differs/);
+  assert.equal(rows.length, 2);
+});
+
+test('explicit Lua staging cannot claim an older publication with or without a journal', async t => {
+  const { projects, files, issued, attempts } = await delivery(t);
+  issued.statics = 1;
+  const prepare = flags => deliver(scope, issued, target, { projects, files, ...flags });
+  await prepare({ stageDirectGateway: true });
+  const file = issued.storeRoot + '.delivery-' + hash(JSON.stringify({ ...scope, release: issued.release })) + '.prepared';
+  const original = await readFile(file, 'utf8');
+  await assert.rejects(prepare(gatewayStaging), /inputs changed/);
+  assert.equal(await readFile(file, 'utf8'), original);
+  await rm(file);
+  await assert.rejects(prepare(gatewayStaging), /Lua staging differs/);
+  attempts[0].stageGatewayLua = true;
+  await assert.rejects(prepare(gatewayStaging), /original preparation journal/);
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  assert.equal(attempts.length, 1);
+});
+
+async function refusedInstallation(t, staging = {}) {
+  const { projects, files, rows, issued, attempts } = await delivery(t);
   const content = JSON.stringify({ commit: issued.commit, release: issued.release, manifestSha256: issued.manifestSha256 });
-  Object.assign(issued, { role: 'candidate', sdk: input.sdk, buildRun: randomUUID(), apps: 1, statics: 0, declarationsSha256: hash(content) });
+  Object.assign(issued, { role: 'candidate', sdk: input.sdk, buildRun: randomUUID(), apps: 1,
+    statics: staging.stageDirectGateway ? 1 : 0, declarationsSha256: hash(content) });
   const calls = [], copy = files.copy;
   files.readText = async () => ({ content });
   files.copy = async request => {
@@ -261,10 +300,11 @@ async function refusedInstallation(t) {
   projects.prepareRemoteReleaseSource = async request => {
     original = request;
     failed.fileTransferId = request.fileTransferId;
+    if (request.input.stageGatewayLua) failed.stageGatewayLua = true;
     attempts.push(failed);
     throw Error('refused');
   };
-  await assert.rejects(run(), /refused/);
+  await assert.rejects(deliver(scope, issued, target, { projects, files, ...staging }), /refused/);
   const file = issued.storeRoot + '.delivery-' + hash(JSON.stringify({ ...scope, release: issued.release }));
   const review = { retryInstallation: failed.attemptId, installationReview: hash('review') };
   const next = { ...failed, state: 'prepared', preparedDigest: input.revision, predecessorAttemptId: failed.attemptId,
@@ -285,6 +325,23 @@ async function refusedInstallation(t) {
   const inspect = (id = failed.attemptId) => inspectRefusedDelivery(scope, issued, target, { projects, files }, id);
   return { failed, next, calls, rows, attempts, projects, issued, file, review, recover, original, inspect };
 }
+
+test('a reviewed retry replays exactly the approved gateway request and rejects a mismatched successor', async t => {
+  const { failed, next, calls, recover, original, inspect } = await refusedInstallation(t, gatewayStaging);
+  assert.equal(original.input.stageDirectGateway, true);
+  assert.equal(original.input.stageGatewayLua, true);
+  assert.equal((await inspect()).stageGatewayLua, true);
+  failed.retryableInstallation = true;
+  delete next.stageGatewayLua;
+  await assert.rejects(recover(), /Lua staging differs/);
+  assert.deepEqual(calls[0].input, original.input);
+  next.stageGatewayLua = true;
+  const result = await recover({});
+  assert.equal(result.stageGatewayLua, true);
+  assert.equal(result.attemptId, next.attemptId);
+  assert.deepEqual(await recover(), result);
+  assert.equal(calls.length, 1);
+});
 
 test('inspection reads the original refusal from an older controller without creating or updating evidence', async t => {
   const { file, failed, calls, inspect, attempts, recover } = await refusedInstallation(t);

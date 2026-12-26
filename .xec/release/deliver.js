@@ -122,14 +122,17 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
   const { release, commit, storeRoot, sourceRoot, manifestSha256, declarationsSha256 } = issued;
   const base = { ...scope, release, fileTransferId, input: { storeRoot, sourceRoot, nodeId, manifestSha256, declarationsSha256 } };
   const staged = { ...base, input: { ...base.input, stageDirectGateway: true } };
+  const lua = { ...staged, input: { ...staged.input, stageGatewayLua: true } };
   // A review or retry observes the original publication. It cannot add an
   // upload to an old request or lose an approved one after a disconnect.
-  const stage = original ? original.identity === hash(JSON.stringify(staged)) : services.stageDirectGateway;
-  const input = stage && issued.statics > 0 ? staged : base;
+  const stageLua = services.stageGatewayLua === true || original?.identity === hash(JSON.stringify(lua));
+  const stage = issued.statics > 0 && (original ? original.identity === hash(JSON.stringify(staged)) : services.stageDirectGateway);
+  const input = stageLua ? lua : stage ? staged : base;
   const identity = hash(JSON.stringify(input));
   const retryJournal = journal + '.retry';
   let retry = intent;
-  if ((original !== undefined && original?.identity !== identity) ||
+  if ((stageLua && (!Number.isSafeInteger(issued.statics) || issued.statics < 1)) ||
+      (original !== undefined && original?.identity !== identity) ||
       (retry !== undefined && (!original || retry?.identity !== identity || !timestamp(retry.requestedAt) ||
         !uuid(retry.predecessor?.attemptId) || !digest(retry.review) ||
         (retryInstallation !== undefined && (retryInstallation !== retry.predecessor.attemptId || installationReview !== retry.review)))))
@@ -141,6 +144,8 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
     if (attempts.some(a => a.fileTransferId !== fileTransferId || a.project !== scope.project ||
         a.stack !== scope.stack || a.nodeId !== nodeId || a.release !== release))
       throw Error('The release publication belongs to another recipient');
+    if (attempts.some(a => a.stageGatewayLua !== input.input.stageGatewayLua))
+      throw Error('Gateway Lua staging differs from the original preparation');
     if (!retry) {
       if (attempts.length > 1 || attempts[0]?.predecessorAttemptId !== undefined || attempts[0]?.installationReview !== undefined)
         throw Error('Ambiguous release preparation');
@@ -167,6 +172,8 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
     return next;
   };
   let attempt = await find();
+  if (stageLua && attempt && !original)
+    throw Error('Gateway Lua staging requires its original preparation journal');
   if (inspect !== undefined) {
     if (attempt?.attemptId !== inspect) throw Error('The original release preparation was not found');
     predecessorProof(attempt, issued, declaration, original);
@@ -232,7 +239,8 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
       receipt.release !== release || receipt.commit !== commit || receipt.digest !== attempt.preparedDigest ||
       receipt.manifestSha256 !== manifestSha256 || receipt.declarationsSha256 !== declarationsSha256 || receipt.nodeId !== nodeId)
     throw Error('Controller receipt differs from the accepted issuer run');
-  const publication = { identity, digest: receipt.digest, attemptId: attempt.attemptId, fileTransferId };
+  const publication = { identity, digest: receipt.digest, attemptId: attempt.attemptId, fileTransferId,
+    ...(stageLua && { stageGatewayLua: true }) };
   if (saved?.digest && !isDeepStrictEqual(retry ? { ...retry, ...publication } : publication, saved))
     throw Error('Controller changed the prepared release');
   if (!saved?.digest) await record(publication);
@@ -283,6 +291,9 @@ export function deliver(profile, issued, destination, services, notify = () => {
 async function delivery(profile, issued, destination, services, notify, inspectAttemptId) {
   const { project, stack, nodeId } = profile;
   const { release, declarationsSha256 } = issued;
+  if (services.stageGatewayLua !== undefined && (services.stageGatewayLua !== true || services.stageDirectGateway !== true ||
+      !Number.isSafeInteger(issued.statics) || issued.statics < 1))
+    throw Error('Gateway Lua staging requires direct gateway staging and published statics');
   if (typeof destination !== 'string' || !/^(?:[\w.-]+\/)*\.omnitron\/releases$/.test(destination) ||
       destination.split('/').some(part => part === '.' || part === '..')) throw Error('Expected the node-relative Omnitron releases directory');
   const { projects, files } = services;

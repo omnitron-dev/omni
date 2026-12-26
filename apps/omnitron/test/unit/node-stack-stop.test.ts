@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { NodeStackStop } from '../../src/project/node-stack-stop.js';
+import { NodeStackStop, provisionedInventory } from '../../src/project/node-stack-stop.js';
 import { confirmStoppedPlacement, placementProvisionIntent, type RemotePlacement } from '../../src/project/remote-placement.js';
 import type { ExistingInfrastructureReview, StackStopProgress } from '../../src/shared/dto/project.js';
 
@@ -156,6 +156,29 @@ describe('node-confirmed stack stop', () => {
     expect(ports.removeContainer).not.toHaveBeenCalled();
     expect(await new NodeStackStop(store, ports).execute(plan)).toEqual(receipt);
     expect(ports.execution.stopStackExecution).toHaveBeenCalledOnce();
+  });
+  it('fences a gateway change to one completed preservation stop, execution and container lifetime', async () => {
+    const { service, ports, store, replaceContainers } = fixture();
+    const plan = await service.prepare({ ...scope, keepInfrastructure: true });
+    const work = vi.fn(async () => 'selected');
+    const inventory = provisionedInventory(plan.containers)!;
+    const change = (stop = plan.operationId, current = inventory) =>
+      service.withStoppedGateway(scope, stop, id, current, work);
+    await expect(change()).rejects.toThrow();
+    await service.execute(plan);
+    await expect(change('wrong')).rejects.toThrow();
+    await expect(change(plan.operationId, id)).rejects.toThrow();
+    expect(work).not.toHaveBeenCalled();
+    await expect(change()).resolves.toBe('selected');
+    const reopened = new NodeStackStop(store, ports);
+    await reopened.withStoppedGateway(scope, plan.operationId, id, inventory, async () => {
+      await expect(reopened.withStoppedGateway(scope, plan.operationId, id, inventory, work)).rejects.toThrow();
+      await expect(reopened.prepare({ ...scope, keepInfrastructure: true })).rejects.toThrow();
+    });
+    replaceContainers([{ id: 'b'.repeat(64), name: plan.containers[0]!.name }]);
+    await expect(change()).rejects.toThrow();
+    expect(work).toHaveBeenCalledOnce();
+    expect(ports.removeContainer).not.toHaveBeenCalled();
   });
   it('refuses a changed retention mode before any stop or intent mutation', async () => {
     const { service, ports } = fixture();

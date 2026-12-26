@@ -1443,7 +1443,8 @@ export class OmnitronDaemon {
     }
     const projectRpcService = new ProjectRpcService(projectService, audit, this.backupWindow);
     projectService.setHostedInfrastructure(() => this.infraService ?? undefined, scope => infraRpcService.drainStackProvisioning(scope));
-    infraRpcService.setStackOperationGate(scope => projectService.assertInfrastructureMutable(scope));
+    infraRpcService.setStackOperationGate(scope => projectService.assertInfrastructureMutable(scope),
+      (scope, stop, id, inventory, work) => projectService.withStoppedGateway(scope, stop, id, inventory, work));
     await this.app.netron.peer.exposeService(infraRpcService);
     await this.app.netron.peer.exposeService(projectRpcService);
 

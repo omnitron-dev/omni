@@ -123,6 +123,34 @@ the same checkpoints, rechecks the serving and staged releases and asks for
 fresh admission before activation. A different policy or commit gets its own
 build. Step completion events report elapsed milliseconds on standard error.
 
+To replace one existing Lua module on a direct OpenResty gateway, request
+the change explicitly on the first Files preparation.
+
+```sh
+pnpm exec xec update stack-auto /private/operator/policy.json --until prepare --stage-direct-gateway --stage-gateway-lua
+pnpm exec xec update stack-auto /private/operator/policy.json --transition preserve
+```
+
+Both peers must support this operation. The review binds the container ID,
+its native fingerprint, the observed workers, both configuration trees and
+the return release. Only one regular `lua/<name>.lua` file with mode 0644
+may change, along with unmounted test scripts under `test/`. The directory
+itself must remain mounted read-only inside the container. The recipient
+checks write access on the host before the application stop.
+
+Under the retained stop, the recipient publishes the file atomically, checks
+the mounted bytes and runs OpenResty configuration validation. A confirmed
+rejection with restored files and unchanged workers authorizes a return on
+the original stop without changing the static link. Successful validation
+permits one reload. Acceptance requires a stable replacement worker group
+under the original master. After a successful switch, a return must prove
+the inverse file and static selections against the new generation.
+
+A lost reply, incomplete journal or worker drift is inconclusive. Preserve
+the stop record, the receiver journal and both builds. Reconcile the same
+operation before any further action. Do not send a second signal or widen
+the stop to include infrastructure.
+
 For a terminal archive origin refusal from a controller that only understood
 the ordinary launch, retain the original publication. Capture the exact failed
 operation while that controller still has its progress record. After installing
@@ -1679,6 +1707,10 @@ to retry pending work. The installation and update plan have their own receipts.
 On a slow external volume each cleanup attempt has the same 30-minute limit
 as dependency installation. An interrupted attempt retains its receipt.
 Retrying checks the recorded device, directory identity and lock again.
+
+Offline runtime sealing has a separate 90-minute deadline for materialization
+and verification. Independent verification allows up to 60 minutes. Both
+run before the application stop and retain cancellation and free-space checks.
 
 Before building a missing local revision, Xec checks available space for
 the current user on the cache volume. For a sparse disk image, also set

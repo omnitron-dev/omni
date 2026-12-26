@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { validLuaPair } from '../infrastructure/gateway-lua-pair.js';
 import type { PlacementProvisionIntent, PlacementReceipt, PreparedRemoteReleaseSource, ReleaseOverlap, ReleasePreservation, StackLaunchConfirmation, StackStartReview, StackStopProgress } from '../shared/dto/project.js';
 import { oppositeInstalledStack, type StackExecutionPlan, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { provisionedInventory, stackDefinitionFingerprint, type NodeStackStopInventory } from './node-stack-stop.js';
@@ -54,32 +55,64 @@ function validPair(scope: StackExecutionScope, pair: DirectGatewayPair) {
     fingerprint(pair.sourceGeneration) && fingerprint(pair.sourceTree) && fingerprint(pair.targetTree) && pair.sourceTree !== pair.targetTree;
 }
 
+function verifiedStart(scope: StackExecutionScope, selected: RemotePlacementSource, inventory: string | undefined, review: StackStartReview) {
+  const [target] = review.targets, evidence = target?.infrastructure;
+  if (review.protocol !== 1 || review.infrastructure !== 'preserve' || !fingerprint(review.digest) ||
+      review.project !== scope.project || review.stack !== scope.stack || review.selection?.nodeId !== selected.nodeId ||
+      !fingerprint(review.selection.preparedSource) || !review.selection.release || review.selection.workingTree ||
+      review.targets.length !== 1 || target?.node !== stackNodeKey(selected.host, selected.port) || target.applicationOnly ||
+      target.reason || !evidence || evidence.protocol !== 1 || evidence.mode !== 'preserve' || !fingerprint(evidence.digest) ||
+      evidence.scope?.project !== scope.project || evidence.scope.stack !== scope.stack ||
+      !Array.isArray(evidence.checks) || evidence.checks.some(check => check.state !== 'pass') ||
+      !Array.isArray(evidence.containers) || evidence.containers.some(item => !fingerprint(item.fingerprint)) ||
+      provisionedInventory(evidence.containers) !== inventory)
+    throw Error('Cannot verify the exact preserved launch and container inventory on the selected recipient');
+  return { digest: review.digest, infrastructure: evidence.digest };
+}
+
+/** A rejected configuration leaves the incumbent workers and build serving.
+ * Re-admit the actual incumbent, never project a switch that did not occur. */
+export function reviewUnchangedGatewayReturn(scope: StackExecutionScope, selected: RemotePlacementSource,
+  sourcePlacement: string, inventory: string | undefined, owner: string | undefined, candidate: StackStartReview,
+  refusal: import('./remote-release-deployment.js').RemoteDeploymentOperation): ReleasePreservation {
+  const current = verifiedStart(scope, selected, inventory, candidate);
+  const { review } = refusal, prior = review.preservation;
+  const evidence = candidate.targets[0]!.infrastructure!;
+  if (refusal.phase !== 'selected' || refusal.startRefusal !== 'gateway' || !fingerprint(review.digest) ||
+      !fingerprint(sourcePlacement) || refusal.selectionDigest !== sourcePlacement || review.recoveryOf ||
+      review.release !== selected.release || review.prepared !== selected.prepared ||
+      review.rollback.release !== candidate.selection?.release || review.rollback.prepared !== candidate.selection.preparedSource ||
+      prior?.mode !== 'applications-only' || prior.unchangedGateway !== undefined ||
+      !prior.gatewayLua || !validLuaPair(prior.gatewayLua) || prior.gatewayLua.infrastructure !== prior.infrastructure ||
+      prior.owner !== owner || !fingerprint(owner) || !fingerprint(inventory) || prior.inventory !== inventory ||
+      prior.rollback !== current.digest || !fingerprint(prior.forward) || prior.forward === current.digest ||
+      current.infrastructure !== prior.gatewayLua.previousInfrastructure || evidence.gateway || evidence.gatewayLua || evidence.gatewayPreview ||
+      !evidence.containers.some(c => c.id === prior.gatewayLua!.container && c.fingerprint === prior.gatewayLua!.native))
+    throw Error('Refused gateway did not retain the approved return source');
+  return { mode: 'applications-only', continuity: 'interrupted', sourcePlacement, owner, inventory,
+    infrastructure: current.infrastructure, forward: current.digest, rollback: prior.forward, unchangedGateway: review.digest };
+}
+
 /** Native review includes current process/container identity, mounts, configuration and static bytes.
  * Launch digests additionally cover each distinct release and its resolved environment. */
 export function reviewReleasePreservation(scope: StackExecutionScope, selected: RemotePlacementSource, sourcePlacement: string,
   inventory: string | undefined, owner: string | undefined, forward: StackStartReview, rollback: StackStartReview,
   pair?: DirectGatewayPair): ReleasePreservation {
-  function verifiedStart(review: StackStartReview) {
-    const [target] = review.targets, evidence = target?.infrastructure;
-    if (review.protocol !== 1 || review.infrastructure !== 'preserve' || !fingerprint(review.digest) ||
-        review.project !== scope.project || review.stack !== scope.stack || review.selection?.nodeId !== selected.nodeId ||
-        !fingerprint(review.selection.preparedSource) || !review.selection.release || review.selection.workingTree ||
-        review.targets.length !== 1 || target?.node !== stackNodeKey(selected.host, selected.port) || target.applicationOnly ||
-        target.reason || !evidence || evidence.protocol !== 1 || evidence.mode !== 'preserve' || !fingerprint(evidence.digest) ||
-        evidence.scope?.project !== scope.project || evidence.scope.stack !== scope.stack ||
-        !Array.isArray(evidence.checks) || evidence.checks.some(check => check.state !== 'pass') ||
-        !Array.isArray(evidence.containers) || evidence.containers.some(item => !fingerprint(item.fingerprint)) ||
-        provisionedInventory(evidence.containers) !== inventory)
-      throw Error('Cannot verify the exact preserved launch and container inventory on the selected recipient');
-    return { digest: review.digest, infrastructure: evidence.digest };
-  }
-  const next = verifiedStart(forward), prior = verifiedStart(rollback);
+  const next = verifiedStart(scope, selected, inventory, forward), prior = verifiedStart(scope, selected, inventory, rollback);
   const preview = forward.targets[0]?.infrastructure?.gatewayPreview;
+  const gatewayLua = forward.targets[0]?.infrastructure?.gatewayLua;
+  if (rollback.targets[0]?.infrastructure?.gatewayLua !== undefined || (gatewayLua !== undefined &&
+      (!validLuaPair(gatewayLua) || gatewayLua.previousInfrastructure !== prior.infrastructure ||
+        gatewayLua.infrastructure !== next.infrastructure || [forward, rollback].some(review => {
+          const evidence = review.targets[0]?.infrastructure;
+          return evidence?.gateway || !evidence?.containers.some(c => c.id === gatewayLua.container && c.fingerprint === gatewayLua.native);
+        }))))
+    throw Error('The gateway module must bind both matching native inventories and infrastructure projections');
   if (rollback.targets[0]?.infrastructure?.gatewayPreview || (pair ?
     !validPair(scope, pair) || !preview || preview.sourceTree !== pair.sourceTree || preview.targetTree !== pair.targetTree ||
     preview.previousInfrastructure !== prior.infrastructure || preview.infrastructure !== next.infrastructure ||
     next.infrastructure === prior.infrastructure || forward.targets[0]?.infrastructure?.gateway || rollback.targets[0]?.infrastructure?.gateway
-    : preview || next.infrastructure !== prior.infrastructure))
+    : preview || (!gatewayLua && next.infrastructure !== prior.infrastructure)))
     throw Error('Both directions must preserve the same execution owner and infrastructure with the exact selected return source');
   if (!fingerprint(sourcePlacement) || !fingerprint(owner) || !fingerprint(inventory) ||
       next.digest === prior.digest ||
@@ -88,11 +121,14 @@ export function reviewReleasePreservation(scope: StackExecutionScope, selected: 
     throw Error('Both directions must preserve the same execution owner and infrastructure with the exact selected return source');
   return { mode: 'applications-only', continuity: 'interrupted', sourcePlacement, owner, inventory,
     infrastructure: next.infrastructure, forward: next.digest, rollback: prior.digest,
+    ...(gatewayLua && { gatewayLua }),
     ...(pair && { direct: { ...pair, previousInfrastructure: prior.infrastructure } }) };
 }
 
 function validPreservation(proof: ReleasePreservation, stop: StackStopProgress) {
   return proof.mode === 'applications-only' && proof.continuity === 'interrupted' &&
+    (proof.unchangedGateway === undefined || (fingerprint(proof.unchangedGateway) && proof.unchangedGateway === stop.returnedFrom &&
+      proof.direct === undefined && proof.gatewayLua === undefined)) &&
     [proof.sourcePlacement, proof.owner, proof.inventory, proof.infrastructure, proof.forward, proof.rollback, stop.deploymentReview].every(fingerprint) &&
     proof.forward !== proof.rollback && stop.keepInfrastructure === true && stop.nodes.length === 1 &&
     stop.nodes[0]?.retainedInventory === proof.inventory;
@@ -194,6 +230,9 @@ export function validateRemotePlacement(value: RemotePlacement, scope: StackExec
   const preservation = value?.receipt?.preservation;
   if (preservation !== undefined || (!value?.handoff && value?.sourceStop?.keepInfrastructure)) {
     if (!preservation || !value.sourceStop || !validPreservation(preservation, value.sourceStop) ||
+        (preservation.gatewayLua !== undefined && (!validLuaPair(preservation.gatewayLua) ||
+          preservation.gatewayLua.infrastructure !== preservation.infrastructure ||
+          (preservation.direct && preservation.direct.previousInfrastructure !== preservation.gatewayLua.previousInfrastructure))) ||
         (preservation.direct !== undefined && (!validPair(scope, preservation.direct) ||
           !fingerprint(preservation.direct.previousInfrastructure) || preservation.infrastructure === preservation.direct.previousInfrastructure)) ||
         !value.selected || !value.from || !sameRecipient(value.from, value.selected) || change || !baseline || !('release' in baseline) ||

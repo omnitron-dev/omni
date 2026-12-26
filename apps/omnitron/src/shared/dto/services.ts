@@ -614,6 +614,8 @@ export interface IOmnitronInfraService {
    * does not host one, rather than quietly doing nothing.
    */
   reviewStack(data: import('./project.js').StackInfrastructureInput): Promise<import('./project.js').ExistingInfrastructureReview>;
+  selectGatewayModule(data: import('../../infrastructure/gateway-lua-selection.js').GatewayModuleRequest):
+    Promise<{ operation: string; phase: string }>;
   provisionStack(data: import('./project.js').StackInfrastructureInput): Promise<{
     ready: boolean;
     detail: string;

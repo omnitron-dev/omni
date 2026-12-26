@@ -183,6 +183,7 @@ export interface ExistingInfrastructureReview {
   gateway?: { route: string; tree: string; retained: string };
   /** Read-only projection. A start always needs a new observation of the selected bytes. */
   gatewayPreview?: { sourceTree: string; targetTree: string; previousInfrastructure: string; infrastructure: string };
+  gatewayLua?: import('../../infrastructure/gateway-lua-pair.js').GatewayLuaPair;
 }
 
 /** A local observation can change without granting permission to launch new application bytes. */
@@ -232,6 +233,7 @@ export interface StackInfrastructureInput {
   /** Expected content of the existing static link. Preservation never uploads or repoints it. */
   staticDigests?: Record<string, string> | undefined;
   previewGatewayTree?: string;
+  previewGatewayLua?: import('../../infrastructure/config-payload.js').ConfigFile[];
   infrastructure?: 'reconcile' | 'preserve' | undefined;
   review?: string | undefined;
 }
@@ -365,6 +367,7 @@ export interface PlacementPreflight extends RuntimeStackScope {
 export interface RemoteReleaseSourceInput {
   /** Only for an administrator's Files publication. Never switches traffic. */
   stageDirectGateway?: true;
+  stageGatewayLua?: true;
   sourceRoot: string;
   storeRoot: string;
   manifestSha256: string;
@@ -386,6 +389,7 @@ export interface PreparedRemoteReleaseSource {
 
 /** Controller observation of one prepare request. Only a successful admission creates a prepared source. */
 export interface RemoteReleasePreparationAttempt extends RuntimeStackScope {
+  stageGatewayLua?: true;
   attemptId: string;
   predecessorAttemptId?: string;
   installationReview?: string;
@@ -462,7 +466,7 @@ export interface StackDeploymentProgress {
   recoveryRunId?: string;
   stopId?: string;
   /** The selected recipient has not been asked to run application migrations or processes. */
-  startRefusal?: 'frontend' | 'installation';
+  startRefusal?: 'frontend' | 'installation' | 'gateway';
   /** Available once the target release has a matching selection receipt. */
   manifestSha256?: string;
   /** An error recorded by the stop associated with this deployment. */
@@ -540,6 +544,9 @@ export interface ReleasePreservation {
   forward: string;
   rollback: string;
   direct?: DirectGatewayPair & { previousInfrastructure: string };
+  /** An exact stopped return after the gateway retained the incumbent configuration. */
+  unchangedGateway?: string;
+  gatewayLua?: import('../../infrastructure/gateway-lua-pair.js').GatewayLuaPair;
 }
 
 /** The proposed route binds an immutable build and a slot. Its actual

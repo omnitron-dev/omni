@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
+import { reverseLuaPair } from '../../apps/omnitron/src/infrastructure/gateway-lua-pair.ts';
 import { admittedDeployment, preservationFor, runningRelease, verifiedPreparation } from './stack.js';
 
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -8,7 +9,7 @@ const identity = receipt => ({ release: receipt.release, prepared: receipt.diges
 const matches = (source, ref) => source.release === ref?.release && source.digest === ref.prepared;
 
 export async function pinnedSource(projects, profile, ref) {
-  const { receipt } = await verifiedPreparation(projects, profile, ref.release);
+  const { receipt } = await verifiedPreparation(projects, profile, ref.release, ref.luaPreparation);
   if (!matches(receipt, ref)) throw Error('The original prepared source changed');
   return receipt;
 }
@@ -65,8 +66,15 @@ export async function reviewSwitch(projects, profile, current, next, recovery, p
 }
 
 function reversedInfrastructure(previous, back) {
+  const outbound = previous.gatewayLua, inbound = back.gatewayLua;
+  // preservationFor has bound this refusal to the original review and stop.
+  if (back.unchangedGateway !== undefined)
+    return outbound?.previousInfrastructure === back.infrastructure;
+  if (!reverseLuaPair(outbound, inbound) || (outbound && (outbound.previousInfrastructure !== back.infrastructure ||
+      inbound.previousInfrastructure !== previous.infrastructure))) return false;
   const a = previous.direct, b = back.direct;
-  if (!a || !b) return !a && !b && previous.infrastructure === back.infrastructure;
+  if (!a || !b)
+    return a === undefined && b === undefined && (outbound !== undefined || previous.infrastructure === back.infrastructure);
   return a.link === b.link && a.sourceGeneration !== b.sourceGeneration && a.previous === b.digest && a.digest === b.previous &&
     a.sourceTree === b.targetTree && a.targetTree === b.sourceTree &&
     a.previousInfrastructure === back.infrastructure && b.previousInfrastructure === previous.infrastructure;
@@ -82,14 +90,18 @@ function refusedBeforeLaunch(info, intent, profile, target) {
   if (!owns(op, intent, profile) || !op.startRefusal) return false;
   const stop = info.stopOperation;
   const kept = intent.transition === 'preserve';
-  if ((intent.transition && (!kept || op.startRefusal !== 'installation')) || intent.returnOf || !op.stopId || info.launchConfirmation ||
+  const gateway = op.startRefusal === 'gateway';
+  if ((intent.transition && (!kept || (!gateway && op.startRefusal !== 'installation'))) ||
+      (gateway && (!kept || intent.plan?.digest !== intent.review || !intent.preservation?.gatewayLua ||
+        !isDeepStrictEqual(intent.plan.preservation, intent.preservation) || intent.recovery)) ||
+      intent.returnOf || !op.stopId || info.launchConfirmation ||
       stop?.id !== op.stopId || stop.phase !== 'stopped' || stop.deploymentReview !== intent.review ||
-      op.error || stop.error || !stop.intentCommitted || !stop.completedAt || stop.keepInfrastructure !== (kept ? true : undefined) || stop.supersededAt || stop.returnedFrom ||
+      op.error || stop.error || stop.intentCommitted !== true || !stop.completedAt || stop.keepInfrastructure !== (kept ? true : undefined) || stop.supersededAt || stop.returnedFrom ||
       op.manifestSha256 !== target.manifestSha256 || info.selectedRelease?.id !== target.release ||
       info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
       op.recoveryRunId !== intent.recovery?.runId ||
       !(op.phase === 'starting' && op.startRefusal === 'frontend' ||
-        op.phase === 'selected' && op.startRefusal === 'installation'))
+        op.phase === 'selected' && (op.startRefusal === 'installation' || gateway)))
     throw Error('Conflicting pre-launch refusal. Inspect the recorded deployment');
   return { stopId: op.stopId, reason: op.startRefusal, completedAt: stop.completedAt };
 }
@@ -250,6 +262,7 @@ function requireReturnCause(info, intent, profile) {
   if (!cause || !hash(cause.manifestSha256) || (cause.plan && cause.plan.digest !== intent.returnOf))
     throw Error('Missing return evidence. Inspect the recorded deployment');
   const forward = { review: intent.returnOf, transition: intent.transition, target: intent.fallback, fallback: intent.target,
+    plan: cause.plan, preservation: cause.plan?.preservation,
     recovery: cause.recoveryRunId ? { runId: cause.recoveryRunId } : undefined };
   const target = { release: forward.target.release, manifestSha256: cause.manifestSha256 };
   if (cause.failure) return requireFailedLaunch(info, cause.failure, forward, profile, target);
@@ -308,7 +321,7 @@ export async function handoff(profile, projects, intent, save, progress, options
       if (plan.digest !== intent.review || plan.stop?.digest !== intent.stop ||
           (intent.returnOf && !owns(info.deploymentOperation, intent, profile) &&
            (plan.recoveryOf !== intent.plan?.recoveryOf || plan.reuseStopId !== intent.plan?.reuseStopId)) ||
-          !isDeepStrictEqual(preservationFor(plan, intent.transition).preservation, intent.preservation) ||
+          !isDeepStrictEqual(preservationFor(plan, intent.transition, intent.returnOf ? intent.cause : undefined).preservation, intent.preservation) ||
           plan.rollback.release !== intent.fallback.release || plan.rollback.prepared !== intent.fallback.prepared)
         throw Error('The saved deployment review was superseded');
     }
@@ -354,9 +367,9 @@ export async function handoff(profile, projects, intent, save, progress, options
       plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this failed launch');
   if (plan.reuseStopId !== (observed && intent.transition === 'preserve' ? observed.stopId : undefined))
     throw Error('The return does not match the confirmed application stop');
-  const reverseProof = preservationFor(plan, intent.transition);
+  const reverseProof = preservationFor(plan, intent.transition, { plan: intent.plan, refusal: observed });
   const previous = intent.preservation, back = reverseProof.preservation;
-  if (previous && (previous.owner !== back.owner || previous.inventory !== back.inventory ||
+  if (!!previous !== !!back || previous && (previous.owner !== back.owner || previous.inventory !== back.inventory ||
       !reversedInfrastructure(previous, back) || previous.forward !== back.rollback || previous.rollback !== back.forward ||
       previous.nextRoute !== back.previousRoute || previous.previousRoute !== back.nextRoute))
     throw Error('The return no longer matches the reviewed owner, infrastructure or release pair');

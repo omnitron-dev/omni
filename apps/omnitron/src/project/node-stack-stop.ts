@@ -78,7 +78,8 @@ export class NodeStackStop {
   private preparing = 0;
   constructor(private readonly store: Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>, private readonly ports: StackStopPorts) {}
   setRecipient(recipient: StopRecipient): void { this.recipient = recipient; }
-  get busy(): boolean { return this.preparing > 0 || this.active.size > 0; }
+  private readonly gatewayChanges = new Set<string>();
+  get busy(): boolean { return this.preparing > 0 || this.active.size > 0 || this.gatewayChanges.size > 0; }
 
   private records(): Records {
     const records = this.store.kvGetSync<Records>(RECORDS, { strict: true }) ?? {};
@@ -98,6 +99,8 @@ export class NodeStackStop {
     })[key]!;
   }
   assertMutable(scope?: StackExecutionScope): void {
+    if (scope ? this.gatewayChanges.has(stackExecutionKey(scope)) : this.gatewayChanges.size)
+      throw Error('A gateway transition owns the stopped allocation');
     const records = this.records();
     const keys = scope ? [stackExecutionKey(scope)] : Object.keys(records);
     for (const key of keys) {
@@ -107,6 +110,36 @@ export class NodeStackStop {
       }
     }
   }
+  /** Scope an in-place reload to the exact completed application stop.
+   * Re-observe the stopped owner and every retained container under the fence. */
+  async withStoppedGateway<T>(scope: StackExecutionScope, stop: string, id: string, inventory: string, work: () => Promise<T>) {
+    const key = stackExecutionKey(scope);
+    this.assertMutable(scope);
+    if (this.preparing) throw Error('A stop review is in progress');
+    this.gatewayChanges.add(key);
+    try {
+      const record = this.records()[key], plan = record?.plan, result = record?.receipt;
+      const apps = result?.applications;
+      if (!stop || !plan || record?.phase !== 'stopped' || record.suspended || record.provisioned || !plan.keepInfrastructure ||
+          !plan.applications || !plan.execution || plan.operationId !== stop || !result?.keepInfrastructure ||
+          result.outcome !== 'stopped' || result.operationId !== stop || result.removedContainers.length ||
+          !apps || apps.operationId !== stop || stackExecutionKey(plan.execution) !== stackExecutionKey(apps) ||
+          !isDeepStrictEqual(plan.audience, this.recipient?.audience) ||
+          result.authority?.nodeId !== plan.audience?.nodeId || result.authority?.clusterId !== plan.audience?.clusterId ||
+          stackExecutionKey(result) !== key || stackExecutionKey(plan) !== key ||
+          !plan.containers.some(c => c.id === id) || !inventory || provisionedInventory(plan.containers) !== inventory ||
+          !isDeepStrictEqual(result.keptContainers, plan.containers.map(c => c.id)))
+        throw Error('Gateway update requires the matching completed preservation stop');
+      const now = await this.inspect({ ...scope, applications: true, keepInfrastructure: true,
+        ...(this.recipient && { audience: this.recipient.audience }) }, false);
+      if (now.execution?.phase !== 'stopped' || now.execution.revision !== apps.revision ||
+          stackExecutionKey(now.execution) !== stackExecutionKey(apps) || now.definition !== plan.definition ||
+          provisionedInventory(now.containers) !== inventory || !isDeepStrictEqual(this.records()[key], record))
+        throw Error('Stopped gateway ownership changed');
+      return await work();
+    } finally { this.gatewayChanges.delete(key); }
+  }
+
   completedStop(scope: StackExecutionScope): { plan: NodeStackStopPlan; receipt: NodeStackStopReceipt } {
     const record = this.records()[stackExecutionKey(scope)];
     if (record?.phase !== 'stopped' || !record.receipt?.applications || !record.receipt.authority ||
@@ -227,6 +260,7 @@ export class NodeStackStop {
       planned.size === removed.size && receipt.removedContainers.every(id => planned.has(id));
   }
   async prepare(scope: NodeStackStopRequest): Promise<NodeStackStopPlan> {
+    if (this.gatewayChanges.has(stackExecutionKey(scope))) throw Error('Gateway change in progress');
     this.preparing++;
     try { return await this.preparePlan(scope); }
     finally { this.preparing--; }
@@ -275,6 +309,7 @@ export class NodeStackStop {
     }).plan;
   }
   execute(scope: NodeStackStopExecution): Promise<NodeStackStopReceipt> {
+    if (this.gatewayChanges.has(stackExecutionKey(scope))) return Promise.reject(Error('Gateway change in progress'));
     const key = stackExecutionKey(scope);
     if (scope.keepInfrastructure !== undefined && typeof scope.keepInfrastructure !== 'boolean') throw new Error('Invalid infrastructure retention mode');
     const active = this.active.get(key);

@@ -138,14 +138,18 @@ export class ShutdownCoordinator {
    * running. Clears the set on exit — handlers don't fire again on a
    * subsequent shutdown cycle.
    */
-  async runCleanupHandlers(): Promise<void> {
+  async runCleanupHandlers(run: (work: () => Promise<void>) => Promise<void> = work => work()): Promise<void> {
     const logger = this.deps.getLogger();
     for (const handler of this.cleanupHandlers) {
-      try {
-        await handler();
-      } catch (error) {
-        logger?.error({ error }, 'Cleanup handler failed');
-      }
+      // An ordinary rejection is settled. A deadline outside the handler
+      // must escape and prevent admission of the next cleanup.
+      await run(async () => {
+        try {
+          await handler();
+        } catch (error) {
+          logger?.error({ error }, 'Cleanup handler failed');
+        }
+      });
     }
     this.cleanupHandlers.clear();
   }
@@ -241,21 +245,19 @@ export class ShutdownCoordinator {
   }
 
   /**
-   * Construct a LifecycleController wired to this coordinator's timeouts,
-   * logger, and phase-event bridge. Both shutdown paths build the
-   * controller the same way — the ONLY difference is which tasks get
-   * registered (see `executeViaController` vs `runUserTasks`).
+   * A bounded direct stop passes the time left after drain and hooks.
+   * Signal shutdown and unbounded callers use the configured budget.
    *
    * `exitOverride: () => false` — the Application owns `process.exit`;
    * suppress the controller's own exit so it never races the outer
    * shutdown() / stop() exit path.
    */
-  private buildController(): LifecycleController {
+  private buildController(timeoutMs = this.deps.shutdownTimeoutMs): LifecycleController {
     return new LifecycleController({
-      bucketTimeoutMs: this.deps.shutdownTimeoutMs,
-      totalTimeoutMs: this.deps.shutdownTimeoutMs,
+      bucketTimeoutMs: timeoutMs,
+      totalTimeoutMs: timeoutMs,
       forceKillBufferMs: 1_000,
-      defaultTaskTimeoutMs: this.deps.shutdownTimeoutMs,
+      defaultTaskTimeoutMs: timeoutMs,
       logger: this.adaptLogger(),
       onPhaseEvent: (e) => this.handlePhaseEvent(e),
       exitOverride: () => false,
@@ -308,9 +310,9 @@ export class ShutdownCoordinator {
    * the di-stop, and cleanup is run by stop() itself afterwards — adding
    * them here would recurse / double-run.
    */
-  async runUserTasks(reason: ShutdownReason, details?: unknown): Promise<void> {
+  async runUserTasks(reason: ShutdownReason, details?: unknown, timeoutMs?: number): Promise<void> {
     if (this.tasks.size === 0) return;
-    const controller = this.buildController();
+    const controller = this.buildController(timeoutMs);
     for (const task of this.tasks.values()) {
       controller.register({ ...task, parallel: false });
     }

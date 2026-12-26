@@ -46,6 +46,8 @@ Service and method transport restrictions intersect. Protected calls require a c
 
 Logger destinations may be asynchronous. Await their flush during shutdown; network delivery and an application's own buffered output are not durable merely because a logging call returned.
 
+For a direct graceful stop, `await app.stop({ timeout: 60_000 })` gives the entire operation one 60-second budget. Draining requests and running stop hooks consume part of that budget before shutdown tasks begin. Instance destruction, module shutdown, transport shutdown and cleanup share the remainder. A shorter task or hook timeout still applies. A signal-driven shutdown uses `gracefulShutdownTimeout`, which defaults to 30 seconds.
+
 Shutdown tasks share one phased controller and deadline policy. A task timeout leaves its completion unknown: later teardown stops and shutdown reports failure instead of closing resources the task may still use. A settled, noncritical error is reported while other cleanup continues. Embedded hosts must handle incomplete shutdown explicitly; a JavaScript timeout cannot terminate arbitrary work or undo a remote effect.
 
 ## Documentation

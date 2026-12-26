@@ -331,12 +331,12 @@ export class LifecycleController {
     }, forceKillAt);
     this.forceKillTimer.unref(); // don't keep the loop alive on its own
 
-    const overallStart = Date.now();
+    const overallStart = performance.now();
     let aggregateError: unknown = null;
 
     try {
       for (const phase of PHASE_ORDER) {
-        const elapsed = Date.now() - overallStart;
+        const elapsed = Math.floor(performance.now() - overallStart);
         const remaining = this.opts.totalTimeoutMs - elapsed;
         if (remaining <= 0) {
           this.opts.logger?.warn?.({ phase, elapsed }, 'total shutdown deadline reached — skipping remaining phases');
@@ -384,7 +384,7 @@ export class LifecycleController {
       });
     if (phaseTasks.length === 0) return;
 
-    const phaseStart = Date.now();
+    const phaseStart = performance.now();
     this.emitPhaseEvent({ phase, kind: 'phase-start' });
     this.opts.logger?.info?.(
       { phase, tasks: phaseTasks.length, deadlineMs: phaseDeadlineMs },
@@ -410,16 +410,19 @@ export class LifecycleController {
     // Sequential tasks fire only if we still have budget; each gets
     // whatever's left of the phase budget.
     for (const task of sequentialBatch) {
-      const used = Date.now() - phaseStart;
+      const used = Math.floor(performance.now() - phaseStart);
       const remaining = phaseDeadlineMs - used;
       if (remaining <= 0) {
-        this.emitPhaseEvent({ phase, kind: 'phase-timeout', taskName: task.name });
-        throw new LifecycleTimeoutError(phase, task.name, phaseDeadlineMs);
+        // This task never started. Do not attribute the delay to it.
+        this.emitPhaseEvent({ phase, kind: 'phase-timeout', durationMs: used });
+        throw new LifecycleTimeoutError(phase, undefined, phaseDeadlineMs);
       }
-      await this.raceWithDeadline(this.runTask(task, reason, details), remaining, phase);
+      // A sequential task is the sole owner of the remaining budget. Use a
+      // single named timer, so an expired phase cannot later emit task-finish.
+      await this.runTask(task, reason, details, remaining);
     }
 
-    const durationMs = Date.now() - phaseStart;
+    const durationMs = Math.floor(performance.now() - phaseStart);
     this.emitPhaseEvent({ phase, kind: 'phase-finish', durationMs });
     this.opts.logger?.info?.({ phase, durationMs }, 'lifecycle: phase finished');
   }
@@ -429,21 +432,26 @@ export class LifecycleController {
    * the controller default). Wraps every error so the caller can tell
    * "critical" from "ordinary" without re-inspecting the task record.
    */
-  private async runTask(task: TaskRecord, reason: ShutdownReason, details: unknown): Promise<void> {
-    const taskTimeoutMs = task.timeout ?? this.opts.defaultTaskTimeoutMs;
-    const taskStart = Date.now();
+  private async runTask(task: TaskRecord, reason: ShutdownReason, details: unknown, remaining = Infinity): Promise<void> {
+    const taskTimeoutMs = Math.min(task.timeout ?? this.opts.defaultTaskTimeoutMs, remaining);
+    const taskStart = performance.now();
     this.emitPhaseEvent({ phase: task.phase, kind: 'task-start', taskName: task.name });
     try {
       await this.raceWithDeadline(
-        Promise.resolve(task.handler(reason, details)),
+        Promise.resolve().then(() => task.handler(reason, details)),
         taskTimeoutMs,
         task.phase,
         task.name,
       );
-      const durationMs = Date.now() - taskStart;
+      const durationMs = Math.floor(performance.now() - taskStart);
+      // A blocked event loop can settle the hook before the overdue timer runs.
+      if (durationMs >= taskTimeoutMs) {
+        this.emitPhaseEvent({ phase: task.phase, kind: 'phase-timeout', taskName: task.name, durationMs });
+        throw new LifecycleTimeoutError(task.phase, task.name, taskTimeoutMs);
+      }
       this.emitPhaseEvent({ phase: task.phase, kind: 'task-finish', taskName: task.name, durationMs });
     } catch (err) {
-      const durationMs = Date.now() - taskStart;
+      const durationMs = Math.floor(performance.now() - taskStart);
       this.emitPhaseEvent({ phase: task.phase, kind: 'task-error', taskName: task.name, durationMs, error: err });
       this.opts.logger?.error?.({ err, taskName: task.name, phase: task.phase }, 'lifecycle: task failed');
       // A rejected hook has settled; a timed-out hook may still own resources.
@@ -470,7 +478,7 @@ export class LifecycleController {
     let timer: NodeJS.Timeout | null = null;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        this.emitPhaseEvent({ phase, kind: 'phase-timeout', ...(taskName ? { taskName } : {}) });
+        this.emitPhaseEvent({ phase, kind: 'phase-timeout', durationMs: timeoutMs, ...(taskName ? { taskName } : {}) });
         reject(new LifecycleTimeoutError(phase, taskName, timeoutMs));
       }, timeoutMs);
     });

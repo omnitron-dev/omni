@@ -601,6 +601,30 @@ export class Application implements IApplication {
   }
 
   private async _doStop(options: IShutdownOptions = {}): Promise<void> {
+    // A direct, bounded stop (notably backend handoff) owns ONE deadline.
+    // Signal shutdown already has an outer controller. Force retains its
+    // best-effort per-step limits.
+    const stopTimeout = options.timeout;
+    const deadline = !options.force && !this._shutdown.isShuttingDown && stopTimeout !== undefined &&
+      Number.isFinite(stopTimeout) && stopTimeout > 0 ? performance.now() + stopTimeout : undefined;
+    let deadlineError: Error | undefined;
+    const remaining = (operation: string) => {
+      if (deadline === undefined) return undefined;
+      const ms = Math.ceil(deadline - performance.now());
+      if (ms > 0) return ms;
+      deadlineError = Errors.timeout(operation, stopTimeout!);
+      throw deadlineError;
+    };
+    const step = async <T>(operation: string, work: () => T, limit?: number): Promise<Awaited<T>> => {
+      const left = remaining(operation);
+      const ms = left === undefined ? limit : Math.min(left, limit || left);
+      if (!ms) return await work();
+      const error = Errors.timeout(operation, ms);
+      if (left !== undefined) deadlineError = error;
+      const result = await withTimeout(Promise.resolve().then(work), ms, error);
+      remaining(operation); // Synchronous work can delay the timer.
+      return result;
+    };
     this._logger?.info({ options }, 'Application stopping');
     // First, before anything else runs: no new inbound call reaches a service
     // from here on, and the ones already running finish before a single
@@ -616,12 +640,10 @@ export class Application implements IApplication {
     try {
       this._events.emit(ApplicationEvent.Stopping);
 
-      const drained = await drain;
+      const drained = await step('Inbound drain', () => drain);
       if (drained && !drained.drained) {
         this._logger?.warn({ left: drained.left }, 'Inbound calls still running at the drain ceiling — stopping anyway');
       }
-
-      const stopTimeout = options.timeout;
 
       // Stop hooks (in reverse-registration order).
       if (!options.force || stopTimeout) {
@@ -629,17 +651,8 @@ export class Application implements IApplication {
           const hook = this._lifecycle.stopHooks[i]!;
           this._logger?.debug({ hook: hook.name }, 'Running stop hook');
           try {
-            const promise = Promise.resolve(hook.handler());
-            const timeout = stopTimeout || hook.timeout;
-            if (timeout) {
-              await withTimeout(
-                promise,
-                timeout,
-                Errors.timeout(`Stop hook ${hook.name || 'unnamed'}`, timeout),
-              );
-            } else if (!options.force) {
-              await promise;
-            }
+            await step(`Stop hook ${hook.name || 'unnamed'}`, () => hook.handler(),
+              deadline === undefined ? stopTimeout || hook.timeout : hook.timeout);
           } catch (error) {
             if (!options.force) throw error;
             this._logger?.warn({ error, hook: hook.name }, 'Ignoring stop hook error due to force stop');
@@ -655,7 +668,7 @@ export class Application implements IApplication {
       // failing critical task can't block the teardown that follows.
       if (!this._shutdown.isShuttingDown && this._shutdown.hasTasks) {
         try {
-          await this._shutdown.runUserTasks(ShutdownReason.Manual, options);
+          await this._shutdown.runUserTasks(ShutdownReason.Manual, options, remaining('Shutdown tasks'));
         } catch (error) {
           if (!options.force) throw error;
           this._logger?.warn({ error }, 'Ignoring shutdown-task error due to force stop');
@@ -686,14 +699,10 @@ export class Application implements IApplication {
         this._logger?.debug('Skipping container instance teardown due to force stop without timeout');
       } else {
         try {
-          const teardown = this._container.destroyInstances();
-          if (stopTimeout) {
-            await withTimeout(teardown, stopTimeout, Errors.timeout('Container instance teardown', stopTimeout));
-          } else {
-            await teardown;
-          }
+          await step('Container instance teardown', () => this._container.destroyInstances(), stopTimeout);
           this._logger?.debug('Container instance teardown completed');
         } catch (error) {
+          if (deadlineError && error === deadlineError) throw error;
           this._logger?.warn({ error }, 'Container instance teardown failed');
         }
       }
@@ -711,22 +720,13 @@ export class Application implements IApplication {
                 'Skipping module stop due to force stop without timeout',
               );
             } else {
-              const promise = Promise.resolve(module.onStop(this));
-              if (stopTimeout) {
-                await withTimeout(
-                  promise,
-                  stopTimeout,
-                  Errors.timeout(`Module ${module.name} stop`, stopTimeout),
-                );
-              } else {
-                await promise;
-              }
+              await step(`Module ${module.name} stop`, () => module.onStop!(this), stopTimeout);
             }
           }
-          if (module.onDestroy && !options.force) await module.onDestroy();
+          if (module.onDestroy && !options.force) await step(`Module ${module.name} destroy`, () => module.onDestroy!());
         } catch (error) {
           this._logger?.error({ error, module: module.name }, 'Module stop failed');
-          if (error instanceof Error && error.message.includes('timed out')) {
+          if ((deadlineError && error === deadlineError) || (error instanceof Error && error.message.includes('timed out'))) {
             if (!options.force) throw error;
             this._logger?.warn(
               { module: module.name },
@@ -741,9 +741,6 @@ export class Application implements IApplication {
         this._logger?.debug({ module: module.name }, 'Module stopped');
       }
 
-      this._logger?.info('Application stopped successfully');
-      if (gate) this._logger?.info({ refused: gate.refused }, 'Inbound calls refused while stopping');
-
       // Stop Netron + logger (in that order — logger flushes from the
       // shutdown task list).
       if (this._container.has(NETRON_TOKEN)) {
@@ -751,11 +748,12 @@ export class Application implements IApplication {
           const netron = this._container.resolve(NETRON_TOKEN) as Netron;
           if (netron) {
             this._logger?.debug({ module: 'Netron' }, 'Stopping Netron service');
-            await netron.stop();
+            await step('Netron stop', () => netron.stop());
             this._events.emit(ApplicationEvent.ModuleStopped, { module: 'netron' });
             this._logger?.info({ module: 'Netron' }, 'Netron service stopped');
           }
         } catch (error) {
+          if (deadlineError && error === deadlineError) throw error;
           this._logger?.warn({ error }, 'Error stopping Netron service');
         }
       }
@@ -769,7 +767,7 @@ export class Application implements IApplication {
 
       // Cleanup handlers (unless already invoked by shutdown coordinator).
       if (!this._shutdown.isShuttingDown && this._shutdown.hasCleanupHandlers) {
-        await this._shutdown.runCleanupHandlers();
+        await this._shutdown.runCleanupHandlers(work => step('Cleanup handler', work));
       }
 
       // ALWAYS tear down process listeners. The legacy gate
@@ -779,7 +777,10 @@ export class Application implements IApplication {
 
       // Give pino-pretty a tick to flush its output buffer.
       await new Promise((resolve) => setImmediate(resolve));
+      remaining('Application stop');
 
+      this._logger?.info('Application stopped successfully');
+      if (gate) this._logger?.info({ refused: gate.refused }, 'Inbound calls refused while stopping');
       this.setState(ApplicationState.Stopped);
       this._lifecycle.markStopped();
       this._events.emit(ApplicationEvent.Stopped);
@@ -1351,10 +1352,11 @@ export class Application implements IApplication {
  * by start/stop hook running and module-stop bounded waits.
  */
 function withTimeout<T>(promise: Promise<T>, timeout: number, timeoutError: Error): Promise<T> {
+  let timer: NodeJS.Timeout;
   return Promise.race([
     promise,
-    new Promise<T>((_, reject) => setTimeout(() => reject(timeoutError), timeout)),
-  ]);
+    new Promise<T>((_, reject) => { timer = setTimeout(() => reject(timeoutError), timeout); }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 /**

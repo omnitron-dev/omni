@@ -120,6 +120,9 @@ export type OnContainerCreated = (name: string, id: string) => void;
 
 export class InfrastructureService {
   private preservation: ExistingInfrastructureReview | undefined;
+  // Preserve the original authority for handoff and rollback. A freshly proved
+  // canonical observation is local to this monitor and this exact approval.
+  private readonly handoffObservations = new WeakMap<ExistingInfrastructureReview, ExistingInfrastructureReview>();
   private preservationPending = false;
   private readonly retiredStacks = new Set<string>();
   private desiredContainers: ResolvedContainer[] = [];
@@ -416,7 +419,8 @@ export class InfrastructureService {
   async verifyPreservation(): Promise<ExistingInfrastructureReview> {
     if (!this.preservation?.digest) throw new Error('Infrastructure has no preserved native binding');
     const observed = await reviewExistingContainers(this.desiredContainers, undefined, this.preservation.scope);
-    if (observed.digest !== this.preservation.digest) throw preservationFailure('Preserved native infrastructure changed', observed, this.preservation);
+    const baseline = this.handoffObservations.get(this.preservation) ?? this.preservation;
+    if (observed.digest !== baseline.digest) throw preservationFailure('Preserved native infrastructure changed', observed, baseline);
     return observed;
   }
 
@@ -552,12 +556,15 @@ export class InfrastructureService {
   /** Read-only adoption check shared by candidate preflight and actual ownership transfer. */
   static async validateHandoff(snapshot: InfrastructureHandoffState): Promise<{
     state: InfrastructureState; observations: Array<{ name: string; containerId: string | null }>;
+    canonicalObservation?: ExistingInfrastructureReview;
   }> {
     if (snapshot.preservation) {
-      const { review, state } = await inspectExistingInfrastructure(snapshot.containers, undefined, snapshot.preservation.scope);
-      if (!review.digest || review.digest !== snapshot.preservation.digest)
+      const { review, state, verifiedHandoffOrder } = await inspectExistingInfrastructure(
+        snapshot.containers, undefined, snapshot.preservation.scope, snapshot.preservation);
+      if (!review.digest || (review.digest !== snapshot.preservation.digest && !verifiedHandoffOrder))
         throw preservationFailure('Preserved infrastructure changed during handoff', review, snapshot.preservation);
-      return { state, observations: review.containers.map(container => ({ name: container.name, containerId: container.id })) };
+      return { state, observations: review.containers.map(container => ({ name: container.name, containerId: container.id })),
+        ...(verifiedHandoffOrder && { canonicalObservation: review }) };
     }
     const state = structuredClone(snapshot.state);
     const observations = await InfrastructureService.validateHandoffContainers(snapshot.containers,
@@ -582,6 +589,8 @@ export class InfrastructureService {
     service.usingGlobalOmnitronPg = snapshot.usingGlobalOmnitronPg;
     service.handoffMonitoring = snapshot.monitoring;
     service.preservation = snapshot.preservation;
+    if (service.preservation && validated.canonicalObservation)
+      service.handoffObservations.set(service.preservation, validated.canonicalObservation);
     service.preservationPending = snapshot.preservationPending === true;
     service.ownershipFrozen = true;
     return service;
@@ -1249,7 +1258,7 @@ export class InfrastructureService {
     if (this.preservation) {
       const { review, state } = await inspectExistingInfrastructure(this.desiredContainers, undefined, this.preservation.scope);
       if (this.ownershipFrozen || this.definitionChanging) return;
-      const issues = preservationIssues(this.preservation, review);
+      const issues = preservationIssues(this.handoffObservations.get(this.preservation) ?? this.preservation, review);
       if (issues.length && !isDeepStrictEqual(issues, this.state.preservationIssues)) {
         this.logger.warn({ scope: this.preservation.scope, issues }, 'Infrastructure differs from the approved preservation review');
       }

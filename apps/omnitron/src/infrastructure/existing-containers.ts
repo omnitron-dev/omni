@@ -112,6 +112,12 @@ function configurationMismatch(desired: ResolvedContainer, native: Native, image
   if (Object.entries(desired.labels).some(([key, value]) => config.Labels?.[key] !== value)) return 'stack ownership differs';
   // Native mount paths cannot prove which bytes a daemon loaded at creation.
   // Existing intent is usable only when its complete current spec reproduces the receipt.
+  // A missing template or unreadable Lua tree leaves the resolver without a digest.
+  // A service name alone does not establish that it uses the gateway preset.
+  if (!desired.configDigest && desired.labels['omnitron.service'] === 'gateway' &&
+      desired.volumes.some(volume => volume.target === '/etc/nginx/templates/nginx.conf') &&
+      desired.volumes.some(volume => volume.target === '/docker-entrypoint.sh'))
+    return 'mounted gateway configuration cannot be proved without a content digest';
   if (desired.configDigest && !moduleAttested && config.Labels?.['omnitron.spec-hash'] !== containerSpecHash(desired))
     return 'mounted configuration content cannot be proved from this spec receipt';
   if (!isDeepStrictEqual(environment(config.Env), { ...environment(image['Config'].Env ?? []), ...desired.environment })) return 'environment differs';
@@ -161,16 +167,35 @@ function configurationMismatch(desired: ResolvedContainer, native: Native, image
 }
 
 export function nativeFingerprint(native: Native): string {
-  // Health probe timestamps and counters are observations, not resource identity.
-  const { Labels: labels, ...config } = native['Config'];
-  const { ["omnitron.spec-hash"]: _hash, ...ownership } = labels ?? {};
   // Docker enumerates mounts from a destination-keyed map. Keep every field
   // and duplicate intact for verification, without reordering the observation.
   const mounts = native['Mounts'] as Native[] | null | undefined;
   const byTarget = mounts && mounts.length > 1 ? [...mounts].sort((a, b) =>
     a['Destination'] < b['Destination'] ? -1 : a['Destination'] > b['Destination'] ? 1 : 0) : mounts;
+  return fingerprintWithMounts(native, byTarget);
+}
+
+function fingerprintWithMounts(native: Native, mounts: unknown): string {
+  // Health probe timestamps and counters are observations, not resource identity.
+  const { Labels: labels, ...config } = native['Config'];
+  const { ['omnitron.spec-hash']: _hash, ...ownership } = labels ?? {};
   return stackDefinitionFingerprint([native['Id'], native['Image'], native['State'].StartedAt,
-    { ...config, Labels: ownership }, native['HostConfig'], byTarget, native['NetworkSettings']]);
+    { ...config, Labels: ownership }, native['HostConfig'], mounts, native['NetworkSettings']]);
+}
+
+/** A pre-sort backend hashed Docker's original enumeration. Require one exact
+ * historical receipt over the same fully verified inspection. Never select a
+ * different representation per member or search for a matching permutation. */
+function matchesHandoffOrder(desired: readonly ResolvedContainer[], approved: ExistingInfrastructureReview,
+  current: ExistingInfrastructureReview, observed: Native[]): boolean {
+  const byId = new Map(observed.map(member => [member['Id'], member]));
+  if (!approved.digest || !current.digest || byId.size !== observed.length || byId.size !== current.containers.length) return false;
+  const prior = { ...current, containers: current.containers.map(member => {
+    const native = byId.get(member.id)!;
+    return { ...member, fingerprint: fingerprintWithMounts(native, native['Mounts']) };
+  }) };
+  prior.digest = preservationDigest(desired, prior);
+  return isDeepStrictEqual(prior, approved);
 }
 
 /** Read the same native evidence for preview and apply, including the complete predicted configuration. */
@@ -295,7 +320,8 @@ export function reviewPreservedInventory(scope: { project: string; stack: string
 
 /** Project the receipt and service states from a single complete Docker observation. */
 export async function inspectExistingInfrastructure(desired: readonly ResolvedContainer[], probes = existingContainerProbes,
-  scope?: { project: string; stack: string }): Promise<{ review: ExistingInfrastructureReview; state: InfrastructureState;
+  scope?: { project: string; stack: string }, handoff?: ExistingInfrastructureReview):
+  Promise<{ review: ExistingInfrastructureReview; state: InfrastructureState; verifiedHandoffOrder?: true;
     verifiedContainers?: Array<{ name: string; id: string }> }> {
   const review: ExistingInfrastructureReview = { protocol: 1, mode: 'preserve', digest: null, checks: [], containers: [] };
   const state: InfrastructureState = { ready: false, lastReconciled: new Date().toISOString(),
@@ -358,8 +384,15 @@ export async function inspectExistingInfrastructure(desired: readonly ResolvedCo
         state.services[declaration.name] = containerObservation(native, declaration.name, true);
       }
     }
-    if (review.checks.every(check => check.state === 'pass')) review.digest = preservationDigest(desired, review);
+    if (review.checks.every(check => check.state === 'pass')) {
+      review.digest = preservationDigest(desired, review);
+      if (handoff && review.digest !== handoff.digest && matchesHandoffOrder(desired, handoff, review, observed)) {
+        state.ready = true;
+        return { review, state, verifiedContainers, verifiedHandoffOrder: true };
+      }
+    }
   } catch {
+    review.digest = null;
     verifiedContainers.length = 0;
     review.checks.push({ code: 'infrastructure.preservation-unknown', resource: 'Infrastructure', state: 'unknown', message: 'Complete native infrastructure identity and specification could not be verified.' });
   }

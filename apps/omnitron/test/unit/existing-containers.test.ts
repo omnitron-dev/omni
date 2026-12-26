@@ -1,5 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
-import { existingContainerMismatch, inspectExistingInfrastructure, nativeFingerprint, preservationIssues, reconcileLegacyContainer, reviewExistingContainers } from '../../src/infrastructure/existing-containers.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { existingContainerMismatch, existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, preservationDigest,
+  preservationIssues, reconcileLegacyContainer, reviewExistingContainers } from '../../src/infrastructure/existing-containers.js';
+import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
+import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
 
@@ -139,6 +142,116 @@ describe('preservation from actual Docker resources', () => {
     f.native.Mounts.push({ ...f.volume });
     expect(nativeFingerprint(f.native)).not.toBe(fingerprint);
     expect(existingContainerMismatch(f.desired, f.native, f.image)).not.toBeNull();
+  });
+
+  describe('hot handoff from monitors using Docker mount order', () => {
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    async function handoff() {
+      const primary = imageVolume(), replica = imageVolume();
+      replica.desired.name = 'sample-dev-replica';
+      replica.native.Name = '/' + replica.desired.name;
+      replica.native.Id = 'd'.repeat(64);
+      const members = [primary, replica];
+      for (const member of members) member.native.Mounts.reverse();
+      const containers = members.map(member => member.desired);
+      const inspect = vi.spyOn(existingContainerProbes, 'inspect').mockImplementation(async () =>
+        members.map(member => member.native));
+      vi.spyOn(existingContainerProbes, 'image').mockResolvedValue(primary.image);
+      vi.spyOn(existingContainerProbes, 'inventory').mockImplementation(async () => ({
+        containers: members.map(member => ({ name: member.desired.name, id: member.native.Id })),
+      }));
+      const canonical = await reviewExistingContainers(containers);
+      expect(canonical.digest).toBeTruthy();
+      // Reproduce the old producer independently of the candidate's verifier.
+      const approved = structuredClone(canonical);
+      for (const [index, { native }] of members.entries()) {
+        const { Labels: labels, ...config } = native.Config;
+        const { ['omnitron.spec-hash']: _hash, ...ownership } = labels;
+        approved.containers[index]!.fingerprint = stackDefinitionFingerprint([native.Id, native.Image, native.State.StartedAt,
+          { ...config, Labels: ownership }, native.HostConfig, native.Mounts, native.NetworkSettings]);
+        expect(approved.containers[index]!.fingerprint).not.toBe(canonical.containers[index]!.fingerprint);
+      }
+      approved.digest = preservationDigest(containers, approved);
+      const logger = { warn: vi.fn() } as unknown as ConstructorParameters<typeof InfrastructureService>[0];
+      const incumbent = new InfrastructureService(logger, { config: {}, normalizedServices: {}, containers });
+      const snapshot = incumbent.captureRecoveryState();
+      incumbent.dispose();
+      snapshot.preservation = structuredClone(approved);
+      inspect.mockClear();
+      return { snapshot, approved, canonical, inspect, primary, replica, logger };
+    }
+
+    it('verifies one complete old observation and keeps the original approval during monitoring', async () => {
+      const { snapshot, approved, canonical, inspect, primary, logger } = await handoff();
+      const service = await InfrastructureService.adoptHandoff(logger, snapshot);
+      try {
+        expect(inspect).toHaveBeenCalledOnce();
+        expect(snapshot.preservation).toEqual(approved);
+        service.resumeAfterHandoff();
+        primary.native.Mounts.reverse();
+        expect(await service.verifyPreservation()).toEqual(canonical);
+        await service['healthSweep']();
+        expect(service.getState()).toMatchObject({ ready: true, preservationIssues: [] });
+        expect(service.captureRecoveryState().preservation).toEqual(approved);
+        primary.volume.Source = '/replaced';
+        await expect(service.verifyPreservation()).rejects.toThrow('Preserved native infrastructure changed');
+        await service['healthSweep']();
+        expect(service.getState().ready).toBe(false);
+      } finally { service.dispose(); }
+    });
+
+    it('returns the original receipt and rechecks the entire native observation on a return handoff', async () => {
+      const { snapshot, approved, canonical, primary, logger, inspect } = await handoff();
+      const original = structuredClone(approved);
+      const target = await InfrastructureService.adoptHandoff(logger, snapshot);
+      expect(() => target.captureRecoveryState()).toThrow('Infrastructure ownership is changing');
+      target.resumeAfterHandoff();
+      const returning = target.captureRecoveryState();
+      target.dispose();
+      expect(returning.preservation).toEqual(original);
+      const restored = await InfrastructureService.adoptHandoff(logger, structuredClone(returning));
+      try {
+        expect(inspect).toHaveBeenCalledTimes(2);
+        restored.resumeAfterHandoff();
+        expect(await restored.verifyPreservation()).toEqual(canonical);
+        expect(restored.captureRecoveryState().preservation).toEqual(original);
+        primary.volume.RW = false;
+        await expect(InfrastructureService.validateHandoff(returning)).rejects.toThrow('changed during handoff');
+      } finally { restored.dispose(); }
+    });
+
+    it('rejects a mixed approval even with a matching aggregate hash', async () => {
+      const { snapshot, canonical, inspect } = await handoff();
+      const mixed = snapshot.preservation!;
+      mixed.containers[1] = canonical.containers[1]!;
+      mixed.digest = preservationDigest(snapshot.containers, mixed);
+      await expect(InfrastructureService.validateHandoff(snapshot)).rejects.toThrow('changed during handoff');
+      expect(inspect).toHaveBeenCalledOnce();
+    });
+
+    it('never infers an old order and still accepts a canonical approval after reordering', async () => {
+      const { snapshot, canonical, primary } = await handoff();
+      primary.native.Mounts.reverse();
+      await expect(InfrastructureService.validateHandoff(snapshot)).rejects.toThrow('changed during handoff');
+      snapshot.preservation = canonical;
+      await expect(InfrastructureService.validateHandoff(snapshot)).resolves.toMatchObject({ state: { ready: true } });
+    });
+
+    it.each([
+      ['source', (f: ReturnType<typeof imageVolume>) => { f.volume.Source = '/other'; }],
+      ['permissions', (f: ReturnType<typeof imageVolume>) => { f.volume.RW = false; }],
+      ['propagation', (f: ReturnType<typeof imageVolume>) => { Object.assign(f.volume, { Propagation: 'shared' }); }],
+      ['duplicate destination', (f: ReturnType<typeof imageVolume>) => { f.native.Mounts.push({ ...f.volume }); }],
+      ['generation', (f: ReturnType<typeof imageVolume>) => { f.native.State.StartedAt = '2026-11-11T00:00:00Z'; }],
+      ['container ID', (f: ReturnType<typeof imageVolume>) => { f.native.Id = 'f'.repeat(64); }],
+      ['health', (f: ReturnType<typeof imageVolume>) => { f.native.State.Health.Status = 'unhealthy'; }],
+    ])('refuses changed %s on another member', async (_name, change) => {
+      const { snapshot, replica, inspect } = await handoff();
+      change(replica);
+      await expect(InfrastructureService.validateHandoff(snapshot)).rejects.toThrow('changed during handoff');
+      expect(inspect).toHaveBeenCalledOnce();
+    });
   });
 
   it('preserves the exact anonymous image volume across a stack restart review', async () => {
@@ -281,6 +394,25 @@ describe('preservation from actual Docker resources', () => {
     expect(review.digest).toBeNull();
     expect(state.services[f.desired.name]?.status).toBe('unknown');
     expect(state.services[f.desired.name]).not.toHaveProperty('containerId');
+  });
+
+  it('requires readable mounted configuration for the gateway template even with a matching creation label', async () => {
+    const f = fixture();
+    f.desired.labels['omnitron.service'] = 'gateway';
+    Object.assign(f.native.Config.Labels, f.desired.labels);
+    expect(existingContainerMismatch(f.desired, f.native, f.image)).toBeNull();
+    for (const target of ['/docker-entrypoint.sh', '/etc/nginx/templates/nginx.conf']) {
+      const source = '/config' + target;
+      f.desired.volumes.push({ source, target, readonly: true });
+      f.native.Mounts.push({ Type: 'bind', Name: '', Source: source, Destination: target, RW: false });
+    }
+    f.native.Config.Labels['omnitron.spec-hash'] = containerSpecHash(f.desired);
+    const { review } = await inspectExistingInfrastructure([f.desired], f.probes);
+    expect(review.digest).toBeNull();
+    expect(review.checks).toContainEqual(expect.objectContaining({ state: 'unknown', message: expect.stringContaining('without a content digest') }));
+    f.desired.configDigest = 'verified-files';
+    f.native.Config.Labels['omnitron.spec-hash'] = containerSpecHash(f.desired);
+    expect(existingContainerMismatch(f.desired, f.native, f.image)).toBeNull();
   });
 
   it('requires evidence for configuration bytes consumed by an existing container', async () => {

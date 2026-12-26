@@ -2020,6 +2020,21 @@ For a backend-only handoff with resident applications running, use
 `pnpm exec xec update local-check` followed by `pnpm exec xec update local-apply`.
 An explicit sealed `<dist>` is supported for this pair.
 
+During a hot handoff, the candidate checks every retained container against
+one current Docker observation. Earlier backends recorded mounts in Docker's
+enumeration order. If the canonical check differs, the candidate can verify
+the **whole** earlier receipt using that same observation in its original
+order. It never tries permutations or selects a different format per service.
+The monitor uses the canonical comparison for subsequent checks and retains
+the original approval for recovery and return. A return checks the resources
+again. If Docker no longer supplies the required evidence, handoff stops.
+
+This check cannot approve a modified gateway configuration. Preserving the
+gateway template requires a readable content digest. For a local working tree
+with changed bind mounts, compare the mounted files with the recorded launch
+before planning a separate configuration update. A running container alone
+cannot establish which configuration the workers loaded.
+
 During a hot handoff the serving backend pauses metric pulls and alert evaluations.
 It persists samples from any outstanding child pull while finishing the alert rule
 or sink transition already in progress. The next admitted backend resumes pending

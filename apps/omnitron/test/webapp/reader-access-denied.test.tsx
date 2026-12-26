@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
@@ -8,7 +8,7 @@ import type { ReactNode } from 'react';
 import '@testing-library/jest-dom/vitest';
 
 const rpc = vi.hoisted(() => ({
-  listSshKeys: vi.fn(), listNodes: vi.fn(), getMeshStatus: vi.fn(), getUptimeBar: vi.fn(), getCheckHistory: vi.fn(),
+  listSshKeys: vi.fn(), listNodes: vi.fn(), addNode: vi.fn(), updateNode: vi.fn(), getMeshStatus: vi.fn(), getUptimeBar: vi.fn(), getCheckHistory: vi.fn(),
   streamLogs: vi.fn(), queryTraces: vi.fn(), getServiceMap: vi.fn(),
 }));
 vi.mock('src/netron/client', () => ({ nodes: rpc, logs: rpc, traces: rpc, daemon: {}, project: {}, infra: {} }));
@@ -46,6 +46,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   grants.delete('OmnitronNodes.addNode');
+  grants.delete('OmnitronNodes.updateNode');
   grants.delete('OmnitronNodes.listSshKeys');
 });
 
@@ -147,6 +148,122 @@ it('denied SSH key discovery ignores a previous grant’s late reply and preserv
   await waitFor(() => expect(screen.queryByText('alpha')).toBeNull());
   expect(name).toBeVisible();
   expect(name).toHaveValue('in-progress');
+});
+
+const key = { name: 'Example key', path: '/example/identity', type: 'example' };
+it('never attaches a discovered SSH key implicitly to a new node or carries it to a different destination', async () => {
+  grants.add('OmnitronNodes.addNode');
+  grants.add('OmnitronNodes.listSshKeys');
+  rpc.listSshKeys.mockResolvedValue([key]);
+  render(view(<NodesPage />));
+  fireEvent.click(await screen.findByRole('button', { name: 'Add Node' }));
+  const dialog = within(await screen.findByRole('dialog'));
+  fireEvent.change(dialog.getByRole('textbox', { name: 'Name' }), { target: { value: 'beta' } });
+  const host = dialog.getByRole('textbox', { name: 'Host' });
+  fireEvent.change(host, { target: { value: 'one.invalid' } });
+  const picker = dialog.getByRole('combobox', { name: 'SSH Private Key' });
+  expect(picker).toHaveTextContent('No key selected');
+  fireEvent.mouseDown(picker);
+  fireEvent.click(await screen.findByRole('option', { name: /Example key/ }));
+  await waitFor(() => expect(picker).toHaveTextContent('Example key'));
+  fireEvent.change(host, { target: { value: 'two.invalid' } });
+  expect(picker).toHaveTextContent('No key selected');
+  fireEvent.click(dialog.getByRole('button', { name: 'Add Node' }));
+  await waitFor(() => expect(rpc.addNode).toHaveBeenCalledTimes(1));
+  expect(rpc.addNode.mock.calls[0]![0].host).toBe('two.invalid');
+  expect(rpc.addNode.mock.calls[0]![0].sshPrivateKey).toBeUndefined();
+});
+
+async function editNode(method: 'password' | 'key' = 'key', hasPassphrase = false) {
+  grants.add('OmnitronNodes.updateNode');
+  grants.add('OmnitronNodes.listSshKeys');
+  rpc.listSshKeys.mockResolvedValue([key]);
+  rpc.listNodes.mockResolvedValue([{ ...node('alpha'), sshPort: 22, daemonPort: 9700, runtime: 'node',
+    sshAuthMethod: method, sshPrivateKey: method === 'key' ? key.path : undefined,
+    hasPassword: method === 'password', hasPassphrase }]);
+  const root = render(view(<NodesPage />));
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit node alpha' }));
+  await screen.findByDisplayValue('host.invalid');
+  return root;
+}
+
+async function selectOption(field: string, name: RegExp) {
+  fireEvent.mouseDown(screen.getByRole('combobox', { name: field }));
+  fireEvent.click(await screen.findByRole('option', { name }));
+  await screen.findByRole('button', { name: 'Save' });
+}
+
+it.each(['key', 'password'] as const)('keeps the existing %s binding on rename without resubmitting credentials', async method => {
+  await editNode(method);
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'renamed' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(rpc.updateNode).toHaveBeenCalledOnce());
+  expect(rpc.updateNode.mock.calls[0]![0]).toMatchObject({ id: 'alpha', name: 'renamed', sshAuthMethod: method });
+  for (const field of ['sshPrivateKey', 'sshPassword', 'sshPassphrase']) expect(rpc.updateNode.mock.calls[0]![0][field]).toBeUndefined();
+});
+
+it('requires an explicit key for every changed SSH destination and drops choices after loss of discovery rights', async () => {
+  const root = await editNode();
+  const save = screen.getByRole('button', { name: 'Save' });
+  for (const [label, value] of [['Host', 'next.invalid'], ['SSH Port', '2222'], ['SSH User', 'other']] as const) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    expect(save).toBeDisabled();
+    expect(screen.queryByText('Keep stored key')).toBeNull();
+    expect(screen.getByLabelText('Key Passphrase')).toHaveValue('');
+    await selectOption('SSH Private Key', /Example key/);
+    expect(save).toBeEnabled();
+    fireEvent.change(screen.getByLabelText('Key Passphrase'), { target: { value: 'draft' } });
+  }
+  grants.delete('OmnitronNodes.listSshKeys');
+  root.rerender(view(<NodesPage />));
+  expect(save).toBeDisabled();
+  expect(screen.getByLabelText('Key Passphrase')).toHaveValue('');
+  expect(rpc.updateNode).not.toHaveBeenCalled();
+});
+
+it('requires explicit removal of the old passphrase when choosing an unencrypted key for another host', async () => {
+  await editNode('key', true);
+  fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'next.invalid' } });
+  await selectOption('SSH Private Key', /Example key/);
+  const save = screen.getByRole('button', { name: 'Save' });
+  expect(save).toBeDisabled();
+  fireEvent.click(screen.getByRole('checkbox', { name: /without a passphrase/ }));
+  fireEvent.click(save);
+  await waitFor(() => expect(rpc.updateNode).toHaveBeenCalledWith(expect.objectContaining({
+    id: 'alpha', host: 'next.invalid', sshPrivateKey: key.path, sshPassphrase: '',
+  })));
+});
+
+it('cannot swap a stored key for a blank password or reuse a draft after changing the SSH account', async () => {
+  await editNode();
+  await selectOption('Auth Method', /^Password$/);
+  const save = screen.getByRole('button', { name: 'Save' });
+  const password = screen.getByLabelText('SSH Password');
+  expect(save).toBeDisabled();
+  fireEvent.change(password, { target: { value: 'first draft' } });
+  expect(save).toBeEnabled();
+  fireEvent.change(screen.getByLabelText('SSH User'), { target: { value: 'other' } });
+  expect(password).toHaveValue('');
+  expect(save).toBeDisabled();
+  fireEvent.change(password, { target: { value: 'replacement' } });
+  fireEvent.click(save);
+  await waitFor(() => expect(rpc.updateNode).toHaveBeenCalledWith(expect.objectContaining({
+    id: 'alpha', sshAuthMethod: 'password', sshUser: 'other', sshPassword: 'replacement',
+  })));
+  expect(rpc.updateNode.mock.calls[0]![0].sshPrivateKey).toBeUndefined();
+});
+
+it('cannot replace a saved password with key authentication until a key is chosen', async () => {
+  await editNode('password');
+  await selectOption('Auth Method', /^SSH Key$/);
+  const save = screen.getByRole('button', { name: 'Save' });
+  expect(save).toBeDisabled();
+  await selectOption('SSH Private Key', /Example key/);
+  fireEvent.click(save);
+  await waitFor(() => expect(rpc.updateNode).toHaveBeenCalledWith(expect.objectContaining({
+    id: 'alpha', sshAuthMethod: 'key', sshPrivateKey: key.path,
+  })));
+  expect(rpc.updateNode.mock.calls[0]![0].sshPassword).toBeUndefined();
 });
 
 it('denied history clears an old check time while leaving the readable uptime bar', async () => {

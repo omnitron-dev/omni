@@ -17,6 +17,12 @@ Choose **Omnitron** in the header for the controller, or choose a project and op
 
 Viewer, operator and administrator describe the usual progression from observation through application operations to account and host administration. Console uses the signed-in account's allowed methods from `OmnitronAccess.describe`. Netron checks each invocation. A detail link can work without list access. A refresh that cannot verify access withdraws the grants. An operation already submitted may still complete.
 
+### Edit a node's SSH destination
+
+In **Nodes**, set the host, SSH port, account and sign-in method before choosing a key or entering a password. Changing any of these fields clears credentials entered in the form. A newly discovered key is never selected automatically. When you edit an existing destination, **Save** requires an explicit credential for the new destination.
+
+Renaming a node keeps its current credentials. To replace a protected key, enter the new passphrase or explicitly confirm that the new key needs none. Losing access to key discovery clears the selection and its passphrase while preserving the rest of the draft.
+
 ### Check backups before maintenance
 
 In the system workspace open **Infrastructure → Backups**. Each tab makes its own read when opened. Use **Refresh** for a new observation. An unavailable reading hides the previous rows.

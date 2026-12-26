@@ -28,6 +28,8 @@ import TextField from '@mui/material/TextField';
 import MenuItem from '@mui/material/MenuItem';
 import Select from '@mui/material/Select';
 import FormControl from '@mui/material/FormControl';
+import FormControlLabel from '@mui/material/FormControlLabel';
+import Checkbox from '@mui/material/Checkbox';
 import InputLabel from '@mui/material/InputLabel';
 import Divider from '@mui/material/Divider';
 import LinearProgress from '@mui/material/LinearProgress';
@@ -1741,12 +1743,14 @@ function formatUptime(ms: number): string {
 interface NodeFormData {
   name: string; host: string; sshPort: number; sshUser: string;
   sshAuthMethod: 'password' | 'key'; sshPrivateKey: string; sshPassphrase: string; sshPassword: string;
+  clearPassphrase: boolean;
   runtime: 'node' | 'bun'; daemonPort: number; tags: string;
 }
 
+const EMPTY_SSH_DRAFT = { sshPrivateKey: '', sshPassphrase: '', sshPassword: '', clearPassphrase: false };
 const INITIAL_FORM: NodeFormData = {
   name: '', host: '', sshPort: 22, sshUser: 'root', sshAuthMethod: 'key',
-  sshPrivateKey: '', sshPassphrase: '', sshPassword: '', runtime: 'node', daemonPort: 9700, tags: '',
+  ...EMPTY_SSH_DRAFT, runtime: 'node', daemonPort: 9700, tags: '',
 };
 
 function NodeDialog({ open, onClose, onSubmit, editNode, sshKeys, loading, error, onDismissError }: {
@@ -1756,12 +1760,13 @@ function NodeDialog({ open, onClose, onSubmit, editNode, sshKeys, loading, error
 }) {
   const [form, setForm] = useState<NodeFormData>(INITIAL_FORM);
   useEffect(() => {
-    if (!open) return;
+    if (!open) { setForm(INITIAL_FORM); return; }
     if (editNode) {
       setForm({
         name: editNode.name, host: editNode.host, sshPort: editNode.sshPort,
         sshUser: editNode.sshUser, sshAuthMethod: editNode.sshAuthMethod,
-        sshPrivateKey: editNode.sshPrivateKey ?? '', sshPassphrase: '', sshPassword: '',
+        // An omitted key keeps the binding. Supplying a path explicitly authorizes use at this destination.
+        ...EMPTY_SSH_DRAFT,
         runtime: editNode.runtime, daemonPort: editNode.daemonPort, tags: editNode.tags.join(', '),
       });
     } else {
@@ -1771,14 +1776,29 @@ function NodeDialog({ open, onClose, onSubmit, editNode, sshKeys, loading, error
 
   // A change in discovery rights cannot discard an unrelated draft.
   useEffect(() => {
-    if (!open || editNode) return;
-    setForm(previous => sshKeys.some(key => key.path === previous.sshPrivateKey)
-      ? previous : { ...previous, sshPrivateKey: sshKeys[0]?.path ?? '' });
-  }, [editNode, sshKeys, open]);
+    if (!open) return;
+    setForm(previous => {
+      if (previous.sshAuthMethod !== 'key' || !previous.sshPrivateKey ||
+          sshKeys.some(key => key.path === previous.sshPrivateKey)) return previous;
+      return { ...previous, ...EMPTY_SSH_DRAFT };
+    });
+  }, [sshKeys, open]);
 
-  const up = (f: keyof NodeFormData, v: string | number) => setForm((p) => ({ ...p, [f]: v }));
+  const up = (field: keyof NodeFormData, value: string | number) => setForm(previous => {
+    if (previous[field] === value) return previous;
+    const reset = field === 'sshAuthMethod' || field === 'sshPrivateKey' ||
+      field === 'host' || field === 'sshPort' || field === 'sshUser';
+    return { ...previous, ...(reset && EMPTY_SSH_DRAFT), [field]: value };
+  });
   const isEdit = !!editNode;
-  const canSubmit = form.name.trim() && form.host.trim();
+  const rebind = editNode && (editNode.host !== form.host.trim() || editNode.sshPort !== form.sshPort ||
+    editNode.sshUser !== form.sshUser.trim() || editNode.sshAuthMethod !== form.sshAuthMethod);
+  const keepKey = !rebind && Boolean(editNode?.hasPrivateKey || editNode?.sshPrivateKey);
+  const replacePassphrase = editNode?.hasPassphrase && form.sshAuthMethod === 'key' && Boolean(form.sshPrivateKey);
+  const listedKey = !!form.sshPrivateKey && sshKeys.some(key => key.path === form.sshPrivateKey);
+  const canSubmit = form.name.trim() && form.host.trim() && (!form.sshPrivateKey || listedKey) &&
+    (!rebind || (form.sshUser.trim() && (form.sshAuthMethod === 'key' ? listedKey : form.sshPassword))) &&
+    (!replacePassphrase || form.sshPassphrase || form.clearPassphrase);
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
@@ -1803,12 +1823,16 @@ function NodeDialog({ open, onClose, onSubmit, editNode, sshKeys, loading, error
               </Select>
             </FormControl>
           </Stack>
+          {rebind && <FormAlert severity="warning">
+            SSH destination or sign-in method changed. {form.sshAuthMethod === 'key'
+              ? 'Select a key for this destination.' : 'Enter the password for this destination.'} Saving replaces the previous SSH credentials.
+          </FormAlert>}
           {form.sshAuthMethod === 'key' ? (
             <>
               <FormControl fullWidth>
-                <InputLabel shrink={editNode?.hasPrivateKey || undefined}>SSH Private Key</InputLabel>
-                <Select value={form.sshPrivateKey} label="SSH Private Key" displayEmpty={Boolean(editNode?.hasPrivateKey)} inputProps={{ 'aria-label': 'SSH Private Key' }} onChange={(e) => up('sshPrivateKey', e.target.value as string)}>
-                  {editNode?.hasPrivateKey && <MenuItem value="">Keep stored key</MenuItem>}
+                <InputLabel shrink>SSH Private Key</InputLabel>
+                <Select value={listedKey ? form.sshPrivateKey : ''} label="SSH Private Key" displayEmpty inputProps={{ 'aria-label': 'SSH Private Key' }} onChange={(e) => up('sshPrivateKey', e.target.value as string)}>
+                  <MenuItem value="" disabled={Boolean(rebind)}>{keepKey ? 'Keep stored key' : rebind ? 'Select a key' : 'No key selected'}</MenuItem>
                   {sshKeys.map((key) => (
                     <MenuItem key={key.path} value={key.path}>
                       <Stack
@@ -1843,10 +1867,15 @@ function NodeDialog({ open, onClose, onSubmit, editNode, sshKeys, loading, error
                 onChange={(e) => up('sshPassphrase', e.target.value)}
                 fullWidth
                 type="password"
-                placeholder={editNode?.hasPassphrase ? 'Encrypted — leave empty to keep' : 'Leave empty if key is not encrypted'}
+                disabled={form.clearPassphrase || (!keepKey && !listedKey)}
+                placeholder={keepKey && !form.sshPrivateKey && editNode?.hasPassphrase ? 'Encrypted — leave empty to keep' : undefined}
                 size="small"
-                helperText={editNode?.hasPassphrase ? 'Passphrase is stored encrypted. Enter new value to change.' : undefined}
+                helperText={replacePassphrase ? 'Enter the passphrase for the selected key or confirm it needs none.' : undefined}
               />
+              {replacePassphrase && <FormControlLabel label="Use this key without a passphrase and remove the stored passphrase"
+                control={<Checkbox checked={form.clearPassphrase} onChange={(_, checked) => setForm(previous => ({
+                  ...previous, clearPassphrase: checked, sshPassphrase: '',
+                }))} />} />}
             </>
           ) : (
             <TextField
@@ -1855,8 +1884,8 @@ function NodeDialog({ open, onClose, onSubmit, editNode, sshKeys, loading, error
               onChange={(e) => up('sshPassword', e.target.value)}
               fullWidth
               type="password"
-              placeholder={editNode?.hasPassword ? 'Stored — leave empty to keep' : ''}
-              helperText={editNode?.hasPassword ? 'Password is stored encrypted. Enter a new value to change it.' : undefined}
+              placeholder={!rebind && editNode?.hasPassword ? 'Stored — leave empty to keep' : ''}
+              helperText={!rebind && editNode?.hasPassword ? 'Password is stored encrypted. Enter a new value to change it.' : undefined}
             />
           )}
           <Divider />
@@ -2343,16 +2372,8 @@ function NodeDirectory() {
         name: form.name.trim(), host: form.host.trim(), sshPort: form.sshPort,
         sshUser: form.sshUser.trim(), sshAuthMethod: form.sshAuthMethod,
         sshPrivateKey: form.sshAuthMethod === 'key' && form.sshPrivateKey ? form.sshPrivateKey : undefined,
-        // An empty secret field means "leave it alone", never "clear it".
-        // The passphrase was already read that way; the password was not, so
-        // opening an existing password-auth node, changing its NAME and
-        // pressing Save sent `sshPassword: ''` — and the daemon reads an
-        // empty string as an instruction to delete the stored credential.
-        // The node then failed every check with no sign of what had happened,
-        // because the form never showed the password in the first place.
-        // A stored credential is dropped by switching the auth method, which
-        // is the only gesture that says so.
-        sshPassphrase: form.sshAuthMethod === 'key' && form.sshPassphrase ? form.sshPassphrase : undefined,
+        // Only explicit confirmation sends '' to remove a stored passphrase.
+        sshPassphrase: form.sshAuthMethod === 'key' ? (form.clearPassphrase ? '' : form.sshPassphrase || undefined) : undefined,
         sshPassword: form.sshAuthMethod === 'password' && form.sshPassword ? form.sshPassword : undefined,
         runtime: form.runtime, daemonPort: form.daemonPort,
         tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),

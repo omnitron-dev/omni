@@ -9,7 +9,9 @@ import { preservationDigest } from '../../src/infrastructure/existing-containers
 import { localStackInventory } from '../../src/project/local-stack-inventory.js';
 import { retainedGatewayPair } from '../../src/project/release-handoff.js';
 import { assertRenewalAuthority, assertRenewalReceipt, preservedLaunchMaterial, renewalOwnerInventory, reviewRetainedPreservation, reviewRuntimePreservation } from '../../src/project/preservation-renewal.js';
-import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
+import { provisionedInventory, stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
+import { reviewReleasePreservation } from '../../src/project/remote-placement.js';
+import { stackNodeKey } from '../../src/project/stack-placement.js';
 import type { RuntimeRestartStack, RuntimeUpdateStack } from '../../src/shared/dto/runtime-update.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
@@ -456,6 +458,47 @@ describe('stack preservation admission', () => {
       expect(f.service.startStackOnce).toHaveBeenCalledOnce();
     } finally { await current.dispose(); }
   });
+  it('projects only direct static bytes, verifies the exact inverse and never provisions from a preview', async () => {
+    const rpc = new InfrastructureRpcService(() => null, vi.fn(), undefined, logger, undefined, undefined, new StackInfrastructureManager(logger));
+    const treeA = '1'.repeat(64), treeB = '2'.repeat(64);
+    const containers = [{ name: 'gateway', id: 'a'.repeat(64), fingerprint: 'b'.repeat(64) }];
+    native.review.mockResolvedValue({ ...observation(), containers });
+    let route: string | undefined;
+    Object.assign(rpc, {
+      checkStackConfigs: async () => new Map([['gateway', '/fixture/gateway']]),
+      checkStackStatics: async () => ({ roots: new Map([['gateway', '/fixture/current']]), route }),
+    });
+    const input = (tree: string, content = 'live') => ({
+      ...scope, infrastructure: 'preserve' as const, config: { redis: {}, gateway: { port: 8080 } },
+      configFiles: { gateway: [{ path: 'nginx.conf', content, mode: '0600' }] }, staticDigests: { gateway: tree },
+    });
+    const first = await rpc.reviewStack(input(treeA));
+    const projected = await rpc.reviewStack({ ...input(treeA), previewGatewayTree: treeB });
+    const second = await rpc.reviewStack(input(treeB));
+    expect(projected.digest).toBe(first.digest);
+    expect(projected.gatewayPreview).toEqual({ sourceTree: treeA, targetTree: treeB,
+      previousInfrastructure: first.digest, infrastructure: second.digest });
+    expect((await rpc.reviewStack({ ...input(treeB), previewGatewayTree: treeA })).gatewayPreview?.infrastructure).toBe(first.digest);
+    const selected = { host: 'example.test', port: 9700, nodeId: 'one', pin: digest, release: 'one', prepared: treeA, manifestSha256: digest };
+    const report = (infra: ExistingInfrastructureReview, release: string, prepared: string) => ({
+      protocol: 1 as const, ...scope, infrastructure: 'preserve' as const, selection: { release, preparedSource: prepared, nodeId: selected.nodeId },
+      checkedAt: new Date().toISOString(), digest: prepared, targets: [{ node: stackNodeKey(selected.host, selected.port), infrastructure: infra }], deferred: [],
+    });
+    const pair = { mode: 'direct' as const, link: 'current-' + scope.project + '-' + scope.stack, sourceTree: treeA, targetTree: treeB,
+      previous: treeA.slice(0, 16), digest: treeB.slice(0, 16), sourceGeneration: digest };
+    const review = (candidate: ExistingInfrastructureReview, link = pair.link) => reviewReleasePreservation(scope, selected, digest,
+      provisionedInventory(containers)!, digest, report({ ...candidate, digest: candidate.gatewayPreview!.infrastructure }, 'two', treeB),
+      report(first, 'one', treeA), { ...pair, link });
+    expect(review(projected).direct).toEqual({ ...pair, previousInfrastructure: first.digest });
+    expect(() => review(projected, 'current-other-prod')).toThrow();
+    const changed = await rpc.reviewStack({ ...input(treeA, 'changed'), previewGatewayTree: treeB });
+    expect(() => review(changed)).toThrow();
+    await expect(rpc.provisionStack({ ...input(treeA), previewGatewayTree: treeB, review: first.digest! })).rejects.toThrow(/read-only/);
+    await expect(rpc.provisionStack({ ...input(treeA), review: second.digest! })).rejects.toThrow(/changed since review/);
+    route = digest;
+    expect((await rpc.reviewStack({ ...input(treeA), previewGatewayTree: treeB })).gatewayPreview).toBeUndefined();
+  });
+
   it('keeps a reversible gateway pair without turning either handoff into provisioning authority', async () => {
     const manager = new StackInfrastructureManager(logger);
     const rpc = new InfrastructureRpcService(() => null, vi.fn(), undefined, logger, undefined, undefined, manager);

@@ -110,7 +110,7 @@ describe('the order the deployment asks in', () => {
     fs.readFileSync(path.join(here, '../../src/services/remote-deployer.service.ts'), 'utf8'),
   );
 
-  async function registration(onlineNames: string[], confirmed: boolean, reason?: string) {
+  async function registration(onlineNames: string[], confirmed: boolean, reason?: string, confirmLease?: () => Promise<void>) {
     const events: string[] = [];
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const service = new RemoteDeployer(logger as never, {} as never);
@@ -147,9 +147,20 @@ describe('the order the deployment asks in', () => {
       throw Error('Unexpected remote operation');
     });
     const result = service['registerNodeApps']({ host: 'node' }, 'fixture',
-      [{ name: 'api' }], [{ app: 'api', version: '1' }], undefined, undefined, 'test');
+      [{ name: 'api' }], [{ app: 'api', version: '1' }], undefined, undefined, 'test', undefined, false, confirmLease);
     return { events, result };
   }
+
+  it('refuses publication or activation after lease loss without writing over a successor', async () => {
+    const confirm = vi.fn().mockRejectedValue(Error('lease lost'));
+    const before = await registration([], true, undefined, confirm);
+    await expect(before.result).rejects.toThrow('lease lost');
+    expect(before.events).toEqual([]);
+    confirm.mockResolvedValueOnce(undefined);
+    const after = await registration([], true, undefined, confirm);
+    await expect(after.result).rejects.toThrow(/lease unconfirmed after publication/);
+    expect(after.events).toEqual(['publish', 'register', 'observe']);
+  });
 
   it('observes the right project before deciding to leave its running app alone', async () => {
     const { result, events } = await registration(['fixture/deployed/api'], false);

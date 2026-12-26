@@ -79,6 +79,17 @@ pnpm exec xec update stack PROFILE.json ID
 pnpm exec xec update stack PROFILE.json ID --review DIGEST
 ```
 
+The first `update stack` command requests a plan and leaves the serving
+release in place. The default mode is `preserve`. Inspect `plan.stop` for
+the applications to restart, the retained containers and an empty
+`containers` list. Verify the intended return release in `plan.rollback`.
+Pass the exact `plan.digest` to `--review` for activation. Xec checks the
+preservation proof and the digest again before it submits the request.
+For an overlapping deployment add `--transition seamless` to both commands.
+Only use `--transition reconcile` on both commands when a full stop has been
+reviewed, including for post-write migration recovery. A review of a
+different mode cannot authorize the switch.
+
 The annotated tag `releases/ID` binds the source commit to the manifest and
 declaration SHA-256 values. Archives remain in the verified store. Publication
 requires the current local and remote branch tips to match. A lost reply can
@@ -102,8 +113,12 @@ pnpm exec xec update stack-auto /private/operator/policy.json
 The two `--until` commands are optional. Use `--until build` to stop at the
 Linux issuer checkpoint before copying anything to the recipient. For a short
 release window, run `--watch --until prepare` in advance. This stages each new
-tip through Files and checks the recipient without requesting a switch. Both
-modes refuse to resume an outstanding deployment. The ordinary command uses
+tip through Files and checks the recipient without requesting a switch. For
+a direct gateway with static assets, use `--until prepare --stage-direct-gateway`
+from the first delivery. A new preserve activation requests this staging
+when it delivers the release itself. An existing preparation keeps its original
+inputs. Adding the flag later cannot change the original delivery.
+Both modes refuse to resume an outstanding deployment. The ordinary command uses
 the same checkpoints, rechecks the serving and staged releases and asks for
 fresh admission before activation. A different policy or commit gets its own
 build. Step completion events report elapsed milliseconds on standard error.
@@ -127,11 +142,31 @@ application or repeats the build or copy. After a disconnect, use the ordinary
 an interrupted attempt or conflicting evidence blocks recovery. A watcher
 cannot initiate this retry.
 
-Use `--transition preserve` for an application-only replacement when the
-controller can independently verify both releases against the same owner,
-containers, configuration, static files and schema. It stops applications.
-Changes that require provisioning or migration need a separate review.
-The unattended command never widens a preservation request to reconciliation.
+Activation defaults to `--transition preserve`, including under `--watch`.
+The controller checks both releases against the same owner, containers,
+configuration, static files and schema. The reviewed plan must stop
+applications, retain a nonempty container inventory and stop zero containers.
+If either direction cannot retain the infrastructure, activation stops at
+review. Xec never retries with a wider scope.
+
+When the static content changes on a direct gateway, the review binds the
+current link, the serving and staged directories, both content hashes and
+the corresponding infrastructure digests. A return must show the same
+pair in reverse. Changing the link or either directory invalidates the pair.
+After a confirmed launch fails its health checks, Xec checks the same
+generation again after the return review. Recovery during review cancels
+the reverse switch.
+
+Only use `--transition reconcile` after reviewing the need to stop the full
+stack, for example to provision changed infrastructure or run migrations.
+This allows the controller to stop and replace containers. The controller
+still requires admission for the forward and return paths. All transition
+options apply to activation and conflict with `--until`.
+
+Inspect a pending handoff with `--dry-run`. The reported `transition` for
+pending work is the original mode. A legacy intent that omitted the mode
+records a full stop and resumes only with `--transition reconcile`. Keep
+the original policy and journal. A mode mismatch leaves the intent intact.
 
 `--transition seamless` requires an owner with two verified listener groups,
 an exclusive worker assignment and a plan that stops no applications or
@@ -210,7 +245,7 @@ generation and the retired predecessor. A return to the original ports also
 requires a fresh assignment. A missing or changed admission for a recorded
 slot blocks confirmation, even when the gateway responds.
 
-Both transition modes persist the reviewed pair before submission. Resume
+Both preservation modes persist the reviewed pair before submission. Resume
 with the same mode. After confirmation Xec requires three matching healthy
 observations at least five seconds apart. A repeated unhealthy application
 on that exact launch, with infrastructure still ready, requires a fresh
@@ -219,8 +254,9 @@ Unknown or degraded observations do not initiate a return. An ambiguous
 operation keeps its journal for reconciliation. A confirmed return blocks
 automatic activation of the same unsuccessful source commit.
 
-When an added migration requires post-write recovery, Xec can discover a
-successful rehearsal for the recipient and exact candidate manifest.
+If a new migration requires post-write recovery, `--transition reconcile`
+allows Xec to find a successful rehearsal for the recipient and exact
+candidate manifest.
 The matching runs must agree on the return release, its manifest and the
 commit of the probe. A separately reviewed probe can have a different
 commit from the candidate. Historical runs supply that commit only when
@@ -298,7 +334,8 @@ the incumbent serves. Interrupted Files transfers retain their offset. A pause o
 cancellation stays in effect. Restart with the same policy to recover a lost reply.
 
 The controller must admit both directions before stopping the stack. For added
-migrations Xec looks for a successful, unambiguous rehearsal of that exact release
+migrations, run with `--transition reconcile`. Xec looks for a successful,
+unambiguous rehearsal of that exact release
 using its own probe commit among the last 100 deployment activities. For a distinct
 probe revision, `recoveries[fullCandidateCommit]` may specify `release`, `runId`
 and `probeCommit`. Missing recovery evidence leaves the incumbent running.
@@ -315,7 +352,7 @@ stop automation. Inspect the original Deployments and Files records in that case
 After a full stop, a failed frontend delivery or incomplete installation can
 leave the selected release with no application processes. The controller
 records a typed refusal only before dispatching application migrations or
-launch. Xec sends `observeRefusal` on automatic submissions so a lost reply
+launch. Xec sends `observeRefusal` on full-stop submissions so a lost reply
 cannot trigger another installation after that refusal. The controller checks
 the original completed stop, the recipient's stopped revision, inventory,
 selected manifest and prepared return. When the forward review required

@@ -262,17 +262,23 @@ await (${writeInstalledReleaseReceipt.toString()})(root,{...launch,root,origin,t
 
 /** The old input marker is only a performance hint. Reuse also requires this
  * exact installed receipt, unchanged bytes and the current execution binding. */
-export function installedReleaseCheckCommand(directory: string, origin: ReleaseArtifactOrigin, owner: { root: string; executable: string; commit: string }, nodeOptions: string): string {
+export function installedReleaseCheckCommand(directory: string, origin: ReleaseArtifactOrigin, owner: { root: string; executable: string; commit: string },
+  nodeOptions: string, proof?: { expectedTree?: string; measure?: boolean }): string {
   if (!validOrigin(origin) || ![directory, owner.executable, owner.root].every(p => path.isAbsolute(p))) throw Error('Invalid release verification input');
+  if (proof?.expectedTree !== undefined && !/^[0-9a-f]{64}$/.test(proof.expectedTree)) throw Error('Invalid installed tree digest');
   const source = `import fs from 'node:fs/promises';import {isDeepStrictEqual} from 'node:util';try {
-const root=await fs.realpath(${JSON.stringify(directory)}),file=root+'/${RELEASE_RECEIPT}',stat=await fs.lstat(file);
+const root=${JSON.stringify(directory)};
+if(await fs.realpath(root)!==root)throw Error();
+const file=root+'/${RELEASE_RECEIPT}',stat=await fs.lstat(file);
 if(!stat.isFile()||stat.size>16384||(stat.mode&63)!==0||(process.getuid&&stat.uid!==process.getuid()))throw Error();
 const r=JSON.parse(await fs.readFile(file,'utf8')), expected=${JSON.stringify(origin)};
 if(r.version!==2||r.root!==root||r.nodeOptions!==${JSON.stringify(releaseNodeOptions(nodeOptions))}||r.ownerPackage!==await fs.realpath(${JSON.stringify(owner.root)})||
 r.installedFrameworkCommit!==expected.frameworkCommit||r.frameworkContentUnchanged!==true||r.artifactPayloadUnchanged!==true||
 !isDeepStrictEqual(r.origin,expected))throw Error();
 const target=await (${targetRuntime.toString()})();if(Object.keys(target).some(key=>target[key]!==r.target?.[key]))throw Error();
-if(await (${releaseTreeDigest.toString()})(root)!==r.treeSha256)throw Error();console.log('verified');
+const tree=await (${releaseTreeDigest.toString()})(root);
+if(tree!==r.treeSha256${proof?.expectedTree ? '||tree!==' + JSON.stringify(proof.expectedTree) : ''})throw Error();
+console.log(${proof?.measure ? 'tree' : "'verified'"});
 }catch{console.log('stale')}`;
   return `env -u NODE_OPTIONS -u NODE_PATH ${shellEscape(owner.executable)} --input-type=module -e ${shellEscape(source)}`;
 }

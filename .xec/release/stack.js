@@ -185,6 +185,46 @@ export async function planStackRecovery(file, options) {
   } finally { await client.disconnect(); }
 }
 
+export const stackTransitions = Object.freeze(['preserve', 'seamless', 'reconcile']);
+
+// The controller and existing journals encode a full stop by omitting
+// infrastructure. Only an explicit reconcile request can choose that wire form.
+export function stackTransition(mode = 'preserve') {
+  if (!stackTransitions.includes(mode)) throw Error('Expected preserve, seamless or reconcile on activation only');
+  return { mode, transition: mode === 'reconcile' ? undefined : mode };
+}
+
+const names = list => Array.isArray(list) && list.length > 0 && list.every(name => typeof name === 'string' && name.trim()) &&
+  new Set(list).size === list.length;
+
+export function preservationFor(plan, transition) {
+  const p = plan.preservation;
+  if (!transition && !p) return {};
+  if (!transition || !p || plan.postWriteRecovery || p.forward === p.rollback ||
+      ![p.sourcePlacement, p.owner, p.inventory, p.infrastructure, p.forward, p.rollback].every(digest))
+    throw Error('Missing or incompatible infrastructure preservation proof');
+  // A keep-containers review still stops applications. Never reinterpret
+  // its receipt as permission for a traffic switch.
+  if (transition === 'seamless') {
+    if (p.mode !== 'overlap' || p.direct !== undefined || p.continuity !== 'uninterrupted' || !digest(p.previousRoute) ||
+        !digest(p.nextRoute) || p.previousRoute === p.nextRoute || !digest(p.workerFence) ||
+        !Array.isArray(plan.stop.applications) || plan.stop.applications.length !== 0 ||
+        !Array.isArray(plan.stop.containers) || plan.stop.containers.length !== 0)
+      throw Error('Controller has not admitted overlapping generations. The serving release is unchanged');
+  } else if (transition !== 'preserve' || p.mode !== 'applications-only' || p.continuity !== 'interrupted' ||
+      !names(plan.stop.applications) || !names(plan.stop.retainedContainers) ||
+      !Array.isArray(plan.stop.containers) || plan.stop.containers.length) {
+    throw Error('Unexpected preservation mode');
+  }
+  const d = p.direct;
+  if (d !== undefined && (!d || d.mode !== 'direct' || d.link !== 'current-' + plan.project + '-' + plan.stack ||
+      ![d.previous, d.digest].every(id => typeof id === 'string' && /^[0-9a-f]{16}$/.test(id)) || d.previous === d.digest ||
+      ![d.sourceGeneration, d.sourceTree, d.targetTree, d.previousInfrastructure].every(digest) ||
+      d.sourceTree === d.targetTree || d.previousInfrastructure === p.infrastructure))
+    throw Error('Missing or incompatible direct gateway pair');
+  return { transition, preservation: p };
+}
+
 export async function admittedDeployment(service, profile, receipt, recovery, transition) {
   const { project, stack, nodeId } = profile, { release } = receipt;
   if (transition !== undefined && transition !== 'preserve' && transition !== 'seamless')
@@ -210,6 +250,9 @@ export async function stackOperation(service, config, release, operation, option
   const update = operation === 'update';
   const review = options.review;
   const recovery = recoveryInput(options);
+  if (!update && options.transition !== undefined) throw Error('A transition is only valid for an update');
+  const { mode, transition } = update ? stackTransition(options.transition) : {};
+  if (recovery && transition) throw Error('Post-write recovery requires --transition reconcile');
   if (review !== undefined && (!update || !digest(review))) throw Error('Invalid deployment review digest');
   const { receipt, evidence } = await verifiedPreparation(service, profile, release);
   if (options.expected && (receipt.digest !== options.expected.publication.digest ||
@@ -227,16 +270,19 @@ export async function stackOperation(service, config, release, operation, option
   if (running.confirmed) return { ...result, running, state: 'confirmed' };
   if (current.selectedRelease?.id === release && current.deploymentOperation?.phase === 'confirmed')
     throw Error('The deployment ended but the current owner no longer confirms all healthy generations. Inspect ' + url.href);
-  const { input, plan, phase } = await admittedDeployment(service, profile, receipt, recovery);
-  if (review === undefined) return { ...result, state: phase, plan };
+  const { input, plan, phase } = await admittedDeployment(service, profile, receipt, recovery, transition);
+  if (!digest(plan.stop?.digest) || plan.rollback.release === release)
+    throw Error('Expected a verified stop and a distinct rollback release');
+  preservationFor(plan, transition);
+  if (review === undefined) return { ...result, transition: mode, state: phase, plan };
   if (review !== plan.digest) throw Error('Deployment review changed. Inspect the new plan before activation');
-  options.progress?.({ release, review, phase, deployments: url.href });
+  options.progress?.({ release, review, phase, transition: mode, deployments: url.href });
   // The controller owns stop, selection, start, rollback admission and its journal.
   // Never synthesize a stop or replay individual shell commands after a timeout.
-  await service.deployReviewedRelease({ ...input, review });
+  await service.deployReviewedRelease({ ...input, review, ...(!transition && { observeRefusal: true }) });
   const after = runningRelease(await service.getStack(scope), publication, nodeId);
   if (!after.confirmed) throw Error('Controller has not confirmed all running generations. Inspect ' + url.href);
-  return { ...result, state: 'confirmed', review, running: after };
+  return { ...result, transition: mode, state: 'confirmed', review, running: after };
 }
 
 export async function runStackProfile(file, release, operation, options) {

@@ -166,6 +166,7 @@ import {
   withDeploymentProgress,
   type DeployTarget,
   type DeployProgressRecord,
+  type PreparedApplications,
 } from './remote-deployer.service.js';
 import { withNodeLeases } from './node-deploy-lease.js';
 import { matchesReviewedLaunch, publicDeploymentStack, readDeploymentProgress } from '../shared/release-reading.js';
@@ -200,10 +201,13 @@ interface PreparedRemoteSourceRecord {
   recipient: string;
 }
 type RecordedStackRelease = { id: string; manifestSha256?: string };
+const preparedApplicationsKey = (digest: string) => 'release:prepared-applications:' + digest;
+const preparedGatewayKey = (digest: string) => 'release:prepared-gateway:' + digest;
 type AdmittedRelease = LoadedRelease & {
   readonly ownerFingerprint?: string;
   readonly remoteDefinitions?: Map<string, IAppDefinition>;
   readonly placement?: { root: string; nodeId: string; target: ReleaseRecipient; recheck: () => Promise<void>;
+    prepared?: PreparedApplications;
     provisioning?: PlacementProvisionIntent | undefined };
 };
 type StartInfrastructure = { mode: 'reconcile' | 'preserve'; review: string | undefined; explicitReconcile: boolean;
@@ -2398,6 +2402,7 @@ export class ProjectService extends EventEmitter {
     prior?: { digest: string; start?: string };
     remoteSource?: Awaited<ReturnType<ProjectService['preparedRemoteRelease']>>;
     gatewayPair?: GatewayPairReview;
+    directPreview?: { serving: string; pair: import('../shared/dto/project.js').DirectGatewayPair };
     /** Only the caller's current inspection; never cached between preparations or starts. */
     installation?: Awaited<ReturnType<ProjectService['installedRelease']>> | undefined;
   } = {}): Promise<StackStartReview> {
@@ -2480,11 +2485,18 @@ export class ProjectService extends EventEmitter {
           const gateway = context.gatewayPair;
           const observation = await this.reviewNodeInfrastructure(node, mergeInfrastructure(config, stack) ?? {}, services,
             { project, stack: stackName, overrides: await this.resolveOverrideSecrets(project, stack.serviceOverrides) }, remote?.opened.sourceRoot ?? this.registry.get(project)!.path,
-            gateway?.serving ?? release?.staticsDir ?? undefined, remote?.target.managementIdentity);
+            gateway?.serving ?? context.directPreview?.serving ?? release?.staticsDir ?? undefined,
+            remote?.target.managementIdentity, context.directPreview?.pair.targetTree);
+          const preview = observation.gatewayPreview;
+          if (context.directPreview && (!preview || preview.previousInfrastructure !== observation.digest ||
+              preview.sourceTree !== context.directPreview.pair.sourceTree || preview.targetTree !== context.directPreview.pair.targetTree ||
+              observation.gateway || gateway))
+            throw Error('The recipient did not verify the serving gateway and projected launch');
           // This internal review can only produce a handoff ticket. The node
           // still requires its original route-specific digest for provisionStack.
           const infrastructure = gateway ? { ...observation,
-            digest: retainedGatewayPair(observation, gateway.route, gateway.statics) } : observation;
+            digest: retainedGatewayPair(observation, gateway.route, gateway.statics) }
+            : context.directPreview && preview ? { ...observation, digest: preview.infrastructure } : observation;
           const proofs = infrastructure.hostServices ?? [];
           if (!isDeepStrictEqual(profiles, proofs.map(proof => proof.name)) ||
               proofs.some(proof => typeof proof.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(proof.fingerprint)))
@@ -2749,6 +2761,11 @@ export class ProjectService extends EventEmitter {
         const target = this.placementRecipient(endpoint.nodeId, endpoint);
         known.nodeId = endpoint.nodeId;
         const manifest = release.manifestSha256;
+        // The source receipt also binds the registration and pinned recipient.
+        // Only use installation paths for selection, never as launch evidence.
+        const readPrepared = () => bound && !route.activated
+          ? this.daemonStateStore.kvGetSync<PreparedApplications>(preparedApplicationsKey(bound.receipt.digest), { strict: true }) : null;
+        const prepared = readPrepared();
         const recheck = async () => {
           await this.verifyPlacementDonor({ project: projectName, stack: stackName }, route);
           if (!isDeepStrictEqual(this.placement(projectName, stackName), route) || !isDeepStrictEqual(this.placementRecipient(endpoint.nodeId, endpoint), target))
@@ -2757,6 +2774,7 @@ export class ProjectService extends EventEmitter {
             const verified = await this.preparedRemoteRelease(projectName, stackName, requested, bound.receipt.digest);
             if (retained && verified.admitted.ownerFingerprint !== retained.owner)
               throw Error('The execution owner changed during preserved deployment');
+            if (!isDeepStrictEqual(readPrepared(), prepared)) throw Error('Prepared installations changed before deployment');
           }
           else {
             const restored = await this.admitRelease(projectName, stackName, stackConfig, config, requested);
@@ -2765,7 +2783,8 @@ export class ProjectService extends EventEmitter {
           }
         };
         if (!bound) await recheck();
-        release = { ...release, placement: { root, nodeId: endpoint.nodeId, target, recheck, provisioning: placementProvisionIntent(route) } };
+        release = { ...release, placement: { root, nodeId: endpoint.nodeId, target, recheck,
+          ...(prepared !== null && { prepared }), provisioning: placementProvisionIntent(route) } };
       }
       if (prior?.release?.id === requested && prior.release.manifestSha256 !== release.manifestSha256)
         throw new Error('The selected release manifest changed on disk; restore its original bytes');
@@ -3478,7 +3497,7 @@ export class ProjectService extends EventEmitter {
     const uuid = (value: string) => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
     if (!uuid(fileTransferId) || !uuid(predecessorAttemptId) || typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) ||
         typeof review !== 'string' || !/^[a-f0-9]{64}$/.test(review) || !input ||
-        Object.keys(input).some(key => !['storeRoot', 'sourceRoot', 'nodeId', 'manifestSha256', 'declarationsSha256'].includes(key)))
+        Object.keys(input).some(key => !['storeRoot', 'sourceRoot', 'nodeId', 'manifestSha256', 'declarationsSha256', 'stageDirectGateway'].includes(key)))
       throw Error('Expected an exact reviewed installation refusal');
     if (this.activeReleasePreparationCount) throw Error('Release preparation is in progress');
     this.retryingInstallation = true;
@@ -3523,6 +3542,9 @@ export class ProjectService extends EventEmitter {
   ): Promise<import('../shared/dto/project.js').RemoteReleasePreparationResult> {
     // Reject malformed scope before looking up a filesystem input.
     remoteReleaseSourceKey(project, stack, input?.manifestSha256);
+    const { stageDirectGateway, ...sourceInput } = input;
+    if (stageDirectGateway !== undefined && (stageDirectGateway !== true || !fileTransferId))
+      throw Error('Gateway staging requires an explicit Files publication');
     const { assertReleaseId } = await import('../release/load.js');
     assertReleaseId(release);
     if (typeof input.nodeId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input.nodeId)) throw Error('Invalid recipient node ID');
@@ -3537,7 +3559,7 @@ export class ProjectService extends EventEmitter {
     const attempt = beginPreparation(this.daemonStateStore, identity, registration, target.pin, claim, fileTransferId);
     let reason = 'The producer source, declarations or manifest could not be verified';
     try {
-      const inspected = await this.inspectRemoteReleaseSource(project, stack, release, input, undefined, opened => {
+      const inspected = await this.inspectRemoteReleaseSource(project, stack, release, sourceInput, undefined, opened => {
         if (!this.preparationCurrent(scope)(registration, input.nodeId, target.pin)) throw Error('Registered release preparation target changed');
         attempt.producer(opened.release, opened.storeRoot);
         if (fileTransferId !== undefined) {
@@ -3549,14 +3571,28 @@ export class ProjectService extends EventEmitter {
       });
       // Only an administrator's completed Files publication can write an
       // installation. Reopening a source or reviewing a deployment stays read-only.
+      let installation: Awaited<ReturnType<ProjectService['installPublishedApplications']>>;
       if (fileTransferId !== undefined) {
         if (retry && inspected.receipt.commit !== retry.commit) throw Error('Installation source revision changed');
         reason = installationRefusal;
-        await this.installPublishedApplications(inspected, attempt.attemptId, retry?.check);
+        installation = await this.installPublishedApplications(inspected, attempt.attemptId, retry?.check, stageDirectGateway);
       }
       reason = 'The verified source could not be retained under its registration';
       if (!this.preparationCurrent(scope)(registration, input.nodeId, target.pin)) throw Error('Registered release preparation target changed');
-      this.rememberRemoteSource(inspected.receipt, inspected.record, () => attempt.preparedInTransaction(inspected.receipt.digest));
+      this.rememberRemoteSource(inspected.receipt, inspected.record, () => {
+        const digest = inspected.receipt.digest;
+        if (installation) {
+          if (installation.pair) {
+            const key = 'release:installations:' + digest;
+            const previous = this.daemonStateStore.kvGetSync<string>(key, { strict: true });
+            if (previous !== null && previous !== installation.pair) throw Error('The published installations changed under the same receipt');
+            this.daemonStateStore.kvSetSync(key, installation.pair);
+          }
+          this.daemonStateStore.kvSetSync(preparedApplicationsKey(digest), installation.prepared);
+          if (installation.gateway) this.daemonStateStore.kvSetSync(preparedGatewayKey(digest), installation.gateway);
+        }
+        attempt.preparedInTransaction(digest);
+      });
       return fileTransferId ? { ...inspected.receipt, publication: { attemptId: attempt.attemptId, fileTransferId } } : inspected.receipt;
     } catch (error) {
       if (reason === 'The registered recipient did not admit this release' && error instanceof Error && /\b(lease|fence)\b/i.test(error.message))
@@ -3566,10 +3602,26 @@ export class ProjectService extends EventEmitter {
     }
   }
 
+  private async publicationTarget(node: import('../config/types.js').IStackNode, nodeId: string, target: ReleaseRecipient) {
+    const admin = await this.targetForStackNode(node);
+    if (node.nodeId !== nodeId || admin.host !== target.host || admin.expectedHostFingerprint !== target.fingerprint ||
+        (admin.daemonPort ?? 9700) !== target.port || (admin.sshPort ?? 22) !== (target.sshPort ?? 22))
+      throw Error('Installation route differs from the registered recipient');
+    return admin;
+  }
+
+  private async enrolledPublisher(nodeId: string, target: ReleaseRecipient, admin: DeployTarget) {
+    const { meshManagementIdentity } = await import('../cluster/mesh-link.js');
+    if (meshManagementIdentity(nodeId, { host: admin.host, port: admin.sshPort ?? 22,
+      username: admin.username ?? 'root', expectedHostFingerprint: target.fingerprint }) !== target.managementIdentity)
+      throw Error('Application installation requires the enrolled management account');
+    return { ...admin, registrationId: nodeId };
+  }
+
   private async installPublishedApplications(
     source: Awaited<ReturnType<ProjectService['inspectRemoteReleaseSource']>>, operationId: string,
-    checkRetry?: () => void,
-  ): Promise<void> {
+    checkRetry?: () => void, stageDirectGateway?: true,
+  ): Promise<{ prepared: PreparedApplications; pair?: string; gateway?: string } | undefined> {
     const { receipt, opened, admitted, target, record } = source;
     const { project, stack, nodeId, release, manifestSha256 } = receipt;
     const checkRegistration = () => {
@@ -3579,22 +3631,17 @@ export class ProjectService extends EventEmitter {
         throw Error('Registered release preparation target changed');
     };
     const node = confirmReleaseRecipient(opened.stackConfig, nodeId, target);
-    const admin = await this.targetForStackNode(node);
-    if (admin.host !== target.host || admin.expectedHostFingerprint !== target.fingerprint ||
-        (admin.daemonPort ?? 9700) !== target.port || (admin.sshPort ?? 22) !== (target.sshPort ?? 22))
-      throw Error('Installation route differs from the registered recipient');
+    const admin = await this.publicationTarget(node, nodeId, target);
     checkRegistration();
     const bundle = await this.deployer.inspectInstalledBundle(admin);
     // Other recipients use the original transport during deployment. Never
     // copy or expand an archive as the SSH login in the preparation phase.
     if (!bundle.managed?.applicationAccount) {
+      if (stageDirectGateway) throw Error('Gateway staging requires a managed recipient');
       if (checkRetry) throw Error('Installation retry requires the registered application account');
-      return;
+      return undefined;
     }
-    const { meshManagementIdentity } = await import('../cluster/mesh-link.js');
-    if (meshManagementIdentity(nodeId, { host: admin.host, port: admin.sshPort ?? 22,
-      username: admin.username ?? 'root', expectedHostFingerprint: target.fingerprint }) !== target.managementIdentity)
-      throw Error('Application installation requires the enrolled management account');
+    const publisher = await this.enrolledPublisher(nodeId, target, admin);
     const apps = this.resolveStackApps(opened.stackConfig, opened.config);
     const [placement] = resolveNodePlacements(opened.stackConfig, apps);
     if (!placement || placement.node !== node || placement.apps.length !== apps.length)
@@ -3622,20 +3669,28 @@ export class ProjectService extends EventEmitter {
     checkRegistration();
     const sealed = await this.deployer.preparePublishedApplications(admin, bundle, { project, stack, operationId,
       releaseId: release, manifestSha256 }, applications, checkRegistration);
+    let gateway: string | undefined;
+    if (stageDirectGateway && this.staticDirOf(mergeInfrastructure(opened.config, opened.stackConfig), opened.sourceRoot)) {
+      checkRegistration();
+      if (!admitted.staticsDir) throw Error('No immutable static build for this release');
+      gateway = await this.deployer.stageDirectGateway(publisher, admitted.staticsDir);
+      if (!/^[0-9a-f]{16}$/.test(gateway)) throw Error('Invalid staged gateway build');
+    }
     await opened.verifyTree();
     checkRegistration();
+    if (!sealed || sealed.length !== applications.length || !sealed.every((item, i) =>
+      item.app === applications[i]?.artifact.app && item.directory && /^[0-9a-f]{64}$/.test(item.treeSha256)))
+      throw Error('Incomplete installed application group');
+    const prepared = { accountDigest: stackDefinitionFingerprint(bundle.managed.applicationAccount),
+      members: sealed.map(({ app, directory, treeSha256 }) => ({ app, directory, treeSha256 })) };
     if (applications.some(item => item.requestOnly)) {
-      if (!sealed || sealed.length !== applications.length || !sealed.every((item, i) =>
-        item.app === applications[i]?.artifact.app && item.requestDirectory && item.requestDirectory !== item.directory))
-        throw Error('Missing installed request-only group');
       const { installationDigest } = await import('../project/managed-handoff.js');
-      const proof = installationDigest({ release, manifestSha256, prepared: receipt.digest }, sealed);
+      const proof = installationDigest({ release, manifestSha256, prepared: receipt.digest },
+        sealed.map(({ app, directory, requestDirectory }) => ({ app, directory, ...(requestDirectory && { requestDirectory }) })));
       checkRegistration();
-      this.daemonStateStore.kvUpdateSync<string>('release:installations:' + receipt.digest, previous => {
-        if (previous && previous !== proof) throw Error('The published installations changed under the same receipt');
-        return proof;
-      });
+      return { prepared, pair: proof, ...(gateway && { gateway }) };
     }
+    return { prepared, ...(gateway && { gateway }) };
   }
 
   private preparationCurrent(scope: RuntimeStackScope) {
@@ -4255,7 +4310,9 @@ export class ProjectService extends EventEmitter {
     const fallback = recovery ? await this.replacementSource(scope, recovery.release, selected.nodeId, baseline.fingerprint) : previous;
     const qualified = recovery ? await this.inspectRecoveryHistory(scope, placement.receipt.digest, previous, next, fallback, recovery) : undefined;
     const forward = await this.placementPreflight(requestFor(next.receipt), next, previous, qualified);
-    await this.checkReceiverStart(scope, placement, live ? { project, stack: 'deployed' } : forward.source);
+    const returningStopped = infrastructure === 'preserve' && !placement.activated &&
+      !placement.confirmation && !!placement.receipt.preservation;
+    await this.checkReceiverStart(scope, placement, live ? { project, stack: 'deployed' } : forward.source, returningStopped);
     const reverse = next === fallback ? forward : await this.placementPreflight(requestFor(fallback.receipt), fallback, previous, qualified);
     const preserve = infrastructure === 'preserve' || overlap;
     // Check the actual publication authority before an application stop, including a
@@ -4277,29 +4334,53 @@ export class ProjectService extends EventEmitter {
       throw Error('The running allocation, registered recipient or stop review changed during deployment admission');
     let preservation: import('../shared/dto/project.js').ReleasePreservation | undefined;
     let gatewayPair: GatewayPairReview | undefined;
+    let directPreview: { serving: string; pair: import('../shared/dto/project.js').DirectGatewayPair } | undefined;
     if (preserve) {
       const [node] = before.nodes;
       if (recovery || previousDeclarationCommit || previous.receipt.digest !== selected.prepared ||
-          next.admitted.ownerFingerprint !== previous.admitted.ownerFingerprint || runtime.phase !== 'running' ||
+          next.admitted.ownerFingerprint !== previous.admitted.ownerFingerprint || runtime.phase !== (returningStopped ? 'stopped' : 'running') ||
           !stop.keepInfrastructure || before.nodes.length !== 1 || !node?.applications || node.host !== selected.host ||
           node.nodeId !== selected.nodeId || node.port !== selected.port)
         throw Error('Preservation requires the same running allocation, execution owner and unchanged registration');
-      if (live && (previous.admitted.staticsDir || next.admitted.staticsDir)) {
+      const serves = (source: typeof next) => this.staticDirOf(mergeInfrastructure(source.opened.config, source.opened.stackConfig), source.opened.sourceRoot);
+      const oldPortal = serves(previous), newPortal = serves(next);
+      if (oldPortal || newPortal) {
         const serving = previous.admitted.staticsDir, incoming = next.admitted.staticsDir;
-        if (!serving || !incoming) throw Error('A gateway handoff requires both immutable static builds');
+        if (!oldPortal || !newPortal || !serving || !incoming) throw Error('A gateway handoff requires both immutable static builds');
         const { releaseTreeDigest } = await import('../release/runtime-provenance.js');
         const [sourceTree, targetTree] = await Promise.all([releaseTreeDigest(serving, true), releaseTreeDigest(incoming, true)]);
-        gatewayPair = { route: live.route, serving, statics: { source: sourceTree, target: targetTree } };
+        if (live) gatewayPair = { route: live.route, serving, statics: { source: sourceTree, target: targetTree } };
+        else if (sourceTree !== targetTree) {
+          // A retained release selected by an earlier full reconciliation
+          // need not have a staging receipt. Its backlink is in this exact
+          // placement, independently rechecked against both release trees.
+          const prior = placement.receipt.preservation?.direct;
+          const origin = placement.receipt.migrationBaseline;
+          const returning = prior && prior.targetTree === sourceTree && prior.sourceTree === targetTree &&
+            origin && 'release' in origin && origin.release === next.receipt.release && origin.manifestSha256 === next.receipt.manifestSha256;
+          const digest = returning ? prior.previous :
+            this.daemonStateStore.kvGetSync<string>(preparedGatewayKey(next.receipt.digest), { strict: true });
+          if (!digest) throw Error('Stage the changed gateway build with the Files publication before preserving infrastructure');
+          const recipient = confirmReleaseRecipient(next.opened.stackConfig, selected.nodeId, next.target);
+          const admin = await this.enrolledPublisher(selected.nodeId, next.target,
+            await this.publicationTarget(recipient, selected.nodeId, next.target));
+          const pair = await this.deployer.directGatewayPair(admin, gatewayStaticLinkName(project, stack),
+            { digest, sourceTree, targetTree });
+          if (returning && pair.previous !== prior.digest) throw Error('Gateway selection changed before return');
+          directPreview = { serving, pair };
+        }
       }
       const inspect = (remoteSource: typeof next) => this.reviewStackStartIntent(project, stack,
-        { release: remoteSource.receipt.release, infrastructure: 'preserve' }, { remoteSource, ...(gatewayPair && { gatewayPair }) });
+        { release: remoteSource.receipt.release, infrastructure: 'preserve' }, { remoteSource, ...(gatewayPair && { gatewayPair }),
+          ...(remoteSource === next && directPreview && { directPreview }) });
       const [candidate, incumbent] = await Promise.all([inspect(next), inspect(previous)]);
       preservation = reviewReleasePreservation(scope, selected, placement.receipt.digest,
-        target.inventorySha256, next.admitted.ownerFingerprint, candidate, incumbent);
+        target.inventorySha256, next.admitted.ownerFingerprint, candidate, incumbent, directPreview?.pair);
     }
     let recoveryOf: string | undefined;
-    if (runtime.phase === 'stopped' && !preserve && !recovery && !previousDeclarationCommit &&
-        !placement.activated && !placement.confirmation && !placement.receipt.preservation) {
+    let reuseStopId: string | undefined;
+    if (runtime.phase === 'stopped' && !recovery && !previousDeclarationCommit && !placement.activated && !placement.confirmation &&
+        (returningStopped || (!preserve && !placement.receipt.preservation))) {
       const stopKey = 'stack:' + scopeKey + ':last-stop';
       const last = this.daemonStateStore.kvGetSync<StackStopProgress>(stopKey, { strict: true });
       const parent = last?.deploymentReview && this.recordedDeployment(project, stack, last.deploymentReview);
@@ -4309,8 +4390,8 @@ export class ProjectService extends EventEmitter {
         const prior = parent.review, original = placement.sourceStop;
         const refusal = (parent.phase === 'starting' && parent.startRefusal === 'frontend') ||
           (parent.phase === 'selected' && parent.startRefusal === 'installation');
-        if (!refusal || prior.preservation || prior.recoveryOf || !last || last.phase !== 'stopped' ||
-            !last.intentCommitted || last.supersededAt || last.keepInfrastructure || !last.completedAt ||
+        if (!refusal || !!prior.preservation !== returningStopped || prior.recoveryOf || !last || last.phase !== 'stopped' ||
+            !last.intentCommitted || last.supersededAt || last.returnedFrom || !!last.keepInfrastructure !== returningStopped || !last.completedAt ||
             last.id !== original.id || last.id !== parent.stopId || last.completedAt !== original.completedAt ||
             last.nodes.length !== 1 || last.nodes[0]?.outcome !== 'stopped' ||
             last.nodes[0].operationId !== original.nodes[0]?.operationId ||
@@ -4323,6 +4404,20 @@ export class ProjectService extends EventEmitter {
             previous.receipt.digest !== prior.prepared || prior.rollback.release !== release || prior.rollback.prepared !== next.receipt.digest ||
             !isDeepStrictEqual(prior.stop.applications, target.applications))
           throw Error('The stopped deployment does not match its reviewed return');
+        if (returningStopped) {
+          const out = prior.preservation, back = preservation;
+          if (parent.startRefusal !== 'installation' || out?.mode !== 'applications-only' || !back ||
+              !isDeepStrictEqual(out, placement.receipt.preservation) || prior.postWriteRecovery ||
+              out.forward !== back.rollback || out.rollback !== back.forward || out.owner !== back.owner ||
+              out.inventory !== back.inventory || out.inventory !== last.nodes[0].retainedInventory ||
+              (out.direct ? !back.direct || back.direct.sourceGeneration === out.direct.sourceGeneration ||
+                out.direct.link !== back.direct.link || out.direct.previous !== back.direct.digest || out.direct.digest !== back.direct.previous ||
+                out.direct.sourceTree !== back.direct.targetTree || out.direct.targetTree !== back.direct.sourceTree ||
+                out.direct.previousInfrastructure !== back.infrastructure || back.direct.previousInfrastructure !== out.infrastructure
+                : back.direct || out.infrastructure !== back.infrastructure))
+            throw Error('Preserved installation refusal does not authorize this return');
+          reuseStopId = last.id;
+        }
         await this.verifyPlacementDonor(scope, placement);
         const proof = prior.postWriteRecovery;
         if (proof) {
@@ -4337,6 +4432,7 @@ export class ProjectService extends EventEmitter {
         recoveryOf = prior.digest;
       }
     }
+    if (returningStopped && !reuseStopId) throw Error('A stopped preserved owner requires a confirmed installation refusal');
     if (runtime.phase === 'running') {
       const info = await this.withRemoteAppStatuses(project, this.getStack(project, stack));
       const identity = { id: selected.release, manifestSha256: selected.manifestSha256 };
@@ -4384,7 +4480,7 @@ export class ProjectService extends EventEmitter {
       } }),
       stop: { digest: stop.digest, applications: target.applications ?? [], containers: preservation ? [] : target.containers ?? [],
         ...(preservation && { retainedContainers: target.containers ?? [] }) },
-      ...(previousDeclarationCommit && { previousDeclarationCommit }), ...(recoveryOf && { recoveryOf }) };
+      ...(previousDeclarationCommit && { previousDeclarationCommit }), ...(recoveryOf && { recoveryOf }), ...(reuseStopId && { reuseStopId }) };
     const review: RemoteReleaseDeployment = { ...values, digest: stackDefinitionFingerprint([
       'omnitron/remote-release-deployment/v1', before.revision, placement.receipt.digest, forward, reverse, values,
     ]) };
@@ -4866,7 +4962,7 @@ export class ProjectService extends EventEmitter {
     const originalRecovery = recoveryFromDeployment(plan);
     if (recovery && !isDeepStrictEqual(recovery, originalRecovery)) throw Error('Recovery does not match the original deployment review');
     // A prior request may have settled after the caller's last observation.
-    if (observeRefusal && op.startRefusal) throw Error('The release failed before launch. Review its recorded return');
+    if ((observeRefusal || plan.preservation) && op.startRefusal) throw Error('The release failed before launch. Review its recorded return');
     const advance = (change: Partial<RemoteDeploymentOperation>) => {
       op = this.daemonStateStore.kvUpdateSync<RemoteDeploymentOperation>(key, prior => {
         if (!prior || !isDeepStrictEqual(prior, op)) throw Error('Concurrent deployment progress changed; inspect the original operation');
@@ -4885,7 +4981,23 @@ export class ProjectService extends EventEmitter {
         // A retry of an interrupted request must still prove both sources before the first stop.
         if (needsNewStopReview && (await this.reviewReleaseDeployment(project, stack, release, originalRecovery, infrastructure)).review.digest !== digest)
           throw Error('Release, return source or recipient changed before stopping');
-        await this.stopStack(project, stack, plan.stop.digest, !!plan.preservation, undefined, digest);
+        if (plan.reuseStopId) {
+          // Transfer the deployment binding only. A second physical stop
+          // could advance the recipient revision or invalidate its delegation.
+          const original = stop;
+          this.daemonStateStore.kvUpdateSync<StackStopProgress>('stack:' + scopeKey + ':last-stop', current => {
+            const parent = plan.recoveryOf && this.recordedDeployment(project, stack, plan.recoveryOf);
+            if (!plan.preservation || !current || !isDeepStrictEqual(current, original) || current.id !== plan.reuseStopId ||
+                !current.keepInfrastructure || current.returnedFrom || current.supersededAt || !current.completedAt ||
+                current.phase !== 'stopped' || !current.intentCommitted || !parent || parent.phase !== 'selected' ||
+                parent.startRefusal !== 'installation' || parent.selectionDigest !== op!.priorSelection ||
+                parent.stopId !== current.id || current.deploymentReview !== parent.review.digest ||
+                parent.review.rollback.prepared !== plan.prepared || parent.review.prepared !== plan.rollback.prepared ||
+                current.nodes[0]?.retainedInventory !== plan.preservation.inventory || route()?.receipt.digest !== op!.priorSelection)
+              throw Error('The original installation refusal changed before returning');
+            return { ...current, returnedFrom: parent.review.digest, deploymentReview: digest };
+          });
+        } else await this.stopStack(project, stack, plan.stop.digest, !!plan.preservation, undefined, digest);
         stop = currentStop();
       }
       if (stop?.deploymentReview !== digest || stop.phase !== 'stopped' || !stop.intentCommitted || stop.supersededAt ||
@@ -4929,6 +5041,34 @@ export class ProjectService extends EventEmitter {
     };
     const { selected } = currentDeployment(op.phase);
     if (op.phase === 'selected') {
+      const direct = plan.preservation?.direct;
+      if (direct) {
+        // A lost reply leaves the operation in selected. Only the exact
+        // durable receiver receipt can confirm an already changed link.
+        const source = await this.preparedRemoteRelease(project, stack, release, selected.prepared);
+        const node = confirmReleaseRecipient(source.opened.stackConfig, selected.nodeId, source.target);
+        const admin = await this.enrolledPublisher(selected.nodeId, source.target,
+          await this.publicationTarget(node, selected.nodeId, source.target));
+        const check = () => {
+          const { live } = currentDeployment('selected');
+          const stop = currentStop();
+          if (stop?.supersededAt || !stop?.completedAt || !stop.keepInfrastructure || live.activated || live.confirmation ||
+              source.admitted.ownerFingerprint !== plan.preservation?.owner ||
+              source.target.pin !== selected.pin || admin.expectedHostFingerprint !== source.target.fingerprint ||
+              direct.link !== gatewayStaticLinkName(project, stack) ||
+              !this.preparationCurrent(scope)(source.record.registration, selected.nodeId, selected.pin))
+            throw Error('Gateway publication authority changed after selection');
+        };
+        check();
+        const verify = async () => {
+          const { live } = currentDeployment('selected');
+          await this.checkReceiverStart(scope, live, undefined, true);
+          await this.verifyPlacementDonor(scope, live);
+        };
+        await this.deployer.directGatewayPair(admin, direct.link, direct,
+          { previous: direct.previous, sourceGeneration: direct.sourceGeneration, verify, check });
+        check();
+      }
       advance({ phase: 'starting' });
       try {
         await this.startStack(project, stack, { source: 'operator', release, ...(plan.preservation
@@ -4939,7 +5079,7 @@ export class ProjectService extends EventEmitter {
         // explicit submission. Lost replies must still go through confirmation.
         if (error instanceof InstallationIncomplete) {
           currentDeployment('starting');
-          advance({ phase: 'selected', ...(!plan.preservation && { startRefusal: 'installation' as const }) });
+          advance({ phase: 'selected', startRefusal: 'installation' });
         } else if (!plan.preservation && error instanceof FrontendNotDeliveredError) {
           currentDeployment('starting');
           advance({ startRefusal: 'frontend' });
@@ -7316,6 +7456,8 @@ export class ProjectService extends EventEmitter {
               stack: stackName,
               gatewayNeedsHostTcp: !preservation && needsHostGatewayRule(nodeInfra, declaredServices['gateway']),
               ...(preservation && release?.placement && release.ownerFingerprint && { preservedOwner: release.ownerFingerprint }),
+              ...(!reinstall && release?.placement?.prepared && { prepared: release.placement.prepared }),
+              ...(release?.placement && { confirmLease: () => leases.confirm(nodeKey, 'activating verified release applications') }),
               // Past the node's record of what each app runs: ship and restart all.
               ...(reinstall ? { force: true } : {}),
               // The node counts its own alarms and hands them to this project's
@@ -7867,9 +8009,10 @@ export class ProjectService extends EventEmitter {
     node: import('../config/types.js').IStackNode, infrastructure: InfrastructureConfig,
     services: Record<string, IServiceRequirement>,
     owner: { project: string; stack: string; overrides?: Record<string, import('../infrastructure/types.js').IServiceOverride> | undefined },
-    projectRoot: string, releasedStatics?: string, managementIdentity?: string,
+    projectRoot: string, releasedStatics?: string, managementIdentity?: string, previewGatewayTree?: string,
   ): Promise<import('../shared/dto/project.js').ExistingInfrastructureReview> {
-    const result = await this.provisionNodeInfrastructure(this.getSlaveConnector(), node, infrastructure, services, owner, projectRoot, releasedStatics, { mode: 'review', ...(managementIdentity && { managementIdentity }) });
+    const result = await this.provisionNodeInfrastructure(this.getSlaveConnector(), node, infrastructure, services, owner, projectRoot, releasedStatics,
+      { mode: 'review', ...(managementIdentity && { managementIdentity }), ...(previewGatewayTree && { previewGatewayTree }) });
     if (!result.preservation || result.preservation.protocol !== 1 || result.preservation.mode !== 'preserve')
       throw Error('Recipient does not confirm infrastructure preservation capability; update or inspect the node before recovery');
     return result.preservation;
@@ -7899,7 +8042,7 @@ export class ProjectService extends EventEmitter {
     projectRoot?: string | undefined,
     /** A release's static bundle, shipped as it was built — see `shipStackStatics`. */
     releasedStatics?: string | undefined,
-    authority?: { mode: 'review' | 'preserve' | 'reconcile'; review?: string | undefined; managementIdentity?: string; leasedTarget?: DeployTarget;
+    authority?: { mode: 'review' | 'preserve' | 'reconcile'; review?: string | undefined; managementIdentity?: string; leasedTarget?: DeployTarget; previewGatewayTree?: string;
       placement?: PlacementProvisionIntent; progress?: (message: string) => void; confirmLease?: () => Promise<void> },
   ): Promise<{ ready: boolean; detail: string; preservation?: import('../shared/dto/project.js').ExistingInfrastructureReview }> {
     const host = node.host;
@@ -7949,6 +8092,7 @@ export class ProjectService extends EventEmitter {
       // was established to the process that exited. `provisionStack` is a
       // reconciler, so applying it twice is applying it once.
       const request = { config: configForNode, services: servicesForNode, ...(owner ?? {}), configFiles, staticRoots, staticLinkRoots,
+        ...(authority?.mode === 'review' && authority.previewGatewayTree && { previewGatewayTree: authority.previewGatewayTree }),
         ...(authority?.placement && { placement: authority.placement }),
         ...(preserving ? { infrastructure: 'preserve', staticDigests, ...(authority?.review && { review: authority.review }) }
           : authority?.mode === 'reconcile' ? { infrastructure: 'reconcile' } : {}) };

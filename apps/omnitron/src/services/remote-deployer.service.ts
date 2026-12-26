@@ -77,6 +77,16 @@ import { activateManagedTarget, managedApplicationCommand, managedHostCommand, o
 const UNREADABLE = -3;
 const serviceAccount = Symbol('verified deployment account');
 const requestOnlyFor = Symbol('paired application bootstrap');
+// Only deployToStack may share an inspection, and only for read-only probes
+// against the very same pinned service account within this deployment.
+const batchProbe = Symbol('release installation probe');
+
+interface PreparedMember { app: string; directory: string; treeSha256: string; requestDirectory?: string }
+
+export interface PreparedApplications {
+  accountDigest: string;
+  members: readonly PreparedMember[];
+}
 import { withNodeLeases, type LeaseCandidate, type LeaseRunner } from './node-deploy-lease.js';
 import { hostOperationBarrierCommand, type HostOperationAllowance } from './host-operation-barrier.js';
 import { migrationOutput } from './migration-output.js';
@@ -347,6 +357,8 @@ export interface DeployResult {
   directory?: string;
   /** Verified executable, used by pre-activation migrations for frozen releases. */
   migrationNode?: string;
+  /** Actual installed bytes, independent of the writable receipt on the node. */
+  treeSha256?: string;
 }
 
 export type DeployProgress = Omit<DeployProgressRecord, 'at'>;
@@ -448,6 +460,7 @@ export class RemoteDeployer {
       /** Effective settings from the same app definition used for registration. */
       launchEnv?: Readonly<Record<string, unknown>>;
       [requestOnlyFor]?: ReleaseLaunch;
+      [batchProbe]?: { owner: ApplicationRuntime; member?: PreparedMember };
     },
   ): Promise<DeployResult> {
     const startTime = Date.now();
@@ -464,27 +477,42 @@ export class RemoteDeployer {
         throw new Error('Release origin does not identify the supplied artifact');
       const nodeOptions = artifact.release ? releaseOptionsForEnv(options?.launchEnv) : '';
       let inspected: InstalledBundle | undefined;
+      const probe = options?.[batchProbe];
+      const prepared = probe?.member;
+      let treeSha256: string | undefined;
       // 1. Verify SSH connectivity
       this.emitProgress(nodeKey, artifact.app, 'pending', 0, 'Connecting via SSH...');
-      await this.verifySSH(target, !artifact.release);
+      if (!probe) await this.verifySSH(target, !artifact.release);
 
       if (artifact.release) {
         assertFrozenLaunch(artifact.launch, artifact.release);
-        inspected = await this.inspectInstalledBundle(target);
-        assertResidentApplicationRuntime(inspected.applicationRuntime);
-        target = applicationTarget(target, inspected);
+        if (!probe) {
+          inspected = await this.inspectInstalledBundle(target);
+          assertResidentApplicationRuntime(inspected.applicationRuntime);
+          target = applicationTarget(target, inspected);
+        }
       }
 
       // 2. Ensure remote directory structure
       // Identical tarballs may belong to different releases. The seal binds the
       // full origin, owner package and launch options, so a second manifest must
       // not collide with the serving directory or lose its staged path on retry.
-      const installation = target[serviceAccount] && artifact.release && inspected?.applicationRuntime
+      const binding = probe?.owner ?? inspected?.applicationRuntime;
+      const installation = target[serviceAccount] && artifact.release && binding
         ? crypto.createHash('sha256').update(JSON.stringify({
-          origin: artifact.release, ownerPackage: inspected.applicationRuntime.root, nodeOptions,
+          origin: artifact.release, ownerPackage: binding.root, nodeOptions,
         })).digest('hex')
         : artifact.tarballSha256 ?? crypto.randomUUID();
       let directory = `${artifact.version}-${installation}`;
+      if (prepared && prepared.directory !== directory) {
+        // Only the private collision suffix allocated below may differ. Never
+        // let a saved path select another origin, owner package or NODE_OPTIONS.
+        const prefix = directory + '-';
+        if (!prepared.directory.startsWith(prefix) ||
+            !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(prepared.directory.slice(prefix.length)))
+          throw Error('Prepared directory does not match the release and execution binding');
+        directory = prepared.directory;
+      }
       let remotePath = artifactDirOnNode(project, artifact.app, directory);
 
       // 2a. What the node already has.
@@ -505,13 +533,16 @@ export class RemoteDeployer {
           await this.sshExec(target, readChecksumCommand(shellEscape(remotePath))),
         );
         const sameInputs = artifactChanged(recorded, artifact.checksum) === false;
-        const binding = inspected?.applicationRuntime;
         // A stopped stack may already have a complete installation even though startup never recorded health.
         // Stack activation verifies the launch separately. Standalone install-and-start still owns that step here.
-        const installed = artifact.release
-          ? binding && (sameInputs || options?.startAfterInstall === false) &&
-            (await this.sshExec(target, installedReleaseCheckCommand(remotePath, artifact.release, binding, nodeOptions), 120_000)).trim() === 'verified'
-          : sameInputs;
+        if (artifact.release && binding && (sameInputs || options?.startAfterInstall === false)) {
+          const command = installedReleaseCheckCommand(remotePath, artifact.release, binding, nodeOptions,
+            { measure: true, ...(prepared && { expectedTree: prepared.treeSha256 }) });
+          const measured = (await this.sshExec(target, command, 120_000)).trim();
+          if (/^[a-f0-9]{64}$/.test(measured) && (!prepared || measured === prepared.treeSha256)) treeSha256 = measured;
+          else if (measured !== 'stale') throw Error('Invalid installed release verification reply');
+        }
+        const installed = artifact.release ? !!treeSha256 : sameInputs;
         if (installed) {
           const duration = Date.now() - startTime;
           this.emitProgress(nodeKey, artifact.app, 'success', 75, sameInputs ? 'Already installed — unchanged' : 'Installation verified; awaiting activation');
@@ -527,12 +558,20 @@ export class RemoteDeployer {
             duration,
             unchanged: sameInputs,
             directory,
+            ...(treeSha256 && { treeSha256 }),
             ...(artifact.checksum ? { checksum: artifact.checksum } : {}),
             ...(artifact.release && binding ? { migrationNode: binding.executable } : {}),
           };
         }
       }
 
+      if (prepared) throw Error('Prepared application failed verification; prepare the release again');
+      if (probe) {
+        // No prior Files installation. Re-observe host operations, account and
+        // owner before entering the ordinary installation path.
+        inspected = await this.inspectInstalledBundle(target);
+        assertSameApplicationRuntime(probe.owner, inspected.applicationRuntime);
+      }
       // Never clear a version directory: a running process can still load files from it.
       // A failed attempt, or an explicit reinstall, gets another private directory.
       const occupied = await this.sshExec(target, `test -e ${shellEscape(remotePath)} && echo occupied || echo absent`);
@@ -564,10 +603,10 @@ export class RemoteDeployer {
       // The service-store receipt already includes the on-disk digest. SFTP
       // delivery needs its own physical check before the installer opens it.
       if (artifact.tarballSha256 && !target[serviceAccount]) {
-        const probe = await this.sshExec(target, deliveredProbeCommand(remoteFile));
+        const delivery = await this.sshExec(target, deliveredProbeCommand(remoteFile));
         const verdict = checkDelivered(
           { sha256: artifact.tarballSha256, bytes: artifact.size },
-          parseDeliveredProbe(probe),
+          parseDeliveredProbe(delivery),
         );
         if (!verdict.ok) {
           const duration = Date.now() - startTime;
@@ -605,7 +644,10 @@ export class RemoteDeployer {
         this.emitProgress(nodeKey, artifact.app, 'extracting', 65, 'Verifying the unchanged application SDK and execution target');
         const result = await this.sshExec(target, installFrozenApplicationCommand(remotePath, archiveName,
           artifact.launch, artifact.release, runtime, nodeOptions, daemonBundle.root), 240_000);
-        if (JSON.parse(result.trim()) !== nodeOptions) throw new Error('Release Node options differ from the effective application definition');
+        const receipt = JSON.parse(result.trim());
+        if (receipt?.nodeOptions !== nodeOptions || typeof receipt.treeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.treeSha256))
+          throw new Error('Release Node options or installed tree evidence differ from the effective application definition');
+        treeSha256 = receipt.treeSha256;
       } else {
         // 5. Install the dependencies ON THE NODE.
         //
@@ -757,6 +799,7 @@ export class RemoteDeployer {
           status: 'success',
           duration,
           directory,
+          ...(treeSha256 && { treeSha256 }),
           ...(artifact.checksum ? { checksum: artifact.checksum } : {}),
           ...(artifact.release && runtime ? { migrationNode: runtime.executable } : {}),
         };
@@ -783,7 +826,7 @@ export class RemoteDeployer {
   async preparePublishedApplications(
     admin: DeployTarget, bundle: InstalledBundle, scope: TransferScope & { releaseId: string; manifestSha256: string },
     applications: readonly { artifact: ArtifactInfo; nodeOptions: string; requestOnly?: ArtifactInfo }[], checkRegistration: () => void,
-  ): Promise<readonly { app: string; directory: string; requestDirectory?: string }[]> {
+  ): Promise<readonly PreparedMember[]> {
     const owner = bundle.applicationRuntime;
     assertResidentApplicationRuntime(owner);
     if (!bundle.managed?.applicationAccount || !admin.expectedHostFingerprint || !applications.length ||
@@ -814,7 +857,7 @@ export class RemoteDeployer {
       releaseOptionsForEnv({ NODE_OPTIONS: nodeOptions });
     }
     checkRegistration();
-    const installed: { app: string; directory: string; requestDirectory?: string }[] = [];
+    const installed: PreparedMember[] = [];
     await withDeploymentProgress(scope, () => this.underLease(admin, `prepare ${scope.project}/${scope.stack}`, async () => {
       assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
       // A machine has one exclusive remote execution fence. Do not queue a
@@ -825,15 +868,15 @@ export class RemoteDeployer {
           startAfterInstall: false, launchEnv: { NODE_OPTIONS: nodeOptions },
           ...(primary && { [requestOnlyFor]: primary }),
         });
-        if (result.status !== 'success' || !result.directory || result.migrationNode !== owner.executable)
+        if (result.status !== 'success' || !result.directory || result.migrationNode !== owner.executable || !result.treeSha256)
           throw Error('Passive installation failed for ' + artifact.app + ': ' + (result.error ?? 'missing installation proof'));
-        return assertRemotePathSegment('application directory', result.directory);
+        return { directory: assertRemotePathSegment('application directory', result.directory), treeSha256: result.treeSha256 };
       };
       for (const { artifact, nodeOptions, requestOnly } of applications) {
-        const directory = await install(artifact, nodeOptions);
-        const requestDirectory = requestOnly && await install(requestOnly, nodeOptions, artifact.launch);
+        const { directory, treeSha256 } = await install(artifact, nodeOptions);
+        const requestDirectory = requestOnly && (await install(requestOnly, nodeOptions, artifact.launch)).directory;
         if (requestDirectory === directory) throw Error('A passive bootstrap requires a separate installation');
-        installed.push({ app: artifact.app, directory, ...(requestDirectory && { requestDirectory }) });
+        installed.push({ app: artifact.app, directory, treeSha256, ...(requestDirectory && { requestDirectory }) });
       }
       assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
       checkRegistration();
@@ -876,6 +919,9 @@ export class RemoteDeployer {
       gatewayNeedsHostTcp?: boolean;
       /** Controller-pinned owner of an application-only replacement. */
       preservedOwner?: string;
+      /** Controller-private Files output for this exact selected source. */
+      prepared?: PreparedApplications;
+      confirmLease?: () => Promise<void>;
       /** Ship and restart every app past the node's record — `stack start --reinstall`. */
       force?: boolean | undefined;
       /** The project's alert sink, for the node's own alert engine — see `NodeConfigInput.alertSink`. */
@@ -887,6 +933,24 @@ export class RemoteDeployer {
       stackExecutionKey({ project, stack: options.stack });
     }
     const migrations = options?.migrations ?? [];
+    const prepared = options?.prepared;
+    const directories = new Map<string, PreparedMember>();
+    if (prepared !== undefined) {
+      const apps = options?.apps;
+      if (!Array.isArray(prepared?.members) || options?.force || !apps?.length || targets.length !== 1 ||
+          !targets[0]?.expectedHostFingerprint || prepared.members.length !== artifacts.length || apps.length !== artifacts.length)
+        throw Error('Prepared applications require a complete pinned release placement');
+      for (const member of prepared.members) {
+        if (!member?.app || typeof member.directory !== 'string' || directories.has(member.app) ||
+            typeof member.treeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(member.treeSha256))
+          throw Error('Invalid prepared application directory list');
+        assertRemotePathSegment('application directory', member.directory);
+        directories.set(member.app, member);
+      }
+      const names = new Set(apps.map(app => app.name));
+      if (names.size !== apps.length || artifacts.some(a => !a.release || !directories.has(a.app) || !names.delete(a.app)))
+        throw Error('Prepared applications differ from the selected release placement');
+    }
     if (options?.preservedOwner !== undefined && (!/^[a-f0-9]{64}$/.test(options.preservedOwner) || targets.length !== 1 ||
         !options.apps?.length || migrations.length || options.gatewayNeedsHostTcp || !artifacts.length || artifacts.some(a => !a.release)))
       throw Error('A preserved deployment requires immutable applications, one owner and no infrastructure changes');
@@ -914,6 +978,7 @@ export class RemoteDeployer {
     targets = [...targets];
     for (const [index, admin] of targets.entries()) {
       const assigned = artifacts.filter(artifact => !admin.apps || admin.apps.includes(artifact.app));
+      if (prepared && assigned.length !== artifacts.length) throw Error('Incomplete prepared application placement');
       let target = admin;
       if (assigned.some(artifact => artifact.release)) {
         const bundle = await this.inspectInstalledBundle(admin);
@@ -921,6 +986,8 @@ export class RemoteDeployer {
         if (options?.preservedOwner && stackDefinitionFingerprint(bundle.applicationRuntime) !== options.preservedOwner)
           throw Error('The execution owner changed before preserved application delivery');
         target = applicationTarget(admin, bundle);
+        if (prepared && (!target[serviceAccount] || stackDefinitionFingerprint(target[serviceAccount]) !== prepared.accountDigest))
+          throw Error('Prepared application account changed');
         if (target[serviceAccount] && assigned.some(artifact => !artifact.release))
           throw Error('A dedicated service account requires a verified release for every assigned application');
         targets[index] = target;
@@ -935,8 +1002,12 @@ export class RemoteDeployer {
       const promise = (async () => {
         // Install only when the definitions are coming: the app cannot be
         // started before the node knows it exists.
+        const owner = owners.get(task.target);
+        const member = directories.get(task.artifact.app);
         const result = await this.deployToNode(task.target, task.artifact, project, {
           startAfterInstall: !options?.apps?.length,
+          ...(owner && options?.apps?.length && !options.force && task.target.expectedHostFingerprint && task.target[serviceAccount] &&
+            { [batchProbe]: { owner, ...(member && { member }) } }),
           ...(task.artifact.release ? { launchEnv: {
             ...options?.apps?.find(app => app.name === task.artifact.app)?.env,
             ...options?.appEnv?.[task.artifact.app],
@@ -984,9 +1055,10 @@ export class RemoteDeployer {
           continue;
         }
         // Do not publish a new boot configuration until every candidate is installed and migrated.
+        if (migrations.length) await options.confirmLease?.();
         const migrationFailed = options.preservedOwner ? new Map<string, string>() :
           await this.migrateNodeApps(target, project, landed, migrations.filter(request => landed.some(entry => entry.app === request.app)), artifacts,
-            Object.fromEntries(options.apps.map(app => [app.name, { ...app.env, ...options.appEnv?.[app.name] }])));
+            Object.fromEntries(options.apps.map(app => [app.name, { ...app.env, ...options.appEnv?.[app.name] }])), owners.get(target), directories);
         if (migrationFailed.size) {
           const causes = [...migrationFailed].map(([app, message]) => `${app}: ${message}`).join('; ');
           for (const result of results.filter(r => r.node === nodeKey && r.status === 'success')) {
@@ -997,7 +1069,7 @@ export class RemoteDeployer {
         }
         let registration: NodeRegistration;
         try { registration = await this.registerNodeApps(target, project, options.apps, landed, options.appEnv, options.alertSink, options.stack,
-          owners.get(target), !!options.preservedOwner); }
+          owners.get(target), !!options.preservedOwner, options.confirmLease); }
         catch (error) {
           for (const result of results.filter(r => r.node === nodeKey && r.status === 'success')) {
             result.status = error instanceof NodeRegistrationUnconfirmed ? 'unconfirmed' : 'failed';
@@ -1232,6 +1304,8 @@ export class RemoteDeployer {
     requests: readonly MigrationRequest[],
     artifacts: readonly ArtifactInfo[],
     appEnv: Readonly<Record<string, Record<string, string>>>,
+    expectedOwner?: ApplicationRuntime,
+    prepared?: ReadonlyMap<string, PreparedMember>,
   ): Promise<Map<string, string>> {
     const failed = new Map<string, string>();
     const planned: Array<{ request: MigrationRequest; directory: string; script: string;
@@ -1248,12 +1322,15 @@ export class RemoteDeployer {
         let nodeOptions = '', environmentApp = request.app;
         if (artifact?.release) {
           runtime ??= (await this.inspectInstalledBundle(target)).applicationRuntime;
+          if (expectedOwner) assertSameApplicationRuntime(expectedOwner, runtime);
           if (!runtime || runtime.executable !== entry.migrationNode) throw Error('Migration execution runtime changed');
           const binding = runtime, origin = artifact.release;
           nodeOptions = releaseOptionsForEnv(appEnv[request.app]);
           environmentApp = origin.runtimeOrigin?.producerApp ?? request.app;
           verify = async () => {
-            if ((await this.sshExec(target, installedReleaseCheckCommand(directory, origin, binding, nodeOptions), 120_000)).trim() !== 'verified')
+            const member = prepared?.get(request.app);
+            const command = installedReleaseCheckCommand(directory, origin, binding, nodeOptions, member && { expectedTree: member.treeSha256 });
+            if ((await this.sshExec(target, command, 120_000)).trim() !== 'verified')
               throw Error(`Migration release origin changed for ${request.app}`);
           };
           await verify();
@@ -1333,6 +1410,7 @@ export class RemoteDeployer {
     sourceStack?: string,
     expectedOwner?: ApplicationRuntime,
     preserve = false,
+    confirmLease?: () => Promise<void>,
   ): Promise<NodeRegistration> {
     if (landed.length === 0) {
       this.logger.warn({ host: target.host, project }, 'No artifact reached this node — nothing to register');
@@ -1357,6 +1435,7 @@ export class RemoteDeployer {
     try {
       if (expectedOwner) assertSameApplicationRuntime(expectedOwner, (await this.inspectInstalledBundle(target)).applicationRuntime);
       const publication = prepareNodeConfigPublication({ directory: dir, project, body, operation, artifacts: landed });
+      await confirmLease?.();
       publicationAttempted = true;
       const result = await this.sshExec(target, publication.command, 60_000, publication.stdin);
       published = true;
@@ -1406,6 +1485,12 @@ export class RemoteDeployer {
           review = report.digest;
           assertSameApplicationRuntime(expectedOwner!, (await this.inspectInstalledBundle(target)).applicationRuntime);
         }
+        try { await confirmLease?.(); }
+        catch (error) {
+          // A different writer may already own the node. Do not restore the
+          // previous registration or submit a start without the same lease.
+          throw new NodeRegistrationUnconfirmed('Deployment lease unconfirmed after publication', { cause: error });
+        }
         activationSubmitted = true;
         let receipt: string;
         try {
@@ -1435,7 +1520,7 @@ export class RemoteDeployer {
       );
       return { changed, ...(activationSubmitted && expectedOwner && { startedFrom: prior }) };
     } catch (err) {
-      if (activationSubmitted || (err as { code?: string } | null)?.code === 'EXECUTION_OUTCOME_UNKNOWN') {
+      if (activationSubmitted || err instanceof NodeRegistrationUnconfirmed || (err as { code?: string } | null)?.code === 'EXECUTION_OUTCOME_UNKNOWN') {
         const detail = err instanceof NodeRegistrationUnconfirmed ? ` ${err.message}.` : '';
         const message = `Node registration ${operation} is unconfirmed.${detail} Inspect omnitron stack progress ${project} ${sourceStack} and omnitron stack status ${project} ${sourceStack} before retrying.`;
         this.logger.warn({ host: target.host, project, operation }, message);
@@ -1448,7 +1533,10 @@ export class RemoteDeployer {
       // Restore durable boot definitions if publication or registration was interrupted.
       // Do not claim process rollback: some applications may already have started.
       try {
-        if (publicationAttempted) await this.sshExec(target, restoreNodeConfigCommand(dir, operation));
+        if (publicationAttempted) {
+          await confirmLease?.();
+          await this.sshExec(target, restoreNodeConfigCommand(dir, operation));
+        }
         if (published) await this.sshExec(target, `omnitron project add ${shellEscape(project)} ${shellEscape(dir)} 2>&1`);
       } catch (restoreError) {
         throw new Error(`Registration and configuration recovery failed; inspect ${dir}/.registration-${operation}`, { cause: restoreError });
@@ -2282,7 +2370,7 @@ export class RemoteDeployer {
    * discarded the only sentence that said so, and the caller reported
    * `Deployment successful`.
    */
-/**
+  /**
    * Ship a built frontend to a node and say where it landed.
    *
    * The gateway's config travels inside the provisioning RPC — six files, 65
@@ -2310,9 +2398,7 @@ export class RemoteDeployer {
      */
     link?: string,
   ): Promise<{ remoteDir: string; bytes: number }> {
-    const { createHash } = await import('node:crypto');
     const fsp = await import('node:fs/promises');
-    const os = await import('node:os');
     const stat = await fsp.stat(localDir).catch(() => null);
     if (!stat?.isDirectory()) throw new Error(`No such directory to serve: ${localDir}`);
     if (link) {
@@ -2320,6 +2406,48 @@ export class RemoteDeployer {
       await this.reviewStaticSelector(target, link);
     }
 
+    return this.withStaticArchive(localDir, remoteRoot === GATEWAY_STATIC_ROOT, async (archive, bytes, sha256) =>
+      this.deliverStaticArchive(target, remoteRoot, archive, bytes, sha256.slice(0, 16), link));
+  }
+
+  /** Prepare the physical pair before stopping applications. Selection is a
+   * separate reviewed operation. The receiving CLI only creates a new build. */
+  async stageDirectGateway(target: DeployTarget, absoluteDir: string): Promise<string> {
+    const machine = { ...target };
+    gatewayEndpoint(machine);
+    const fs = await import('node:fs/promises');
+    if (!path.isAbsolute(absoluteDir) || await fs.realpath(absoluteDir) !== absoluteDir || !(await fs.lstat(absoluteDir)).isDirectory())
+      throw Error('Expected a physical directory for the admitted gateway build');
+    const { releaseTreeDigest } = await import('../release/runtime-provenance.js');
+    const { gatewayUploadPath } = await import('../infrastructure/gateway-static-selector.js');
+    const expected = await releaseTreeDigest(absoluteDir, true);
+    return this.withStaticArchive(absoluteDir, true, async (archive, _bytes, sha256) =>
+      this.underLease(machine, 'prepare direct gateway build', async () => {
+        await this.assertNoPendingHostOperations(machine);
+        const digest = sha256.slice(0, 16);
+        const receive = async (upload?: string) => {
+          const command = 'omnitron --json fleet stage-static ' + sha256 + ' --tree ' + expected +
+            (upload ? ' --upload ' + shellEscape(upload) : '');
+          const result = JSON.parse(await this.sshExec(machine, command, 300_000));
+          if (result?.ok !== true || result.data?.digest !== digest || result.data.archive !== sha256 ||
+              result.data.tree !== expected || (result.data.ready !== true && (upload || result.data.ready !== false)))
+            throw Error('The gateway did not confirm the staged build');
+          return result.data;
+        };
+        const probe = await receive();
+        if (!probe.ready) {
+          const destination = gatewayUploadPath(GATEWAY_STATIC_ROOT, probe.upload);
+          await this.uploadToNode(machine, archive, destination);
+          await receive(probe.upload);
+        }
+        return digest;
+      }));
+  }
+
+  private async withStaticArchive<T>(localDir: string, publicGateway: boolean,
+    consume: (archive: string, bytes: number, sha256: string) => Promise<T>): Promise<T> {
+    const fsp = await import('node:fs/promises');
+    const os = await import('node:os');
     const staging = await fsp.mkdtemp(path.join(os.tmpdir(), 'omnitron-static-'));
     const archive = path.join(staging, 'static.tar.gz');
     try {
@@ -2355,7 +2483,6 @@ export class RemoteDeployer {
       // so `test -d <digest>` was always false and the same bytes crossed
       // the link again. (omni-74, after their size-matched, sum-mismatched
       // comparison.)
-      const publicGateway = remoteRoot === GATEWAY_STATIC_ROOT;
       // The gateway may run under a different UID on a different OS. Only
       // public web assets use canonical archive metadata. Operator inputs
       // keep their original access modes.
@@ -2384,9 +2511,15 @@ export class RemoteDeployer {
             ' — nothing was sent',
         );
       }
-      const bytes = content!.length;
-      const digest = createHash('sha256').update(content!).digest('hex').slice(0, 16);
+      return await consume(archive, content!.length, crypto.createHash('sha256').update(content!).digest('hex'));
+    } finally {
+      await fsp.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
 
+  private async deliverStaticArchive(target: DeployTarget, remoteRoot: string, archive: string, bytes: number,
+    digest: string, link?: string) {
+      const publicGateway = remoteRoot === GATEWAY_STATIC_ROOT;
       const remoteDir = `${remoteRoot}/${digest}`;
       const remoteFile = `${remoteDir}.tar.gz`;
 
@@ -2488,9 +2621,6 @@ export class RemoteDeployer {
         alreadyThere ? 'The node already had this build — pointed at it' : 'Static bundle delivered to the node',
       );
       return { remoteDir, bytes: alreadyThere ? 0 : bytes };
-    } finally {
-      await fsp.rm(staging, { recursive: true, force: true }).catch(() => undefined);
-    }
   }
 
   /** Adopt only the already-serving route. Fleet and the pinned node
@@ -2584,6 +2714,38 @@ export class RemoteDeployer {
    * selector is never replaced by a direct link, including during a rollback. */
   async reviewStaticSelector(target: DeployTarget, link: string): Promise<void> {
     await this.directSelector(target, link);
+  }
+
+  /** The same receiver validates the pair at review and at publication.
+   * A missing acknowledgement is recoverable only with the original pair. */
+  async directGatewayPair(target: DeployTarget, link: string,
+    pair: Pick<import('../shared/dto/project.js').DirectGatewayPair, 'sourceTree' | 'targetTree' | 'digest'>,
+    commit?: { previous: string; sourceGeneration: string; verify: () => Promise<void>; check: () => void }): Promise<import('../shared/dto/project.js').DirectGatewayPair> {
+    const { sourceTree, targetTree, digest } = pair;
+    gatewayEndpoint(target);
+    const build = (value: string) => typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
+    if (!target.expectedHostFingerprint || !/^current-[a-zA-Z0-9_.-]+$/.test(link) ||
+        !build(digest) || ![sourceTree, targetTree].every(value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ||
+        sourceTree === targetTree || (commit && (!build(commit.previous) || digest === commit.previous ||
+          typeof commit.sourceGeneration !== 'string' || !/^[a-f0-9]{64}$/.test(commit.sourceGeneration))))
+      throw Error('Invalid direct gateway publication authority');
+    const run = async () => {
+      if (commit) await this.assertNoPendingHostOperations(target);
+      const command = ['omnitron', '--json', 'fleet', 'select-static', shellEscape(link),
+        '--source-tree', shellEscape(sourceTree), '--target-tree', shellEscape(targetTree), '--target-build', shellEscape(digest),
+        ...(commit ? ['--previous', shellEscape(commit.previous), '--source-generation', shellEscape(commit.sourceGeneration)] : ['--check'])];
+      await commit?.verify();
+      commit?.check();
+      const result = JSON.parse(await this.sshExec(target, command.join(' '), 120_000));
+      const previous = commit ? commit.previous : result?.data?.previous;
+      const sourceGeneration = commit ? commit.sourceGeneration : result?.data?.sourceGeneration;
+      const expected = { mode: 'direct' as const, link, previous, digest, sourceTree, targetTree, sourceGeneration };
+      if (result?.ok !== true || !build(previous) || previous === digest || typeof sourceGeneration !== 'string' ||
+          !/^[a-f0-9]{64}$/.test(sourceGeneration) || !isDeepStrictEqual(result.data, expected))
+        throw Error('The receiver did not confirm the exact direct gateway pair');
+      return expected;
+    };
+    return commit ? this.underLease(target, 'select reviewed gateway ' + link, run) : run();
   }
 
   private async directSelector(target: DeployTarget, link: string, digest?: string) {

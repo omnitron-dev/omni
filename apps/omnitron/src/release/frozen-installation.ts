@@ -160,9 +160,10 @@ const after=await fs.lstat(archive,{bigint:true});
 if(before.ino!==after.ino||before.dev!==after.dev||before.ctimeNs!==after.ctimeNs)throw Error('Delivered archive changed while extracting');
 await fs.unlink(archive);await assertNoReleaseMetadata(root);
 const target=await targetRuntime();await verifyFrozenApplication(root,${JSON.stringify(launch)},target,${JSON.stringify(nodeOptions)});
+const treeSha256=await releaseTreeDigest(root);
 await writeInstalledReleaseReceipt(root,{version:2,root,origin,ownerPackage:await fs.realpath(${JSON.stringify(owner.root)}),target,
-nodeOptions:${JSON.stringify(nodeOptions)},treeSha256:await releaseTreeDigest(root),installedFrameworkCommit:origin.frameworkCommit,
+nodeOptions:${JSON.stringify(nodeOptions)},treeSha256,installedFrameworkCommit:origin.frameworkCommit,
 frameworkContentUnchanged:true,artifactPayloadUnchanged:true});
-console.log(JSON.stringify(${JSON.stringify(nodeOptions)}));`;
+console.log(JSON.stringify({nodeOptions:${JSON.stringify(nodeOptions)},treeSha256}));`;
   return `env -u NODE_OPTIONS -u NODE_PATH ${shellEscape(owner.executable)} --input-type=module -e ${shellEscape(source)}`;
 }

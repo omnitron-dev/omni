@@ -181,6 +181,8 @@ export interface ExistingInfrastructureReview {
   /** A live selector is verified separately from the resources shared by both
    * releases. The retained fingerprint never authorizes provisionStack. */
   gateway?: { route: string; tree: string; retained: string };
+  /** Read-only projection. A start always needs a new observation of the selected bytes. */
+  gatewayPreview?: { sourceTree: string; targetTree: string; previousInfrastructure: string; infrastructure: string };
 }
 
 /** A local observation can change without granting permission to launch new application bytes. */
@@ -229,6 +231,7 @@ export interface StackInfrastructureInput {
   staticLinkRoots?: Record<string, string> | undefined;
   /** Expected content of the existing static link. Preservation never uploads or repoints it. */
   staticDigests?: Record<string, string> | undefined;
+  previewGatewayTree?: string;
   infrastructure?: 'reconcile' | 'preserve' | undefined;
   review?: string | undefined;
 }
@@ -298,6 +301,8 @@ export interface InstalledStackResumeResult {
 }
 
 export interface StackStopProgress {
+  /** On a refused pre-launch replacement the original physical stop stays authoritative. */
+  returnedFrom?: string;
   /** Identifies the reviewed release replacement that requested this stop. */
   deploymentReview?: string;
   /** Binds this local stop to its registration, PostgreSQL databases and retained native container identities. */
@@ -358,6 +363,8 @@ export interface PlacementPreflight extends RuntimeStackScope {
 
 /** Controller-local, administrator-selected input for a single remote replacement. */
 export interface RemoteReleaseSourceInput {
+  /** Only for an administrator's Files publication. Never switches traffic. */
+  stageDirectGateway?: true;
   sourceRoot: string;
   storeRoot: string;
   manifestSha256: string;
@@ -513,6 +520,16 @@ export interface ReviewedReleaseRequest extends RuntimeStackScope {
 
 /** Same allocation, exact live inventory, two independently verified immutable starts.
  * The application stop is explicit. This proof cannot authorize a traffic handoff. */
+export interface DirectGatewayPair {
+  mode: 'direct';
+  link: string;
+  previous: string;
+  digest: string;
+  sourceGeneration: string;
+  sourceTree: string;
+  targetTree: string;
+}
+
 export interface ReleasePreservation {
   mode: 'applications-only';
   continuity: 'interrupted';
@@ -522,11 +539,12 @@ export interface ReleasePreservation {
   infrastructure: string;
   forward: string;
   rollback: string;
+  direct?: DirectGatewayPair & { previousInfrastructure: string };
 }
 
 /** The proposed route binds an immutable build and a slot. Its actual
  * selection, including listener identities, is verified after startup. */
-export interface ReleaseOverlap extends Omit<ReleasePreservation, 'mode' | 'continuity'> {
+export interface ReleaseOverlap extends Omit<ReleasePreservation, 'mode' | 'continuity' | 'direct'> {
   mode: 'overlap';
   continuity: 'uninterrupted';
   /** Exact gateway selection including the outgoing process generations.
@@ -554,6 +572,7 @@ export interface RemoteReleaseDeployment extends RuntimeStackScope {
   stop: { digest: string; applications: string[]; containers: string[]; retainedContainers?: string[] };
   previousDeclarationCommit?: string;
   recoveryOf?: string;
+  reuseStopId?: string;
 }
 
 export function recoveryFromDeployment(review: RemoteReleaseDeployment): DeploymentRecoveryInput | undefined {

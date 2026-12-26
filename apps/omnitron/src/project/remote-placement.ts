@@ -4,6 +4,8 @@ import { oppositeInstalledStack, type StackExecutionPlan, type StackExecutionSco
 import { provisionedInventory, stackDefinitionFingerprint, type NodeStackStopInventory } from './node-stack-stop.js';
 import { stackNodeKey } from './stack-placement.js';
 import { topologyRevision } from './topology-plan.js';
+import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
+import type { DirectGatewayPair } from '../shared/dto/project.js';
 
 export interface PlacementEndpoint { nodeId: string; host: string; port: number; pin: string }
 export interface RemotePlacementSource extends PlacementEndpoint {
@@ -45,10 +47,18 @@ function sameRecipient(from: PlacementEndpoint, to: PlacementEndpoint) {
   return from.nodeId === to.nodeId && from.host === to.host && from.port === to.port && from.pin === to.pin;
 }
 
+function validPair(scope: StackExecutionScope, pair: DirectGatewayPair) {
+  const build = (id: string) => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id);
+  return pair?.mode === 'direct' && pair.link === gatewayStaticLinkName(scope.project, scope.stack) &&
+    build(pair.previous) && build(pair.digest) && pair.previous !== pair.digest &&
+    fingerprint(pair.sourceGeneration) && fingerprint(pair.sourceTree) && fingerprint(pair.targetTree) && pair.sourceTree !== pair.targetTree;
+}
+
 /** Native review includes current process/container identity, mounts, configuration and static bytes.
  * Launch digests additionally cover each distinct release and its resolved environment. */
 export function reviewReleasePreservation(scope: StackExecutionScope, selected: RemotePlacementSource, sourcePlacement: string,
-  inventory: string | undefined, owner: string | undefined, forward: StackStartReview, rollback: StackStartReview): ReleasePreservation {
+  inventory: string | undefined, owner: string | undefined, forward: StackStartReview, rollback: StackStartReview,
+  pair?: DirectGatewayPair): ReleasePreservation {
   function verifiedStart(review: StackStartReview) {
     const [target] = review.targets, evidence = target?.infrastructure;
     if (review.protocol !== 1 || review.infrastructure !== 'preserve' || !fingerprint(review.digest) ||
@@ -64,13 +74,21 @@ export function reviewReleasePreservation(scope: StackExecutionScope, selected: 
     return { digest: review.digest, infrastructure: evidence.digest };
   }
   const next = verifiedStart(forward), prior = verifiedStart(rollback);
+  const preview = forward.targets[0]?.infrastructure?.gatewayPreview;
+  if (rollback.targets[0]?.infrastructure?.gatewayPreview || (pair ?
+    !validPair(scope, pair) || !preview || preview.sourceTree !== pair.sourceTree || preview.targetTree !== pair.targetTree ||
+    preview.previousInfrastructure !== prior.infrastructure || preview.infrastructure !== next.infrastructure ||
+    next.infrastructure === prior.infrastructure || forward.targets[0]?.infrastructure?.gateway || rollback.targets[0]?.infrastructure?.gateway
+    : preview || next.infrastructure !== prior.infrastructure))
+    throw Error('Both directions must preserve the same execution owner and infrastructure with the exact selected return source');
   if (!fingerprint(sourcePlacement) || !fingerprint(owner) || !fingerprint(inventory) ||
-      next.infrastructure !== prior.infrastructure || next.digest === prior.digest ||
+      next.digest === prior.digest ||
       rollback.selection?.release !== selected.release || rollback.selection.preparedSource !== selected.prepared ||
       forward.selection?.release === selected.release)
     throw Error('Both directions must preserve the same execution owner and infrastructure with the exact selected return source');
   return { mode: 'applications-only', continuity: 'interrupted', sourcePlacement, owner, inventory,
-    infrastructure: next.infrastructure, forward: next.digest, rollback: prior.digest };
+    infrastructure: next.infrastructure, forward: next.digest, rollback: prior.digest,
+    ...(pair && { direct: { ...pair, previousInfrastructure: prior.infrastructure } }) };
 }
 
 function validPreservation(proof: ReleasePreservation, stop: StackStopProgress) {
@@ -176,6 +194,8 @@ export function validateRemotePlacement(value: RemotePlacement, scope: StackExec
   const preservation = value?.receipt?.preservation;
   if (preservation !== undefined || (!value?.handoff && value?.sourceStop?.keepInfrastructure)) {
     if (!preservation || !value.sourceStop || !validPreservation(preservation, value.sourceStop) ||
+        (preservation.direct !== undefined && (!validPair(scope, preservation.direct) ||
+          !fingerprint(preservation.direct.previousInfrastructure) || preservation.infrastructure === preservation.direct.previousInfrastructure)) ||
         !value.selected || !value.from || !sameRecipient(value.from, value.selected) || change || !baseline || !('release' in baseline) ||
         value.sourceStop.nodes[0]?.nodeId !== value.selected.nodeId)
       throw Error('Corrupt preserved remote stack placement');

@@ -25,7 +25,10 @@ async function fixture(t) {
   const receipt = { ...scope, protocol: 1, commit, manifestSha256, declarationsSha256, digest, sshFingerprint: 'private' };
   const prepared = { ...scope, state: 'prepared', manifestSha256, preparedDigest: digest, attemptId: 'attempt',
     fileTransferId: 'transfer', producer: { gates: [{ name: 'integration', status: 'passed' }] } };
-  const plan = { ...scope, digest: 'd'.repeat(64), prepared: digest, rollback: { release: 'sample-0', prepared: 'e'.repeat(64) } };
+  const plan = { ...scope, digest: 'd'.repeat(64), prepared: digest, rollback: { release: 'sample-0', prepared: 'e'.repeat(64) },
+    stop: { digest: 'f'.repeat(64), applications: ['service'], containers: [], retainedContainers: ['database', 'gateway'] },
+    preservation: { mode: 'applications-only', continuity: 'interrupted', owner: '1'.repeat(64), inventory: '2'.repeat(64),
+      sourcePlacement: '3'.repeat(64), infrastructure: '4'.repeat(64), forward: '5'.repeat(64), rollback: '6'.repeat(64) } };
   const app = { name: 'service', status: 'online', health: 'healthy', pid: 72, generation: 'new',
     release: { state: 'confirmed', releaseId: scope.release, manifestSha256 } };
   const selected = { id: scope.release, manifestSha256 };
@@ -72,6 +75,57 @@ test('recovery planning binds the serving and published releases and rejects a p
   assert.throws(() => plan('qa'), /receipts/);
 });
 
+test('a manual stack update reviews and rechecks preservation before submitting the digest once', async t => {
+  const { invoke, plan, service, starts } = await fixture(t);
+  await invoke('finish');
+  const review = { review: plan.digest };
+  service.checkRelease = async input => {
+    assert.equal(input.infrastructure, 'preserve');
+    return { ok: true, deployment: plan };
+  };
+  const preview = await invoke('update');
+  assert.equal(preview.transition, 'preserve');
+  assert.equal(preview.plan.digest, plan.digest);
+  assert.deepEqual(preview.plan.stop.containers, []);
+  const proof = plan.preservation;
+  delete plan.preservation;
+  await assert.rejects(invoke('update', review), /preservation proof/);
+  plan.preservation = proof;
+  plan.stop.containers = ['database'];
+  await assert.rejects(invoke('update'), /Unexpected preservation/);
+  await assert.rejects(invoke('update', review), /Unexpected preservation/);
+  plan.stop.containers = [];
+  assert.deepEqual(starts, []);
+  assert.equal((await invoke('update', review)).state, 'confirmed');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].infrastructure, 'preserve');
+  assert.equal(starts[0].review, preview.plan.digest);
+  assert.ok(!Object.hasOwn(starts[0], 'observeRefusal'));
+});
+
+test('manual seamless activation requires an explicit mode and an overlap proof on each request', async t => {
+  const { invoke, plan, service, starts } = await fixture(t);
+  await invoke('finish');
+  const transition = 'seamless';
+  await assert.rejects(invoke('update', { transition: 'invalid' }), /activation only/);
+  await assert.rejects(invoke('published', { transition }), /only valid for an update/);
+  await assert.rejects(invoke('update', { transition }), /overlapping generations/);
+  plan.stop.applications = [];
+  Object.assign(plan.preservation, { mode: 'overlap', continuity: 'uninterrupted',
+    previousRoute: '7'.repeat(64), nextRoute: '8'.repeat(64), workerFence: '9'.repeat(64) });
+  await assert.rejects(invoke('update', { review: plan.digest }), /Unexpected preservation/);
+  service.checkRelease = async input => {
+    assert.equal(input.infrastructure, transition);
+    return { ok: true, deployment: plan };
+  };
+  const preview = await invoke('update', { transition });
+  assert.equal(preview.transition, transition);
+  assert.deepEqual(starts, []);
+  await invoke('update', { transition, review: preview.plan.digest });
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].infrastructure, transition);
+});
+
 test('real Git publication, lost push reply, second checkout read and native reviewed activation', async t => {
   const { config, git, receipt, invoke, starts, plan, service } = await fixture(t);
   const draft = await invoke('plan');
@@ -104,10 +158,18 @@ test('real Git publication, lost push reply, second checkout read and native rev
   service.checkRelease = async () => ({ ok: true, deployment: plan, deploymentPhase: 'selected' });
   assert.equal((await invoke('update')).state, 'selected');
   const review = { review: plan.digest, recoveryRelease: 'sample-0', recoveryRun: 'success', recoveryProbe: 'd'.repeat(40) };
+  await assert.rejects(invoke('update', review), /requires --transition reconcile/);
+  review.transition = 'reconcile';
+  delete plan.preservation;
+  plan.stop.containers = plan.stop.retainedContainers;
+  delete plan.stop.retainedContainers;
   await assert.rejects(invoke('update', review), /Recovery differs/);
   plan.postWriteRecovery = { runId: review.recoveryRun, probeCommit: review.recoveryProbe };
   const result = await invoke('update', review);
   assert.equal(result.running.confirmed, true);
+  assert.equal(result.transition, 'reconcile');
+  assert.ok(!Object.hasOwn(starts[0], 'infrastructure'));
+  assert.equal(starts[0].observeRefusal, true);
   assert.equal(starts[0].recovery.runId, 'success');
   assert.equal((await invoke('update', review)).state, 'confirmed');
   assert.equal(starts.length, 1);

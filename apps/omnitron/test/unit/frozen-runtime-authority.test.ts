@@ -13,6 +13,8 @@ const release = { releaseId: 'fixture', app: 'worker', manifestSha256: 'b'.repea
     entry: { relativeFile: launch.file, mode: launch.mode } } };
 const artifact = { release, launch, app: 'worker', version: '1.0.0', path: '/archive.tgz', size: 3,
   builtAt: '2026-11-04', checksum: release.artifactSha256, tarballSha256: release.artifactSha256 };
+const treeSha256 = '3'.repeat(64);
+const installedReply = JSON.stringify({ nodeOptions: '', treeSha256 });
 
 describe('verified application execution authority', () => {
   const account = { uid: 1001, gid: 1002, instanceHome: '/home/service/.omnitron' };
@@ -36,7 +38,8 @@ describe('verified application execution authority', () => {
       sshExecData: vi.fn(async () => receipt), scpTransfer: vi.fn(),
       sshExec: vi.fn(async (_target: object, command: string) => {
         if (command.startsWith('test -e ')) return 'absent';
-        if (command.includes(' --input-type=module ')) return '""';
+        if (command.includes('await writeInstalledReleaseReceipt(')) return installedReply;
+        if (command.includes('.omnitron-release.json')) return 'stale';
         return '';
       }),
       migrateNodeApps: vi.fn(async () => new Map()), registerNodeApps: vi.fn(async () => ({ changed: true })),
@@ -57,17 +60,17 @@ describe('verified application execution authority', () => {
     const listener = dualBootstrap('dist/request-only.js');
     const install = vi.fn(async (_target, current, _project, options) => {
       expect(options.startAfterInstall).toBe(false);
-      return { status: 'success', directory: current === listener ? 'passive' : 'normal', migrationNode: runtime.executable };
+      return { status: 'success', directory: current === listener ? 'passive' : 'normal', migrationNode: runtime.executable, treeSha256 };
     });
     Object.assign(service, { deployToNode: install });
     const input = [{ artifact: app, requestOnly: listener, nodeOptions: '' }];
     expect(await service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn()))
-      .toEqual([{ app: 'worker', directory: 'normal', requestDirectory: 'passive' }]);
+      .toEqual([{ app: 'worker', directory: 'normal', requestDirectory: 'passive', treeSha256 }]);
     expect(service.underLease).toHaveBeenCalledOnce();
     expect(install.mock.calls.map(call => call[1])).toEqual([app, listener]);
     expect(service.signalRemoteDaemon).not.toHaveBeenCalled();
     expect(service.scpTransfer).not.toHaveBeenCalled();
-    install.mockResolvedValue({ status: 'success', directory: 'alias', migrationNode: runtime.executable });
+    install.mockResolvedValue({ status: 'success', directory: 'alias', migrationNode: runtime.executable, treeSha256 });
     await expect(service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn())).rejects.toThrow(/separate/);
   });
   it('stages and seals each bootstrap with its own origin and sends the launch pair only for the listener', async () => {
@@ -136,7 +139,7 @@ describe('verified application execution authority', () => {
     service.sshExec.mockImplementation(async (_target: object, command: string) => {
       if (!command.includes('.omnitron-release.json')) return '__none__';
       verify(command);
-      return 'verified';
+      return treeSha256;
     });
     const [result] = await service.deployToStack([recipient], [artifact], scope.project, {
       stack: scope.stack, apps: [{ name: artifact.app, script: launch.file }],
@@ -148,10 +151,82 @@ describe('verified application execution authority', () => {
     expect(service.verifyHealth).toHaveBeenCalledOnce();
     expect(service.recordRunningArtifact).toHaveBeenCalledOnce();
   });
+  const accountDigest = createHash('sha256').update(JSON.stringify(account)).digest('hex');
+  const preservedOwner = createHash('sha256').update(JSON.stringify(bundle.applicationRuntime)).digest('hex');
+  it('reactivates the exact private installation after a collision without another install or start', async () => {
+    const service = splitAccountFixture(true);
+    service.sshExec.mockImplementation(async (_target: object, command: string) => {
+      if (command.startsWith('test -e ')) return 'occupied';
+      return command.includes('await writeInstalledReleaseReceipt(') ? installedReply : 'stale';
+    });
+    service.sshExecData.mockImplementation(async (_target: object, command: string) => {
+      const { request } = JSON.parse(/ '(\{[^']+\})'$/.exec(command)![1]!);
+      const file = request.members[0].directory + '/worker-1.0.0.tar.gz';
+      return JSON.stringify({ state: 'staged', files: [{ app: artifact.app, file, bytes: artifact.size, sha256: artifact.tarballSha256 }] });
+    });
+    const members = await service.preparePublishedApplications(recipient, bundle, scope, [{ artifact, nodeOptions: '' }], vi.fn());
+    const directory = members[0].directory;
+    expect(directory.startsWith(installation + '-')).toBe(true);
+    service.sshExec.mockClear().mockImplementation(async (_target: object, command: string) =>
+      command.includes('.omnitron-release.json') ? command.includes(directory) ? treeSha256 : 'stale' : '__none__');
+    service.registerNodeApps.mockResolvedValue({ changed: true, startedFrom: new Map() });
+    const generation = '10e520c1-25f0-43a9-9833-5bdbf7be9100';
+    service.deploymentInventory = vi.fn(async () => new Map([[artifact.app, {
+      name: 'fixture/deployed/worker', status: 'online', generation, release: {
+        state: 'confirmed', basis: 'verified-launch', launchId: generation, observedAt: new Date().toISOString(),
+        releaseId: release.releaseId, manifestSha256: release.manifestSha256, artifactSha256: artifact.tarballSha256,
+        consumer: release.runtimeOrigin.consumer,
+      },
+    }]]));
+    const [result] = await service.deployToStack([recipient], [artifact], scope.project, {
+      stack: scope.stack, apps: [{ name: artifact.app, script: launch.file }], preservedOwner,
+      prepared: { accountDigest, members },
+    });
+    expect(result).toMatchObject({ status: 'success', directory });
+    expect(service.sshExecData).toHaveBeenCalledOnce();
+    expect(service.registerNodeApps).toHaveBeenCalledOnce();
+    expect(service.registerNodeApps.mock.calls[0][3][0].directory).toBe(directory);
+    expect(service.recordRunningArtifact).toHaveBeenCalledOnce();
+    for (const effect of [service.migrateNodeApps, service.scpTransfer, service.signalRemoteDaemon,
+      service.openGatewayPath, service.verifyHealth]) expect(effect).not.toHaveBeenCalled();
+  });
+  it('checks a prepared batch under one owner, verifies each tree and refuses drift without writing', async () => {
+    const service = splitAccountFixture(true);
+    const artifacts = Array.from({ length: 6 }, (_, index) => {
+      const app = 'worker-' + index;
+      return { ...artifact, app, release: { ...release, app, runtimeOrigin: {
+        ...release.runtimeOrigin, consumer: { ...release.runtimeOrigin.consumer, app },
+      } } };
+    });
+    const members = artifacts.map(item => ({ app: item.app, treeSha256, directory: item.version + '-' +
+      createHash('sha256').update(JSON.stringify({ origin: item.release, ownerPackage: runtime.root, nodeOptions: '' })).digest('hex') }));
+    const options = { stack: scope.stack, apps: members.map(({ app }) => ({ name: app, script: launch.file })),
+      preservedOwner, prepared: { accountDigest, members } };
+    const seals = vi.fn();
+    service.sshExec.mockImplementation(async (_target: object, command: string) => {
+      if (!command.includes('.omnitron-release.json')) return '__none__';
+      seals(command);
+      return command.includes(members[2]!.directory) ? '4'.repeat(64) : treeSha256;
+    });
+    const results = await service.deployToStack([recipient], artifacts, scope.project, options);
+    expect(seals).toHaveBeenCalledTimes(6);
+    expect(service.inspectInstalledBundle).toHaveBeenCalledOnce();
+    expect(service.sshExec).toHaveBeenCalledTimes(12);
+    expect(results).toHaveLength(6);
+    for (const result of results) expect(result).toMatchObject({ status: 'failed', installationIncomplete: true });
+    expect(service.sshExecData).not.toHaveBeenCalled();
+    expect(service.registerNodeApps).not.toHaveBeenCalled();
+    expect(service.recordRunningArtifact).not.toHaveBeenCalled();
+    await expect(service.deployToStack([recipient], artifacts, scope.project,
+      { ...options, prepared: { accountDigest, members: members.slice(1) } })).rejects.toThrow(/prepared/i);
+    await expect(service.deployToStack([recipient], artifacts, scope.project,
+      { ...options, prepared: { accountDigest: '0'.repeat(64), members } })).rejects.toThrow(/account/i);
+    expect(seals).toHaveBeenCalledTimes(6);
+  });
   it('isolates identical archives with distinct manifests and launch settings', async () => {
     const service = splitAccountFixture(true);
     service.sshExec.mockImplementation(async (_target: object, command: string) =>
-      command.includes('.omnitron-release.json') ? 'verified' : '__none__');
+      command.includes('.omnitron-release.json') ? treeSha256 : '__none__');
     const paths: string[] = [];
     const install = vi.spyOn<RemoteDeployer, 'deployToNode'>(service, 'deployToNode');
     for (const [digest, nodeOptions] of [[release.manifestSha256, ''], ['9'.repeat(64), ''], [release.manifestSha256, '--max-old-space-size=512']] as const) {
@@ -239,7 +314,7 @@ describe('verified application execution authority', () => {
   it('reuses a sealed installation after an interrupted start and still verifies the new launch', async () => {
     const service = splitAccountFixture(true);
     service.sshExec.mockImplementation(async (_target: object, command: string) =>
-      command.includes('.omnitron-release.json') ? 'verified' : '__none__');
+      command.includes('.omnitron-release.json') ? treeSha256 : '__none__');
     service.registerNodeApps.mockResolvedValue({ changed: false });
     service.appsOnline.mockResolvedValue(new Set([artifact.app]));
     const [result] = await service.deployToStack([login], [artifact], 'fixture', {

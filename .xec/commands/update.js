@@ -6,7 +6,7 @@ import { qualifiedRuntimes } from '../qualification.mjs';
 import { githubQualification } from '../github-qualification.mjs';
 import policy from '../release-policy.mjs';
 import { publishedPlatform } from '../release/published.js';
-import { planStackRecovery, runStackProfile } from '../release/stack.js';
+import { planStackRecovery, runStackProfile, stackTransitions } from '../release/stack.js';
 import { stackAuto } from '../release/stack-auto.js';
 import { retainNativeRuntime } from '../native-delivery.mjs';
 import { installedCopies, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
@@ -289,13 +289,16 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .requiredOption('--qa-node <id>', 'Enrolled isolated QA node')
     .requiredOption('--out <file>', 'Save the definition in a private directory')
     .action((profile, options) => planStackRecovery(profile, options));
+  const transitionOption = () => program.createOption('--transition <mode>',
+    'Keep infrastructure by default (preserve), require verified overlap (seamless), or allow a full stop (reconcile)').choices(stackTransitions);
   update.command('stack-auto <policy>').description('Converge a registered stack to its pinned local Git branch through the reviewed issuer and controller')
     .allowExcessArguments(false)
     .option('--dry-run', 'Read Git, preparation and serving evidence without submitting any work')
     .addOption(program.createOption('--until <stage>', 'Stop after verified build or recipient preparation, without activation')
       .choices(['build', 'prepare']).conflicts('dryRun'))
-    .addOption(program.createOption('--transition <mode>', 'Require same-node infrastructure retention or a verified overlapping replacement')
-      .choices(['preserve', 'seamless']).conflicts('until'))
+    .addOption(transitionOption().conflicts('until'))
+    .addOption(program.createOption('--stage-direct-gateway', 'Stage the direct gateway for a later preserve activation with --until prepare')
+      .conflicts(['transition', 'dryRun', 'retryCapacity', 'retryPreflight', 'reviewInstallation', 'retryInstallation']))
     .addOption(program.createOption('--retry-capacity <run/step>', 'Queue one new isolated attempt for the preparation watcher after resolving a proven disk shortage')
       .conflicts(['watch', 'transition', 'dryRun']))
     .addOption(program.createOption('--retry-preflight <run/digest>', 'Queue one isolated attempt after a journal disconnect during source verification, before publisher dispatch')
@@ -308,6 +311,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .action((file, values) => stackAuto(path.resolve(file), values));
   update.command('stack <profile> <release>').description('Review a published stack replacement or continue its exact reviewed operation')
     .allowExcessArguments(false)
+    .addOption(transitionOption())
     .option('--recovery-release <id>', 'Qualified return release preserving new writes')
     .option('--recovery-run <id>', 'Successful recovery Pipeline')
     .option('--recovery-probe <sha>', 'Exact recovery probe commit')

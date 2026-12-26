@@ -120,7 +120,12 @@ function predecessorProof(failed, issued, declaration, original) {
 async function prepare(services, scope, issued, nodeId, fileTransferId, { journal, declaration, recheck, original, intent, inspect }) {
   const { projects, onVerified, retryInstallation, installationReview } = services;
   const { release, commit, storeRoot, sourceRoot, manifestSha256, declarationsSha256 } = issued;
-  const input = { ...scope, release, fileTransferId, input: { storeRoot, sourceRoot, nodeId, manifestSha256, declarationsSha256 } };
+  const base = { ...scope, release, fileTransferId, input: { storeRoot, sourceRoot, nodeId, manifestSha256, declarationsSha256 } };
+  const staged = { ...base, input: { ...base.input, stageDirectGateway: true } };
+  // A review or retry observes the original publication. It cannot add an
+  // upload to an old request or lose an approved one after a disconnect.
+  const stage = original ? original.identity === hash(JSON.stringify(staged)) : services.stageDirectGateway;
+  const input = stage && issued.statics > 0 ? staged : base;
   const identity = hash(JSON.stringify(input));
   const retryJournal = journal + '.retry';
   let retry = intent;

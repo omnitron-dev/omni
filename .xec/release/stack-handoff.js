@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
-import { admittedDeployment, runningRelease, verifiedPreparation } from './stack.js';
+import { admittedDeployment, preservationFor, runningRelease, verifiedPreparation } from './stack.js';
 
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const identity = receipt => ({ release: receipt.release, prepared: receipt.digest });
@@ -45,7 +45,7 @@ export async function reviewSwitch(projects, profile, current, next, recovery, p
     admission = await admittedDeployment(projects, profile, next, recovery);
   }
   const { plan, phase } = admission;
-  if (phase !== 'planned' || !hash(plan.stop?.digest) || plan.recoveryOf || plan.rollback.release === next.release)
+  if (phase !== 'planned' || !hash(plan.stop?.digest) || plan.recoveryOf !== undefined || plan.reuseStopId !== undefined || plan.rollback.release === next.release)
     throw Error('Unexpected existing deployment or missing stop proof');
   let fallback = current;
   if (recovery) {
@@ -63,24 +63,12 @@ export async function reviewSwitch(projects, profile, current, next, recovery, p
     ...(recovery && { recovery }) };
 }
 
-function preservationFor(plan, transition) {
-  const p = plan.preservation;
-  if (!transition && !p) return {};
-  if (!transition || !p || plan.postWriteRecovery || p.forward === p.rollback ||
-      ![p.sourcePlacement, p.owner, p.inventory, p.infrastructure, p.forward, p.rollback].every(hash))
-    throw Error('Missing or incompatible infrastructure preservation proof');
-  // A keep-containers review still stops applications. Never reinterpret
-  // its receipt as permission for a traffic switch.
-  if (transition === 'seamless') {
-    if (p.mode !== 'overlap' || p.continuity !== 'uninterrupted' || !hash(p.previousRoute) ||
-        !hash(p.nextRoute) || p.previousRoute === p.nextRoute || !hash(p.workerFence) ||
-        !Array.isArray(plan.stop.applications) || plan.stop.applications.length !== 0 ||
-        !Array.isArray(plan.stop.containers) || plan.stop.containers.length !== 0)
-      throw Error('Controller has not admitted overlapping generations. The serving release is unchanged');
-  } else if (transition !== 'preserve' || p.mode !== 'applications-only' || p.continuity !== 'interrupted') {
-    throw Error('Unexpected preservation mode');
-  }
-  return { transition, preservation: p };
+function reversedInfrastructure(previous, back) {
+  const a = previous.direct, b = back.direct;
+  if (!a || !b) return !a && !b && previous.infrastructure === back.infrastructure;
+  return a.link === b.link && a.sourceGeneration !== b.sourceGeneration && a.previous === b.digest && a.digest === b.previous &&
+    a.sourceTree === b.targetTree && a.targetTree === b.sourceTree &&
+    a.previousInfrastructure === back.infrastructure && b.previousInfrastructure === previous.infrastructure;
 }
 
 function owns(op, intent, profile) {
@@ -92,9 +80,10 @@ function refusedBeforeLaunch(info, intent, profile, target) {
   const op = info.deploymentOperation;
   if (!owns(op, intent, profile) || !op.startRefusal) return false;
   const stop = info.stopOperation;
-  if (intent.transition || intent.returnOf || !op.stopId || info.launchConfirmation ||
+  const kept = intent.transition === 'preserve';
+  if ((intent.transition && (!kept || op.startRefusal !== 'installation')) || intent.returnOf || !op.stopId || info.launchConfirmation ||
       stop?.id !== op.stopId || stop.phase !== 'stopped' || stop.deploymentReview !== intent.review ||
-      !stop.intentCommitted || !stop.completedAt || stop.keepInfrastructure || stop.supersededAt ||
+      !stop.intentCommitted || !stop.completedAt || stop.keepInfrastructure !== (kept ? true : undefined) || stop.supersededAt || stop.returnedFrom ||
       op.manifestSha256 !== target.manifestSha256 || info.selectedRelease?.id !== target.release ||
       info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
       op.recoveryRunId !== intent.recovery?.runId ||
@@ -245,14 +234,16 @@ export async function handoff(profile, projects, intent, save, progress, options
   const { plan, phase } = await admittedDeployment(projects, profile, fallback, undefined, intent.transition);
   if (phase !== 'planned' || (plan.recoveryOf !== intent.review && (!failure || plan.recoveryOf !== undefined)) || !matches(target, plan.rollback) ||
       plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this failed launch');
+  if (plan.reuseStopId !== (observed && intent.transition === 'preserve' ? observed.stopId : undefined))
+    throw Error('The return does not match the confirmed application stop');
   const reverseProof = preservationFor(plan, intent.transition);
   const previous = intent.preservation, back = reverseProof.preservation;
   if (previous && (previous.owner !== back.owner || previous.inventory !== back.inventory ||
-      previous.infrastructure !== back.infrastructure || previous.forward !== back.rollback || previous.rollback !== back.forward ||
+      !reversedInfrastructure(previous, back) || previous.forward !== back.rollback || previous.rollback !== back.forward ||
       previous.nextRoute !== back.previousRoute || previous.previousRoute !== back.nextRoute))
     throw Error('The return no longer matches the reviewed owner, infrastructure or release pair');
   // A fresh review can outlast a transient incident.
-  if (failure && intent.recovery) requireFailedLaunch(await projects.getStack(scope), failure, intent, profile, target);
+  if (failure) requireFailedLaunch(await projects.getStack(scope), failure, intent, profile, target);
   if (observed && !isDeepStrictEqual(observed, refusedBeforeLaunch(await projects.getStack(scope), intent, profile, target)))
     throw Error('The recorded refusal changed during return review');
   // Carry the observation policy through a restart without submitting the

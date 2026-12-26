@@ -193,7 +193,9 @@ try {
   await fs.mkdir(root,{mode:0o700});
   const transferred='api-1.0.0.tar.gz';await fs.copyFile(archive,path.join(root,transferred));
   const install=installFrozenApplicationCommand(root,transferred,launch,origin,runtime,options,ownerPkg);
-  assert.equal(JSON.parse(await run(install)),options);
+  const installedReceipt=JSON.parse(await run(install));
+  assert.equal(installedReceipt.nodeOptions,options);
+  assert.match(installedReceipt.treeSha256,/^[0-9a-f]{64}$/);
   const target=await(await load('target-runtime')).targetRuntime();
   assert.equal(await verifyFrozenApplication(root,launch,target,options),bootstrap);
   await assert.rejects(verifyFrozenApplication(root,launch,{...target,arch:'other'},options),/recorded release target/);

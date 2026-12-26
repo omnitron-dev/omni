@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
-import { installationEvidence, updateBranch, waitForAutomationInputs } from '../../.xec/release/stack-auto.js';
+import { command } from '../../.xec/commands/update.js';
+import { installationEvidence, placementFile, updateBranch, waitForAutomationInputs } from '../../.xec/release/stack-auto.js';
 import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
 import { bindIssuer, buildRun, capacitySuccessor, issuerTemplate, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
 
@@ -14,6 +16,30 @@ const sdk = 'c'.repeat(40);
 const scope = { project: 'sample', stack: 'prod', nodeId: 'recipient' };
 const noop = () => {};
 const app = 'api';
+
+test('stack-auto CLI keeps activation flags out of preparation and accepts explicit full reconciliation', async () => {
+  const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+  const parse = async (name, ...args) => {
+    const program = new Command().exitOverride().configureOutput({ writeErr: noop });
+    command(program);
+    const sub = program.commands.find(c => c.name() === 'update').commands.find(c => c.name() === name);
+    sub.action(noop);
+    await program.parseAsync(['update', name, ...args], { from: 'user' });
+    return sub.opts();
+  };
+  const auto = (...args) => parse('stack-auto', 'policy', ...args);
+  const manual = (...args) => parse('stack', 'profile', 'release', ...args);
+  assert.deepEqual(await auto('--until', 'build'), { until: 'build' });
+  assert.deepEqual(await auto('--until', 'prepare', '--stage-direct-gateway'),
+    { until: 'prepare', stageDirectGateway: true });
+  for (const transition of ['preserve', 'seamless', 'reconcile']) {
+    assert.equal((await auto('--transition', transition)).transition, transition);
+    assert.deepEqual(await manual('--transition', transition, '--review', hash('plan')), { transition, review: hash('plan') });
+    await assert.rejects(auto('--transition', transition, '--until', 'prepare'), /cannot be used with/);
+  }
+  for (const invoke of [auto, manual]) await assert.rejects(invoke('--transition', 'implicit'), /Allowed choices/);
+});
+
 async function fixture(t) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'automatic-')));
   t.after(() => rm(directory, { force: true, recursive: true }));
@@ -82,25 +108,31 @@ async function fixture(t) {
     run: extra => updateBranch(policy, { projects }, { ...options, ...extra }) };
 }
 
-test('one immutable build, one copy and serving rollback, even after a lost activation reply', async t => {
-  const { run, projects, starts, issued, copied, second } = await fixture(t);
-  assert.equal((await run({ dryRun: true })).state, 'build-required');
+test('default activation preserves infrastructure across a lost reply with one immutable build and copy', async t => {
+  const { run, starts, issued, copied, second, probes } = await retained(t);
+  const preview = await run({ dryRun: true });
+  assert.equal(preview.state, 'build-required');
+  assert.equal(preview.transition, 'preserve');
   assert.equal(issued.length, 0);
-  const activate = projects.deployReviewedRelease;
-  projects.deployReviewedRelease = async request => { await activate(request); throw Error('reply lost'); };
   assert.equal((await run()).state, 'confirmed');
+  assert.ok(probes() >= 3);
   assert.equal((await run()).state, 'current');
   assert.deepEqual(issued, [second.commit]);
   assert.deepEqual(copied, ['two']);
-  assert.equal(starts.length, 1);
+  assert.deepEqual(starts, ['two']);
 });
 
 test('build and prepare checkpoints never activate and the ordinary update reuses both', async t => {
-  const { run, projects, issued, copied, starts, first, second } = await fixture(t);
+  const { run, projects, issued, copied, starts, first, second } = await retained(t);
   const events = [];
   const check = projects.checkRelease;
   projects.checkRelease = () => assert.fail('unexpected switch review');
   await assert.rejects(run({ until: 'typo' }), /build or prepare/);
+  await assert.rejects(run({ transition: 'typo' }), /activation only/);
+  for (const until of ['build', 'prepare']) {
+    for (const transition of ['preserve', 'reconcile', 'seamless'])
+      await assert.rejects(run({ until, transition }), /activation only/);
+  }
   assert.deepEqual(issued, []);
   const built = await run({ until: 'build', progress: event => events.push(event) });
   assert.equal(built.state, 'issued');
@@ -115,10 +147,50 @@ test('build and prepare checkpoints never activate and the ordinary update reuse
   assert.deepEqual(await run({ until: 'prepare' }), prepared);
   assert.deepEqual(starts, []);
   projects.checkRelease = check;
+  const admission = await run({ dryRun: true });
+  assert.equal(admission.transition, 'preserve');
+  assert.equal(admission.preservation.mode, 'applications-only');
+  assert.equal(admission.release, second.release);
+  assert.equal(admission.rollback, first.release);
+  assert.deepEqual(starts, []);
   assert.equal((await run()).state, 'confirmed');
   assert.deepEqual(issued, [second.commit]);
   assert.deepEqual(copied, [second.release]);
   assert.equal(starts.length, 1);
+});
+
+test('gateway staging accompanies preserve activation or a specifically requested preparation', async t => {
+  const { run, starts, issued } = await fixture(t);
+  const flags = [];
+  const stage = async (_, __, ___, services) => {
+    flags.push(services.stageDirectGateway);
+    throw Error('Observed before preparation');
+  };
+  for (const options of [{}, { until: 'build' }, { until: 'prepare', retryCapacity: 'run/step' }])
+    await assert.rejects(run({ ...options, stageDirectGateway: true, stage }), /Gateway staging requires/);
+  assert.deepEqual(issued, []);
+  for (const options of [{}, { watch: true }, { transition: 'preserve' }, { transition: 'seamless' },
+    { transition: 'reconcile' }, { until: 'prepare' }, { until: 'prepare', stageDirectGateway: true }])
+    await assert.rejects(run({ ...options, stage }), /Observed before preparation/);
+  assert.deepEqual(flags, [true, true, true, undefined, undefined, undefined, true]);
+  assert.deepEqual(starts, []);
+});
+
+test('a full-stop plan without preservation proof cannot widen the default admission', async t => {
+  const { projects, run, starts } = await fixture(t);
+  const check = projects.checkRelease;
+  const requests = [];
+  projects.checkRelease = request => {
+    requests.push(request.infrastructure);
+    return check(request);
+  };
+  await assert.rejects(run(), /preservation proof/);
+  assert.deepEqual(requests, ['preserve']);
+  assert.deepEqual(starts, []);
+  assert.equal((await run({ transition: 'reconcile' })).state, 'confirmed');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].observeRefusal, true);
+  assert.ok(!Object.hasOwn(starts[0], 'infrastructure'));
 });
 
 async function refusedPublication(t) {
@@ -283,7 +355,7 @@ test('unchanged release binds every launched artifact without inspecting a produ
   await assert.rejects(run(), /manifest digest/);
 });
 
-test('stale branch after admission is superseded before stopping, including a new local commit', async t => {
+test('stale branch after reconciliation admission is superseded before stopping, including a new local commit', async t => {
   const { add, run, projects, starts, first, plan, second } = await fixture(t);
   let newest;
   const review = projects.checkRelease;
@@ -291,7 +363,7 @@ test('stale branch after admission is superseded before stopping, including a ne
     if (request.release === second.release && !newest) newest = await add('three');
     return review(request);
   };
-  const response = await run();
+  const response = await run({ transition: 'reconcile' });
   assert.equal(response.commit, newest.commit);
   assert.deepEqual(starts.map(s => s.review), [plan(newest, first).digest]);
 });
@@ -310,8 +382,8 @@ test('changed return, failed admission and issuer drift cannot stop the serving 
   assert.equal(issued.length, 1);
 });
 
-test('an interrupted stop continues its original review even as main moves', async t => {
-  const { projects, run, select, serving, first, second, forward, operation, add, starts, issued } = await fixture(t);
+test('an interrupted full stop retains its original review and requires explicit reconciliation even as main moves', async t => {
+  const { projects, policy, run, select, serving, first, second, forward, operation, add, starts, issued } = await fixture(t);
   const activate = projects.deployReviewedRelease;
   let disconnected = true;
   const observe = projects.getStack;
@@ -321,17 +393,25 @@ test('an interrupted stop continues its original review even as main moves', asy
     select({ ...serving(first), deploymentOperation: operation(forward, 'stopping'), launchConfirmation: undefined });
     throw Error('disconnected');
   };
-  await assert.rejects(run(), /offline/);
-  assert.equal((await run({ dryRun: true })).state, 'pending');
+  await assert.rejects(run({ transition: 'reconcile' }), /offline/);
+  const original = await readFile(placementFile(policy), 'utf8');
+  assert.ok(!Object.hasOwn(JSON.parse(original).intent, 'transition'));
+  const pending = await run({ dryRun: true });
+  assert.equal(pending.state, 'pending');
+  assert.equal(pending.transition, 'reconcile');
+  await assert.rejects(run(), /original transition/);
+  await assert.rejects(run({ transition: 'seamless' }), /original transition/);
   for (const until of ['build', 'prepare']) await assert.rejects(run({ until }), /pending deployment/);
+  assert.equal(await readFile(placementFile(policy), 'utf8'), original);
   projects.getStack = observe;
   projects.deployReviewedRelease = activate;
   const newest = await add('three');
   projects.checkRelease = async r => ({ ok: true, deployment: r.release === second.release ? forward :
     { ...forward, digest: hash('new'), release: newest.release, prepared: newest.digest,
       rollback: { release: second.release, prepared: second.digest } } });
-  assert.equal((await run()).commit, newest.commit);
+  assert.equal((await run({ transition: 'reconcile' })).commit, newest.commit);
   assert.deepEqual(starts.map(s => s.release), ['two', 'three']);
+  assert.ok(starts.every(s => !Object.hasOwn(s, 'infrastructure') && s.observeRefusal));
   assert.deepEqual(issued, [second.commit, newest.commit]);
 });
 
@@ -346,7 +426,7 @@ test('automatic return requires the controller to bind the failed launch, with n
     select({ ...serving(second), launchConfirmation: null, deploymentOperation: operation(forward, 'starting') });
     throw Error('launch refused');
   };
-  await assert.rejects(run(), /rollback confirmed/);
+  await assert.rejects(run({ transition: 'reconcile' }), /rollback confirmed/);
   await assert.rejects(run(), /already rolled back/);
   assert.equal(invocations.filter(r => r === reverse.digest).length, 1);
   assert.equal(invocations.at(-1), reverse.digest);
@@ -377,6 +457,8 @@ async function retained(t, sample, transition = 'preserve') {
   forward.preservation = proof;
   const reverse = { ...plan(first, second), preservation: { ...proof,
     sourcePlacement: hash('changed'), forward: proof.rollback, rollback: proof.forward } };
+  for (const sample of [forward, reverse])
+    Object.assign(sample.stop, { applications: [app], containers: [], retainedContainers: ['gateway', 'database'] });
   projects.checkRelease = async r => {
     assert.equal(r.infrastructure, transition);
     return { ok: true, deployment: r.release === first.release ? reverse : forward };
@@ -416,8 +498,84 @@ async function postWrite(t, sample) {
     select(serving(next, { ...operation(proof, 'confirmed'), recoveryRunId: r.recovery?.runId }));
     throw Error('lost response');
   };
-  return { ...f, forward, probes, reverse, recovery, run: () => f.run({ head: async () => second.commit }) };
+  return { ...f, forward, probes, reverse, recovery,
+    run: () => f.run({ transition: 'reconcile', head: async () => second.commit }) };
 }
+
+async function retainedRefusal(t, transition = 'preserve') {
+  const f = await retained(t, undefined, transition);
+  const { projects, starts, forward, reverse, second, serving, select, operation } = f;
+  const stopId = randomUUID();
+  reverse.recoveryOf = forward.digest;
+  reverse.reuseStopId = stopId;
+  const stopped = { ...serving(second), apps: [{ name: app, status: 'stopped' }], launchConfirmation: null,
+    stopOperation: { id: stopId, phase: 'stopped', deploymentReview: forward.digest, keepInfrastructure: true,
+      intentCommitted: true, completedAt: '2026-01-01T00:00:05.000Z' },
+    deploymentOperation: { ...operation(forward, 'selected'), stopId, startRefusal: 'installation' } };
+  const submit = projects.deployReviewedRelease;
+  const requests = [];
+  projects.deployReviewedRelease = async request => {
+    requests.push(request);
+    if (request.release !== second.release) return submit(request);
+    starts.push(request.release);
+    select(stopped);
+    throw Error('Installation response lost');
+  };
+  return { ...f, stopped, requests };
+}
+
+test('a preserved installation refusal returns on the original stop once after lost replies', async t => {
+  const { projects, run, starts, requests, first, forward, reverse } = await retainedRefusal(t);
+  const check = projects.checkRelease;
+  projects.checkRelease = async request => {
+    if (request.release === first.release) throw Error('lost return review');
+    return check(request);
+  };
+  await assert.rejects(run(), /lost return review/);
+  assert.deepEqual(starts, ['two']);
+  projects.checkRelease = check;
+  await assert.rejects(run({ transition: 'preserve' }), /rollback confirmed: one/);
+  await assert.rejects(run(), /already rolled back/);
+  assert.deepEqual(starts, ['two', 'one']);
+  assert.deepEqual(requests.map(r => r.review), [forward.digest, reverse.digest]);
+  assert.ok(requests.every(r => r.infrastructure === 'preserve' && !Object.hasOwn(r, 'observeRefusal')));
+});
+
+test('a preserved installation refusal binds the same retained stop and both proofs before return', async t => {
+  const { projects, run, starts, stopped, forward, reverse, first } = await retainedRefusal(t);
+  const check = projects.checkRelease;
+  const stop = stopped.stopOperation, op = stopped.deploymentOperation;
+  forward.reuseStopId = stop.id;
+  await assert.rejects(run(), /Unexpected existing deployment/);
+  assert.deepEqual(starts, []);
+  delete forward.reuseStopId;
+  const conflict = /Conflicting pre-launch refusal/;
+  const changedStop = /does not match the confirmed application stop/;
+  for (const [record, delta, reason] of [
+    [stop, { keepInfrastructure: undefined }, conflict], [stop, { keepInfrastructure: 'true' }, conflict],
+    [stop, { deploymentReview: hash('foreign') }, conflict],
+    [stop, { returnedFrom: hash('another') }, conflict], [op, { stopId: randomUUID() }, conflict],
+    [op, { phase: 'starting', startRefusal: 'frontend' }, conflict],
+    [reverse, { recoveryOf: hash('other') }, /No verified return/],
+    [reverse, { reuseStopId: undefined }, changedStop], [reverse, { reuseStopId: randomUUID() }, changedStop],
+    [reverse.preservation, { owner: hash('other') }, /reviewed owner/],
+    [reverse.preservation, { inventory: hash('other') }, /reviewed owner/],
+    [reverse.stop, { containers: ['gateway'] }, /Unexpected preservation mode/],
+  ]) {
+    const before = { ...record };
+    Object.assign(record, delta);
+    await assert.rejects(run(), reason);
+    for (const key of Object.keys(delta)) if (!Object.hasOwn(before, key)) delete record[key];
+    Object.assign(record, before);
+    assert.deepEqual(starts, ['two']);
+  }
+  projects.checkRelease = async request => {
+    if (request.release === first.release) stop.supersededAt = '2026-01-01T00:00:06.000Z';
+    return check(request);
+  };
+  await assert.rejects(run(), conflict);
+  assert.deepEqual(starts, ['two']);
+});
 
 for (const [phase, startRefusal] of [['starting', 'frontend'], ['selected', 'installation']]) {
   test('a settled ' + startRefusal + ' refusal returns once after a full stop, including across a lost reply', async t => {
@@ -558,15 +716,78 @@ test('a preserved start must never authorize a request for uninterrupted service
   assert.deepEqual(starts, []);
 });
 
-test('seamless stays explicit through admission, lost replies and automatic return', async t => {
-  const { run, forward, reverse, starts } = await retained(t, (info) =>
-    info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {}, 'seamless');
+test('preserve requires an application stop, a retained inventory and zero container stops in both directions', async t => {
+  const { run, starts, forward, reverse } = await retained(t, () => ({ status: 'unhealthy' }));
+  const stop = structuredClone(forward.stop);
+  for (const change of [{ applications: [] }, { applications: [app, app] }, { applications: undefined },
+    { containers: ['database'] }, { containers: undefined }, { retainedContainers: [] },
+    { retainedContainers: undefined }, { retainedContainers: ['gateway', 'gateway'] }]) {
+    forward.stop = { ...stop, ...change };
+    await assert.rejects(run(), /Unexpected preservation mode/);
+    assert.deepEqual(starts, []);
+  }
+  forward.stop = stop;
+  reverse.stop.containers = ['gateway'];
+  await assert.rejects(run(), /Unexpected preservation mode/);
+  assert.deepEqual(starts, ['two']);
+});
+
+test('direct gateway rollback binds both routes, trees and infrastructure before dispatch', async t => {
+  const { forward, reverse, run, starts } = await retained(t, info =>
+    info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {});
+  const link = 'current-' + scope.project + '-' + scope.stack;
+  const a = forward.preservation, b = reverse.preservation;
+  b.infrastructure = hash('original');
+  a.direct = { mode: 'direct', link, previous: hash('a').slice(0, 16), digest: hash('b').slice(0, 16),
+    sourceGeneration: hash('generation-a'), sourceTree: hash('tree-a'), targetTree: hash('tree-b'), previousInfrastructure: b.infrastructure };
+  const back = { mode: 'direct', link, previous: a.direct.digest, digest: a.direct.previous,
+    sourceGeneration: hash('generation-b'), sourceTree: a.direct.targetTree, targetTree: a.direct.sourceTree, previousInfrastructure: a.infrastructure };
+  b.direct = { ...back, link: 'current-other-production' };
+  await assert.rejects(run(), /direct gateway pair/);
+  for (const mismatch of [{ previous: hash('c').slice(0, 16) }, { targetTree: hash('foreign') },
+    { previousInfrastructure: hash('different') }, { sourceGeneration: a.direct.sourceGeneration }]) {
+    b.direct = { ...back, ...mismatch };
+    await assert.rejects(run(), /reviewed owner/);
+  }
+  assert.deepEqual(starts, ['two']);
+  b.direct = back;
+  await assert.rejects(run(), /rollback confirmed/);
+  assert.deepEqual(starts, ['two', 'one']);
+});
+
+test('a preserved launch that recovers during the return review stays in service', async t => {
+  let recovered = false;
+  const { run, projects, starts, first } = await retained(t, () => recovered ? {} : { status: 'unhealthy' });
+  const check = projects.checkRelease;
+  projects.checkRelease = request => {
+    if (request.release === first.release) recovered = true;
+    return check(request);
+  };
+  await assert.rejects(run(), /no longer unhealthy/);
+  assert.equal((await run()).state, 'confirmed');
+  assert.deepEqual(starts, ['two']);
+});
+
+function enableOverlap(forward, reverse) {
   const a = hash('previous'), b = hash('candidate');
   for (const plan of [forward, reverse]) {
     Object.assign(plan.stop, { applications: [], containers: [] });
     Object.assign(plan.preservation, { mode: 'overlap', continuity: 'uninterrupted',
       previousRoute: plan === forward ? a : b, nextRoute: plan === forward ? b : a, workerFence: hash('workers') });
   }
+}
+
+test('a preserved installation refusal never authorizes a seamless return on a stopped release', async t => {
+  const { run, forward, reverse, starts } = await retainedRefusal(t, 'seamless');
+  enableOverlap(forward, reverse);
+  await assert.rejects(run({ transition: 'seamless' }), /Conflicting pre-launch refusal/);
+  assert.deepEqual(starts, ['two']);
+});
+
+test('seamless stays explicit through admission, lost replies and automatic return', async t => {
+  const { run, forward, reverse, starts } = await retained(t, (info) =>
+    info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {}, 'seamless');
+  enableOverlap(forward, reverse);
   forward.stop.applications = ['catalog'];
   await assert.rejects(run({ transition: 'seamless' }), /overlapping generations/);
   assert.deepEqual(starts, []);
@@ -610,10 +831,10 @@ test('cached observations, a different mode and a changed owner cannot trigger a
   let stale = true;
   const { run, starts, reverse } = await retained(t, () => ({ status: 'unhealthy', ...stale && { time: 1 } }));
   await assert.rejects(run({ transition: 'preserve' }), /stable health/);
-  await assert.rejects(run(), /original transition/);
+  await assert.rejects(run({ transition: 'reconcile' }), /original transition/);
   stale = false;
   reverse.preservation.owner = hash('other');
-  await assert.rejects(run({ transition: 'preserve' }), /reviewed owner/);
+  await assert.rejects(run(), /reviewed owner/);
   assert.deepEqual(starts, ['two']);
 });
 

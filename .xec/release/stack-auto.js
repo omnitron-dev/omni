@@ -7,7 +7,7 @@ import { getExecutionSignal } from '@xec-sh/core';
 import { Pipeline } from '@xec-sh/ops/pipeline';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
-import { gitFor, stackProfile, verifiedPreparation } from './stack.js';
+import { gitFor, stackProfile, stackTransition, verifiedPreparation } from './stack.js';
 import { issueCandidate, renewIssuer, validateIssuer } from './stack-issuer.js';
 import { handoff, pinnedSource, requireServing, reviewSwitch } from './stack-handoff.js';
 import { deliver, inspectRefusedDelivery } from './deliver.js';
@@ -168,26 +168,31 @@ export async function updateBranch(policy, services, options = {}) {
   const { profile, builder, destination } = policy;
   const { project, stack, nodeId } = profile;
   const { projects, pipelines, files } = services;
-  const { dryRun, until, transition, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
+  const { dryRun, until, transition: requested, progress = () => {}, head = () => tip(profile), issue = issueCandidate, stage = deliver } = options;
   if (until !== undefined && !['build', 'prepare'].includes(until)) throw Error('Expected build or prepare');
   const recovering = options.retryCapacity !== undefined || options.retryPreflight !== undefined;
   const reviewing = options.reviewInstallation !== undefined;
   const installation = reviewing || options.retryInstallation !== undefined;
-  if (installation && (until !== 'prepare' || options.watch || dryRun || recovering || transition !== undefined ||
+  if (installation && (until !== 'prepare' || options.watch || dryRun || recovering || requested !== undefined ||
       (reviewing && (!uuid(options.reviewInstallation) || options.retryInstallation !== undefined)) ||
       (!reviewing && !digest(options.retryInstallation))))
     throw Error('Installation review and retry require a single explicit request with --until prepare');
   if (recovering && (until !== 'prepare' || dryRun || options.retryCapacity !== undefined && options.retryPreflight !== undefined))
     throw Error('Issuer recovery requires exactly one request and --until prepare');
-  if (transition !== undefined && (until || !['preserve', 'seamless'].includes(transition)))
-    throw Error('Expected a preserve or seamless transition on activation only');
+  if (until && requested !== undefined) throw Error('Expected a transition on activation only');
+  const { mode, transition } = until ? {} : stackTransition(requested);
+  if (options.stageDirectGateway !== undefined &&
+      (options.stageDirectGateway !== true || until !== 'prepare' || dryRun || installation || recovering))
+    throw Error('Gateway staging requires --until prepare without review or recovery');
+  const stageDirectGateway = mode === 'preserve' || options.stageDirectGateway === true;
   const scope = { project, stack };
   const pin = hash(policy);
   const active = placementFile(policy);
   const signal = getExecutionSignal();
   const resume = async (entry, admitted) => {
     if (entry.pin !== pin) throw Error('Policy changed during a deployment');
-    if (dryRun) return { state: 'pending', commit: entry.commit, review: entry.intent.review };
+    if (dryRun) return { state: 'pending', commit: entry.commit, review: entry.intent.review,
+      transition: entry.intent.transition === undefined ? 'reconcile' : entry.intent.transition };
     if (entry.intent.transition !== transition) throw Error('Resume requires the original transition mode');
     const record = async intent => {
       entry.intent = intent;
@@ -266,8 +271,27 @@ export async function updateBranch(policy, services, options = {}) {
         await save(successor);
         return { ...scope, nodeId, commit, state: 'queued', runId: state.runId, predecessor: runId };
       }
-      if (dryRun) return { ...scope, nodeId, commit, serving: incumbent.commit, rollback: incumbent.release,
-        state: state.target ? 'prepared' : state.issued ? 'issued' : state.runId ? 'building' : 'build-required' };
+      const verifyCandidate = async receipt => {
+        const next = receipt ?? await pinnedSource(projects, profile, state.target);
+        if (next.digest !== state.target.prepared || next.release !== state.issued.release ||
+            next.commit !== commit || next.manifestSha256 !== state.issued.manifestSha256 ||
+            next.declarationsSha256 !== state.issued.declarationsSha256) throw Error('Recipient differs from issuer');
+        return next;
+      };
+      if (dryRun) {
+        const summary = { ...scope, nodeId, commit, serving: incumbent.commit, rollback: incumbent.release, transition: mode,
+          state: state.target ? 'prepared' : state.issued ? 'issued' : state.runId ? 'building' : 'build-required' };
+        if (!state.target || until) return summary;
+        // The checkpoint alone says nothing about the live selector or
+        // retained inventory. Obtain the same read-only admission as apply.
+        const next = await verifyCandidate();
+        const intent = await reviewSwitch(projects, profile, incumbent, next, policy.recoveries?.[commit], pipelines, transition);
+        if (await head() !== commit || !isDeepStrictEqual(await read(file), state) ||
+            !isDeepStrictEqual(requireServing(await projects.getStack(scope), incumbent, profile), running))
+          throw Error('The source or serving generation changed during review');
+        return { ...summary, release: next.release, review: intent.review, stop: intent.stop,
+          rollback: intent.fallback.release, ...(intent.preservation && { preservation: intent.preservation }) };
+      }
       // Only a preparation watcher may renew a terminal physical refusal.
       // Keep the checkpoint intact while either disk is short. After saving,
       // re-read HEAD and the serving generation before any new dispatch.
@@ -301,14 +325,12 @@ export async function updateBranch(policy, services, options = {}) {
           if (await stale()) return;
           if (!state.target) {
             const publication = await stage(profile, state.issued, destination, {
-              projects, files, resume: true, ...retry, onVerified: receipt => { next = receipt; },
+              projects, files, resume: true, ...(stageDirectGateway && { stageDirectGateway }), ...retry,
+              onVerified: receipt => { next = receipt; },
             }, progress);
             await save({ target: { release: state.issued.release, prepared: publication.digest } });
           }
-          next ??= await pinnedSource(projects, profile, state.target);
-          if (next.digest !== state.target.prepared || next.release !== state.issued.release ||
-              next.commit !== commit || next.manifestSha256 !== state.issued.manifestSha256 ||
-              next.declarationsSha256 !== state.issued.declarationsSha256) throw Error('Recipient differs from issuer');
+          next = await verifyCandidate(next);
         } });
       }
       if (!until) {
@@ -372,6 +394,7 @@ export async function stackAuto(file, values) {
         const files = values.until === 'build' || values.dryRun ? undefined : await client.service('OmnitronFiles');
         const response = await updateBranch(policy, { projects, pipelines, files }, {
           watch: values.watch, dryRun: values.dryRun, until: values.until, transition: values.transition,
+          stageDirectGateway: values.stageDirectGateway,
           retryCapacity: values.retryCapacity, retryPreflight: values.retryPreflight, progress,
           reviewInstallation: values.reviewInstallation, retryInstallation: values.retryInstallation,
         });

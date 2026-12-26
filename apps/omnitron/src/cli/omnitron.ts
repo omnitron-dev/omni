@@ -1356,16 +1356,39 @@ fleet
 
 // Executed under the existing host deployment lease. The CLI never accepts an arbitrary root.
 fleet
+  .command('stage-static <archive>', { hidden: true })
+  .requiredOption('--tree <sha256>', 'Portable tree digest of the admitted gateway build')
+  .option('--upload <id>', 'Receive the requested private upload')
+  .structuredAction(async (archive: string, opts: { tree: string; upload?: string }) => {
+    const { stageGatewayBuild } = await import('../infrastructure/gateway-static-selector.js');
+    const { GATEWAY_STATIC_ROOT } = await import('../services/static-carry-forward.js');
+    const { emitJson, emitSuccess, emitError } = await import('../commands/output.js');
+    try {
+      const result = await stageGatewayBuild(GATEWAY_STATIC_ROOT, archive, opts.tree, opts.upload);
+      if (!emitJson(result)) emitSuccess(result.ready ? 'Verified gateway build ' + result.digest : 'Gateway upload required');
+    } catch (error) {
+      emitError((error as Error).message);
+      process.exitCode = 1;
+    }
+  });
+
+fleet
   .command('select-static <link> [build]', { hidden: true })
   .option('--check', 'Inspect direct gateway publication without changing the selector')
-  .structuredAction(async (link: string, build: string | undefined, opts: { check?: boolean }) => {
+  .option('--target-build <id>', 'Build to select after verifying both trees')
+  .option('--source-tree <sha256>', 'Reviewed static tree of the current build')
+  .option('--target-tree <sha256>', 'Reviewed static tree of the target build')
+  .option('--previous <id>', 'Select only from this reviewed current build')
+  .option('--source-generation <sha256>', 'Require the reviewed generation of the source link')
+  .structuredAction(async (link: string, build: string | undefined,
+    opts: import('../infrastructure/gateway-static-selector.js').DirectGatewayOptions) => {
     const { selectDirectGatewayBuild } = await import('../infrastructure/gateway-static-selector.js');
     const { GATEWAY_STATIC_ROOT } = await import('../services/static-carry-forward.js');
     const { emitJson, emitSuccess, emitError } = await import('../commands/output.js');
     try {
-      if (!!opts.check === (build !== undefined)) throw Error('Specify exactly one build or --check');
-      const result = await selectDirectGatewayBuild(GATEWAY_STATIC_ROOT, link, build);
-      if (!emitJson(result)) emitSuccess(build ? 'Selected gateway build ' + build : 'Direct gateway publication available');
+      const result = await selectDirectGatewayBuild(GATEWAY_STATIC_ROOT, link, build, opts);
+      if (!emitJson(result)) emitSuccess(opts.check ? 'Direct gateway publication available' :
+        'Selected gateway build ' + (build ?? opts.targetBuild));
     } catch (error) {
       emitError((error as Error).message);
       process.exitCode = 1;

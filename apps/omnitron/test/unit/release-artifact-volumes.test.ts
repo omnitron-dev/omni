@@ -410,7 +410,31 @@ try { process.stdout.write(execFileSync('/bin/sh', ['-c', installFrozenApplicati
 catch(error) { process.stderr.write(String(error.stderr ?? error).slice(-4000)); process.exitCode=1; }`;
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 15_000, maxBuffer: 1_048_576 });
   expect(result.error).toBeUndefined(); expect(result.stderr).toBe(''); expect(result.status).toBe(0);
-  expect(JSON.parse(result.stdout)).toBe(nodeOptions);
+  const treeSha256 = await releaseTreeDigest(destination);
+  expect(JSON.parse(result.stdout)).toEqual({ nodeOptions, treeSha256 });
   expect(await readInstalledReleaseReceipt(destination)).toMatchObject({ version: 2, origin, nodeOptions,
     artifactPayloadUnchanged: true, frameworkContentUnchanged: true });
+  // Run the deployed verifier with compiled ESM, including its real filesystem reads.
+  const probe = (directory: string, options = nodeOptions, measure = false) => {
+    const input = [directory, origin, { root, executable: process.execPath, commit: origin.frameworkCommit }, options,
+      { expectedTree: treeSha256, measure }];
+    const verify = `import {installedReleaseCheckCommand} from ${JSON.stringify(pathToFileURL(path.join(compiled, 'release/runtime-provenance.js')).href)};
+import {execFileSync} from 'node:child_process';
+process.stdout.write(execFileSync('/bin/sh', ['-c', installedReleaseCheckCommand(...${JSON.stringify(input)})], {timeout:10000}));`;
+    return execFileSync(process.execPath, ['--input-type=module', '-e', verify], { encoding: 'utf8', timeout: 15_000 }).trim();
+  };
+  expect(probe(destination)).toBe('verified');
+  expect(probe(destination, nodeOptions, true)).toBe(treeSha256);
+  const alias = path.join(root, 'alias');
+  await fs.symlink(destination, alias);
+  expect(probe(alias)).toBe('stale');
+  expect(probe(destination, '')).toBe('stale');
+  await fs.writeFile(path.join(destination, '.artifact-sha256'), origin.artifactSha256);
+  expect(probe(destination)).toBe('verified');
+  await fs.appendFile(path.join(destination, 'main.mjs'), '// changed');
+  expect(probe(destination)).toBe('stale');
+  const receipt = await readInstalledReleaseReceipt(destination);
+  await fs.writeFile(path.join(destination, '.omnitron-release.json'),
+    JSON.stringify({ ...receipt, treeSha256: await releaseTreeDigest(destination) }));
+  expect(probe(destination)).toBe('stale');
 });

@@ -320,6 +320,9 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
     // name: the app is the side that knows what it needs of it.
     const declared = { ...fromStack, ...(data.services ?? {}) };
     const preserving = data.infrastructure === 'preserve';
+    if (data.previewGatewayTree !== undefined && (!reviewOnly || !preserving ||
+        typeof data.previewGatewayTree !== 'string' || !/^[a-f0-9]{64}$/.test(data.previewGatewayTree)))
+      throw Error('A direct gateway projection requires a read-only preservation review');
 
     // Write what the master sent, and point this node's containers at its own
     // copies. Before `provision()`, because a container created against a
@@ -354,10 +357,18 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
         route, tree, retained: stackDefinitionFingerprint(['omnitron/retained-gateway/v1',
           scope, native.digest, data.configFiles ?? {}, hostServices]),
       } : undefined;
+      const fingerprint = (statics: Record<string, string>) => stackDefinitionFingerprint([native.digest, data.configFiles ?? {},
+        statics, ...(route ? [route] : []), ...(hostServices.length ? [hostServices] : [])]);
+      const digest = native.digest && fingerprint(data.staticDigests ?? {});
+      const targetTree = data.previewGatewayTree;
+      // Only the static bytes may differ. The normal review and provision
+      // digest still describes the actual selection at the time of inspection.
+      const gatewayPreview = reviewOnly && digest && tree && !route && targetTree && targetTree !== tree ? {
+        sourceTree: tree, targetTree, previousInfrastructure: digest,
+        infrastructure: fingerprint({ ...data.staticDigests, gateway: targetTree }),
+      } : undefined;
       const preservation = { ...native, ...(hostServices.length && { hostServices }),
-        ...(gateway && { gateway }),
-        digest: native.digest && stackDefinitionFingerprint([native.digest, data.configFiles ?? {},
-          data.staticDigests ?? {}, ...(route ? [route] : []), ...(hostServices.length ? [hostServices] : [])]) };
+        ...(gateway && { gateway }), ...(gatewayPreview && { gatewayPreview }), digest };
       if (!reviewOnly) {
         if (!preservation.digest || preservation.digest !== data.review) throw Error('Native infrastructure changed since review');
         if (!this.hostedStacks) throw Error('This recipient cannot retain stack infrastructure authority');

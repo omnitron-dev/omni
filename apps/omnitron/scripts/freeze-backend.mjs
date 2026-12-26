@@ -8,7 +8,7 @@ if (!sourceInput || !outputInput) throw Error('Usage: node freeze-backend.mjs <b
 const source = fs.realpathSync(sourceInput), output = path.resolve(outputInput);
 if (fs.existsSync(output)) throw Error('Runtime destination already exists; never overwrite a release');
 assertStandaloneNodeConfiguration(process.config.variables);
-const { inspectRuntimeArtifact, runtimeArtifactDigest, verifyRuntimeArtifact } = await import('../dist/shared/runtime-artifact.js');
+const { inspectRuntimeArtifact, sealRuntimeArtifact } = await import('../dist/shared/runtime-artifact.js');
 const { installedGraph, materializeGraph } = await import('../dist/release/installed-graph.js');
 const sealedPackages = new Set(), verifiedReleases = new Map();
 async function inspectInput(root) {
@@ -53,9 +53,8 @@ function ownCopy(file) {
   if (process.getuid && stat.uid !== process.getuid()) fs.lchownSync(file, process.getuid(), process.getgid());
   if (stat.isDirectory()) for (const name of fs.readdirSync(file)) ownCopy(path.join(file, name));
 }
-ownCopy(output);
-const manifest = { protocol: 1, sha256: await runtimeArtifactDigest(output), platform: process.platform,
-  arch: process.arch, nodeVersion: process.version, packages: packages.length };
-fs.writeFileSync(path.join(output, 'RUNTIME.json'), JSON.stringify(manifest) + '\n', { flag: 'wx', mode: 0o600 });
-await verifyRuntimeArtifact(output);
+// Unprivileged macOS copies belong to the producer. The seal verifies the
+// owner of every entry, including links, and refuses any exception.
+if (process.platform !== 'darwin' || process.getuid() === 0) ownCopy(output);
+const manifest = await sealRuntimeArtifact(output, packages.length);
 console.log(JSON.stringify({ directory: output, dist: path.join(output, 'packages/0/dist'), ...manifest }));

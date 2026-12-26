@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
-import { inspectRuntimeArtifact, runtimeArtifactDigest, verifyRuntimeArtifact } from '../../src/shared/runtime-artifact.js';
+import { inspectRuntimeArtifact, runtimeArtifactDigest, sealRuntimeArtifact, verifyRuntimeArtifact } from '../../src/shared/runtime-artifact.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -22,6 +22,39 @@ async function sealed() {
   await fs.writeFile(path.join(root, 'RUNTIME.json'), JSON.stringify(manifest));
   return { root, sha256, manifest, entry: path.join(root, 'files/a') };
 }
+
+it('seals in one byte pass and requires independent verification before consumption', async () => {
+  const { root, entry, manifest } = await sealed();
+  const receipt = path.join(root, 'RUNTIME.json');
+  await fs.unlink(receipt);
+  const open = vi.spyOn(fs, 'open');
+  expect(await sealRuntimeArtifact(root, 1)).toEqual(manifest);
+  expect(open.mock.calls.filter(([name]) => name === entry)).toHaveLength(1);
+  expect((await fs.lstat(receipt)).mode & 0o077).toBe(0);
+  expect(await verifyRuntimeArtifact(root, manifest.sha256)).toEqual(manifest);
+  expect(open.mock.calls.filter(([name]) => name === entry)).toHaveLength(2);
+  await fs.writeFile(entry, 'wrong');
+  await expect(verifyRuntimeArtifact(root, manifest.sha256)).rejects.toThrow(/changed after sealing/);
+});
+
+it('never overwrites a previous manifest or follows its replacement link', async () => {
+  const { root, entry } = await sealed();
+  const receipt = path.join(root, 'RUNTIME.json');
+  await expect(sealRuntimeArtifact(root, 1)).rejects.toMatchObject({ code: 'EEXIST' });
+  await fs.unlink(receipt);
+  await fs.symlink('files/a', receipt);
+  await expect(sealRuntimeArtifact(root, 1)).rejects.toMatchObject({ code: 'EEXIST' });
+  expect(await fs.readFile(entry, 'utf8')).toBe('first');
+});
+
+it('refuses a writable build root before creating the reserved manifest', async () => {
+  const { root } = await sealed();
+  const receipt = path.join(root, 'RUNTIME.json');
+  await fs.unlink(receipt);
+  await fs.chmod(root, 0o777);
+  await expect(sealRuntimeArtifact(root, 1)).rejects.toThrow(/controlled by the producer/);
+  await expect(fs.lstat(receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+});
 
 it('preserves protocol 1 bytes and reuses a proof without reading file contents again', async () => {
   const fixture = await sealed();
@@ -115,6 +148,16 @@ for (const [name, change] of Object.entries(changes)) {
     await change(root);
     await expect(proof.assertUnchanged()).rejects.toThrow(/Runtime/);
     await expect(proof.assertUnchanged()).rejects.toThrow('invalidated');
+  });
+}
+
+for (const name of ['external symlink replacement', 'world-writable permission', 'directory permission']) {
+  it('refuses unsafe producer input before publication: ' + name, async () => {
+    const { root } = await sealed();
+    await fs.unlink(path.join(root, 'RUNTIME.json'));
+    await changes[name]!(root);
+    await expect(sealRuntimeArtifact(root, 1)).rejects.toThrow(/escapes|writable/);
+    await expect(verifyRuntimeArtifact(root)).rejects.toThrow();
   });
 }
 

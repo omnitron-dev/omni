@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import { constants, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 export interface RuntimeArtifact {
   protocol: 1;
@@ -162,6 +163,45 @@ export async function readRuntimeManifest(root: string): Promise<RuntimeArtifact
   const manifest = JSON.parse(await fs.readFile(manifestFile, 'utf8')) as RuntimeArtifact;
   if (manifest.protocol !== 1 || !/^[a-f0-9]{64}$/.test(manifest.sha256)) throw new Error('Invalid runtime manifest');
   return manifest;
+}
+
+/** Produce the protocol-1 manifest in a new, private build directory.
+ * Take the same bytes + freshness proof as the reader without hashing all
+ * packages twice. No proof crosses the process boundary to the installer. */
+export async function sealRuntimeArtifact(root: string, packages: number): Promise<RuntimeArtifact> {
+  if (!Number.isSafeInteger(packages) || packages < 1) throw Error('Invalid runtime package count');
+  const directory = await fs.lstat(root, { bigint: true });
+  if (!directory.isDirectory() || (directory.mode & 0o022n) !== 0n ||
+      (process.getuid && directory.uid !== BigInt(process.getuid())))
+    throw Error('Runtime sealing requires a directory controlled by the producer');
+  root = await fs.realpath(root);
+  // Reserve the name before the walk. This keeps the root directory's ctime
+  // in the proof and prevents overwriting any existing file or link.
+  const name = 'RUNTIME.json';
+  const handle = await fs.open(path.join(root, name), 'wx', 0o600);
+  try {
+    const current = await fs.lstat(root, { bigint: true });
+    if (current.dev !== directory.dev || current.ino !== directory.ino)
+      throw Error('Runtime directory changed during sealing');
+    const initial = await handle.stat({ bigint: true });
+    const { sha256, entries } = await inspectTree(root);
+    const reserved = entries.get(name);
+    if (initial.nlink !== 1n || !reserved || !same(reserved, metadata(initial)) ||
+        !same(reserved, metadata(await handle.stat({ bigint: true }))))
+      throw Error('Runtime manifest changed during sealing');
+    const manifest: RuntimeArtifact = { protocol: 1, sha256, platform: process.platform,
+      arch: process.arch, nodeVersion: process.version, packages };
+    await handle.writeFile(JSON.stringify(manifest) + '\n');
+    // Only the contents of the reserved inode may have changed. Verify the
+    // installed name and every entry against the original byte walk.
+    const written = await handle.stat({ bigint: true });
+    if (written.uid !== initial.uid || written.gid !== initial.gid || written.mode !== initial.mode ||
+        written.nlink !== 1n || !isDeepStrictEqual(await readRuntimeManifest(root), manifest))
+      throw Error('Runtime manifest changed during sealing');
+    entries.set(name, metadata(written));
+    await inspectTree(root, undefined, entries);
+    return manifest;
+  } finally { await handle.close(); }
 }
 
 /** A process-local proof can be reused only while the complete filesystem snapshot stays unchanged. */

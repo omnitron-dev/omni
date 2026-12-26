@@ -14,6 +14,12 @@ const cacheEntry = (base, revision) => path.join(base, [revision, process.platfo
 const installed = (instance, digest) => path.join(instance, 'runtime/releases', digest);
 const absent = error => { if (error.code !== 'ENOENT') throw error; return null; };
 
+// Only these offline operations traverse the entire runtime several times.
+// Allow a workspace interval for each pass. Lock acquisition, cleanup, install
+// and service operations retain their own shorter deadlines.
+const verificationMs = 2 * workspaceOperationMs; // file bytes and metadata freshness
+const sealMs = workspaceOperationMs + verificationMs; // materialize the graph first
+
 // Native archive extraction must finish reading the cached runtime before a
 // concurrent sync can replace the cache entry with its installed reference.
 export function withLocalReader(base, revision, read, instance = OMNITRON_HOME) {
@@ -50,7 +56,7 @@ export async function verifyLocalRuntime(root, directory, run, signal = getExecu
     '--conditions=omnitron-source', '--import=tsx/esm', '--input-type=module', '--eval',
     "import { verifyRuntimeArtifact } from '@omnitron-dev/omnitron/runtime-artifact'; process.stdout.write(JSON.stringify(await verifyRuntimeArtifact(process.argv[1])));",
     directory,
-  ], { timeoutMs: workspaceOperationMs, ...(signal && { signal }) });
+  ], { timeoutMs: verificationMs, ...(signal && { signal }) });
   signal?.throwIfAborted();
   return JSON.parse(result);
 }
@@ -177,8 +183,9 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       const env = { ...process.env, OMNITRON_HOME: path.join(stage, 'home'), TZ: 'UTC',
         PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH,
         TURBO_CACHE_DIR: process.env.TURBO_CACHE_DIR || path.join(base, 'turbo') };
-      const command = (exe, args, execution = signal) => run(source, exe, args, { env, timeoutMs: workspaceOperationMs, signal: execution });
-      const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution => command(exe, args, execution));
+      const command = (exe, args, execution = signal, timeoutMs = workspaceOperationMs) => run(source, exe, args, { env, timeoutMs, signal: execution });
+      const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution =>
+        command(exe, args, execution, name === 'seal' ? sealMs : workspaceOperationMs));
       progress('Preparing local runtime ' + revision);
       await command('git', ['init', '--quiet']);
       await command('git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);

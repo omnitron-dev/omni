@@ -510,14 +510,14 @@ async function finalizationFixture(t, hooks = {}) {
 }
 
 const finalizationOptions = { skip: !['linux', 'darwin'].includes(process.platform), timeout: 10_000 };
-test('full local verification uses the workspace deadline and cancellation fences cached and fresh runtimes', finalizationOptions, async t => {
+test('full local verification budgets both passes and cancellation fences cached and fresh runtimes', finalizationOptions, async t => {
   const controller = new AbortController();
   const cached = new AbortController();
   let output, builds = 0;
   const { cache, directory, run } = await finalizationFixture(t, {
     build() { builds++; },
     verified({ timeoutMs, signal }, target) {
-      assert.equal(timeoutMs, workspaceOperationMs);
+      assert.equal(timeoutMs, 2 * workspaceOperationMs);
       assert.ok(signal instanceof AbortSignal);
       if (signal === cached.signal) cached.abort(Error('cancelled cached verification'));
       if (signal === controller.signal) {
@@ -540,6 +540,42 @@ test('full local verification uses the workspace deadline and cancellation fence
   await verifyRuntimeArtifact(directory);
   assert.equal(await stage(), 'prepared');
   assert.equal(builds, 2);
+});
+
+test('a slow seal retains the workspace lock through termination and only a complete retry can publish', finalizationOptions, async t => {
+  const sealing = Promise.withResolvers(), exit = Promise.withResolvers();
+  t.after(() => exit.resolve());
+  const { cache, directory, run } = await finalizationFixture(t);
+  let attempts = 0, published = 0;
+  const execute = async (cwd, executable, args, options) => {
+    if (executable === 'pnpm') assert.equal(options.timeoutMs, workspaceOperationMs);
+    if (args[0]?.endsWith('/freeze-backend.mjs')) {
+      assert.equal(options.timeoutMs, 3 * workspaceOperationMs);
+      assert.ok(options.signal instanceof AbortSignal);
+      if (++attempts === 1) {
+        // A manifest can already exist before the producer exits.
+        await run(cwd, executable, args, options);
+        sealing.resolve();
+        await exit.promise;
+        throw Error('seal expired');
+      }
+    }
+    return run(cwd, executable, args, options);
+  };
+  const stage = () => withLocalRuntime(process.cwd(), cache, execute, () => {}, () => ++published, defer);
+  const first = stage();
+  await sealing.promise;
+  const [active] = (await localCleanup(cache, { run })).jobs;
+  assert.equal(active.state, 'building');
+  assert.equal(active.attempts, 0);
+  exit.resolve();
+  await assert.rejects(first, /seal expired/);
+  assert.equal(published, 0);
+  await assert.rejects(fs.stat(directory), { code: 'ENOENT' });
+  assert.equal((await localCleanup(cache, { run })).jobs[0].state, 'cleaned');
+  assert.equal(await stage(), 1);
+  assert.equal(attempts, 2);
+  await verifyRuntimeArtifact(directory);
 });
 
 test('a prepared installation replaces the private build copy and remains a verified native reader', finalizationOptions, async t => {

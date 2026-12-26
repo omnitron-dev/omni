@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.38] - 2026-12-26
+
 ### Added
 
 - Titan Events supports `emitAcknowledged` for immediate local consumers and metadata-only event history. Producers can wait for delivery before committing an outbox acknowledgement.

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, posix, resolve } from 'node:path';
@@ -56,7 +56,7 @@ async function evaluateProject<T>(
   const directory = await mkdtemp(join(tmpdir(), 'lumen-ssr-'));
   let server: ViteDevServer | undefined;
   try {
-    const { build, createServer, transformWithOxc } = await import('vite');
+    const { build, createServer, normalizePath, transformWithOxc } = await import('vite');
     const configFile = resolveConfigFile(rootDir);
     const engine = fileURLToPath(new URL(`../ssg/ssg-engine${extname(import.meta.url)}`, import.meta.url));
     const entry = 'virtual:lumen-server';
@@ -171,13 +171,18 @@ async function evaluateProject<T>(
     const serverStyles = resources.filter(resource => resource.fileName.endsWith('.css')).map(resource => resource.fileName);
     const compiled = chunks.find(chunk => chunk.type === 'chunk' && chunk.isEntry);
     if (!compiled || compiled.type !== 'chunk') throw new Error('Lumen SSR build did not produce an entry');
+    // The runner already owns the compiled module graph. Keep the same file
+    // identities for relative imports, including lazy gates, without staging
+    // every potential dynamic dependency on the development volume.
+    const modules = new Map<string, string>();
+    const prefix = normalizePath(directory) + '/';
     for (const chunk of chunks) {
       if (chunk.type !== 'chunk') continue;
-      const file = join(directory, chunk.fileName);
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, chunk.code);
+      const id = normalizePath(resolve(directory, chunk.fileName));
+      if (!id.startsWith(prefix) || modules.has(id)) throw new Error(`Invalid SSR chunk path: ${chunk.fileName}`);
+      modules.set(id, chunk.code);
     }
-    const file = join(directory, compiled.fileName);
+    const file = normalizePath(resolve(directory, compiled.fileName));
 
     // Vite's scoped runner evaluates the already compiled ESM. Native import()
     // would retain a new module forever on each dev rebuild. No dev optimizer,
@@ -188,6 +193,18 @@ async function evaluateProject<T>(
       root: rootDir,
       publicDir: false,
       cacheDir: join(directory, 'cache'),
+      plugins: [{
+        name: 'lumen-compiled-ssr',
+        enforce: 'pre',
+        resolveId(source, importer) {
+          const id = importer && modules.has(importer) && source.startsWith('.')
+            ? normalizePath(resolve(dirname(importer), source)) : source;
+          if (modules.has(id)) return id;
+          if (id.startsWith(prefix)) throw new Error(`Missing SSR chunk: ${id.slice(prefix.length)}`);
+          return null;
+        },
+        load(id) { return modules.get(id); },
+      }],
       appType: 'custom',
       // Vite's runner transforms file URLs unless the environment marks them
       // native. Transforming the Vite compiler itself corrupts browser code it

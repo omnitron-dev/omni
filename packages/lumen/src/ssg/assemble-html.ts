@@ -19,6 +19,8 @@ export interface HtmlPageOptions {
   contentHtml: string;
   baseUrl?: string;
   extraHead?: string[];
+  /** Resolved by Prism during the document render, before any blocking styles. */
+  themeScript?: string;
   bodyScripts?: string[];
   shellWrapped?: boolean;
   emotionCache?: EmotionCache;
@@ -68,14 +70,18 @@ export function prepareHtmlPage(options: HtmlPageOptions): { head: string; tail:
     : `<div class="lumen-shell" data-theme="${escapeHtml(theme)}" data-locale="${escapeHtml(lang)}">\n      ${options.contentHtml}\n    </div>`;
 
   const { ogType, extra } = withOpenGraphType(extraHeadTags, options.ogType ?? 'article');
+  // Keep an explicit document policy ahead of executable content. Even in
+  // that case the initializer must run before the parser reaches the body.
+  const policy = /http-equiv/i.test(extra);
+  const init = options.themeScript ?? '';
   const head = `<!DOCTYPE html>
 <html lang="${escapeHtml(lang)}">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${escapedTitle}</title>${metaDesc}
-    <meta property="og:title" content="${escapedTitle}" />${ogDesc}${ogType}`;
-  const initialHtml = `${head}${extra}
+    <meta property="og:title" content="${escapedTitle}" />${ogDesc}${ogType}${policy ? '' : init}`;
+  const initialHtml = `${head}${extra}${policy ? init : ''}
   </head>
   <body data-theme="${escapeHtml(theme)}">
     ${bodyContent}${bodyScriptTags}

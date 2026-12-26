@@ -1,4 +1,5 @@
 import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { prerenderToNodeStream } from 'react-dom/static';
 import { text } from 'node:stream/consumers';
 import createCache from '@emotion/cache';
@@ -6,6 +7,7 @@ import { CacheProvider, ClassNames, Global } from '@emotion/react';
 import createEmotionServer from '@emotion/server/create-instance';
 import { LumenShell, type IslandRegistry } from '@omnitron-dev/lumen-ui';
 import { mixins } from '@omnitron-dev/prism/theme';
+import { PrismThemeScriptContext } from '@omnitron-dev/prism/core';
 import {
   createDocumentAccessPredicate,
   projectDocumentAccess,
@@ -140,10 +142,19 @@ export async function renderDocumentShell(
 
   // Give React a real document boundary. In fragment mode React places
   // resource hints, links and metadata before the shell, inside our body.
+  // A synchronous script inside the body waits for pending stylesheets. Browsers
+  // can paint an empty shell at that point. Collect only Prism's initializer,
+  // never scripts discovered by scanning user-authored HTML. A suspended render
+  // can visit the same initializer more than once.
+  const initializers: React.ReactElement[] = [];
+  const collect = (script: React.ReactElement) => { initializers.push(script); };
+  const content = options?.themeScope ? React.createElement(options.themeScope, null, shell) : shell;
   const documentHtml = await prerenderDocument(React.createElement('html', null,
     React.createElement('head'),
-    React.createElement('body', null, options?.themeScope ? React.createElement(options.themeScope, null, shell) : shell),
+    React.createElement('body', null, React.createElement(PrismThemeScriptContext.Provider, { value: collect }, content)),
   ), options);
+  const scripts = new Set(initializers.map(script => renderToStaticMarkup(script)));
+  if (scripts.size > 1) throw new Error('Conflicting PrismThemeScript settings in one document');
   const start = documentHtml.indexOf('<head>');
   const separator = '</head><body>';
   const boundary = documentHtml.indexOf(separator);
@@ -166,6 +177,7 @@ export async function renderDocumentShell(
     lang: locale,
     theme,
     contentHtml: renderedShellHtml,
+    themeScript: scripts.values().next().value,
     baseUrl: options?.baseUrl,
     extraHead: [...(options?.extraHead ?? []), ...(head ? [head] : [])],
     writeStyle: options?.writeStyle,

@@ -13,6 +13,7 @@ import type { LumenUserConfig } from '../config/schema.js';
 import { expandEnvVariables } from '../config/env.js';
 import { CorpusGraph } from '../corpus/graph.js';
 import { useLumen } from '@omnitron-dev/lumen-ui';
+import { PrismThemeScript } from '@omnitron-dev/prism/core';
 
 afterEach(() => vi.useRealTimers());
 
@@ -324,6 +325,47 @@ describe('complete static React rendering', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+it('selects each page scheme before blocking CSS without moving layout scripts', async () => {
+  const ast = await parseDocument('# Theme');
+  const render = (key: string) => renderDocumentHtml(ast, {
+    extraHead: ['<link rel="stylesheet" href="/client.css">'],
+    writeStyle: () => '/shared.css',
+    renderLayout: content => React.createElement('main', null,
+      ...[1, 2].map(index => React.createElement(PrismThemeScript, {
+        key: index, modeStorageKey: key, attribute: 'data-app-scheme', nonce: 'page-nonce',
+      })),
+      React.createElement('script', { src: '/layout.js' }), content),
+  });
+  const pages = await Promise.all(['first-mode', 'second-mode'].map(render));
+  for (const [index, html] of pages.entries()) {
+    const [head, body] = html.split('</head>');
+    expect(head!.match(/<script\b/g)).toHaveLength(1);
+    expect(head).toContain('nonce="page-nonce"');
+    expect(head).toContain(index === 0 ? 'first-mode' : 'second-mode');
+    expect(head).not.toContain(index === 0 ? 'second-mode' : 'first-mode');
+    expect(head).toContain('data-app-scheme');
+    expect(head).toContain('/client.css');
+    expect(head!.indexOf('</script>')).toBeLessThan(head!.indexOf('/client.css'));
+    expect(head!.indexOf('</script>')).toBeLessThan(head!.indexOf('<style'));
+    expect(body).not.toContain('localStorage');
+    expect(body).toContain('/layout.js');
+  }
+});
+
+it('respects head policies and rejects competing document preferences', async () => {
+  const ast = await parseDocument('# Policy');
+  const script = (key: string) => React.createElement(PrismThemeScript, { modeStorageKey: key });
+  const html = await renderDocumentHtml(ast, {
+    extraHead: ['<meta http-equiv="Content-Security-Policy" content="script-src \'self\'">'],
+    renderLayout: () => script('page-mode'),
+  });
+  expect(html.indexOf('Content-Security-Policy')).toBeLessThan(html.indexOf('<script'));
+  expect(html.indexOf('</script>')).toBeLessThan(html.indexOf('</head>'));
+  await expect(renderDocumentHtml(ast, {
+    renderLayout: () => React.createElement('div', null, script('one'), script('two')),
+  })).rejects.toThrow(/Conflicting PrismThemeScript/);
 });
 
 it('puts React metadata and preload hints in the head before the body', async () => {

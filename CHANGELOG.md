@@ -18,13 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Lumen evaluates compiled server modules in memory during preview and production builds. Identical server and client styles in the same asset directory share a request without reordering the cascade.
-- Console separates live readings, readiness, log history and metrics by application generation. A failed route load leaves retained editors and terminals mounted.
+- Console separates live readings, readiness and metrics by application generation. Log history follows the local handle and can span launches. A failed route load leaves retained editors and terminals mounted.
 - Titan Events transaction batches are single-use. Commit awaits each acknowledgement in order and stops at the first failure. Previously acknowledged effects can persist. Use a transactional outbox and idempotent consumers for durable retries.
 
 ### Fixed
 
 - Prism uses the selected palette for the document canvas before external styles load. The documentation sidebar restores the current row before activation and respects keyboard focus, anchors and manual scrolling. Custom indexes can opt in with `useDocSidebarPrepaint`.
 - Console clears protected snapshots on access denial and ignores late replies from previous views.
+- Closing a code copy tooltip with Escape keeps it closed when the icon changes under a stationary pointer.
+- Release checks require the Console browser job to finish successfully. Installing dependencies no longer consumes the browser test time limit.
 - Infrastructure checks can validate an entire historical mount receipt from one current Docker observation while retaining the original proof for rollback. Changed mounted configuration still prevents an unverified handoff.
 - Native delivery accounts for both local archive passes when budgeting extraction time.
 

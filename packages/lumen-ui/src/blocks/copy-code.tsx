@@ -74,7 +74,8 @@ export function CopyCode({ code, labels, locale, staticSlot }: CopyCodeProps): R
         sx={theme => ({ width: 32, height: 32, displayPrint: 'none',
           ...(state === 'idle' && { color: `var(--lumen-muted, ${(theme.vars ?? theme).palette.action.active})` }),
           '&.Mui-focusVisible, &:focus-visible': { outline: '2px solid currentColor', outlineOffset: 2 } })}>
-        <Icon sx={{ fontSize: 18 }} />
+        {/* The button owns hover across icon swaps, including after Escape. */}
+        <Icon sx={{ fontSize: 18, pointerEvents: 'none' }} />
       </IconButton>
     </Tooltip>
     <Box component="span" role="status" aria-live="polite" aria-atomic="true" sx={hiddenStatus}>{message}</Box>

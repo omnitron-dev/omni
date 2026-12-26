@@ -92,6 +92,39 @@ for (const width of [320, 1440]) {
 }
 
 
+test('Escape keeps the copy tooltip closed while its icon resets under a stationary pointer', async ({ page, url }) => {
+  await page.setViewportSize({ width: 320, height: 900 });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async text => { window.copied = text; },
+    } });
+  });
+  await page.goto(url);
+  const figure = page.getByRole('figure', { name: 'Request counter' });
+  await expect(figure.getByRole('button', { name: 'Reset example' })).toBeVisible();
+  await figure.locator('summary').click();
+  const copy = figure.getByRole('button', { name: 'Copy code', exact: true });
+  const tooltip = page.getByRole('tooltip');
+  const original = await figure.locator('pre code').textContent();
+  await copy.hover();
+  await expect(tooltip).toHaveText('Copy code');
+  await copy.click();
+  await expect(tooltip).toHaveText('Code copied');
+  await page.keyboard.press('Escape');
+  await expect(tooltip).toHaveCount(0);
+  await expect(copy).toBeFocused();
+  await expect(figure.locator('.lumen-code-copy')).toHaveAttribute('data-state', 'idle');
+  expect(await copy.evaluate(button => {
+    const { x, y, width, height } = button.getBoundingClientRect();
+    return document.elementFromPoint(x + width / 2, y + height / 2) === button;
+  })).toBe(true);
+  await expect(tooltip).toHaveCount(0);
+  expect(await page.evaluate(() => window.copied)).toBe(original);
+  await page.mouse.move(0, 0);
+  await copy.hover();
+  await expect(tooltip).toHaveText('Copy code');
+});
+
 test('a failed highlighting chunk leaves visible, selectable source and an honest status', async ({ page, url }) => {
   await page.route('**/tokenizer*.js', route => route.abort());
   await page.goto(url);

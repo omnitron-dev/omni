@@ -235,7 +235,9 @@ jobs:
   console-browser:
     name: Console browser tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # registry.js bounds the frozen install and rebuild separately (15 + 10
+    # minutes). Keep the browser deadline independent of the registry speed.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -253,6 +255,7 @@ jobs:
         run: pnpm exec turbo run build --filter=@omnitron-dev/prism --filter=@omnitron-dev/titan-database
       - name: Console chart loading and topology in Chromium
         working-directory: apps/omnitron/webapp
+        timeout-minutes: 10
         run: |
           node --test test/chart-loading.test.mjs
           # ubuntu-24.04 already provides the Chromium shared libraries.
@@ -332,19 +335,21 @@ jobs:
 
   workspace-tests:
     name: Full workspace tests
-    needs: workspace-suites
+    needs: [workspace-suites, console-browser]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read
     steps:
-      - name: Require both suites and collect their model verification receipts
+      - name: Require both suites and the Console browser tests before collecting receipts
         env:
           SUITES_RESULT: ${{ needs.workspace-suites.result }}
+          BROWSER_RESULT: ${{ needs.console-browser.result }}
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$SUITES_RESULT" = success
+          test "$BROWSER_RESULT" = success
           for suite in application packages; do
             gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
               --name "verification-receipts-$suite" --dir "$RUNNER_TEMP/omnitron-verification"

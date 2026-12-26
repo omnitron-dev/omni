@@ -111,6 +111,29 @@ Each heading has `{ id, title, level }` and must refer to a real document anchor
 
 The shared Prism scrollspy tracks the last section start above the reading line, including long sections and the final short section at the bottom. CSS `scroll-padding-top` on the scrolling element and `scroll-margin-top` on headings account for fixed headers; an explicit `offset` overrides the reading-line padding. Native links retain keyboard behavior and browser history, with no forced smooth scrolling. An explicit anchor destination near the bottom remains selected until the reader scrolls. Supplying `activeId` instead makes the indicator controlled by the host; `null` clears it. An empty heading list omits the navigation landmark. Prism also exposes `title` (`null` omits the visible heading) and uses `{ id, text, level }` for its heading input.
 
+For an embedded React reader, connect the existing main landmark to its outline.
+Give `.reader .lumen-doc-main` a bounded height and `overflow-y: auto`.
+
+```tsx
+import * as React from 'react';
+import { DocLayout, DocSectionNav, type DocSectionHeading } from '@omnitron-dev/lumen-ui/layout';
+
+function Reader({ headings, children }: { headings: DocSectionHeading[]; children: React.ReactNode }) {
+  const [article, setArticle] = React.useState<HTMLElement | null>(null);
+  return (
+    <DocLayout className="reader" mainRef={setArticle}
+      sectionNav={<DocSectionNav headings={headings} root={article} />}>
+      {children}
+    </DocLayout>
+  );
+}
+```
+
+The callback ref binds the existing server markup when React mounts.
+Keep the DOM element in the client component and omit it from serialized island props.
+Prism's `DocLayout` exposes the same `mainRef` for use with `ScrollSpyProvider root={article}`.
+Without a root, section tracking follows the viewport.
+
 In a scrollable `DocLayout` outline, a section change brings a clipped link back into view.
 The article, URL and focus stay in place. Readers can scroll the outline independently
 between section changes and use the keyboard to explore other links. Custom layouts can

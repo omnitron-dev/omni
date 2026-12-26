@@ -11,7 +11,9 @@ export interface DocSectionHeading {
 export interface DocSectionNavProps {
   headings?: DocSectionHeading[];
   activeId?: string | null;
-  /** Optional scroll activation offset; otherwise uses the page's CSS scroll-padding-top. */
+  /** Mounted article scroll container in an embedded React layout. Omit for the viewport. */
+  root?: HTMLElement | null;
+  /** Optional activation offset. Defaults to the scroll container's CSS scroll-padding-top. */
   offset?: number;
   macros?: Record<string, string>;
   className?: string;
@@ -22,7 +24,7 @@ export interface DocSectionNavProps {
 export function DocSectionNav(props: DocSectionNavProps): React.JSX.Element {
   const ids = useMemo(() => props.headings?.map(heading => heading.id) ?? [], [props.headings]);
   const headings = useMemo(() => props.headings?.map(({ id, title, level }) => ({ id, text: title, level })) ?? [], [props.headings]);
-  return React.createElement(ScrollSpyProvider, { headingIds: ids, offset: props.offset, children: null },
+  return React.createElement(ScrollSpyProvider, { headingIds: ids, root: props.root, offset: props.offset, children: null },
     React.createElement(PrismSectionNav, {
       headings, title: null, activeId: props.activeId, className: props.className,
       ariaLabel: props.ariaLabel, focusKeyAttribute: 'data-lumen-focus',

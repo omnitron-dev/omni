@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { createRoot, hydrateRoot } from 'react-dom/client';
+import { renderToStaticMarkup, renderToString } from 'react-dom/server';
 import { LumenNavbar, LumenFooter, DocPagination, DocSectionNav, DocLayout } from '../src/navigation/index.js';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -134,6 +134,28 @@ describe('Navigation Layout Components', () => {
     expect(nav?.classList.contains('reader-sections')).toBe(true);
     expect(nav?.querySelectorAll('ul > li > a')).toHaveLength(1);
     expect(nav?.querySelector('[aria-current]')).toBeNull();
+  });
+
+  it('binds a scroll root to the server-rendered main without replacing focused content', async () => {
+    const mainRef = React.createRef<HTMLElement>();
+    const view = <DocLayout mainRef={mainRef}><button>Read</button></DocLayout>;
+    const host = document.body.appendChild(document.createElement('div'));
+    host.innerHTML = renderToString(view);
+    const main = host.querySelector('main')!;
+    const button = host.querySelector('button')!;
+    button.focus();
+    const recover = vi.fn();
+    let root: ReturnType<typeof hydrateRoot> | undefined;
+    try {
+      await act(async () => { root = hydrateRoot(host, view, { onRecoverableError: recover }); });
+      expect(mainRef.current).toBe(main);
+      expect(document.activeElement).toBe(button);
+      expect(recover).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root?.unmount());
+      host.remove();
+    }
+    expect(mainRef.current).toBeNull();
   });
 
   it('renders DocLayout with sidebar, content, and sectionNav', () => {

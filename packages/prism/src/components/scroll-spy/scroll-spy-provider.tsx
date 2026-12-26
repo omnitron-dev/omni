@@ -59,7 +59,7 @@ export function ScrollSpyProvider({
     const doc = wrapperRef.current?.ownerDocument;
     const view = doc?.defaultView;
     if (!doc || !view) return undefined;
-    const container = headingIds ? doc : containerRef?.current ?? wrapperRef.current!;
+    const container = headingIds ? root ?? doc : containerRef?.current ?? wrapperRef.current!;
     const scroller = root ?? doc.scrollingElement ?? doc.documentElement;
     const scrollTarget = root ?? view;
     let sections: HTMLElement[] = [];
@@ -86,7 +86,7 @@ export function ScrollSpyProvider({
         // Portal mutations can shift headings without replacing them. Keep
         // stable subscriptions to avoid another initial resize notification.
         const targets = new Set<Element>([root ?? doc.documentElement]);
-        if (doc.body) targets.add(doc.body);
+        if (!root && doc.body) targets.add(doc.body);
         if (container instanceof view.HTMLElement) targets.add(container);
         for (const section of sections) targets.add(section);
         for (const element of observed) if (!targets.has(element)) resizeObserver.unobserve(element);
@@ -150,7 +150,10 @@ export function ScrollSpyProvider({
       if (!navigation || event.defaultPrevented) return;
       if (event.target instanceof view.Element) {
         const target = event.target;
-        if (target.closest('dialog, [aria-modal="true"], [role="dialog"], [role="menu"], [role="listbox"], input, textarea, select, [contenteditable]')) return;
+        // A dialog can itself host the reader. Only controls and overlays
+        // inside its scroll root own separate scroll intent.
+        const owner = target.closest('dialog, [aria-modal="true"], [role="dialog"], [role="menu"], [role="listbox"], input, textarea, select, [contenteditable]');
+        if (owner && (!root || (owner !== root && root.contains(owner)))) return;
         if (event instanceof view.KeyboardEvent && event.key === ' ' && target.closest('button, [role="button"], summary')) return;
         for (let node: Element | null = target; node && node !== scroller && node !== doc.body; node = node.parentElement) {
           if (node.scrollHeight > node.clientHeight && /^(auto|scroll|overlay)$/.test(view.getComputedStyle(node).overflowY)) return;
@@ -160,6 +163,8 @@ export function ScrollSpyProvider({
       schedule();
     };
     const key = (event: KeyboardEvent) => {
+      // Check after delegated app handlers can prevent the default action.
+      if (root && !event.composedPath().includes(root)) return;
       if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
       if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) manualScroll(event);
     };

@@ -238,6 +238,37 @@ test('Prism uses the same current-section contract in a nested scroll container'
   await expect(active).toHaveText('Nested first');
 });
 
+test('a narrow embedded reader keeps keyboard navigation local to its article', async ({ page, url }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(url + '?embedded');
+  const article = page.getByRole('main');
+  const outline = page.getByRole('navigation', { name: 'Article outline' });
+  const current = outline.locator('[aria-current="location"]');
+  await expect(current).toHaveText('Start');
+  await article.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expect(current).toHaveText('End');
+  const near = outline.getByRole('link', { name: 'Near the end' });
+  await near.focus();
+  await page.keyboard.press('Enter');
+  await expect(current).toHaveText('Near the end');
+  const top = await article.evaluate(node => node.scrollTop);
+  await page.getByRole('button', { name: 'Toolbar' }).focus();
+  await page.keyboard.press('PageDown');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(current).toHaveText('Near the end');
+  expect(await article.evaluate(node => node.scrollTop)).toBe(top);
+  await article.evaluate(node => { node.tabIndex = 0; node.focus(); });
+  await page.keyboard.press('End');
+  await expect(current).toHaveText('End');
+  await expect(article).toBeFocused();
+  await article.evaluate(node => { node.scrollTop = 0; });
+  await expect(current).toHaveText('Start');
+  expect(await page.evaluate(() => [scrollY, document.documentElement.scrollWidth])).toEqual([0, 320]);
+  expect(errors).toEqual([]);
+});
+
 test('section markers align with the hierarchy rail in both writing directions', async ({ page, url }, testInfo) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto(url);

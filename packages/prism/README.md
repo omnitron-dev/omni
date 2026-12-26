@@ -39,6 +39,13 @@ export function App() {
 
 Keep native fragment navigation immediate and respect reduced-motion preferences when adding animation. Breadcrumb links use the secondary text color. The current page uses the primary text color. Both follow the provider’s palette in static markup and after a theme change.
 
+For an embedded reader, pass a stable callback such as a React state setter to
+`DocLayout mainRef`. Use the resulting main element as `ScrollSpyProvider root`
+with the article's heading IDs. Set a bounded height and `overflowY: 'auto'` on
+the main element through the layout's `sx` prop. Scrolling in the article
+updates its outline even inside a dialog. Keyboard input in a sibling toolbar
+leaves a selected end-of-article anchor in place.
+
 For a server-rendered site, use `PrismProvider modeStorageKey="site-theme"` and place `PrismThemeScript` from `@omnitron-dev/prism/core` before visible content. Both use `defaultMode="system"` unless specified. MUI owns persistence and operating-system changes; both palettes are emitted before React loads, with a CSS system fallback when JavaScript or storage is unavailable. A controlled `mode` and `onModeChange` instead keep ownership in the parent; do not combine them with `modeStorageKey`. Without either, the provider uses Prism's settings store.
 
 `defaultSettings` supplies initial application preferences for the settings-store mode. Saved values take precedence, including an explicit light theme. With the built-in synchronous storage, MUI receives missing defaults before the browser paints the mounted application. A remount preserves the current selection. Controlled and MUI-persisted modes keep their own mode authority.

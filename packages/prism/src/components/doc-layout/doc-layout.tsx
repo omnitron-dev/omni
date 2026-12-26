@@ -1,13 +1,15 @@
 'use client';
 
-import { type ReactNode } from 'react';
+import { type ReactNode, type Ref } from 'react';
 import Box from '@mui/material/Box';
 import type { SxProps, Theme } from '@mui/material/styles';
 import { mergeSx } from '../../utils/merge-sx.js';
 
-interface DocLayoutProps {
+export interface DocLayoutProps {
   sidebar?: ReactNode;
   sectionNav?: ReactNode;
+  /** Existing main landmark, for a separately scrolling article. */
+  mainRef?: Ref<HTMLElement>;
   children: ReactNode;
   sx?: SxProps<Theme>;
 }
@@ -18,7 +20,7 @@ interface DocLayoutProps {
  * - Center: content (fills available width)
  * - Right: section nav (ToC from headings)
  */
-export function DocLayout({ sidebar, sectionNav, children, sx }: DocLayoutProps) {
+export function DocLayout({ sidebar, sectionNav, mainRef, children, sx }: DocLayoutProps) {
   return (
     <Box
       sx={mergeSx({ display: 'flex', width: '100%', minWidth: 0 }, sx)}
@@ -46,6 +48,7 @@ export function DocLayout({ sidebar, sectionNav, children, sx }: DocLayoutProps)
 
       <Box
         component="main"
+        ref={mainRef}
         sx={{
           flex: 1,
           minWidth: 0,

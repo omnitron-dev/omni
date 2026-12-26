@@ -1,4 +1,4 @@
-export { DocLayout } from './doc-layout';
+export { DocLayout, type DocLayoutProps } from './doc-layout';
 export { diagramMediaStyle, useDiagramFontRevision } from './diagram-layout.js';
 export { DocSidebar, useDocSidebarScroll, type DocSidebarItem, type DocSidebarProps, type DocSidebarScrollOptions } from './doc-sidebar';
 export { preventCurrentPageNavigation, type CurrentPageNavigationOptions } from './current-page-navigation.js';

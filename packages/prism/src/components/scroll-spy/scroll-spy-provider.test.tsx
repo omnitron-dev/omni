@@ -137,6 +137,36 @@ describe('ScrollSpyProvider lifecycle', () => {
     }
   });
 
+  it('limits keyboard scroll intent to its own article, including an article inside a dialog', async () => {
+    const article = document.createElement('main');
+    Object.defineProperties(article, { clientHeight: { value: 400 }, scrollHeight: { value: 1000 } });
+    article.scrollTop = 600;
+    const near = heading('near', 120);
+    const input = document.createElement('input');
+    article.append(near, heading('last', 240), input);
+    const toolbar = document.createElement('button');
+    const overlay = document.createElement('div');
+    overlay.setAttribute('role', 'dialog');
+    overlay.append(article);
+    document.body.append(toolbar, overlay);
+    const pageDown = (element: Element) => element.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', bubbles: true }));
+    history.replaceState(null, '', '#near');
+    try {
+      await act(async () => root.render(<ScrollSpyProvider root={article} headingIds={['near', 'last']}><Current /></ScrollSpyProvider>));
+      await frame();
+      expect(host.textContent).toBe('near');
+      pageDown(toolbar);
+      pageDown(input);
+      await frame();
+      expect(host.textContent).toBe('near');
+      pageDown(near);
+      await frame();
+      expect(host.textContent).toBe('last');
+    } finally {
+      history.replaceState(null, '', location.pathname);
+    }
+  });
+
   it('disconnects observers, listeners and the queued frame on unmount', async () => {
     const removedWindow = vi.spyOn(window, 'removeEventListener');
     const removedDocument = vi.spyOn(document, 'removeEventListener');

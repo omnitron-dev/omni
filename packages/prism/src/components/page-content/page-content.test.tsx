@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
+import { createRef } from 'react';
 import { render, screen } from '@testing-library/react';
 import { CardGrid, PageContent } from './page-content.js';
 import { ChangelogTimeline } from '../changelog/changelog-timeline.js';
 import { DocLayout } from '../doc-layout/doc-layout.js';
 
 describe('PageContent', () => {
+  it('exposes the existing main landmark to an embedded document reader', () => {
+    const mainRef = createRef<HTMLElement>();
+    const { unmount } = render(<DocLayout mainRef={mainRef}>Article</DocLayout>);
+    expect(mainRef.current).toBe(screen.getByRole('main'));
+    unmount();
+    expect(mainRef.current).toBeNull();
+  });
   it('applies the same theme and ordered overrides in documentation and change history', () => {
     const { container } = render(
       <DocLayout sx={theme => ({ paddingTop: theme.spacing(2) })}>

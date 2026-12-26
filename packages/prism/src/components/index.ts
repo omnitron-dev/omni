@@ -565,7 +565,7 @@ export {
 export { ScrollSpyProvider, useScrollSpy, ScrollSpySection } from './scroll-spy/index.js';
 
 // DocLayout
-export { DocLayout, DocSidebar, DocSectionNav, type DocSidebarItem, type DocHeading } from './doc-layout/index.js';
+export { DocLayout, DocSidebar, DocSectionNav, type DocLayoutProps, type DocSidebarItem, type DocHeading } from './doc-layout/index.js';
 
 // TipTapRenderer
 export {

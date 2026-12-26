@@ -1,4 +1,5 @@
 import type { IProcessEntry } from '../config/types.js';
+import type { AppReadinessConfig } from '../health/contracts.js';
 import type { InstalledAppBinding } from '../shared/dto/stack-execution.js';
 
 import type { StandbyProcess, StandbyTask } from '../config/managed-handoff.js';
@@ -63,6 +64,23 @@ export function standbyName(permit: StandbyPermit): string {
 
 export function listenerPorts(topology: readonly IProcessEntry[]): number[] {
   return topology.flatMap(p => [p.transports?.http, p.transports?.websocket].flatMap(t => t ? [t.port] : []));
+}
+
+/** Bind app-owned loopback probes to the HTTP listener in the reviewed
+ * topology. External dependencies and the immutable admission stay intact. */
+export function standbyReadiness(config: AppReadinessConfig, shifted: readonly IProcessEntry[], offset: number): AppReadinessConfig {
+  if (!offset) return config;
+  const ports = new Set(shifted.flatMap(p => p.transports?.http ? [p.transports.http.port] : []));
+  return { ...config, probes: config.probes.map(probe => {
+    if (probe.type !== 'http') return probe;
+    const url = new URL(probe.url);
+    if (!['127.0.0.1', 'localhost'].includes(url.hostname)) return probe;
+    const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80)) + offset;
+    if (!ports.has(port)) return probe;
+    url.hostname = '127.0.0.1';
+    url.port = String(port);
+    return { ...probe, url: url.href };
+  }) };
 }
 
 export function verifyStandbyServices(permit: StandbyPermit | undefined, name: string, actual: { name: string }[]): void {

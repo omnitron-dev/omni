@@ -1,9 +1,14 @@
 import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { expect, it, vi } from 'vitest';
 import { ReadinessMonitor } from '../../src/health/readiness.js';
 import { observeStackHealth, type HealthAnswers } from '../../src/project/stack-health.js';
+import { nodePlacement, observeStack } from '../../src/project/stack-observation.js';
 import { ProjectService } from '../../src/services/project.service.js';
 import { stackHealthReading } from '../../src/shared/stack-reading.js';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
@@ -110,6 +115,56 @@ it('accepts legacy readings but never joins a remote sample to an unverified gen
     expect(result.health?.status).toBe('unknown');
     expect(result.health?.apps[0]?.checks[0]?.message).toContain('generation');
   }
+});
+
+it('preserves the original failure time through owner, daemon RPC and the selected remote slot on cached reads', async () => {
+  const { DaemonRpcService } = await import('../../src/daemon/daemon.rpc-service.js');
+  const { OrchestratorService } = await import('../../src/orchestrator/orchestrator.service.js');
+  const { AppHandle } = await import('../../src/orchestrator/app-handle.js');
+  const cwd = await mkdtemp(join(tmpdir(), 'remote-health-'));
+  try {
+    const name = 'sample/deployed/api', runId = 'current', file = 'health.json';
+    const measuredAt = Date.now() - 1000;
+    const handle = new AppHandle({ name, cwd, readiness: { intervalMs: 60_000,
+      probes: [{ type: 'heartbeat', name: 'cycle', file, maxAgeMs: 60_000 }] } }, 'classic');
+    handle.healthRunId = runId;
+    handle.status = 'online';
+    await writeFile(join(cwd, file), JSON.stringify({ schemaVersion: 1, timestamp: measuredAt, runId,
+      status: 'unhealthy', checks: [{ name: 'work', status: 'fail' }] }));
+    const owner = new OrchestratorService(createNullLogger(), {} as never, {} as never, cwd);
+    Object.assign(owner, { handles: new Map([[name, handle]]) });
+    const rpc = new DaemonRpcService(owner, {} as never, {} as never, {} as never, {} as never);
+    const host = { host: 'example.invalid', role: 'app' as const };
+    const remote: IStackInfo = { ...info, type: 'remote', name: 'test', apps: [info.apps[0]!], nodes: [],
+      config: { type: 'remote', apps: ['api'], nodes: [host] } };
+    const evidence = [{ probe: 'cycle', measuredAt }];
+    for (const poll of [1, 2]) {
+      const time = new Date(measuredAt + 1000 * poll).toISOString();
+      const placement = nodePlacement('sample', remote, host, owner.list(), null, time, 'deployed');
+      const { apps } = await rpc.getHealth({ name });
+      expect(apps[name]).toMatchObject({ generation: handle.generation, failedProbes: evidence });
+      const view = observeStackHealth(observeStack(remote, [placement]), new Map([[placement.nodeKey, apps]]), time);
+      expect(view.health?.apps[0]?.failedProbes).toEqual(evidence);
+      if (poll === 1) await rm(join(cwd, file));
+    }
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+});
+
+it('accepts only generation-bound, unambiguous remote failures and exposes no extra probe fields', () => {
+  const name = 'sample/deployed/api';
+  const remote = { ...info, type: 'remote', placements: [{ nodeKey: 'a', appsObserved: true,
+    apps: [{ name: 'api', expected: true, process: { name, status: 'online', generation: 'current' } }] }] } as IStackInfo;
+  const observe = (answer: HealthAnswers[string]) =>
+    observeStackHealth(remote, new Map([['a', { [name]: answer }]]), at).health!.apps[0]!;
+  const failure = { probe: 'ready', measuredAt: Date.parse(at) - 100, url: 'sensitive', debug: 'private' };
+  const legacy = { status: 'unhealthy', checks: [{ name: 'ready', status: 'fail' }] };
+  const current = { ...legacy, generation: 'current', failedProbes: [failure] };
+  expect(observe(current).failedProbes).toEqual([{ probe: 'ready', measuredAt: failure.measuredAt }]);
+  expect(observe({ ...current, generation: 'old' }).status).toBe('unknown');
+  for (const answer of [null, legacy, { ...legacy, generation: 'current' }, { ...legacy, failedProbes: [failure] },
+    { ...current, status: 'healthy' }, { ...current, generation: 'old' }, { ...current, failedProbes: [failure, failure] },
+    { ...current, failedProbes: [{ ...failure, measuredAt: NaN }] }, { ...current, failedProbes: [{ ...failure, probe: ' ' }] }])
+    expect(observe(answer).failedProbes).toBeUndefined();
 });
 it('rejects stale local owner samples when the process inventory itself looks stable', async () => {
   const current = { ...info, apps: info.apps.map(app => ({ ...app, generation: 'new' })) };

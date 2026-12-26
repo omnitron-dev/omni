@@ -59,6 +59,7 @@ export async function reviewSwitch(projects, profile, current, next, recovery, p
     throw Error('The return path must be the verified serving release');
   }
   return { review: plan.digest, stop: plan.stop.digest, target: identity(next), fallback: identity(fallback),
+    ...(transition && { plan }),
     ...preservationFor(plan, transition),
     ...(recovery && { recovery }) };
 }
@@ -83,7 +84,7 @@ function refusedBeforeLaunch(info, intent, profile, target) {
   const kept = intent.transition === 'preserve';
   if ((intent.transition && (!kept || op.startRefusal !== 'installation')) || intent.returnOf || !op.stopId || info.launchConfirmation ||
       stop?.id !== op.stopId || stop.phase !== 'stopped' || stop.deploymentReview !== intent.review ||
-      !stop.intentCommitted || !stop.completedAt || stop.keepInfrastructure !== (kept ? true : undefined) || stop.supersededAt || stop.returnedFrom ||
+      op.error || stop.error || !stop.intentCommitted || !stop.completedAt || stop.keepInfrastructure !== (kept ? true : undefined) || stop.supersededAt || stop.returnedFrom ||
       op.manifestSha256 !== target.manifestSha256 || info.selectedRelease?.id !== target.release ||
       info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
       op.recoveryRunId !== intent.recovery?.runId ||
@@ -106,19 +107,37 @@ function completeObservation(info, launch, target) {
     info.apps.every(a => samples.some(s => s.name === a.name && s.status === a.health && (!launch.node || s.node === launch.node)));
 }
 
-function unhealthy(info) {
-  return info.infrastructure?.ready === true && info.health?.status === 'unhealthy'
-    ? info.apps.filter(a => a.health === 'unhealthy').map(a => a.name) : [];
+// A new stack read can repeat the same heartbeat. Count only increasing
+// measurements of a single named probe in an unchanged launch.
+function failedMeasurements(info) {
+  const measurements = new Map();
+  if (info.infrastructure?.ready !== true || info.health?.status !== 'unhealthy') return measurements;
+  const launch = info.launchConfirmation;
+  const launchedAt = Date.parse(launch?.observedAt ?? launch?.confirmedAt);
+  const observed = Date.parse(info.health.observedAt);
+  if (!Number.isFinite(launchedAt) || !Number.isFinite(observed)) return measurements;
+  for (const app of info.health.apps) {
+    if (app.status !== 'unhealthy' || !Array.isArray(app.failedProbes)) continue;
+    for (const item of app.failedProbes) {
+      const { probe, measuredAt } = item ?? {};
+      if (typeof probe !== 'string' || !probe.trim()) continue;
+      const key = JSON.stringify([app.name, probe]);
+      measurements.set(key, measurements.has(key) || !Number.isSafeInteger(measuredAt) ||
+        measuredAt <= 0 || measuredAt < launchedAt || measuredAt > observed ? null : measuredAt);
+    }
+  }
+  return measurements;
 }
 
 function requireFailedLaunch(info, failure, intent, profile, target) {
   const op = info.deploymentOperation;
+  const measurements = failedMeasurements(info);
   if (!owns(op, intent, profile) || op.phase !== 'confirmed' || op.manifestSha256 !== target.manifestSha256 ||
-      (intent.recovery && op.recoveryRunId !== intent.recovery.runId) ||
+      op.recoveryRunId !== intent.recovery?.runId ||
       info.selectedRelease?.id !== target.release || info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
       !isDeepStrictEqual(failure.launch, info.launchConfirmation) ||
       !(Date.parse(info.health?.observedAt) >= failure.stamp) || !completeObservation(info, failure.launch, target) ||
-      !unhealthy(info).some(name => failure.failed.includes(name)))
+      !failure.failed.some(({ key, measuredAt, count }) => count >= 3 && measurements.get(key) >= measuredAt))
     throw Error('The failed generation is no longer unhealthy or its health evidence changed');
 }
 
@@ -146,15 +165,107 @@ async function settle(projects, profile, intent, target, initial, wait) {
       const complete = completeObservation(info, launch, target);
       healthy = complete && running.confirmed && info.health.status === 'healthy' ? healthy + 1 : 0;
       if (healthy >= 3) return { running };
-      failures = new Map((complete ? unhealthy(info) : []).map(name => [name, 1 + (failures.get(name) ?? 0)]));
-      const failed = [...failures.keys()].filter(name => failures.get(name) >= 3);
+      const next = new Map();
+      if (complete) for (const [key, measuredAt] of failedMeasurements(info)) {
+        const prior = failures.get(key);
+        if (measuredAt === null) continue;
+        if (!prior) next.set(key, { key, measuredAt, count: 1 });
+        else if (measuredAt > prior.measuredAt) next.set(key, { key, measuredAt, count: prior.count + 1 });
+        else if (measuredAt === prior.measuredAt) next.set(key, prior);
+      }
+      failures = next;
+      const failed = [...failures.values()].filter(item => item.count >= 3);
       if (!intent.returnOf && failed.length) return { failure: { launch, stamp, failed } };
+    } else if (monitor) {
+      if (!Number.isFinite(stamp) || stamp < last || info.health.status !== 'healthy') healthy = 0;
+      if (!Number.isFinite(stamp) || stamp < last || info.health.status !== 'unhealthy') failures.clear();
+      else {
+        const observed = failedMeasurements(info);
+        for (const [key, prior] of failures) if (!(observed.get(key) >= prior.measuredAt)) failures.delete(key);
+      }
     }
     if (i === 12) break;
     await wait();
     info = await projects.getStack({ project, stack });
   }
   throw Error('Insufficient stable health evidence. Retaining the controller confirmation');
+}
+
+// The return replaces the previous operation in the owner journal. Capture
+// only the facts needed to audit it, in the same durable write as the return.
+// No process arguments, environment, health messages or node connections.
+const pick = (value, names) => value && Object.fromEntries(names.split(' ')
+  .filter(name => value[name] !== undefined).map(name => [name, value[name]]));
+
+function processEvidence(app) {
+  return app && {
+    ...pick(app, 'name handleKey status pid generation'),
+    release: app.release && {
+      ...pick(app.release, 'state releaseId launchId manifestSha256 artifactSha256 treeSha256'),
+      consumer: pick(app.release.consumer, 'app releaseId manifestSha256'),
+    },
+    processes: app.processes?.map(child => pick(child, 'status pid')),
+  };
+}
+
+function infrastructureEvidence(info) {
+  return info && {
+    ready: info.ready, preservationIssues: info.preservationIssues?.map(() => true),
+    services: Object.fromEntries(Object.entries(info.services ?? {}).map(([name, item]) =>
+      [name, pick(item, 'service containerName nodeKey status nativeStatus health containerId image')])),
+  };
+}
+
+function returnStatus(info) {
+  const { stopOperation: stop, deploymentOperation: operation } = info;
+  return {
+    ...pick(info, 'name status infrastructureMode'),
+    runtimeScope: pick(info.runtimeScope, 'project stack'),
+    selectedRelease: pick(info.selectedRelease, 'id manifestSha256'),
+    deploymentOperation: pick(operation, 'review phase nodeId release rollbackRelease recoveryRunId stopId startRefusal manifestSha256'),
+    stopOperation: stop && {
+      ...pick(stop, 'id phase deploymentReview returnedFrom retainedDatabaseSha256 keepInfrastructure intentCommitted supersededAt startedAt completedAt'),
+      backupWindow: pick(stop.backupWindow, 'id target expiresAt'),
+      nodes: stop.nodes?.map(node => ({
+        ...pick(node, 'node nodeId outcome operationId observedAt definition retainedInventory'),
+        execution: pick(node.execution, 'project stack revision'),
+        authority: pick(node.authority, 'clusterId nodeId epoch'),
+      })),
+    },
+    apps: info.apps?.map(processEvidence),
+    infrastructure: infrastructureEvidence(info.infrastructure),
+    placements: info.placements?.map(node => ({
+      ...pick(node, 'nodeKey observedAt appsObserved infrastructureObserved'),
+      errors: node.errors?.map(() => true),
+      apps: node.apps?.map(app => ({ name: app.name, expected: app.expected, process: processEvidence(app.process) })),
+      infrastructure: infrastructureEvidence(node.infrastructure),
+    })),
+  };
+}
+
+// Revalidate before the first reverse dispatch, including a resume after
+// save(). Once the reverse owns the placement its own journal takes over.
+function requireReturnCause(info, intent, profile) {
+  const { cause } = intent;
+  if (!cause || !hash(cause.manifestSha256) || (cause.plan && cause.plan.digest !== intent.returnOf))
+    throw Error('Missing return evidence. Inspect the recorded deployment');
+  const forward = { review: intent.returnOf, transition: intent.transition, target: intent.fallback, fallback: intent.target,
+    recovery: cause.recoveryRunId ? { runId: cause.recoveryRunId } : undefined };
+  const target = { release: forward.target.release, manifestSha256: cause.manifestSha256 };
+  if (cause.failure) return requireFailedLaunch(info, cause.failure, forward, profile, target);
+  if (cause.refusal) {
+    if (!isDeepStrictEqual(cause.refusal, refusedBeforeLaunch(info, forward, profile, target)))
+      throw Error('The recorded refusal changed before return');
+    return;
+  }
+  // Only the owner can classify a partial start through a bound recovery
+  // review. A lost acknowledgement in isolation grants no such authority.
+  const op = info.deploymentOperation;
+  if (cause.partial !== true || intent.plan?.recoveryOf !== intent.returnOf || !owns(op, forward, profile) ||
+      op.phase !== 'starting' || op.startRefusal || op.recoveryRunId !== cause.recoveryRunId ||
+      info.launchConfirmation || op.manifestSha256 !== target.manifestSha256 ||
+      info.selectedRelease?.id !== target.release || info.selectedRelease.manifestSha256 !== target.manifestSha256)
+    throw Error('The owner no longer confirms the partial launch');
 }
 
 // A controller acknowledgement can be lost after any phase. Reuse only the
@@ -195,6 +306,8 @@ export async function handoff(profile, projects, intent, save, progress, options
           info.deploymentOperation.phase === 'starting' && !['starting', 'confirmed'].includes(phase))
         throw Error('The controller did not retain its submitted start');
       if (plan.digest !== intent.review || plan.stop?.digest !== intent.stop ||
+          (intent.returnOf && !owns(info.deploymentOperation, intent, profile) &&
+           (plan.recoveryOf !== intent.plan?.recoveryOf || plan.reuseStopId !== intent.plan?.reuseStopId)) ||
           !isDeepStrictEqual(preservationFor(plan, intent.transition).preservation, intent.preservation) ||
           plan.rollback.release !== intent.fallback.release || plan.rollback.prepared !== intent.fallback.prepared)
         throw Error('The saved deployment review was superseded');
@@ -203,6 +316,11 @@ export async function handoff(profile, projects, intent, save, progress, options
     // first mutation. Once the stop is recorded we always finish that operation.
     if (!intent.returnOf && !owns(info.deploymentOperation, intent, profile) && options.stale && await options.stale())
       return { superseded: true };
+    if (intent.returnOf && !owns(info.deploymentOperation, intent, profile)) {
+      const current = !options.admitted || attempt > 0 ? await projects.getStack(scope) : info;
+      if (!owns(current.deploymentOperation, intent, profile)) requireReturnCause(current, intent, profile);
+      else continue;
+    }
     try { await submit(); } catch (error) { lastError = error; }
     signal?.throwIfAborted();
     const after = await projects.getStack(scope);
@@ -243,14 +361,16 @@ export async function handoff(profile, projects, intent, save, progress, options
       previous.nextRoute !== back.previousRoute || previous.previousRoute !== back.nextRoute))
     throw Error('The return no longer matches the reviewed owner, infrastructure or release pair');
   // A fresh review can outlast a transient incident.
-  if (failure) requireFailedLaunch(await projects.getStack(scope), failure, intent, profile, target);
-  if (observed && !isDeepStrictEqual(observed, refusedBeforeLaunch(await projects.getStack(scope), intent, profile, target)))
-    throw Error('The recorded refusal changed during return review');
+  const current = await projects.getStack(scope);
+  const cause = { manifestSha256: target.manifestSha256, recoveryRunId: intent.recovery?.runId,
+    plan: intent.plan, status: returnStatus(current),
+    ...(failure ? { failure } : observed ? { refusal: observed } : { partial: true }) };
   // Carry the observation policy through a restart without submitting the
   // forward migration authority as part of the return request.
-  const reverse = { review: plan.digest, stop: plan.stop.digest, target: intent.fallback,
+  const reverse = { review: plan.digest, stop: plan.stop.digest, target: intent.fallback, plan, cause,
     ...(intent.recovery && { postWriteReturn: true }),
     fallback: intent.target, returnOf: intent.review, ...reverseProof };
+  requireReturnCause(current, reverse, profile);
   await save(reverse);
   return handoff(profile, projects, reverse, save, progress, { ...options, admitted: fallback });
 }

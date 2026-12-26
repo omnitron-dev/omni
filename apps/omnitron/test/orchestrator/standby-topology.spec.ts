@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
-import { listenerPorts, standbyName, standbyTopology, verifyStandbyServices, type StandbyPermit } from '../../src/orchestrator/standby-topology.js';
+import { listenerPorts, standbyName, standbyReadiness, standbyTopology, verifyStandbyServices, type StandbyPermit } from '../../src/orchestrator/standby-topology.js';
 
 const topology = [
   { name: 'api', module: 'api.js', transports: { http: { port: 8000 }, websocket: { port: 8001 } }, topology: { access: ['Render'] } },
@@ -18,6 +18,23 @@ const permit: StandbyPermit = {
 };
 
 describe('owner standby admission', () => {
+  it('probes the standby HTTP port without changing the source, dependency or websocket', () => {
+    const http = (url: string) => ({ type: 'http' as const, url, name: url, expect: { status: 'online' } });
+    const config = { intervalMs: 5000, probes: [
+      http('http://127.0.0.1:8000/health'), http('http://localhost:8000/ready?x=a'),
+      http('http://peer:8000/health'), http('http://127.0.0.1:8001/health'), http('http://127.0.0.1:7000/health'),
+    ] };
+    const source = structuredClone(config);
+    const shifted = standbyTopology(topology, permit);
+    const result = standbyReadiness(config, shifted, permit.portOffset);
+    expect(result.probes).toEqual([
+      { ...config.probes[0], url: 'http://127.0.0.1:8100/health' },
+      { ...config.probes[1], url: 'http://127.0.0.1:8100/ready?x=a' }, ...config.probes.slice(2),
+    ]);
+    expect(config).toEqual(source);
+    expect(standbyReadiness(config, topology, 0)).toEqual(source);
+  });
+
   const returning = { ...permit, source: 'sample/deployed-b/example', replaces: 'stopped-a', portOffset: 0 };
   it('reclaims the original ports on loopback only for an explicit return to a stopped generation', () => {
     expect(standbyName(returning)).toBe('sample/deployed/example');

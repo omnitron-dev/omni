@@ -78,7 +78,7 @@ import type {
   IAppDefinition,
 } from '../config/types.js';
 import { AppHandle } from './app-handle.js';
-import { listenerPorts, standbyName, standbyScope, standbyTopology, verifyStandbyServices, type StandbyPermit } from './standby-topology.js';
+import { listenerPorts, standbyName, standbyReadiness, standbyScope, standbyTopology, verifyStandbyServices, type StandbyPermit } from './standby-topology.js';
 import { captureMembers, StandbyWorkers, startStandbyWorkers, type WorkerActivation } from './standby-workers.js';
 import { verifyRollbackWorkers } from './rollback-workers.js';
 import { validRollbackQuery, type RollbackInspection } from '../runtime/rollback.js';
@@ -163,6 +163,7 @@ interface ReleaseMembership {
 interface InstalledStandby {
   name: string;
   permit: StandbyPermit;
+  readiness?: NonNullable<IEcosystemAppEntry['readiness']>;
   workers: StandbyWorkers;
   check: () => void;
   successor?: ReturnType<typeof captureMembers>;
@@ -2697,8 +2698,10 @@ export class OrchestratorService extends EventEmitter {
         for (const [pool, instance] of handle.topologyPools) {
           answers.push([pool, poolHealth((instance as unknown as { metrics?: IPoolMetrics }).metrics)] as const);
         }
-        const readiness = handle.entry && this.readinessMonitor.isConfigured(handle.entry)
-          ? await this.readinessMonitor.check(handle, handle.entry, handle.healthRunId) : undefined;
+        const shifted = this.standby.get(handle)?.readiness;
+        const entry = shifted ? { ...handle.entry, readiness: shifted } : handle.entry;
+        const readiness = entry && this.readinessMonitor.isConfigured(entry)
+          ? await this.readinessMonitor.check(handle, entry, handle.healthRunId) : undefined;
         if (readiness) answers.push(['readiness', readiness]);
         const health = handle.status !== 'online' ? notRunningHealth(handle.status)
           : answers.length > 0 ? combineProcessHealth(answers) : null;
@@ -3079,6 +3082,7 @@ export class OrchestratorService extends EventEmitter {
         throw Error('Standby requires a matching bootstrap adapter');
       const occupied = [...this.handles.values()].flatMap(other => other === handle ? [] : listenerPorts(other.topologyProcesses ?? []));
       topology = standbyTopology(topology, standby.permit, occupied);
+      if (entry.readiness) standby.readiness = standbyReadiness(entry.readiness, topology, standby.permit.portOffset);
       handle.topologyProcesses = topology;
     }
     const shifted = (name: string) => standby ? { portOffset: standby.permit.portOffset,

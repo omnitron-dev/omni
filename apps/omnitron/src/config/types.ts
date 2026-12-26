@@ -1154,6 +1154,8 @@ export interface AggregatedHealthDto {
     {
       /** Owner launch generation captured before probing. Older owners omit it. */
       generation?: string;
+      /** Distinct owner probe times survive cached remote reads. */
+      failedProbes?: import('../shared/dto/project.js').FailedReadinessProbe[];
       status: 'healthy' | 'degraded' | 'unhealthy';
       checks: Array<{ name: string; status: 'pass' | 'warn' | 'fail'; message?: string }>;
     }

@@ -32,6 +32,7 @@ import type {
 } from '../config/types.js';
 import { configuredStartEntry, ensureNamespacedEntry, withDefaultStack } from '../orchestrator/app-name.js';
 import { worstVerdict } from '../orchestrator/app-health.js';
+import { failedProbeEvidence } from '../project/stack-health.js';
 import { redactEnv } from '../shared/redact-env.js';
 import type { AuditService } from '../services/audit.service.js';
 import type { OrchestratorControl as OrchestratorService } from '../orchestrator/execution-contract.js';
@@ -350,6 +351,7 @@ export class DaemonRpcService implements IDaemonService {
       apps[name] = health
         ? {
             ...(health.generation !== undefined && { generation: health.generation }),
+            ...failedProbeEvidence(health),
             status: health.status,
             checks: health.checks.map((c) => ({ name: c.name, status: c.status, ...(c.message ? { message: c.message } : {}) })),
           }

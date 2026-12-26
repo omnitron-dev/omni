@@ -441,8 +441,10 @@ function observeLaunch(projects, sample) {
       info.launchConfirmation.observedAt = new Date(0).toISOString();
       const reading = { status: 'healthy', time: ++i, ...sample?.(info, i) };
       info.apps[0].health = reading.status;
+      const failedProbes = Object.hasOwn(reading, 'failedProbes') ? reading.failedProbes :
+        reading.status === 'unhealthy' ? [{ probe: 'http', measuredAt: reading.time * 5000 }] : undefined;
       info.health = { status: reading.status, observedAt: new Date(reading.time * 5000).toISOString(),
-        apps: [{ name: app, status: reading.status, checks: [] }] };
+        apps: [{ name: app, status: reading.status, checks: [], ...(failedProbes && { failedProbes }) }] };
     }
     return info;
   };
@@ -523,6 +525,49 @@ async function retainedRefusal(t, transition = 'preserve') {
   };
   return { ...f, stopped, requests };
 }
+
+// Interrupt the real checkpoint path after its atomic rename, before the
+// first reverse request. A second update must reconstruct authority from disk.
+async function interruptSavedReturn({ projects, policy, forward, reverse, run, starts }) {
+  const file = placementFile(policy);
+  const get = projects.getStack;
+  projects.getStack = async request => {
+    const info = await get(request);
+    if (info.deploymentOperation?.review !== forward.digest) return info;
+    const entry = JSON.parse(await readFile(file, 'utf8'));
+    if (entry.intent.returnOf === forward.digest && entry.intent.review === reverse.digest)
+      throw Error('Interrupted after saving return');
+    info.name = scope.stack;
+    info.status = info.stopOperation ? 'stopped' : 'running';
+    info.apps[0].env = { PRIVATE: 'fixture-sensitive-value' };
+    if (info.health) info.health.apps[0].checks = [{ name: 'http', status: 'fail', message: 'fixture-sensitive-value' }];
+    return info;
+  };
+  try {
+    await assert.rejects(run(), /Interrupted after saving return/);
+  } finally {
+    projects.getStack = get;
+  }
+  const raw = await readFile(file, 'utf8');
+  assert.doesNotMatch(raw, /fixture-sensitive-value/);
+  const { state, intent } = JSON.parse(raw);
+  assert.equal(state, 'deploying');
+  assert.equal(intent.cause.plan.digest, forward.digest);
+  assert.equal(intent.plan.digest, reverse.digest);
+  assert.equal(intent.cause.status.name, scope.stack);
+  assert.equal(intent.cause.status.apps[0].name, app);
+  assert.ok(!Object.hasOwn(intent.cause.status.apps[0], 'env'));
+  assert.ok(!Object.hasOwn(intent.cause.status, 'ok'));
+  assert.deepEqual(starts, ['two']);
+}
+
+test('a superseded installation stop cannot authorize the saved return after restart', async t => {
+  const f = await retainedRefusal(t);
+  await interruptSavedReturn(f);
+  f.stopped.stopOperation.supersededAt = '2026-01-01T00:00:06.000Z';
+  await assert.rejects(f.run(), /recorded refusal changed|Conflicting pre-launch refusal/);
+  assert.deepEqual(f.starts, ['two']);
+});
 
 test('a preserved installation refusal returns on the original stop once after lost replies', async t => {
   const { projects, run, starts, requests, first, forward, reverse } = await retainedRefusal(t);
@@ -766,6 +811,42 @@ test('a preserved launch that recovers during the return review stays in service
   await assert.rejects(run(), /no longer unhealthy/);
   assert.equal((await run()).state, 'confirmed');
   assert.deepEqual(starts, ['two']);
+});
+
+for (const change of ['recovered', 'replaced']) {
+  test('a ' + change + ' launch cannot authorize the saved unhealthy return after restart', async t => {
+    let resumed = false;
+    const f = await retained(t, info => {
+      if (info.selectedRelease.id !== 'two' || resumed && change === 'recovered') return {};
+      if (resumed) {
+        const replacement = { generation: 'new-generation', pid: 77 };
+        Object.assign(info.apps[0], replacement);
+        info.apps[0].release.launchId = replacement.generation;
+        Object.assign(info.launchConfirmation.apps[0], replacement);
+      }
+      return { status: 'unhealthy' };
+    });
+    await interruptSavedReturn(f);
+    resumed = true;
+    await assert.rejects(f.run(), /no longer unhealthy|health evidence|return evidence/);
+    assert.deepEqual(f.starts, ['two']);
+  });
+}
+
+test('fresh observation times cannot turn cached, unknown, alternating or duplicate probe IDs into a failure', async t => {
+  let sample;
+  const { run, starts } = await retained(t, (_, i) => ({ status: 'unhealthy', failedProbes: sample(i) }));
+  for (sample of [
+    () => [{ probe: 'http', measuredAt: 5000 }],
+    i => [{ probe: 'http', measuredAt: i * 5000 + 1 }],
+    () => undefined,
+    i => i % 3 === 0 ? undefined : [{ probe: 'http', measuredAt: i * 5000 }],
+    i => [{ probe: i % 2 ? 'http' : 'rpc', measuredAt: i * 5000 }],
+    i => [{ probe: 'http', measuredAt: i * 5000 - 1 }, { probe: 'http', measuredAt: i * 5000 }],
+  ]) {
+    await assert.rejects(run(), /stable health|health evidence|probe/i);
+    assert.deepEqual(starts, ['two']);
+  }
 });
 
 function enableOverlap(forward, reverse) {

@@ -153,9 +153,23 @@ When the static content changes on a direct gateway, the review binds the
 current link, the serving and staged directories, both content hashes and
 the corresponding infrastructure digests. A return must show the same
 pair in reverse. Changing the link or either directory invalidates the pair.
-After a confirmed launch fails its health checks, Xec checks the same
-generation again after the return review. Recovery during review cancels
-the reverse switch.
+For a confirmed launch, an automatic health return requires three distinct
+failures of one owner probe in the same generation. Stack polling timestamps
+cannot advance this count. Missing probe evidence, including readings from an
+older owner, leaves an unhealthy launch pending for inspection. Verify that
+the recipient reports generation-bound probe measurements before relying on
+automatic reversal. Xec rechecks the cause after review and before dispatch,
+including on resume. Recovery or replacement of the failed generation blocks
+a pending return. Once the controller owns the return, its journal governs
+resumption.
+
+The private placement checkpoint saves the cause with the reverse intent in
+one write. For preservation, `intent.cause.plan` and `intent.plan` record the
+forward and return reviews. `intent.cause.status` records the observation
+before reassignment of a refused stop, with process identities and physical
+inventory. It omits environments, addresses of nodes and diagnostic messages.
+Retain the checkpoint before another deployment replaces it. A checkpoint
+without the original cause cannot initiate an unsubmitted return.
 
 Only use `--transition reconcile` after reviewing the need to stop the full
 stack, for example to provision changed infrastructure or run migrations.

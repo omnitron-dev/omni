@@ -27,7 +27,13 @@ export type PendingOp = 'starting' | 'stopping' | 'resuming';
 
 export type StackActionResult = { state: 'confirmed' } | { state: 'partial' | 'unconfirmed' | 'failed' | 'busy'; message: string };
 
+export type DirectoryFilter = 'all' | 'active' | 'idle' | 'imported';
+export interface DirectoryReturn { entry: string; project: string; query: string; filter: DirectoryFilter }
+
 interface ProjectState {
+  /** Tab-local return address. Never persist search text, including filesystem paths. */
+  directoryReturn: DirectoryReturn | null;
+  rememberDirectory: (view: DirectoryReturn) => void;
   projects: IProjectInfo[];
   hasProjectSnapshot: boolean;
   stacksByProject: Record<string, IStackInfo[]>;
@@ -46,8 +52,8 @@ interface ProjectState {
   fetchStacks: (project: string) => Promise<IStackInfo[] | null>;
   saveCurrentRoute: (path: string, owner: string) => void;
   addProject: (name: string, path: string) => Promise<void>;
-  updateProject: (name: string, data: { path?: string }) => Promise<void>;
-  removeProject: (name: string) => Promise<void>;
+  updateProject: (name: string, data: { path?: string; expectedRevision?: string }) => Promise<void>;
+  removeProject: (name: string, expectedRevision?: string) => Promise<void>;
   /**
    * Start a stack, optionally FROM A RELEASE.
    *
@@ -200,6 +206,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
   };
 
   return {
+  directoryReturn: null,
+  rememberDirectory: view => set({ directoryReturn: view }),
   projects: [],
   hasProjectSnapshot: false,
   stacksByProject: {},
@@ -223,8 +231,8 @@ export const useProjectStore = create<ProjectState>((set, get) => {
       if (generation === projectGeneration) set({ projects, hasProjectSnapshot: true, loading: false });
     }).catch((err: Error) => {
       if (generation === projectGeneration) set({
-        error: err.message, loading: false,
-        ...(isAccessDenied(err) && { projects: [], hasProjectSnapshot: false }),
+        error: err.message, loading: false, hasProjectSnapshot: false,
+        ...(isAccessDenied(err) && { projects: [], directoryReturn: null }),
       });
     });
     projectRequest = request;
@@ -252,7 +260,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     }
     if (accountChanged) removeStored(STORAGE_KEY_ROUTES);
     set({
-      ...(changeProjects && { projects: [], hasProjectSnapshot: false, loading: false, error: null }),
+      ...(changeProjects && { projects: [], directoryReturn: null, hasProjectSnapshot: false, loading: false, error: null }),
       ...(changeStacks && { stacksByProject: {}, stackReadErrors: {}, stackNotices: {}, pendingOps: {} }),
       ...(accountChanged && { workspaceRoutes: account ? routesForAccount(account) : {} }),
     });
@@ -306,7 +314,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
 
   addProject: (name, path) => changeProject(() => projectRpc.addProject({ name, path })),
   updateProject: (name, data) => changeProject(() => projectRpc.updateProject({ name, ...data })),
-  removeProject: name => changeProject(() => projectRpc.removeProject({ name })),
+  removeProject: (name, expectedRevision) => changeProject(() => projectRpc.removeProject({ name, ...(expectedRevision !== undefined && { expectedRevision }) })),
 
   startStack: (project, stack, opts) => runStackOperation(project, stack, 'starting', async () => {
     if (opts?.recovery && !opts.deploymentReview) throw Error('A qualified recovery release requires a deployment review');

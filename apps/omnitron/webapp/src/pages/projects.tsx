@@ -1,15 +1,9 @@
-import { useId, useState, useEffect, useCallback } from 'react';
-import { Link as RouterLink, useSearchParams } from 'react-router-dom';
+import { useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import Box from '@mui/material/Box';
-import Card from '@mui/material/Card';
-import CardActionArea from '@mui/material/CardActionArea';
-import CardContent from '@mui/material/CardContent';
-import CardActions from '@mui/material/CardActions';
 import Grid from '@mui/material/Grid';
 import Typography from '@mui/material/Typography';
 import Button from '@mui/material/Button';
-import IconButton from '@mui/material/IconButton';
-import Link from '@mui/material/Link';
 import Tooltip from '@mui/material/Tooltip';
 import Stack from '@mui/material/Stack';
 import Dialog from '@mui/material/Dialog';
@@ -17,144 +11,23 @@ import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
 import DialogActions from '@mui/material/DialogActions';
 import TextField from '@mui/material/TextField';
-import Divider from '@mui/material/Divider';
 
 import { Alert } from '@omnitron-dev/prism/components/alert';
+import { ReviewDialog } from '@omnitron-dev/prism/components/confirm-dialog';
+import { ProjectDirectory } from 'src/components/project-directory';
+import { reviewBlocker } from 'src/utils/project-directory';
 import { Can, useAccess } from 'src/auth/access';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { EmptyContent } from '@omnitron-dev/prism/components/empty-content';
-import { Label } from '@omnitron-dev/prism/components/label';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
 import { useSnackbar } from '@omnitron-dev/prism/components/snackbar';
 import { project as projectRpc } from 'src/netron/client';
 import { ImportStacksDialog } from 'src/components/import-stacks-dialog';
 import { CreateProjectDialog } from 'src/components/create-project-dialog';
-import { useProjectStore, workspaceBookmark } from 'src/stores/project.store';
+import { useProjectStore } from 'src/stores/project.store';
 import type { IProjectInfo } from '@omnitron-dev/omnitron/dto/services';
-import { timeAgo } from 'src/utils/formatters';
 import { usePollingEffect } from 'src/hooks/use-polled-resource';
-import { PlusIcon, RefreshIcon, SettingsIcon, DeleteIcon, ProjectIcon } from 'src/assets/icons';
-
-// =============================================================================
-// Project Card
-// =============================================================================
-
-function ProjectCard({
-  project,
-  onEdit,
-  onRemove,
-  href,
-  onImport,
-}: {
-  project: IProjectInfo;
-  onEdit: (p: IProjectInfo) => void;
-  onRemove: (name: string) => void;
-  href: string | null;
-  onImport: (p: IProjectInfo) => void;
-}) {
-  const titleId = useId();
-  const { can } = useAccess();
-  const hasRunning = project.runningStacks > 0;
-  const title = project.displayName.trim() || project.name;
-  const showIdentifier = title.toLowerCase() !== project.name.toLowerCase();
-  const imported = project.configurations?.reduce((count, source) =>
-    count + Object.keys(source.stacks).length, 0) ?? 0;
-  const canRemove = can('OmnitronProject.removeProject');
-  const canImport = can('OmnitronProject.importConfiguration');
-  const canEdit = can('OmnitronProject.updateProject');
-
-  const details = (
-    <CardContent sx={{ width: '100%', minWidth: 0 }}>
-      <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mb: 1.5 }}>
-        <ProjectIcon sx={{ fontSize: 24, color: hasRunning ? 'primary.main' : 'text.secondary', flexShrink: 0 }} />
-        <Box sx={{ minWidth: 0 }}>
-          <Typography id={titleId} component="h2" variant="subtitle1" title={title} noWrap>{title}</Typography>
-          {showIdentifier && <Typography component="p" variant="caption" color="text.secondary" noWrap title={project.name}>
-            {project.name}
-          </Typography>}
-        </Box>
-      </Stack>
-      <Label color={hasRunning ? 'success' : 'default'}>
-        {project.runningStacks} of {project.totalStacks} registered {project.totalStacks === 1 ? 'stack' : 'stacks'} active
-      </Label>
-      {imported > 0 && imported <= project.totalStacks && (
-        <Typography component="p" variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
-          {project.totalStacks - imported} in primary configuration · {imported} imported
-        </Typography>
-      )}
-      <Divider sx={{ my: 1.5 }} />
-      <Stack spacing={0.5}>
-        <DetailRow label="Path" value={project.path} mono />
-        {project.enabledStacks?.length > 0 && <DetailRow label="Enabled stacks" value={project.enabledStacks.join(', ')} />}
-        {project.registeredAt && <DetailRow label="Registered" value={timeAgo(project.registeredAt)} />}
-      </Stack>
-    </CardContent>
-  );
-
-  return (
-    <Card component="article" aria-labelledby={titleId} variant="outlined"
-      sx={{ display: 'flex', flexDirection: 'column', height: '100%', minWidth: 0 }}>
-      {href ? (
-        <CardActionArea component={RouterLink} to={href} aria-labelledby={titleId}
-          sx={{ flex: 1, display: 'flex', alignItems: 'flex-start', justifyContent: 'flex-start', textAlign: 'start' }}>
-          {details}
-        </CardActionArea>
-      ) : details}
-      {(canRemove || canImport || canEdit) && (
-        <CardActions sx={{ px: 2, pb: 1.5, gap: 1, flexWrap: 'wrap' }}>
-          {canRemove && <Tooltip title={hasRunning ? 'Stop the running stacks before removing this project' : 'Remove project'}>
-            <span><IconButton size="small" color="error" aria-label={`Remove project ${project.name}`}
-              onClick={() => onRemove(project.name)} disabled={hasRunning}><DeleteIcon sx={{ fontSize: 18 }} /></IconButton></span>
-          </Tooltip>}
-          <Box sx={{ marginInlineStart: 'auto', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1 }}>
-            {canImport && <Button size="small" onClick={() => onImport(project)}>Import stacks</Button>}
-            {canEdit && <Tooltip title="Project settings">
-              <IconButton size="small" aria-label={`Settings for ${project.name}`} onClick={() => onEdit(project)}>
-                <SettingsIcon sx={{ fontSize: 18 }} />
-              </IconButton>
-            </Tooltip>}
-          </Box>
-        </CardActions>
-      )}
-    </Card>
-  );
-}
-
-function DetailRow({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
-  return (
-    <Stack
-      direction="row"
-      spacing={1}
-      sx={{
-        justifyContent: 'space-between',
-        alignItems: 'center',
-      }}
-    >
-      <Typography
-        variant="caption"
-        sx={{
-          color: 'text.secondary',
-          flexShrink: 0,
-        }}
-      >
-        {label}
-      </Typography>
-      <Typography
-        variant="caption"
-        noWrap
-        title={value}
-        sx={{
-          fontWeight: 500,
-          textAlign: 'end',
-          minWidth: 0,
-          ...(mono && { fontFamily: 'monospace', fontSize: 11 }),
-        }}
-      >
-        {value}
-      </Typography>
-    </Stack>
-  );
-}
+import { PlusIcon, RefreshIcon } from 'src/assets/icons';
 
 // =============================================================================
 // Edit Project Dialog
@@ -166,12 +39,14 @@ function EditProjectDialog({
   project,
   onSave,
   loading,
+  blocked,
 }: {
   open: boolean;
   onClose: () => void;
   project: IProjectInfo | null;
   onSave: (name: string, data: { path: string }) => void;
   loading: boolean;
+  blocked: string | null;
 }) {
   const [path, setPath] = useState('');
 
@@ -184,12 +59,19 @@ function EditProjectDialog({
   if (!project) return null;
 
   const changed = path.trim() !== project.path;
-  const canSubmit = path.trim().length > 0 && changed;
+  const canSubmit = path.trim().length > 0 && changed && !blocked;
 
   return (
-    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>Project Settings — {project.displayName}</DialogTitle>
-      <DialogContent>
+    <ReviewDialog open={open} onClose={loading ? undefined : onClose} maxWidth="sm"
+      title={'Project settings · ' + project.displayName} contentBusy={loading}
+      actions={<>
+        <Button onClick={onClose} color="inherit" disabled={loading}>Cancel</Button>
+        <Can permission="OmnitronProject.updateProject">
+          <Button variant="contained" onClick={() => onSave(project.name, { path: path.trim() })}
+            disabled={!canSubmit || loading}>Save</Button>
+        </Can>
+      </>}>
+        {blocked && <Alert severity="warning">{blocked}</Alert>}
         <Stack
           spacing={2.5}
           sx={{
@@ -206,6 +88,7 @@ function EditProjectDialog({
           <TextField label="Registry Name" value={project.name} disabled fullWidth size="small" />
           <TextField
             label="Project Path"
+            disabled={loading || !!blocked}
             value={path}
             onChange={(e) => setPath(e.target.value)}
             fullWidth
@@ -222,7 +105,7 @@ function EditProjectDialog({
               <Typography variant="subtitle2">Stack configurations</Typography>
               {project.configurations?.map(source => (
                 <Box key={source.runtimeProject} sx={{ minWidth: 0 }}>
-                  <Typography variant="body2">{source.name} · {Object.values(source.stacks).join(', ') || 'Default stacks'}</Typography>
+                  <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>{source.name} · {Object.values(source.stacks).join(', ') || 'Default stacks'}</Typography>
                   <Typography variant="caption" sx={{ color: 'text.secondary', overflowWrap: 'anywhere' }}>{source.path}</Typography>
                 </Box>
               ))}
@@ -236,22 +119,7 @@ function EditProjectDialog({
             size="small"
           />
         </Stack>
-      </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose} color="inherit">
-          Cancel
-        </Button>
-        <Can permission="OmnitronProject.updateProject">
-          <Button
-            variant="contained"
-            onClick={() => onSave(project.name, { path: path.trim() })}
-            disabled={!canSubmit || loading}
-          >
-            Save
-          </Button>
-        </Can>
-      </DialogActions>
-    </Dialog>
+    </ReviewDialog>
   );
 }
 
@@ -339,17 +207,19 @@ function AddProjectDialog({
 // =============================================================================
 
 export default function ProjectsPage() {
+  const { snapshot } = useAccess();
+  return <Projects key={snapshot?.userId} />;
+}
+
+function Projects() {
   const projects = useProjectStore((s) => s.projects);
   const hasProjectSnapshot = useProjectStore((s) => s.hasProjectSnapshot);
   const loading = useProjectStore((s) => s.loading);
   const error = useProjectStore((s) => s.error);
-  const clearError = useProjectStore((s) => s.clearError);
   const fetchProjects = useProjectStore((s) => s.fetchProjects);
   const addProject = useProjectStore((s) => s.addProject);
   const updateProject = useProjectStore((s) => s.updateProject);
   const removeProject = useProjectStore((s) => s.removeProject);
-  const routes = useProjectStore((s) => s.workspaceRoutes);
-  const stacks = useProjectStore((s) => s.stacksByProject);
   const snackbar = useSnackbar();
   const { can } = useAccess();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -375,12 +245,27 @@ export default function ProjectsPage() {
   );
   const setAddOpen = useCallback((open: boolean) => setProjectForm('add', open), [setProjectForm]);
   const setCreateOpen = (open: boolean) => setProjectForm('create', open);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<IProjectInfo | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   // State lives in the project store; this takes the schedule only — and with
   // it the pause on a hidden tab.
-  usePollingEffect(() => void fetchProjects(), { intervalMs: 15_000 });
+  const canList = can('OmnitronProject.listProjects');
+  usePollingEffect(() => void fetchProjects(), { enabled: canList, intervalMs: 15_000 });
+  const stale = hasProjectSnapshot === false || !!error;
+  const blocked = (project: IProjectInfo | null) => !project ? null : stale
+    ? 'The project catalogue is unavailable. Refresh Projects before making changes.'
+    : reviewBlocker(project, projects.find(item => item.name === project.name));
+  const editBlock = blocked(editProject);
+  const removeBlock = blocked(confirmRemove);
+  const canEdit = can('OmnitronProject.updateProject');
+  const canRemove = can('OmnitronProject.removeProject');
+  const canImport = can('OmnitronProject.importConfiguration');
+  useEffect(() => {
+    if (!canEdit) setEditProject(null);
+    if (!canRemove) setConfirmRemove(null);
+    if (!canImport) setImportProject(null);
+  }, [canEdit, canRemove, canImport]);
 
 
   const handleAdd = useCallback(
@@ -401,9 +286,10 @@ export default function ProjectsPage() {
 
   const handleSave = useCallback(
     async (name: string, data: { path: string }) => {
+      if (!canEdit || editBlock || !editProject?.catalogRevision || submitting) return;
       setSubmitting(true);
       try {
-        await updateProject(name, data);
+        await updateProject(name, { ...data, expectedRevision: editProject.catalogRevision });
         setEditProject(null);
         snackbar.success(`Project "${name}" updated`);
       } catch (err: any) {
@@ -412,41 +298,50 @@ export default function ProjectsPage() {
         setSubmitting(false);
       }
     },
-    [updateProject, snackbar]
+    [canEdit, editBlock, editProject, submitting, updateProject, snackbar]
   );
 
   const handleRemove = useCallback(async () => {
-    if (!confirmRemove) return;
+    if (!canRemove || removeBlock || !confirmRemove?.catalogRevision || submitting) return;
     setSubmitting(true);
     try {
-      await removeProject(confirmRemove);
-      snackbar.success(`Project "${confirmRemove}" removed`);
+      await removeProject(confirmRemove.name, confirmRemove.catalogRevision);
+      snackbar.success(`Project "${confirmRemove.name}" removed`);
     } catch (err: any) {
       snackbar.error(err?.message ?? 'Failed to remove project');
     } finally {
       setConfirmRemove(null);
       setSubmitting(false);
     }
-  }, [confirmRemove, removeProject, snackbar]);
+  }, [canRemove, removeBlock, confirmRemove, submitting, removeProject, snackbar]);
 
-  const confirmProject = projects.find((p) => p.name === confirmRemove);
+  if (!canList) return null;
 
   return (
-    <Stack spacing={3}>
+    <Stack spacing={2} sx={{ minWidth: 0 }}>
       <Breadcrumbs
         links={[{ name: 'Projects' }]}
         action={
-          <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-            <Button
-              data-console-command="refresh"
-              variant="outlined"
-              size="small"
-              startIcon={<RefreshIcon sx={{ fontSize: 18 }} />}
-              onClick={() => fetchProjects()}
-              disabled={loading}
-            >
-              Refresh
-            </Button>
+          <Stack direction="row" useFlexGap sx={{
+            flexWrap: 'wrap', gap: { xs: 0.75, sm: 1 },
+            '& .MuiButton-root': { minHeight: { xs: 38, sm: 32 }, px: { xs: 0.75, sm: 1.25 } },
+          }}>
+            <Tooltip title="Refresh">
+              <span>
+                <Button
+                  data-console-command="refresh"
+                  variant="outlined"
+                  size="small"
+                  aria-label="Refresh"
+                  onClick={() => fetchProjects()}
+                  disabled={loading}
+                  sx={{ minWidth: { xs: 38, sm: 64 }, gap: 0.75 }}
+                >
+                  <RefreshIcon sx={{ fontSize: 18 }} />
+                  <Box component="span" sx={{ display: { xs: 'none', sm: 'inline' } }}>Refresh</Box>
+                </Button>
+              </span>
+            </Tooltip>
             <Can permission="OmnitronProject.addProject">
               <Button
                 variant="outlined"
@@ -458,19 +353,15 @@ export default function ProjectsPage() {
             </Can>
             {can('OmnitronProject.reviewProjectCreation') && can('OmnitronProject.createProject') &&
               <Button variant="contained" size="small" startIcon={<PlusIcon sx={{ fontSize: 18 }} />}
+                sx={{ '& .MuiButton-startIcon': { display: { xs: 'none', sm: 'inherit' } } }}
                 onClick={() => setCreateOpen(true)}>Create project</Button>}
           </Stack>
         }
       />
 
-      {projects.length > 0 && can('OmnitronNodes.listNodes') && can('OmnitronNodes.getNodeDaemonStatus') && (
-        <Typography variant="body2" color="text.secondary">
-          <Link component={RouterLink} to="/nodes">View applications by node</Link>
-        </Typography>
-      )}
       {error && (
-        <Alert closable={projects.length > 0} severity="error" onClose={clearError}>
-          {error}
+        <Alert severity="error" sx={{ overflowWrap: 'anywhere' }}>
+          {projects.length > 0 && 'Showing the last project list. Refresh before opening or changing a registration. '}{error}
         </Alert>
       )}
 
@@ -486,25 +377,26 @@ export default function ProjectsPage() {
         <Box sx={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 300 }}>
           <EmptyContent
             title="No projects"
-            description="Create a runnable starter or register an existing project directory."
+            description={can('OmnitronProject.addProject') || can('OmnitronProject.createProject')
+              ? 'Create a runnable starter or register an existing project directory.' : 'No project directories are registered.'}
           />
         </Box>
       ) : (
-        <Grid container spacing={3}>
-          {projects.map((p) => (
-            <Grid key={p.name} size={{ xs: 12, sm: 6, md: 4 }}>
-              <ProjectCard project={p} onEdit={setEditProject} onRemove={setConfirmRemove}
-                href={workspaceBookmark(routes, p.name, can, stacks?.[p.name])} onImport={setImportProject} />
-            </Grid>
-          ))}
-        </Grid>
+        <ProjectDirectory projects={projects} stale={stale} onEdit={setEditProject}
+          onRemove={setConfirmRemove} onImport={setImportProject} />
       )}
 
-      {importProject && <ImportStacksDialog project={importProject} onClose={() => setImportProject(null)}
-        onImport={async input => { await projectRpc.importConfiguration(input); await fetchProjects(true); }} />}
+      {canImport && importProject && <ImportStacksDialog project={importProject} onClose={() => setImportProject(null)}
+        onImport={async input => {
+          if (stale || !projects.some(item => item.name === input.project && item.catalogRevision === input.expectedRevision))
+            throw Error('The project catalogue changed. Close this dialog and refresh Projects.');
+          await projectRpc.importConfiguration(input);
+          await fetchProjects(true);
+        }} />}
       {/* Edit dialog */}
       <EditProjectDialog
-        open={!!editProject}
+        open={canEdit && !!editProject}
+        blocked={editBlock}
         onClose={() => setEditProject(null)}
         project={editProject}
         onSave={handleSave}
@@ -519,36 +411,21 @@ export default function ProjectsPage() {
       }} />}
       <AddProjectDialog open={addOpen} onClose={() => setAddOpen(false)} onAdd={handleAdd} loading={submitting} />
 
-      {/* Remove confirmation */}
-      <Dialog open={!!confirmRemove} onClose={() => setConfirmRemove(null)} maxWidth="xs" fullWidth>
-        <DialogTitle>Remove Project</DialogTitle>
-        <DialogContent>
-          <Typography variant="body2">
-            Remove <strong>{confirmProject?.displayName ?? confirmRemove}</strong> from the registry? This does not
-            delete any files on disk.
-          </Typography>
-          {confirmProject && confirmProject.runningStacks > 0 && (
-            <Alert severity="warning" sx={{ mt: 2 }}>
-              This project has {confirmProject.runningStacks} running stack(s). Stop them first.
-            </Alert>
-          )}
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setConfirmRemove(null)} color="inherit">
-            Cancel
+      {confirmRemove && canRemove && <ReviewDialog open title="Remove project"
+        onClose={submitting ? undefined : () => setConfirmRemove(null)} contentBusy={submitting} maxWidth="xs"
+        actions={<>
+          <Button onClick={() => setConfirmRemove(null)} color="inherit" disabled={submitting}>Cancel</Button>
+          <Button onClick={handleRemove} color="error" variant="contained" disabled={submitting || !!removeBlock}>
+            Remove
           </Button>
-          <Can permission="OmnitronProject.removeProject">
-            <Button
-              onClick={handleRemove}
-              color="error"
-              variant="contained"
-              disabled={submitting || (confirmProject?.runningStacks ?? 0) > 0}
-            >
-              Remove
-            </Button>
-          </Can>
-        </DialogActions>
-      </Dialog>
+        </>}>
+        <Stack spacing={1} sx={{ overflowWrap: 'anywhere' }}>
+          <Typography variant="body2">Remove <strong>{confirmRemove.name}</strong> from the registry?
+            Files on disk will be kept.</Typography>
+          <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>{confirmRemove.path}</Typography>
+          {removeBlock && <Alert severity="warning">{removeBlock}</Alert>}
+        </Stack>
+      </ReviewDialog>}
     </Stack>
   );
 }

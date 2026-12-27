@@ -17,6 +17,7 @@ vi.mock('../../src/config/defaults.js', async original => ({ ...await original<t
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
 import { ProjectRegistry } from '../../src/project/registry.js';
 import { ProjectService } from '../../src/services/project.service.js';
+import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 
 const logger = createNullLogger();
 let store: DaemonStateStore;
@@ -99,6 +100,65 @@ describe('immutable releases preserve project identity', () => {
     fs.unlinkSync(current);
     fs.symlinkSync(original, current, 'dir');
     expect(registry.get('research-lab')?.path).toBe(release);
+  });
+
+  it('refuses a previous review after a replacement with the same project name', () => {
+    registry.add('research-lab', original);
+    const before = registry.catalogRevision();
+    registry.remove('research-lab', before);
+    registry.add('research-lab', release);
+    const current = registry.catalogRevision();
+    expect(current).not.toBe(before);
+    for (const stale of [before, '', null as never]) {
+      expect(() => registry.updatePath('research-lab', original, stale)).toThrow('catalogue changed');
+      expect(() => registry.remove('research-lab', stale)).toThrow('catalogue changed');
+    }
+    expect(new ProjectRegistry(store).get('research-lab')?.path).toBe(release);
+    expect(registry.updatePath('research-lab', original, current).path).toBe(original);
+    expect(() => registry.remove('research-lab', current)).toThrow('catalogue changed');
+    registry.remove('research-lab', registry.catalogRevision());
+    expect(new ProjectRegistry(store).get('research-lab')).toBeNull();
+  });
+
+  it('keeps the review token through both RPCs without purging a rejected registration from the cache', async () => {
+    const name = 'research-lab';
+    registry.add(name, original);
+    const cache = new Map([[name, { config: 'original' }]]);
+    const service = Object.assign(Object.create(ProjectService.prototype), {
+      registry, logger, configRegistry: cache, daemonStateStore: store,
+      stackStates: new Map(), toProjectInfo: (p: unknown) => p, emit: vi.fn(),
+    }) as ProjectService;
+    const rpc = new ProjectRpcService(service);
+    const expectedRevision = registry.catalogRevision();
+    const stale = { name, expectedRevision: 'not-current' };
+    await expect(rpc.updateProject({ ...stale, path: release })).rejects.toThrow('catalogue changed');
+    await expect(rpc.removeProject(stale)).rejects.toThrow('catalogue changed');
+    expect(cache.has(name)).toBe(true);
+    expect(registry.get(name)?.path).toBe(original);
+    expect(await rpc.updateProject({ name, path: release, expectedRevision })).toMatchObject({ name, path: release });
+    await expect(rpc.removeProject({ name, expectedRevision })).rejects.toThrow('catalogue changed');
+    expect(registry.get(name)?.path).toBe(release);
+    await expect(rpc.removeProject({ name, expectedRevision: registry.catalogRevision() })).resolves.toEqual({ success: true });
+    expect(registry.get(name)).toBeNull();
+  });
+
+  it('holds the catalogue write lock across comparison and mutation, rolling back registration and intent together', () => {
+    registry.add('research-lab', original);
+    registry.setStackEnabled('research-lab', 'local', true);
+    const revision = registry.catalogRevision();
+    const drop = vi.spyOn(store, 'kvDeleteSync').mockImplementationOnce(() => {
+      expect(store.initSync().inTransaction).toBe(true);
+      throw new Error('Commit failed');
+    });
+    expect(() => registry.remove('research-lab', revision)).toThrow('Commit failed');
+    drop.mockRestore();
+    expect(registry.catalogRevision()).toBe(revision);
+    expect(registry.get('research-lab')?.enabledStacks).toEqual(['local']);
+    expect(new ProjectRegistry(store).get('research-lab')?.enabledStacks).toEqual(['local']);
+    const other = new ProjectRegistry(store);
+    other.updatePath('research-lab', release, revision);
+    expect(() => registry.remove('research-lab', revision)).toThrow('changed outside');
+    expect(other.get('research-lab')?.path).toBe(release);
   });
 
   it('rejects moving a running stack, then invalidates the old config after a stopped move', () => {

@@ -411,10 +411,10 @@ export interface IProjectRpcService {
   reviewProjectCreation(data: { name: string; needs: import('./project.js').ProjectStarterNeeds }): Promise<import('./project.js').ProjectCreationReview>;
   createProject(data: { name: string; needs: import('./project.js').ProjectStarterNeeds; digest: string }): Promise<IProjectInfo>;
   addProject(data: { name: string; path: string }): Promise<IProjectInfo>;
-  updateProject(data: { name: string; path?: string }): Promise<IProjectInfo>;
+  updateProject(data: { name: string; path?: string; expectedRevision?: string }): Promise<IProjectInfo>;
   refreshInfrastructureOwnership(data: { project: string; stack: string }): Promise<{ released: string[]; adopted: string[] }>;
   reloadCheckoutGateway(data: CheckoutGatewayRequest): Promise<CheckoutGatewayReport>;
-  removeProject(data: { name: string }): Promise<{ success: boolean }>;
+  removeProject(data: { name: string; expectedRevision?: string }): Promise<{ success: boolean }>;
 
   // --- Apps (Viewer) ---
   getProjectApps(data: { project: string }): Promise<IProjectAppStatus[]>;

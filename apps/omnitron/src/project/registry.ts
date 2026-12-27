@@ -255,18 +255,30 @@ export class ProjectRegistry {
     return project;
   }
 
-  remove(name: string): void {
-    this.assertFresh();    if (!this.projects.has(name)) throw new Error(`Project '${name}' not found`);
-    if (this.get(name)?.configuration) throw new Error('This is a stack configuration, not a separate project');
-    if (this.registrations(name).length > 1) throw new Error(`Project '${name}' has imported stack configurations; detach them before removing the project`);
-    this.store.deleteProjectSync(name);
-    this.store.kvDeleteSync?.(ENABLED_STACKS_KV_KEY(name));
-    this.projects.delete(name);
-    this.cachedRevision = this.catalogRevision();
+  private commitRegistration(expectedRevision: string | undefined, change: () => void): void {
+    this.cachedRevision = this.store.commitProjectRegistrationSync(() => {
+      this.assertFresh();
+      if (expectedRevision !== undefined && expectedRevision !== this.cachedRevision) {
+        throw new Error('Project catalogue changed. Refresh and review the registration again.');
+      }
+      change();
+      return this.catalogRevision();
+    });
   }
 
-  updatePath(name: string, newPath: string): ISeedProject {
-    this.assertFresh();    if (isControlPlaneWorkspace(newPath)) throw new Error('The Omnitron control plane is already the system workspace');
+  remove(name: string, expectedRevision?: string): void {
+    if (!this.projects.has(name)) throw new Error(`Project '${name}' not found`);
+    if (this.get(name)?.configuration) throw new Error('This is a stack configuration, not a separate project');
+    if (this.registrations(name).length > 1) throw new Error(`Project '${name}' has imported stack configurations; detach them before removing the project`);
+    this.commitRegistration(expectedRevision, () => {
+      this.store.deleteProjectSync(name);
+      this.store.kvDeleteSync(ENABLED_STACKS_KV_KEY(name));
+    });
+    this.projects.delete(name);
+  }
+
+  updatePath(name: string, newPath: string, expectedRevision?: string): ISeedProject {
+    if (isControlPlaneWorkspace(newPath)) throw new Error('The Omnitron control plane is already the system workspace');
     const project = this.projects.get(name);
     if (!project) throw new Error(`Project '${name}' not found`);
 
@@ -284,19 +296,22 @@ export class ProjectRegistry {
       ...project,
       path: absPath,
     };
-    if (project.configuration) {
-      this.store.kvUpdateSync<ConfigurationState>(CONFIGURATIONS_KEY(project.configuration.project), current => {
-        const state = configurationState(current);
-        return { ...state, sources: state.sources.map(source => source.name === name ? { ...source, path: absPath } : source) };
+    this.commitRegistration(expectedRevision, () => {
+      if (project.configuration) {
+        const key = CONFIGURATIONS_KEY(project.configuration.project);
+        const state = configurationState(this.store.kvGetSync<ConfigurationState>(key, { strict: true }));
+        this.store.kvSetSync(key, {
+          ...state,
+          sources: state.sources.map(source => source.name === name ? { ...source, path: absPath } : source),
+        });
+      } else this.store.upsertProjectSync({
+        name: updated.name,
+        path: updated.path,
+        added_at: updated.registeredAt,
+        last_seen: new Date().toISOString(),
       });
-    } else this.store.upsertProjectSync({
-      name: updated.name,
-      path: updated.path,
-      added_at: updated.registeredAt,
-      last_seen: new Date().toISOString(),
     });
     this.projects.set(name, updated);
-    this.cachedRevision = this.catalogRevision();
     return updated;
   }
 

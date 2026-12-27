@@ -17,6 +17,31 @@ Choose **Omnitron** in the header for the controller, or choose a project and op
 
 Viewer, operator and administrator describe the usual progression from observation through application operations to account and host administration. Console uses the signed-in account's allowed methods from `OmnitronAccess.describe`. Netron checks each invocation. A detail link can work without list access. A refresh that cannot verify access withdraws the grants. An operation already submitted may still complete.
 
+### Find a project
+
+Choose **Find a project** in the workspace menu or open **Projects** and press **/**.
+Search the registry by display name, registry name, path, enabled stack,
+or imported configuration and stack names. Combine terms such as
+`billing archive` to narrow the results. The search stays in the current tab.
+It uses the project catalogue without querying every node.
+
+**Active** and **None active** use the registered active stack count.
+A stack enabled for a future start can still be inactive. **Imported**
+shows projects that include stacks from another configuration.
+Open **Details** to compare paths and source-to-project stack names.
+
+Press ↓ to focus the first available project on the page, or Enter to open
+a single match. Escape clears the search, then clears the selected filter.
+Browser Back returns to the same match and restores the filters when the project
+is still available. A failed refresh keeps the last list visible for reference.
+Refresh successfully before opening or changing a registration.
+
+Use **Settings** to review the registered path. The actions menu includes
+**Import stacks** and **Remove project** when permitted. A change to the
+catalogue invalidates an open path edit or removal review. Close the dialog,
+refresh and review the registration again. On older controllers that cannot
+check the reviewed revision, path settings are read-only and removal is unavailable.
+
 ### Find a deployment
 
 In **Applications**, search by application, stack, runtime handle or PID.

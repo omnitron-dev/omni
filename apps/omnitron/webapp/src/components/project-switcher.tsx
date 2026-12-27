@@ -22,7 +22,7 @@ import type { SxProps, Theme } from '@mui/material/styles';
 
 import { usePopover } from '@omnitron-dev/prism/components/popover';
 import { Label } from '@omnitron-dev/prism/components/label';
-import { PlusIcon, ChipIcon, FolderIcon } from '../assets/icons';
+import { PlusIcon, ChipIcon, FolderIcon, SearchIcon } from '../assets/icons';
 import { useProjectStore, workspaceBookmark } from '../stores/project.store';
 import { useWorkspace } from '../routes/workspace';
 import { useAccess } from '../auth/access';
@@ -42,6 +42,7 @@ export function ProjectSwitcher() {
   const system = workspaceBookmark(routes, null, can);
   const projects = canList ? inventory : [];
   const fetchProjects = useProjectStore((s) => s.fetchProjects);
+  const stale = useProjectStore(s => s.hasProjectSnapshot === false && s.projects.length > 0);
 
   useEffect(() => {
     if (canList) void fetchProjects();
@@ -148,14 +149,19 @@ export function ProjectSwitcher() {
           </Box>
         </MenuItem>}
 
+        {canList && <MenuItem component={RouterLink} to="/projects" state={{ focusProjectSearch: true }}
+          onClick={onClose} sx={{ minHeight: 44, gap: 1.5 }}>
+          <SearchIcon sx={menuIconSx} /> Find a project
+        </MenuItem>}
         {projects.length > 0 && <Divider />}
 
         {/* Registered projects */}
         {projects.map((p) => {
-          const href = workspaceBookmark(routes, p.name, can, stacks?.[p.name]);
+          const href = stale ? null : workspaceBookmark(routes, p.name, can, stacks?.[p.name]);
+          const title = p.displayName?.trim() || p.name;
           if (!href) return <MenuItem key={p.name} disabled sx={{ gap: 1 }}>
-            <Typography noWrap variant="body2">{p.displayName}</Typography>
-            <Typography variant="caption">No accessible pages</Typography>
+            <Typography noWrap variant="body2">{title}</Typography>
+            <Typography variant="caption">{stale ? 'Refresh Projects' : 'No accessible pages'}</Typography>
           </MenuItem>;
           const isActive = p.name === activeProject;
           const counts = isActive && activeCounts ? activeCounts : p;
@@ -172,8 +178,10 @@ export function ProjectSwitcher() {
               <Tooltip describeChild title={p.path} placement="right" arrow enterDelay={500}>
                 <Box sx={{ flexGrow: 1, minWidth: 0 }}>
                   <Typography noWrap variant="body2" sx={{ fontWeight: 'fontWeightMedium' }}>
-                    {p.displayName}
+                    {title}
                   </Typography>
+                  {title.toLowerCase() !== p.name.toLowerCase() &&
+                    <Typography noWrap component="div" variant="caption" color="text.secondary">{p.name}</Typography>}
                 </Box>
               </Tooltip>
 

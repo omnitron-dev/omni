@@ -283,6 +283,12 @@ export class DaemonStateStore {
     );
   }
 
+  /** Compare a reviewed registry snapshot, change its rows and any related
+   * intent under one write lock, then return the new catalogue revision. */
+  commitProjectRegistrationSync(change: () => string): string {
+    return this.durableTransaction(change);
+  }
+
   /** Sync delete from `projects`. Idempotent. */
   deleteProjectSync(name: string): void {
     const db = this.rawSqlite ?? this.initSync();

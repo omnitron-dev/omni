@@ -265,3 +265,23 @@ it('discards only the denied inventory and reads it again after access returns',
   expect(store.getState().stacksByProject.alpha).toEqual([]);
   expect(store.getState().stackReadErrors.alpha).toBeNull();
 });
+
+it('retires the in-memory directory search after a denied read or a different account', async () => {
+  const store = await freshStore();
+  const { project } = await import('../../webapp/src/netron/client.js');
+  const entry = { name: 'alpha', displayName: 'Alpha', path: '/alpha', registeredAt: '',
+    enabledStacks: [], runningStacks: 0, totalStacks: 1 };
+  vi.mocked(project.listProjects).mockResolvedValueOnce([entry]);
+  await store.getState().fetchProjects();
+  const view = { entry: 'return', project: 'alpha', filter: 'active' as const, query: '/private/query' };
+  store.getState().rememberDirectory(view);
+  vi.mocked(project.listProjects).mockRejectedValueOnce(new Error('Offline'));
+  await store.getState().fetchProjects();
+  expect(store.getState()).toMatchObject({ directoryReturn: view, projects: [entry], hasProjectSnapshot: false });
+  vi.mocked(project.listProjects).mockRejectedValueOnce(Object.assign(new Error('Gone'), { status: 403 }));
+  await store.getState().fetchProjects();
+  expect(store.getState()).toMatchObject({ directoryReturn: null, projects: [] });
+  store.getState().rememberDirectory(view);
+  store.getState().setInventoryReaders('other', 'other');
+  expect(store.getState().directoryReturn).toBeNull();
+});

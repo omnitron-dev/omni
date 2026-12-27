@@ -95,6 +95,8 @@ export interface IProjectInfo {
   /** Configuration sources belong to this project; runtime namespaces are retained for history and recovery. */
   configurations?: ProjectConfigurationInfo[];
   catalogRevision?: string;
+  /** This controller compares expectedRevision before moving or removing a registration. */
+  reviewedProjectChanges?: true;
   /**
    * Set only on the answer to an add of a project already registered at that
    * path: its config was read again, and this many running apps took the new

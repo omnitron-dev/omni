@@ -1213,6 +1213,7 @@ export class ProjectService extends EventEmitter {
         totalStacks: infos.reduce((count, info) => count + info.totalStacks, 0),
         configurations: records.map(configurationInfo),
         catalogRevision: revision,
+        reviewedProjectChanges: true,
       });
     }
     if (loadedConfiguration && revision !== this.registry.catalogRevision()) {
@@ -1480,7 +1481,7 @@ export class ProjectService extends EventEmitter {
   }
 
   @RecoveryMutation()
-  updateProject(name: string, data: { path?: string }): IProjectInfo {
+  updateProject(name: string, data: { path?: string; expectedRevision?: string }): IProjectInfo {
     this.migrations.assertIdle();
     const project = this.registry.get(name);
     if (!project) throw new Error(`Project '${name}' not found`);
@@ -1494,10 +1495,10 @@ export class ProjectService extends EventEmitter {
         }
       }
       // Validate and persist first. A rejected path must not invalidate a live config.
-      const updated = this.registry.updatePath(name, nextPath);
+      const updated = this.registry.updatePath(name, nextPath, data.expectedRevision);
       this.configRegistry.delete(name);
       this.logger.info({ project: name, path: nextPath }, 'Project path updated');
-      this.emit('project:updated', name, data);
+      this.emit('project:updated', name, { path: data.path });
       return this.toProjectInfo(updated);
     }
 
@@ -1505,7 +1506,7 @@ export class ProjectService extends EventEmitter {
   }
 
   @RecoveryMutation()
-  removeProject(name: string): void {
+  removeProject(name: string, expectedRevision?: string): void {
     this.migrations.assertIdle();
     // Stop all running stacks for this project first
     const runningStacks = this.getRunningStacks(name, true);
@@ -1515,7 +1516,7 @@ export class ProjectService extends EventEmitter {
       );
     }
 
-    this.registry.remove(name);
+    this.registry.remove(name, expectedRevision);
     this.configRegistry.delete(name);
     this.logger.info({ project: name }, 'Project removed');
     this.emit('project:removed', name);

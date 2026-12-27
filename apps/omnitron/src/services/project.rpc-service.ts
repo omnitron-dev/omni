@@ -250,8 +250,11 @@ export class ProjectRpcService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
-  async updateProject(data: { name: string; path?: string }): Promise<IProjectInfo> {
-    return this.projectService.updateProject(data.name, data.path ? { path: data.path } : {});
+  async updateProject(data: { name: string; path?: string; expectedRevision?: string }): Promise<IProjectInfo> {
+    return this.projectService.updateProject(data.name, {
+      ...(data.path && { path: data.path }),
+      ...(data.expectedRevision !== undefined && { expectedRevision: data.expectedRevision }),
+    });
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
@@ -300,8 +303,8 @@ export class ProjectRpcService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
-  async removeProject(data: { name: string }): Promise<{ success: boolean }> {
-    this.projectService.removeProject(data.name);
+  async removeProject(data: { name: string; expectedRevision?: string }): Promise<{ success: boolean }> {
+    this.projectService.removeProject(data.name, data.expectedRevision);
     await this.audit?.record({
       action: 'project.remove',
       resourceType: 'project',

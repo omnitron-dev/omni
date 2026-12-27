@@ -53,6 +53,7 @@ export function createNetronResearchTransport(
     }),
     ...(workflow && {
       getLiveWorkflow: (input) => call('getLiveWorkflow', input),
+      listLiveReviewers: (input) => call('listLiveReviewers', input),
       writeLiveWorkflow: (input) => call('writeLiveWorkflow', input),
       listLiveWorkflow: (input) => call('listLiveWorkflow', input),
       getPublishedDocument: (path) => call('getPublishedDocument', path),
@@ -112,10 +113,15 @@ export function createNetronResearchTransport(
       )
         signal(event.type);
       else if (event.type === 'closed') {
+        const renew = personal && registered;
         resetSelections();
         current = undefined;
         registered = false;
         signal('disconnected');
+        // A server may retire a subscription while its socket stays alive.
+        // One replacement per acknowledged subscription, never a timer or
+        // a retry loop on a refused registration.
+        if (renew && !closed && socket.isConnected()) void open();
       }
     };
     const open = async () => {

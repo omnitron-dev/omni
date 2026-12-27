@@ -391,7 +391,7 @@ covers individual overlap decisions, partial reviews and recovery.
 Enable Titan Lumen authoring and run `lumenAuthoringMigration`,
 `lumenCollaborationMigration`, `lumenRevisionHistoryMigration`, `lumenDiscussionMigration`,
 `lumenSuggestionMigration`, `lumenNotificationMigration`,
-`lumenWorkflowMigration` and `lumenInboxMigration` in that
+`lumenWorkflowMigration`, `lumenInboxMigration` and `lumenStageMigration` in that
 order through the application's normal migration
 workflow. Follow [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing)
 to expose the service and configure revocation and delivery across hosts.
@@ -434,7 +434,10 @@ task listener. The service sends a wake-up without text or document paths.
   Suggestions and inbox notifications refresh independently. Use
   `createNetronResearchTransport(socket, { workflow: false, inbox: false })`
   against a server at migration 006. Set `review: false` for a server at 004.
-  Complete the server upgrade before enabling editorial roles.
+  Complete the server upgrade before enabling editorial roles. With
+  [ordered review stages](src/components/research-editor/WORKFLOW.md#assign-reviewers),
+  the editor loads eligible reviewers on demand. The personal inbox keeps
+  read status in sync across signed-in devices through Netron.
   A local edit schedules delivery within a 120 ms batching
   window while connected. Pass `autoSave={false}` for manual submission.
   A headless view can attach with `const detach = session.connect()`, call

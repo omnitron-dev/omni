@@ -2,12 +2,32 @@ import { ReviewChannel, check, time, positive, text, operationId } from './revie
 import { verifiedSize } from './revisions.js';
 import type { ResearchCollaborationState } from './collaboration.js';
 
-export const workflowActions = ['submit', 'approve', 'requestChanges', 'withdraw', 'publish'] as const;
+export const workflowActions = ['submit', 'approve', 'requestChanges', 'reassign', 'withdraw', 'publish'] as const;
 export type ResearchWorkflowAction = (typeof workflowActions)[number];
 export type ResearchWorkflowStatus = 'draft' | 'submitted' | 'changesRequested' | 'approved' | 'published';
 export type ResearchCapabilities = Readonly<
-  Record<'edit' | 'comment' | 'suggest' | 'decide' | ResearchWorkflowAction, boolean>
+  Record<'edit' | 'comment' | 'suggest' | 'decide' | Exclude<ResearchWorkflowAction, 'reassign'>, boolean> & {
+    reassign?: boolean;
+  }
 >;
+export interface ResearchReviewStage {
+  readonly id: string;
+  readonly label: string;
+  readonly reviewerId: string | null;
+  readonly status: 'pending' | 'current' | 'approved' | 'changesRequested';
+  readonly version: number | null;
+}
+export type ResearchReviewerAssignment =
+  { readonly reviewerIds: readonly string[] } | { readonly stageId: string; readonly reviewerId: string };
+export interface ResearchReviewers {
+  readonly docId: string;
+  readonly reviewPolicy?: string;
+  readonly stageId: string;
+  readonly version: number;
+  readonly headHash: string;
+  readonly headRevision: number;
+  readonly targets: readonly { userId: string }[];
+}
 export interface ResearchWorkflowState {
   readonly docId: string;
   readonly headRevision: number;
@@ -18,6 +38,8 @@ export interface ResearchWorkflowState {
   readonly reviewedBy: string | null;
   readonly publishedRevision: number | null;
   readonly capabilities: ResearchCapabilities;
+  readonly reviewPolicy?: string;
+  readonly stages?: readonly ResearchReviewStage[];
 }
 export interface ResearchWorkflowEvent {
   readonly version: number;
@@ -27,6 +49,7 @@ export interface ResearchWorkflowEvent {
   readonly author: string;
   readonly createdAt: number;
   readonly note: string | null;
+  readonly stages?: readonly ResearchReviewStage[];
 }
 export interface ResearchWorkflowHistory {
   readonly docId: string;
@@ -45,6 +68,10 @@ export interface ResearchWorkflowCommand {
   readonly baseRevision: number;
   readonly baseHash: string;
   readonly operationId: string;
+  readonly reviewPolicy?: string;
+  readonly reviewerIds?: readonly string[];
+  readonly stageId?: string;
+  readonly reviewerId?: string;
   readonly action: ResearchWorkflowAction;
   readonly note?: string;
 }
@@ -52,6 +79,12 @@ export type ResearchWorkflowReceipt =
   | { success: true; version: number; status: ResearchWorkflowStatus }
   | { success: false; conflict: true; publicationBlocked?: true };
 export interface ResearchWorkflowTransport {
+  listLiveReviewers?(input: {
+    docId: string;
+    stageId: string;
+    query?: string;
+    limit?: number;
+  }): Promise<ResearchReviewers>;
   getLiveWorkflow(input: { docId: string }): Promise<ResearchWorkflowState | null>;
   writeLiveWorkflow(input: ResearchWorkflowCommand & { docId: string }): Promise<ResearchWorkflowReceipt>;
   listLiveWorkflow(input: { docId: string; beforeVersion?: number; limit?: number }): Promise<ResearchWorkflowHistory>;
@@ -59,13 +92,14 @@ export interface ResearchWorkflowTransport {
 }
 const transitions: Record<ResearchWorkflowAction, ResearchWorkflowStatus> = {
   submit: 'submitted',
+  reassign: 'submitted',
   withdraw: 'draft',
   approve: 'approved',
   requestChanges: 'changesRequested',
   publish: 'published',
 };
 const validNumber = (n: number) => Number.isSafeInteger(n) && n >= 0;
-const validHash = (hash: string) => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash);
+const validHash = (hash: unknown): hash is string => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash);
 export const validNote = (value: string) => text(value, 2000);
 export function may(state: ResearchCollaborationState, capability: keyof ResearchCapabilities) {
   if (state.workflowError) return false;
@@ -73,8 +107,68 @@ export function may(state: ResearchCollaborationState, capability: keyof Researc
   return (
     flow === null ||
     flow === undefined ||
-    (flow.headRevision === state.revision && flow.headHash === state.hash && flow.capabilities[capability])
+    (flow.headRevision === state.revision && flow.headHash === state.hash && flow.capabilities[capability] === true)
   );
+}
+
+const clean = (value: string) => value === value.trim() && !/[\p{Cc}\p{Cf}]/u.test(value);
+const identity = (value: string) => text(value, 256) && clean(value);
+function stagesOf(stages: readonly ResearchReviewStage[], version: number) {
+  check(Array.isArray(stages) && stages.length > 0 && stages.length <= 8);
+  const ids = new Set<string>(),
+    reviewers = new Set<string>();
+  let decision = 0;
+  let open = false;
+  const rows: ResearchReviewStage[] = [];
+  for (const stage of stages) {
+    check(stage && operationId(stage.id) && !ids.has(stage.id) && text(stage.label, 128) && clean(stage.label));
+    ids.add(stage.id);
+    if (stage.reviewerId !== null) {
+      check(identity(stage.reviewerId) && !reviewers.has(stage.reviewerId));
+      reviewers.add(stage.reviewerId);
+    }
+    if (stage.status === 'approved' || stage.status === 'changesRequested') {
+      check(
+        !open &&
+          stage.reviewerId !== null &&
+          positive(stage.version) &&
+          stage.version > decision &&
+          stage.version <= version
+      );
+      decision = stage.version;
+      open = stage.status === 'changesRequested';
+    } else {
+      check(
+        stage.version === null &&
+          (stage.status === 'pending' || (stage.status === 'current' && !open && stage.reviewerId !== null))
+      );
+      open = true;
+    }
+    rows.push(Object.freeze({ ...stage }));
+  }
+  return Object.freeze(rows);
+}
+
+function validateAssignments(
+  input: Pick<ResearchWorkflowCommand, 'reviewerIds' | 'reviewPolicy' | 'stageId' | 'reviewerId' | 'action'>
+) {
+  const { action, reviewerIds, stageId, reviewerId } = input;
+  check(reviewerIds === undefined ? input.reviewPolicy === undefined : validHash(input.reviewPolicy));
+  if (action === 'reassign') {
+    check(reviewerIds === undefined && stageId && operationId(stageId) && reviewerId && identity(reviewerId));
+  } else {
+    check(stageId === undefined && reviewerId === undefined);
+    if (reviewerIds !== undefined) {
+      check(
+        action === 'submit' &&
+          Array.isArray(reviewerIds) &&
+          reviewerIds.length >= 1 &&
+          reviewerIds.length <= 8 &&
+          new Set(reviewerIds).size === reviewerIds.length &&
+          [...reviewerIds].every(identity)
+      );
+    }
+  }
 }
 
 export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
@@ -87,6 +181,7 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
         item.docId === this.session.docId &&
         validNumber(item.headRevision) &&
         validHash(item.headHash) &&
+        (item.reviewPolicy === undefined || validHash(item.reviewPolicy)) &&
         validNumber(item.version) &&
         Object.values(transitions).includes(item.status) &&
         (item.submittedBy === null || text(item.submittedBy, 256)) &&
@@ -98,16 +193,77 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
     check(
       rights &&
         [...workflowActions, 'edit', 'suggest', 'decide', 'comment'].every(
-          (key) => typeof rights[key as keyof ResearchCapabilities] === 'boolean'
+          (key) =>
+            (key === 'reassign' && rights.reassign === undefined) ||
+            typeof rights[key as keyof ResearchCapabilities] === 'boolean'
         )
     );
     check(
       (!rights.publish || item.status === 'approved') &&
+        (!rights.reassign || (item.status === 'submitted' && item.stages !== undefined)) &&
         (!(rights.approve || rights.requestChanges) || item.status === 'submitted') &&
         (!['approved', 'submitted'].includes(item.status) || !rights.edit) &&
         (item.status !== 'published' || item.publishedRevision === item.headRevision)
     );
-    return Object.freeze({ ...item, capabilities: Object.freeze({ ...rights }) });
+    const stages = item.stages === undefined ? undefined : stagesOf(item.stages, item.version);
+    if (stages) {
+      if (item.status === 'submitted')
+        check(stages.some((stage) => stage.status === 'current') && stages.every((stage) => stage.reviewerId !== null));
+      if (item.status === 'approved' || item.status === 'published')
+        check(stages.every((stage) => stage.status === 'approved'));
+      if (rights.submit || rights.reassign) check(this.rpc.listLiveReviewers && item.reviewPolicy);
+    }
+    return Object.freeze({ ...item, ...(stages && { stages }), capabilities: Object.freeze({ ...rights }) });
+  }
+  async reviewers(stageId: string, query = '', limit = 20) {
+    const state = this.current();
+    const flow = state.workflow;
+    const lookup = this.rpc.listLiveReviewers;
+    check(
+      lookup &&
+        flow &&
+        operationId(stageId) &&
+        typeof query === 'string' &&
+        query.length <= 256 &&
+        !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(query) &&
+        positive(limit) &&
+        limit <= 50
+    );
+    const stage = flow.stages?.find((item) => item.id === stageId);
+    check(stage && (may(state, 'submit') || (may(state, 'reassign') && stage.status !== 'approved')));
+    let page: ResearchReviewers;
+    try {
+      page = await this.request(() =>
+        lookup.call(this.rpc, { docId: this.session.docId, stageId, query: query.trim(), limit })
+      );
+    } catch (error) {
+      // The stage may have been removed while the directory was open.
+      if (error && typeof error === 'object' && 'code' in error && error.code === 404)
+        await this.session.refreshWorkflow();
+      throw error;
+    }
+    const current = this.current();
+    if (current.workflow === flow && page?.docId === flow.docId && page.reviewPolicy !== flow.reviewPolicy)
+      await this.session.refreshWorkflow();
+    check(
+      current.workflow === flow &&
+        !current.workflowError &&
+        page &&
+        page.docId === this.session.docId &&
+        page.reviewPolicy === flow.reviewPolicy &&
+        page.stageId === stageId &&
+        page.version === flow.version &&
+        page.headRevision === flow.headRevision &&
+        page.headHash === flow.headHash &&
+        Array.isArray(page.targets) &&
+        page.targets.length <= limit
+    );
+    const seen = new Set<string>();
+    for (const candidate of page.targets) {
+      check(candidate && identity(candidate.userId) && !seen.has(candidate.userId));
+      seen.add(candidate.userId);
+    }
+    return [...seen];
   }
   async history(beforeVersion?: number, limit = 20) {
     const state = this.session.getSnapshot();
@@ -150,15 +306,22 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
           time(item.createdAt) &&
           (item.note === null || validNote(item.note))
       );
+      if (item.stages !== undefined) stagesOf(item.stages, item.version);
       cursor = item.version;
     }
     return page;
   }
   /** Construct once when the reviewer checks the version. Retry this object unchanged after a lost response. */
-  command(flow: ResearchWorkflowState, action: ResearchWorkflowAction, note?: string): ResearchWorkflowCommand {
+  command(
+    flow: ResearchWorkflowState,
+    action: ResearchWorkflowAction,
+    note?: string,
+    assignment?: ResearchReviewerAssignment
+  ): ResearchWorkflowCommand {
     const state = this.session.getSnapshot();
     check(
       state.workflow?.version === flow.version &&
+        state.workflow.reviewPolicy === flow.reviewPolicy &&
         state.workflow.headHash === flow.headHash &&
         state.workflow.headRevision === flow.headRevision &&
         flow.docId === this.session.docId &&
@@ -168,16 +331,35 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
     );
     const message = note?.trim();
     check((!message && action !== 'requestChanges') || validNote(message ?? ''));
-    return {
+    const stages = state.workflow.stages;
+    if (action === 'submit' && stages) {
+      check(assignment && 'reviewerIds' in assignment && assignment.reviewerIds.length === stages.length);
+    } else if (action === 'reassign') {
+      check(
+        stages &&
+          assignment &&
+          'stageId' in assignment &&
+          stages.some((s) => s.id === assignment.stageId && s.status !== 'approved') &&
+          !stages.some((s) => s.reviewerId === assignment.reviewerId)
+      );
+    } else check(!assignment);
+    const command = {
       version: flow.version,
       baseRevision: flow.headRevision,
       baseHash: flow.headHash,
       action,
       operationId: crypto.randomUUID(),
       ...(message && { note: message }),
+      ...(assignment &&
+        ('reviewerIds' in assignment
+          ? { reviewerIds: Object.freeze([...assignment.reviewerIds]), reviewPolicy: flow.reviewPolicy! }
+          : { stageId: assignment.stageId, reviewerId: assignment.reviewerId })),
     };
+    validateAssignments(command);
+    return Object.freeze(command);
   }
   async write(command: ResearchWorkflowCommand) {
+    validateAssignments(command);
     const state = this.session.getSnapshot();
     check(
       state.workflow &&
@@ -191,11 +373,21 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
         validHash(command.baseHash) &&
         (command.note === undefined ? command.action !== 'requestChanges' : validNote(command.note))
     );
+    // During a retry the original round may already have advanced or ended.
+    // Only infer a handoff from the exact version that authorized this action.
+    const sameRound = state.workflow.version === command.version;
+    const next =
+      command.action === 'approve' && state.workflow.stages?.some((stage) => stage.status === 'pending')
+        ? 'submitted'
+        : transitions[command.action];
     const result = await this.request(() => this.rpc.writeLiveWorkflow({ ...command, docId: this.session.docId }));
     check(
       result &&
         (result.success === true
-          ? result.version === command.version + 1 && result.status === transitions[command.action]
+          ? result.version === command.version + 1 &&
+            (sameRound || command.action !== 'approve'
+              ? result.status === next
+              : result.status === 'submitted' || result.status === 'approved')
           : result.success === false &&
             result.conflict === true &&
             (result.publicationBlocked === undefined ||

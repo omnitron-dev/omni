@@ -11,7 +11,7 @@ import { EnhancedEventEmitter } from '../../eventemitter/src/index.js';
 import { LIVE_EDIT_TASK, LumenService, LiveEditService, type LiveEditNotice, type LiveRangeEdit, type LumenAuthoringDatabase } from '../src/index.js';
 import { admin, hash, openAuthoringDatabase } from './authoring-fixture.js';
 import { redisEndpoint } from './redis-fixture.js';
-import type { LiveEditBus, LiveMentionResolver } from '../src/index.js';
+import type { LiveEditBus, LiveMentionResolver, LiveReviewerResolver } from '../src/index.js';
 
 const docId = 'article.md';
 const seed = 'Private draft';
@@ -30,24 +30,57 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string }; workflow?: boolean }) {
+async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string }; workflow?: boolean | 'staged' }) {
   const corpusId = 'test-corpus';
   const bus = cluster && process.env.LUMEN_REDIS_SOCKET
     ? await redisEndpoint(corpusId, cleanup)
     : cluster?.peer?.bus ?? new EventBusService(new EnhancedEventEmitter());
   const { manager, filename } = await openAuthoringDatabase(cluster?.peer?.filename, !cluster?.peer);
-  const actor = (userId: string) => ({ userId, roles: ['staff', ...(cluster?.workflow
-    ? userId === 'alice' ? ['author', 'reviewer'] : userId === 'bob' ? ['reviewer'] : ['publisher']
-    : [])] });
-  const resolveMentionTargets: LiveMentionResolver = ({author, userIds, query, limit}) =>
-    ['alice', 'bob'].filter(name => name !== author && (userIds ? userIds.includes(name) : name.includes(query)))
-      .slice(0, limit).map(actor);
-  const options = { corpusId, bus, shareSelections: !!cluster, resolveMentionTargets,
-    ...(cluster?.workflow && { workflow: {
-      authorRoles: ['author'], reviewerRoles: ['reviewer'], publisherRoles: ['publisher'], publicRead: true,
-      resolveRecipients: ({ action }: {action: string}) =>
-        [actor(action === 'submit' ? 'bob' : action === 'approve' ? 'pat' : 'alice')],
-    } }) };
+  const roles = (name: string) => {
+    if (!cluster?.workflow) return [];
+    if (name === 'alice') return ['author', 'reviewer', 'science', 'copy'];
+    if (name === 'bob') return ['reviewer', 'science', 'copy'];
+    if (name === 'mia' || name === 'charlie') return ['reviewer', 'copy'];
+    return ['publisher'];
+  };
+  const actor = (userId: string) => ({ userId, roles: ['staff', ...roles(userId)] });
+  const resolveReviewers: LiveReviewerResolver = ({ userIds, query, limit }) =>
+    ['alice', 'bob', 'mia', 'charlie']
+      .filter((name) => (userIds ? userIds.includes(name) : name.includes(query)))
+      .slice(0, limit)
+      .map(actor);
+  const resolveMentionTargets: LiveMentionResolver = ({ author, userIds, query, limit }) =>
+    ['alice', 'bob']
+      .filter((name) => name !== author && (userIds ? userIds.includes(name) : name.includes(query)))
+      .slice(0, limit)
+      .map(actor);
+  const options = {
+    corpusId,
+    bus,
+    shareSelections: !!cluster,
+    resolveMentionTargets,
+    ...(cluster?.workflow && {
+      workflow: {
+        authorRoles: ['author'],
+        reviewerRoles: ['reviewer'],
+        publisherRoles: ['publisher'],
+        publicRead: true,
+        ...(cluster.workflow === 'staged'
+          ? {
+              stages: [
+                { id: 'peer', label: 'Scientific review', roles: ['science'] },
+                { id: 'copy', label: 'Copy editing', roles: ['copy'] },
+              ],
+              resolveReviewers,
+            }
+          : {
+              resolveRecipients: ({ action }: { action: string }) => [
+                actor(action === 'submit' ? 'bob' : action === 'approve' ? 'pat' : 'alice'),
+              ],
+            }),
+      },
+    }),
+  };
   const live = new LiveEditService(options, manager);
   if (!cluster?.peer) await live.applyEdit({ docId, patch: seed, baseRevision: 0, baseHash: hash('') },
     cluster?.workflow ? actor('alice') : admin);
@@ -101,8 +134,8 @@ async function reviewTabs(primary: number, peer: number, corpusId: string) {
   try {
     const context = await browser.newContext({ colorScheme: 'dark' });
     context.setDefaultTimeout(6500);
-    const tab = async (userId: string, port: number) => {
-      const page = await context.newPage();
+    const tab = async (userId: string, port: number, device = context) => {
+      const page = await device.newPage();
       page.on('pageerror', e => errors.push(e.message));
       await page.goto('http://127.0.0.1:' + primary + '/');
       await mount(page, { docId, userId, port, corpusId, routeNotifications:true });
@@ -121,6 +154,104 @@ async function reviewTabs(primary: number, peer: number, corpusId: string) {
 }
 
 describe('Lumen push over native Netron WebSocket', () => {
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)(
+    'assigns reviewers in order and syncs the last read receipt across devices without refreshing',
+    async () => {
+      const a = await room({ workflow: 'staged' }),
+        b = await room({ workflow: 'staged', peer: a });
+      const { alice, bob, browser, errors, tab, button, click } = await reviewTabs(a.port, b.port, a.options.corpusId);
+      try {
+        const device = await browser.newContext({ colorScheme: 'light' });
+        device.setDefaultTimeout(6500);
+        const second = await tab('bob', a.port, device);
+        const mia = await tab('mia', b.port),
+          pat = await tab('pat', a.port);
+        const open = (page: typeof alice) => click(page, 'Review & publication');
+        const close = (page: typeof alice) => click(page, 'Close review & publication');
+        const confirm = async (page: typeof alice) => {
+          await click(page, 'Confirm');
+          await page.getByText('Decision recorded.').waitFor();
+          await close(page);
+        };
+        const assign = async (stage: string, reviewer: string) => {
+          const input = alice.getByRole('combobox', { name: 'Reviewer for ' + stage });
+          await input.fill(reviewer.slice(0, 2));
+          await alice.getByRole('option', { name: reviewer, exact: true }).waitFor();
+          await input.press('Enter');
+          await expect.poll(() => input.inputValue()).toBe(reviewer);
+        };
+        const count = (page: typeof alice, n: 0 | 1) =>
+          page
+            .getByText(n === 1 ? '1 unread notification' : '0 unread notifications', { exact: true })
+            .waitFor({ state: 'attached' });
+        await alice.setViewportSize({ width: 320, height: 620 });
+        await open(alice);
+        await click(alice, 'Submit for review');
+        await assign('Scientific review', 'bob');
+        expect(await button(alice, 'Confirm').isDisabled()).toBe(true);
+        await assign('Copy editing', 'mia');
+        expect(await alice.getByRole('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await confirm(alice);
+        const bobClient = await b.connect('bob');
+        expect(await bobClient.invoke('listLiveInbox', { unreadOnly: true })).toMatchObject({
+          items: [{ docId, kind: 'workflow', stageLabel: 'Scientific review', action: 'submit', read: false }],
+        });
+        await count(bob, 1);
+        await count(second, 1);
+        await click(second, 'Notifications');
+        await second.getByText('Your review · Scientific review').waitFor();
+        await click(bob, 'Notifications');
+        await click(bob, 'Mark all as read');
+        await count(second, 0);
+        await second.getByText('No notifications here.').waitFor();
+        await second.getByText('All', { exact: true }).click();
+        await second.getByText('Your review · Scientific review').waitFor();
+        await click(bob, 'Close notifications');
+        await open(mia);
+        expect(await button(mia, 'Approve revision').count()).toBe(0);
+        await close(mia);
+        await open(bob);
+        await click(bob, 'Approve revision');
+        await confirm(bob);
+        await second.getByText('alice requested a review').waitFor();
+        expect(await second.getByText('Your review · Scientific review').count()).toBe(0);
+        await count(mia, 1);
+        await open(pat);
+        expect(await button(pat, 'Publish revision').count()).toBe(0);
+        await close(pat);
+        await open(mia);
+        await click(mia, 'Approve revision');
+        await open(alice);
+        expect(await button(alice, 'Reassign Scientific review').count()).toBe(0);
+        await click(alice, 'Reassign Copy editing');
+        await assign('Copy editing', 'charlie');
+        await confirm(alice);
+        await mia
+          .getByText('The reviewed revision changed. Close this action and check the current version.')
+          .waitFor();
+        expect(await button(mia, 'Confirm').isDisabled()).toBe(true);
+        const charlie = await tab('charlie', b.port);
+        await count(charlie, 1);
+        await click(charlie, 'Notifications');
+        await charlie.getByText('Your review · Copy editing').waitFor();
+        await click(charlie, 'View approval history');
+        await click(charlie, 'Approve revision');
+        await confirm(charlie);
+        await open(pat);
+        await click(pat, 'Publish revision');
+        await confirm(pat);
+        expect(await (await a.connect('reader')).invoke('getPublishedDocument', docId)).toMatchObject({
+          revision: 1,
+          content: seed,
+        });
+      } finally {
+        await browser.close();
+      }
+      expect(errors).toEqual([]);
+    },
+    60000
+  );
+
   it.runIf(process.env.PRISM_CHROMIUM_PATH)('publishes only an independently approved draft across three visual editors', async () => {
     const { field, insert } = await import('../../prism/tests/fixtures/research-editor-browser.js');
     const a = await room({workflow:true}), b = await room({peer:a, workflow:true});

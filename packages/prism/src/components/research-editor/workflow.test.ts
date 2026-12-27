@@ -40,12 +40,14 @@ async function setup(initial: ResearchWorkflowState = draft) {
   const write = vi.fn<ResearchWorkflowTransport['writeLiveWorkflow']>();
   const published = vi.fn<ResearchWorkflowTransport['getPublishedDocument']>();
   const save = vi.fn<ResearchEditTransport['saveLiveEdit']>();
+  const directory = vi.fn<NonNullable<ResearchWorkflowTransport['listLiveReviewers']>>();
   const session = new ResearchCollaboration({
     docId,
     transport: {
       getEditableDocument: async () => ({ docId, content, hash, revision: 1 }),
       readLiveEdits: async () => ({ docId, more: false, changes: [] }),
       saveLiveEdit: save,
+      listLiveReviewers: directory,
       getLiveWorkflow: load,
       writeLiveWorkflow: write,
       getPublishedDocument: published,
@@ -53,8 +55,142 @@ async function setup(initial: ResearchWorkflowState = draft) {
     },
   });
   await session.synchronize();
-  return { session, api: session.workflow!, load, write, save, published };
+  return { session, api: session.workflow!, load, write, save, published, directory };
 }
+
+const science = { id: 'science', label: 'Peer review', reviewerId: null, status: 'pending', version: null } as const;
+const copy = { ...science, id: 'copy', label: 'Copy editing' };
+const reviewPolicy = 'a'.repeat(64);
+const staged = { ...draft, reviewPolicy, stages: [science, copy] };
+const first = {
+  ...locked,
+  reviewPolicy,
+  stages: [
+    { ...science, status: 'current', reviewerId: 'Lin' },
+    { ...copy, reviewerId: 'Kim' },
+  ],
+  capabilities: { ...locked.capabilities, reassign: true },
+} as const;
+const second = {
+  ...first,
+  version: 2,
+  stages: [
+    { ...science, status: 'approved', reviewerId: 'Lin', version: 2 },
+    { ...copy, status: 'current', reviewerId: 'Kim' },
+  ],
+} as const;
+
+it('binds each selected directory entry to exactly one stage and retries the original ordered list', async () => {
+  const { session, api, directory, write, load } = await setup(staged);
+  const response = {
+    docId,
+    reviewPolicy,
+    headHash: hash,
+    headRevision: 1,
+    stageId: 'science',
+    version: 0,
+    targets: [{ userId: 'Lin' }],
+  };
+  directory.mockResolvedValueOnce(response).mockResolvedValueOnce({ ...response, stageId: 'copy' });
+  expect(await api.reviewers('science', ' Li ')).toEqual(['Lin']);
+  expect(directory).toHaveBeenCalledWith({ docId, stageId: 'science', query: 'Li', limit: 20 });
+  await expect(api.reviewers('science')).rejects.toThrow();
+  await expect(api.reviewers('unlisted')).rejects.toThrow();
+  expect(directory).toHaveBeenCalledTimes(2);
+  expect(() => api.command(staged, 'submit')).toThrow();
+  for (const reviewerIds of [['Lin'], ['Lin', 'Lin'], ['Lin', ' '], ['Lin', 'Kim', 'Joe']]) {
+    expect(() => api.command(staged, 'submit', undefined, { reviewerIds })).toThrow();
+  }
+  const reviewerIds = ['Lin', 'Kim'];
+  const command = api.command(staged, 'submit', undefined, { reviewerIds });
+  reviewerIds.reverse();
+  write
+    .mockRejectedValueOnce(new Error('Lost ACK'))
+    .mockResolvedValue({ success: true, version: 1, status: 'submitted' });
+  await expect(api.write(command)).rejects.toThrow('Lost ACK');
+  load.mockResolvedValue(first);
+  await session.refreshWorkflow();
+  await api.write(command);
+  expect(write.mock.calls[0]).toEqual(write.mock.calls[1]);
+  expect(write.mock.calls[1]![0].reviewerIds).toEqual(['Lin', 'Kim']);
+  expect(write.mock.calls[1]![0].reviewPolicy).toBe(reviewPolicy);
+});
+
+it('requires fresh assignments after a policy change even on the same draft and version', async () => {
+  const { session, api, directory, load, write } = await setup(staged);
+  const assignment = { reviewerIds: ['Lee', 'Kim'] };
+  const oldCommand = api.command(staged, 'submit', undefined, assignment);
+  const changed = { ...staged, reviewPolicy: 'b'.repeat(64), stages: [copy, science] };
+  directory.mockResolvedValueOnce({
+    docId,
+    headHash: hash,
+    headRevision: 1,
+    version: 0,
+    reviewPolicy: changed.reviewPolicy,
+    stageId: 'science',
+    targets: [{ userId: 'Lee' }],
+  });
+  load.mockResolvedValue(changed);
+  await expect(api.reviewers('science')).rejects.toThrow();
+  expect(session.getSnapshot().workflow?.reviewPolicy).toBe(changed.reviewPolicy);
+  expect(() => api.command(staged, 'submit', undefined, assignment)).toThrow();
+  expect(api.command(changed, 'submit', undefined, assignment).reviewPolicy).toBe(changed.reviewPolicy);
+  await expect(api.write({ ...oldCommand, reviewPolicy: 'invalid' })).rejects.toThrow();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('refuses to reassign finished stages and invalidates pending directory reads on the next decision', async () => {
+  const { session, api, directory, load } = await setup(first);
+  let finish!: () => void;
+  directory.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () =>
+          resolve({
+            docId,
+            reviewPolicy,
+            headHash: hash,
+            headRevision: 1,
+            stageId: 'science',
+            version: 1,
+            targets: [{ userId: 'Ada' }],
+          });
+      })
+  );
+  const pending = api.reviewers('science');
+  load.mockResolvedValue(second);
+  await session.refreshWorkflow();
+  finish();
+  await expect(pending).rejects.toThrow();
+  const assignment = { stageId: 'science', reviewerId: 'Ada' };
+  expect(() => api.command(first, 'reassign', undefined, assignment)).toThrow();
+  expect(() => api.command(second, 'reassign', undefined, assignment)).toThrow();
+  expect(() => api.command(second, 'reassign', undefined, { stageId: 'copy', reviewerId: 'Lin' })).toThrow();
+  expect(api.command(second, 'reassign', undefined, { stageId: 'copy', reviewerId: 'Ada' })).toMatchObject({
+    version: 2,
+    stageId: 'copy',
+    reviewerId: 'Ada',
+  });
+});
+
+it('keeps an intermediate approval frozen, rejects an inconsistent route and a false final receipt', async () => {
+  const reviewer = {
+    ...first,
+    capabilities: { ...first.capabilities, approve: true, withdraw: false, reassign: false },
+  };
+  const { session, api, load, write } = await setup(reviewer);
+  load.mockResolvedValue({ ...second, capabilities: reviewer.capabilities });
+  const cmd = api.command(reviewer, 'approve');
+  write
+    .mockResolvedValueOnce({ success: true, status: 'approved', version: 2 })
+    .mockResolvedValueOnce({ success: true, status: 'submitted', version: 2 });
+  await expect(api.write(cmd)).rejects.toThrow();
+  await expect(api.write(cmd)).resolves.toMatchObject({ status: 'submitted' });
+  expect(session.getSnapshot().readOnly).toBe(true);
+  load.mockResolvedValue({ ...second, stages: [second.stages[1], second.stages[0]] });
+  await session.refreshWorkflow();
+  expect(session.getSnapshot().workflowError).toBe(true);
+});
 
 it('does not turn a read-only review into an edit or self-approval', async () => {
   const { session, api, save } = await setup(locked);

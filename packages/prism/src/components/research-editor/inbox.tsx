@@ -35,6 +35,8 @@ export const inboxLabels = {
   submittedNotice: (author: string) => author + ' requested a review',
   withdrawNotice: (author: string) => author + ' withdrew the submission',
   approvedNotice: (author: string) => author + ' approved a revision',
+  reassignedNotice: (author: string) => author + ' changed the reviewer',
+  yourReview: (stage: string) => 'Your review · ' + stage,
   changesNotice: (author: string) => author + ' requested changes',
   publishedNotice: (author: string) => author + ' published a revision',
   inboxRevision: (revision: number) => 'Revision ' + revision,
@@ -142,9 +144,11 @@ function Center({
   const count = first.page?.items.length ?? 0;
   const rows = page?.items ?? [];
   const title = (item: ResearchInboxItem) => {
+    if (item.kind === 'workflow' && item.stageLabel) return l.yourReview(item.stageLabel);
     if (item.kind === 'workflow')
       return {
         submit: l.submittedNotice,
+        reassign: l.reassignedNotice,
         withdraw: l.withdrawNotice,
         approve: l.approvedNotice,
         requestChanges: l.changesNotice,

@@ -14,6 +14,9 @@
     "emitDeclarationOnly": true,
     "declaration": true,
     "declarationMap": true,
+    // Declaration output belongs to Prism alone. Use the dependency's
+    // published types instead of emitting its source under our rootDir.
+    "paths": { "@/*": ["./src/*"] },
     "outDir": "./dist",
     "rootDir": "./src"
   },

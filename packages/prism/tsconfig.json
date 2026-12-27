@@ -20,7 +20,9 @@
 
     // `paths` are relative — TS 7 removed `baseUrl` entirely.
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      // Match Vitest and Console when checking edits across packages.
+      "@omnitron-dev/netron-browser/middleware": ["../netron-browser/src/middleware/index.ts"]
     },
 
     "types": ["node"]

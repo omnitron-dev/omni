@@ -523,8 +523,9 @@ function SessionView({
             {labels.reviewMode}
           </Button>
         )}
-        {session.workflow && state.workflow && !review && (
+        {session.workflow && state.workflow && (
           <WorkflowControl
+            suspended={review}
             api={session.workflow}
             flow={state.workflow}
             state={state}

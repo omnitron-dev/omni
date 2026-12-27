@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Box, Button, Chip, Stack, TextField, Typography } from '@mui/material';
 import { ReviewDialog } from '../confirm-dialog/review-dialog.js';
+import { ReviewStages, ReviewerPicker, stageLabels } from './review-stages.js';
 import {
   may,
   workflowActions,
@@ -11,12 +12,15 @@ import {
   type ResearchWorkflowCommand,
   type ResearchWorkflow,
   type ResearchWorkflowState,
+  type ResearchReviewerAssignment,
+  type ResearchReviewStage,
 } from './workflow.js';
 import { useReviewPage } from './use-review-page.js';
 import { DeliveryError, type ReviewActionLabels } from './review-panel.js';
 import type { ResearchCollaborationState } from './collaboration.js';
 
 export const workflowLabels = {
+  ...stageLabels,
   approval: 'Review & publication',
   approvalHistory: 'Approval history',
   approvalDraft: 'Draft',
@@ -82,9 +86,24 @@ function statusLabel(flow: ResearchWorkflowState, l: Labels) {
 }
 const history = (api: ResearchWorkflow, before?: number) => api.history(before);
 const publication = (api: ResearchWorkflow) => api.published();
-type Selected = { action: ResearchWorkflowAction; flow: ResearchWorkflowState };
+type Selected = { action: ResearchWorkflowAction; flow: ResearchWorkflowState; stage?: ResearchReviewStage };
+function assignments(
+  selection: Selected | undefined,
+  choices: ReadonlyMap<string, string>
+): ResearchReviewerAssignment | undefined {
+  if (selection?.action === 'submit' && selection.flow.stages) {
+    const reviewerIds = selection.flow.stages.map((stage) => choices.get(stage.id) ?? '');
+    if (reviewerIds.every(Boolean) && new Set(reviewerIds).size === reviewerIds.length) return { reviewerIds };
+  }
+  if (selection?.action === 'reassign' && selection.stage) {
+    const reviewerId = choices.get(selection.stage.id);
+    if (reviewerId) return { stageId: selection.stage.id, reviewerId };
+  }
+  return undefined;
+}
 type Request = { version?: number };
 export function WorkflowControl({
+  suspended,
   api,
   flow,
   state,
@@ -93,6 +112,7 @@ export function WorkflowControl({
   request,
   onUnsaved,
 }: {
+  suspended: boolean;
   api: ResearchWorkflow;
   flow: ResearchWorkflowState;
   state: ResearchCollaborationState;
@@ -104,6 +124,7 @@ export function WorkflowControl({
   const title = useId();
   const [open, setOpen] = useState(false);
   const [selection, select] = useState<Selected>();
+  const [choices, choose] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [note, change] = useState('');
   const [unconfirmed, setUnconfirmed] = useState<ResearchWorkflowCommand>();
   const [sending, setSending] = useState(false);
@@ -119,31 +140,52 @@ export function WorkflowControl({
   const key = online && open ? state.revisionId + ':' + flow.version : undefined;
   const events = useReviewPage(api, cursors.at(-1), copy ? undefined : key, history);
   const published = useReviewPage(api, undefined, copy ? key : undefined, publication);
+  const currentStage = flow.stages?.findIndex((stage) => stage.status === 'current') ?? -1;
+  const step = flow.stages && currentStage >= 0 ? l.stageCount(currentStage + 1, flow.stages.length) : undefined;
+  const anotherStage = flow.stages && currentStage >= 0 && currentStage + 1 < flow.stages.length;
   const actions = {
     submit: [l.submitReview, l.submissionNote, l.eventSubmitted],
-    approve: [l.approveReview, l.approveNote, l.eventApproved],
+    approve: [l.approveReview, anotherStage ? l.stageHandoff : l.approveNote, l.eventApproved],
+    reassign: [l.assignmentChange, l.assignmentNote, l.eventReassigned],
     requestChanges: [l.askForChanges, l.changesNote, l.eventChanges],
     withdraw: [l.withdrawReview, l.withdrawNote, l.eventWithdrawn],
     publish: [l.publishReview, l.publishNote, l.eventPublished],
   } as const;
   const active = selection?.action;
+  const picking =
+    active === 'submit'
+      ? selection?.flow.stages
+      : active === 'reassign' && selection?.stage
+        ? [selection.stage]
+        : undefined;
+  const assigned = assignments(selection, choices);
+  const policyChanged = !!selection && selection.flow.reviewPolicy !== flow.reviewPolicy;
+  const staleMessage = policyChanged ? l.reviewPolicyChanged : l.cancelEditWarning;
   const stale =
     !!selection &&
     (selection.flow.version !== flow.version ||
+      policyChanged ||
       selection.flow.headHash !== flow.headHash ||
       selection.flow.headRevision !== flow.headRevision ||
       !may(state, selection.action));
   const blocked = !online || sending || state.syncing;
-  const pending = !!note || !!unconfirmed || sending;
+  const pending = !!note || !!unconfirmed || sending || choices.size > 0;
   useEffect(() => onUnsaved(pending), [pending, onUnsaved]);
   const followed = useRef<Request>(undefined);
   useEffect(() => {
+    // Resolving the text must not discard a note, assignment, or an
+    // unconfirmed operation. The next opening revalidates the decision.
+    if (suspended) {
+      setOpen(false);
+      showCopy(false);
+      return;
+    }
     if (!request || followed.current === request) return;
     followed.current = request;
     showCopy(false);
     setOpen(true);
     navigate(request.version && request.version < flow.version ? [request.version + 1] : []);
-  }, [request, flow.version]);
+  }, [suspended, request, flow.version]);
   const status = statusLabel(flow, l);
   const hint =
     flow.status === 'submitted'
@@ -161,6 +203,7 @@ export function WorkflowControl({
             : l.publicationOnlyHint;
   function reset() {
     select(undefined);
+    choose(new Map());
     change('');
     setResult(undefined);
   }
@@ -173,6 +216,7 @@ export function WorkflowControl({
       const receipt = await api.write(command);
       setUnconfirmed(undefined);
       if (!receipt.success) {
+        if (picking) choose(new Map());
         setResult(receipt.publicationBlocked ? 'blocked' : 'conflict');
         return;
       }
@@ -193,6 +237,7 @@ export function WorkflowControl({
     !blocked &&
     !stale &&
     !!active &&
+    (!picking || !!assigned) &&
     (current || active === 'withdraw') &&
     (note.trim() ? validNote(note) : !requiresReason);
   const close = () => {
@@ -202,6 +247,7 @@ export function WorkflowControl({
       if (!pending) reset();
     }
   };
+  if (suspended) return null;
   return (
     <>
       <Button
@@ -215,10 +261,10 @@ export function WorkflowControl({
           setOpen(true);
         }}
       >
-        {status}
+        {step ?? status}
       </Button>
       <span hidden id={title + '-status'}>
-        {status} · {l.version(flow.headRevision)}
+        {step ?? status} · {l.version(flow.headRevision)}
       </span>
       <ReviewDialog
         open={open}
@@ -287,7 +333,13 @@ export function WorkflowControl({
               )}
               {result && (
                 <Typography role={result === 'ok' ? 'status' : 'alert'}>
-                  {result === 'ok' ? l.decisionOk : result === 'blocked' ? l.blockedPublication : l.cancelEditWarning}
+                  {result === 'ok'
+                    ? l.decisionOk
+                    : result === 'blocked'
+                      ? l.blockedPublication
+                      : picking && !stale
+                        ? l.assignmentConflict
+                        : staleMessage}
                 </Typography>
               )}
               {unconfirmed ? (
@@ -309,7 +361,7 @@ export function WorkflowControl({
                     event.preventDefault();
                     if (!readyToConfirm) return;
                     try {
-                      void submit(api.command(selection.flow, active, note));
+                      void submit(api.command(selection.flow, active, note, assigned));
                     } catch {
                       setResult('conflict');
                     }
@@ -319,9 +371,40 @@ export function WorkflowControl({
                     {actions[active][0]} · {l.version(selection.flow.headRevision)}
                   </Typography>
                   <Typography variant="body2">{actions[active][1]}</Typography>
-                  {stale && result !== 'conflict' && <Typography role="alert">{l.cancelEditWarning}</Typography>}
+                  {stale && result !== 'conflict' && <Typography role="alert">{staleMessage}</Typography>}
+                  {picking && !stale && (
+                    <>
+                      <Typography variant="body2" color="text.secondary">
+                        {selection.stage ? l.replacingReviewer(selection.stage.reviewerId!) : l.reviewerPlan}
+                      </Typography>
+                      {picking.map((stage, index) => (
+                        <ReviewerPicker
+                          key={stage.id}
+                          api={api}
+                          labels={l}
+                          stage={stage}
+                          disabled={sending}
+                          autoFocus={index === 0}
+                          value={choices.get(stage.id) ?? null}
+                          exclude={
+                            selection.stage
+                              ? selection.flow.stages!.map((s) => s.reviewerId!)
+                              : [...choices].flatMap(([stageId, user]) => (stageId === stage.id ? [] : [user]))
+                          }
+                          onPick={(user) =>
+                            choose((old) => {
+                              const next = new Map(old);
+                              if (user) next.set(stage.id, user);
+                              else next.delete(stage.id);
+                              return next;
+                            })
+                          }
+                        />
+                      ))}
+                    </>
+                  )}
                   <TextField
-                    autoFocus
+                    autoFocus={!picking}
                     required={requiresReason}
                     multiline
                     minRows={2}
@@ -336,7 +419,7 @@ export function WorkflowControl({
               ) : (
                 <Stack direction="row" useFlexGap sx={{ gap: 1, flexWrap: 'wrap' }}>
                   {workflowActions
-                    .filter((action) => may(state, action))
+                    .filter((action) => action !== 'reassign' && may(state, action))
                     .map((action) => (
                       <Button
                         key={action}
@@ -351,6 +434,21 @@ export function WorkflowControl({
                       </Button>
                     ))}
                 </Stack>
+              )}
+              {flow.stages && !picking && (
+                <ReviewStages
+                  stages={flow.stages}
+                  labels={l}
+                  change={
+                    !selection && may(state, 'reassign')
+                      ? (stage) => {
+                          setResult(undefined);
+                          select({ flow, action: 'reassign', stage });
+                        }
+                      : undefined
+                  }
+                  disabled={blocked || !current}
+                />
               )}
               <Box component="section" aria-label={l.approvalHistory}>
                 <Typography component="h3" variant="subtitle2">
@@ -391,6 +489,18 @@ export function WorkflowControl({
                     >
                       {new Date(event.createdAt).toLocaleString()}
                     </Typography>
+                    {event.stages?.length && (
+                      <Box
+                        component="details"
+                        sx={{
+                          my: 0.5,
+                          '& summary': { cursor: 'pointer', typography: 'body2', color: 'text.secondary' },
+                        }}
+                      >
+                        <summary>{l.assignmentDetails}</summary>
+                        <ReviewStages stages={event.stages} labels={l} />
+                      </Box>
+                    )}
                     {event.note && (
                       <Typography dir="auto" variant="body2" sx={{ whiteSpace: 'pre-wrap', mt: 0.5 }}>
                         {event.note}

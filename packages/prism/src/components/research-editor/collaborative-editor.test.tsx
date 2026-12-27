@@ -49,6 +49,60 @@ function show(session: ResearchCollaboration) {
 }
 
 describe('CollaborativeResearchEditor', () => {
+  it('preserves an unsent review during conflict resolution and prevents submitting it for the new text', async () => {
+    const { rpc, remote } = sessionFor('abc');
+    const write = vi.fn<NonNullable<ResearchEditTransport['writeLiveWorkflow']>>();
+    let latest = 'abc';
+    rpc.getLiveWorkflow = async () => ({
+      docId,
+      headRevision: latest === 'abc' ? 0 : 1,
+      headHash: hash(latest),
+      version: 0,
+      status: 'draft',
+      publishedRevision: null,
+      submittedBy: null,
+      reviewedBy: null,
+      capabilities: {
+        edit: true,
+        comment: true,
+        suggest: true,
+        decide: true,
+        submit: true,
+        withdraw: false,
+        approve: false,
+        requestChanges: false,
+        publish: false,
+      },
+    });
+    rpc.listLiveWorkflow = async () => ({ docId, events: [], more: false });
+    rpc.writeLiveWorkflow = write;
+    rpc.getPublishedDocument = async () => null;
+    const session = new ResearchCollaboration({ docId, transport: rpc });
+    show(session);
+    const button = (name: string) => screen.findByRole('button', { name });
+    const note = () => screen.findByRole('textbox', { name: 'Note for collaborators' });
+    const source = await screen.findByRole('textbox');
+    fireEvent.click(await button('Review & publication'));
+    fireEvent.click(await button('Submit for review'));
+    fireEvent.change(await note(), { target: { value: 'Verify lemma 2' } });
+    fireEvent.click(await button('Close review & publication'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.change(source, { target: { value: 'aLc', selectionEnd: 2 } });
+    latest = 'aRc';
+    remote(1, 2, 'R');
+    await act(() => session.synchronize());
+    expect(session.getSnapshot().status).toBe('conflict');
+    expect(screen.queryByRole('button', { name: 'Review & publication' })).toBeNull();
+    await act(async () => {
+      expect(session.resolve(session.getSnapshot(), latest)).toBe(true);
+      await session.synchronize();
+    });
+    fireEvent.click(await button('Review & publication'));
+    expect(await note()).toHaveValue('Verify lemma 2');
+    expect(await button('Confirm')).toBeDisabled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('guards only pending work and releases the unload warning after automatic save', async () => {
     const { session, rpc } = sessionFor('first');
     render(

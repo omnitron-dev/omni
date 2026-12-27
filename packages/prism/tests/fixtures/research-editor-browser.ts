@@ -92,8 +92,8 @@ export async function launchResearchBrowser(port?: number) {
   const browser = await chromium.launch({ executablePath: process.env.PRISM_CHROMIUM_PATH });
   return {
     close: () => browser.close(),
-    async newContext() {
-      const context = await browser.newContext({ serviceWorkers: 'block' });
+    async newContext(options?: { colorScheme?: 'light' | 'dark' }) {
+      const context = await browser.newContext({ ...options, serviceWorkers: 'block' });
       // Playwright fulfills the HTML without a network hop, so Chromium
       // cannot infer its address space. Grant only this temporary origin.
       if (port !== undefined) await context.grantPermissions(['local-network-access'], { origin: editorOrigin(port) });

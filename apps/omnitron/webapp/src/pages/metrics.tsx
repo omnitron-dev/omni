@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Accordion,
   AccordionDetails,
@@ -11,13 +11,14 @@ import {
   Switch,
   TextField,
   Typography,
+  useMediaQuery,
 } from '@mui/material';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { metricsStorageReading } from '@omnitron-dev/omnitron/metrics-storage-reading';
 import { StatCard } from '@omnitron-dev/prism/components/card';
 import { ComparisonBars } from 'src/components/comparison-bars';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
-import { MetricChart } from 'src/components/metric-chart';
+import { MetricComparison } from 'src/components/metric-comparison';
 import { RefreshIcon } from 'src/assets/icons';
 import { daemon, metrics, project, logs, nodes } from 'src/netron/client';
 import { useAccess } from 'src/auth/access';
@@ -29,6 +30,7 @@ import {
   formatCpu,
   metricLines,
   metricScope,
+  metricSources,
   METRIC_WINDOWS,
   resourceTotal,
   type MetricWindow,
@@ -39,11 +41,12 @@ export { seriesLabel } from 'src/utils/metric-series';
 /** Remount the reader when scope changes: a late answer cannot populate a new selection. */
 export default function MetricsPage() {
   const { activeProject, activeStack } = useStackContext();
+  const { snapshot } = useAccess();
   const [window, setWindow] = useState<MetricWindow>('5m');
   const [autoRefresh, setAutoRefresh] = useState(true);
   return (
     <MetricsReader
-      key={JSON.stringify([activeProject, activeStack, window])}
+      key={JSON.stringify([activeProject, activeStack, snapshot?.userId])}
       window={window}
       setWindow={setWindow}
       autoRefresh={autoRefresh}
@@ -64,37 +67,49 @@ function MetricsReader({
   setAutoRefresh: (value: boolean) => void;
 }) {
   const { can } = useAccess();
+  const compact = useMediaQuery('(max-width: 599px)');
   const canListApps = can('OmnitronDaemon.list');
   const { activeProject, activeStack, namespacePrefix } = useStackContext();
   const canInventory = activeProject ? can('OmnitronProject.getProjectApps') : canListApps;
   const canStacks = can('OmnitronProject.listStacks');
   const canNodes = can('OmnitronNodes.listNodes');
-  const canSeries = can('OmnitronMetrics.querySeries');
+  const mayQuery = can('OmnitronMetrics.querySeries');
+  const canSeries = mayQuery && (!activeProject || canStacks);
   const canStorage = can('OmnitronMetrics.getStorageStatus');
   const canIngestion = can('OmnitronLogs.getIngestionStats');
   const [includeProcesses, setIncludeProcesses] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const previousIngestion = useRef<{ total: number; at: number } | null>(null);
+  const readSnapshot = !activeProject && !canInventory && !canSeries && can('OmnitronMetrics.getSnapshot');
+  const hasLive = canSeries || canInventory || canIngestion || canStorage || readSnapshot;
   const period = METRIC_WINDOWS[window];
-  const storage = usePolledResource(() => metrics.getStorageStatus(), { intervalMs: 10_000, paused: !autoRefresh, enabled: canStorage, resourceKey: Number(canStorage) });
+  const storage = usePolledResource(() => metrics.getStorageStatus(), { intervalMs: 10_000, paused: !autoRefresh, enabled: canStorage, resourceKey: window });
   const storageReading = metricsStorageReading(storage.error ? null : storage.data);
 
   const inventory = usePolledResource(
     async () => {
-      const [processes, deployments] = await Promise.all([
-        canListApps ? daemon.list() : [],
-        activeProject ? project.getProjectApps({ project: activeProject }) : Promise.resolve(null),
-      ]);
-      const apps = shownApps(activeProject, activeStack, deployments, processes)!;
+      // Project totals come from deployment observations. Fetching daemon.list
+      // here only attached sub-process details we never used for these totals.
+      const apps = activeProject
+        ? shownApps(activeProject, activeStack, await project.getProjectApps({ project: activeProject }), [])!
+        : shownApps(null, null, null, await daemon.list())!;
+      const online = apps.filter(app => app.status === 'online');
       return {
-        apps,
-        cpu: resourceTotal(apps.map((a) => a.cpu)),
-        memory: resourceTotal(apps.map((a) => a.memory)),
+        total: apps.length,
+        online: online.length,
+        cpu: online.length ? resourceTotal(online.map(app => app.cpu)) : null,
+        memory: online.length ? resourceTotal(online.map(app => app.memory)) : null,
         at: Date.now(),
       };
     },
-    { intervalMs: 10_000, paused: !autoRefresh, enabled: canInventory, resourceKey: JSON.stringify([canInventory, canListApps]) }
+    { intervalMs: 10_000, paused: !autoRefresh, enabled: canInventory, resourceKey: window }
   );
+
+  // Snapshot-only readers have no process inventory or labels. Its handles can
+  // include children, so do not present aggregate values as application totals.
+  const snapshot = usePolledResource(async () => {
+    const result = await metrics.getSnapshot();
+    return { count: Object.keys(result.apps).length, at: result.timestamp };
+  }, { intervalMs: 10_000, paused: !autoRefresh, enabled: readSnapshot });
 
   const history = usePolledResource(
     async () => {
@@ -116,24 +131,23 @@ function MetricsReader({
         series,
         from,
         to,
+        received: Date.now(),
         nodeNames: Object.fromEntries(registry.map((node) => [node.id, node.name])),
         scope: activeProject ? metricScope(activeProject, activeStack, stacks, registry) : undefined,
       };
     },
-    { intervalMs: 10_000, paused: !autoRefresh, enabled: canSeries, resourceKey: JSON.stringify([canSeries, canStacks, canNodes]) }
+    { intervalMs: 10_000, paused: !autoRefresh, enabled: canSeries, resourceKey: JSON.stringify([window, canStacks, canNodes]) }
   );
 
-  const ingestion = usePolledResource(
-    async () => {
+  const ingestion = usePolledResource<{ total: number; at: number; rate: number | null }>(
+    async previous => {
       const stats = await logs.getIngestionStats();
       const at = Date.now();
-      const previous = previousIngestion.current;
       const delta = previous ? stats.ingestedTotal - previous.total : -1;
       const rate = previous && at > previous.at && delta >= 0 ? (delta * 1000) / (at - previous.at) : null;
-      previousIngestion.current = { total: stats.ingestedTotal, at };
-      return rate;
+      return { total: stats.ingestedTotal, at, rate };
     },
-    { intervalMs: 10_000, paused: !autoRefresh, enabled: canIngestion, resourceKey: Number(canIngestion) }
+    { intervalMs: 10_000, paused: !autoRefresh, enabled: canIngestion, resourceKey: window }
   );
 
   // A new reader loads its scope once, including while paused. Manual refresh
@@ -141,7 +155,7 @@ function MetricsReader({
   const refresh = async () => {
     setRefreshing(true);
     try {
-      await Promise.all([canInventory && inventory.refresh(), canSeries && history.refresh(), canIngestion && ingestion.refresh(), canStorage && storage.refresh()]);
+      await Promise.all([readSnapshot && snapshot.refresh(), canInventory && inventory.refresh(), canSeries && history.refresh(), canIngestion && ingestion.refresh(), canStorage && storage.refresh()]);
     } finally {
       setRefreshing(false);
     }
@@ -149,17 +163,25 @@ function MetricsReader({
 
   const from = history.data?.from ?? Date.now() - period.duration;
   const to = history.data?.to ?? Date.now();
-  const lines = (name: string) =>
-    metricLines(
-      history.data?.series ?? [],
-      name,
-      namespacePrefix,
-      includeProcesses,
-      history.data?.nodeNames ?? {},
-      period.bucket,
-      history.data?.scope
+  const historyKey = JSON.stringify([canStacks, canNodes]);
+  const sources = useMemo(() => {
+    const group = history.data;
+    if (!group) return [];
+    const lines = (name: string) => metricLines(
+      group.series, name, namespacePrefix, includeProcesses, group.nodeNames, period.bucket, group.scope
     );
+    return metricSources(group.series, lines('cpu_percent'), lines('memory_bytes'), group.nodeNames);
+  }, [history.data, namespacePrefix, includeProcesses, period.bucket]);
   const data = inventory.data;
+  const logRate = ingestion.error || ingestion.data?.rate == null ? '—' : `${ingestion.data.rate.toFixed(1)}/s`;
+  const summary = [
+    ...(canInventory ? [
+      { label: compact ? 'Online' : 'Applications', value: data ? `${data.online}/${data.total}` : '—', loading: inventory.loading },
+      { label: 'CPU', value: formatCpu(data?.cpu), loading: inventory.loading },
+      { label: compact ? 'Memory' : 'Resident memory', value: formatBytes(data?.memory), loading: inventory.loading },
+    ] : []),
+    ...(canIngestion && !compact ? [{ label: 'Log ingestion', value: logRate, loading: ingestion.loading }] : []),
+  ];
   const caption = `${period.interval} averages · local time · ${includeProcesses ? 'apps and child processes' : 'application totals'}`;
 
   return (
@@ -167,7 +189,7 @@ function MetricsReader({
       <Breadcrumbs
         heading="Metrics"
         links={[{ name: 'Metrics' }]}
-        action={
+        action={hasLive &&
           <Stack direction="row" spacing={1} useFlexGap>
             <FormControlLabel
               sx={{ m: 0 }}
@@ -180,7 +202,7 @@ function MetricsReader({
           </Stack>
         }
       />
-      {canStorage && <Alert severity={storageReading.severity} variant="outlined" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+      {canStorage && !storage.loading && <Alert severity={storageReading.severity} variant="outlined" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
         <Typography variant="body2">{storageReading.summary}</Typography>
         <Typography variant="caption">{storageReading.detail}{storage.error ? `. ${storage.error}` : ''}</Typography>
       </Alert>}
@@ -190,34 +212,37 @@ function MetricsReader({
           {data ? 'Showing the last received values.' : 'No readings available.'}
         </Alert>
       )}
-      <Grid container spacing={1.5}>
-        {[
-          {
-            label: 'Applications',
-            value: data ? `${data.apps.filter((a) => a.status === 'online').length}/${data.apps.length}` : '—',
-            subtitle: 'Online in this selection',
-          },
-          { label: 'CPU', value: formatCpu(data?.cpu), subtitle: 'Sum across selected apps' },
-          { label: 'Resident memory', value: formatBytes(data?.memory), subtitle: 'Sum across selected apps' },
-          {
-            label: 'Log ingestion',
-            value: ingestion.error ? '—' : ingestion.data == null ? '—' : `${ingestion.data.toFixed(1)}/s`,
-            subtitle: ingestion.error ? 'Counter unavailable' : 'Daemon · all projects',
-          },
-        ].map((item) => (
-          <Grid key={item.label} size={{ xs: 6, md: 3 }}>
-            <StatCard
-              {...item}
-              loading={item.label === 'Log ingestion' ? canIngestion && ingestion.loading : canInventory && inventory.loading}
-              color="primary"
-              sx={{
-                height: '100%',
-                '& h4': { fontSize: { xs: 22, sm: 26 }, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' },
-              }}
-            />
-          </Grid>
-        ))}
-      </Grid>
+      {readSnapshot && <Alert severity={snapshot.error ? 'warning' : 'info'} variant="outlined">
+        {snapshot.error ?? (snapshot.data
+          ? `Snapshot at ${new Date(snapshot.data.at).toLocaleTimeString()} · ${snapshot.data.count} reporting ${snapshot.data.count === 1 ? 'handle' : 'handles'}. Child processes may be included.`
+          : 'Reading snapshot…')}
+      </Alert>}
+      {(canInventory || canIngestion) && <Stack spacing={0.75}>
+        {summary.length > 0 && <Grid container spacing={1}>
+          {summary.map(item => (
+            <Grid key={item.label} size="grow" sx={{ minWidth: 0 }}>
+              <StatCard {...item} color="primary"
+                sx={{
+                  height: '100%', overflowWrap: 'anywhere',
+                  '& .MuiCardContent-root:last-child': { p: { xs: 1, sm: 1.5 } },
+                  '& h4': { fontSize: { xs: 16, sm: 24 }, fontVariantNumeric: 'tabular-nums' },
+                }} />
+            </Grid>
+          ))}
+        </Grid>}
+        <Stack direction="row" useFlexGap sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap' }}>
+          {canInventory && <Typography variant="caption" color="text.secondary">
+            Online apps only{data && ` · ${new Date(data.at).toLocaleTimeString()}`}
+          </Typography>}
+          {canIngestion && <Typography variant="caption" color="text.secondary">
+            {compact && `Log ingestion ${logRate} · `}
+            {ingestion.error ? 'Log counter unavailable' : compact ? 'All projects' : 'Log ingestion covers all projects'}
+          </Typography>}
+        </Stack>
+      </Stack>}
+      {!canSeries ? <Alert severity="info" variant="outlined">
+        {mayQuery ? 'Project history needs access to the stack inventory.' : 'Your account cannot read metric history.'}
+      </Alert> : <>
       <Stack direction="row" spacing={1.5} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
         <TextField
           select
@@ -242,39 +267,19 @@ function MetricsReader({
         />
         <Typography variant="caption" color="text.secondary" sx={{ ml: { sm: 'auto' } }}>
           {autoRefresh ? 'Every 10 s' : 'Paused'}
-          {history.data ? ` · received ${new Date(history.data.to).toLocaleTimeString()}` : ''}
+          {history.data ? ` · received ${new Date(history.data.received).toLocaleTimeString()}` : ''}
         </Typography>
       </Stack>
-      <Grid container spacing={2}>
-        <Grid size={{ xs: 12, lg: 6 }}>
-          <MetricChart
-            title="CPU"
-            description={caption}
-            lines={lines('cpu_percent')}
-            format={formatCpu}
-            from={from}
-            to={to}
-            loading={canSeries && history.loading}
-            error={history.error}
-          />
-        </Grid>
-        <Grid size={{ xs: 12, lg: 6 }}>
-          <MetricChart
-            title="Resident memory"
-            description={caption}
-            lines={lines('memory_bytes')}
-            format={formatBytes}
-            from={from}
-            to={to}
-            loading={canSeries && history.loading}
-            error={history.error}
-          />
-        </Grid>
-      </Grid>
+      {history.data?.scope?.remote.some(item => !item.nodeIds.length) && <Alert severity="warning" variant="outlined">
+        Some remote sources cannot be matched to the node registry. Only confirmed sources appear here.
+      </Alert>}
+      <MetricComparison key={historyKey} description={caption} sources={sources} from={from} to={to}
+        loading={history.loading} error={history.error} />
       <Typography variant="caption" color="text.secondary">
-        CPU is summed process usage and can exceed 100%. Memory is resident bytes, not a percentage of host capacity.
-        Child processes are shown separately and must not be added to their application totals.
+        Source values show the last available average in this window. A dash means no reading.
+        CPU can exceed 100%. Gaps mark missing samples. Child processes already contribute to application totals.
       </Typography>
+      </>}
       {can('OmnitronLogs.getLogStats') && <LogStoreSummary />}
     </Stack>
   );

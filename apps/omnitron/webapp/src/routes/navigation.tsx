@@ -110,7 +110,7 @@ const sections: { title: string; items: Destination[] }[] = [
         path: '/metrics',
         title: 'Metrics',
         icon: <MetricsIcon />,
-        permission: 'OmnitronMetrics.getSnapshot',
+        permission: ['OmnitronMetrics.getSnapshot', 'OmnitronMetrics.querySeries'],
         stackFilter: true,
       },
       {

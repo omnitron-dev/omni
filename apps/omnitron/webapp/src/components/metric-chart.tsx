@@ -14,13 +14,14 @@ import {
   TableHead,
   TableRow,
   Typography,
+  useMediaQuery,
 } from '@mui/material';
 import { useTheme } from '@mui/material/styles';
 import { Chart, useChart } from '@omnitron-dev/prism/components/chart';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { TableViewport } from '@omnitron-dev/prism/components/table';
-import type { MetricLine } from 'src/utils/metric-series';
+import { METRIC_COLORS, type MetricLine } from 'src/utils/metric-series';
 
 interface Props {
   title: string;
@@ -33,38 +34,36 @@ interface Props {
   error?: string | null;
   height?: number;
   actions?: ReactNode;
+  /** The comparison view provides one ordered legend for both charts. */
+  legend?: readonly string[];
 }
 
 /** A quiet plot, keyboard-operable series selection, and an exact tabular alternative. */
-export function MetricChart({ title, description, lines, format, from, to, loading, error, actions, height = 260 }: Props) {
+export function MetricChart({ title, description, lines, format, from, to, loading, error, actions, legend, height = 260 }: Props) {
   const theme = useTheme();
   const id = useId();
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [details, setDetails] = useState(false);
-  const palette = [
-    theme.palette.primary.main,
-    theme.palette.info.main,
-    theme.palette.warning.main,
-    theme.palette.success.main,
-    theme.palette.secondary.main,
-    theme.palette.error.main,
-  ];
+  const compact = useMediaQuery('(max-width: 599px)');
+  const palette = METRIC_COLORS.map(tone => theme.palette[tone].main);
   const colorIndices = new Map(
-    [...lines].sort((a, b) => a.id.localeCompare(b.id)).map((line, index) => [line.id, index])
+    (legend ?? lines.map(line => line.id).sort()).map((key, index) => [key, index])
   );
   const color = (line: MetricLine) => palette[(colorIndices.get(line.id) ?? 0) % palette.length]!;
-  const visible = lines.filter((line) => !hidden.has(line.id));
+  const visible = legend ? lines : lines.filter((line) => !hidden.has(line.id));
   const options = useChart({
     chart: { animations: { enabled: false }, background: 'transparent', redrawOnParentResize: true },
     colors: visible.map(color),
     stroke: { curve: 'straight', width: 2 },
     fill: { opacity: 1 },
-    markers: { size: visible.every((line) => line.count <= 1) ? 3 : 0 },
+    // A one-sample line has no stroke. A shared marker size keeps that point
+    // visible even if adjacent sources have a full series.
+    markers: { size: visible.some(line => line.count === 1) ? 3 : 0 },
     xaxis: {
       type: 'datetime',
       min: from,
       max: to,
-      tickAmount: 4,
+      tickAmount: compact ? 2 : 4,
       labels: { datetimeUTC: false, hideOverlappingLabels: true, format: 'HH:mm' },
     },
     yaxis: { min: 0, tickAmount: 4, forceNiceScale: true, labels: { formatter: format, minWidth: 48, maxWidth: 72 } },
@@ -74,9 +73,9 @@ export function MetricChart({ title, description, lines, format, from, to, loadi
   });
 
   return (
-    <Card variant="outlined" sx={{ minWidth: 0, height: '100%' }}>
+    <Card variant="outlined" role="region" aria-label={`${title} chart`} sx={{ minWidth: 0, height: '100%' }}>
       <CardHeader
-        sx={{ '& .MuiCardHeader-content': { flex: '1 1 0%' } }}
+        sx={{ px: { xs: 1.5, sm: 2 }, py: 1.5, '& .MuiCardHeader-content': { flex: '1 1 0%', minWidth: 0, overflowWrap: 'anywhere' } }}
         title={title}
         subheader={description}
         slotProps={{ title: { id: `${id}-title`, variant: 'subtitle2' }, subheader: { variant: 'caption' } }}
@@ -95,7 +94,7 @@ export function MetricChart({ title, description, lines, format, from, to, loadi
       />
       <CardContent sx={{ pt: 0, px: { xs: 1.5, sm: 2 } }}>
         {error && (
-          <Alert severity="warning" variant="outlined" sx={{ mb: 1 }}>
+          <Alert severity="warning" variant="outlined" sx={{ mb: 1, overflowWrap: 'anywhere' }}>
             {error}
             {lines.length ? ' Showing the last received samples.' : ''}
           </Alert>
@@ -128,7 +127,7 @@ export function MetricChart({ title, description, lines, format, from, to, loadi
                 <Button onClick={() => setHidden(new Set())}>Show all series</Button>
               </Stack>
             )}
-            <Stack
+            {!legend && <><Stack
               direction="row"
               spacing={0.75}
               useFlexGap
@@ -173,11 +172,26 @@ export function MetricChart({ title, description, lines, format, from, to, loadi
             </Stack>
             <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
               Select a series to hide or show it. Values are the latest returned bucket; gaps indicate missing samples.
-            </Typography>
+            </Typography></>}
           </>
         )}
         <Collapse in={details} id={`${id}-data`}>
-          <TableViewport label={`${title} data`} maxHeight={320} sx={{ mt: 1 }}>
+          {compact ? (
+            <Stack role="region" aria-label={`${title} data`} tabIndex={0}
+              sx={{ mt: 1, overflowY: 'auto', maxHeight: 320, overflowWrap: 'anywhere' }}>
+              {lines.map(line => <Box key={line.id} sx={{ borderTop: 1, borderColor: 'divider', py: 1 }}>
+                <Typography variant="body2" sx={{ fontWeight: 600 }}>{line.name}</Typography>
+                <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 1,
+                  typography: 'body2', fontVariantNumeric: 'tabular-nums', '& dd': { m: 0 }, '& dt': { color: 'text.secondary' } }}>
+                  <dt>Latest</dt><dd>{format(line.latest)}</dd>
+                  <dt>Mean</dt><dd>{format(line.average)}</dd>
+                  <dt>Peak</dt><dd>{format(line.peak)}</dd>
+                  <dt>Samples</dt><dd>{line.count}</dd>
+                  <dt>Last sample</dt><dd>{new Date(line.lastAt).toLocaleTimeString()}</dd>
+                </Box>
+              </Box>)}
+            </Stack>
+          ) : <TableViewport label={`${title} data`} maxHeight={320} sx={{ mt: 1 }}>
             <Table size="small" sx={{ minWidth: 540 }}>
               <TableHead>
                 <TableRow>
@@ -201,7 +215,7 @@ export function MetricChart({ title, description, lines, format, from, to, loadi
                 ))}
               </TableBody>
             </Table>
-          </TableViewport>
+          </TableViewport>}
         </Collapse>
       </CardContent>
     </Card>

@@ -88,6 +88,32 @@ come from separate observations, so use **Refresh application** if their
 counts differ. After an unexpected exit, **View logs** opens the log tab
 for the same runtime handle when your account can read it.
 
+### Compare CPU and memory
+
+In **Metrics**, the summary uses the latest inventory of online applications.
+The two history charts share a selection of up to six sources. A source is
+one runtime handle and its metric labels, including the reporting node ID.
+Two nodes can share a display name. Use the ID to tell their readings apart.
+
+Press `/` to search across all pages by handle, node or label. Combine words
+to narrow the results. **Order by** ranks sources by name or the highest
+CPU or memory bucket in the selected interval. Select a source with Enter
+to isolate it on both charts. Select it again to compare sources. Escape in
+the search field clears both the search and the selection. These controls
+work on the readings already received, even with **Live** switched off.
+
+**Data** shows the latest, mean and peak bucket values, the sample count
+and the last reading time. Each metric has its own samples. A dash means
+the value is missing and zero is a measurement. The inventory totals stay
+independent of chart filters. Child processes already contribute to those
+totals. When the selected source disappears, use **Clear filters** or try
+another time window.
+
+Reading history requires `OmnitronMetrics.querySeries`. Project history
+also needs the stack inventory. Unmatched remote processes stay outside
+the project charts. With only snapshot access, the system page shows how
+many handles reported recently.
+
 ### Follow a failing request
 
 Expand an entry in **Logs**. **View trace logs** keeps the current log scope.

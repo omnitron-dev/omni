@@ -60,7 +60,18 @@ export function seriesLabel(
   const parts = series.app.split('/');
   const app = parts.length >= 4 ? parts.slice(2).join('/') : parts[parts.length - 1]!;
   const node = series.labels?.['node'];
-  return node ? `${app} · ${nodeNames[node] ?? node}` : app;
+  return node ? `${app} · ${Object.hasOwn(nodeNames, node) ? nodeNames[node] : node}` : app;
+}
+
+function fullSeriesLabel(item: MetricsTimeSeries, nodeNames: Record<string, string>) {
+  const node = item.labels?.['node'];
+  const alias = node && Object.hasOwn(nodeNames, node) && nodeNames[node] !== node ? nodeNames[node] : null;
+  const parts = [item.app];
+  if (node) parts.push(alias ? `${alias} (${node})` : node);
+  for (const [key, value] of Object.entries(item.labels ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (key !== 'node' && !(key === 'app' && value === item.app)) parts.push(`${key}=${value}`);
+  }
+  return parts.join(' · ');
 }
 
 /** Same process keeps its identity and colour across CPU/memory and refreshes. */
@@ -95,6 +106,8 @@ export function metricLines(
       (includeProcesses || s.app.split('/').length < 4)
   );
   const names = selected.map((s) => seriesLabel(s, nodeNames));
+  const counts = new Map<string, number>();
+  for (const label of names) counts.set(label, (counts.get(label) ?? 0) + 1);
   return selected
     .flatMap((s, index) => {
       const points = s.points
@@ -110,16 +123,11 @@ export function metricLines(
         data.push({ x: p.timestamp, y: p.value });
       }
       const baseName = names[index]!;
-      const duplicate = names.filter((n) => n === baseName).length > 1;
-      const labels = Object.entries(s.labels ?? {})
-        .filter(([k]) => k !== 'node')
-        .sort(([a], [b]) => a.localeCompare(b));
+      const duplicate = counts.get(baseName)! > 1;
       return [
         {
           id: seriesKey(s),
-          name: duplicate
-            ? `${s.app}${s.labels?.['node'] ? ` · ${nodeNames[s.labels['node']] ?? s.labels['node']}` : ''}${labels.length ? ` · ${labels.map(([k, v]) => `${k}=${v}`).join(', ')}` : ''}`
-            : baseName,
+          name: duplicate ? fullSeriesLabel(s, nodeNames) : baseName,
           data,
           latest: points.at(-1)!.value,
           lastAt: points.at(-1)!.timestamp,
@@ -130,6 +138,38 @@ export function metricLines(
       ];
     })
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export const METRIC_COLORS = ['primary', 'info', 'warning', 'success', 'secondary', 'error'] as const;
+
+export interface MetricSource {
+  id: string;
+  label: string;
+  search: string;
+  cpu?: MetricLine;
+  memory?: MetricLine;
+}
+
+/** Align the two plots by wire identity, including sources that reported a single metric.
+ * A display name is not a key. Two nodes can have the same name and serve the same app. */
+export function metricSources(
+  series: MetricsTimeSeries[], cpu: MetricLine[], memory: MetricLine[], nodeNames: Record<string, string>
+): MetricSource[] {
+  const cpuById = new Map(cpu.map(line => [line.id, line]));
+  const memoryById = new Map(memory.map(line => [line.id, line]));
+  const multiple = new Set([...cpuById.keys(), ...memoryById.keys()]).size > 1;
+  const output = new Map<string, MetricSource>();
+  for (const item of series) {
+    const id = seriesKey(item);
+    if (output.has(id) || (!cpuById.has(id) && !memoryById.has(id))) continue;
+    const label = fullSeriesLabel(item, nodeNames);
+    // A short name can be unique in one plot and ambiguous in the other.
+    // Keep remote and labelled rows fully identified in Data and tooltips.
+    const qualify = multiple || Object.keys(item.labels ?? {}).length > 0;
+    const identify = (line?: MetricLine) => line && qualify ? { ...line, name: label } : line;
+    output.set(id, { id, label, search: label.toLowerCase(), cpu: identify(cpuById.get(id)), memory: identify(memoryById.get(id)) });
+  }
+  return [...output.values()].sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 }
 
 /** A resource total is unknown if any selected application has no valid reading. */

@@ -245,9 +245,14 @@ export function MobileSidenav({
   const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
   const close = () => setConfig({ drawerOpen: false });
   useEffect(() => {
-    // Hiding a modal with CSS leaves the rest of the app inert and scroll-locked.
     setConfig({ drawerOpen: false });
-  }, [location.key, desktop, setConfig]);
+  }, [location.key, setConfig]);
+  useEffect(() => {
+    // Release the modal's focus trap and scroll lock on desktop. On return,
+    // CSS may already expose the trigger before React sees the mobile width.
+    // A close at that point would cancel the user's first click or Enter.
+    if (desktop) setConfig({ drawerOpen: false });
+  }, [desktop, setConfig]);
   const { drawerOpen } = config;
 
   return (

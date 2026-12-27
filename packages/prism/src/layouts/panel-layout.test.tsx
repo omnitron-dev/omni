@@ -213,6 +213,41 @@ describe('dashboard logo variants', () => {
     expect(screen.getByLabelText('Expand sidebar')).toBeVisible();
   });
 
+  it('keeps the first menu activation when the mobile breakpoint and click arrive together', async () => {
+    vi.unstubAllGlobals();
+    viewport.setWindowSize({ width: 360 });
+    render(
+      <MemoryRouter>
+        <DashboardLayout>
+          <input aria-label="Working document" />
+        </DashboardLayout>
+      </MemoryRouter>
+    );
+    const trigger = screen.getByLabelText('Open menu');
+    const documentInput = screen.getByLabelText('Working document');
+    const drawer = () => screen.queryByRole('dialog', { name: 'Main navigation' });
+    const overflow = document.body.style.overflow;
+    fireEvent.click(trigger);
+    expect(drawer()).toBeVisible();
+    act(() => viewport.setWindowSize({ width: 1440 }));
+    await waitFor(() => expect(drawer()).toBeNull());
+    expect(document.body.style.overflow).toBe(overflow);
+    documentInput.focus();
+    expect(documentInput).toHaveFocus();
+
+    // CSS can show the trigger before React finishes processing matchMedia.
+    act(() => {
+      viewport.setWindowSize({ width: 360 });
+      trigger.focus();
+      trigger.click();
+    });
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(drawer()).toBeVisible();
+    fireEvent.keyDown(screen.getByRole('dialog', { name: 'Main navigation' }), { key: 'Escape' });
+    await waitFor(() => expect(drawer()).toBeNull());
+    expect(trigger).toHaveFocus();
+  });
+
   it('keeps the full wordmark in the mobile drawer even when the desktop rail is collapsed', async () => {
     desktop = false;
     viewport.setWindowSize({ width: 390 });

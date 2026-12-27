@@ -14,3 +14,4 @@ export type {
 } from './hardened-runner.js';
 export { runMigrationCli, loadMigrationFiles, migrationLockKey } from './cli.js';
 export type { MigrationCliOptions } from './cli.js';
+export type { MigrationCliContext, MigrationCliHook, MigrationCliPrefix } from './cli-session.js';

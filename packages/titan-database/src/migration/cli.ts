@@ -28,14 +28,19 @@ import { readdirSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Kysely, PostgresDialect } from 'kysely';
 import { describeError } from '@omnitron-dev/titan/diagnostics';
+import {
+  invokeMigrationHook, MigrationCliSession, type MigrationCliHook, type MigrationCliPrefix, type MigrationCliResult,
+} from './cli-session.js';
 import {
   HardenedMigrationRunner,
   MigrationLockError,
   MigrationChecksumError,
   type HardenedLogger,
   type HardenedMigration,
+  type HardenedStatus,
 } from './hardened-runner.js';
 
 export interface MigrationCliOptions {
@@ -62,6 +67,13 @@ export interface MigrationCliOptions {
   /** Custom logger. Defaults to console.{log,warn,error}. */
   logger?: HardenedLogger;
   lockTimeoutMs?: number;
+  /** Run once under the same PostgreSQL session lock, after committed up
+   * (including no changes) or redo, or after a read-only status/verify. */
+  afterMigration?: MigrationCliHook;
+  /** On up or redo, require this online phase after the named migration
+   * commits and before applying the next pending migration. Runs on retries
+   * even when history already extends beyond the approved prefix. */
+  afterMigrationPrefix?: MigrationCliPrefix;
 }
 
 export async function runMigrationCli(opts: MigrationCliOptions): Promise<void> {
@@ -110,71 +122,63 @@ export async function runMigrationCli(opts: MigrationCliOptions): Promise<void> 
       `Discovered ${migrations.length} migration(s): ${migrations.map((m) => m.name).join(', ') || '—'}`,
     );
 
-    const runner = new HardenedMigrationRunner(db, migrations, {
-      logger,
-      enforceChecksums: cmd.enforceChecksums,
-      advisoryLockKey:
-        opts.advisoryLockKey === undefined ? migrationLockKey(opts.defaultDatabase) : opts.advisoryLockKey,
-      lockTimeoutMs: opts.lockTimeoutMs ?? 60_000,
-    });
-
-    switch (cmd.kind) {
-      case 'up': {
-        const r = await runner.up();
-        logger.info(
-          `${r.executed.length} migration(s) applied. ${r.skipped.length} already applied.`,
-        );
-        break;
+    const advisoryLockKey = opts.advisoryLockKey === undefined
+      ? migrationLockKey(opts.defaultDatabase) : opts.advisoryLockKey;
+    const lockTimeoutMs = opts.lockTimeoutMs ?? 60_000;
+    const hook = cmd.kind === 'down' ? undefined : opts.afterMigration;
+    const prefix = cmd.kind === 'up' || cmd.kind === 'redo' ? opts.afterMigrationPrefix : undefined;
+    if (hook === undefined && prefix === undefined) {
+      const runner = new HardenedMigrationRunner(db, migrations, {
+        logger, enforceChecksums: cmd.enforceChecksums, advisoryLockKey, lockTimeoutMs,
+      });
+      if (!await executeCommand(runner, cmd.kind, cmd.steps, logger)) exitCode = 2;
+    } else {
+      if ((hook !== undefined && typeof hook !== 'function') || !cmd.enforceChecksums || advisoryLockKey === null ||
+          (typeof advisoryLockKey !== 'bigint' && !Number.isSafeInteger(advisoryLockKey))) {
+        throw new MigrationLockError('Migration hooks require a valid callback, checksum enforcement and a session advisory lock');
       }
-      case 'down': {
-        const r = await runner.down(cmd.steps);
-        logger.info(`${r.rolledBack.length} migration(s) rolled back.`);
-        break;
-      }
-      case 'status':
-      case 'verify': {
-        const s = await runner.status();
-        if (s.unknownChecksums.length) {
-          logger.warn(`Integrity is unverified for: ${s.unknownChecksums.join(', ')}. Review the applied definitions before adopting checksums.`);
-          if (cmd.kind === 'verify') exitCode = 2;
-        }
-        logger.info(`Pending (${s.pending.length}): ${s.pending.join(', ') || '—'}`);
-        logger.info(
-          `Executed (${s.executed.length}): ${s.executed.map((e) => e.name).join(', ') || '—'}`,
-        );
-        if (s.missingFiles.length > 0) {
-          logger.warn(
-            `Applied migrations missing from source: ${s.missingFiles.join(', ')}`,
-          );
-          if (cmd.kind === 'verify') exitCode = 2;
-        }
-        if (s.drift.length > 0) {
-          logger.warn(`Checksum drift on: ${s.drift.map((d) => d.name).join(', ')}`);
-          if (cmd.kind === 'verify') exitCode = 2;
-        }
-        break;
-      }
-      case 'redo': {
-        const down = await runner.down(1);
-        if (down.rolledBack.length === 0) {
-          logger.info('No migrations to redo.');
-          break;
-        }
-        const up = await runner.up();
-        logger.info(
-          `Redid ${down.rolledBack.join(', ')} → applied ${up.executed.join(', ') || '—'}`,
-        );
-        break;
-      }
-      default: {
-        // `cmd` is parsed from argv, so an unhandled kind used to exit 0
-        // having done nothing — the shape of "the migration ran" from the
-        // caller's side.
-        // `ParsedArgs` is one interface with a union-typed `kind`, not a
-        // discriminated union, so the assert goes on the field.
-        const unknownKind: never = cmd.kind;
-        throw new Error(`Unknown migration command: ${String(unknownKind)}`);
-      }
+      const registry = migrations.map(m => m.name).sort((a, b) => a.localeCompare(b));
+      // Validate and pin the requested boundary before even the down half of redo.
+      const boundary = prefix === undefined ? undefined : { through: prefix?.through, run: prefix?.run };
+      if (boundary && (typeof boundary.run !== 'function' || !registry.includes(boundary.through)))
+        throw new MigrationLockError('afterMigrationPrefix requires a registered through name and run callback');
+      const key = BigInt(advisoryLockKey);
+      const session = new MigrationCliSession(db, [], { advisoryLock: true, advisoryLockKey: key, lockTimeoutMs });
+      const readOnly = cmd.kind === 'status' || cmd.kind === 'verify';
+      await session.run(readOnly, async connection => {
+        const runner = new HardenedMigrationRunner(connection, migrations, {
+          logger, advisoryLockKey: null, backfillMissingChecksums: false,
+        });
+        if (!readOnly) requirePrefix(await runner.status(), registry);
+        const applyPrefix: ApplyPrefix | undefined = boundary && (async (command, rolledBack) => {
+          const before = await runner.status();
+          requirePrefix(before, registry);
+          const count = registry.indexOf(boundary.through) + 1;
+          const skipped = before.executed.map(row => row.name);
+          const executed = skipped.length >= count ? [] : (await runner.upTo(boundary.through)).executed;
+          const status = await runner.status();
+          requirePrefix(status, registry);
+          if (status.executed.length !== Math.max(count, skipped.length) ||
+              !isDeepStrictEqual(status.executed.map(row => row.name), [...skipped, ...executed]))
+            throw new MigrationChecksumError('The committed migration prefix differs from the requested boundary', []);
+          await invokeMigrationHook(connection, boundary.run, {
+            command, readOnly: false, executed: [...executed], skipped: [...skipped], rolledBack: [...rolledBack],
+            status: structuredClone(status), advisoryLockKey: key,
+          }, boundary.through);
+          // A shorter or longer history can still be a valid prefix. Never
+          // implicitly replay or skip migrations because a hook moved it.
+          const current = await runner.status();
+          requirePrefix(current, registry);
+          if (!isDeepStrictEqual(current, status))
+            throw new MigrationChecksumError('Migration history changed during afterMigrationPrefix', []);
+          return { executed, skipped };
+        });
+        const successful = await executeCommand(runner, cmd.kind, cmd.steps, logger, async result => {
+          if (result.command !== 'status') requirePrefix(result.status, registry);
+          if (hook) await invokeMigrationHook(connection, hook, { ...result, advisoryLockKey: key });
+        }, applyPrefix);
+        if (!successful) exitCode = 2;
+      });
     }
   } catch (err) {
     failed = true;
@@ -197,6 +201,80 @@ export async function runMigrationCli(opts: MigrationCliOptions): Promise<void> 
   }
   if (exitCode === 0) logger.info('Done');
   if (exitCode !== 0) process.exitCode = exitCode;
+}
+
+/** With an online phase, a legacy checksum adoption or hole in applied history
+ * cannot be treated as proof that the phase's prerequisites have committed. */
+function requirePrefix(status: HardenedStatus, registry: string[]) {
+  if (status.drift.length || status.unknownChecksums.length || status.missingFiles.length ||
+      status.executed.some((row, index) => row.name !== registry[index])) {
+    throw new MigrationChecksumError('Applied migrations must be an intact checksummed prefix of the registry', status.drift);
+  }
+}
+
+type ApplyPrefix = (command: 'up' | 'redo', rolledBack: string[]) => Promise<{ executed: string[]; skipped: string[] }>;
+
+async function executeCommand(
+  runner: HardenedMigrationRunner, command: ParsedArgs['kind'], steps: number, logger: HardenedLogger,
+  after?: (result: MigrationCliResult) => Promise<void>,
+  applyPrefix?: ApplyPrefix,
+): Promise<boolean> {
+  switch (command) {
+    case 'up':
+    case 'redo': {
+      const rolledBack = command === 'redo' ? (await runner.down(1)).rolledBack : [];
+      if (command === 'redo' && !rolledBack.length) {
+        logger.info('No migrations to redo.');
+        return true;
+      }
+      const prefix = await applyPrefix?.(command, rolledBack);
+      const suffix = await runner.up();
+      // Kysera sees the freshly committed prefix as skipped on the second
+      // pass. Report each migration exactly once for the whole command.
+      const executed = prefix ? [...prefix.executed, ...suffix.executed] : suffix.executed;
+      const skipped = prefix?.skipped ?? suffix.skipped;
+      logger.info(command === 'up'
+        ? `${executed.length} migration(s) applied. ${skipped.length} already applied.`
+        : `Redid ${rolledBack.join(', ')} → applied ${executed.join(', ') || '—'}`);
+      if (after) {
+        const status = await runner.status();
+        if (status.pending.length) throw new Error('The migration phase completed with unapplied migrations');
+        await after({ command, readOnly: false, executed, skipped, rolledBack, status });
+      }
+      return true;
+    }
+    case 'down': {
+      const r = await runner.down(steps);
+      logger.info(`${r.rolledBack.length} migration(s) rolled back.`);
+      return true;
+    }
+    case 'status':
+    case 'verify': {
+      const s = await runner.status();
+      if (s.unknownChecksums.length) {
+        logger.warn(`Integrity is unverified for: ${s.unknownChecksums.join(', ')}. Review the applied definitions before adopting checksums.`);
+      }
+      logger.info(`Pending (${s.pending.length}): ${s.pending.join(', ') || '—'}`);
+      logger.info(
+        `Executed (${s.executed.length}): ${s.executed.map((e) => e.name).join(', ') || '—'}`,
+      );
+      if (s.missingFiles.length > 0) {
+        logger.warn(
+          `Applied migrations missing from source: ${s.missingFiles.join(', ')}`,
+        );
+      }
+      if (s.drift.length > 0) {
+        logger.warn(`Checksum drift on: ${s.drift.map((d) => d.name).join(', ')}`);
+      }
+      if (command === 'verify' && (s.unknownChecksums.length || s.missingFiles.length || s.drift.length)) return false;
+      await after?.({ command, readOnly: true, status: s });
+      return true;
+    }
+    default: {
+      const unknownKind: never = command;
+      throw new Error(`Unknown migration command: ${String(unknownKind)}`);
+    }
+  }
 }
 
 interface ParsedArgs {

@@ -1,0 +1,38 @@
+import { execFile } from 'node:child_process';
+import { appendFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
+
+/** One disposable cluster per fixture. Never resolve an ambient database URL
+ * or contact an existing service. Always call stop, even after a failed start. */
+export function privatePostgres(bin: string) {
+  let socket: string | undefined;
+  let issued = false;
+  return {
+    async start() {
+      if (socket || !isAbsolute(bin) || !isAbsolute(tmpdir())) throw Error('Expected a fresh private PostgreSQL fixture');
+      socket = await mkdtemp(join(tmpdir(), 'titan-pg-'));
+      const data = join(socket, 'data');
+      await run(join(bin, 'initdb'), ['-D', data, '-U', 'postgres', '--no-locale', '--encoding=UTF8',
+        '--auth-local=trust', '--auth-host=reject', '--no-sync']);
+      await appendFile(join(data, 'postgresql.conf'), [
+        '', "listen_addresses = ''", "unix_socket_directories = '" + socket.replaceAll("'", "''") + "'",
+        'unix_socket_permissions = 0700', 'port = 5432', "shared_buffers = '8MB'", 'max_connections = 12', '',
+      ].join('\n'));
+      issued = true;
+      await run(join(bin, 'pg_ctl'), ['-D', data, '-l', join(socket, 'log'), '-w', 'start']);
+      return { host: socket, port: 5432, user: 'postgres', database: 'postgres', ssl: false };
+    },
+    async stop() {
+      if (!socket) return;
+      // A failed stop must keep the directory intact for diagnosis.
+      if (issued) await run(join(bin, 'pg_ctl'), ['-D', join(socket, 'data'), '-m', 'fast', '-w', 'stop']);
+      await rm(socket, { recursive: true, force: true });
+      socket = undefined;
+      issued = false;
+    },
+  };
+}

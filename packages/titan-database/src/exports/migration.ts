@@ -69,4 +69,7 @@ export type {
   HardenedDownResult,
   HardenedStatus,
   MigrationCliOptions,
+  MigrationCliContext,
+  MigrationCliHook,
+  MigrationCliPrefix,
 } from '../migration/index.js';

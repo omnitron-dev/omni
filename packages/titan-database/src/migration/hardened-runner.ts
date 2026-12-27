@@ -101,8 +101,18 @@ export class HardenedMigrationRunner<DB = unknown> {
   }
 
   async up(): Promise<HardenedUpResult> {
+    return this.applyUp();
+  }
+
+  /** Inclusive Kysera target. Integrity checks still see the entire registry. */
+  async upTo(target: string): Promise<HardenedUpResult> {
+    if (!target) throw new Error('Missing migration target');
+    return this.applyUp(target);
+  }
+
+  private async applyUp(target?: string): Promise<HardenedUpResult> {
     try {
-      return await this.runner.up();
+      return await (target === undefined ? this.runner.up() : this.runner.upTo(target));
     } catch (error) {
       if (error instanceof Error && /already exists/i.test(error.message)) {
         // A diagnostic must never replace the original failure.

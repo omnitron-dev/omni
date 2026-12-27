@@ -80,6 +80,74 @@ export const { up, down, checksum } = defineSqlMigration(
 
 `requirePostgresSchema` from `@omnitron-dev/titan-database/readiness` checks a declared schema contract through an existing pool. It reads metadata without applying DDL or taking ownership of that pool. Its result covers the declared requirements, not every possible difference between database schemas.
 
+### PostgreSQL work after a migration
+
+Use `afterMigration` on `runMigrationCli` for work such as `CREATE INDEX CONCURRENTLY` that must run outside the transaction applying a migration. Kysera holds one session advisory lock from the history check through the callback, including both halves of `redo`. The default key is `migrationLockKey(defaultDatabase)`. Every runner for that history must use the same key and a connection that preserves session identity.
+
+```ts
+import { runMigrationCli, type MigrationCliHook } from '@omnitron-dev/titan-database/migration';
+import { inspectSearchIndex, buildSearchIndex } from './search-index.js';
+
+const afterMigration: MigrationCliHook = async ({ command, client, status, readOnly }) => {
+  if (!status.executed.some(row => row.name === '002_search')) return;
+  let state = await inspectSearchIndex(client);
+  if (!readOnly && state === 'absent') {
+    await buildSearchIndex(client);
+    state = await inspectSearchIndex(client);
+  }
+  if (command === 'status') console.log(state);
+  else if (state !== 'ready') throw Error('Search index failed verification');
+};
+
+await runMigrationCli({
+  migrationsDir: new URL('./migrations', import.meta.url),
+  envPrefix: 'CATALOG__DATABASE',
+  defaultDatabase: 'catalog',
+  afterMigration,
+});
+```
+
+The application supplies the two index helpers. Check the exact table, index definition, readiness and validity in PostgreSQL. An interrupted concurrent build can leave an invalid index with the expected name. Treat mismatches as failures and review repair separately.
+
+- `up` runs the callback once after all migration commits, including when every migration was skipped. A completed `redo` also calls it once. `MigrationCliContext` exposes `executed`, `skipped` and `rolledBack` for these write commands.
+- `status` and `verify` read history and invoke the callback in one repeatable-read, read-only transaction. Status can report drift. Verification requires an intact checksummed prefix and can still report pending migrations. Check `status.pending` if the application needs the entire registry applied.
+- A failed verification, a failed migration, an empty `redo` and `down` never invoke the callback. The CLI rejects `reset`. Commands using a callback require locking and checksums. Mutating commands refuse unknown checksums, missing files, gaps and drift before changing history.
+- Treat the callback as trusted migration code. Await all work on the borrowed `MigrationSqlClient`. Do not issue transaction or session control, release locks, alter migration history or retain the client. It expires when the callback settles.
+- A callback failure sets process exit code 1. Committed migrations and any completed online statements remain applied. Inspect physical state before retrying. A new `up` skips committed migrations and runs the callback again, so make it idempotent. The CLI never retries it automatically.
+
+### Online work between committed migrations
+
+Use `afterMigrationPrefix` when a later migration depends on an online operation. For example, `002_search` creates the column, the hook builds and verifies its index, and `003_enable_search` may proceed only once that index is ready. The exported `MigrationCliPrefix` type takes the exact registry name without its file extension and a `MigrationCliHook`.
+
+```ts
+import { runMigrationCli, type MigrationCliPrefix } from '@omnitron-dev/titan-database/migration';
+import { inspectSearchIndex, buildSearchIndex } from './search-index.js';
+
+const indexPhase: MigrationCliPrefix = {
+  through: '002_search',
+  async run({ client }) {
+    if (await inspectSearchIndex(client) === 'absent') await buildSearchIndex(client);
+    if (await inspectSearchIndex(client) !== 'ready') throw Error('Search index failed verification');
+  },
+};
+
+await runMigrationCli({
+  migrationsDir: new URL('./migrations', import.meta.url),
+  envPrefix: 'CATALOG__DATABASE',
+  defaultDatabase: 'catalog',
+  afterMigrationPrefix: indexPhase,
+  async afterMigration({ client, status }) {
+    if (status.executed.some(row => row.name === indexPhase.through) &&
+        await inspectSearchIndex(client) !== 'ready') throw Error('Search index unavailable');
+  },
+});
+```
+
+- On `up`, the CLI checks the entire applied history, commits any missing migrations through the named entry and calls `run` outside their transactions under the same session advisory lock. It checks the lock and unchanged history before starting any remaining migrations. The callback sees the full registry status, including pending entries, and the command's progress so far. The final `afterMigration` receives the totals for the whole command.
+- `run` executes once per successful passage through this point, including when the named entry or later migrations were already committed and when no migrations are pending. The CLI never rolls back later entries to reconstruct an earlier schema. The hook must verify the actual current objects and support idempotent retries.
+- A failed prefix hook stops the command before the remaining migrations and `afterMigration`. Earlier commits remain durable. After inspection, use `up` to retry the hook and continue. An unknown target is rejected before any migration, including the rollback half of `redo`.
+- A nonempty `redo` executes this phase on its upward pass. `down`, empty `redo`, `status` and `verify` never execute the prefix hook. Use `afterMigration` for read-only inspection on `status` and `verify`.
+
 ## Documentation
 
 [Public API](src/index.ts) · [Connection options](src/database.types.ts) · [Package exports](package.json) · [Omni](../../README.md)

@@ -599,6 +599,17 @@ export interface HostStartupObservation {
   state: 'active' | 'pending' | 'failed';
 }
 
+export interface ManagedContainer extends ContainerState {
+  /** Older daemons cannot bind actions to the container shown in the inventory. */
+  supportsExpectedContainerId?: true;
+}
+
+export interface ManagedContainerTarget {
+  name: string;
+  /** Full native ID from listContainers. Legacy callers may omit it. */
+  expectedContainerId?: string;
+}
+
 export interface IOmnitronInfraService {
   validateHostIngress(data: import('../../infrastructure/host-ingress-types.js').HostIngressApply): Promise<import('../../infrastructure/host-ingress-types.js').HostIngressValidation>;
   restoreHostIngressOwner(data: import('../../infrastructure/host-ingress-types.js').HostIngressOwnerRestore): Promise<import('../../infrastructure/host-ingress-types.js').HostIngressReceipt>;
@@ -634,12 +645,12 @@ export interface IOmnitronInfraService {
     data: import('./host-inspection.js').HostInspectionRequest,
   ): Promise<import('./host-inspection.js').HostInspection>;
   observeHostStartup(data: { units: string[] }): Promise<HostStartupObservation[]>;
-  listContainers(owner?: import('./stack-execution.js').StackExecutionScope): Promise<ContainerState[]>;
+  listContainers(owner?: import('./stack-execution.js').StackExecutionScope): Promise<ManagedContainer[]>;
   getConnectionInfo(data: { service: string; project?: string; stack?: string }): Promise<Record<string, unknown> | null>;
-  startContainer(data: { name: string }): Promise<{ success: boolean }>;
-  stopContainer(data: { name: string; timeout?: number }): Promise<{ success: boolean }>;
-  removeContainer(data: { name: string }): Promise<{ success: boolean }>;
-  getContainerLogs(data: { name: string; tail?: number }): Promise<{ logs: string }>;
+  startContainer(data: ManagedContainerTarget): Promise<{ success: boolean }>;
+  stopContainer(data: ManagedContainerTarget & { timeout?: number }): Promise<{ success: boolean }>;
+  removeContainer(data: ManagedContainerTarget): Promise<{ success: boolean }>;
+  getContainerLogs(data: ManagedContainerTarget & { tail?: number }): Promise<{ logs: string }>;
 }
 
 // ============================================================================

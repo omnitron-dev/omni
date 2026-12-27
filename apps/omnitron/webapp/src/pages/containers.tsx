@@ -1,35 +1,29 @@
 import { stackHref, useWorkspace } from 'src/routes/workspace';
-import { Can, useAccess } from 'src/auth/access';
+import { useAccess } from 'src/auth/access';
 import { useEffect, useRef, useState } from 'react';
 import Box from '@mui/material/Box';
-import Grid from '@mui/material/Grid';
-import Card from '@mui/material/Card';
-import CardContent from '@mui/material/CardContent';
 import Typography from '@mui/material/Typography';
 import Stack from '@mui/material/Stack';
 import Chip from '@mui/material/Chip';
 import Button from '@mui/material/Button';
 import IconButton from '@mui/material/IconButton';
-import Tooltip from '@mui/material/Tooltip';
 import Dialog from '@mui/material/Dialog';
 import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
 import DialogActions from '@mui/material/DialogActions';
-import { alpha } from '@mui/material/styles';
+import useMediaQuery from '@mui/material/useMediaQuery';
 
 import {
-  ContainersIcon,
   RefreshIcon,
   PlayIcon,
   StopIcon,
-  CloseIcon,
   LogsIcon,
 } from 'src/assets/icons';
 import { AdminDataTable, type ColumnDef } from '@omnitron-dev/prism/components/admin-filters';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { ConfirmDialog } from '@omnitron-dev/prism/components/confirm-dialog';
-import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
+import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { infra } from 'src/netron/client';
 import { Link as RouterLink } from 'react-router-dom';
 import Link from '@mui/material/Link';
@@ -48,7 +42,7 @@ import { isLostRpcAcknowledgement } from '@omnitron-dev/omnitron/dto/services';
 // `createdAt` and `ports: string[]`; the service actually returns
 // `containerId`, `startedAt` and `ports` as a name→port map, so half these
 // fields were always undefined at runtime.
-type Container = import('@omnitron-dev/omnitron/dto/services').ContainerState;
+type Container = import('@omnitron-dev/omnitron/dto/services').ManagedContainer;
 
 /**
  * "80/tcp→9800, 443/tcp→9443" — or '--' when the container publishes nothing.
@@ -85,107 +79,163 @@ const HEALTH_COLORS: Record<string, 'success' | 'error' | 'default' | 'warning'>
   starting: 'warning',
 };
 
-// ---------------------------------------------------------------------------
-// Stat Card
-// ---------------------------------------------------------------------------
+const FILTERS = ['Local total', 'Running', 'Stopped', 'Not ready'] as const;
+type Filter = typeof FILTERS[number];
+type Operation = 'Starting' | 'Stopping' | 'Removing';
+const LOG_TAIL = 200;
 
-interface StatCardProps {
-  title: string;
-  value: string | number;
-  icon: React.ReactNode;
-  color: 'success' | 'warning' | 'error' | 'info' | 'primary';
-  loading?: boolean;
+function inFilter(container: Container, filter: Filter): boolean {
+  switch (filter) {
+    case 'Running': return container.status === 'running';
+    case 'Stopped': return container.status === 'exited' || container.status === 'dead';
+    case 'Not ready':
+      return container.status !== 'running' || container.networkAttached === false ||
+        container.health === 'unhealthy' || container.health === 'starting' || Boolean(container.error) ||
+        (container.provisioning !== undefined && container.provisioning !== 'ready');
+    default: return true;
+  }
 }
 
-function StatCard({ title, value, icon, color, loading }: StatCardProps) {
+function targetOf(container: Container) {
+  const expectedContainerId = container.containerId;
+  return container.supportsExpectedContainerId && expectedContainerId && /^[a-f0-9]{64}$/.test(expectedContainerId)
+    ? { name: container.name, expectedContainerId } : null;
+}
+
+function sameInstance(reviewed: Container, current?: Container) {
+  return current && reviewed.containerId === current.containerId && reviewed.startedAt === current.startedAt &&
+    reviewed.project === current.project && reviewed.stack === current.stack && reviewed.image === current.image;
+}
+
+function logLines(text: string) {
+  if (!text) return [];
+  return text.replace(/\r?\n$/, '').split(/\r?\n/);
+}
+
+function ContainerLogs({ container, blocked, onClose }: {
+  container: Container;
+  blocked: string | null;
+  onClose: () => void;
+}) {
+  const target = targetOf(container);
+  const [query, setQuery] = useState('');
+  // The reader belongs to exactly one open dialog. Closing, losing access or
+  // replacing the container retires its pending response.
+  const logs = usePolledResource(async () => {
+    if (!target) throw Error('Container identity unavailable.');
+    const response = await infra.getContainerLogs({ ...target, tail: LOG_TAIL });
+    if (typeof response?.logs !== 'string') throw Error('The controller returned invalid container logs.');
+    return logLines(response.logs);
+  }, { enabled: !blocked && !!target, intervalMs: 10_000, paused: true });
+
+  const term = query.trim().toLowerCase();
+  const matches = logs.data?.filter(line => !term || line.toLowerCase().includes(term)) ?? [];
   return (
-    <Card variant="outlined">
-      <CardContent sx={{ p: { xs: 1.5, sm: 2 }, '&:last-child': { pb: { xs: 1.5, sm: 2 } } }}>
-        <Stack
-          direction="row"
-          spacing={2}
-          sx={{
-            alignItems: "center",
-            justifyContent: "space-between"
-          }}>
-          <Stack spacing={0.5}>
-            <Typography variant="body2" sx={{
-              color: "text.secondary"
-            }}>
-              {title}
-            </Typography>
-            {loading ? (
-              <Skeleton width={60} height={40} />
-            ) : (
-              <Typography variant="h4" sx={{ fontSize: { xs: 24, sm: 28 } }}>{value}</Typography>
+    <Dialog open onClose={onClose} maxWidth="md" fullWidth aria-labelledby="container-logs-title"
+      sx={{ '& .MuiDialog-paper': { m: { xs: 1, sm: 4 }, width: { xs: 'calc(100% - 16px)', sm: 'calc(100% - 64px)' } } }}>
+      <DialogTitle id="container-logs-title" sx={{ overflowWrap: 'anywhere' }}>Logs · {container.name}</DialogTitle>
+      <DialogContent dividers sx={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+        {blocked ? <Alert severity="warning">{blocked}</Alert> : (
+          <Stack spacing={1.5}>
+            {logs.error && <Alert severity="warning">
+              {logs.data && 'Showing the last available log snapshot. '}{logs.error}
+            </Alert>}
+            {logs.loading && <Typography role="status">Loading container logs…</Typography>}
+            {logs.data && (
+              <>
+                <SearchInput aria-label="Search container logs" placeholder="Find a line" value={query}
+                  clearTooltip="Clear log search" onChange={setQuery}
+                  onKeyDown={event => {
+                    if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setQuery('');
+                  }} />
+                <Typography role="status" variant="caption" color="text.secondary">
+                  {logs.data.length === 0 ? 'No logs available.' : matches.length === 0
+                    ? 'No matching lines in this snapshot.'
+                    : `${matches.length} of ${logs.data.length} lines · Latest ${LOG_TAIL} requested`}
+                </Typography>
+                {matches.length > 0 && (
+                  <Box component="pre" role="region" aria-label="Container output" tabIndex={0}
+                    sx={{ m: 0, p: 1.5, bgcolor: 'background.default', borderRadius: 1, color: 'text.primary',
+                      whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.6, overflowWrap: 'anywhere',
+                      overflow: 'auto', maxHeight: 'min(48dvh, 520px)', '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main' } }}>
+                    {matches.join('\n')}
+                  </Box>
+                )}
+              </>
             )}
           </Stack>
-          <Box
-            sx={{
-              p: 1.5,
-              borderRadius: 2,
-              bgcolor: (t) => alpha(t.palette[color].main, 0.12),
-              color: `${color}.main`,
-              display: { xs: 'none', sm: 'flex' },
-            }}
-          >
-            {icon}
-          </Box>
-        </Stack>
-      </CardContent>
-    </Card>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Log Modal
-// ---------------------------------------------------------------------------
-
-interface LogModalProps {
-  open: boolean;
-  containerName: string;
-  logs: string[];
-  onClose: () => void;
-}
-
-function LogModal({ open, containerName, logs, onClose }: LogModalProps) {
-  return (
-    <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
-      <DialogTitle sx={{ fontFamily: 'monospace' }}>
-        Logs: {containerName}
-      </DialogTitle>
-      <DialogContent dividers sx={{ minHeight: 0, maxHeight: 'min(60dvh, 560px)' }}>
-        <Box
-          component="pre"
-          sx={{
-            m: 0,
-            color: 'text.primary',
-            fontFamily: 'monospace',
-            fontSize: 12,
-            lineHeight: 1.6,
-            whiteSpace: 'pre-wrap',
-            overflowWrap: 'anywhere',
-          }}
-        >
-          {logs.length === 0 ? 'No logs available.' : logs.join('\n')}
-        </Box>
+        )}
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose} size="small">
-          Close
-        </Button>
+        {!blocked && <Button size="small" onClick={logs.refresh} disabled={logs.loading}>Refresh logs</Button>}
+        <Button size="small" onClick={onClose}>Close</Button>
       </DialogActions>
     </Dialog>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Containers Page
-// ---------------------------------------------------------------------------
+function ContainerCondition({ container }: { container: Container }) {
+  const { status, health, provisioning } = container;
+  return (
+    <Stack spacing={0.5} sx={{ minWidth: 0, overflowWrap: 'anywhere', whiteSpace: 'normal' }}>
+      <Stack direction="row" sx={{ gap: 0.75, flexWrap: 'wrap', alignItems: 'center' }}>
+        <Chip label={status} size="small" color={STATUS_COLORS[status] ?? 'default'} sx={{ textTransform: 'capitalize' }} />
+        <Chip label={!health || health === 'none' ? 'Not reported' : health} size="small" variant="outlined"
+          color={HEALTH_COLORS[health ?? 'none']} sx={{ textTransform: 'capitalize' }} />
+      </Stack>
+      <Stack direction="row" sx={{ gap: 0.75, flexWrap: 'wrap', alignItems: 'center' }}>
+        <Typography variant="caption" color="text.secondary">Setup</Typography>
+        <Typography variant="caption" color={provisioning === 'failed' ? 'error.main' : 'text.primary'}>
+          {provisioning ?? 'Not verified'}
+        </Typography>
+      </Stack>
+      {container.networkAttached === false && <Typography variant="caption" color="error.main">Network detached</Typography>}
+      {container.error && <Typography variant="caption" color="error.main">{container.error}</Typography>}
+    </Stack>
+  );
+}
+
+function ContainerIdentity({ container, scope, pending }: {
+  container: Container;
+  scope: string;
+  pending: Operation | undefined;
+}) {
+  return (
+    <Stack spacing={0.5} sx={{ minWidth: 0, overflowWrap: 'anywhere', whiteSpace: 'normal' }}>
+      <Typography variant="body2" sx={{ fontWeight: 600 }}>{container.name}</Typography>
+      <Typography variant="caption" color="text.secondary">{scope}</Typography>
+      {pending && <Typography variant="caption" role="status">{pending}…</Typography>}
+      <Box component="details" sx={{ fontSize: 13, '& summary': { cursor: 'pointer', color: 'primary.main' } }}>
+        <summary aria-label={`Runtime details for ${container.name}`}>Runtime details</summary>
+        <Stack spacing={0.5} sx={{ mt: 1 }}>
+          <Typography variant="caption">Image · <code>{container.image}</code></Typography>
+          <Typography variant="caption">ID · <code>{container.containerId || 'Not reported'}</code></Typography>
+          <Typography variant="caption">Ports · <code>{formatPorts(container.ports)}</code></Typography>
+          {container.startedAt && <Typography variant="caption">Started · <time dateTime={container.startedAt}>{container.startedAt}</time></Typography>}
+          {container.healthCheck && (
+            <Typography variant="caption">Last check · {container.healthCheck.completedAt} · exit {container.healthCheck.exitCode}</Typography>
+          )}
+          {container.exit && (
+            <Typography variant="caption">Exit · {container.exit.code} at {container.exit.finishedAt}
+              {container.exit.oomKilled && ' · Out of memory'}{container.exit.engineError && ' · Engine error'}
+            </Typography>
+          )}
+        </Stack>
+      </Box>
+    </Stack>
+  );
+}
 
 export default function ContainersPage() {
   const { project: activeProject, stack: activeStack } = useWorkspace();
-  return <ContainerInventory key={JSON.stringify([activeProject, activeStack])} />;
+  const { snapshot, can } = useAccess();
+  const scope = [activeProject, activeStack, snapshot?.userId, can('OmnitronProject.listStacks'), can('OmnitronInfra.listContainers'),
+    can('OmnitronInfra.getContainerLogs'), can('OmnitronInfra.startContainer'), can('OmnitronInfra.stopContainer'),
+    can('OmnitronInfra.removeContainer')];
+  return <ContainerInventory key={JSON.stringify(scope)} />;
 }
 
 function ContainerInventory() {
@@ -215,7 +265,10 @@ function ContainerInventory() {
   } = usePolledResource<Container[]>(
     async () => {
       const result = await infra.listContainers();
-      if (!Array.isArray(result)) throw Error('The controller returned an invalid container inventory');
+      if (!Array.isArray(result) || result.some(item => !item?.name || typeof item.name !== 'string' || typeof item.status !== 'string') ||
+          new Set(result.map(item => item.name)).size !== result.length) {
+        throw Error('The controller returned an invalid container inventory');
+      }
       return result;
     },
     {
@@ -227,218 +280,171 @@ function ContainerInventory() {
   );
 
   const [actionError, setActionError] = useState<string | null>(null);
-  type Operation = 'Starting' | 'Stopping' | 'Removing' | 'Loading logs';
   const pendingRef = useRef(new Set<string>());
-  const [pending, setPending] = useState<Record<string, Operation>>({});
-  const refresh = async () => {
-    await Promise.all([readLocal ? fetchContainers() : null, activeProject && canReadStacks ? fetchStacks(activeProject) : null]);
-  };
-  const operate = async (name: string, operation: Operation, run: () => Promise<void>, mutates = true) => {
-    if (pendingRef.current.has(name)) return;
-    pendingRef.current.add(name);
-    setPending((current) => ({ ...current, [name]: operation }));
-    setActionError(null);
-    try { await run(); }
-    catch (err) {
-      setActionError(mutates && (isRpcTimeout(err) || isLostRpcAcknowledgement(err))
-        ? `${operation} ${name}: acknowledgement unavailable. The operation may have completed. Check the current container state before retrying.`
-        : `${operation} ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    finally {
-      // Observe after every mutation attempt. A lost reply never authorizes
-      // replay, and a failed observation must leave the old inventory marked stale.
-      if (mutates) await fetchContainers();
-      pendingRef.current.delete(name);
-      setPending((current) => { const next = { ...current }; delete next[name]; return next; });
-    }
-  };
-  // Removing a container used to happen on one click. These are the project's
-  // Postgres, Redis and MinIO: the container goes, and with it anything not on
-  // a named volume.
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [pending, setPending] = useState<ReadonlyMap<string, Operation>>(new Map());
+  const [confirmRemove, setConfirmRemove] = useState<Container | null>(null);
+  const [logsFor, setLogsFor] = useState<Container | null>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(25);
-  // Container names are user-controlled. Resolve the deployment labels through
-  // the same public registration used for releases, stack actions and history.
-  const containers = (allContainers ?? []).filter((c: Container) => {
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<Filter>('Local total');
+  const compact = useMediaQuery('(max-width:899px)');
+  const search = useRef<HTMLInputElement>(null);
+
+  function refresh() {
+    return Promise.all([readLocal && fetchContainers(), activeProject && canReadStacks && fetchStacks(activeProject)]);
+  }
+
+  // Resolve deployment labels through the public registration. Container
+  // names are user supplied and need not include a project or stack prefix.
+  const containers = (allContainers ?? []).filter(container => {
     if (!activeProject) return true;
-    if (!c.project || !c.stack) return !activeStack && c.project === activeProject;
-    return visibleStackName(c.project, c.stack) !== null;
+    if (!container.project || !container.stack) return !activeStack && container.project === activeProject;
+    return visibleStackName(container.project, container.stack) !== null;
   });
+  function owner(container: Container) {
+    if (!container.project) return container.labels?.['omnitron.internal'] === 'true' ? 'Control plane' : 'Unassigned';
+    if (!container.stack) return container.project;
+    return activeProject ? `${activeProject} / ${visibleStackName(container.project, container.stack) ?? container.stack}`
+      : `${container.project} / ${container.stack}`;
+  }
 
-  // Log modal state
-  const [logModalOpen, setLogModalOpen] = useState(false);
-  const [logModalContainer, setLogModalContainer] = useState('');
-  const [logModalLines, setLogModalLines] = useState<string[]>([]);
+  const loadingScope = Boolean(activeProject && canReadStacks && inventory === undefined);
+  const stale = Boolean(error || loadingScope || (activeProject && canReadStacks && inventoryError));
+  const canLog = can('OmnitronInfra.getContainerLogs');
+  const canRemove = can('OmnitronInfra.removeContainer');
+  const canStart = can('OmnitronInfra.startContainer');
+  const canStop = can('OmnitronInfra.stopContainer');
+  const byName = new Map(containers.map(item => [item.name, item]));
+  function blocked(reviewed: Container, mutation: boolean) {
+    if (stale) return 'Refresh the container inventory and stack locations before continuing.';
+    const current = byName.get(reviewed.name);
+    if (!current || !sameInstance(reviewed, current) || !targetOf(current)) {
+      return 'This container was removed, restarted or replaced. Close this dialog and review the current inventory.';
+    }
+    if (!mutation) return null;
+    if (current.lifecycleRestriction) return current.lifecycleRestriction;
+    if (current.status !== reviewed.status) return 'The container status changed. Review it again before continuing.';
+    return null;
+  }
 
-  // A count is of containers the runtime listed. Before its first answer, or
-  // when it could not be asked, there is nothing to count — «—», not 0.
-  const counted = allContainers !== null;
-  const count = (n: number) => (counted ? n : '—');
-  const totalCount = containers.length;
-  const runningCount = containers.filter((c) => c.status === 'running').length;
-  const stoppedCount = containers.filter((c) => c.status === 'exited').length;
-  const unhealthyCount = containers.filter(c => c.status !== 'running' || c.health === 'unhealthy' || c.health === 'starting' || c.error || (c.provisioning && c.provisioning !== 'ready')).length;
+  async function operate(container: Container, operation: Operation) {
+    const target = targetOf(container);
+    const { name } = container;
+    if (!target || blocked(container, true) || pendingRef.current.has(name)) return;
+    pendingRef.current.add(name);
+    setPending(current => new Map(current).set(name, operation));
+    setActionError(null);
+    try {
+      const receipt = operation === 'Starting' ? await infra.startContainer(target)
+        : operation === 'Stopping' ? await infra.stopContainer(target) : await infra.removeContainer(target);
+      if (!receipt?.success) setActionError(`${operation} ${name} was not confirmed. Review the current container state.`);
+    } catch (err) {
+      setActionError(isRpcTimeout(err) || isLostRpcAcknowledgement(err)
+        ? `${operation} ${name}: acknowledgement unavailable. The operation may have completed. Check the current container state before retrying.`
+        : `${operation} ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      // Observe after both success and a lost receipt. Never replay the mutation.
+      await fetchContainers();
+      if (operation === 'Removing') setConfirmRemove(null);
+      pendingRef.current.delete(name);
+      setPending(current => {
+        const next = new Map(current);
+        next.delete(name);
+        return next;
+      });
+    }
+  }
 
-  const handleStart = (name: string) => operate(name, 'Starting', async () => {
-    await infra.startContainer({ name });
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matched = terms.length === 0 ? containers : containers.filter(item => {
+    const text = [item.name, item.image, item.containerId, item.service, item.app, owner(item),
+      formatPorts(item.ports), item.status, item.health, item.provisioning, item.error].join(' ').toLowerCase();
+    return terms.every(term => text.includes(term));
   });
+  const filtered = matched.filter(container => inFilter(container, filter));
+  const currentPage = Math.min(page, Math.max(0, Math.ceil(filtered.length / pageSize) - 1));
+  const pageRows = filtered.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+  const filtering = terms.length > 0 || filter !== 'Local total';
+  function clearFilters() {
+    setQuery('');
+    setFilter('Local total');
+    setPage(0);
+    search.current?.focus();
+  }
 
-  const handleStop = (name: string) => operate(name, 'Stopping', async () => {
-    await infra.stopContainer({ name });
-  });
-
-  const handleRemove = async () => {
-    if (!confirmRemove) return;
-    const name = confirmRemove;
-    await operate(name, 'Removing', async () => {
-      await infra.removeContainer({ name });
-      setConfirmRemove(null);
-    });
+  const identity = (container: Container) => (
+    <ContainerIdentity container={container} scope={owner(container)} pending={pending.get(container.name)} />
+  );
+  const actions = (container: Container) => {
+    const { name, lifecycleRestriction, status } = container;
+    const busy = stale || pending.has(name);
+    const target = targetOf(container);
+    const start = canStart && (status === 'exited' || status === 'created');
+    const stop = canStop && status === 'running';
+    const reason = lifecycleRestriction ?? (!container.containerId
+      ? 'Immutable container ID unavailable.' : !target ? 'This daemon cannot verify the selected container.' : null);
+    return (
+      <Stack sx={{ gap: 0.5, minWidth: 0, whiteSpace: 'normal', alignItems: compact ? 'flex-start' : 'flex-end' }}>
+        <Stack direction="row" sx={{ alignItems: 'center', justifyContent: compact ? 'flex-start' : 'flex-end', gap: 0.5, flexWrap: 'wrap' }}>
+          {canLog && target && (
+            <Button size="small" disabled={busy} aria-label={`Logs for ${name}`} startIcon={<LogsIcon />}
+              onClick={() => setLogsFor(container)}>Logs</Button>
+          )}
+          {!reason && start && (
+            <Button size="small" disabled={busy} aria-label={`Start container ${name}`} startIcon={<PlayIcon />}
+              onClick={() => void operate(container, 'Starting')}>Start</Button>
+          )}
+          {!reason && stop && (
+            <Button size="small" disabled={busy} aria-label={`Stop container ${name}`} startIcon={<StopIcon />}
+              onClick={() => void operate(container, 'Stopping')}>Stop</Button>
+          )}
+          {!reason && canRemove && (
+            <Button size="small" disabled={busy} color="error" aria-label={`Remove container ${name}`}
+              onClick={() => setConfirmRemove(container)}>Remove</Button>
+          )}
+        </Stack>
+        {reason && (
+          <Box component="details" sx={{ overflowWrap: 'anywhere', fontSize: 13, '& summary': { cursor: 'pointer' } }}>
+            <summary aria-label={`Read only. ${reason}`}>Read only</summary>
+            <Typography variant="caption" color="text.secondary">{reason}</Typography>
+          </Box>
+        )}
+      </Stack>
+    );
   };
 
-  const handleViewLogs = (container: Container) => operate(container.name, 'Loading logs', async () => {
-    const { logs } = await infra.getContainerLogs({ name: container.name, tail: 200 });
-    setLogModalContainer(container.name);
-    setLogModalLines(logs ? logs.split('\n') : []);
-    setLogModalOpen(true);
-  }, false);
+  const columns: ColumnDef<Container>[] = compact
+    ? [{ key: 'summary', header: 'Container', render: item => (
+      <Stack spacing={1} sx={{ py: 0.75, minWidth: 0, whiteSpace: 'normal' }}>
+        {identity(item)}
+        <ContainerCondition container={item} />
+        {actions(item)}
+      </Stack>
+    ) }]
+    : [
+      { key: 'name', header: 'Container', render: identity },
+      { key: 'status', header: 'Condition', render: item => <ContainerCondition container={item} /> },
+      { key: 'actions', header: 'Actions', align: 'right', render: actions },
+    ];
 
-  const pageRows = containers.slice(page * pageSize, page * pageSize + pageSize);
-
-  const columns: ColumnDef<Container>[] = [
-    {
-      key: 'name',
-      header: 'Name',
-      render: (container) => (
-        <Box>
-          <Typography variant="body2" sx={{ fontWeight: 600 }}>{container.name}</Typography>
-          {pending[container.name] && <Typography variant="caption" role="status" sx={{ color: 'text.secondary' }}>
-            {pending[container.name]}…
-          </Typography>}
-        </Box>
-      ),
-    },
-    {
-      key: 'scope',
-      header: 'Scope',
-      render: (container) => (
-        <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-          {container.project ? `${container.project}${container.stack ? ` / ${container.stack}` : ''}`
-            : container.lifecycleRestriction ? 'Control plane' : 'Unassigned'}
-        </Typography>
-      ),
-    },
-    {
-      key: 'image',
-      header: 'Image',
-      render: (container) => (
-        <Typography variant="body2" sx={{ fontFamily: 'monospace', fontSize: 13 }}>
-          {container.image}
-        </Typography>
-      ),
-    },
-    {
-      key: 'status',
-      header: 'Status',
-      render: (container) => (
-        <Chip
-          label={container.status}
-          size="small"
-          color={STATUS_COLORS[container.status] ?? 'default'}
-          variant="filled"
-          sx={{ textTransform: 'capitalize', fontWeight: 600 }}
-        />
-      ),
-    },
-    {
-      key: 'health',
-      header: 'Health',
-      render: (container) => (
-        <Chip
-          label={!container.health || container.health === 'none' ? 'Not reported' : container.health}
-          size="small"
-          color={HEALTH_COLORS[container.health ?? 'none'] ?? 'default'}
-          variant="outlined"
-          sx={{ textTransform: 'capitalize' }}
-        />
-      ),
-    },
-    {
-      key: 'provisioning',
-      header: 'Setup',
-      render: (container) => (
-        <Stack spacing={0.5} sx={{ minWidth: 120, maxWidth: 320 }}>
-          <Chip label={container.provisioning ?? 'Not verified'} size="small" variant="outlined"
-            color={container.provisioning === 'ready' ? 'success' : container.provisioning === 'failed' ? 'error' : container.provisioning === 'pending' ? 'warning' : 'default'}
-            sx={{ alignSelf: 'flex-start', textTransform: 'capitalize' }} />
-          {container.error && <Typography variant="caption" color="error.main" sx={{ overflowWrap: 'anywhere' }}>{container.error}</Typography>}
-        </Stack>
-      ),
-    },
-    {
-      key: 'ports',
-      header: 'Ports',
-      render: (container) => (
-        <Typography variant="caption" sx={{ fontFamily: 'monospace', fontSize: 12 }}>
-          {formatPorts(container.ports)}
-        </Typography>
-      ),
-    },
-    {
-      key: 'actions',
-      header: 'Actions',
-      align: 'right',
-      render: (container) => (
-        <Stack direction="row" spacing={0.5} sx={{ justifyContent: 'flex-end' }}>
-          {container.lifecycleRestriction ? (
-            <Tooltip title={container.lifecycleRestriction}>
-              <Chip tabIndex={0} size="small" variant="outlined" label="Read only" aria-label={`Read only. ${container.lifecycleRestriction}`} />
-            </Tooltip>
-          ) : <Can permission="OmnitronInfra.removeContainer"><Tooltip title="Remove">
-            <IconButton size="small" color="error" disabled={Boolean(pending[container.name])} loading={pending[container.name] === 'Removing'} aria-label={`Remove container ${container.name}`} onClick={() => setConfirmRemove(container.name)} sx={{ marginInlineEnd: 1 }}>
-              <CloseIcon fontSize="small" />
-            </IconButton>
-          </Tooltip></Can>}
-          <Tooltip title="Logs">
-            <IconButton size="small" disabled={Boolean(pending[container.name])} loading={pending[container.name] === 'Loading logs'} aria-label={`Logs for ${container.name}`} onClick={() => handleViewLogs(container)}>
-              <LogsIcon fontSize="small" />
-            </IconButton>
-          </Tooltip>
-          {!container.lifecycleRestriction && container.status !== 'running' && (
-            <Can permission="OmnitronInfra.startContainer"><Tooltip title="Start">
-              <IconButton size="small" color="success" disabled={Boolean(pending[container.name])} loading={pending[container.name] === 'Starting'} aria-label={`Start container ${container.name}`} onClick={() => handleStart(container.name)}>
-                <PlayIcon fontSize="small" />
-              </IconButton>
-            </Tooltip></Can>
-          )}
-          {!container.lifecycleRestriction && container.status === 'running' && (
-            <Can permission="OmnitronInfra.stopContainer"><Tooltip title="Stop">
-              <IconButton size="small" color="warning" disabled={Boolean(pending[container.name])} loading={pending[container.name] === 'Stopping'} aria-label={`Stop container ${container.name}`} onClick={() => handleStop(container.name)}>
-                <StopIcon fontSize="small" />
-              </IconButton>
-            </Tooltip></Can>
-          )}
-        </Stack>
-      ),
-    },
-  ];
-
+  const removeBlocked = confirmRemove && blocked(confirmRemove, true);
   return (
-    <Stack spacing={3}>
-      <Can permission="OmnitronInfra.removeContainer"><ConfirmDialog
-        open={confirmRemove !== null}
-        onClose={() => setConfirmRemove(null)}
-        onConfirm={handleRemove}
-        title="Remove container?"
-        content={
-          <>
-            Removing <b>{confirmRemove}</b> discards its writable layer. Mounted data is retained.
-          </>
-        }
-        confirmLabel="Remove"
-        confirmColor="error"
-      /></Can>
+    <Stack spacing={2.5} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+      {canRemove && readLocal && (
+        <ConfirmDialog open={confirmRemove !== null} onClose={() => setConfirmRemove(null)}
+          onConfirm={() => confirmRemove ? operate(confirmRemove, 'Removing') : undefined}
+          disabled={!confirmRemove || !!removeBlocked || pending.has(confirmRemove.name)}
+          title="Remove container?" confirmLabel="Remove" confirmColor="error"
+          content={confirmRemove && (
+            <Stack spacing={1} sx={{ overflowWrap: 'anywhere' }}>
+              <Typography>Removing <b>{confirmRemove.name}</b> discards its writable layer. Mounted data is retained.</Typography>
+              <Typography variant="body2">{owner(confirmRemove)} · {confirmRemove.image}</Typography>
+              <Typography variant="caption" component="code">{confirmRemove.containerId}</Typography>
+              {removeBlocked && <Alert severity="warning">{removeBlocked}</Alert>}
+            </Stack>
+          )} />
+      )}
       {/* Header */}
       <Breadcrumbs
         links={[{ name: 'Containers' }]}
@@ -467,6 +473,9 @@ function ContainerInventory() {
         </Alert>
       )}
       {selected && selected.type !== 'local' && <StackInfrastructure stack={selected} />}
+      {activeProject && activeStack && canReadStacks && inventory && !inventoryError && !selected && (
+        <Alert severity="warning">The selected stack is no longer listed. Select another stack to see its containers.</Alert>
+      )}
       {!activeStack && remoteStacks.length > 0 && (
         <Typography variant="body2" sx={{ color: 'text.secondary' }}>
           Remote infrastructure:{' '}
@@ -481,73 +490,71 @@ function ContainerInventory() {
         </Typography>
       )}
       {!readLocal && (!activeStack || selected?.type === 'local') && <Alert severity="info">Your account cannot read this controller&apos;s container inventory.</Alert>}
-      {readLocal && <>
-      <Grid container spacing={{ xs: 1.5, sm: 3 }}>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatCard
-            title="Local total"
-            value={count(totalCount)}
-            icon={<ContainersIcon />}
-            color="primary"
+      {readLocal && (
+        <>
+          <Stack spacing={1.25}>
+            <Box data-console-command="search" sx={{ minWidth: 0, maxWidth: '38rem' }}>
+              <SearchInput ref={search} aria-label="Search local containers" placeholder="Name, image, stack or port"
+                value={query} onChange={value => { setQuery(value); setPage(0); }} clearTooltip="Clear container search"
+                onKeyDown={event => {
+                  if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setQuery('');
+                  setPage(0);
+                }}
+                sx={{ '&.Mui-focused': { outline: '2px solid', outlineColor: 'primary.main' } }} />
+            </Box>
+            <Stack direction="row" role="group" aria-label="Filter local containers"
+              sx={{ gap: 0.75, flexWrap: 'wrap', alignItems: 'center' }}>
+              {FILTERS.map(label => (
+                <Button key={label} size="small" aria-pressed={filter === label}
+                  variant={filter === label ? 'contained' : 'outlined'}
+                  onClick={() => { setFilter(label); setPage(0); }} sx={{ gap: 0.75 }}>
+                  <span>{label}</span>
+                  <b>{allContainers === null || stale ? '—' : matched.filter(item => inFilter(item, label)).length}</b>
+                </Button>
+              ))}
+              {filtering && <Button size="small" onClick={clearFilters}>Clear filters</Button>}
+            </Stack>
+            {loading && <Typography variant="caption" role="status">Reading local containers…</Typography>}
+            {allContainers && !stale && (
+              <Typography variant="caption" color="text.secondary" role="status">
+                {filtered.length} of {containers.length} local containers
+              </Typography>
+            )}
+            {stale && allContainers && (
+              <Alert severity="warning">
+                Container actions are paused until the inventory is current.
+                <Button size="small" onClick={refresh}>Retry inventory</Button>
+              </Alert>
+            )}
+          </Stack>
+          <AdminDataTable<Container>
+            scrollLabel="Local containers"
+            columns={columns}
+            data={pageRows}
+            total={filtered.length}
             loading={loading}
+            loadError={error}
+            loadErrorLabels={{ partial: 'Showing the last available containers' }}
+            emptyMessage={filtering ? 'No local containers match these filters.' : 'No local containers in this scope.'}
+            rowKey={item => item.containerId ?? item.name}
+            page={currentPage}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={size => {
+              setPageSize(size);
+              setPage(0);
+            }}
+            dense
           />
-        </Grid>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatCard
-            title="Running"
-            value={count(runningCount)}
-            icon={<ContainersIcon />}
-            color="success"
-            loading={loading}
-          />
-        </Grid>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatCard
-            title="Stopped"
-            value={count(stoppedCount)}
-            icon={<ContainersIcon />}
-            color={stoppedCount > 0 ? 'error' : 'info'}
-            loading={loading}
-          />
-        </Grid>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatCard
-            title="Not ready"
-            value={count(unhealthyCount)}
-            icon={<ContainersIcon />}
-            color={unhealthyCount > 0 ? 'error' : 'success'}
-            loading={loading}
-          />
-        </Grid>
-      </Grid>
-      {/* Containers Table — prism owns the chrome, this page owns the columns. */}
-      <AdminDataTable<Container>
-        minWidth={640}
-        scrollLabel="Local containers"
-        columns={columns}
-        data={pageRows}
-        total={containers.length}
-        loading={loading}
-        loadError={error ?? null}
-        emptyMessage="No local containers in this scope."
-        rowKey={(container) => container.name}
-        page={page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={(size) => {
-          setPageSize(size);
-          setPage(0);
-        }}
-        dense
-      />
-      {/* Log Modal */}
-      <LogModal
-        open={logModalOpen}
-        containerName={logModalContainer}
-        logs={logModalLines}
-        onClose={() => setLogModalOpen(false)}
-      />
-      </>}
+          {canLog && logsFor && (
+            <ContainerLogs key={logsFor.containerId} container={logsFor}
+              blocked={blocked(logsFor, false)} onClose={() => setLogsFor(null)} />
+          )}
+        </>
+      )}
     </Stack>
   );
 }

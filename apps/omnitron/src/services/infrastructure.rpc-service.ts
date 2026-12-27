@@ -21,7 +21,7 @@ import { withGeneratedCredentials } from '../infrastructure/service-credentials.
 import { duringPhase } from '../project/deploy-phases.js';
 import { receiverGatewayRedis, withInfrastructureScope } from '../infrastructure/service-resolver.js';
 import type { InfrastructureState, ContainerState } from '../infrastructure/types.js';
-import type { IOmnitronInfraService } from '../shared/dto/services.js';
+import type { IOmnitronInfraService, ManagedContainer, ManagedContainerTarget } from '../shared/dto/services.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
 import { existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, preservationDigest, reviewExistingContainers } from '../infrastructure/existing-containers.js';
 import type { StackInfrastructureInput, ExistingInfrastructureReview, GatewayModuleRequest } from '../shared/dto/project.js';
@@ -776,13 +776,14 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
    * topology read no container's health, while every container ran.
    */
   @Public({ auth: { roles: CONTROL_PLANE_READ_ROLES } })
-  async listContainers(owner?: StackExecutionScope): Promise<ContainerState[]> {
+  async listContainers(owner?: StackExecutionScope): Promise<ManagedContainer[]> {
     const requested = infrastructureScope(owner);
     const containers = observeProvisioning(await listManagedContainers({ orThrow: true, ...(requested && { scope: requested }) }), [
       ...Object.values(this.getInfra()?.getState().services ?? {}), ...this.getStackObservations(),
     ]);
     const restrictions = new Map<string | undefined, string | undefined>();
-    return containers.map(container => {
+    return containers.map<ManagedContainer>(container => {
+      const entry: ManagedContainer = { ...container, supportsExpectedContainerId: true };
       try {
         mutableContainerId(container);
         const scope = infrastructureScope(container);
@@ -792,10 +793,11 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
           catch (error) { restrictions.set(key, (error as Error).message); }
         }
         const reason = restrictions.get(key);
-        return reason ? { ...container, lifecycleRestriction: reason } : container;
+        if (reason) entry.lifecycleRestriction = reason;
       } catch (error) {
-        return { ...container, lifecycleRestriction: (error as Error).message };
+        entry.lifecycleRestriction = (error as Error).message;
       }
+      return entry;
     });
   }
 
@@ -850,40 +852,47 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   /**
    * @throws when the container is not one this daemon manages.
    */
-  private async managedContainer(name: string): Promise<ContainerState> {
+  private async managedContainer({ name, expectedContainerId }: ManagedContainerTarget): Promise<ContainerState> {
+    if (expectedContainerId !== undefined &&
+        (typeof expectedContainerId !== 'string' || !/^[a-f0-9]{64}$/.test(expectedContainerId))) {
+      throw Errors.badRequest('Expected the full managed container ID');
+    }
     const inventory = await listManagedContainers({ orThrow: true });
     const container = inventory.find(item => item.name === name);
     if (!container) throw Errors.notFound('Managed container', name);
+    if (expectedContainerId !== undefined && nativeId(container) !== expectedContainerId) {
+      throw Errors.conflict('A different container now has this name. Refresh the inventory before continuing.');
+    }
     return container;
   }
 
   @Public({ auth: { roles: OPERATOR_ROLES } })
-  async startContainer(data: { name: string }): Promise<{ success: boolean }> {
-    const target = await this.managedContainer(data.name);
+  async startContainer(data: ManagedContainerTarget): Promise<{ success: boolean }> {
+    const target = await this.managedContainer(data);
     const id = mutableContainerId(target);
     await this.trackMutation(target, () => startContainer(id));
     return { success: true };
   }
 
   @Public({ auth: { roles: OPERATOR_ROLES } })
-  async stopContainer(data: { name: string; timeout?: number }): Promise<{ success: boolean }> {
-    const target = await this.managedContainer(data.name);
+  async stopContainer(data: ManagedContainerTarget & { timeout?: number }): Promise<{ success: boolean }> {
+    const target = await this.managedContainer(data);
     const id = mutableContainerId(target);
     await this.trackMutation(target, () => stopContainer(id, data.timeout));
     return { success: true };
   }
 
   @Public({ auth: { roles: OPERATOR_ROLES } })
-  async removeContainer(data: { name: string }): Promise<{ success: boolean }> {
-    const target = await this.managedContainer(data.name);
+  async removeContainer(data: ManagedContainerTarget): Promise<{ success: boolean }> {
+    const target = await this.managedContainer(data);
     const id = mutableContainerId(target);
     await this.trackMutation(target, () => removeContainer(id, { graceful: true }));
     return { success: true };
   }
 
   @Public({ auth: { roles: VIEWER_ROLES } })
-  async getContainerLogs(data: { name: string; tail?: number }): Promise<{ logs: string }> {
-    const id = nativeId(await this.managedContainer(data.name));
+  async getContainerLogs(data: ManagedContainerTarget & { tail?: number }): Promise<{ logs: string }> {
+    const id = nativeId(await this.managedContainer(data));
     // Cap the tail so a viewer cannot ask the daemon to buffer an unbounded
     // amount of container output into a single RPC response.
     const tail = Math.min(Math.max(data.tail ?? 100, 1), 5_000);

@@ -69,6 +69,33 @@ describe('infrastructure mutation admission', () => {
     await expect(rpc.startContainer(request)).rejects.toThrow('Docker offline');
   });
 
+  it('rejects a replacement with the same name before reading logs or changing state', async () => {
+    const rpc = new InfrastructureRpcService(() => null);
+    const { name, containerId: expectedContainerId } = target;
+    const request = { name, expectedContainerId };
+    const inspect = vi.mocked(docker.listManagedContainers).mockResolvedValue([target]);
+    const methods = [docker.getContainerLogs, docker.startContainer, docker.stopContainer, docker.removeContainer];
+    for (const method of methods) vi.mocked(method).mockClear();
+    expect(await rpc.listContainers()).toMatchObject([{ name, containerId: expectedContainerId, supportsExpectedContainerId: true }]);
+    inspect.mockResolvedValue([{ ...target, containerId: 'a'.repeat(64) }]);
+    for (const action of ['startContainer', 'stopContainer', 'removeContainer', 'getContainerLogs'] as const) {
+      await expect(rpc[action](request)).rejects.toThrow('A different container');
+      for (const invalid of [null, '', expectedContainerId.slice(0, 12), [expectedContainerId]]) {
+        await expect(rpc[action]({ name, expectedContainerId: invalid as never })).rejects.toThrow('full managed container ID');
+      }
+    }
+    for (const method of methods) expect(method).not.toHaveBeenCalled();
+    inspect.mockResolvedValue([target]);
+    await rpc.getContainerLogs({ ...request, tail: 200 });
+    await rpc.startContainer(request);
+    await rpc.stopContainer(request);
+    await rpc.removeContainer(request);
+    expect(docker.getContainerLogs).toHaveBeenCalledExactlyOnceWith(expectedContainerId, 200);
+    expect(docker.startContainer).toHaveBeenCalledExactlyOnceWith(expectedContainerId);
+    expect(docker.stopContainer).toHaveBeenCalledExactlyOnceWith(expectedContainerId, undefined);
+    expect(docker.removeContainer).toHaveBeenCalledExactlyOnceWith(expectedContainerId, { graceful: true });
+  });
+
   it('retains read-only ingress diagnosis and refuses all unfenced host or application ingress writes', async () => {
     const ingress = { status: vi.fn(), check: vi.fn() };
     const rpc = new InfrastructureRpcService(() => null, undefined, undefined, undefined, ingress as unknown as HostIngressService);

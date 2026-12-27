@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import { TableViewport } from './table-viewport.js';
+import { isRowActionTarget, TableViewport } from './table-viewport.js';
 it('browses rows without stealing editable controls and distinguishes open from selection', () => {
   const open = vi.fn(),
     select = vi.fn();
@@ -40,6 +40,35 @@ it('browses rows without stealing editable controls and distinguishes open from 
   expect(document.activeElement).toBe(screen.getByLabelText('Name'));
 });
 describe('native ownership', () => {
+  it('leaves disclosure keys and clicks on nested summary text to the browser', () => {
+    const open = vi.fn(), select = vi.fn();
+    render(
+      <TableViewport label="Resources">
+        <table>
+          <tbody>
+            <tr data-row-action onClick={event => { if (isRowActionTarget(event.target)) open(); }}>
+              <td>
+                <input type="checkbox" aria-label="Select" onChange={select} />
+                <details>
+                  <summary><span>Runtime details</span></summary>
+                  Instance ID
+                </details>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </TableViewport>
+    );
+    const text = screen.getByText('Runtime details');
+    const disclosure = text.closest('summary')!;
+    for (const key of ['Enter', ' ', 'Home', 'End']) {
+      expect(fireEvent.keyDown(disclosure, { key })).toBe(true);
+    }
+    fireEvent.click(text);
+    expect(open).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+  });
+
   it('can leave row navigation to a specialized workspace', () => {
     render(
       <TableViewport keyboardNavigation={false}>

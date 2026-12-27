@@ -1,38 +1,43 @@
 // @vitest-environment happy-dom
-import { type ReactNode, StrictMode } from 'react';
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
 import '@testing-library/jest-dom/vitest';
-import type { ContainerState, IStackInfo } from '../../src/shared/dto/services.js';
+import type { ManagedContainer, IStackInfo } from '../../src/shared/dto/services.js';
 import { stackFixture } from '../helpers/stack-fixture.js';
 
-const rpc = vi.hoisted(() => ({ list: vi.fn(), stacks: vi.fn(), start: vi.fn(), stop: vi.fn(), readStacks: true }));
+const rpc = vi.hoisted(() => ({
+  list: vi.fn(), stacks: vi.fn(), start: vi.fn(), stop: vi.fn(), remove: vi.fn(), logs: vi.fn(), readStacks: true, readLogs: true,
+}));
 vi.mock('src/netron/client', () => ({
-  infra: { listContainers: rpc.list, startContainer: rpc.start, stopContainer: rpc.stop },
+  infra: { listContainers: rpc.list, startContainer: rpc.start, stopContainer: rpc.stop, removeContainer: rpc.remove, getContainerLogs: rpc.logs },
   project: { listStacks: rpc.stacks },
 }));
 vi.mock('src/auth/access', () => ({
-  useAccess: () => ({ can: (permission: string) => permission !== 'OmnitronProject.listStacks' || rpc.readStacks }),
-  Can: ({ children }: { children: ReactNode }) => children,
+  useAccess: () => ({ can: (permission: string) =>
+    (permission !== 'OmnitronProject.listStacks' || rpc.readStacks) && (permission !== 'OmnitronInfra.getContainerLogs' || rpc.readLogs) }),
 }));
 import ContainersPage from '../../webapp/src/pages/containers.js';
 import { useProjectStore } from '../../webapp/src/stores/project.store.js';
 
 const remote: IStackInfo = { name: 'test', type: 'remote', status: 'running', config: { type: 'remote' }, nodes: [], apps: [],
   infrastructure: { ready: true, services: {} }, portRange: null, startedAt: null, uptime: 0, attachedAt: null };
-const containers: ContainerState[] = [
-  { name: 'project-db', image: 'postgres', status: 'exited', health: 'none', project: 'sample', stack: 'dev' },
-  { name: 'controller-db', image: 'postgres', status: 'running', lifecycleRestriction: 'Owned by the control plane.' },
-  { name: 'unassigned-db', image: 'postgres', status: 'running' },
+const containers: ManagedContainer[] = [
+  { name: 'project-db', image: 'postgres', status: 'exited', health: 'none', project: 'sample', stack: 'dev',
+    containerId: 'a'.repeat(64), supportsExpectedContainerId: true },
+  { name: 'controller-db', image: 'postgres', status: 'running', lifecycleRestriction: 'Owned by the control plane.',
+    containerId: 'b'.repeat(64), supportsExpectedContainerId: true, labels: { 'omnitron.internal': 'true' } },
+  { name: 'unassigned-db', image: 'postgres', status: 'running', containerId: 'c'.repeat(64), supportsExpectedContainerId: true },
 ];
 let navigate: ReturnType<typeof useNavigate>;
 function Location() { navigate = useNavigate(); return null; }
 const view = (path = '/projects/sample/containers') => <StrictMode><ThemeProvider theme={createTheme()}><MemoryRouter initialEntries={[path]}><Location /><ContainersPage /></MemoryRouter></ThemeProvider></StrictMode>;
 beforeEach(() => {
-  vi.clearAllMocks(); rpc.readStacks = true;
-  rpc.list.mockResolvedValue(containers); rpc.stacks.mockResolvedValue([remote]); rpc.start.mockResolvedValue(undefined);
+  vi.clearAllMocks(); rpc.readStacks = true; rpc.readLogs = true;
+  rpc.list.mockResolvedValue(containers); rpc.stacks.mockResolvedValue([remote]); rpc.start.mockResolvedValue({ success: true });
+  rpc.logs.mockResolvedValue({ logs: '' }); rpc.remove.mockResolvedValue({ success: true });
   useProjectStore.getState().setInventoryReaders(null, null);
   useProjectStore.getState().setInventoryReaders('reader', 'reader');
   useProjectStore.setState({ stacksByProject: {}, stackReadErrors: {}, projects: [] });
@@ -174,4 +179,69 @@ it('separates native health from failed setup and shows its actionable reason', 
   expect(row.getByText('failed')).toBeInTheDocument();
   expect(row.getByText('Required bucket policy denied')).toBeInTheDocument();
   expect(screen.getByText('Not ready')).toBeInTheDocument();
+});
+
+it.each([
+  { containerId: 'f'.repeat(64) },
+  { startedAt: '2026-01-10T12:00:00Z' },
+  { status: 'running' },
+  { lifecycleRestriction: 'The deployment is paused.' },
+])('never applies a reviewed removal after the underlying observation changes: %s', async change => {
+  render(view());
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove container project-db' }));
+  const dialog = within(screen.getByRole('dialog'));
+  expect(dialog.getByText(containers[0]!.containerId!)).toBeInTheDocument();
+  rpc.list.mockResolvedValue([{ ...containers[0], ...change }]);
+  fireEvent.click(screen.getByTitle('Refresh'));
+  expect(await dialog.findByRole('alert')).toBeVisible();
+  const remove = dialog.getByRole('button', { name: 'Remove' });
+  expect(remove).toBeDisabled();
+  fireEvent.click(remove);
+  expect(rpc.remove).not.toHaveBeenCalled();
+});
+
+it('invalidates pending logs on account permission loss and on replacement by name', async () => {
+  let reply!: (data: { logs: string }) => void;
+  rpc.logs.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  const viewAt = view();
+  const page = render(viewAt);
+  fireEvent.click(await screen.findByRole('button', { name: 'Logs for project-db' }));
+  expect(await screen.findByText('Loading container logs…')).toBeVisible();
+  expect(rpc.logs).toHaveBeenCalledWith({ name: 'project-db', expectedContainerId: containers[0]!.containerId, tail: 200 });
+  rpc.list.mockResolvedValue([{ ...containers[0], containerId: 'f'.repeat(64) }]);
+  fireEvent.click(screen.getByTitle('Refresh'));
+  expect(await screen.findByText(/removed, restarted or replaced/)).toBeVisible();
+  await act(async () => { reply({ logs: 'retired output' }); });
+  expect(screen.queryByText('retired output')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Refresh logs' })).toBeNull();
+  rpc.readLogs = false;
+  page.rerender(view());
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(await screen.findByText('project-db')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Logs for project-db' })).toBeNull();
+});
+
+it('keeps a last available log snapshot on transient failure and discards it on denial', async () => {
+  rpc.logs.mockResolvedValueOnce({ logs: 'volume report\n' })
+    .mockRejectedValueOnce(Error('Logs temporarily unavailable'))
+    .mockRejectedValueOnce(Object.assign(Error('Cannot read logs'), { code: '403' }));
+  render(view());
+  fireEvent.click(await screen.findByRole('button', { name: 'Logs for project-db' }));
+  expect(await screen.findByText('volume report')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh logs' }));
+  expect(await screen.findByText(/Logs temporarily unavailable/)).toBeVisible();
+  expect(screen.getByText('volume report')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh logs' }));
+  expect(await screen.findByText(/Cannot read logs/)).toBeVisible();
+  expect(screen.queryByText('volume report')).toBeNull();
+});
+
+it('keeps unverifiable containers readable without issuing name-only operations', async () => {
+  rpc.list.mockResolvedValue([{ ...containers[0], supportsExpectedContainerId: undefined }]);
+  render(view());
+  expect(await screen.findByText('project-db')).toBeInTheDocument();
+  expect(screen.getByText(/cannot verify the selected container/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /Start container|Remove container|Logs for/ })).toBeNull();
+  expect(rpc.start).not.toHaveBeenCalled();
+  expect(rpc.logs).not.toHaveBeenCalled();
 });

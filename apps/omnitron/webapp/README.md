@@ -73,6 +73,26 @@ tags and events. Escape returns to the list.
 independent of the trace filters. Select a target to replace the current
 filters with that service. Map access requires `OmnitronTraces.getServiceMap`.
 
+### Inspect a container
+
+Open **Containers** on the controller or in a project. A selected remote stack
+shows the observations from its node. For local containers, press `/` and type
+one or more words, such as `gateway 8080`. Search uses names, IDs, images,
+stack labels, ports, status and error messages. **Not ready** includes detached
+networks and failed service setup, even for a running container with a healthy
+native check. Escape clears the text. **Clear filters** also restores the full list.
+
+Open **Runtime details** for the full container ID, image, ports and available
+health or exit evidence. **Logs** loads up to 200 lines when the account can
+read container output. Search the snapshot locally or select **Refresh logs**.
+Escape first clears a log search, then closes the dialog.
+
+Console sends the reviewed container ID with each action and log request.
+If the name now identifies another container, the controller refuses the
+request. Older controllers without ID checks support inventory browsing only.
+After an inventory error, refresh before acting. A lost reply can mean the
+operation succeeded. Check the new reading before issuing another command.
+
 ### Inspect stacks
 
 Open **Stacks** with a project selected. Search by stack name, application,

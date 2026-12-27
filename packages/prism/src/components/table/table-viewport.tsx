@@ -13,7 +13,7 @@ export interface TableViewportProps extends TableContainerProps {
   keyboardNavigation?: boolean;
 }
 
-const rowControls = 'input,textarea,select,button,a,[contenteditable="true"],[role="button"],[role="checkbox"]';
+const rowControls = 'input,textarea,select,button,a,summary,[contenteditable="true"],[role="button"],[role="checkbox"]';
 
 export function isRowActionTarget(target: EventTarget) {
   return target instanceof Element && !target.closest(rowControls);

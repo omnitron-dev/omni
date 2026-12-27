@@ -458,7 +458,7 @@ export interface IProjectRpcService {
   planPreservedMigration(data: import('./preserved-migration.js').PlanPreservedMigration): Promise<PipelineDef>;
   preservedMigrationEnrollment(data: import('./preserved-migration.js').ReviewPreservedMigration): Promise<import('./preserved-migration.js').MigrationEnrollment>;
   reviewPreservedMigration(data: import('./preserved-migration.js').ReviewPreservedMigration): Promise<import('./preserved-migration.js').MigrationPreview>;
-  applyPreservedMigration(data: import('./preserved-migration.js').ApplyPreservedMigration): Promise<import('../../project/preserved-migration.js').MigrationResult>;
+  applyPreservedMigration(data: import('./preserved-migration.js').ApplyPreservedMigration): Promise<import('./preserved-migration.js').MigrationResult>;
   preservedMigrationStatus(data: import('./preserved-migration.js').PreservedMigrationStatus): Promise<import('./preserved-migration.js').MigrationStatus | null>;
   checkRelease(data: CheckReleaseRequest): Promise<import('./project.js').ReleaseAdmission>;
   inspectFirstWrite(data: import('./first-write.js').InspectFirstWrite): Promise<import('./first-write.js').FirstWriteInspection>;

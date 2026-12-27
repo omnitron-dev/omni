@@ -8,6 +8,7 @@ import { validateRunId } from '../services/pipeline-admission.js';
 import type { PipelineService } from '../services/pipeline.service.js';
 import { validateRecoveryQualification, type RecoveryQualificationExpected } from '../services/recovery-qualification.js';
 import { stableJson } from '../shared/canonical-json.js';
+import type { MigrationQualificationPins } from '../shared/dto/preserved-migration.js';
 import type { PreparedRemoteReleaseSource, RuntimeStackScope } from '../shared/dto/project.js';
 import { loadIssuedRecoverySources, recoveryQualificationInputs } from './recovery-sources.js';
 
@@ -38,28 +39,9 @@ export interface PreservedQualificationInput extends PreservedQualificationSourc
   pipelines: Pick<PipelineService, 'inspectRecoveryQualification'>;
 }
 
-type Pin = Readonly<{ id: string; manifestSha256: string; prepared: string }>;
 declare const qualified: unique symbol;
-export interface PreservedMigrationQualification {
+export interface PreservedMigrationQualification extends MigrationQualificationPins {
   readonly [qualified]: true;
-  readonly project: string;
-  readonly stack: string;
-  readonly nodeId: string;
-  readonly sshFingerprint: string;
-  readonly selection: string;
-  readonly revision: number;
-  readonly generations: Readonly<Record<string, string>>;
-  readonly incumbent: Pin;
-  readonly candidate: Pin;
-  readonly recovery: Pin;
-  readonly addedMigrations: readonly string[];
-  readonly recordSets: readonly string[];
-  readonly replayRecordSet: string;
-  readonly runId: string;
-  readonly probeCommit: string;
-  readonly proofDigest: string;
-  readonly inputDigest: string;
-  readonly approvalSha256?: string;
 }
 
 const issued = new WeakSet<object>();

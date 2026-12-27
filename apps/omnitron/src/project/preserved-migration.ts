@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { assertOperationId } from '@xec-sh/core';
 import { stableJson } from '../shared/canonical-json.js';
+import type { MigrationQualificationPins, MigrationResult } from '../shared/dto/preserved-migration.js';
 import { assertPreservedMigrationQualification, type PreservedMigrationQualification } from './preserved-qualification.js';
 import { assertPreservedMigrationBindings, type PreservedMigrationJournal, type PreservedMigrationSnapshot } from './preserved-migration-journal.js';
 
@@ -29,9 +30,7 @@ export interface MigrationLayout {
 }
 
 export type MigrationRole = 'incumbent' | 'candidate' | 'recovery';
-export type MigrationStep =
-  | 'fence' | 'migrate' | 'complete' | 'open-incumbent' | 'open-candidate'
-  | 'check-candidate' | 'refence' | 'open-recovery' | 'check-recovery' | 'check-incumbent';
+export type MigrationStep = MigrationResult['step'];
 
 export interface MigrationCommand {
   operationId: string;
@@ -88,7 +87,7 @@ export interface MigrationReceipt {
 }
 
 export interface MigrationContext {
-  qualification: Omit<PreservedMigrationQualification, symbol>;
+  qualification: MigrationQualificationPins;
   layout: MigrationLayout;
 }
 
@@ -105,12 +104,6 @@ export interface PreservedMigrationOwner {
 export interface PreservedMigrationReview extends MigrationContext {
   digest: string;
 }
-export type MigrationResult = {
-  operationId: string; review: string;
-  state: 'accepted' | 'returned' | 'cancelled' | 'held';
-  step: MigrationStep;
-  release?: string;
-};
 
 export function hash(value: unknown) {
   return createHash('sha256').update(stableJson(value)).digest('hex');

@@ -22,6 +22,7 @@ it('checks Console contracts without loading CLI, daemon, database or service im
     .filter(file => implementationDirectories.some(dir => file.startsWith(dir + '/')) ||
       (file.startsWith('infrastructure/') && !infrastructureContracts.has(file)) ||
       ['project/remote-placement.ts', 'project/managed-handoff.ts', 'project/native-release-handoff.ts',
+        'project/preserved-migration.ts', 'project/preserved-qualification.ts',
         'orchestrator/standby-topology.ts', 'orchestrator/request-only.ts'].includes(file));
   expect(implementation).toEqual([]);
 });

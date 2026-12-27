@@ -398,9 +398,9 @@ export async function reviewHandlerRecovery(request: HandlerRecoveryRequest, pro
  * install a driver through a migration request. */
 export type { DataOwnerRegistration, InstalledMigrationOwner, OwnerCall, RetainedStop } from './project/preserved-owner.js';
 export type { MigrationRole, MigrationStep, MigrationCommand, MigrationContext, MigrationLayout,
-  MigrationObservation, MigrationReceipt, MigrationResult, MigrationSettlement } from './project/preserved-migration.js';
+  MigrationObservation, MigrationReceipt, MigrationSettlement } from './project/preserved-migration.js';
 export type { PlanPreservedMigration, ReviewPreservedMigration, ApplyPreservedMigration,
-  MigrationEnrollment, MigrationPreview, PreservedMigrationStatus, MigrationStatus } from './shared/dto/preserved-migration.js';
+  MigrationEnrollment, MigrationPreview, MigrationResult, PreservedMigrationStatus, MigrationStatus } from './shared/dto/preserved-migration.js';
 
 export { createPostgresDataOwner, type MigrationDataHost, type PostgresDataOwnerOptions } from './project/preserved-data-owner.js';
 export { PostgresMigrationStore } from './project/preserved-postgres-store.js';

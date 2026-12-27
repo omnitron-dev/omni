@@ -30,6 +30,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
   if (selected.size !== artifacts.length) throw new Error('Duplicate archive identity');
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-pack-check-'));
   const archives = new Map();
+  let prismConsumer;
   const failures = [];
   let packages = 0;
   let targets = 0;
@@ -152,7 +153,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
             failures.push(`${manifest.name}: inlined build dependency escaped: ${finding}`);
           }
         }
-        if (prism) await checkPrismConsumer(unpacked, packageDir, directory);
+        if (prism) prismConsumer = { unpacked, packageDir, directory };
       }
       if (['@omnitron-dev/netron-react', '@omnitron-dev/prism'].includes(manifest.name)) {
         for (const [subpath, conditions] of Object.entries(manifest.exports)) {
@@ -198,6 +199,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
       archives.set(manifest.name, { manifest, filename: packed.filename });
     }
     if (packages !== selected.size) throw new Error('Archive inventory contains unexpected packages');
+    if (!failures.length && prismConsumer) await checkPrismConsumer(prismConsumer);
     if (!failures.length && consumer) {
       const lumenConsumer = await verifyConsumers(consumer);
       await execute(root, process.execPath, [path.join(root, 'packages/lumen-ast/test/runtime/bundle-consumer.js'), lumenConsumer]);
@@ -220,12 +222,42 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
     fs.rmSync(temporary, { recursive: true, force: true });
   }
 
-  async function checkPrismConsumer(unpacked, packageDir, directory) {
-    // CSS @imports need the package's declared peers. All Prism code and styles
-    // still come from the archive. Inspect the archive before adding these links.
-    fs.symlinkSync(path.join(root, 'node_modules'), path.join(unpacked, 'node_modules'), 'dir');
-    if (fs.existsSync(path.join(directory, 'node_modules'))) {
-      fs.symlinkSync(path.join(directory, 'node_modules'), path.join(packageDir, 'node_modules'), 'dir');
+  async function checkPrismConsumer({ unpacked, packageDir, directory }) {
+    // A clean consumer checkout has no workspace dist. Link only third-party
+    // peers and styles; all SDK imports, including transitive imports from SSR
+    // entry points, must resolve from this verified batch in any traversal order.
+    const modules = path.join(unpacked, 'node_modules');
+    const internal = '@omnitron-dev/';
+    const visited = new Set();
+    const peers = new Set();
+    async function include(name, expected) {
+      const archive = archives.get(name);
+      if (!archive || archive.manifest.version !== expected || !/^@omnitron-dev\/[a-z0-9][a-z0-9._-]*$/.test(name))
+        throw Error('Missing or mismatched Prism SDK archive: ' + name);
+      if (visited.has(name)) return;
+      visited.add(name);
+      if (name !== '@omnitron-dev/prism') {
+        const target = path.join(modules, name);
+        fs.mkdirSync(target, { recursive: true });
+        await verifyReleaseArtifact(selected.get(name));
+        await execute(root, 'tar', ['-xf', archive.filename, '-C', target, '--strip-components=1']);
+      }
+      const { dependencies, optionalDependencies, peerDependencies } = archive.manifest;
+      for (const [dep, version] of Object.entries({ ...peerDependencies, ...optionalDependencies, ...dependencies })) {
+        if (dep.startsWith(internal)) await include(dep, version);
+        else peers.add(dep);
+      }
+    }
+    await include('@omnitron-dev/prism', selected.get('@omnitron-dev/prism').version);
+    for (const peer of peers) {
+      if (!/^(?:@[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(peer))
+        throw Error('Invalid Prism dependency name: ' + peer);
+      const installed = [directory, root].map(base => path.join(base, 'node_modules', peer)).find(file => fs.existsSync(file));
+      if (installed) {
+        const link = path.join(modules, peer);
+        fs.mkdirSync(path.dirname(link), { recursive: true });
+        fs.symlinkSync(installed, link, 'dir');
+      }
     }
     await execute(root, process.execPath, [path.join(directory, 'test/runtime/bundle-consumer.mjs'), packageDir]);
   }

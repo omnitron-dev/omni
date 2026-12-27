@@ -61,6 +61,77 @@ test('consumer export inspection reads the supplied real archive and never repac
   assert.deepEqual(await fs.readFile(artifact.file), bytes);
 });
 
+test('Prism imports its entire SDK chain from verified archives even when visited first', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-archive-check-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'apps'));
+  const chain = [
+    ['a-prism', 'prism', 'common', "'use client';\nimport { value } from '@omnitron-dev/common'; export const result = 'prism/' + value;"],
+    ['b-common', 'common', 'grand', "import { leaf } from '@omnitron-dev/grand'; export const value = 'common/' + leaf;"],
+    ['c-grand', 'grand', null, "export const leaf = 'archive-only';"],
+  ];
+  const artifacts = [];
+  for (const [folder, name, dependency, entry] of chain) {
+    const source = path.join(root, 'packages', folder);
+    const stage = path.join(root, name);
+    const manifest = { name: '@omnitron-dev/' + name, version: '1.0.0', type: 'module' };
+    const dependencies = spec => dependency ? { ['@omnitron-dev/' + dependency]: spec } : {};
+    await fs.mkdir(source, { recursive: true });
+    await fs.writeFile(path.join(source, 'package.json'), JSON.stringify({
+      ...manifest, exports: { '.': './dist/index.js' }, dependencies: dependencies('workspace:*'),
+    }));
+    // Both hoisted and package-local links target unbuilt workspaces.
+    for (const base of [root, ...chain.map(([directory]) => path.join(root, 'packages', directory))]) {
+      const scope = path.join(base, 'node_modules/@omnitron-dev');
+      await fs.mkdir(scope, { recursive: true });
+      await fs.symlink(source, path.join(scope, name), 'dir');
+    }
+    await fs.mkdir(path.join(stage, 'package'), { recursive: true });
+    await fs.writeFile(path.join(stage, 'package/package.json'), JSON.stringify({
+      ...manifest, exports: { '.': './index.js' }, dependencies: dependencies('1.0.0'),
+    }));
+    await fs.writeFile(path.join(stage, 'package/index.js'), entry + '\n');
+    const file = path.join(root, name + '.tgz');
+    await releaseCommand(stage, 'tar', ['-czf', file, 'package']);
+    artifacts.push({ name: manifest.name, version: manifest.version, file, integrity: artifactIntegrity(await fs.readFile(file)) });
+  }
+  const script = path.join(root, 'packages/a-prism/test/runtime/bundle-consumer.mjs');
+  await fs.mkdir(path.dirname(script), { recursive: true });
+  await fs.writeFile(script, `
+    import { readFile } from 'node:fs/promises';
+    import { pathToFileURL } from 'node:url';
+    const base = pathToFileURL(process.argv[2] + '/');
+    const manifest = JSON.parse(await readFile(new URL('package.json', base), 'utf8'));
+    const { result } = await import(new URL(manifest.exports['.'], base));
+    process.stdout.write(result);
+  `);
+  const observations = [];
+  const run = async (cwd, executable, args, options) => {
+    if (executable !== 'tar') {
+      assert.equal(executable, process.execPath);
+      assert.equal(args[0], script);
+    }
+    const output = await releaseCommand(cwd, executable, args, options);
+    if (executable === process.execPath) observations.push(output);
+    return output;
+  };
+  await checkPackageArchives(root, artifacts, { run });
+  assert.deepEqual(observations, ['prism/common/archive-only']);
+  const [prism, common, grand] = artifacts;
+  await assert.rejects(checkPackageArchives(root, [prism, common, { ...grand, integrity: prism.integrity }], { run }),
+    /archive changed/);
+  // A valid tarball and digest still cannot satisfy a different transitive version.
+  const metadata = path.join(root, 'common/package/package.json');
+  const mismatched = JSON.parse(await fs.readFile(metadata, 'utf8'));
+  mismatched.dependencies[grand.name] = '2.0.0';
+  await fs.writeFile(metadata, JSON.stringify(mismatched));
+  await releaseCommand(path.join(root, 'common'), 'tar', ['-czf', common.file, 'package']);
+  const integrity = artifactIntegrity(await fs.readFile(common.file));
+  await assert.rejects(checkPackageArchives(root, [prism, { ...common, integrity }, grand], { run }),
+    /mismatched Prism SDK archive: @omnitron-dev\/grand/);
+  assert.equal(observations.length, 1, 'an invalid transitive archive must fail before the Prism consumer starts');
+});
+
 test('changed bytes, missing exports and different inventories are rejected without substituting a fresh pack', async t => {
   const valid = await fixture(t);
   await fs.appendFile(valid.artifact.file, 'changed');

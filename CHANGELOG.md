@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Operators can rehearse an additive PostgreSQL migration with an incumbent, a candidate and a compatible return release. Xec verifies the three releases, the independent data owner and the results of a full and an interrupted rehearsal before accepting a deployment review.
+- A PostgreSQL data owner can coordinate writer access across multiple databases, verify monthly partitions and keep durable records of migration and launch decisions. If a candidate fails readiness checks, the reviewed return path preserves committed writes. An uncertain outcome holds the operation for reconciliation.
+- Titan Database migration hooks can build online indexes between committed migrations and verify them on the same locked connection. Both parameterized SQL and Kysely are available during the callback.
+- Xec can prepare a reviewed return release from the candidate's SDK and verify migration programs in older registry archives against their source and issuance records.
+
+### Requirements
+
+- The new migration workflow requires separate application and migration logins, external control over all writers, a verified restore point and a successful isolated rehearsal with retry evidence. Existing deployments keep their current migration policy until explicitly enrolled.
+
 ## [0.4.40] - 2026-12-27
 
 ### Added

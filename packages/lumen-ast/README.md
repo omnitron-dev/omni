@@ -60,6 +60,25 @@ Twoslash uses actual default libraries from the exact TypeScript dependency. Bro
 
 Parser positions address the original input, including BOM and frontmatter: offsets are zero-based UTF-16 indices, lines and columns are one-based, and the end is exclusive. Nested JSX, directive attributes and smart references use the same coordinates. `rawContent` contains the body only; slice the original input when applying a node range. Raw HTML normalization may omit positions; consumers must handle their absence. Escaped smart-reference syntax, code, math and link destinations remain literal.
 
+### Map a selection to its source
+
+Keep the association between each rendered DOM `Text` and its AST text leaf from the same revision. For a selection inside that one node, pass the DOM range offsets and the node's actual `data`.
+
+```ts
+import { projectTextRange, type LumenTextNode } from '@omnitron-dev/lumen-ast';
+
+export function sourceQuote(input: string, leaf: LumenTextNode, node: Text, range: Range) {
+  if (range.startContainer !== node || range.endContainer !== node) return undefined;
+  const result = projectTextRange(input, leaf, node.data, 'text', {
+    from: range.startOffset,
+    to: range.endOffset,
+  });
+  return result.kind === 'exact' ? input.slice(result.source.from, result.source.to) : undefined;
+}
+```
+
+For the reverse direction, pass `'source'` and an absolute source range. An exact result includes the local `text` range. Both ranges use half-open UTF-16 offsets and support carets. The only supported transformation is normalizing CRLF and CR to LF. Missing positions, transformed text, invalid bounds and boundaries inside a surrogate pair or CRLF return `kind: 'unavailable'` with a reason. Repeated text cannot establish node identity or transfer a quote between revisions.
+
 ## Document presentation
 
 `toHtmlTree` returns standard HAST after applying the same URL, HTML and plain-JSON props policies used by `toHtmlSsr`. The latter serializes that tree; it does not implement a second document walker. Typed `element.data.lumen` metadata identifies widgets and registered examples for a trusted host renderer. Authored HTML attributes and AST `data` cannot supply this metadata. Code, math and diagram generators produce their own escaped fragments; authored raw HTML always passes through the HTML policy.

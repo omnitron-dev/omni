@@ -8,3 +8,4 @@ export * from './diagnostics.js';
 export * from './guards.js';
 
 export * from './access.js';
+export * from './text-range.js';

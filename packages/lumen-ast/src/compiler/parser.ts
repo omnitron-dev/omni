@@ -105,7 +105,8 @@ function parseMarkdownFragmentSync(
     filePath: shared.filePath,
     attrMap,
     jsxMap,
-    source: parsedSource,
+    // Micromark skips one leading BOM before counting offsets in each fragment.
+    source: parsedSource.value.startsWith('\uFEFF') ? parsedSource.slice(1) : parsedSource,
     diagnostics: shared.diagnostics,
     numberingEngine: shared.numberingEngine,
     existingAnchors: shared.existingAnchors,

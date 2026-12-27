@@ -120,7 +120,7 @@ const sections: { title: string; items: Destination[] }[] = [
         permission: 'OmnitronTraces.queryTraces',
         scope: 'system',
       },
-      { path: '/alerts', scope: 'system', title: 'Alerts', icon: <AlertIcon />, permission: ['OmnitronAlerts.getRules', 'OmnitronAlerts.getActiveAlerts'] },
+      { path: '/alerts', scope: 'system', title: 'Alerts', icon: <AlertIcon />, permission: ['OmnitronAlerts.getRules', 'OmnitronAlerts.getActiveAlerts', 'OmnitronAlerts.getEvents'] },
       {
         path: '/dashboard-builder',
         title: 'Dashboard Builder',

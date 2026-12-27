@@ -15,13 +15,18 @@
  * The master stores rules and events in omnitron-pg. Nodes keep their own SQLite alarms.
  */
 
+import { createHash } from 'node:crypto';
 import { sql, type Kysely } from 'kysely';
+import { Errors } from '@omnitron-dev/titan/errors';
+import { dialectOf } from '../database/dialect.js';
+import { toIsoUtc } from '../database/sqlite-date-binding.js';
 import type { OmnitronDatabase } from '../database/schema.js';
 import type { OrchestratorControl as OrchestratorService } from '../orchestrator/execution-contract.js';
 import { Injectable, Inject, Optional } from '@omnitron-dev/titan/decorators';
 import { LOGGER_SERVICE_TOKEN, type ILoggerModule, type ILogger } from '@omnitron-dev/titan/module/logger';
 import {
   ALERT_EXPRESSION_FORMS,
+  ALERT_QUERY_LIMIT,
   ALERT_SEVERITIES,
   alertRuleTypeOf,
   isAlertExpressionParseable,
@@ -178,6 +183,31 @@ function alertAnnotations(annotations: unknown): Record<string, unknown> {
   }
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
+
+function queryLimit(limit: number): number {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > ALERT_QUERY_LIMIT)
+    throw new RangeError(`Expected an alert limit between 1 and ${ALERT_QUERY_LIMIT}`);
+  return limit;
+}
+
+// Project the definition inside the database before a driver converts a
+// microsecond timestamp to Date. Exclude lastEvaluatedAt: a scheduler tick
+// changes the observation, not the rule an operator reviewed.
+function ruleState(db: Kysely<OmnitronDatabase>) {
+  const fields = sql`"id", "name", "expression", "type", "severity", "forDuration", "enabled", "annotations", "labels"`;
+  return dialectOf(db) === 'sqlite'
+    ? sql<string>`json_array(${fields}, "createdAt", "updatedAt")`
+    : sql<string>`cast(jsonb_build_array(${fields}, "createdAt" at time zone 'UTC', "updatedAt" at time zone 'UTC') as text)`;
+}
+
+function ruleRevision(state: string): string {
+  return createHash('sha256').update(state).digest('hex');
+}
+
+function ruleConflict() {
+  return Errors.conflict('Alert rule changed or was removed. Refresh and review the current condition.');
+}
+
 function summaryOf(annotations: unknown): string | null {
   const summary = alertAnnotations(annotations)['summary'];
   return typeof summary === 'string' && summary.length > 0 ? summary : null;
@@ -579,7 +609,8 @@ export class AlertService {
   // ===========================================================================
 
   async getRules(): Promise<AlertRule[]> {
-    const rows = await this.db.selectFrom('alert_rules').selectAll().orderBy('createdAt', 'desc').execute();
+    const rows = await this.db.selectFrom('alert_rules').selectAll().select(ruleState(this.db).as('reviewedState'))
+      .orderBy('createdAt', 'desc').execute();
     return rows.filter(row => !isReplicatedRule(row.id)).map(mapRule);
   }
 
@@ -593,14 +624,29 @@ export class AlertService {
       forDuration: rule.forDuration,
       annotations: rule.summary ? (JSON.stringify({ summary: rule.summary }) as any) : null,
       enabled: rule.enabled,
-    } as any).returningAll().executeTakeFirstOrThrow();
+    } as any).returningAll().returning(ruleState(this.db).as('reviewedState')).executeTakeFirstOrThrow();
     return mapRule(row);
   }
 
-  /** Whatever the update carries, checked the same way; a new expression is a new type. */
-  async updateRule(id: string, updates: Partial<AlertRuleFields>): Promise<AlertRule> {
+  /** The digest crosses Netron. The full state stays here and guards the actual write,
+   * including against another writer committing after this read. */
+  private async reviewedRule(id: string, expectedRevision?: string) {
     if (isReplicatedRule(id)) throw new Error('Replicated alert definitions are read-only');
-    const set: Record<string, unknown> = { updatedAt: new Date() };
+    if (expectedRevision === undefined) return undefined;
+    if (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision)) {
+      throw Errors.badRequest('Invalid expected alert rule revision');
+    }
+    const snapshot = await this.db.selectFrom('alert_rules').where('id', '=', id)
+      .select('updatedAt').select(ruleState(this.db).as('state')).executeTakeFirst();
+    if (!snapshot || ruleRevision(snapshot.state) !== expectedRevision) throw ruleConflict();
+    return snapshot;
+  }
+
+  /** Whatever the update carries, checked the same way; a new expression is a new type. */
+  async updateRule(id: string, updates: Partial<AlertRuleFields>, expectedRevision?: string): Promise<AlertRule> {
+    const reviewed = await this.reviewedRule(id, expectedRevision);
+    const updatedAt = reviewed ? new Date(Math.max(Date.now(), Date.parse(toIsoUtc(reviewed.updatedAt)) + 1)) : new Date();
+    const set: Record<string, unknown> = { updatedAt };
     if (updates.name !== undefined) set['name'] = updates.name;
     if (updates.expression !== undefined) {
       set['expression'] = updates.expression;
@@ -613,19 +659,27 @@ export class AlertService {
       set['annotations'] = updates.summary ? JSON.stringify({ summary: updates.summary }) : null;
     }
 
-    const row = await this.db.updateTable('alert_rules').set(set as any).where('id', '=', id).returningAll().executeTakeFirstOrThrow();
+    let change = this.db.updateTable('alert_rules').set(set as any).where('id', '=', id);
+    if (reviewed) change = change.where(ruleState(this.db), '=', reviewed.state);
+    const row = await change.returningAll().returning(ruleState(this.db).as('reviewedState')).executeTakeFirst();
+    if (!row) throw ruleConflict();
     // A condition that waited under the old rule proves nothing about the new one.
     this.pendingSince.delete(id);
     return mapRule(row);
   }
 
-  async deleteRule(id: string): Promise<void> {
-    if (isReplicatedRule(id)) throw new Error('Replicated alert definitions are read-only');
-    await this.db.deleteFrom('alert_rules').where('id', '=', id).execute();
+  async deleteRule(id: string, expectedRevision?: string): Promise<void> {
+    const reviewed = await this.reviewedRule(id, expectedRevision);
+    let remove = this.db.deleteFrom('alert_rules').where('id', '=', id);
+    if (reviewed) remove = remove.where(ruleState(this.db), '=', reviewed.state);
+    const result = await remove.executeTakeFirst();
+    if (reviewed && result.numDeletedRows !== 1n) throw ruleConflict();
+    this.pendingSince.delete(id);
   }
 
   async getEvents(options?: { ruleId?: string; status?: string; limit?: number }): Promise<AlertEvent[]> {
-    let query = this.db.selectFrom('alert_events').selectAll().orderBy('firedAt', 'desc').limit(options?.limit ?? 50);
+    const limit = queryLimit(options?.limit === undefined ? 50 : options.limit);
+    let query = this.db.selectFrom('alert_events').selectAll().orderBy('firedAt', 'desc').orderBy('id', 'desc').limit(limit);
     if (options?.ruleId) query = query.where('ruleId', '=', options.ruleId);
     if (options?.status) query = query.where('status', '=', options.status);
     const rows = await query.execute();
@@ -641,6 +695,7 @@ export class AlertService {
    * something a human can act on.
    */
   async getActiveAlerts(limit = 100): Promise<ActiveAlert[]> {
+    const count = queryLimit(limit);
     const rows = await this.db
       .selectFrom('alert_events')
       .innerJoin('alert_rules', 'alert_rules.id', 'alert_events.ruleId')
@@ -662,7 +717,8 @@ export class AlertService {
       ])
       .where('alert_events.status', '=', 'firing')
       .orderBy('alert_events.firedAt', 'desc')
-      .limit(limit)
+      .orderBy('alert_events.id', 'desc')
+      .limit(count)
       .execute();
 
     return rows.map((row) => {
@@ -688,7 +744,7 @@ export class AlertService {
 
       return {
         id: String(row.id),
-        ...(storage && { subject: 'host.storage' as const }),
+        ...(storage && !row.legacyOrigin && { subject: 'host.storage' as const }),
         ...(row.legacyOrigin && typeof annotations['node'] === 'string' && { reportedNode: annotations['node'] }),
         ruleId: String(row.ruleId),
         ruleName: isReplicatedRule(row.ruleId) && typeof annotations['ruleName'] === 'string'
@@ -789,6 +845,7 @@ function mapRule(row: any): AlertRule {
     : null;
   return {
     id: row.id,
+    revision: ruleRevision(row.reviewedState),
     name: row.name,
     expression: row.expression,
     // Read off the expression: a row filed as `log` by the old form watched nothing.
@@ -796,7 +853,7 @@ function mapRule(row: any): AlertRule {
     severity: row.severity,
     forDuration: row.forDuration ?? null,
     summary: typeof annotations?.summary === 'string' ? annotations.summary : null,
-    enabled: row.enabled,
+    enabled: Boolean(row.enabled),
     lastEvaluatedAt: row.lastEvaluatedAt ? (row.lastEvaluatedAt instanceof Date ? row.lastEvaluatedAt.toISOString() : String(row.lastEvaluatedAt)) : null,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
     updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),

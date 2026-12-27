@@ -17,7 +17,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render as rtlRender, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render as rtlRender, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
 import { SnackbarProvider } from '@omnitron-dev/prism';
@@ -34,9 +34,12 @@ vi.mock('src/auth/access', () => ({
 
 const denied = new Set<string>();
 let firing: ActiveAlert[] = [];
+const getActiveAlerts = vi.fn<(options: { limit: number }) => Promise<ActiveAlert[]>>();
+const acknowledgeAlert = vi.fn<(input: { alertId: string }) => Promise<{ success: boolean }>>();
 const getEvents = vi.fn<(options?: { limit?: number }) => Promise<AlertEvent[]>>();
 const createRule = vi.fn();
 const updateRule = vi.fn();
+const deleteRule = vi.fn();
 let listed: AlertRule[] = [];
 
 // The client's own method names. This mock used to offer `listRules`,
@@ -46,12 +49,12 @@ let listed: AlertRule[] = [];
 vi.mock('src/netron/client', () => ({
   alerts: {
     getRules: vi.fn(async () => listed),
-    getActiveAlerts: vi.fn(async () => firing),
+    getActiveAlerts: (options: { limit: number }) => getActiveAlerts(options),
     getEvents: (options?: { limit?: number }) => getEvents(options),
     createRule: (...a: unknown[]) => createRule(...a),
     updateRule: (...a: unknown[]) => updateRule(...a),
-    deleteRule: vi.fn(),
-    acknowledgeAlert: vi.fn(),
+    deleteRule: (input: { id: string }) => deleteRule(input),
+    acknowledgeAlert: (input: { alertId: string }) => acknowledgeAlert(input),
   },
   daemon: {},
   logs: {},
@@ -70,9 +73,12 @@ const render = (ui: ReactNode) =>
 beforeEach(() => {
   denied.clear();
   firing = [];
+  getActiveAlerts.mockReset().mockImplementation(async () => firing);
+  acknowledgeAlert.mockReset();
   getEvents.mockReset().mockResolvedValue([]);
   createRule.mockReset();
   updateRule.mockReset();
+  deleteRule.mockReset();
   listed = [];
 });
 
@@ -132,6 +138,151 @@ describe('alert history', () => {
     await userEvent.setup().click(screen.getByTitle('Refresh'));
     expect(getEvents).not.toHaveBeenCalled();
     expect(screen.queryByRole('region', { name: 'Alert history' })).not.toBeInTheDocument();
+  });
+});
+
+describe('incident triage', () => {
+  const first: ActiveAlert = {
+    id: 'event-1', ruleId: 'disk', ruleName: 'Disk warning', node: 'worker-2',
+    severity: 'warning', message: 'Volume near capacity', firedAt: '2026-09-24T10:00:00.000Z',
+    resolvedAt: null, acknowledged: false,
+  };
+
+  it('reads bounded prefixes and searches older incidents without treating the newest hundred as the fleet', async () => {
+    const limits: number[] = [];
+    const rows = Array.from({ length: 510 }, (_, n) => ({ ...first, id: `event-${n}`, ruleName: `Disk ${n}` }));
+    getActiveAlerts.mockImplementation(async ({ limit }) => {
+      limits.push(limit);
+      return rows.slice(0, limit);
+    });
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    const user = userEvent.setup();
+    render(<AlertsPage />);
+    const panel = within(screen.getByRole('region', { name: 'Active alerts across all workspaces' }));
+    await panel.findByText('Disk 0');
+    expect(panel.getAllByRole('listitem')).toHaveLength(10);
+    await user.click(panel.getByRole('button', { name: 'Show more matches' }));
+    expect(panel.getAllByRole('listitem')).toHaveLength(20);
+    expect(panel.getAllByRole('listitem')[10]).toHaveFocus();
+    await user.type(panel.getByLabelText('Search firing alerts'), 'Disk 499');
+    expect(panel.getByRole('status')).toHaveTextContent('No matching alerts in the loaded list.');
+    expect(panel.getByRole('status')).toHaveTextContent('Filters and counts cover loaded alerts only.');
+    expect(limits).toEqual([101]);
+    for (const visible of [200, 300, 400, 500]) {
+      await user.click(panel.getByRole('button', { name: 'Load older firing alerts' }));
+      expect(await screen.findByText(`Firing · ${visible}+`)).toBeVisible();
+    }
+    expect(limits).toEqual([101, 201, 301, 401, 500]);
+    expect(panel.getByText('Disk 499')).toBeVisible();
+    expect(panel.queryByRole('button', { name: 'Load older firing alerts' })).toBeNull();
+    expect(panel.getByText('Only the latest 500 firing alerts are available.')).toBeVisible();
+  });
+
+  it('shows a lost race as a no-op, rereads the winner and never repeats the write', async () => {
+    firing = [first];
+    acknowledgeAlert.mockImplementation(async () => {
+      firing = [{ ...first, acknowledged: true }];
+      return { success: false };
+    });
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    const user = userEvent.setup();
+    render(<AlertsPage />);
+    await user.click(await screen.findByRole('button', { name: /Acknowledge Disk warning/ }));
+    expect(await screen.findByText(/No change to Disk warning/)).toBeVisible();
+    expect(await screen.findByText('Acknowledged')).toBeVisible();
+    expect(screen.queryByText(/Acknowledged Disk warning/)).toBeNull();
+    expect(acknowledgeAlert.mock.calls).toEqual([[{ alertId: first.id }]]);
+    expect(getActiveAlerts).toHaveBeenCalledTimes(2);
+    expect(getEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks stale acknowledgements after a lost response, then discards the reading on permission loss', async () => {
+    getActiveAlerts.mockResolvedValueOnce([first]).mockRejectedValueOnce(Error('Current reading unavailable'))
+      .mockRejectedValueOnce(Object.assign(Error('Read denied'), { code: '403' }));
+    acknowledgeAlert.mockRejectedValueOnce(Error('Receipt timeout'));
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    const user = userEvent.setup();
+    render(<AlertsPage />);
+    const button = await screen.findByRole('button', { name: /Acknowledge Disk warning/ });
+    await user.click(button);
+    expect(await screen.findByText(/Acknowledgement of Disk warning not confirmed/)).toBeVisible();
+    expect(await screen.findByText(/Current reading unavailable/)).toBeVisible();
+    expect(button).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Retry firing alerts' }));
+    expect(await screen.findByText(/Read denied/)).toBeVisible();
+    expect(screen.queryByText(/Disk warning|No alerts are currently firing/)).toBeNull();
+    expect(acknowledgeAlert).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps earlier history after a failed expansion and retries the same range', async () => {
+    const events: AlertEvent[] = Array.from({ length: 6 }, (_, n) => ({
+      id: `incident-${n}`, ruleId: 'disk', status: 'resolved', node: 'worker-2', annotations: null,
+      firedAt: first.firedAt, value: `Reading ${n}`, acknowledgedAt: null, acknowledgedBy: null, resolvedAt: first.firedAt,
+    }));
+    getEvents.mockResolvedValueOnce(events).mockRejectedValueOnce(Error('History load failed')).mockResolvedValue(events);
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    const user = userEvent.setup();
+    render(<AlertsPage />);
+    await user.click(await screen.findByRole('button', { name: 'Load older incidents' }));
+    expect(await screen.findByText(/History load failed/)).toBeVisible();
+    expect(screen.getByText('Reading 4')).toBeVisible();
+    expect(screen.queryByText('Reading 5')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Retry history' }));
+    expect(await screen.findByText('Reading 5')).toBeVisible();
+    expect(getEvents.mock.calls).toEqual([[{ limit: 6 }], [{ limit: 11 }], [{ limit: 11 }]]);
+    expect(getActiveAlerts).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('rule changes', () => {
+  const rule: AlertRule = {
+    id: 'r-limit', revision: 'a'.repeat(64), name: 'CPU limit', type: 'metric', enabled: true, severity: 'warning',
+    expression: 'app.main.cpu > 90', forDuration: 10, summary: null,
+    lastEvaluatedAt: null, createdAt: '2026-09-24T10:00:00.000Z', updatedAt: '2026-09-24T10:00:00.000Z',
+  };
+
+  it('warns that removing a rule removes its events and keeps a failed receipt in the dialog', async () => {
+    listed = [rule];
+    deleteRule.mockResolvedValueOnce({ success: false });
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    const user = userEvent.setup();
+    render(<AlertsPage />);
+    await user.click(await screen.findByRole('button', { name: 'Delete rule CPU limit' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByText(/permanently removes its firing and resolved alerts/)).toBeVisible();
+    expect(deleteRule).not.toHaveBeenCalled();
+    await user.click(dialog.getByRole('button', { name: 'Delete' }));
+    expect(await dialog.findByText('Rule removal not confirmed')).toBeVisible();
+    expect(deleteRule.mock.calls).toEqual([[{ id: rule.id, expectedRevision: rule.revision }]]);
+  });
+
+  it('leaves older daemons readable without silently writing unreviewed rules', async () => {
+    listed = [{ ...rule }];
+    delete listed[0]!.revision;
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    render(<AlertsPage />);
+    expect(await screen.findByText(/Update the daemon before editing/)).toBeVisible();
+    expect(screen.getByText('CPU limit')).toBeVisible();
+    expect(screen.getByLabelText('Enabled · CPU limit')).toBeDisabled();
+    for (const action of ['Edit', 'Delete']) {
+      expect(screen.getByRole('button', { name: `${action} rule CPU limit` })).toBeDisabled();
+    }
+  });
+
+  it.each(['Edit', 'Delete'])('blocks %s when a poll replaces the rule being reviewed', async action => {
+    listed = [rule];
+    const { default: AlertsPage } = await import('../../webapp/src/pages/alerts.js');
+    const user = userEvent.setup();
+    render(<AlertsPage />);
+    await user.click(await screen.findByRole('button', { name: `${action} rule CPU limit` }));
+    const dialog = within(screen.getByRole('dialog'));
+    listed = [{ ...rule, expression: 'app.main.cpu > 95', revision: 'b'.repeat(64) }];
+    // Drive the polling runner while the modal is open, without waiting for its timer.
+    fireEvent.click(screen.getByTitle('Refresh'));
+    expect(await dialog.findByText(/The rule changed/)).toBeVisible();
+    expect(dialog.getByRole('button', { name: action === 'Edit' ? 'Save Rule' : 'Delete' })).toBeDisabled();
+    expect(updateRule).not.toHaveBeenCalled();
+    expect(deleteRule).not.toHaveBeenCalled();
   });
 });
 
@@ -246,6 +397,7 @@ describe('a rule opened for editing', () => {
     listed = [
       {
         id: 'r9',
+        revision: 'd'.repeat(64),
         name: 'CPU above 90%',
         expression: 'app.*.cpu > 90',
         type: 'metric',
@@ -274,6 +426,7 @@ describe('a rule opened for editing', () => {
     await waitFor(() => expect(updateRule).toHaveBeenCalledTimes(1));
     expect(updateRule.mock.calls[0]![0]).toEqual({
       id: 'r9',
+      expectedRevision: 'd'.repeat(64),
       name: 'CPU above 90%',
       expression: 'app.*.cpu > 90',
       severity: 'warning',

@@ -13,6 +13,7 @@ import { requirePayload, requireString } from './anonymous-input.js';
 import type { AlertService } from './alert.service.js';
 import type {
   AlertRule,
+  AlertRuleTarget,
   AlertEvent,
   AlertSummary,
   ActiveAlert,
@@ -45,12 +46,15 @@ export class AlertRpcService implements IOmnitronAlertsService {
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async updateRule(data: UpdateAlertRuleInput): Promise<AlertRule> {
     const id = requireString(requirePayload(data, 'updateRule'), 'id', 'updateRule');
-    return this.alertService.updateRule(id, checked(data, true, 'updateRule'));
+    const fields = checked(data, true, 'updateRule');
+    if (data.expectedRevision === undefined) return this.alertService.updateRule(id, fields);
+    return this.alertService.updateRule(id, fields, data.expectedRevision);
   }
 
   @Public({ auth: { roles: OPERATOR_ROLES } })
-  async deleteRule(data: { id: string }): Promise<{ success: boolean }> {
-    await this.alertService.deleteRule(requireString(requirePayload(data, 'deleteRule'), 'id', 'deleteRule'));
+  async deleteRule(data: AlertRuleTarget): Promise<{ success: boolean }> {
+    const id = requireString(requirePayload(data, 'deleteRule'), 'id', 'deleteRule');
+    await this.alertService.deleteRule(id, data.expectedRevision);
     return { success: true };
   }
 

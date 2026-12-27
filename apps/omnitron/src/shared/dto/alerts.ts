@@ -20,6 +20,8 @@ export type AlertEventStatus = 'firing' | 'resolved';
 
 export interface AlertRule {
   id: string;
+  /** Opaque snapshot of the stored definition. Older daemons omit this. */
+  revision?: string;
   name: string;
   expression: string;
   type: AlertRuleType;
@@ -103,9 +105,14 @@ export interface CreateAlertRuleInput {
   enabled?: boolean;
 }
 
-/** A change to a rule: whatever is present, checked the same way. */
-export interface UpdateAlertRuleInput {
+export interface AlertRuleTarget {
   id: string;
+  /** Match the reviewed rule during the write. Legacy callers may omit it. */
+  expectedRevision?: string;
+}
+
+/** A change to a rule: whatever is present, checked the same way. */
+export interface UpdateAlertRuleInput extends AlertRuleTarget {
   name?: string;
   expression?: string;
   severity?: AlertSeverity;

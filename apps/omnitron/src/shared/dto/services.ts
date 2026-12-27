@@ -162,7 +162,7 @@ export interface IDaemonService {
 // ============================================================================
 
 import type { OmnitronSignInResult, OmnitronAuthUser, OmnitronActiveSession } from './auth.js';
-import type { AlertRule, AlertEvent, AlertSummary, ActiveAlert, CreateAlertRuleInput, UpdateAlertRuleInput } from './alerts.js';
+import type { AlertRule, AlertRuleTarget, AlertEvent, AlertSummary, ActiveAlert, CreateAlertRuleInput, UpdateAlertRuleInput } from './alerts.js';
 import type { DeployResult, DeploymentRecord } from './deploy.js';
 import type { ContainerState, InfrastructureState } from '../../infrastructure/types.js';
 import type { FleetNode, FleetSummary, NodeRegistration, NodeRole } from './fleet.js';
@@ -205,7 +205,7 @@ export type { ContainerState, InfrastructureState };
 
 export type { DeployResult, DeploymentRecord };
 
-export type { AlertRule, AlertEvent, AlertSummary, ActiveAlert, CreateAlertRuleInput, UpdateAlertRuleInput };
+export type { AlertRule, AlertRuleTarget, AlertEvent, AlertSummary, ActiveAlert, CreateAlertRuleInput, UpdateAlertRuleInput };
 export type { AlertSeverity, AlertRuleType, AlertEventStatus } from './alerts.js';
 
 import type { LogQueryResult, LogStats, LogEntryRow, LevelCount } from './logs.js';
@@ -545,7 +545,7 @@ export interface IOmnitronAlertsService {
   getRules(): Promise<AlertRule[]>;
   createRule(data: CreateAlertRuleInput): Promise<AlertRule>;
   updateRule(data: UpdateAlertRuleInput): Promise<AlertRule>;
-  deleteRule(data: { id: string }): Promise<{ success: boolean }>;
+  deleteRule(data: AlertRuleTarget): Promise<{ success: boolean }>;
   getEvents(data?: { ruleId?: string; status?: string; limit?: number }): Promise<AlertEvent[]>;
   getActiveAlerts(data?: { limit?: number }): Promise<ActiveAlert[]>;
   /** Who acknowledged is the caller — read from the session, never from the payload. */

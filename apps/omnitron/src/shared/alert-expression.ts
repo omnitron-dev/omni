@@ -25,6 +25,9 @@ export const ALERT_EXPRESSION_FORMS = [
   /^host\.storage\.health\s*==\s*degraded$/,
 ] as const;
 
+/** Maximum number of events or active alerts returned by a single Console query. */
+export const ALERT_QUERY_LIMIT = 500;
+
 /** Human-readable grammar, for a message that has to tell someone what to type. */
 export const ALERT_EXPRESSION_HELP =
   'app.<name|*>.status != <status> · app.<name|*>.<cpu|memory> <op> <number> · infra.<name|*>.health != <status> · host.disk.free <op> <bytes> · host.storage.health == degraded';

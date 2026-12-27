@@ -2,7 +2,6 @@ import { Can, useAccess } from 'src/auth/access';
 import { useEffect, useRef, useState } from 'react';
 import { Link as RouterLink, useLocation } from 'react-router-dom';
 import Box from '@mui/material/Box';
-import Grid from '@mui/material/Grid';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import CardHeader from '@mui/material/CardHeader';
@@ -13,8 +12,6 @@ import Button from '@mui/material/Button';
 import Link from '@mui/material/Link';
 import IconButton from '@mui/material/IconButton';
 import Switch from '@mui/material/Switch';
-import Tooltip from '@mui/material/Tooltip';
-import Badge from '@mui/material/Badge';
 import Dialog from '@mui/material/Dialog';
 import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
@@ -23,19 +20,19 @@ import TextField from '@mui/material/TextField';
 import MenuItem from '@mui/material/MenuItem';
 import FormControlLabel from '@mui/material/FormControlLabel';
 import CircularProgress from '@mui/material/CircularProgress';
-import { alpha } from '@mui/material/styles';
 
-import { AlertIcon, PlusIcon, RefreshIcon, CheckIcon, EditIcon, DeleteIcon } from 'src/assets/icons';
+import { PlusIcon, RefreshIcon, CheckIcon, EditIcon, DeleteIcon } from 'src/assets/icons';
 import { AdminDataTable, type ColumnDef } from '@omnitron-dev/prism/components/admin-filters';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { ConfirmDialog } from '@omnitron-dev/prism/components/confirm-dialog';
-import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
+import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { alerts } from 'src/netron/client';
 import { timeAgo } from 'src/utils/formatters';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import {
   ALERT_EXPRESSION_HELP,
+  ALERT_QUERY_LIMIT,
   ALERT_SEVERITIES,
   readAlertRuleFields,
   type AlertRuleFields,
@@ -60,6 +57,7 @@ type ActiveAlert = import('@omnitron-dev/omnitron/dto/services').ActiveAlert;
 const ACTIVE_ALERT_LIMIT = 100;
 const HISTORY_PAGE_SIZE = 5;
 const DELIVERY_DRILL = 'TEST: Omnitron critical delivery drill';
+const RULE_UPGRADE = 'Update the daemon before editing, switching or deleting existing rules.';
 
 const SEVERITY_COLORS: Record<string, 'error' | 'warning' | 'info'> = {
   critical: 'error',
@@ -75,8 +73,9 @@ interface AlertRuleDialogProps {
   open: boolean;
   /** The rule to change; absent, a new one. */
   rule: AlertRule | null;
+  blocked: string | null;
   onClose: () => void;
-  onSaved: () => void;
+  onReload: () => void;
 }
 
 /**
@@ -86,7 +85,7 @@ interface AlertRuleDialogProps {
  * type used to be chosen here, beside the expression that already said it,
  * and could be `log`, which the grammar has no form for.
  */
-function AlertRuleDialog({ open, rule, onClose, onSaved }: AlertRuleDialogProps) {
+function AlertRuleDialog({ open, rule, blocked, onClose, onReload }: AlertRuleDialogProps) {
   const [name, setName] = useState('');
   const [expression, setExpression] = useState('');
   const [severity, setSeverity] = useState<AlertRule['severity']>('warning');
@@ -109,6 +108,7 @@ function AlertRuleDialog({ open, rule, onClose, onSaved }: AlertRuleDialogProps)
   }, [open, rule]);
 
   const handleSubmit = async () => {
+    if (blocked || saving) return;
     const { fields, problems } = readAlertRuleFields(
       {
         name,
@@ -128,22 +128,31 @@ function AlertRuleDialog({ open, rule, onClose, onSaved }: AlertRuleDialogProps)
     setError(null);
     try {
       const checked = fields as AlertRuleFields;
-      if (rule) await alerts.updateRule({ id: rule.id, ...checked });
-      else await alerts.createRule(checked);
-      onSaved();
+      if (rule) {
+        if (!rule.revision) throw new Error(RULE_UPGRADE);
+        await alerts.updateRule({ id: rule.id, expectedRevision: rule.revision, ...checked });
+      } else {
+        await alerts.createRule(checked);
+      }
       onClose();
-    } catch (err: any) {
-      setError(err?.message ?? 'Failed to save the rule');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save the rule');
     } finally {
+      onReload();
       setSaving(false);
     }
   };
 
   return (
-    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
+    <Dialog open={open} onClose={saving ? undefined : onClose} maxWidth="sm" fullWidth>
       <DialogTitle>{rule ? 'Edit Alert Rule' : 'New Alert Rule'}</DialogTitle>
       <DialogContent>
-        <Stack spacing={2} sx={{ mt: 1 }}>
+        <Stack component="form" id="alert-rule" noValidate spacing={2} sx={{ mt: 1 }}
+          onSubmit={event => {
+            event.preventDefault();
+            void handleSubmit();
+          }}>
+          {blocked && <Alert severity="warning">{blocked}</Alert>}
           {error && <Alert severity="error">{error}</Alert>}
           <TextField label="Name" value={name} onChange={(e) => setName(e.target.value)} fullWidth required size="small" />
           <TextField
@@ -196,8 +205,9 @@ function AlertRuleDialog({ open, rule, onClose, onSaved }: AlertRuleDialogProps)
         </Button>
         <Button
           variant="contained"
-          onClick={handleSubmit}
-          disabled={saving}
+          form="alert-rule"
+          type="submit"
+          disabled={saving || !!blocked}
           startIcon={saving ? <CircularProgress size={14} /> : undefined}
         >
           {saving ? 'Saving…' : rule ? 'Save Rule' : 'Create Rule'}
@@ -207,64 +217,54 @@ function AlertRuleDialog({ open, rule, onClose, onSaved }: AlertRuleDialogProps)
   );
 }
 
-// ---------------------------------------------------------------------------
-// Stat Card
-// ---------------------------------------------------------------------------
+/** A bounded prefix, re-read as a whole so new incidents cannot shift offset pages.
+ * Keep the previous prefix during expansion, including if the expanded read fails. */
+function useIncidentWindow<T>(read: (limit: number) => Promise<T[]>, step: number, enabled: boolean) {
+  const requested = useRef(step);
+  const [expanding, setExpanding] = useState(false);
+  const result = usePolledResource(async () => {
+    const size = requested.current;
+    const rows = await read(Math.min(size + 1, ALERT_QUERY_LIMIT));
+    return {
+      items: rows.slice(0, size),
+      size,
+      more: rows.length > size,
+      capped: rows.length === ALERT_QUERY_LIMIT && size === ALERT_QUERY_LIMIT,
+    };
+  }, { intervalMs: 15_000, enabled });
 
-interface StatCardProps {
-  title: string;
-  value: string | number;
-  icon: React.ReactNode;
-  color: 'success' | 'warning' | 'error' | 'info' | 'primary';
-  loading?: boolean;
+  async function loadMore() {
+    if (!result.data?.more || expanding) return;
+    requested.current = Math.min(result.data.size + step, ALERT_QUERY_LIMIT);
+    setExpanding(true);
+    try {
+      await result.refresh();
+    } finally {
+      setExpanding(false);
+    }
+  }
+
+  return { ...result, expanding, loadMore };
 }
 
-function StatCard({ title, value, icon, color, loading }: StatCardProps) {
-  return (
-    <Card variant="outlined">
-      <CardContent>
-        <Stack
-          direction="row"
-          spacing={2}
-          sx={{
-            alignItems: "center",
-            justifyContent: "space-between"
-          }}>
-          <Stack spacing={0.5}>
-            <Typography variant="body2" sx={{
-              color: "text.secondary"
-            }}>
-              {title}
-            </Typography>
-            {loading ? (
-              <Skeleton width={60} height={40} />
-            ) : (
-              <Typography variant="h4">{value}</Typography>
-            )}
-          </Stack>
-          <Box
-            sx={{
-              p: 1.5,
-              borderRadius: 2,
-              bgcolor: (t) => alpha(t.palette[color].main, 0.12),
-              color: `${color}.main`,
-              display: 'flex',
-            }}
-          >
-            {icon}
-          </Box>
-        </Stack>
-      </CardContent>
-    </Card>
-  );
-}
+const sectionStyle = {
+  minWidth: 0,
+  overflowWrap: 'anywhere',
+  scrollMarginBlockStart: 12,
+  '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 },
+};
 
-// ---------------------------------------------------------------------------
-// Alerts Page
-// ---------------------------------------------------------------------------
+const sectionHeader = {
+  subheader: { variant: 'caption' },
+  title: { variant: 'subtitle1', fontWeight: 600 },
+} as const;
+
+function EventTime({ date }: { date: string }) {
+  return <time dateTime={date}>{date}</time>;
+}
 
 function AlertSource({ alert, canInspect }: { alert: ActiveAlert; canInspect: boolean }) {
-  if (!alert.reportedNode && alert.subject === 'host.storage' && canInspect) {
+  if (alert.reportedNode == null && alert.subject === 'host.storage' && alert.node !== undefined && canInspect) {
     const search = new URLSearchParams({ view: 'storage' });
     if (alert.node) search.set('node', alert.node);
     return (
@@ -274,11 +274,155 @@ function AlertSource({ alert, canInspect }: { alert: ActiveAlert; canInspect: bo
       </Link>
     );
   }
-  if (!alert.reportedNode && !alert.node) return null;
+  // Older daemons also return a null node when the origin was never verified.
+  if (alert.reportedNode == null && alert.node == null) return null;
   return (
     <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
-      {alert.reportedNode ? 'Reported origin (unverified)' : 'Node'} · {alert.reportedNode ?? alert.node}
+      {alert.reportedNode != null ? 'Reported origin (unverified)' : 'Node'} · {alert.reportedNode || alert.node || 'Unknown'}
     </Typography>
+  );
+}
+
+const VISIBLE_INCIDENTS = 10;
+
+function FiringList({ items, stale, truncated, refresh }: {
+  items: ActiveAlert[];
+  stale: boolean;
+  truncated: boolean;
+  refresh: () => Promise<unknown>;
+}) {
+  const { can } = useAccess();
+  const canAcknowledge = can('OmnitronAlerts.acknowledgeAlert');
+  const readSystem = can('OmnitronSystemInfo.getSnapshot');
+  const readRemote = can('OmnitronNodes.getNodeSystemSnapshot');
+  const search = useRef<HTMLInputElement>(null);
+  const summary = useRef<HTMLParagraphElement>(null);
+  const [query, setQuery] = useState('');
+  const [unclaimed, setUnclaimed] = useState(false);
+  const [critical, setCritical] = useState(false);
+  const [visible, setVisible] = useState(VISIBLE_INCIDENTS);
+  const firstNewRow = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (visible > VISIBLE_INCIDENTS) firstNewRow.current?.focus();
+  }, [visible]);
+  const [notice, setNotice] = useState<{ severity: 'success' | 'warning'; message: string } | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const term = query.trim().toLowerCase();
+  const filtered = Boolean(term || unclaimed || critical);
+  const matches = items.filter(item =>
+    (!unclaimed || !item.acknowledged) && (!critical || item.severity === 'critical') &&
+    (!term || [item.ruleName, item.message, item.reportedNode ?? item.node, item.id].some(
+      value => value?.toLowerCase().includes(term),
+    )));
+  const criticalCount = items.filter(item => item.severity === 'critical').length;
+  const waiting = items.filter(item => !item.acknowledged).length;
+
+  function resetFilters() {
+    setQuery('');
+    setCritical(false);
+    setUnclaimed(false);
+    setVisible(VISIBLE_INCIDENTS);
+    search.current?.focus();
+  }
+
+  async function acknowledge(item: ActiveAlert, trigger: HTMLButtonElement) {
+    if (!canAcknowledge || stale || pending || item.acknowledged) return;
+    setPending(item.id);
+    setNotice(null);
+    try {
+      // Only the first operator to take a firing incident gets a positive receipt.
+      const receipt = await alerts.acknowledgeAlert({ alertId: item.id });
+      setNotice(receipt.success
+        ? { severity: 'success', message: `Acknowledged ${item.ruleName}. The condition may still be firing.` }
+        : { severity: 'warning', message: `No change to ${item.ruleName}. It may already be acknowledged or resolved.` });
+    } catch (err) {
+      setNotice({ severity: 'warning', message: `Acknowledgement of ${item.ruleName} not confirmed. ${err instanceof Error ? err.message : 'Check the current status.'}` });
+    }
+    // The row may vanish under the current filter. Don't interrupt a user who moved on.
+    if (document.activeElement === trigger) summary.current?.focus();
+    try {
+      await refresh();
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return (
+    <Stack spacing={1.25}>
+      {(items.length > 0 || filtered || query) && (
+        <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          <Box data-console-command="search" sx={{ flex: '1 1 16rem', minWidth: 0 }}>
+            <SearchInput ref={search} value={query} aria-label="Search firing alerts" placeholder="Rule, node or message"
+              clearTooltip="Clear alert search" onChange={value => { setQuery(value); setVisible(VISIBLE_INCIDENTS); }}
+              onKeyDown={event => {
+                if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setQuery('');
+                setVisible(VISIBLE_INCIDENTS);
+              }}
+              sx={{ '&.Mui-focused': { outline: '2px solid', outlineColor: 'primary.main' } }} />
+          </Box>
+          <Button size="small" variant={unclaimed ? 'contained' : 'outlined'} aria-pressed={unclaimed}
+            onClick={() => { setUnclaimed(!unclaimed); setVisible(VISIBLE_INCIDENTS); }}>
+            Unacknowledged ({waiting})
+          </Button>
+          <Button size="small" variant={critical ? 'contained' : 'outlined'} aria-pressed={critical}
+            onClick={() => { setCritical(!critical); setVisible(VISIBLE_INCIDENTS); }}>
+            Critical ({criticalCount})
+          </Button>
+          {filtered && <Button size="small" onClick={resetFilters}>Clear filters</Button>}
+        </Stack>
+      )}
+      <Typography ref={summary} role="status" tabIndex={-1} variant="body2" color="text.secondary"
+        sx={{ '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main' } }}>
+        {items.length === 0
+          ? (stale ? 'No previous rows to display.' : 'No alerts are currently firing.')
+          : matches.length === 0
+            ? 'No matching alerts in the loaded list.'
+            : `Showing ${Math.min(visible, matches.length)} of ${matches.length}${filtered ? ' matching' : ''} alert${matches.length === 1 ? '' : 's'}`}
+        {truncated && ' · Filters and counts cover loaded alerts only.'}
+      </Typography>
+      {notice && <Alert severity={notice.severity} closable onClose={() => setNotice(null)}>{notice.message}</Alert>}
+      {matches.length > 0 && (
+        <Stack component="ul" sx={{ listStyle: 'none', p: 0, m: 0 }}>
+          {matches.slice(0, visible).map((item, index) => (
+            <Stack key={item.id} component="li" direction={{ xs: 'column', sm: 'row' }}
+              ref={index === visible - VISIBLE_INCIDENTS ? firstNewRow : undefined} tabIndex={-1}
+              sx={{ ...sectionStyle, alignItems: { xs: 'stretch', sm: 'center' }, gap: 1, py: 1.5, borderTop: 1, borderColor: 'divider' }}>
+              <Stack spacing={0.5} sx={{ minWidth: 0, flex: 1 }}>
+                <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1 }}>
+                  <Chip size="small" color={SEVERITY_COLORS[item.severity]} label={item.severity}
+                    sx={{ fontWeight: 600, textTransform: 'capitalize' }} />
+                  {item.message === DELIVERY_DRILL && <Chip size="small" label="TEST" color="info" />}
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>{item.ruleName}</Typography>
+                </Stack>
+                <Typography variant="body2">{item.message}</Typography>
+                <Stack direction="row" sx={{ flexWrap: 'wrap', columnGap: 1.5, color: 'text.secondary' }}>
+                  <AlertSource alert={item} canInspect={readSystem && (!item.node || readRemote)} />
+                  <Typography variant="caption">
+                    Fired <time dateTime={item.firedAt} title={item.firedAt}>{timeAgo(item.firedAt)}</time>
+                  </Typography>
+                </Stack>
+              </Stack>
+              {item.acknowledged
+                ? <Chip label="Acknowledged" size="small" variant="outlined" icon={<CheckIcon />} />
+                : canAcknowledge
+                  ? <Button size="small" variant="outlined" disabled={stale || (!!pending && pending !== item.id)}
+                      aria-label={`Acknowledge ${item.ruleName} · ${item.node ?? item.id} · ${item.firedAt}`}
+                      aria-disabled={pending === item.id || undefined}
+                      onClick={event => void acknowledge(item, event.currentTarget)}>
+                      {pending === item.id ? 'Acknowledging…' : 'Acknowledge'}
+                    </Button>
+                  : <Chip label="Unacknowledged" size="small" variant="outlined" />}
+            </Stack>
+          ))}
+        </Stack>
+      )}
+      {matches.length > visible && (
+        <Button size="small" onClick={() => setVisible(visible + VISIBLE_INCIDENTS)}>Show more matches</Button>
+      )}
+    </Stack>
   );
 }
 
@@ -299,10 +443,15 @@ function HistoryEntry({ event, rule }: { event: AlertEvent; rule: AlertRule | un
         {event.sourceRule && <Typography variant="caption">{event.sourceRule.expression}</Typography>}
         {event.value && <Typography variant="body2">{event.value}</Typography>}
       </Stack>
-      <Stack spacing={0.5} sx={{ flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
-        <Typography variant="caption">Fired · <time dateTime={event.firedAt}>{event.firedAt}</time></Typography>
+      <Stack spacing={0.5} sx={{ flex: { md: '0 1 20rem' }, minWidth: 0, fontVariantNumeric: 'tabular-nums' }}>
+        <Typography variant="caption">Fired · <EventTime date={event.firedAt} /></Typography>
+        {event.acknowledgedAt && (
+          <Typography variant="caption">
+            Acknowledged{event.acknowledgedBy && ` by ${event.acknowledgedBy}`} · <EventTime date={event.acknowledgedAt} />
+          </Typography>
+        )}
         {event.resolvedAt && (
-          <Typography variant="caption">Resolved · <time dateTime={event.resolvedAt}>{event.resolvedAt}</time></Typography>
+          <Typography variant="caption">Resolved · <EventTime date={event.resolvedAt} /></Typography>
         )}
       </Stack>
     </Stack>
@@ -319,14 +468,14 @@ export default function AlertsPage() {
 
 function AlertInventory({ readRules, readFiring, readHistory }: { readRules: boolean; readFiring: boolean; readHistory: boolean }) {
   const { can } = useAccess();
-  const readSystem = can('OmnitronSystemInfo.getSnapshot');
-  const readRemoteSystem = can('OmnitronNodes.getNodeSystemSnapshot');
   const { hash, key } = useLocation();
   const firingSection = useRef<HTMLElement>(null);
   const historySection = useRef<HTMLElement>(null);
+  const ruleSection = useRef<HTMLElement>(null);
   useEffect(() => {
     if (hash === '#firing') firingSection.current?.focus();
     if (hash === '#history') historySection.current?.focus();
+    if (hash === '#rules') ruleSection.current?.focus();
   }, [hash, key]);
   // No stack context here on purpose. An `AlertRule` is an expression over
   // metrics with no app field, and an `ActiveAlert` names the rule that fired,
@@ -337,157 +486,114 @@ function AlertInventory({ readRules, readFiring, readHistory }: { readRules: boo
   const [editing, setEditing] = useState<AlertRule | null | undefined>(undefined);
 
   const ruleList = usePolledResource(() => alerts.getRules(), { intervalMs: 15_000, enabled: readRules });
-  const firing = usePolledResource(() => alerts.getActiveAlerts({ limit: ACTIVE_ALERT_LIMIT }), { intervalMs: 15_000, enabled: readFiring });
-  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE_SIZE);
-  const history = usePolledResource(() => alerts.getEvents({ limit: historyLimit + 1 }), {
-    intervalMs: 15_000, enabled: readHistory, resourceKey: historyLimit,
-  });
+  const firing = useIncidentWindow(limit => alerts.getActiveAlerts({ limit }), ACTIVE_ALERT_LIMIT, readFiring);
+  const history = useIncidentWindow(limit => alerts.getEvents({ limit }), HISTORY_PAGE_SIZE, readHistory);
   const fetchData = () => Promise.all([readRules && ruleList.refresh(), readFiring && firing.refresh(), readHistory && history.refresh()]);
 
-  // Failures from a button press are a different thing from a stale poll:
-  // one says "what you just asked for did not happen", the other "this view
-  // may be behind".
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [ruleActionError, setRuleActionError] = useState<string | null>(null);
+  const [changingRule, setChangingRule] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   // Deleting an alert rule used to happen on one click. The rule an operator
   // removes by accident is the one that would have told them about the next
   // incident, and nothing here says which rule is about to go.
-  const [confirmDeleteRule, setConfirmDeleteRule] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<AlertRule | null>(null);
   const [rulePage, setRulePage] = useState(0);
   const [rulePageSize, setRulePageSize] = useState(25);
 
   const rules = ruleList.data ?? [];
   const ruleById = new Map(rules.map((rule) => [rule.id, rule]));
-  const activeAlerts = firing.data ?? [];
-  const ruleError = readRules ? ruleList.error : 'Your account cannot read alert rules.';
-  const firingError = readFiring ? firing.error : 'Your account cannot read firing alerts.';
+  const ruleError = ruleList.error;
+  const firingCount = firing.data?.items.length ?? 0;
+  const firingTotal = !firing.data || firing.error
+    ? '—' : `${firingCount}${firing.data.more || firing.data.capped ? '+' : ''}`;
 
-  // The list is firing alerts only; «resolved» counted from it was always 0.
-  const firingCount = activeAlerts.length;
-  const limitReached = firingCount === ACTIVE_ALERT_LIMIT;
-  const activeAvailable = firing.data != null && !firingError;
-  const acknowledgedCount = activeAlerts.filter((a) => a.acknowledged).length;
-  let activeCaption = 'No alerts are currently firing.';
-  if (firingError) activeCaption = firing.data ? `Last available firing alerts. ${firingError}` : firingError;
-  else if (!activeAvailable) activeCaption = 'Loading firing alerts…';
-  else if (limitReached) activeCaption = `Showing the latest ${ACTIVE_ALERT_LIMIT} firing alerts across all workspaces`;
-  else if (firingCount) activeCaption = `${firingCount} currently firing across all workspaces`;
+  // Confirm the version the operator actually opened. A poll can replace or remove it.
+  function changeBlocker(original?: AlertRule | null) {
+    if (!original) return null;
+    if (ruleError) return `Cannot verify the current rule. ${ruleError}`;
+    const current = ruleById.get(original.id);
+    if (!current) return 'The rule is no longer listed.';
+    if (!original.revision || !current.revision) return RULE_UPGRADE;
+    return current.revision !== original.revision
+      ? 'The rule changed. Close this dialog and review the updated condition.' : null;
+  }
+  const deleteBlocked = changeBlocker(deleting);
 
-  const handleToggleRule = async (ruleId: string, enabled: boolean) => {
+  const handleToggleRule = async (rule: AlertRule, enabled: boolean) => {
+    if (changingRule || !rule.revision || changeBlocker(rule)) return;
+    setChangingRule(true);
+    setRuleActionError(null);
     try {
-      await alerts.updateRule({ id: ruleId, enabled });
-      // Re-read rather than patching the local copy: the rule the server
-      // stored is what should be on screen, and the optimistic edit this
-      // replaces could not be told apart from a write that silently failed.
-      await fetchData();
-    } catch (err: any) {
-      setActionError(err?.message ?? 'Failed to update rule');
+      await alerts.updateRule({ id: rule.id, expectedRevision: rule.revision, enabled });
+    } catch (err) {
+      setRuleActionError(err instanceof Error ? err.message : 'Rule update not confirmed');
+    } finally {
+      await ruleList.refresh();
+      setChangingRule(false);
     }
   };
 
   const handleDeleteRule = async () => {
-    const ruleId = confirmDeleteRule;
-    if (!ruleId) return;
+    if (!deleting?.revision || deleteBlocked) return;
+    setDeleteError(null);
     try {
-      await alerts.deleteRule({ id: ruleId });
-      setConfirmDeleteRule(null);
-      await fetchData();
-    } catch (err: any) {
-      setActionError(err?.message ?? 'Failed to delete rule');
+      const result = await alerts.deleteRule({ id: deleting.id, expectedRevision: deleting.revision });
+      if (!result.success) throw new Error('Rule removal not confirmed');
+      setDeleting(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Rule removal not confirmed');
     }
+    await fetchData();
   };
 
-  const handleAcknowledge = async (alertId: string) => {
-    try {
-      // Who acknowledged is recorded by the daemon, from the session.
-      await alerts.acknowledgeAlert({ alertId });
-      await fetchData();
-    } catch (err: any) {
-      setActionError(err?.message ?? 'Failed to acknowledge alert');
-    }
-  };
-
-  const ruleRows = rules.slice(rulePage * rulePageSize, rulePage * rulePageSize + rulePageSize);
-
+  const currentPage = Math.min(rulePage, Math.max(0, Math.ceil(rules.length / rulePageSize) - 1));
+  const ruleRows = rules.slice(currentPage * rulePageSize, (currentPage + 1) * rulePageSize);
   const ruleColumns: ColumnDef<AlertRule>[] = [
     {
       key: 'name',
-      header: 'Name',
-      render: (rule) => (
-        <Typography variant="body2" sx={{ fontWeight: 600 }}>
-          {rule.name}
-        </Typography>
-      ),
-    },
-    {
-      key: 'expression',
-      header: 'Expression',
-      render: (rule) => (
-        <Typography variant="caption" sx={{ fontFamily: 'monospace', fontSize: 12 }}>
-          {rule.expression}
-        </Typography>
-      ),
-    },
-    {
-      key: 'type',
-      header: 'Type',
-      render: (rule) => (
-        <Chip
-          label={rule.type}
-          size="small"
-          variant="outlined"
-          sx={{ textTransform: 'capitalize', fontSize: 11 }}
-        />
-      ),
-    },
-    {
-      key: 'severity',
-      header: 'Severity',
-      render: (rule) => (
-        <Chip
-          label={rule.severity}
-          size="small"
-          color={SEVERITY_COLORS[rule.severity] ?? 'default'}
-          variant="filled"
-          sx={{ textTransform: 'capitalize', fontWeight: 600, fontSize: 11 }}
-        />
-      ),
-    },
-    {
-      key: 'forDuration',
-      header: 'Fires after',
-      render: (rule) => (
-        <Typography variant="caption">{rule.forDuration ? `${rule.forDuration}s held` : 'at once'}</Typography>
-      ),
-    },
-    {
-      key: 'enabled',
-      header: 'Enabled',
-      align: 'center',
-      render: (rule) => (
-        <Switch
-          size="small"
-          checked={rule.enabled}
-          disabled={!can('OmnitronAlerts.updateRule')}
-          onChange={(_, checked) => handleToggleRule(rule.id, checked)}
-        />
+      header: 'Condition',
+      render: rule => (
+        <Stack spacing={0.5} sx={{ overflowWrap: 'anywhere', whiteSpace: 'normal' }}>
+          <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+            <Chip label={rule.severity} color={SEVERITY_COLORS[rule.severity]} size="small"
+              variant={rule.enabled ? 'filled' : 'outlined'} sx={{ textTransform: 'capitalize' }} />
+            <Typography variant="body2" sx={{ fontWeight: 600 }}>{rule.name}</Typography>
+          </Stack>
+          <Typography variant="caption" sx={{ fontFamily: 'monospace' }}>{rule.expression}</Typography>
+          <Typography variant="caption" color="text.secondary">
+            {rule.type} · {rule.forDuration ? `Fires after ${rule.forDuration}s` : 'Fires at once'}
+          </Typography>
+        </Stack>
       ),
     },
     {
       key: 'actions',
-      header: 'Actions',
+      header: 'Status',
       align: 'right',
-      render: (rule) => (
-        <Stack direction="row" spacing={0.5} sx={{ justifyContent: 'flex-end' }}>
-          <Can permission="OmnitronAlerts.deleteRule"><Tooltip title="Delete rule">
-            <IconButton size="small" color="error" aria-label={`Delete rule ${rule.name}`} onClick={() => setConfirmDeleteRule(rule.id)} sx={{ marginInlineEnd: 1 }}>
-              <DeleteIcon sx={{ fontSize: 18 }} />
-            </IconButton>
-          </Tooltip></Can>
-          <Can permission="OmnitronAlerts.updateRule"><Tooltip title="Edit rule">
-            <IconButton size="small" aria-label={`Edit rule ${rule.name}`} onClick={() => setEditing(rule)}>
-              <EditIcon sx={{ fontSize: 18 }} />
-            </IconButton>
-          </Tooltip></Can>
+      render: rule => (
+        <Stack direction={{ xs: 'column', md: 'row' }} sx={{ gap: 0.5, alignItems: 'flex-end', justifyContent: 'flex-end' }}>
+          <Stack direction="row" sx={{ alignItems: 'center' }}>
+            <Typography variant="caption">{rule.enabled ? 'On' : 'Off'}</Typography>
+            <Can permission="OmnitronAlerts.updateRule">
+              <Switch size="small" checked={rule.enabled} disabled={!!ruleError || changingRule || !rule.revision}
+                slotProps={{ input: { 'aria-label': `Enabled · ${rule.name}` } }}
+                onChange={(_, checked) => handleToggleRule(rule, checked)} />
+            </Can>
+          </Stack>
+          <Stack direction="row">
+            <Can permission="OmnitronAlerts.updateRule">
+              <IconButton size="small" title="Edit rule" aria-label={`Edit rule ${rule.name}`} onClick={() => setEditing(rule)}
+                disabled={!!ruleError || changingRule || !rule.revision}>
+                <EditIcon sx={{ fontSize: 18 }} />
+              </IconButton>
+            </Can>
+            <Can permission="OmnitronAlerts.deleteRule">
+              <IconButton size="small" title="Delete rule" color="error" aria-label={`Delete rule ${rule.name}`} onClick={() => setDeleting(rule)}
+                disabled={!!ruleError || changingRule || !rule.revision}>
+                <DeleteIcon sx={{ fontSize: 18 }} />
+              </IconButton>
+            </Can>
+          </Stack>
         </Stack>
       ),
     },
@@ -499,14 +605,7 @@ function AlertInventory({ readRules, readFiring, readHistory }: { readRules: boo
       <Breadcrumbs
         links={[{ name: 'Alerts' }]}
         action={
-          <Stack direction="row" spacing={1} sx={{
-            alignItems: "center"
-          }}>
-            {activeAvailable && firingCount > 0 && (
-              <Badge badgeContent={firingCount} color="error">
-                <Chip label="Firing" size="small" color="error" variant="outlined" />
-              </Badge>
-            )}
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
             <IconButton data-console-command="refresh" size="small" onClick={fetchData} title="Refresh">
               <RefreshIcon />
             </IconButton>
@@ -521,194 +620,132 @@ function AlertInventory({ readRules, readFiring, readHistory }: { readRules: boo
           </Stack>
         }
       />
-      {actionError && (
-        <Alert closable severity="warning" variant="outlined" onClose={() => setActionError(null)}>
-          {actionError}
-        </Alert>
-      )}
-      {/* Summary Cards */}
-      <Grid container spacing={3}>
-        <Grid size={{ xs: 12, sm: 4 }}>
-          <StatCard
-            title="Firing"
-            value={activeAvailable ? `${firingCount}${limitReached ? '+' : ''}` : '—'}
-            icon={<AlertIcon />}
-            color={!activeAvailable ? 'info' : firingCount > 0 ? 'error' : 'success'}
-            loading={readFiring && firing.loading}
-          />
-        </Grid>
-        <Grid size={{ xs: 12, sm: 4 }}>
-          <StatCard
-            title="Acknowledged"
-            value={activeAvailable ? `${acknowledgedCount}${limitReached ? '+' : ''}` : '—'}
-            icon={<CheckIcon />}
-            color={!activeAvailable ? 'info' : acknowledgedCount < firingCount ? 'warning' : 'success'}
-            loading={readFiring && firing.loading}
-          />
-        </Grid>
-        <Grid size={{ xs: 12, sm: 4 }}>
-          <StatCard
-            title="Total Rules"
-            value={ruleError ? '—' : ruleList.data?.length ?? '—'}
-            icon={<AlertIcon />}
-            color="primary"
-            loading={readRules && ruleList.loading}
-          />
-        </Grid>
-      </Grid>
-      {/* Active Alerts */}
-      {(hash === '#firing' || firingCount > 0 || firingError) && (
+      <Stack component="nav" aria-label="Alert sections" direction="row"
+        sx={{ flexWrap: 'wrap', alignItems: 'center', gap: 1.5 }}>
+        {readFiring && <Button component={RouterLink} to="#firing" aria-current={hash === '#firing' ? 'location' : undefined}
+          variant="outlined" color={firingCount && !firing.error ? 'error' : 'inherit'} size="small">
+          Firing · {firingTotal}
+        </Button>}
+        {readHistory && <Button component={RouterLink} to="#history" aria-current={hash === '#history' ? 'location' : undefined}
+          variant="outlined" size="small">History</Button>}
+        {readRules && <Button component={RouterLink} to="#rules" aria-current={hash === '#rules' ? 'location' : undefined}
+          variant="outlined" size="small" sx={{ gap: 0.75 }}>
+          <span>Total Rules</span> · {!ruleList.data || ruleError ? '—' : rules.length}
+        </Button>}
+      </Stack>
+      {readFiring && (
         <Card component="section" id="firing" aria-label="Active alerts across all workspaces" ref={firingSection}
-          tabIndex={-1} variant="outlined" sx={{ '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 } }}>
-          <CardHeader slotProps={{ subheader: { variant: 'caption' }, title: { variant: 'subtitle1', fontWeight: 600 } }}
-            title="Active Alerts"
-            subheader={activeCaption}
-          />
+          tabIndex={-1} variant="outlined" sx={sectionStyle}>
+          <CardHeader slotProps={sectionHeader} title="Active alerts"
+            subheader="Across all workspaces. Acknowledging an alert records who is responding." />
           <CardContent sx={{ pt: 0 }}>
-            <Stack spacing={1}>
-              {activeAlerts.map((alert) => (
-                  <Stack
-                    key={alert.id}
-                    direction="row"
-                    spacing={2}
-                    sx={{
-                      alignItems: "center",
-                      flexWrap: 'wrap',
-                      p: 1.5,
-                      borderRadius: 1,
-
-                      bgcolor: (t) =>
-                        alpha(
-                          t.palette[SEVERITY_COLORS[alert.severity] ?? 'info'].main,
-                          0.08,
-                        ),
-
-                      border: 1,
-
-                      borderColor: (t) =>
-                        alpha(
-                          t.palette[SEVERITY_COLORS[alert.severity] ?? 'info'].main,
-                          0.2,
-                        )
-                    }}>
-                    <Chip
-                      label={alert.severity}
-                      size="small"
-                      color={SEVERITY_COLORS[alert.severity] ?? 'info'}
-                      variant="filled"
-                      sx={{ fontWeight: 600, textTransform: 'uppercase', fontSize: 10, minWidth: 64 }}
-                    />
-                    {alert.message === DELIVERY_DRILL && <Chip size="small" label="TEST" color="info" />}
-                    <Stack sx={{ flex: '1 1 160px', minWidth: 0 }}>
-                      <Typography variant="body2" sx={{
-                        fontWeight: 600
-                      }}>
-                        {alert.ruleName}
-                      </Typography>
-                      <Typography
-                        variant="caption"
-                        sx={{ color: 'text.secondary', overflowWrap: 'anywhere' }}>
-                        {alert.message}
-                      </Typography>
-                      <AlertSource alert={alert} canInspect={readSystem && (!alert.node || readRemoteSystem)} />
-                    </Stack>
-                    <Typography
-                      variant="caption"
-                      sx={{
-                        color: "text.disabled",
-                        flexShrink: 0
-                      }}>
-                      {timeAgo(alert.firedAt)}
-                    </Typography>
-                    {!alert.acknowledged && (
-                      <Can permission="OmnitronAlerts.acknowledgeAlert"><Button
-                        size="small"
-                        variant="outlined"
-                        onClick={() => handleAcknowledge(alert.id)}
-                        sx={{ minWidth: 0, px: 1.5, fontSize: 11 }}
-                      >
-                        Ack
-                      </Button></Can>
-                    )}
-                    {alert.acknowledged && (
-                      <Chip label="Acked" size="small" variant="outlined" color="default" sx={{ fontSize: 10 }} />
-                    )}
-                  </Stack>
-                ))}
-            </Stack>
+            {firing.loading && <Typography role="status" variant="body2">Loading firing alerts…</Typography>}
+            {firing.error && (
+              <Alert severity="warning">
+                {firing.data && 'Last available firing alerts. Acknowledgements are paused. '}{firing.error}
+                <Button size="small" onClick={firing.refresh}>Retry firing alerts</Button>
+              </Alert>
+            )}
+            {firing.data && <FiringList items={firing.data.items} stale={!!firing.error}
+              truncated={!!(firing.data.more || firing.data.capped)}
+              refresh={() => Promise.all([firing.refresh(), readHistory && history.refresh()])} />}
+            {firing.data?.more && (
+              <Button size="small" disabled={firing.expanding || !!firing.error} onClick={firing.loadMore}>
+                {firing.expanding ? 'Loading older alerts…' : 'Load older firing alerts'}
+              </Button>
+            )}
+            {firing.data?.capped && <Typography variant="caption">Only the latest {ALERT_QUERY_LIMIT} firing alerts are available.</Typography>}
           </CardContent>
         </Card>
       )}
       {readHistory && (
-        <Card component="section" id="history" ref={historySection} tabIndex={-1} aria-label="Alert history" variant="outlined">
-          <CardHeader slotProps={{ subheader: { variant: 'caption' }, title: { variant: 'subtitle1', fontWeight: 600 } }}
-            title="Alert history" subheader="Newest by firing time, including incidents resolved while a node was offline." />
+        <Card component="section" id="history" ref={historySection} tabIndex={-1}
+          aria-label="Alert history" variant="outlined" sx={sectionStyle}>
+          <CardHeader slotProps={sectionHeader} title="Alert history"
+            subheader="Newest by firing time, including incidents resolved while a node was offline." />
           <CardContent sx={{ pt: 0 }}>
             {history.error && (
-              <Alert severity="warning">{history.data ? 'Showing the last available alert history. ' : ''}{history.error}</Alert>
+              <Alert severity="warning">
+                {history.data && 'Showing the last available alert history. '}{history.error}
+                <Button size="small" onClick={history.refresh}>Retry history</Button>
+              </Alert>
             )}
-            {history.loading && <Skeleton height={52} />}
-            {!history.error && history.data?.length === 0 && (
+            {history.loading && <Typography variant="body2" role="status">Loading alert history…</Typography>}
+            {!history.error && history.data?.items.length === 0 && (
               <Typography variant="body2" color="text.secondary">No recorded incidents.</Typography>
             )}
             <Box component="ul" sx={{ m: 0, p: 0, listStyle: 'none' }}>
-              {history.data?.slice(0, historyLimit).map((event) => (
+              {history.data?.items.map(event => (
                 <HistoryEntry key={event.id} event={event} rule={ruleById.get(event.ruleId)} />
               ))}
             </Box>
-            {(history.data?.length ?? 0) > historyLimit && (
-              <Button size="small" onClick={() => setHistoryLimit(historyLimit + HISTORY_PAGE_SIZE)}>Load older incidents</Button>
+            {history.data?.more && (
+              <Button size="small" disabled={history.expanding || !!history.error} onClick={history.loadMore}>
+                {history.expanding ? 'Loading older incidents…' : 'Load older incidents'}
+              </Button>
             )}
+            {history.data?.capped && <Typography variant="caption">Only the latest {ALERT_QUERY_LIMIT} incidents are available.</Typography>}
           </CardContent>
         </Card>
       )}
-      {/* Alert Rules Table */}
-      <Card variant="outlined">
-        <CardHeader slotProps={{ title: { variant: 'subtitle1', fontWeight: 600 } }}
-          title="Alert Rules"
-        />
-        <AdminDataTable<AlertRule>
-          minWidth={640}
-        scrollLabel="Alert rules"
-          columns={ruleColumns}
-          data={ruleRows}
-          total={rules.length}
-          loading={readRules && ruleList.loading}
-          loadError={ruleError}
-          loadErrorLabels={{ partial: 'Showing the last available alert rules' }}
-          emptyMessage="No alert rules configured."
-          rowKey={(rule) => rule.id}
-          // A disabled rule is still worth reading, just not acting on.
-          rowSx={(rule) => ({ opacity: rule.enabled ? 1 : 0.5 })}
-          page={rulePage}
-          pageSize={rulePageSize}
-          onPageChange={setRulePage}
-          onPageSizeChange={(size) => {
-            setRulePageSize(size);
-            setRulePage(0);
-          }}
-          dense
-        />
-      </Card>
+      {readRules && (
+        <Card component="section" id="rules" ref={ruleSection} tabIndex={-1}
+          aria-label="Alert rules" variant="outlined" sx={sectionStyle}>
+          <CardHeader slotProps={sectionHeader} title="Alert rules" />
+          {(can('OmnitronAlerts.updateRule') || can('OmnitronAlerts.deleteRule')) && rules.some(rule => !rule.revision) && (
+            <Alert severity="info">{RULE_UPGRADE}</Alert>
+          )}
+          {ruleActionError && (
+            <Alert severity="warning" closable onClose={() => setRuleActionError(null)}>{ruleActionError}</Alert>
+          )}
+          <AdminDataTable<AlertRule>
+            scrollLabel="Alert rule conditions"
+            columns={ruleColumns}
+            data={ruleRows}
+            total={rules.length}
+            loading={ruleList.loading}
+            loadError={ruleError}
+            loadErrorLabels={{ partial: 'Showing the last available alert rules' }}
+            emptyMessage="No alert rules configured."
+            rowKey={rule => rule.id}
+            page={currentPage}
+            pageSize={rulePageSize}
+            onPageChange={setRulePage}
+            onPageSizeChange={size => {
+              setRulePageSize(size);
+              setRulePage(0);
+            }}
+            dense
+          />
+        </Card>
+      )}
       <Can permission="OmnitronAlerts.deleteRule"><ConfirmDialog
-        open={confirmDeleteRule !== null}
-        onClose={() => setConfirmDeleteRule(null)}
+        open={deleting !== null && ruleList.data !== null}
+        onClose={() => { setDeleting(null); setDeleteError(null); }}
+        disabled={!!deleteBlocked}
         onConfirm={handleDeleteRule}
         title="Delete alert rule?"
         content={
           <>
-            <b>{rules.find((r) => r.id === confirmDeleteRule)?.name ?? confirmDeleteRule}</b> will stop
-            firing. Alerts it has already raised are kept.
+            {deleteError && <Alert severity="warning">{deleteError}</Alert>}
+            {deleteBlocked && <Alert severity="warning">{deleteBlocked}</Alert>}
+            {deleting && (
+              <Typography sx={{ overflowWrap: 'anywhere' }}>
+                Deleting <b>{deleting.name}</b> permanently removes its firing and resolved alerts, including acknowledgements.
+                Turn the rule off instead to preserve its history.
+              </Typography>
+            )}
           </>
         }
         confirmLabel="Delete"
         confirmColor="error"
       /></Can>
       <Can permission={editing ? "OmnitronAlerts.updateRule" : "OmnitronAlerts.createRule"}><AlertRuleDialog
-        open={editing !== undefined}
+        open={editing !== undefined && (!editing || ruleList.data !== null)}
+        blocked={changeBlocker(editing)}
         rule={editing ?? null}
         onClose={() => setEditing(undefined)}
-        onSaved={() => void fetchData()}
+        onReload={() => void fetchData()}
       /></Can>
     </Stack>
   );

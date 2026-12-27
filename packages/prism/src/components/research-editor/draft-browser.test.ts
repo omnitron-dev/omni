@@ -6,7 +6,7 @@ import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { ResearchDraft, ResearchDraftStore } from './drafts.js';
 
-// All requests are intercepted. The browser sees only these two local modules.
+// All requests are intercepted. Only the local draft modules and range validation are served.
 declare const drafts: typeof import('./drafts.js');
 declare const slot: ResearchDraftStore;
 
@@ -39,9 +39,9 @@ describe.runIf(process.env.PRISM_CHROMIUM_PATH)('native research draft transacti
 
   beforeAll(async () => {
     const { chromium } = await import('@playwright/test');
-    for (const name of ['drafts', 'draft-snapshot']) {
+    for (const name of ['drafts', 'draft-snapshot', '../research/changes']) {
       files.set(
-        origin + name + '.js',
+        new URL(name + '.js', origin).href,
         stripTypeScriptTypes(await readFile(new URL('./' + name + '.ts', import.meta.url), 'utf8'))
       );
     }

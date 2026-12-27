@@ -1,4 +1,6 @@
 import type { ResearchEdit, ResearchEditLimits } from './collaboration.js';
+import { matches } from '../research/changes.js';
+import type { ReviewOrigin, ResearchMergeDecisions } from './merge.js';
 
 /** An exact local editing checkpoint. A lost response must retain its original operation ID. */
 export interface ResearchDraft {
@@ -7,6 +9,8 @@ export interface ResearchDraft {
   readonly queue: readonly (ResearchEdit & { readonly operationId: string })[];
   readonly sent?: string;
   readonly review?: 'conflict' | 'rejected';
+  readonly origin?: ReviewOrigin;
+  readonly decisions?: ResearchMergeDecisions;
   readonly merged?: string;
   readonly limits?: ResearchEditLimits;
 }
@@ -50,6 +54,29 @@ export function snapshot(value: ResearchDraft): ResearchDraft {
   }
   check(sent === undefined || sent === pending[0]?.operationId);
   check(review === undefined || review === 'conflict' || review === 'rejected');
+  let origin: ReviewOrigin | undefined;
+  if (value.origin !== undefined) {
+    const { content: original, hash: digest, revision: initial, changes } = value.origin;
+    check(review === 'conflict' && Number.isSafeInteger(initial) && initial >= 0 && initial < revision);
+    check(typeof digest === 'string' && /^[0-9a-f]{64}$/.test(digest));
+    textBytes(original);
+    check(Array.isArray(changes) && changes.length <= maxEdits && matches(original, content, changes));
+    origin = {
+      content: original,
+      hash: digest,
+      revision: initial,
+      changes: changes.map(({ fromA, toA, fromB, toB }) => ({ fromA, toA, fromB, toB })),
+    };
+  }
+  let decisions: ResearchMergeDecisions | undefined;
+  if (value.decisions !== undefined) {
+    const { revision: head, choices } = value.decisions;
+    check(review === 'conflict' && merged !== undefined && Number.isSafeInteger(head) && head >= 0 && head <= revision);
+    check(Array.isArray(choices) && choices.length > 0 && choices.length <= maxEdits);
+    const items = Array.from(choices);
+    check(items.every((item) => item === null || item === 'local' || item === 'saved' || item === 'both'));
+    decisions = { revision: head, choices: items };
+  }
   if (merged !== undefined) {
     check(review !== undefined);
     textBytes(merged);
@@ -69,13 +96,20 @@ export function snapshot(value: ResearchDraft): ResearchDraft {
     draft,
     queue: pending,
     ...(review !== undefined && { review }),
+    ...(origin && { origin }),
+    ...(decisions && { decisions }),
     ...(merged !== undefined && { merged }),
     ...(sent !== undefined && { sent }),
     ...(budgets && { limits: budgets }),
   };
 }
 
-export async function verifyBase({ base }: ResearchDraft) {
+async function verifySource(base: ResearchDraft['base']) {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(base.content)));
   check(base.hash === Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(''));
+}
+
+export async function verifyBase({ base, origin }: ResearchDraft) {
+  await verifySource(base);
+  if (origin) await verifySource(origin);
 }

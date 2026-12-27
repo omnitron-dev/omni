@@ -63,3 +63,36 @@ export function fieldEdit(
 export function compareVersions(before: string, after: string) {
   return before === after ? [] : [changed(before, after, 0)];
 }
+
+// Split a display comparison at unchanged lines unique to the older text.
+// Keep a bounded index and fall back to a single paged replacement for
+// pathological inputs. Never use inferred ranges for edits or annotations.
+export function comparisonRanges(before: string, after: string): ResearchChange[] {
+  const whole = compareVersions(before, after);
+  if (!whole.length) return whole;
+  const { fromA, toA, fromB, toB } = whole[0]!;
+  const lines = (s: string, from: number, to: number) => s.slice(from, to).matchAll(/[^\r\n]*(?:\r\n?|\n)/gy);
+  const index = new Map<string, number>();
+  for (const line of lines(before, fromA, toA)) {
+    if (index.size >= 32768) return whole;
+    index.set(line[0], index.has(line[0]) ? -1 : fromA + line.index);
+  }
+  let a = fromA,
+    b = fromB;
+  const result: ResearchChange[] = [];
+  function gap(x: number, y: number) {
+    const [edit] = compareVersions(before.slice(a, x), after.slice(b, y));
+    if (edit) result.push({ fromA: a + edit.fromA, toA: a + edit.toA, fromB: b + edit.fromB, toB: b + edit.toB });
+  }
+  for (const line of lines(after, fromB, toB)) {
+    const x = index.get(line[0]);
+    if (x === undefined || x < a) continue;
+    const y = fromB + line.index;
+    gap(x, y);
+    if (result.length >= 4096) return whole;
+    a = x + line[0].length;
+    b = y + line[0].length;
+  }
+  gap(toA, toB);
+  return matches(before, after, result) ? result : whole;
+}

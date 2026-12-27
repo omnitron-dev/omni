@@ -1,10 +1,25 @@
 import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import { createResearchQuoteMapper, split } from '../research/changes.js';
 import { compareVersions } from './source-input.js';
+import {
+  extendChanges,
+  planMerge,
+  type ResearchMergeDecisions,
+  type ResearchMergePlan,
+  type ReviewOrigin,
+} from './merge.js';
 import type { ResearchSignal, ResearchSubscription } from './live-transport.js';
 import type { ResearchDraft, ResearchDraftStore } from './drafts.js';
 import { DraftJournal, type DraftStatus } from './draft-journal.js';
 import { draftCapacity } from './draft-snapshot.js';
+import {
+  validPage,
+  validRevision,
+  type ResearchHistoryTransport,
+  type ResearchHistoricalRevision,
+  type ResearchRevisionPage,
+  type ResearchRestoreResult,
+} from './revisions.js';
 import { PeerSelections, validSelection, type ResearchLivePeer, type ResearchSelection } from './presence.js';
 
 export interface ResearchEdit {
@@ -38,7 +53,7 @@ export interface ResearchEditCursor {
 }
 
 /** Structural subset of the authorized Titan Lumen RPC service. */
-export interface ResearchEditTransport {
+export interface ResearchEditTransport extends Partial<ResearchHistoryTransport> {
   watch?(
     docId: string,
     signal: (event: ResearchSignal) => void,
@@ -85,6 +100,8 @@ export interface ResearchCollaborationState {
   readonly syncing: boolean;
   /** Only present during explicit conflict resolution. */
   readonly remote?: string;
+  readonly mergePlan?: ResearchMergePlan;
+  readonly decisions?: ResearchMergeDecisions;
 }
 export interface ResearchCommit {
   /** Scoped to this document. Use the same revision in ResearchDocument.selection. */
@@ -180,6 +197,9 @@ export class ResearchCollaboration {
   private queuedBytes = 0;
   private sent?: string;
   private merged?: string;
+  private origin?: ReviewOrigin;
+  private mergePlan?: ResearchMergePlan;
+  private decisions?: ResearchMergeDecisions;
   private readonly journal?: DraftJournal;
   private restoration?: Promise<void>;
   private connection: ResearchCollaborationState['connection'] = 'manual';
@@ -188,6 +208,7 @@ export class ResearchCollaboration {
   private autoSend = 0;
   private syncOnReconnect = false;
   private submitting = false;
+  private restoring?: { operationId: string; revision: number; hash: string; confirmed: boolean };
   private catchUp = false;
   private flight?: Promise<void>;
   private status: ResearchCollaborationState['status'] = 'loading';
@@ -326,6 +347,127 @@ export class ResearchCollaboration {
   };
 
   getSnapshot = () => this.state;
+  get hasHistory() {
+    return !!(this.rpc.listLiveRevisions && this.rpc.getLiveRevision && this.rpc.restoreLiveRevision);
+  }
+
+  private async historyRead<T>(read: () => Promise<T>) {
+    if (!this.hasHistory || this.paused() || !this.base) throw Error('History unavailable');
+    try {
+      const result = await read();
+      if (this.paused()) throw Error('History closed');
+      return result;
+    } catch (error) {
+      if (isAuthError(error)) this.revoke();
+      throw error;
+    }
+  }
+
+  listRevisions(beforeRevision?: number, limit = 20): Promise<ResearchRevisionPage> {
+    return this.historyRead(async () => {
+      check(Number.isSafeInteger(limit) && limit > 0 && limit <= 50);
+      check(beforeRevision === undefined || (Number.isSafeInteger(beforeRevision) && beforeRevision > 0));
+      const page = await this.rpc.listLiveRevisions!({
+        docId: this.docId,
+        ...(beforeRevision !== undefined && { beforeRevision }),
+        limit,
+      });
+      check(validPage(page, this.docId, limit, beforeRevision));
+      return page;
+    });
+  }
+
+  getRevision(revision: number): Promise<ResearchHistoricalRevision | null> {
+    return this.historyRead(async () => {
+      check(Number.isSafeInteger(revision) && revision >= 0);
+      const item = await this.rpc.getLiveRevision!({ docId: this.docId, revision });
+      if (item === null) return null;
+      check(validRevision(item) && item.docId === this.docId && item.revision === revision);
+      const snapshot = Object.freeze({ ...item });
+      check((await verify(snapshot)) === snapshot.byteLength);
+      return snapshot;
+    });
+  }
+
+  /** Serialize restoration with normal cursor delivery. A lost acknowledgement
+   * is reconciled through the same ordered log and never causes a second write. */
+  async restoreRevision(
+    target: ResearchHistoricalRevision,
+    reviewed: ResearchCollaborationState
+  ): Promise<ResearchRestoreResult> {
+    const base = this.base;
+    if (
+      !base ||
+      !this.hasHistory ||
+      this.paused() ||
+      this.flight ||
+      this.queue.length ||
+      this.status !== 'ready' ||
+      target.docId !== this.docId ||
+      !validRevision(target) ||
+      target.revision >= base.revision ||
+      (this.limits && target.byteLength > this.limits.maxDocumentBytes)
+    )
+      return 'blocked';
+    if (this.key(base) !== reviewed.revisionId || reviewed.pending || reviewed.source !== base.content) return 'stale';
+    const snapshot = { ...target };
+    const pending = (this.restoring = {
+      operationId: crypto.randomUUID(),
+      revision: base.revision + 1,
+      hash: snapshot.hash,
+      confirmed: false,
+    });
+    this.submitting = false;
+    let outcome: ResearchRestoreResult = 'unknown';
+    this.flight = Promise.resolve()
+      .then(async () => {
+        check((await verify(snapshot)) === snapshot.byteLength);
+        if (this.paused()) return;
+        try {
+          const response = await this.rpc.restoreLiveRevision!({
+            docId: this.docId,
+            revision: snapshot.revision,
+            hash: snapshot.hash,
+            operationId: pending.operationId,
+            baseRevision: base.revision,
+            baseHash: base.hash,
+          });
+          if (this.closed()) return;
+          if (response?.success === true) {
+            check(
+              response.revision === pending.revision &&
+                response.hash === snapshot.hash &&
+                response.content === snapshot.content
+            );
+            await this.accept({
+              revision: response.revision,
+              hash: snapshot.hash,
+              operationId: pending.operationId,
+              from: 0,
+              to: base.content.length,
+              patch: snapshot.content,
+            });
+            return;
+          }
+          if (response?.success === false) outcome = response.conflict ? 'stale' : 'rejected';
+        } catch (error) {
+          if (isAuthError(error) || error instanceof InvalidStream) throw error;
+        }
+        if (!this.paused()) await this.exchange();
+      })
+      .catch((error: unknown) => {
+        if (this.closed()) return;
+        if (isAuthError(error)) this.revoke();
+        else this.status = error instanceof InvalidStream ? 'invalid' : 'offline';
+      })
+      .finally(() => {
+        this.restoring = undefined;
+        this.completeFlight();
+      });
+    this.publish();
+    await this.flight;
+    return pending.confirmed && !this.closed() ? 'restored' : outcome;
+  }
   subscribe = (listener: () => void) => {
     this.observers.add(listener);
     return () => {
@@ -358,6 +500,10 @@ export class ResearchCollaboration {
     return JSON.stringify([this.docId, revision, hash]);
   }
 
+  isCurrentRevision(revision: number, hash: string) {
+    return this.base?.revision === revision && this.base.hash === hash;
+  }
+
   private reviewing() {
     return this.status === 'conflict' || this.status === 'rejected';
   }
@@ -367,6 +513,8 @@ export class ResearchCollaboration {
       connection: this.connection,
       storage: this.journal?.status ?? 'disabled',
       merged: this.merged,
+      mergePlan: this.mergePlan,
+      decisions: this.decisions,
       status: this.status,
       source: this.draft,
       revision: this.base?.revision,
@@ -393,6 +541,7 @@ export class ResearchCollaboration {
 
   private editable() {
     return (
+      !this.restoring &&
       this.draft !== undefined &&
       (this.status === 'ready' || this.status === 'offline') &&
       (!this.limits || this.draftBytes <= this.limits.maxDocumentBytes)
@@ -406,7 +555,9 @@ export class ResearchCollaboration {
     if (this.closed()) return;
     this.detach();
     this.base = undefined;
+    this.decisions = undefined;
     this.merged = undefined;
+    this.origin = this.mergePlan = undefined;
     this.draft = undefined;
     this.limits = this.inputError = undefined;
     this.draftBytes = 0;
@@ -426,16 +577,31 @@ export class ResearchCollaboration {
   }
 
   /** Preserve the human merge independently of the original local draft. */
-  updateMerge(value: string) {
-    if (!this.reviewing()) return;
-    if (!validText(value) || value.includes('\0')) this.inputError = 'invalidInput';
-    else if (this.journal && bytes(value) > draftCapacity.maxBytes) this.inputError = 'draftLimit';
+  updateMerge(value: string | undefined, decisions?: ResearchMergeDecisions): boolean {
+    if (!this.reviewing()) return false;
+    if (
+      decisions &&
+      (!this.mergePlan ||
+        decisions.revision !== this.base?.revision ||
+        decisions.choices.length !== this.mergePlan.conflicts.length ||
+        value === undefined ||
+        value !== this.mergePlan.compose(decisions.choices))
+    )
+      return false;
+    if (value !== undefined && (!validText(value) || value.includes('\0'))) this.inputError = 'invalidInput';
+    else if (value !== undefined && this.journal && bytes(value) > draftCapacity.maxBytes)
+      this.inputError = 'draftLimit';
     else {
       this.inputError = undefined;
       this.merged = value;
+      this.decisions =
+        decisions && Object.freeze({ revision: decisions.revision, choices: Object.freeze([...decisions.choices]) });
       this.persist();
+      this.publish();
+      return true;
     }
     this.publish();
+    return false;
   }
 
   private persist() {
@@ -449,6 +615,8 @@ export class ResearchCollaboration {
             queue: this.queue.slice(),
             sent: this.sent,
             review,
+            origin: this.origin,
+            decisions: this.decisions,
             merged: this.merged,
             limits: this.limits,
           }
@@ -472,10 +640,11 @@ export class ResearchCollaboration {
     const saved: ResearchDraft | undefined = await this.journal!.load();
     if (!saved || this.closed()) return;
     await verify(saved.base);
+    if (saved.origin) await verify(saved.origin);
     if (this.closed()) return;
     check(saved.queue.length && (!saved.sent || saved.sent === saved.queue[0]?.operationId));
-    if (!saved.review) {
-      let source = saved.base.content;
+    if (!saved.review || saved.origin) {
+      let source = saved.origin?.content ?? saved.base.content;
       for (const edit of saved.queue) source = apply(source, edit);
       check(source === saved.draft);
     }
@@ -487,6 +656,23 @@ export class ResearchCollaboration {
     this.queuedBytes = this.queue.reduce((total, item) => total + bytes(item.patch), 0);
     this.sent = saved.sent;
     this.merged = saved.merged;
+    if (saved.origin) {
+      this.origin = saved.origin;
+      this.mergePlan = planMerge(saved.origin, saved.draft, saved.queue, saved.base.content);
+      check(this.mergePlan);
+    }
+    if (saved.decisions) {
+      if (saved.decisions.revision === saved.base.revision && this.mergePlan) {
+        check(
+          saved.decisions.choices.length === this.mergePlan.conflicts.length &&
+            this.mergePlan.compose(saved.decisions.choices) === saved.merged
+        );
+      }
+      this.decisions = Object.freeze({
+        revision: saved.decisions.revision,
+        choices: Object.freeze([...saved.decisions.choices]),
+      });
+    }
     this.status = saved.review ?? 'offline';
     if (saved.review) this.reviewError = 'offline';
   }
@@ -570,6 +756,12 @@ export class ResearchCollaboration {
     )
       return false;
     const source = this.base.content;
+    if (
+      this.decisions &&
+      merged !== source &&
+      (this.decisions.revision !== this.base.revision || this.decisions.choices.includes(null))
+    )
+      return false;
     const [change] = compareVersions(source, merged);
     const edit = change && {
       from: change.fromA,
@@ -584,7 +776,9 @@ export class ResearchCollaboration {
     this.inputError = this.limits && this.draftBytes > this.limits.maxDocumentBytes ? 'documentLimit' : undefined;
     this.queue = edit ? [{ ...edit, operationId: crypto.randomUUID() }] : [];
     this.queuedBytes = input?.added ?? 0;
+    this.decisions = undefined;
     this.merged = undefined;
+    this.origin = this.mergePlan = undefined;
     this.sent = undefined;
     this.status = 'ready';
     this.persist();
@@ -614,21 +808,23 @@ export class ResearchCollaboration {
           else if (this.status !== 'invalid') this.status = reason;
         }
       })
-      .finally(() => {
-        this.flight = undefined;
-        if (this.connection === 'disconnected' && !this.closed()) {
-          if (this.reviewing()) this.reviewError = 'offline';
-          else if (this.status !== 'invalid') this.status = 'offline';
-        }
-        this.publish();
-        if (this.catchUp && !this.closed()) {
-          this.catchUp = false;
-          void this.synchronize(this.autoSend > 0 || this.submitting);
-        }
-      });
+      .finally(() => this.completeFlight());
     this.publish();
     return this.flight;
   };
+
+  private completeFlight() {
+    this.flight = undefined;
+    if (this.connection === 'disconnected' && !this.closed()) {
+      if (this.reviewing()) this.reviewError = 'offline';
+      else if (this.status !== 'invalid') this.status = 'offline';
+    }
+    this.publish();
+    if (this.catchUp && !this.closed()) {
+      this.catchUp = false;
+      void this.synchronize(this.autoSend > 0 || this.submitting);
+    }
+  }
 
   private async reset() {
     const current = await this.rpc.getEditableDocument(this.docId);
@@ -652,6 +848,7 @@ export class ResearchCollaboration {
     if (this.closed()) return;
     check(!this.base || base.revision >= this.base.revision);
     this.base = base;
+    this.origin = this.mergePlan = undefined;
     this.limits = limits;
     this.inputError = undefined;
     this.reviewError = undefined;
@@ -675,6 +872,10 @@ export class ResearchCollaboration {
     const next = { content: apply(previous.content, edit), revision, hash };
     const size = await verify(next);
     if (this.closed()) return;
+    if (this.restoring && this.restoring.operationId === operationId) {
+      check(this.restoring.revision === revision && this.restoring.hash === hash);
+      this.restoring.confirmed = true;
+    }
     const local = this.queue[0];
     const previousDraft = this.draft!;
     let remote: ResearchEdit | undefined;
@@ -684,8 +885,10 @@ export class ResearchCollaboration {
       this.queuedBytes -= bytes(local.patch);
     } else if (!this.reviewing()) {
       const result = rebase(this.queue, edit);
-      if (!result) this.status = 'conflict';
-      else {
+      if (!result) {
+        this.status = 'conflict';
+        if (this.queue.length <= draftCapacity.maxEdits) this.origin = { ...previous, changes: [] };
+      } else {
         try {
           const draft = this.queue.length ? apply(previousDraft, result.incoming) : next.content;
           const total = this.queue.length ? bytes(draft) : size;
@@ -704,6 +907,11 @@ export class ResearchCollaboration {
           this.status = 'conflict';
         }
       }
+    }
+    if (this.origin) {
+      const changes = extendChanges(this.origin.changes, edit);
+      this.origin = changes.length <= draftCapacity.maxEdits ? { ...this.origin, changes } : undefined;
+      this.mergePlan = this.origin && planMerge(this.origin, this.draft!, this.queue, next.content);
     }
     this.base = next;
     this.sent = undefined;

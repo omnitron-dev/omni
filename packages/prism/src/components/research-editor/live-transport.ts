@@ -32,6 +32,9 @@ export function createNetronResearchTransport(
     getEditableDocument: (docId) => call('getEditableDocument', docId),
     readLiveEdits: (cursor) => call('readLiveEdits', cursor),
     saveLiveEdit: (request) => call('saveLiveEdit', request),
+    listLiveRevisions: (cursor) => call('listLiveRevisions', cursor),
+    getLiveRevision: (key) => call('getLiveRevision', key),
+    restoreLiveRevision: (request) => call('restoreLiveRevision', request),
     watch(docId, signal, onPeers) {
       subscriptions++;
       let current: string | undefined;

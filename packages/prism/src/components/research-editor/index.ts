@@ -46,4 +46,12 @@ export {
   type ResearchDraftStore,
 } from './drafts.js';
 export type { DraftStatus } from './draft-journal.js';
+export type { ResearchChoice, ResearchConflict, ResearchMergePlan, ResearchMergeDecisions } from './merge.js';
+export type {
+  ResearchHistoryTransport,
+  ResearchRevisionInfo,
+  ResearchRevisionPage,
+  ResearchHistoricalRevision,
+  ResearchRestoreResult,
+} from './revisions.js';
 export type { ResearchSelection, ResearchLiveSelection, ResearchPeerSelection, ResearchLivePeer } from './presence.js';

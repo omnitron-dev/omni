@@ -362,8 +362,14 @@ preview. A received edit maps through the current ProseMirror document without
 remounting the editor. Remote transactions stay out of local undo history.
 The durable version is the lossless Markdown source.
 
-Enable Titan Lumen authoring and run `lumenAuthoringMigration` followed by
-`lumenCollaborationMigration` through the application's normal migration
+Use **Inline equation** or **Display equation** for [visual math input](src/components/research-editor/FORMULAS.md).
+Open **History** to view, compare or restore saved revisions. The
+[revision and conflict guide](src/components/research-editor/HISTORY.md)
+covers individual overlap decisions, partial reviews and recovery.
+
+Enable Titan Lumen authoring and run `lumenAuthoringMigration`,
+`lumenCollaborationMigration` and `lumenRevisionHistoryMigration` in that
+order through the application's normal migration
 workflow. Follow [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing)
 to expose the service and configure revocation and delivery across hosts.
 

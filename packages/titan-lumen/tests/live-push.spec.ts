@@ -83,6 +83,121 @@ async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string } })
 }
 
 describe('Lumen push over native Netron WebSocket', () => {
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('resumes a partial conflict review after an offline edit and tab reload without losing either independent change', async () => {
+    const { launchResearchBrowser, mount, field } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+    const { port, options, live, netron } = await room();
+    const browser = await launchResearchBrowser(port);
+    const errors:string[]=[];
+    try {
+      const context = await browser.newContext();
+      context.setDefaultTimeout(10000);
+      const first = await context.newPage();
+      const second = await context.newPage();
+      for (const page of [first,second]) page.on('pageerror',error=>errors.push(error.message));
+      const alice = {docId, userId:'alice', port, corpusId:options.corpusId};
+      await mount(first,alice);
+      const peer=Array.from(netron.peers.values())[0]!;
+      await mount(second,{...alice,userId:'bob'});
+      await peer.close();
+      await first.getByText(/Offline/).waitFor();
+      const replace=async(page:typeof first,from:number,to:number,text:string)=>{
+        const source=page.getByRole('textbox',{name:'Markdown source'});
+        await source.focus();
+        await source.evaluate((input:HTMLTextAreaElement,[a,b])=>input.setSelectionRange(a!,b!),[from,to]);
+        await page.keyboard.insertText(text);
+      };
+      for(const page of [first,second]) await page.getByRole('button',{name:'Edit source'}).click();
+      await replace(first,0,7,'Local');
+      await replace(first,6,11,'notes');
+      await replace(first,0,0,'😀 ');
+      await first.getByText(/Draft saved on this device/).waitFor();
+      await replace(second,0,7,'Shared');
+      await replace(second,7,12,'article');
+      await replace(second,14,14,'!');
+      await second.getByText(/Revision 4 · Saved/).waitFor();
+      const button=(name:string)=>first.getByRole('button',{name,exact:true});
+      await button('Sync now').click();
+      const merge=first.getByRole('textbox',{name:'Merged Markdown'});
+      await merge.waitFor();
+      await first.getByText(/Revision 4 · /).waitFor();
+      if(await button('Review latest changes').count()) await button('Review latest changes').click();
+      await button('Keep saved').click();
+      await first.getByText('Conflict 2 of 2').waitFor();
+      await first.getByText(/Draft saved on this device/).waitFor();
+      expect(await button('Save merged text').isDisabled()).toBe(true);
+      first.once('dialog', dialog=>void dialog.accept());
+      await first.reload();
+      await mount(first,alice,merge);
+      await button('Review latest changes').click();
+      await first.getByText('Conflict 2 of 2').waitFor();
+      expect(await button('Save merged text').isDisabled()).toBe(true);
+      await button('Keep mine').click();
+      expect(await merge.inputValue()).toBe('😀 Shared notes!');
+      await button('Save merged text').click();
+      await second.getByText(/Revision 5 · Saved/).waitFor();
+      await second.getByRole('button',{name:'Visual'}).click();
+      expect(await field(second).textContent()).toBe('😀 Shared notes!');
+      const [head]=await live.getHistory(docId,admin,{limit:1});
+      expect(head).toMatchObject({revision:5,content:'😀 Shared notes!',author:'alice'});
+    } finally {await browser.close();}
+    expect(errors).toEqual([]);
+  },60000);
+
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('reviews older revisions over Netron, rejects a stale restore and pushes a new revision to both editors', async () => {
+    const { launchResearchBrowser, mount, field, insert } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+    const a = await room({}), b = await room({ peer: a });
+    const browser = await launchResearchBrowser(a.port);
+    const errors: string[] = [];
+    try {
+      const context = await browser.newContext();
+      context.setDefaultTimeout(10000);
+      const tab = async (userId: string, port: number) => {
+        const page = await context.newPage();
+        page.on('pageerror', e => errors.push(e.message));
+        await page.goto('http://127.0.0.1:' + a.port + '/');
+        await mount(page,{docId,userId,port,corpusId:a.options.corpusId});
+        return page;
+      };
+      const alice = await tab('alice', a.port), bob = await tab('bob', b.port);
+      const button = (name:string) => alice.getByRole('button',{ name, exact:true });
+      await alice.setViewportSize({width:360,height:720});
+      await alice.emulateMedia({colorScheme:'dark'});
+      await insert(bob,'end',' v2');
+      await alice.getByText(/Revision 2 · Saved/).waitFor();
+      await button('History').click();
+      const dialog=alice.getByRole('dialog',{name:'Revision history'});
+      await dialog.locator('ins').filter({hasText:'v2'}).waitFor();
+      await button('Restore this revision').click();
+      await button('Confirm restore').waitFor();
+      await insert(bob,'end',' v3');
+      await dialog.getByText(/saved document changed/).waitFor();
+      expect(await button('Confirm restore').count()).toBe(0);
+      await button('Reload latest revisions').click();
+      await button('Revision 2').click();
+      await button('Compare other revisions with this one').click();
+      await button('Revision 1').click();
+      await dialog.locator('ins').filter({hasText:'v2'}).waitFor();
+      expect(await dialog.locator('ins').allTextContents()).toEqual([' v2']);
+      expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
+      await button('Preview').click();
+      await dialog.getByText(seed,{exact:true}).waitFor();
+      await button('Restore this revision').click();
+      await button('Confirm restore').click();
+      await dialog.waitFor({state:'hidden'});
+      for(const tab of [alice,bob]) {
+        await tab.getByText(/Revision 4 · Saved/).waitFor();
+        expect(await field(tab).textContent()).toBe(seed);
+      }
+      await button('History').click();
+      await dialog.getByText('Restored from revision 1').waitFor();
+      await button('Close history').click();
+      const versions=await a.live.getHistory(docId,admin,{limit:4});
+      expect(versions.map(v=>v.content)).toEqual([seed,seed+' v2 v3',seed+' v2',seed]);
+      expect(versions[0]!.author).toBe('alice');
+    } finally {await browser.close();}
+    expect(errors).toEqual([]);
+  },60000);
+
   it.runIf(process.env.PRISM_CHROMIUM_PATH)('publishes a continued table column atomically from page two and restores it on undo', async () => {
     const { launchResearchBrowser, mount } = await import('../../prism/tests/fixtures/research-editor-browser.js');
     const a = await room({}), b = await room({ peer: a });

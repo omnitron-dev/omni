@@ -54,7 +54,9 @@ Close or revoke each document that is leaving the authorized workspace.
   After authorization, let the author select a saved slot to resume.
 - The checkpoint includes the base text, its revision and SHA-256, the local
   text, ordered UTF-16 edits, the outstanding operation ID, editing limits
-  and any merge in progress. A lost acknowledgement can be reconciled
+  and any merge in progress. For a three-way review the checkpoint also
+  stores the common ancestor, verified remote ranges and decisions on
+  individual overlaps. A lost acknowledgement can be reconciled
   using the original ID. A human merge still needs confirmation.
 - `session.getSnapshot().storage` describes the local copy. `saved` confirms
   the IndexedDB commit. Check `pending` separately for server delivery.
@@ -80,7 +82,8 @@ A disconnected device cannot learn about a remote permission change until
 it reconnects. The server checks authorization before returning or committing
 edits.
 
-The base, local copy and optional merge each have an 8 MiB UTF-8 ceiling.
+The base, local copy, optional common ancestor and optional merge each
+have an 8 MiB UTF-8 ceiling.
 A checkpoint accepts up to 4,096 pending edits and 8 MiB of combined insertions.
 The server may set smaller editing limits. Browser quota, user storage
 settings and site-data eviction also apply.

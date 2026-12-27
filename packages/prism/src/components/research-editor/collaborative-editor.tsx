@@ -12,18 +12,23 @@ import {
 } from 'react';
 import { Box, Button, Stack, Typography } from '@mui/material';
 import { ErrorBoundary } from '../error-boundary/error-boundary.js';
+import { ConfirmDialog } from '../confirm-dialog/confirm-dialog.js';
 import { ResearchEditor, type ResearchEditorProps } from './editor.js';
-import { ResearchComparison } from '../research/comparison.js';
+import { ResearchComparison, type ResearchComparisonProps } from '../research/comparison.js';
+import { historyLabels, RevisionDialog } from './revision-dialog.js';
+import { ConflictPicker, conflictLabels } from './conflict-picker.js';
 import { ResearchDocument } from '../research/document.js';
 import { researchLimits } from '../research/parse.js';
 import { ResearchArticle, type ResearchArticleProps } from '../research/article-view.js';
 import { ArticleEditor, defaultWindowLabels } from './article-editor.js';
 import { createResearchArticleAsync, type ResearchArticleIndex } from '../research/article.js';
 import type { ResearchCollaboration, ResearchCollaborationState } from './collaboration.js';
-import { compareVersions, fieldEdit, fieldValue, sourceOffset } from './source-input.js';
+import { comparisonRanges, fieldEdit, fieldValue, sourceOffset } from './source-input.js';
 import './editor.css';
 
 const defaults = {
+  ...historyLabels,
+  ...conflictLabels,
   ...defaultWindowLabels,
   source: 'Markdown source',
   visual: 'Visual',
@@ -59,6 +64,11 @@ const defaults = {
   local: 'Your draft',
   merged: 'Merged Markdown',
   accept: 'Use saved version',
+  discardDraft: 'Discard entire draft',
+  discardWarning: 'This discards all local changes, including edits outside the conflicts. Keep the saved version?',
+  restartWarning: 'This clears your manual result and starts the review again with the original draft.',
+  continueReview: 'Continue reviewing',
+  resetChoices: 'Start over',
   resolve: 'Save merged text',
   refresh: 'Review latest changes',
   stale: 'The saved version changed during review. Your merge is still here.',
@@ -79,6 +89,7 @@ export interface CollaborativeResearchEditorProps {
   >;
   labels?: Partial<Labels>;
   articleLabels?: ResearchArticleProps['labels'];
+  comparisonLabels?: ResearchComparisonProps['labels'];
   sourceProfile?: Profile;
 }
 
@@ -139,29 +150,59 @@ function Review({
   session,
   state,
   labels,
+  comparisonLabels,
 }: {
   session: ResearchCollaboration;
   state: ResearchCollaborationState;
   labels: Labels;
+  comparisonLabels?: ResearchComparisonProps['labels'];
 }) {
   const [review, setReview] = useState(state);
   const [restored, setRestored] = useState(state.merged !== undefined);
-  const merged = state.merged ?? state.source!;
+  const [discard, setDiscard] = useState<'draft' | 'manual'>();
+  const plan = review.mergePlan;
+  const proposed = useMemo(() => plan?.compose([]), [plan]);
+  const merged = state.merged ?? proposed ?? state.source!;
   const stale = review.revisionId !== state.revisionId || review.remote !== state.remote;
   const blocked = restored || stale || state.syncing || !!state.reviewError;
-  const changes = useMemo(() => compareVersions(review.remote!, merged), [review, merged]);
+  const outdated = !!state.decisions && (state.decisions.revision !== review.revision || !plan);
+  const manual = state.merged !== undefined && (!state.decisions || outdated);
+  const picking = !!plan?.conflicts.length && proposed !== undefined && !manual;
+  const choices = state.decisions?.choices ?? Array.from({ length: plan?.conflicts.length ?? 0 }, () => null);
+  const incomplete = outdated || (picking && plan.conflicts.length > 1 && choices.includes(null));
+  const changes = useMemo(() => comparisonRanges(review.remote!, merged), [review, merged]);
   function resolve(text: string) {
     if (session.resolve(review, text)) void session.synchronize();
   }
   return (
     <Stack spacing={1.5}>
       <Typography role="alert">{labels[state.status as 'conflict' | 'rejected']}</Typography>
-      <ResearchComparison
-        before={review.remote!}
-        after={merged}
-        changes={changes}
-        labels={{ before: labels.saved, after: labels.local }}
-      />
+      {picking && (
+        <ConflictPicker
+          key={review.revisionId}
+          plan={plan}
+          labels={labels}
+          comparisonLabels={comparisonLabels}
+          disabled={blocked}
+          choices={choices}
+          onChoose={(next, text) => session.updateMerge(text, { revision: review.revision!, choices: next })}
+        />
+      )}
+      {outdated && !blocked && <Button onClick={() => session.updateMerge(merged)}>{labels.manualMerge}</Button>}
+      {manual && !!plan?.conflicts.length && proposed !== undefined && (
+        <Button disabled={blocked} onClick={() => setDiscard('manual')}>
+          {labels.restart}
+        </Button>
+      )}
+      <details open={!picking}>
+        <summary>{labels.showComparison}</summary>
+        <ResearchComparison
+          before={review.remote!}
+          after={merged}
+          changes={changes}
+          labels={{ ...comparisonLabels, before: labels.saved, after: labels.result }}
+        />
+      </details>
       <label>
         {labels.merged}
         <textarea
@@ -182,6 +223,7 @@ function Review({
             disabled={state.syncing || !!state.reviewError}
             onClick={() => {
               setRestored(false);
+              setDiscard(undefined);
               setReview(state);
             }}
           >
@@ -190,13 +232,31 @@ function Review({
         </Box>
       )}
       <Stack direction="row" useFlexGap sx={{ gap: 1, flexWrap: 'wrap' }}>
-        <Button disabled={blocked} variant="contained" onClick={() => resolve(merged)}>
+        <Button disabled={blocked || incomplete} variant="contained" onClick={() => resolve(merged)}>
           {labels.resolve}
         </Button>
-        <Button disabled={blocked} onClick={() => resolve(review.remote!)}>
+        <Button disabled={blocked} onClick={() => setDiscard('draft')}>
           {labels.accept}
         </Button>
       </Stack>
+      {discard && !stale && (
+        <ConfirmDialog
+          open
+          title={discard === 'draft' ? labels.accept : labels.restart}
+          content={discard === 'draft' ? labels.discardWarning : labels.restartWarning}
+          confirmLabel={discard === 'draft' ? labels.discardDraft : labels.resetChoices}
+          cancelLabel={labels.continueReview}
+          confirmColor="error"
+          disabled={blocked}
+          onClose={() => setDiscard(undefined)}
+          onConfirm={() => {
+            if (blocked) return;
+            setDiscard(undefined);
+            if (discard === 'draft') resolve(review.remote!);
+            else session.updateMerge(undefined);
+          }}
+        />
+      )}
     </Stack>
   );
 }
@@ -286,11 +346,14 @@ function SessionView({
   editor,
   labels: overrides,
   articleLabels,
+  comparisonLabels,
   sourceProfile = 'research',
 }: CollaborativeResearchEditorProps) {
   const labels = useMemo(() => ({ ...defaults, ...overrides }), [overrides]);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const [mode, setMode] = useState(initialMode);
+  const [history, setHistory] = useState(false);
+  const historyPosition = useRef(0);
   const position = useRef(0);
   const [paged, setPaged] = useState(false);
   const { status, revision, pending, syncing, source } = state;
@@ -298,6 +361,8 @@ function SessionView({
   // the single-document threshold. Swapping editors would lose focus.
   if (!paged && source && source.length > researchLimits.source) setPaged(true);
   const closed = status === 'denied' || status === 'missing';
+  if (history && (closed || status === 'conflict' || status === 'rejected' || state.connection === 'disconnected'))
+    setHistory(false);
   useEffect(() => session.connect(autoSave), [session, autoSave]);
   const unsaved = pending > 0;
   const maySend =
@@ -366,10 +431,43 @@ function SessionView({
               {option === 'source' ? labels.edit : labels[option]}
             </Button>
           ))}
+        {session.hasHistory && state.revision !== undefined && !review && (
+          <Button
+            size="small"
+            disabled={status !== 'ready' || state.connection === 'connecting'}
+            aria-haspopup="dialog"
+            onClick={() => {
+              historyPosition.current = 0;
+              setHistory(true);
+            }}
+          >
+            {labels.history}
+          </Button>
+        )}
         <Button variant="outlined" disabled={syncing || state.connection === 'connecting'} onClick={session.refresh}>
           {labels.sync}
         </Button>
       </Stack>
+      {history && !review && state.connection !== 'disconnected' && (
+        <RevisionDialog
+          session={session}
+          state={state}
+          labels={labels}
+          comparisonLabels={comparisonLabels}
+          close={() => setHistory(false)}
+          preview={(content) => (
+            <ErrorBoundary fallback={<Typography role="alert">{labels.previewError}</Typography>}>
+              <ArticlePreview
+                source={content}
+                profile={sourceProfile}
+                position={historyPosition}
+                labels={labels}
+                articleLabels={articleLabels}
+              />
+            </ErrorBoundary>
+          )}
+        />
+      )}
       {state.storage === 'error' && (
         <Typography role="alert">
           {!pending && revision !== undefined ? labels.clearError : labels.storageError}
@@ -387,7 +485,7 @@ function SessionView({
         </Typography>
       )}
       {review ? (
-        <Review session={session} state={state} labels={labels} />
+        <Review session={session} state={state} labels={labels} comparisonLabels={comparisonLabels} />
       ) : (
         source !== undefined &&
         (active === 'preview' ? (

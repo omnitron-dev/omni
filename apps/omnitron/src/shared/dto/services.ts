@@ -455,6 +455,10 @@ export interface IProjectRpcService {
   reviewPreparedStackStart(data: { project: string; stack: string; release: string; digest: string }): Promise<import('./project.js').StackStartReview>;
   reviewPreparedHostBindings(data: { project: string; stack: string; release: string; digest: string; nodeId: string }): Promise<import('./host-bindings.js').HostBindingReview>;
   planRecoveryQualification(data: PlanRecoveryQualificationRequest): Promise<PipelineDef>;
+  planPreservedMigration(data: import('./preserved-migration.js').PlanPreservedMigration): Promise<PipelineDef>;
+  reviewPreservedMigration(data: import('./preserved-migration.js').ReviewPreservedMigration): Promise<import('./preserved-migration.js').MigrationPreview>;
+  applyPreservedMigration(data: import('./preserved-migration.js').ApplyPreservedMigration): Promise<import('../../project/preserved-migration.js').MigrationResult>;
+  preservedMigrationStatus(data: import('./preserved-migration.js').PreservedMigrationStatus): Promise<import('./preserved-migration.js').MigrationStatus | null>;
   checkRelease(data: CheckReleaseRequest): Promise<import('./project.js').ReleaseAdmission>;
   inspectFirstWrite(data: import('./first-write.js').InspectFirstWrite): Promise<import('./first-write.js').FirstWriteInspection>;
   prepareRehearsal(data: import('./first-write.js').PrepareRehearsalRequest): Promise<import('./first-write.js').PrepareRehearsalResult>;

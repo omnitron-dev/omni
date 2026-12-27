@@ -40,7 +40,7 @@ const file = 'src/http/handler.js';
 const first = 'workspace/apps/server/src/migrations/001.js';
 const stampPath = 'dist/native/asset.json';
 const stampBytes = (sourceCommit: string) => JSON.stringify({ sourceCommit, modelRevision: 'fixed' });
-async function issue(id: string, addition: boolean, withGraph = true, staleOutput = false) {
+async function issue(id: string, addition: boolean, withGraph = true, staleOutput = false, direct?: typeof base.omni) {
   const payload = path.join(temp, 'payload-' + id), dir = path.join(storeRoot, id);
   const registry = 'export * from "./migrations/001.js";' + (addition ? '\nexport * from "./migrations/002.js";' : '');
   for (const [root, folder] of [[pkg, 'src'], [payload, 'dist']] as const) {
@@ -80,32 +80,37 @@ async function issue(id: string, addition: boolean, withGraph = true, staleOutpu
     migrations: actual.migrations, artifacts: [artifact, core] };
   const manifestJson = JSON.stringify(producer), sha256 = digest(manifestJson);
   const pin = { release: producer.id, manifestSha256: sha256 };
-  write(registeredRoot, 'selected-release.json', JSON.stringify({ producer: pin, sourceCommit, frameworkCommit: base.omni.commit,
+  if (!direct) write(registeredRoot, 'selected-release.json', JSON.stringify({ producer: pin, sourceCommit, frameworkCommit: base.omni.commit,
     target: { platform: 'linux', arch: 'x64' }, nativeRevision: 'unchanged' }));
-  const revision = commit('select ' + id);
-  const manifest = { ...base, id, project: { repo: origin, commit: revision, directory: consumer }, migrations: {},
+  const revision = direct ? sourceCommit : commit('select ' + id);
+  const manifest = direct ? { ...producer, id, omni: direct, artifacts: [{ ...artifact, app }, core] } :
+    { ...base, id, project: { repo: origin, commit: revision, directory: consumer }, migrations: {},
     imports: [{ sha256, manifestJson }], artifacts: [{ ...artifact, app, origin: { ...pin, app: artifact.app } },
       { ...core, origin: { ...pin, app: core.app } }] };
   const raw = JSON.stringify(manifest);
   write(dir, 'manifest.json', raw);
   const checkout = path.join(temp, id);
   git('worktree', 'add', '--detach', checkout, revision);
-  return { manifest, sourceCommit, input: { release: id, storeRoot, sourceRoot: path.join(checkout, consumer), manifestSha256: digest(raw) } };
+  return { manifest, sourceCommit, input: { release: id, storeRoot, sourceRoot: path.join(checkout, manifest.project.directory), manifestSha256: digest(raw) } };
 }
 
+const lock = (pkg: typeof sdk) => JSON.stringify({
+  lockfileVersion: '9.0', importers: { '.': {} }, packages: { [pkg.name + '@' + pkg.version]: { resolution: { integrity: pkg.integrity } } },
+});
 fs.mkdirSync(repo);
 git('init', '-q');
 git('remote', 'add', 'origin', origin);
-for (const dir of [workspace, registeredRoot]) write(dir, 'pnpm-lock.yaml', JSON.stringify({
-  lockfileVersion: '9.0', importers: { '.': {} }, packages: { [sdk.name + '@' + sdk.version]: { resolution: { integrity: sdk.integrity } } },
-}));
+for (const dir of [workspace, registeredRoot]) write(dir, 'pnpm-lock.yaml', lock(sdk));
 write(pkg, 'package.json', '{"name":"server","type":"module"}');
 write(workspace, 'apps/core/package.json', '{"name":"core","type":"module"}');
+function commitProbe() {
+  write(repo, '.omnitron/recovery-qualification.json', JSON.stringify({ protocol: 3, image: 'sha256:' + digest('image'),
+    recordSets: ['items'], replayRecordSet: 'items' }));
+  write(repo, '.xec/rehearse-post-write.ts', 'throw Error("Do not execute probe in a source review")');
+  return commit('independent probe');
+}
 const a = await issue('before', false), b = await issue('next', true);
-write(repo, '.omnitron/recovery-qualification.json', JSON.stringify({ protocol: 3, image: 'sha256:' + digest('image'),
-  recordSets: ['items'], replayRecordSet: 'items' }));
-write(repo, '.xec/rehearse-post-write.ts', 'throw Error("Do not execute probe in a source review")');
-const probeCommit = commit('independent probe');
+const probeCommit = commitProbe();
 git('switch', '-qc', 'recovery', b.sourceCommit);
 const c = await issue('back', true);
 const change = { app, file, candidateSha256: digest(handler('next')), recoverySha256: digest(handler('back')) };
@@ -274,3 +279,56 @@ it('does not assign a module in a nested package to the outer handler', async ()
     changes: [{ ...change, recoverySha256: digest(handler('nested')) }] });
   await expect(prepareHandlerRecovery({ ...input, recovery: nested.input })).rejects.toThrow('handler-changes');
 }, 60_000);
+
+it('requires independently proven registry releases and exactly the approved handler delta without releaseFrom', async () => {
+  git('switch', '-qc', 'direct', a.sourceCommit);
+  const oldSdk = { ...sdk, version: '0.4.31', integrity: 'sha512-' + Buffer.alloc(64, 2).toString('base64') };
+  write(workspace, 'pnpm-lock.yaml', lock(oldSdk));
+  const old = await issue('direct-old', false, true, false,
+    { ...base.omni, commit: '2'.repeat(40), registry: { packages: [oldSdk] } });
+  write(workspace, 'pnpm-lock.yaml', lock(sdk));
+  const next = await issue('direct-next', true, true, false, base.omni);
+  const probeCommit = commitProbe();
+  git('switch', '-qc', 'direct-recovery', next.sourceCommit);
+  const back = await issue('direct-back', true, true, false, base.omni);
+  function direct(returning: typeof back, manifest: unknown = returning.manifest) {
+    const raw = JSON.stringify(manifest);
+    write(path.join(storeRoot, returning.input.release), 'manifest.json', raw);
+    const recovery = { ...returning.input, manifestSha256: digest(raw) };
+    const document = { ...approval, probeCommit, incumbent: old.input.manifestSha256,
+      candidate: next.input.manifestSha256, recovery: recovery.manifestSha256,
+      changes: [{ app, file, candidateSha256: digest(handler(next.input.release)),
+        recoverySha256: digest(handler(recovery.release)) }],
+      sourceStamps: [{ app: 'core', file: stampPath, candidateSha256: digest(stampBytes(next.sourceCommit)),
+        recoverySha256: digest(stampBytes(returning.sourceCommit)) }] };
+    return { ...request(document), registeredRoot: workspace, incumbent: old.input, candidate: next.input, recovery };
+  }
+  const plan = await prepareHandlerRecovery(direct(back));
+  expect(plan.deploymentAuthorized).toBe(false);
+  expect(plan.expected.addedMigrations).toEqual(['apps/server/src/migrations/002.js']);
+  expect(plan.expected.probe.replayRecordSet).toBe('items');
+  await expect(reviewPostWriteRecovery(direct(back))).rejects.toMatchObject({ reason: 'consumer-source-changed' });
+  await expect(prepareHandlerRecovery(direct(back, { ...back.manifest, omni: old.manifest.omni })))
+    .rejects.toThrow('consumer-inventory');
+  await expect(prepareHandlerRecovery(direct(back, { ...back.manifest, omni: { ...base.omni, commit: '3'.repeat(40) } })))
+    .rejects.toThrow('consumer-sdk-changed');
+  await expect(prepareHandlerRecovery(direct(back, { ...back.manifest, gates: [] }))).rejects.toThrow('producer-gates');
+  await expect(prepareHandlerRecovery(direct(back, { ...back.manifest, builtWith: {
+    ...base.builtWith, target: { ...target, executableSha256: digest('other') },
+  } }))).rejects.toThrow('release-target');
+  await expect(prepareHandlerRecovery(direct(back, { ...back.manifest, artifacts: back.manifest.artifacts.map(item =>
+    item.app === app ? { ...item, inputs: digest('injected') } : item) }))).rejects.toThrow('handler-changes');
+  // Both the source and its requested output change as approved. A second
+  // payload-only change with a fresh, internally valid seal must still fail.
+  write(path.join(temp, 'payload-direct-extra'), 'dist/unreviewed.js', 'throw Error("never execute")');
+  const extra = await issue('direct-extra', true, true, false, base.omni);
+  await expect(prepareHandlerRecovery(direct(extra))).rejects.toThrow('handler-archives');
+  const legacy = await issue('direct-legacy', true, false, false, base.omni);
+  await expect(prepareHandlerRecovery(direct(legacy))).rejects.toThrow('migration-graph-unavailable');
+  write(repo, 'outside.txt', 'changed outside the selected workspace');
+  const unrelated = await issue('direct-unrelated', true, true, false, base.omni);
+  await expect(prepareHandlerRecovery(direct(unrelated))).rejects.toThrow('consumer-source-changed');
+  git('switch', '-qc', 'direct-nonlinear', a.sourceCommit);
+  const nonDescendant = await issue('direct-nonlinear', true, true, false, base.omni);
+  await expect(prepareHandlerRecovery(direct(nonDescendant))).rejects.toThrow('release-lineage');
+}, 120_000);

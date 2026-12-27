@@ -154,9 +154,15 @@ async function inspectStamp(payload: string, name: string, commit: string, closu
       name.split('/').includes('node_modules')) throw Error('Expected a physical asset.json and full producer commit');
   const stamp = await readPhysical(await physicalMember(payload, name), 65536);
   const metadata = stampedHash(stamp, 'sourceCommit', commit);
-  const seal = stampedHash(closure, 'payloadSha256', payloadSha256);
+  const outputsSha256 = await compareOutputs(payload, closure, payloadSha256, new Map([[name, metadata]]));
+  return { sourceCommit: commit, sha256: hash(stamp), outputsSha256 };
+}
+
+/** Compare every extracted member, masking only explicitly verified regular
+ * files and the resulting payload digest in the independently checked seal. */
+async function compareOutputs(payload: string, closure: Buffer, payloadSha256: string, replacements: Map<string, string>) {
+  replacements.set(CLOSURE_FILE, stampedHash(closure, 'payloadSha256', payloadSha256));
   const outputs = createHash('sha256');
-  let matched = false, sealed = false;
   // Keep modes, empty directories, links, dependencies and non-launch members.
   // Never rewrite a file or change the normal frozen payload verifier.
   for await (const entry of archiveEntries(payload)) {
@@ -165,13 +171,15 @@ async function inspectStamp(payload: string, name: string, commit: string, closu
     let evidence: string;
     if (entry.link) evidence = await fs.readlink(entry.file);
     else if (entry.directory) evidence = '';
-    else if (relative === name) { evidence = metadata; matched = true; }
-    else if (relative === CLOSURE_FILE) { evidence = seal; sealed = true; }
+    else if (replacements.has(relative)) {
+      evidence = replacements.get(relative)!;
+      replacements.delete(relative);
+    }
     else evidence = await sha256File(entry.file);
     outputs.update(JSON.stringify([relative, mode, evidence]) + '\n');
   }
-  if (!matched || !sealed) throw Error('Missing physical producer stamp or closure');
-  return { sourceCommit: commit, sha256: hash(stamp), outputsSha256: outputs.digest('hex') };
+  if (replacements.size) throw Error('Missing physical comparison member or closure');
+  return outputs.digest('hex');
 }
 
 /** Reproducible from releaseFileHashes(directory). Sort the complete relative names, independently of traversal order. */
@@ -203,6 +211,22 @@ export async function inspectReleaseArtifact(
   return inspect(releaseId, app, options);
 }
 
+/** Internal direct-release rehearsal. Each approved output is still hashed in
+ * inspection.files, where the caller requires a different digest on return. */
+export async function inspectHandlerArtifact(releaseId: string, app: string, releasesRoot: string,
+  files: readonly { path: string }[]) {
+  const changes = new Map(files.map(file => [file.path, 'reviewed-handler']));
+  if (!changes.size || changes.size !== files.length || [...changes.keys()].some(name =>
+    !/^dist\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.m?js$/.test(name) ||
+    /\/(?:node_modules|migrations)\//.test(name))) throw Error('Invalid reviewed handler outputs');
+  let unchangedSha256: string | undefined;
+  const inspection = await inspect(releaseId, app, { releasesRoot, files }, async (payload, closure, payloadSha256) => {
+    unchangedSha256 = await compareOutputs(payload, closure, payloadSha256, changes);
+  });
+  if (!unchangedSha256 || inspection.producer.chain.length) throw Error('Expected a directly issued handler archive');
+  return { ...inspection, unchangedSha256 };
+}
+
 /** Internal only. Recompute the seal inside the same checked extraction.
  * The public inspection options never accept a callback or expose a path. */
 export async function inspectEsbuildArtifact(releaseId: string, app: string, releasesRoot: string,
@@ -217,7 +241,7 @@ export async function inspectEsbuildArtifact(releaseId: string, app: string, rel
 }
 
 async function inspect(releaseId: string, app: string, options: InspectReleaseArtifactOptions,
-  verifyProfile?: (payload: string) => Promise<void>): Promise<ReleaseArtifactInspection> {
+  verifyProfile?: (payload: string, closure: Buffer, payloadSha256: string) => Promise<void>): Promise<ReleaseArtifactInspection> {
   const input = options.files ?? [];
   if (!Array.isArray(input) || input.length > 64) throw Error('Expected at most 64 distinct release file requests');
   // Snapshot primitives before the first await; callers retain ownership of their arrays/objects.
@@ -295,7 +319,7 @@ async function inspect(releaseId: string, app: string, options: InspectReleaseAr
     }
     const inventory = subtree && await inspectSubtree(payload, subtree.directory);
     const sourceStamp = stamp && await inspectStamp(payload, stamp.path, producer.manifest.project.commit, raw, closure.payloadSha256);
-    await verifyProfile?.(payload);
+    await verifyProfile?.(payload, raw, closure.payloadSha256);
     // Detect any change during requested reads, including private dependency bytes.
     await verify();
     return { manifest: release.manifest, manifestSha256: release.manifestSha256, artifact,

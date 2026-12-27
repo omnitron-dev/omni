@@ -159,6 +159,8 @@ const DAEMON_SOCKET_REQUEST_TIMEOUT = 60_000;
 
 
 export interface DaemonStartOptions {
+  /** Trusted in-process data owner. Never loaded from deployment input or project configuration. */
+  migrationOwner?: import('../project/preserved-owner.js').DataOwnerRegistration;
   /** Internal, private checkpoint from a drained controller; never supplied by an application. */
   backendHandoff?: BackendHandoffState;
   /** Enable file watching — restarts apps on source file changes */
@@ -863,7 +865,7 @@ export class OmnitronDaemon {
     this.startupAbort.signal.throwIfAborted();
 
     // 3. Resolve and expose RPC services via Netron
-    await this.exposeRpcServices(config, this.dc);
+    await this.exposeRpcServices(config, this.dc, options?.migrationOwner);
     this.startupAbort.signal.throwIfAborted();
 
     // Reconcile bookkeeping before any new public listener can admit a
@@ -1278,7 +1280,7 @@ export class OmnitronDaemon {
   // RPC Service Exposure
   // ============================================================================
 
-  private async exposeRpcServices(config: IEcosystemConfig, dc: IDaemonConfig): Promise<void> {
+  private async exposeRpcServices(config: IEcosystemConfig, dc: IDaemonConfig, migrationOwner?: DaemonStartOptions['migrationOwner']): Promise<void> {
     if (!this.app?.netron) return;
 
     const container = this.app.container;
@@ -1440,6 +1442,11 @@ export class OmnitronDaemon {
         });
       }
       projectService.setClusterStop(new StopRecipient(audience, leases, stateStore), this.leaderElection ?? undefined);
+    }
+    if (migrationOwner) {
+      if (!isSlave) throw Error('A preserved migration owner belongs only on the enrolled execution node');
+      const { installMigrationOwner } = await import('../project/preserved-owner.js');
+      projectService.setPreservedMigrationOwner(installMigrationOwner(stateStore, migrationOwner));
     }
     const projectRpcService = new ProjectRpcService(projectService, audit, this.backupWindow);
     projectService.setHostedInfrastructure(() => this.infraService ?? undefined, scope => infraRpcService.drainStackProvisioning(scope));

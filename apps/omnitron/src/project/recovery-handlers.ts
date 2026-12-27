@@ -4,7 +4,7 @@ import { digest, parseStrict } from '../../data/operations/recovery-observations
 import { readLocalGit } from '../release/workspace-source.js';
 import type { ReleaseArtifact } from '../release/manifest.js';
 import { verifyRecoveryConsumerSources } from './recovery-consumer-source.js';
-import { checkRecoveryProof, verifyImportedLineage, type RecoveryInventory } from './recovery-inventory.js';
+import { checkRecoveryProof, verifyHandlerLineage, type RecoveryInventory } from './recovery-inventory.js';
 
 export interface HandlerChange {
   /** Consumer alias and package-relative path of a reviewed, already tracked module. */
@@ -27,11 +27,20 @@ function stampFields(artifact: ReleaseArtifact) {
   return result;
 }
 
+/** The changed source can change its build-input checksum, closure and
+ * independently checked esbuild receipt. It cannot select another entry. */
+function handlerFields(artifact: ReleaseArtifact) {
+  const result = stampFields(artifact);
+  if (result.inputs) Object.assign(result, { inputs: '' });
+  if (result.esbuildRecoverySha256) Object.assign(result, { esbuildRecoverySha256: '' });
+  return result;
+}
+
 function migrationInputs(inventory: RecoveryInventory, app?: string, protectedFiles?: readonly string[]) {
   const result = new Set<string>(protectedFiles);
   for (const artifact of inventory.source.manifest.artifacts) {
     const source = artifact.packageSource;
-    if (!artifact.origin || !source) throw Error('A direct producer is required for each artifact');
+    if (!!artifact.origin !== !!inventory.imported || !source) throw Error('Mixed or missing application producer');
     if (artifact.app === app && protectedFiles?.length) continue;
     if (artifact.esbuildRecoverySha256 !== undefined) throw Error('Explicit esbuild approval required');
     const members = new Set<string>();
@@ -62,12 +71,12 @@ function migrationInputs(inventory: RecoveryInventory, app?: string, protectedFi
   return result;
 }
 
-/** Strictly local rehearsal. Changes must be present on both sides of the
- * releaseFrom boundary, in both full Git comparisons, with exact source pins. */
+/** Every reviewed change must match the full Git comparison. A releaseFrom
+ * boundary requires the same change in both producer and consumer trees. */
 export async function verifyHandlerInputs(before: RecoveryInventory, candidate: RecoveryInventory,
   recovery: RecoveryInventory, root: string, changes: readonly HandlerChange[], stamps: readonly HandlerChange[],
   esbuild?: import('./recovery-esbuild.js').EsbuildReview) {
-  const { left, right } = await verifyImportedLineage(before, candidate, recovery, root);
+  const imported = await verifyHandlerLineage(before, candidate, recovery, root);
   const inventories = [before, candidate, recovery];
   const protectedFiles = esbuild && await checkRecoveryProof('esbuild-recovery', async () => {
     const { verifyEsbuildTriple } = await import('./recovery-esbuild.js');
@@ -83,6 +92,10 @@ export async function verifyHandlerInputs(before: RecoveryInventory, candidate: 
     return files;
   });
   const allowed = new Map<string, HandlerChange>();
+  const comparisons = [
+    ...(imported ? [{ role: 'producer' as const, from: imported.left.source, to: imported.right.source }] : []),
+    { role: 'consumer' as const, from: candidate.source, to: recovery.source },
+  ];
   await checkRecoveryProof('handler-changes', async () => {
     if (!Array.isArray(changes) || !changes.length || changes.length > 256) throw Error('Expected a bounded change list');
     const outputs = new Set<string>(), affected = new Set<string>(), boundaries = new Set<string>();
@@ -108,7 +121,7 @@ export async function verifyHandlerInputs(before: RecoveryInventory, candidate: 
       allowed.set(name, change);
     }
     if (boundaries.size > 512 || [...boundaries].join('').length > 32 * 1024) throw Error('Oversized path set');
-    for (const s of [left.source, right.source, candidate.source, recovery.source]) {
+    for (const s of comparisons.flatMap(({ from, to }) => [from, to])) {
       if (await readLocalGit(s.root, ['--literal-pathspecs', 'ls-tree', '--full-tree', '-rz',
         s.manifest.project.commit, '--', ...boundaries])) throw Error('Nested package boundary');
     }
@@ -117,19 +130,21 @@ export async function verifyHandlerInputs(before: RecoveryInventory, candidate: 
       if (stamps.some(s => s.app === artifact.app)) {
         if (affected.has(artifact.app) || artifact.sha256 === back.sha256 ||
             !isDeepStrictEqual(stampFields(artifact), stampFields(back))) throw Error('Changed asset metadata');
-      } else if (!affected.has(artifact.app) && !isDeepStrictEqual({ ...artifact, origin: null }, { ...back, origin: null }))
+      } else if (affected.has(artifact.app)) {
+        if (!isDeepStrictEqual(handlerFields(artifact), handlerFields(back))) throw Error('Changed handler metadata');
+      } else if (!isDeepStrictEqual({ ...artifact, origin: null }, { ...back, origin: null }))
         throw Error('Unreviewed application bytes changed');
     }
-    if (left.pin.nativeRevision !== right.pin.nativeRevision || left.pin.file !== right.pin.file)
+    if (imported && (imported.left.pin.nativeRevision !== imported.right.pin.nativeRevision ||
+        imported.left.pin.file !== imported.right.pin.file))
       throw Error('Different producer binding');
   });
-  for (const role of ['producer', 'consumer'] as const) {
+  for (const { role, from, to } of comparisons) {
     const pending = new Map(allowed);
-    const from = role === 'producer' ? left.source : candidate.source;
-    const to = role === 'producer' ? right.source : recovery.source;
     await verifyRecoveryConsumerSources(from, to, (file, oldText, newText) => {
-      if (role === 'consumer' && file === left.pin.file)
-        return isDeepStrictEqual(parseStrict(oldText), left.pin.value) && isDeepStrictEqual(parseStrict(newText), right.pin.value);
+      if (imported && role === 'consumer' && file === imported.left.pin.file)
+        return isDeepStrictEqual(parseStrict(oldText), imported.left.pin.value) &&
+          isDeepStrictEqual(parseStrict(newText), imported.right.pin.value);
       const approved = pending.get(file);
       return !!approved && digest(oldText) === approved.candidateSha256 &&
         digest(newText) === approved.recoverySha256 && pending.delete(file);

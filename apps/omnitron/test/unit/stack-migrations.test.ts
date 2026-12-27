@@ -387,6 +387,9 @@ it('reviews a nested SDK importer and binds its linked package and transitive co
   await fs.chmod(path.join(framework, 'index.js'), 0o755);
   await fs.writeFile(path.join(selected, 'package.json'), JSON.stringify({ name, version: '1.0.0', bin: { prism: './cli.js' }, dependencies: { leaf: '1.0.0' } }));
   await fs.writeFile(executable, '#!/usr/bin/env node\nthrow Error("review must not execute this tool");\n', { mode: 0o755 });
+  // An inherited 077 umask would leave mode 0700. pnpm may write a shim
+  // for such a bin instead of the relative symlink under review.
+  await fs.chmod(executable, 0o755);
   await fs.writeFile(path.join(leaf, 'package.json'), '{"name":"leaf","version":"1.0.0"}');
   await fs.writeFile(path.join(leaf, 'index.js'), 'export default 1;');
   await promisify(execFile)('pnpm', ['install', '--offline', '--ignore-scripts'], { cwd: importer, timeout: 10_000 });

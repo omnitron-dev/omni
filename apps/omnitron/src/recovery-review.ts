@@ -9,7 +9,7 @@ import { loadIssuedRecoverySources } from './project/recovery-sources.js';
 import { DeploymentMigrationRefusal, verifyHandlerRehearsalSources, verifyPostWriteRecoveryMigrations } from './project/remote-release-deployment.js';
 import { readRecoveryProbeObject, readRecoveryQualificationRelease, recoveryWorkerInput } from './services/recovery-qualification.js';
 import { retainRecoveryInputs } from './services/recovery-inputs.js';
-import { inspectReleaseArtifact } from './release/artifact-inspection.js';
+import { inspectHandlerArtifact, inspectReleaseArtifact } from './release/artifact-inspection.js';
 import { isReleaseId, type LoadedRelease } from './release/load.js';
 import { verifyRecoveryRepository } from './release/source.js';
 import type { RecoveryReleaseStore } from './shared/dto/project.js';
@@ -224,6 +224,7 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
     if (probe.runner !== 'xec' || !probe.replayRecordSet) throw Error('Protocol 3 required');
     stage = 'handler-archives';
     const outputs = new Map<string, string>();
+    const unchanged = new Map<string, string>();
     const stamped = new Map<string, string>();
     for (const { release } of releases) {
       for (const item of release.manifest.artifacts) {
@@ -232,10 +233,20 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
         const files = release === a.release ? [] : record.changes.filter(change => change.app === item.app)
           .map(change => ({ path: handlerOutput(change.file) }));
         const stamp = release === a.release ? undefined : stamps.find(s => s.app === item.app);
-        const inspection = await inspectReleaseArtifact(release.id, item.app, { releasesRoot: path.dirname(release.root), files,
-          ...(stamp && { sourceStamp: { path: stamp.file, manifestSha256: release.manifestSha256, artifactSha256: item.sha256 } }) });
+        const releasesRoot = path.dirname(release.root);
+        const inspection = !item.origin && files.length
+          ? await inspectHandlerArtifact(release.id, item.app, releasesRoot, files)
+          : await inspectReleaseArtifact(release.id, item.app, { releasesRoot, files,
+            ...(stamp && { sourceStamp: { path: stamp.file, manifestSha256: release.manifestSha256, artifactSha256: item.sha256 } }) });
         if (inspection.manifestSha256 !== release.manifestSha256 || inspection.artifact.sha256 !== item.sha256 ||
-            inspection.producer.manifestSha256 !== item.origin?.manifestSha256) throw Error('Different artifact');
+            inspection.producer.manifestSha256 !== (item.origin?.manifestSha256 ?? release.manifestSha256)) throw Error('Different artifact');
+        if ('unchangedSha256' in inspection) {
+          if (typeof inspection.unchangedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(inspection.unchangedSha256))
+            throw Error('Missing unchanged archive proof');
+          if (release === b.release) unchanged.set(item.app, inspection.unchangedSha256);
+          else if (unchanged.get(item.app) !== inspection.unchangedSha256 || !unchanged.delete(item.app))
+            throw Error('Unreviewed handler archive output changed');
+        }
         if (stamp) {
           const evidence = inspection.sourceStamp;
           const candidate = release === b.release;
@@ -254,7 +265,7 @@ async function handlerInputs(request: HandlerRecoveryRequest) {
         }
       }
     }
-    if (stamped.size) throw Error('Unpaired source stamp');
+    if (stamped.size || unchanged.size) throw Error('Unpaired recovery archive comparison');
     const read = (s: typeof a) => readRecoveryQualificationRelease(s.release, s.root);
     const expected = { project: record.project, stack: record.stack, nodeId: record.nodeId, probe, addedMigrations,
       incumbent: await read(a), candidate: await read(b), recovery: await read(c) };
@@ -315,3 +326,11 @@ export async function reviewHandlerRecovery(request: HandlerRecoveryRequest, pro
     approvalSha256, verifier, transcriptSha256: result.transcriptSha256,
     phases: result.phases, replayPairs: result.replayPairs };
 }
+
+/** Host-side contract for the enrolled data owner. No application or RPC can
+ * install a driver through a migration request. */
+export type { DataOwnerRegistration, InstalledMigrationOwner, OwnerCall, RetainedStop } from './project/preserved-owner.js';
+export type { MigrationRole, MigrationStep, MigrationCommand, MigrationContext, MigrationLayout,
+  MigrationObservation, MigrationReceipt, MigrationResult, MigrationSettlement } from './project/preserved-migration.js';
+export type { PlanPreservedMigration, ReviewPreservedMigration, ApplyPreservedMigration,
+  MigrationPreview, PreservedMigrationStatus, MigrationStatus } from './shared/dto/preserved-migration.js';

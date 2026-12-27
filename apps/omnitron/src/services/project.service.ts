@@ -194,6 +194,14 @@ import type { LoadedRelease } from '../release/load.js';
 import { readArchiveInfrastructure } from '../release/infrastructure.js';
 import { releaseArtifactOrigins, requestOnlyArtifactOrigins } from '../release/origin.js';
 import type { DeclaredConfig } from '../project/declared-config.js';
+import type { ApplyPreservedMigration, MigrationPreview, MigrationStatus, PlanPreservedMigration, PreservedMigrationRequest,
+  PreservedMigrationStatus, ReviewPreservedMigration } from '../shared/dto/preserved-migration.js';
+import { beforeStart, hash as migrationDigest, reviewPreservedMigration, runPreservedMigration,
+  settleMigration, type MigrationSettlement } from '../project/preserved-migration.js';
+import { PreservedMigrationJournal } from '../project/preserved-migration-journal.js';
+import { assertOwnerLaunch, receiveOwnerCall, remoteMigrationOwner, type OwnerBinding, type OwnerCall } from '../project/preserved-owner.js';
+import { matchesMigrationGenerations, publishPreservedPlacement } from '../project/preserved-placement.js';
+import { preservedMigrationInputs, qualifyPreservedMigration } from '../project/preserved-qualification.js';
 
 import type { SyncService } from './sync.service.js';
 import type { InfrastructureService, InfrastructureStartMode } from '../infrastructure/infrastructure.service.js';
@@ -4412,10 +4420,15 @@ export class ProjectService extends EventEmitter {
     return this.inspectRemoteReleaseSource(scope.project, scope.stack, release, first.input);
   }
 
-  private async releaseDeploymentSources(project: string, stack: string, release: string) {
+  private async releaseDeploymentSources(project: string, stack: string, release: string, resumeMigration?: string) {
     const scope = { project, stack }, journal = new StackTargets(this.daemonStateStore);
     const scopeKey = stackExecutionKey(scope);
-    this.migrations.assertIdle(scope);
+    if (resumeMigration === undefined) this.migrations.assertIdle(scope);
+    else {
+      const claim = new PreservedMigrationJournal(this.daemonStateStore).read(resumeMigration);
+      if (!claim || claim.project !== project || claim.stack !== stack || claim.events.at(-1)?.kind === 'finished')
+        throw Error('Only the owning unresolved preserved migration can reopen sources');
+    }
     if (this.startsInFlight.has(scopeKey) || this.stopsInFlight.has(scopeKey) || this.rereading?.has(project) ||
         this.ownershipFrozen || this.resumingInstalled || this.reconcilingStacks)
       throw Error('Wait for the current lifecycle operation before reviewing a release');
@@ -4440,6 +4453,194 @@ export class ProjectService extends EventEmitter {
 
   setRecoveryQualificationProvider(provider: NonNullable<ProjectService['recoveryPipelines']>): void {
     this.recoveryPipelines = provider;
+  }
+
+  private migrationOwner?: OwnerBinding;
+
+  /** Only the installed data owner can supply writer fencing and release-specific checks.
+   * No command, SQL, path, executable or adapter registration comes from an RPC. */
+  setPreservedMigrationOwner(binding: OwnerBinding) {
+    if (this.migrationOwner) throw Error('A migration owner is already registered');
+    this.migrationOwner = binding;
+  }
+
+  receivePreservedMigration(call: OwnerCall) {
+    return receiveOwnerCall(this.migrationOwner, call);
+  }
+
+  private async migrationSources(input: PreservedMigrationRequest, resume?: string) {
+    const { project, stack, release, recoveryRelease, probeCommit, approval, approvalSha256 } = input;
+    const scope = { project, stack };
+    const { assertReleaseId } = await import('../release/load.js');
+    assertReleaseId(release);
+    assertReleaseId(recoveryRelease);
+    if (!this.recoveryPipelines || (approval === undefined) !== (approvalSha256 === undefined) ||
+      (approval !== undefined && (typeof approval !== 'string' || Buffer.byteLength(approval) > 131072 ||
+        createHash('sha256').update(approval).digest('hex') !== approvalSha256)))
+      throw Error('Native migration qualification and exact handler approval bytes are required');
+    const pipelines = this.recoveryPipelines;
+    const { journal, before, placement, selected, baseline, previous, next, previousDeclarationCommit } =
+      await this.releaseDeploymentSources(project, stack, release, resume);
+    if (!placement.activated || !placement.confirmation || placement.handoff || previousDeclarationCommit ||
+        placement.registration !== baseline.fingerprint || previous.receipt.digest !== selected.prepared ||
+        before.nodes.length !== 1 || !before.nodes[0]?.applications || before.nodes[0].nodeId !== selected.nodeId ||
+        before.nodes[0].host !== selected.host || before.nodes[0].port !== selected.port)
+      throw Error('Preserved migration requires one confirmed, unchanged immutable placement');
+    const recovery = await this.replacementSource(scope, recoveryRelease, selected.nodeId, baseline.fingerprint);
+    const source = { incumbent: previous, candidate: next, recovery };
+    const owner = previous.admitted.ownerFingerprint;
+    if (!owner || Object.values(source).some(item => item.admitted.ownerFingerprint !== owner ||
+        item.target.pin !== selected.pin || item.receipt.nodeId !== selected.nodeId))
+      throw Error('Migration requires the same execution owner and recipient for all releases');
+    const registeredRoot = baseline.registration.path;
+    const store = (s: RecoverySource) => ({ storeRoot: path.dirname(s.admitted.root), sourceRoot: s.opened.sourceRoot,
+      release: s.receipt.release, manifestSha256: s.receipt.manifestSha256 });
+    const sources = { ...scope, ...source, registeredRoot, probeCommit, nodeId: selected.nodeId,
+      selection: placement.receipt.digest, sshFingerprint: previous.receipt.sshFingerprint, revision: before.revision,
+      generations: Object.fromEntries(placement.confirmation.apps.map(a => [a.name, a.generation])),
+      ...(approval !== undefined && { handler: { registeredRoot, apps: next.admitted.files.map(file => file.app),
+        incumbent: store(previous), candidate: store(next), recovery: store(recovery),
+        approval: Buffer.from(approval), approvalSha256: approvalSha256! } }) };
+    const recheck = () => {
+      const key = stackExecutionKey(scope);
+      if (this.recoveryPipelines !== pipelines || journal.inspect(scope).revision !== before.revision ||
+          this.registeredRemoteScope(project, stack).fingerprint !== baseline.fingerprint ||
+          this.remoteDeployments?.has(key) || this.startsInFlight.has(key) || this.stopsInFlight.has(key) ||
+          this.rereading?.has(project) || this.ownershipFrozen || this.resumingInstalled || this.reconcilingStacks)
+        throw Error('Migration authority, enrollment or placement changed');
+      this.placementRecipient(selected.nodeId, selected);
+    };
+    recheck();
+    return { scope, before, placement, selected, pipelines, sources, source, owner, recheck };
+  }
+
+  async planPreservedMigration(input: PlanPreservedMigration) {
+    const { sources, pipelines, recheck } = await this.migrationSources(input);
+    const expected = await preservedMigrationInputs(sources);
+    const definition = await pipelines.recoveryQualificationDefinition(expected, input.qaNodeId);
+    recheck();
+    return definition;
+  }
+
+  private async migrationReview(input: ReviewPreservedMigration, resume?: string, issued = false) {
+    const sources = await this.migrationSources(input, resume);
+    const { scope, selected, source, placement, recheck, pipelines } = sources;
+    const qualification = await qualifyPreservedMigration({ ...sources.sources, pipelines, runId: input.runId });
+    const owner = remoteMigrationOwner(call => {
+      if (call.kind === 'settle') return this.acknowledgeMigration(scope, call.settlement);
+      recheck();
+      return this.callStackTarget(scope, selected, 'OmnitronProject', 'receivePreservedMigration', call);
+    });
+    const plan = await reviewPreservedMigration(qualification, owner);
+    if (plan.layout.owner !== sources.owner) throw Error('Unrecognized execution owner');
+    if (!issued) {
+      const { project, stack } = scope;
+      const original = await this.observeSelectedOwner(scope, selected, source.incumbent,
+        () => this.withRemoteAppStatuses(project, this.getStack(project, stack)));
+      if (original.phase !== 'running' || !original.containers.length || !placement.confirmation)
+        throw Error('A running source with retained infrastructure is required');
+      const state = await owner.observe(plan);
+      beforeStart(plan, state);
+      assertOwnerLaunch(plan, state, provisionedInventory(original.containers), placement.confirmation.apps);
+      if (!matchesMigrationGenerations(placement.confirmation, original.apps))
+        throw Error('Serving generations changed since the current selection was confirmed');
+    }
+    recheck();
+    return { ...sources, owner, qualification, plan };
+  }
+
+  async reviewPreservedMigration(input: ReviewPreservedMigration): Promise<MigrationPreview> {
+    const { plan, qualification: q } = await this.migrationReview(input);
+    const { writers, applications, inventory, restoreProof, schemas, databases, dataIdentity, launches, owner } = plan.layout;
+    return { project: q.project, stack: q.stack, nodeId: q.nodeId, runId: q.runId, probeCommit: q.probeCommit,
+      incumbent: q.incumbent.id, release: q.candidate.id, recoveryRelease: q.recovery.id,
+      ...(q.approvalSha256 && { approvalSha256: q.approvalSha256 }),
+      digest: plan.digest, inventory, infrastructure: plan.layout.infrastructure, writers, applications, restoreProof, proofDigest: q.proofDigest,
+      addedMigrations: q.addedMigrations, replayRecordSet: q.replayRecordSet, recordSets: q.recordSets,
+      selection: q.selection, revision: q.revision, generations: q.generations, owner, dataIdentity, launches, databases,
+      endpointsDigest: migrationDigest(plan.layout.endpoints), manifests: { incumbent: q.incumbent.manifestSha256,
+        candidate: q.candidate.manifestSha256, recovery: q.recovery.manifestSha256 },
+      schemas: schemas.map(s => ({ history: s.history, physical: s.physical, applied: s.applied, repairs: s.repairs ?? [] })) };
+  }
+
+  preservedMigrationStatus(input: PreservedMigrationStatus): MigrationStatus | null {
+    const row = new PreservedMigrationJournal(this.daemonStateStore).read(input.operationId);
+    if (!row || input.project !== row.project || input.stack !== row.stack) return null;
+    const { operationId, review, revision, events } = row;
+    return { operationId, review, revision, events };
+  }
+
+  private async acknowledgeMigration(scope: StackExecutionScope, settlement: MigrationSettlement) {
+    const targets = new StackTargets(this.daemonStateStore);
+    const current = targets.inspect(scope);
+    const selected = current.placement?.selected;
+    if (!selected || !current.placement?.activated || !current.placement.confirmation ||
+        current.placement.registration !== this.registeredRemoteScope(scope.project, scope.stack).fingerprint ||
+        this.daemonStateStore.kvGetSync('preserved-selection:' + settlement.operationId, { strict: true }) !==
+          migrationDigest({ current, settlement }))
+      throw Error('The migration selection changed before acknowledgement');
+    this.placementRecipient(selected.nodeId, selected);
+    const ack = await this.callStackTarget(scope, selected, 'OmnitronProject', 'receivePreservedMigration',
+      { kind: 'settle', settlement });
+    if (!isDeepStrictEqual(current, targets.inspect(scope)))
+      throw Error('The migration placement changed during acknowledgement');
+    return ack as string;
+  }
+
+  @RecoveryMutation()
+  async applyPreservedMigration(input: ApplyPreservedMigration) {
+    const { operationId, review, project, stack } = input;
+    const journal = new PreservedMigrationJournal(this.daemonStateStore);
+    const prior = journal.read(operationId);
+    if (prior && (prior.review !== review || prior.project !== project || prior.stack !== stack))
+      throw Error('Migration operation belongs to a different review');
+    if (prior && prior.events.at(-1)?.kind === 'selected') {
+      // The source has changed. Rehearsing again against it would reinterpret
+      // the original intent. Only settle the already-committed decision.
+      const scope = { project, stack };
+      const release = new StackTargets(this.daemonStateStore).inspect(scope).placement?.selected?.release;
+      if (!release || this.daemonStateStore.kvGetSync('preserved-request:' + operationId, { strict: true }) !== migrationDigest(input))
+        throw Error('The migration settlement requires the original request and selection');
+      return settleMigration(journal, prior, { settle: decision => this.acknowledgeMigration(scope, decision) }, release);
+    }
+    if (prior?.events.at(-1)?.kind === 'finished') {
+      journal.open(prior);
+      throw Error('Migration is complete. Inspect its recorded status');
+    }
+    const { before, scope, placement, selected, recheck, source, qualification, plan, owner } =
+      await this.migrationReview(input, prior?.operationId, !!prior?.events.length);
+    if (plan.digest !== review) throw Error('Preserved migration review changed');
+    return runPreservedMigration(qualification, {
+      owner, journal,
+      guard: async () => {
+        recheck();
+        for (const item of Object.values(source)) await item.opened.verifyTree();
+        recheck();
+      },
+      publish: async (command, result) => {
+        const original = await owner.retainedStop(plan, command);
+        const target = source[command.target], pin = qualification[command.target];
+        const identity = { id: pin.id, manifestSha256: pin.manifestSha256 };
+        const info = await this.askNodes(project, { ...this.getStack(project, stack), selectedRelease: identity });
+        const confirmation = launchConfirmation(info.info, identity, selected.nodeId, new Date().toISOString());
+        const observed = await this.callStackTarget(scope, selected, 'OmnitronProject', 'inspectNodeStackStop',
+          { project, stack, applications: true }) as NodeStackStopInventory;
+        this.validateStopInventory({ project, stack, applications: true }, observed);
+        if (observed.execution?.phase !== 'running' || !matchesMigrationGenerations(confirmation, observed.execution.apps))
+          throw Error('The enrolled owner has not confirmed the live launch');
+        assertOwnerLaunch(plan, result.after, provisionedInventory(observed.containers), confirmation.apps);
+        recheck();
+        return () => {
+          publishPreservedPlacement(this.daemonStateStore, placement, before.revision, plan, command,
+            result, target.receipt, original, confirmation, recheck);
+          const current = new StackTargets(this.daemonStateStore).inspect(scope);
+          const settlement: MigrationSettlement = { project, stack, operationId, review, evidence: migrationDigest(result),
+            step: command.target === 'candidate' ? 'accepted' : 'returned' };
+          this.daemonStateStore.kvSetSync('preserved-selection:' + operationId, migrationDigest({ current, settlement }));
+          this.daemonStateStore.kvSetSync('preserved-request:' + operationId, migrationDigest(input));
+        };
+      },
+    }, { operationId, review });
   }
 
   private async recoveryQualification(scope: StackExecutionScope, previous: RecoverySource, next: RecoverySource,

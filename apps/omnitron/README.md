@@ -914,6 +914,16 @@ Both the deploy dialog and explicit placement changes require a migration histor
 
 On `main` after 0.4.18, prepare a distinct return release when the incumbent predates the candidate schema. An administrator can generate the native qualification Pipeline for the prepared releases, the application probe at its full Git commit, and an enrolled isolated QA node. Run it through the ordinary Pipeline workflow. Retain the successful run ID with the release and probe commit.
 
+### Apply reviewed additions while retaining infrastructure
+
+For an immutable stack on one enrolled recipient, use the
+[operator procedure](../../.xec/release/migrate-release.md) and the
+[data owner contract](./PRESERVED-MIGRATIONS.md). The controller can
+return applications to a verified compatible release after new writes.
+It keeps the existing databases, volumes and containers. Writers pause
+during the change. A backup and a successful isolated rehearsal are
+prerequisites. Ordinary deployments still reject incompatible history.
+
 ### Check three issued releases offline
 
 Use the SDK to check source eligibility before reserving a QA node. The
@@ -1088,12 +1098,33 @@ uses the same four keys with the path and exact hashes of one `asset.json`
 per otherwise unchanged application. These applications must be distinct
 from the changed handlers and pass the output comparison described above.
 
-Both producer and consumer Git comparisons must account for every reviewed
-edit. Each changed handler needs a changed compiled counterpart under
+For applications imported through `releaseFrom`, both producer and
+consumer Git comparisons must account for every reviewed edit.
+Each changed handler needs a changed compiled counterpart under
 `dist/`. All migrations must be covered by the declared program inputs.
 The graphs must retain their edges and one-to-one module layout from
 `src/` to `dist/`. Migration inputs, package boundaries, native revision
 and static inventory remain protected.
+
+For directly issued applications, submit the same three pinned releases
+and approval using their own application names. All three must be direct
+registry builds, with complete passing gates, matching execution targets,
+verified Git history and an exact SDK package inventory from each committed
+pnpm lock. Both the candidate and the return release must descend from
+the incumbent. They must use the same SDK and preserve the same expanded
+migration history. The incumbent can use a different verified registry SDK.
+Mixing direct and imported applications in one rehearsal is unsupported.
+
+The direct review compares the whole candidate and return Git trees.
+Every difference must match a named handler and its two reviewed hashes.
+For protocol 1, the verifier checks each changed compiled output and
+compares every other archive member, including dependencies, file modes,
+empty directories, links and launch metadata. Only the verified payload
+digest in the closure seal can vary with those outputs. Unreviewed
+generated files such as changed source maps cause a refusal. Protocol 2
+requires the independently sealed esbuild evidence described below on
+all three releases. An absent migration graph cannot be reconstructed
+from a closure digest.
 
 Preparation returns the pinned `verifier` and `input` for the existing
 `omnitron pipeline qualify-recovery --json <verifier> <input>` worker.

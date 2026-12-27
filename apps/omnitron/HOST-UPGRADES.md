@@ -447,6 +447,13 @@ Use a matching controller and Xec version for this operation.
 
 ### Qualify migration recovery
 
+For a reviewed additive change on one immutable recipient, see
+[preserved migration admission and failure handling](./PRESERVED-MIGRATIONS.md).
+The application owner must support writer fencing, durable execution
+receipts and protected record replay. Direct registry builds with reviewed
+handler changes use the committed SDK inventories and the same candidate
+and return SDK. The vendor workflow below applies to vendored inputs.
+
 For schema changes, retain the previous issuer receipt as SERVING.json.
 When a return build needs a different vendored SDK, check its proposed inputs
 against the exact candidate commit before writing any consumer files.

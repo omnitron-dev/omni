@@ -113,6 +113,22 @@ export class StackTargets {
       return { ...state, revision: state.revision + 1, placement: { ...state.placement, activated: true, ...(confirmation && { confirmation }) } };
     });
   }
+  /** A rejected migration left the original schema and selection intact, but
+   * the relaunched processes have new identities. Never inherit old journals. */
+  confirmRelaunch(scope: StackExecutionScope, revision: number, selection: string, confirmation: StackLaunchConfirmation): void {
+    this.store.kvUpdateSync<TargetState>(this.key(scope), current => {
+      const state = read(current, scope), placement = state.placement, source = placement?.selected;
+      if (!placement?.activated || placement.handoff || !source || !placement.confirmation ||
+          placement.receipt.digest !== selection || state.revision !== revision || revision === Number.MAX_SAFE_INTEGER ||
+          source.release !== confirmation.id || source.manifestSha256 !== confirmation.manifestSha256 ||
+          confirmation.nodeId !== source.nodeId || confirmation.node !== stackNodeKey(source.host, source.port) ||
+          !confirmation.apps.length || confirmation.apps.length !== placement.confirmation.apps.length ||
+          placement.confirmation.apps.some(old => !confirmation.apps.some(a => a.name === old.name) ||
+            confirmation.apps.some(a => a.generation === old.generation)))
+        throw Error('The retained incumbent or its application set changed before relaunch confirmation');
+      return { ...state, revision: revision + 1, placement: { ...placement, confirmation } };
+    });
+  }
   confirmStopped(scope: StackExecutionScope, revision: number): void {
     this.store.kvUpdateSync<TargetState>(this.key(scope), current => {
       const state = read(current, scope);

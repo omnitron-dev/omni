@@ -19,7 +19,7 @@ export interface EsbuildReview {
 }
 
 async function inspectVersion(inventory: RecoveryInventory, pins: EsbuildPins, store: EsbuildReview['stores'][number]) {
-  const producer = inventory.imported!.source;
+  const producer = inventory.imported?.source ?? inventory.source;
   const { project, builtWith } = producer.manifest;
   // Historical builders could not seal a replay. A development build on
   // the introducing branch must identify its clean source revision as well.
@@ -32,10 +32,10 @@ async function inspectVersion(inventory: RecoveryInventory, pins: EsbuildPins, s
   const artifact = consumer.artifacts.find(a => a.app === pins.app);
   const source = artifact?.packageSource;
   const programs = source?.migrationPrograms;
-  if (!artifact?.origin || !artifact.esbuildRecoverySha256 || artifact.launch?.mode !== 'bootstrap' ||
+  if (!artifact || !!artifact.origin !== !!inventory.imported || !artifact.esbuildRecoverySha256 || artifact.launch?.mode !== 'bootstrap' ||
       artifact.requestOnlyLaunch || !source || !programs?.length ||
       consumer.artifacts.some(a => a !== artifact && a.esbuildRecoverySha256 !== undefined))
-    throw Error('Expected one directly imported esbuild application with one launch');
+    throw Error('Expected one verified esbuild application with one launch');
   const workspace = (project.workspace ?? project.directory) || '.';
   const directory = posix.relative(workspace, source.directory) || '.';
   const entries = await rebuildEntries({ repository: producer.root, commit: project.commit,
@@ -54,7 +54,8 @@ async function inspectVersion(inventory: RecoveryInventory, pins: EsbuildPins, s
     throw Error('Unaccounted or erased migration');
   const { inspection, proof } = await inspectEsbuildArtifact(consumer.id, pins.app, store.root, entries, artifact.esbuildRecoverySha256);
   if (inspection.manifestSha256 !== store.manifestSha256 || inspection.artifact.sha256 !== artifact.sha256 ||
-      inspection.producer.manifestSha256 !== artifact.origin.manifestSha256 || proof.dependenciesSha256 !== pins.dependenciesSha256)
+      inspection.producer.manifestSha256 !== (artifact.origin?.manifestSha256 ?? store.manifestSha256) ||
+      proof.dependenciesSha256 !== pins.dependenciesSha256)
     throw Error('Unapproved esbuild application or dependency bytes');
   const protectedFiles = [...entries.migrationInputs].map(name => posix.join(workspace, name));
   protectedFiles.push(...programs.map(program => posix.join(source.directory, program.release)));

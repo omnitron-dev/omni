@@ -5,7 +5,7 @@ import { digest, encoded, parseStrict, recoveryHistory } from '../../data/operat
 import { readFrameworkLayout } from '../release/layout.js';
 import type { ReleaseManifest } from '../release/manifest.js';
 import { committedMigrationSources, releaseMigrationSources } from '../release/migrations.js';
-import { artifactReleaseContexts, importedReleaseRefusal } from '../release/origin.js';
+import { artifactReleaseContexts, assertImportableArtifact, importedReleaseRefusal } from '../release/origin.js';
 import { assertReleaseTarget } from '../release/target-runtime.js';
 import { readLocalGit, releaseLocation, releaseWorkspaceDirectory } from '../release/workspace-source.js';
 import { RecoveryInputDifference, verifyRecoveryConsumerSources } from './recovery-consumer-source.js';
@@ -48,20 +48,20 @@ export async function checkRecoveryProof<T>(stage: ProofStage, read: () => T | P
 
 /** Reproduce the builder's lock selection rather than guessing the workspace
  * from the first package. All paths below the Git root use POSIX separators. */
-async function scope(repository: string, manifest: ReleaseManifest, imported: boolean, historical: boolean) {
+async function scope(repository: string, manifest: ReleaseManifest, requireRegistry: boolean, historical: boolean) {
   const dir = configuration(manifest), prefix = workspace(manifest), commit = manifest.project.commit;
   // Legacy first-party repository roots have no workspace boundary to infer.
   await checkRecoveryProof(historical ? 'producer-workspace' : 'consumer-inventory', async () => {
-    if (!oid.test(commit) || ((dir || prefix || imported) && await releaseWorkspaceDirectory(repository, commit, dir) !== prefix))
+    if (!oid.test(commit) || ((dir || prefix || requireRegistry) && await releaseWorkspaceDirectory(repository, commit, dir) !== prefix))
       throw Error('The committed build workspace differs from the release');
   });
-  if (imported) await checkRecoveryProof(historical ? 'producer-sdk' : 'consumer-inventory', async () => {
+  if (requireRegistry) await checkRecoveryProof(historical ? 'producer-sdk' : 'consumer-inventory', async () => {
     const lock = await readLocalGit(repository, ['cat-file', 'blob', commit + ':' + path.posix.join(prefix, 'pnpm-lock.yaml')]);
     const layout = readFrameworkLayout(lock);
     const packages = manifest.omni.registry?.packages;
     if (!oid.test(manifest.omni.commit) || layout.kind !== 'registry' || !packages || manifest.omni.reproduced ||
         !isDeepStrictEqual(layout.packages, [...packages].sort((a, b) => a.name.localeCompare(b.name))))
-      throw Error('Imported recovery requires the exact committed registry SDK inventory');
+      throw Error('Recovery requires the exact committed registry SDK inventory');
   });
   return { dir, prefix };
 }
@@ -117,13 +117,9 @@ async function verifyPackages(repository: string, manifest: ReleaseManifest, his
   return undefined;
 }
 
-/** Neither an embedded manifest nor a local URL can supply a history. Require
- * the exact producer to precede the consumer in the registered object store. */
-async function confirmLineage(registeredRoot: string | undefined, repository: string,
-  consumer: ReleaseManifest, producer: ReleaseManifest) {
-  if (!registeredRoot || consumer.project.repo !== producer.project.repo ||
-      !oid.test(producer.project.commit) || !oid.test(consumer.project.commit))
-    throw Error('A registered repository and same-repository producer are required');
+/** Neither an embedded manifest nor a local URL can supply a history. */
+async function registeredHistory(registeredRoot: string, repository: string, origin: string,
+  consumer: ReleaseManifest, producer?: ReleaseManifest) {
   const registered = await releaseLocation(registeredRoot);
   const read = (...args: string[]) => readLocalGit(registered.root, args);
   const graft = await read('rev-parse', '--git-path', 'info/grafts');
@@ -133,15 +129,23 @@ async function confirmLineage(registeredRoot: string | undefined, repository: st
   });
   if (registered.configuration !== configuration(consumer) || (info && (!info.isFile() || info.size)) ||
       await read('rev-parse', '--is-shallow-repository') !== 'false' ||
-      await read('config', '--get-all', 'remote.origin.url') !== consumer.project.repo)
+      await read('config', '--get-all', 'remote.origin.url') !== origin)
     throw Error('Unconfirmed recovery producer repository');
-  for (const { project: { commit } } of [producer, consumer]) {
+  for (const { project: { commit } } of producer ? [producer, consumer] : [consumer]) {
+    if (!oid.test(commit)) throw Error('Expected a full release commit');
     const args = ['rev-parse', '--verify', commit + '^{tree}'];
     if (await read('cat-file', '-t', commit) !== 'commit' ||
         await read(...args) !== await readLocalGit(repository, args))
       throw Error('Producer or consumer differs from registered history');
   }
-  await read('merge-base', '--is-ancestor', producer.project.commit, consumer.project.commit);
+  if (producer) await read('merge-base', '--is-ancestor', producer.project.commit, consumer.project.commit);
+}
+
+async function confirmLineage(registeredRoot: string | undefined, repository: string,
+  consumer: ReleaseManifest, producer: ReleaseManifest) {
+  if (!registeredRoot || consumer.project.repo !== producer.project.repo)
+    throw Error('A registered repository and same-repository producer are required');
+  await registeredHistory(registeredRoot, repository, consumer.project.repo, consumer, producer);
 }
 
 /** Only a declaration that identifies the very bytes selected by this
@@ -224,6 +228,35 @@ export async function historicalProducerScope(source: Source, apps: string[], re
 }
 
 export type RecoveryInventory = Awaited<ReturnType<typeof recoveryInventory>>;
+
+/** The same repository, gate, target and registry proofs are required when
+ * the application builder issued the release directly. There is no second
+ * producer tree or consumer pin to exempt from the handler comparison. */
+export async function verifyHandlerLineage(before: RecoveryInventory, candidate: RecoveryInventory,
+  recovery: RecoveryInventory, registeredRoot: string) {
+  if (before.imported || candidate.imported || recovery.imported)
+    return verifyImportedLineage(before, candidate, recovery, registeredRoot);
+  const original = before.source.manifest, next = candidate.source.manifest;
+  for (const { source: { root, manifest } } of [before, candidate, recovery]) {
+    const { root: repository } = await releaseLocation(root);
+    await checkRecoveryProof('producer-gates', () => {
+      if (manifest.imports?.length || !manifest.gates.length || manifest.gates.some(g => g.status !== 'passed'))
+        throw Error('Direct recovery requires a complete release with passing gates');
+      for (const artifact of manifest.artifacts) assertImportableArtifact(manifest, artifact);
+    });
+    await checkRecoveryProof('release-target', () => assertReleaseTarget(next.builtWith.target, manifest.builtWith.target));
+    await scope(repository, manifest, true, false);
+    await checkRecoveryProof('release-lineage', async () => {
+      // verifyRecoveryRepository already checked any local mirror against
+      // the registered origin. Recheck the actual commit in all three roles.
+      await registeredHistory(registeredRoot, repository, original.project.repo, manifest);
+      await readLocalGit(registeredRoot, ['merge-base', '--is-ancestor', original.project.commit, manifest.project.commit]);
+    });
+  }
+  if (!isDeepStrictEqual(next.omni, recovery.source.manifest.omni))
+    throw new RecoveryProofFailure('consumer-sdk-changed', Error('Direct release SDK evidence differs'));
+  return undefined;
+}
 
 export async function verifyRecoveryInputs(before: RecoveryInventory, candidate: RecoveryInventory, recovery: RecoveryInventory,
   registeredRoot?: string): Promise<void> {

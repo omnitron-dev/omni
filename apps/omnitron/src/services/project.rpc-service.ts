@@ -1,3 +1,4 @@
+import { assertOperationId } from '@xec-sh/core';
 import { publicStack } from '../project/public-stack.js';
 import type { TopologyScope, TopologySpec } from '../shared/dto/topology.js';
 import { publicStackName, type ConfigurationImport } from '../project/configuration-catalog.js';
@@ -581,6 +582,41 @@ export class ProjectRpcService {
   async planRecoveryQualification(data: PlanRecoveryQualificationRequest) {
     const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });
     return this.projectService.planRecoveryQualification(scope.project, scope.stack, data.release, data.recoveryRelease, data.probeCommit, data.qaNodeId, data.issued);
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async planPreservedMigration(data: import('../shared/dto/preserved-migration.js').PlanPreservedMigration) {
+    return this.projectService.planPreservedMigration(await this.projectService.resolveProjectStack(data, { readOnly: true }));
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async reviewPreservedMigration(data: import('../shared/dto/preserved-migration.js').ReviewPreservedMigration) {
+    return this.projectService.reviewPreservedMigration(await this.projectService.resolveProjectStack(data, { readOnly: true }));
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async applyPreservedMigration(data: import('../shared/dto/preserved-migration.js').ApplyPreservedMigration) {
+    const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });
+    if (!this.audit) throw Error('Audit storage is required for a preserved migration');
+    const { project, stack, operationId, review } = scope;
+    assertOperationId(operationId);
+    if (operationId !== operationId.toLowerCase() || typeof review !== 'string' || !/^[a-f0-9]{64}$/.test(review))
+      throw Errors.badRequest('Expected an operation ID and the exact migration review');
+    const resource = { resourceType: 'stack', resourceId: project + '/' + stack };
+    await this.audit.record({ ...resource, action: 'migration.preserve.requested', details: { operationId, review } }, true);
+    const result = await this.projectService.applyPreservedMigration(scope);
+    await this.audit.record({ ...resource, action: 'migration.preserve.observed', details: { ...result } }, true);
+    return result;
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async preservedMigrationStatus(data: import('../shared/dto/preserved-migration.js').PreservedMigrationStatus) {
+    return this.projectService.preservedMigrationStatus(await this.projectService.resolveProjectStack(data, { readOnly: true }));
+  }
+
+  @Public({ auth: { roles: ['service_role'] } })
+  async receivePreservedMigration(call: import('../project/preserved-owner.js').OwnerCall) {
+    return this.projectService.receivePreservedMigration(call);
   }
 
   /** Operators can verify a release against the same artifact checks used by deployment. */

@@ -36,6 +36,8 @@ export class StackMigrations {
   }
 
   async complete(receipt: OperationReceipt): Promise<OperationReceipt> {
+    if (receipt.resources.some(resource => resource.kind === 'preserved-migration'))
+      throw Error('Inspect the preserved migration through its dedicated status operation');
     if (['succeeded', 'failed', 'cancelled'].includes(receipt.state)) {
       const consumer = receipt.resources.filter(resource => resource.kind === 'sdk-consumer');
       const sources = receipt.resources.filter(resource => resource.kind === 'sdk-source');

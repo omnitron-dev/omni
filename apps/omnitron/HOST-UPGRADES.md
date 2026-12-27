@@ -2168,6 +2168,51 @@ the installation and the original checkpoint first. A held preparation can
 report `preparationOutcome` before a replacement checkpoint exists. Do not
 resubmit a ticket operation or edit either checkpoint.
 
+### When the restored source published a certificate and then exited
+
+On a private, managed macOS user installation, the previous backend may have
+accepted a new grant and published a `ready` certificate before the guardian
+could confirm recovery. Use this path only for an `unconfirmed` hold from the
+`preparedSource` transition above. The previous runtime must still be selected,
+and the writer identified by that certificate must be provably dead.
+
+Use a qualified CLI that lists `--certified-source` in its help. It may be
+newer than the installed guardian. Keep the original instance home. The installation
+identifies the admitted checkpoint. Omit the checkpoint argument and both
+`--certified-candidate` and `--current-state`.
+
+```sh
+"$guardian_root/node" "$cli" --json backend installation --recovery
+"$guardian_root/node" "$cli" --json backend recover --certified-source --check
+```
+
+Review the current owner and grant, application generations, workers and
+watch registrations. Check the native infrastructure adoption result against
+the resources you expect to preserve. A worker can rotate while the owner
+continues serving. Investigate any change since certification before accepting
+the new observation. The earlier interval remains unverified.
+
+After approval, set `review` to the exact `review` digest from this check.
+Submit it once. This hands a fresh same-release activation to the installed
+guardian and retains the previous unconfirmed attempt in the history. The
+original guardian plan stays intact. Never replay that plan. The guardian's
+ordinary automatic recovery and retry policy takes over after acceptance.
+Keep other control operations and watched changes paused through verification.
+If the process is slow to start, inspect the supervisor and journal before
+intervening. Do not issue an additional start.
+
+```sh
+"$guardian_root/node" "$cli" --json backend recover --certified-source --review "$review"
+"$guardian_root/node" "$cli" --json backend installation
+"$guardian_root/node" "$cli" --json status
+```
+
+The submission receipt alone cannot confirm recovery. Verify the live backend
+release, cleared activation, ready certificate and unchanged owner. Recheck
+application health, generations, workers, watches and native container IDs
+against the accepted observation. If the reply is lost or activation is still
+pending, inspect the installation and live status before any further action.
+
 ## Rollback after a candidate publishes its own certificate
 
 During a hot replacement an application can restart after the original backend

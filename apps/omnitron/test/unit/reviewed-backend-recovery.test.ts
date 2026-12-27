@@ -20,7 +20,7 @@ import { RuntimeInstallation } from '../../src/daemon/runtime-installation.js';
 import { ExecutionJournal, writePrivateRecord } from '../../src/daemon/execution-journal.js';
 import { ProjectRegistry } from '../../src/project/registry.js';
 import { supervisorTransitionIntentDigest, type SupervisorTransition } from '../../src/daemon/supervisor-transition.js';
-import { prepareCertifiedRollback, inspectCandidateRollback, rollbackCertifiedCandidate, prepareReviewedBackendRecovery, checkReviewedBackendRecovery, checkPreparedSourceAdoption, inspectInterruptedActivation, inspectHeldBackendRecovery, acceptColdBackendRecovery, recoverReviewedBackend } from '../../src/daemon/reviewed-backend-recovery.js';
+import { prepareCertifiedRollback, inspectCandidateRollback, rollbackCertifiedCandidate, prepareReviewedBackendRecovery, checkReviewedBackendRecovery, checkPreparedSourceAdoption, inspectInterruptedActivation, inspectHeldBackendRecovery, acceptColdBackendRecovery, recoverReviewedBackend, inspectCertifiedSource, resumeCertifiedSource } from '../../src/daemon/reviewed-backend-recovery.js';
 
 const fake = vi.hoisted(() => ({ config: undefined as ManagedRuntime | undefined, artifact: undefined as BackendArtifact | undefined,
   snapshot: vi.fn(), prepare: vi.fn(), cancel: vi.fn(), launch: vi.fn(), daemon: vi.fn(), proof: vi.fn(), candidate: vi.fn(),
@@ -49,6 +49,11 @@ vi.mock('../../src/daemon/backend-candidate.js', async original => ({
 }));
 vi.mock('../../src/daemon/execution-client.js', () => ({ ExecutionClient: class {
   connect = fake.snapshot; recoverySnapshot = fake.snapshot; prepareReviewedReplacement = fake.prepare;
+  async prepareReplacement(ownerId: string, candidate: string) {
+    const { status } = await fake.snapshot();
+    expect(status.owner.id).toBe(ownerId);
+    return (await fake.prepare(status.controller, candidate)).ticket;
+  }
   cancelReplacement = fake.cancel; async close() {}
 } }));
 vi.mock('../../src/daemon/daemon-client.js', () => ({ createDaemonClient: fake.daemon }));
@@ -916,6 +921,77 @@ it('keeps the admitted successor inspectable if a worker rotates after a prepare
     registryMatches: true, certificate: 'ready', projectState: 'certified',
   });
   expect(fake.cancel).toHaveBeenCalledExactlyOnceWith(f.boot.state.ticket);
+  expect(fake.children).toHaveLength(1);
+});
+
+async function exitedSource() {
+  const f = await fixture('prepared');
+  fake.unchanged.mockImplementation(async () => {
+    if (fake.children.length) throw Error('lost final confirmation');
+  });
+  await expect(f.invoke()).rejects.toThrow('lost final confirmation');
+  fake.unchanged.mockResolvedValue(undefined);
+  expect(fake.children[0]!.signalCode).not.toBeNull();
+  fake.jobPid.mockResolvedValue(999990);
+  fake.native.mockImplementation((pid: number) => pid === 999990 ?
+    { state: 'alive', identity: 'guardian' } : { state: 'dead' });
+  return f;
+}
+
+it('hands a newly reviewed checkpoint to normal supervision and keeps both original records', async () => {
+  const f = await exitedSource();
+  const held = f.instance.activation()!;
+  const files = [f.checkpoint, held.reviewedRecovery!.checkpoint!, f.file];
+  const originals = await Promise.all(files.map(file => fs.readFile(file)));
+  const before = f.handoff.status();
+  const review = await inspectCertifiedSource(f.instance);
+  expect(f.instance.activation()).toEqual(held);
+  expect(review.epoch).toBe(before.controller.epoch);
+  expect(review.review).toEqual((await inspectCertifiedSource(f.instance)).review);
+  const decision = await resumeCertifiedSource(f.instance, review.review);
+  const next = f.instance.activation()!;
+  expect(next).toEqual({ previous: held.previous, candidate: held.previous,
+    checkpoint: decision.checkpoint, startedAt: decision.acceptedAt });
+  expect(f.instance.selection()).toEqual(f.fence.selection);
+  const input = JSON.parse(await fs.readFile(next.checkpoint, 'utf8')) as BackendBootRecord;
+  expect(input.previousPid).toBe(fake.children[0]!.pid);
+  expect(input.state.ticket).toEqual(before.pending);
+  expect(input.configuration?.sha256).toBe(backendConfigurationDigest(input, f.fence.registryDigest));
+  expect(await Promise.all(files.map(file => fs.readFile(file)))).toEqual(originals);
+  await expect(resumeCertifiedSource(f.instance, review.review)).rejects.toThrow('unconfirmed');
+  expect(f.handoff.status()).toEqual(before);
+  expect(fake.children).toHaveLength(1);
+  expect(fake.prepare).toHaveBeenCalledOnce();
+  // Exercise the actual supervisor-side recovery routine. The only child
+  // launched here is the isolated IPC test process from failedActivation().
+  fake.config = undefined;
+  const { recoverBackend } = await import('../../src/daemon/backend-upgrade.js');
+  const result = await recoverBackend(next.checkpoint);
+  expect(result.epoch).toBe(review.epoch + 1);
+  expect(result.ownerPid).toBe(review.ownerPid);
+  expect(fake.children).toHaveLength(2);
+  expect(f.instance.activation()).toBeNull();
+  expect(f.instance.selection()?.current).toEqual(held.previous);
+  expect(f.instance.selection()?.revision).toBe(f.fence.selection.revision + 1);
+});
+
+it.each(['inventory', 'watch', 'PID', 'unknown PID', 'wrong digest', 'native', 'guardian', 'ticket', 'marker'])
+('retains the unconfirmed activation on a changed certified source: %s', async scenario => {
+  const f = await exitedSource();
+  const held = f.instance.activation();
+  const before = f.handoff.status();
+  const prior = fake.snapshot.getMockImplementation()!;
+  const { review } = await inspectCertifiedSource(f.instance);
+  if (scenario === 'inventory') fake.adoption.mockImplementationOnce(() => f.changeInventory());
+  if (scenario === 'watch') fake.snapshot.mockImplementation(async () => ({ ...await prior(), watchEnabled: true }));
+  if (scenario === 'PID' || scenario === 'unknown PID') fake.native.mockReturnValue({ state: scenario === 'PID' ? 'alive' : 'unknown' });
+  if (scenario === 'native') fake.adoption.mockRejectedValueOnce(Error('native drift'));
+  if (scenario === 'guardian') fake.jobPid.mockResolvedValueOnce(f.plan.guardianPid);
+  if (scenario === 'marker') await fs.writeFile(f.boot.daemonConfig.pidFile, '999991');
+  if (scenario === 'ticket') fake.snapshot.mockImplementation(async () => ({ ...await prior(), status: { ...before, pending: null } }));
+  await expect(resumeCertifiedSource(f.instance, scenario === 'wrong digest' ? '0'.repeat(64) : review)).rejects.toThrow();
+  expect(f.instance.activation()).toEqual(held);
+  expect(f.handoff.status()).toEqual(before);
   expect(fake.children).toHaveLength(1);
 });
 

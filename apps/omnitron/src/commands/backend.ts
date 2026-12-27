@@ -301,8 +301,37 @@ export async function backendUpgradeCommand(directory: string, options: { check?
   } catch (error) { emitError(error); process.exitCode = 1; }
 }
 
-export async function backendRecoverCommand(file?: string, options: { certifiedCandidate?: boolean; currentState?: boolean; check?: boolean; review?: string } = {}): Promise<void> {
+export interface BackendRecoveryOptions {
+  certifiedSource?: boolean;
+  certifiedCandidate?: boolean;
+  currentState?: boolean;
+  check?: boolean;
+  review?: string;
+}
+
+export async function backendRecoverCommand(file?: string, options: BackendRecoveryOptions = {}): Promise<void> {
   try {
+    if (options.certifiedSource) {
+      if (file !== undefined || options.certifiedCandidate || options.currentState ||
+          (options.check ? options.review !== undefined : !/^[a-f0-9]{64}$/.test(options.review ?? '')))
+        throw Error('Use --certified-source alone with either --check or --review <sha256> and no checkpoint argument');
+      const installation = options.check ? await RuntimeInstallation.openReadOnly() : await RuntimeInstallation.open(undefined, { existing: true });
+      if (!installation) throw Error('No runtime installation exists');
+      try {
+        const { inspectCertifiedSource, resumeCertifiedSource } = await import('../daemon/reviewed-backend-recovery.js');
+        if (options.review === undefined) {
+          const result = await inspectCertifiedSource(installation);
+          if (!emitJson(result)) {
+            emitInfo(`Source certificate on owner PID ${result.ownerPid}, epoch ${result.epoch}. Review the current applications and workers.`);
+            emitInfo(`Certified source review ${result.review}`);
+          }
+        } else {
+          const result = await resumeCertifiedSource(installation, options.review);
+          if (!emitJson(result)) emitInfo(`New activation handed to the installed guardian for owner PID ${result.ownerPid}, epoch ${result.epoch}. Verify live backend status before accepting recovery.`);
+        }
+      } finally { await installation.close(); }
+      return;
+    }
     if (options.certifiedCandidate) {
       if (!file || options.currentState || Boolean(options.check) === Boolean(options.review))
         throw Error('Use an activation checkpoint with --certified-candidate and either --check or --review <sha256>');
@@ -367,7 +396,7 @@ export async function backendRecoverCommand(file?: string, options: { certifiedC
       return;
     }
     if (options.check || options.review !== undefined)
-      throw Error('Use --check with a checkpoint. --review requires --current-state or --certified-candidate');
+      throw Error('Use --check with a checkpoint. --review requires --certified-source, --current-state or --certified-candidate');
     const config = { ...DEFAULT_DAEMON_CONFIG, ...savedDaemonOverrides(readSavedDaemonConfig()) };
     const result = file ? await recoverBackend(path.resolve(file)) : await recoverBackendAfterCrash(executionDirectory(config));
     if (!emitJson(result)) emitInfo(`Backend recovered as PID ${result.pid}; execution owner ${result.ownerPid}`);

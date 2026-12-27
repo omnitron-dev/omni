@@ -5,17 +5,19 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backendRecoverCommand, backendUpgradeCommand } from '../../src/commands/backend.js';
 
 const api = vi.hoisted(() => ({ replace: vi.fn(), error: vi.fn(), connect: vi.fn(), recover: vi.fn(),
+  inspectSource: vi.fn(), resumeSource: vi.fn(), existing: vi.fn(), info: vi.fn(),
   inspect: vi.fn(), fence: vi.fn(), adoption: vi.fn(), output: vi.fn(), installation: vi.fn() }));
 vi.mock('../../src/daemon/backend-upgrade.js', () => ({ replaceBackend: api.replace, recoverBackend: api.recover }));
 vi.mock('../../src/daemon/reviewed-backend-recovery.js', () => ({
+  inspectCertifiedSource: api.inspectSource, resumeCertifiedSource: api.resumeSource,
   inspectInterruptedActivation: api.inspect, prepareReviewedBackendRecovery: api.fence, checkPreparedSourceAdoption: api.adoption,
 }));
 vi.mock('../../src/daemon/daemon-client.js', async original => ({
   ...await original<typeof import('../../src/daemon/daemon-client.js')>(), createDaemonClient: api.connect,
 }));
-vi.mock('../../src/commands/output.js', () => ({ emitJson: api.output, emitError: api.error, emitStep: vi.fn() }));
+vi.mock('../../src/commands/output.js', () => ({ emitJson: api.output, emitError: api.error, emitInfo: api.info, emitStep: vi.fn() }));
 vi.mock('../../src/daemon/runtime-installation.js', () => ({
-  RuntimeInstallation: { openReadOnly: api.installation }, assertOrdinaryRecoveryAllowed: async () => undefined,
+  RuntimeInstallation: { openReadOnly: api.installation, open: api.existing }, assertOrdinaryRecoveryAllowed: async () => undefined,
 }));
 
 const admission = { targetRuntimeHash: 'a'.repeat(64), backend: {
@@ -72,6 +74,63 @@ it.each([{ held: true }, { durable: false }, { writer: 'candidate' }, { original
 it('rejects an empty review instead of falling through to ordinary recovery', async () => {
   await backendRecoverCommand(file, { review: '' });
   expect(api.error).toHaveBeenCalledOnce();
+  expect(api.recover).not.toHaveBeenCalled();
+});
+
+const sourceReview = { review: '1'.repeat(64), epoch: 18, ownerPid: 123 };
+
+it('inspects the certified source through a read-only installation without requesting an activation', async () => {
+  const installation = { close: vi.fn() };
+  api.installation.mockResolvedValue(installation);
+  api.inspectSource.mockResolvedValue(sourceReview);
+  await backendRecoverCommand(undefined, { certifiedSource: true, check: true });
+  expect(api.error).not.toHaveBeenCalled();
+  expect(api.inspectSource).toHaveBeenCalledWith(installation);
+  expect(api.output).toHaveBeenCalledWith(sourceReview);
+  expect(installation.close).toHaveBeenCalledOnce();
+  expect(api.existing).not.toHaveBeenCalled();
+  expect(api.resumeSource).not.toHaveBeenCalled();
+  expect(api.recover).not.toHaveBeenCalled();
+});
+
+it('submits one exact source review to the existing installation and requires live verification', async () => {
+  const installation = { close: vi.fn() };
+  api.existing.mockResolvedValue(installation);
+  api.resumeSource.mockResolvedValue(sourceReview);
+  api.output.mockReturnValue(false);
+  await backendRecoverCommand(undefined, { certifiedSource: true, review: sourceReview.review });
+  expect(api.error).not.toHaveBeenCalled();
+  expect(api.existing).toHaveBeenCalledWith(undefined, { existing: true });
+  expect(api.resumeSource).toHaveBeenCalledExactlyOnceWith(installation, sourceReview.review);
+  expect(api.output).toHaveBeenCalledWith(sourceReview);
+  expect(api.info).toHaveBeenCalledWith(expect.stringContaining('Verify live backend status'));
+  expect(installation.close).toHaveBeenCalledOnce();
+  expect(api.installation).not.toHaveBeenCalled();
+  expect(api.recover).not.toHaveBeenCalled();
+});
+
+it('closes the installation on a lost activation reply without retrying', async () => {
+  const installation = { close: vi.fn() };
+  const lost = Error('Activation reply lost');
+  api.existing.mockResolvedValue(installation);
+  api.resumeSource.mockRejectedValue(lost);
+  await backendRecoverCommand(undefined, { certifiedSource: true, review: sourceReview.review });
+  expect(api.error).toHaveBeenCalledWith(lost);
+  expect(api.resumeSource).toHaveBeenCalledOnce();
+  expect(installation.close).toHaveBeenCalledOnce();
+  expect(api.output).not.toHaveBeenCalled();
+  expect(api.recover).not.toHaveBeenCalled();
+});
+
+it.each([
+  {}, { review: '' }, { review: 'invalid' }, { check: true, review: '' }, { check: true, review: sourceReview.review },
+  { check: true, currentState: true }, { certifiedCandidate: true, review: sourceReview.review },
+  { check: true, checkpoint: 'unexpected' },
+])('rejects ambiguous certified source arguments before opening any installation %o', async ({ checkpoint, ...options }) => {
+  await backendRecoverCommand(checkpoint, { certifiedSource: true, ...options });
+  expect(api.error).toHaveBeenCalledOnce();
+  expect(api.existing).not.toHaveBeenCalled();
+  expect(api.installation).not.toHaveBeenCalled();
   expect(api.recover).not.toHaveBeenCalled();
 });
 

@@ -59,6 +59,15 @@ export interface ColdRecoveryDecision {
   historicalState: 'unverified';
   source: 'current-local-registration-and-lifecycle';
 }
+export interface CertifiedSourceDecision {
+  source: 'certified-resident-owner';
+  planId: string;
+  review: string;
+  acceptedAt: string;
+  epoch: number;
+  ownerPid: number;
+  checkpoint: string;
+}
 const HASH = /^[a-f0-9]{64}$/;
 const loadWriter = () => Promise.all([import('./daemon-state-store.service.js'), import('@omnitron-dev/titan/module/logger')]);
 const loadPidManager = () => import('./pid-manager.js');
@@ -294,6 +303,31 @@ export class RuntimeInstallation {
       db.prepare('INSERT INTO state_kv (key, value, updated_at) VALUES (?, ?, ?)')
         .run('runtime.recovery-history.' + decision.review, JSON.stringify({ decision, activation, selection, evidence }), decision.acceptedAt);
       this.store.kvDeleteSync('runtime.activation');
+    }).immediate();
+  }
+
+  /** Supersede an unconfirmed attempt only with another recovery of the
+   * selected release. The guardian must never observe a gap without an
+   * activation, or a change of selection. The earlier failure is immutable. */
+  continueCertifiedSource(activation: RuntimeActivation, selection: RuntimeSelection,
+    decision: CertifiedSourceDecision, evidence: object): void {
+    const hold = activation.reviewedRecovery;
+    if (!this.lease || !hold?.checkpoint || hold.phase !== 'unconfirmed' || !hold.controllerId ||
+        hold.planId !== decision.planId || !HASH.test(decision.review) ||
+        decision.source !== 'certified-resident-owner' || selection.current !== activation.previous ||
+        decision.checkpoint === hold.checkpoint || decision.checkpoint === activation.checkpoint ||
+        path.dirname(decision.checkpoint) !== path.dirname(activation.checkpoint) ||
+        !/^source-[a-f0-9-]{36}\.json$/.test(path.basename(decision.checkpoint)))
+      throw Error('Certified continuation requires a fresh checkpoint and the exact held source');
+    const db = this.store.initSync();
+    db.transaction(() => {
+      if (!isDeepStrictEqual(this.activation(), activation) || !isDeepStrictEqual(this.selection(), selection))
+        throw Error('Held source or selection changed during certified continuation');
+      db.prepare('INSERT INTO state_kv (key, value, updated_at) VALUES (?, ?, ?)')
+        .run('runtime.recovery-history.' + decision.review, JSON.stringify({ decision, activation, selection, evidence }), decision.acceptedAt);
+      const continuation: RuntimeActivation = { candidate: activation.previous, previous: activation.previous,
+        checkpoint: decision.checkpoint, startedAt: decision.acceptedAt };
+      this.store.kvSetSync('runtime.activation', continuation);
     }).immediate();
   }
 

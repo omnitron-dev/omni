@@ -101,33 +101,63 @@ function withoutNativeObservations(state: BackendRecoveryRecord['state']): Backe
   return copy;
 }
 
-/** A live monitor and a frozen checkpoint observe a different health tick.
- * Reconcile only successful, advancing observations. Keep IDs, start times,
- * failures, retry counters, definitions and all other fields exact. */
-function sameRecoveryState(before: BackendRecoveryRecord['state'], after: BackendRecoveryRecord['state'], preparedSource = false) {
+// Docker reports RFC3339 timestamps with up to nanosecond precision. Reject
+// local times and invalid calendar dates that Date.parse would roll forward.
+function nativeTime(value?: string): number {
+  if (typeof value !== 'string') return NaN;
+  const day = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value)?.[1];
+  if (!day || !Number.isFinite(Date.parse(day)) || !new Date(day).toISOString().startsWith(day)) return NaN;
+  return Date.parse(value);
+}
+
+/** Compare private snapshots without exposing their contents. A prepared
+ * source may have observed a timed-out probe while Docker remained healthy.
+ * Only a later successful probe of that same incarnation can supersede it. */
+export function recoveryStateMismatch(before: BackendRecoveryRecord['state'], after: BackendRecoveryRecord['state'],
+  preparedSource = false): 'readiness' | 'probe-identity' | 'probe-time' | 'state' | null {
   const previous = withoutNativeObservations(before);
   const next = withoutNativeObservations(after);
-  if (!preparedSource) return same(previous, next);
+  if (!preparedSource) return same(previous, next) ? null : 'state';
   const advanced = (a: string, b: string) => Number.isFinite(Date.parse(a)) && Date.parse(b) >= Date.parse(a);
-  const compare = (a: InfrastructureHandoffState | null, b: InfrastructureHandoffState | null) => {
-    if (!a || !b) return a === b;
+  const compare = (a: InfrastructureHandoffState | null, b: InfrastructureHandoffState | null): ReturnType<typeof recoveryStateMismatch> => {
+    if (!a || !b) return a === b ? null : 'state';
     const prior = a.state, fresh = b.state;
     for (const state of [prior, fresh]) {
-      if (state.ready !== true || (state.preservationIssues !== undefined && !same(state.preservationIssues, []))) return false;
+      if (state.ready !== true || (state.preservationIssues !== undefined && !same(state.preservationIssues, []))) return 'readiness';
       delete state.preservationIssues;
+    }
+    for (const [name, service] of Object.entries(prior.services)) {
+      const current = fresh.services[name];
+      const old = service.healthCheck, observed = current?.healthCheck;
+      if (old?.exitCode === -1 && observed?.exitCode === 0) {
+        if (!current || !text(name) || service.name !== name || current.name !== name ||
+            typeof service.containerId !== 'string' || !HASH.test(service.containerId) || service.containerId !== current.containerId ||
+            service.startedAt !== current.startedAt || service.status !== 'running' || current.status !== 'running' ||
+            service.health !== 'healthy' || current.health !== 'healthy') return 'probe-identity';
+        const completed = nativeTime(old.completedAt);
+        if (!(completed >= nativeTime(service.startedAt) && nativeTime(observed.completedAt) > completed &&
+              nativeTime(fresh.lastReconciled) > nativeTime(prior.lastReconciled))) return 'probe-time';
+        old.exitCode = 0;
+        old.completedAt = observed.completedAt;
+      } else if (old?.exitCode === 0 && observed?.exitCode === 0 && advanced(old.completedAt, observed.completedAt)) {
+        old.completedAt = observed.completedAt;
+      }
     }
     if (prior.lastReconciled && fresh.lastReconciled && advanced(prior.lastReconciled, fresh.lastReconciled))
       prior.lastReconciled = fresh.lastReconciled;
-    for (const [name, service] of Object.entries(prior.services)) {
-      const old = service.healthCheck, observed = fresh.services[name]?.healthCheck;
-      if (old?.exitCode === 0 && observed?.exitCode === 0 && advanced(old.completedAt, observed.completedAt))
-        old.completedAt = observed.completedAt;
-    }
-    return true;
+    return null;
   };
-  return compare(previous.infrastructure, next.infrastructure) &&
-    previous.projects.infrastructure.every((scope, i) => compare(scope.infrastructure, next.projects.infrastructure[i]?.infrastructure ?? null)) &&
-    same(previous, next);
+  const host = compare(previous.infrastructure, next.infrastructure);
+  if (host) return host;
+  for (const [i, scope] of previous.projects.infrastructure.entries()) {
+    const mismatch = compare(scope.infrastructure, next.projects.infrastructure[i]?.infrastructure ?? null);
+    if (mismatch) return mismatch;
+  }
+  return same(previous, next) ? null : 'state';
+}
+
+function sameRecoveryState(before: BackendRecoveryRecord['state'], after: BackendRecoveryRecord['state'], preparedSource = false) {
+  return recoveryStateMismatch(before, after, preparedSource) === null;
 }
 
 /** Fields admitted by a reviewed handoff, shared by live verification and offline inspection. */
@@ -224,7 +254,11 @@ async function readHeldBackendRecovery(installation: RuntimeInstallation, option
     const catalogue = () => ProjectRegistry.withRecoveryCatalogue(registryFile, { lifecycle: true }, v => v);
     const { registryDigest, lifecycleDigest } = catalogue();
     const writerMatches = writer ? matchesAdmittedWriter(writer, fence, admitted.record, writer.previousPid, original.record.previousEntry) : false;
-    const environmentMatches = writerMatches && same(writer?.environment, admitted.record.environment);
+    // Diagnostics are independent. A state mismatch must not be reported
+    // as an environment change when the environment never changed.
+    const environmentMatches = !!writer && same(writer.environment, admitted.record.environment);
+    const { ticket: _admittedTicket, ...state } = admitted.record.state;
+    const stateMismatch = writer ? recoveryStateMismatch(state, writer.state, fence.preparedSource) : 'missing';
     const writerPid = writerMatches && writer ? writer.previousPid : null;
     const durableGrantMatches = same(owner?.owner, fence.owner) && same(owner?.grant, ticket.to);
     const registryMatches = registryDigest === fence.registryDigest;
@@ -252,7 +286,7 @@ async function readHeldBackendRecovery(installation: RuntimeInstallation, option
       previousCertifiedAt: receipt?.status === 'invalid' ? receipt.previousCertifiedAt ?? null : null,
       recoveryReceiptSha256, currentStateReview, lifecycleDigest,
       ...(userServices && { userServiceBinding: userServices.binding }),
-      writerMatches, writerPid, writerPidState, environmentMatches,
+      writerMatches, writerPid, writerPidState, environmentMatches, stateMismatch,
       projectState: receipt?.status === 'ready' && writerMatches && environmentMatches && durableGrantMatches && registryMatches
         ? 'certified' as const : 'unconfirmed' as const,
       invalidation: receipt?.status === 'invalid' ? { reason: receipt.reason, reasons: receipt.reasons ?? [receipt.reason],
@@ -266,6 +300,113 @@ async function readHeldBackendRecovery(installation: RuntimeInstallation, option
       throw Error('Recovery evidence changed during inspection');
     return { report: result, activation, fence, original, admitted, receipt, plan, owner, registryFile, userServices };
   } finally { await journal.close(); }
+}
+
+/** A previous release can reach public readiness and publish a complete
+ * certificate before its guardian refuses final confirmation. Keep that
+ * failed attempt intact. Only the resident guardian can start a successor. */
+async function certifiedSourceEvidence(installation: RuntimeInstallation) {
+  const facts = await readHeldBackendRecovery(installation);
+  const { fence, report, receipt, plan, admitted, original, activation } = facts;
+  if (process.platform !== 'darwin' || plan.after.scope !== 'user' || !fence.preparedSource ||
+      !fence.preparedGenerationsSha256 || receipt?.status !== 'ready' || !report.currentStateReview ||
+      report.projectState !== 'certified' || report.writerPidState !== 'dead' ||
+      readProcessLifetime(original.record.previousPid).state !== 'dead' ||
+      receipt.record.previousPid === original.record.previousPid ||
+      !(Date.parse(receipt.at) >= Date.parse(admitted.record.createdAt)))
+    throw Error('Certified source requires a ready, matching certificate and two proven exited backend processes');
+  const writer = receipt.record;
+  const directory = executionDirectory(writer.daemonConfig);
+  const marker = new PidManager(writer.daemonConfig.pidFile).readPid();
+  if (marker !== null && marker !== writer.previousPid) throw Error('Unexpected daemon marker during certified source inspection');
+  const { snapshot, config, native, observedGuardian } = await observeOwner(installation.home, directory);
+  if (!same(config, plan.after) || native.lifetime !== fence.ownerLifetime ||
+      !same(snapshot.status.controller, writer.controller) || !same(snapshot.status.owner, fence.owner) ||
+      !same(snapshot.status.pending, admitted.record.state.ticket) ||
+      generationDigest(snapshot) !== fence.preparedGenerationsSha256)
+    throw Error('The resident owner, admitted ticket, application generations or watches changed');
+  const guardianPid = await managedJobPid(config, 'backend');
+  const guardian = readProcessLifetime(guardianPid);
+  if (guardian.state !== 'alive' || guardianPid === plan.guardianPid || guardianPid !== observedGuardian)
+    throw Error('Cannot identify the replacement guardian lifetime');
+  const identity = projectExecutionIdentity(snapshot);
+  const drift = compareExecutionIdentityEvidence(fence.identity, identity);
+  // A bounded pool may have recycled between attempts. Require the same
+  // applications and exact membership counts. Pin every new worker in this
+  // review and require the full live digest again at consumption.
+  const topology = (value: ExecutionIdentityEvidence) => value.groups.map(group =>
+    group.kind === 'pool' ? { ...group, digest: null } : group);
+  if (!identity || drift.kind !== 'compared' || drift.ownerChanged || drift.apps.length || drift.omittedPools ||
+      identity.workerCount !== fence.identity.workerCount || !same(topology(identity), topology(fence.identity)) ||
+      (snapshot.inventoryDigest !== fence.inventoryDigest && (!drift.pools.length || !drift.workersChanged)))
+    throw Error('Certified source inventory changed outside a stable worker pool');
+  const applications = snapshot.apps.map(({ info }) => ({ name: info.name, pid: info.pid, generation: info.generation }));
+  const workers = snapshot.workers.map(worker => worker.pid);
+  if (workers.some(pid => !positive(pid)) || new Set(workers).size !== workers.length)
+    throw Error('Incomplete resident worker identities');
+  const proof = { protocol: 1, source: report.currentStateReview, plan: activation.reviewedRecovery!.planSha256,
+    owner: native.lifetime, guardianPid, guardian: guardian.identity, marker, inventory: snapshot.inventoryDigest,
+    identity, generations: fence.preparedGenerationsSha256, activation, selection: fence.selection };
+  const review = { review: digest(proof), planId: report.planId, epoch: report.admittedEpoch, ownerPid: fence.owner.pid,
+    guardianPid, runtime: activation.previous, inventory: snapshot.inventoryDigest, applications, workers, changedPools: drift.pools };
+  return { facts, proof, review, directory, writer };
+}
+
+type CertifiedSourceEvidence = Awaited<ReturnType<typeof certifiedSourceEvidence>>;
+
+function certifiedSourceInput(source: CertifiedSourceEvidence, createdAt: string): BackendBootRecord {
+  const { writer, facts, review } = source;
+  const { state, protocol, previousEntry, previousPid, daemonConfig, cwd, environment } = writer;
+  const boot: BackendBootRecord = { protocol, createdAt, previousEntry, previousPid, daemonConfig, cwd, environment,
+    state: { ...state, ticket: facts.admitted.record.state.ticket, executionInventory: review.inventory } };
+  boot.configuration = { registryDigest: writer.registryDigest, sha256: backendConfigurationDigest(boot, writer.registryDigest) };
+  return boot;
+}
+
+async function verifyCertifiedSource(installation: RuntimeInstallation, expected?: string) {
+  const source = await certifiedSourceEvidence(installation);
+  if (expected !== undefined && source.review.review !== expected) throw Error('Certified source review changed');
+  const artifact = await installation.artifact(source.review.runtime);
+  if (artifact.entry !== source.writer.previousEntry) throw Error('Certified backend entry changed');
+  // Verify the original native observations before using the writer's
+  // certified state. The live monitor omits handoff-only observation arrays.
+  await checkBackendAdoption(artifact, source.facts.admitted.record);
+  await checkBackendAdoption(artifact, certifiedSourceInput(source, source.writer.createdAt));
+  const confirmed = await certifiedSourceEvidence(installation);
+  if (source.review.review !== confirmed.review.review) throw Error('Certified source changed during native adoption');
+  return confirmed;
+}
+
+export async function inspectCertifiedSource(installation: RuntimeInstallation) {
+  return (await verifyCertifiedSource(installation)).review;
+}
+
+/** One durable decision, no CLI-owned children or replayed controller RPCs.
+ * The managed supervisor handles this as normal same-release recovery.
+ * Its own pre-spawn and post-readiness inventory checks remain mandatory. */
+export async function resumeCertifiedSource(installation: RuntimeInstallation, review: string) {
+  if (!HASH.test(review)) throw Error('A complete certified source review is required');
+  return installation.exclusive(async () => {
+    const source = await verifyCertifiedSource(installation, review);
+    const { facts, directory, proof } = source;
+    const { plan, activation, original, admitted, receipt, owner, report, fence, registryFile } = facts;
+    const file = path.join(directory, `source-${randomUUID()}.json`);
+    const decision = { source: 'certified-resident-owner' as const, review, acceptedAt: new Date().toISOString(),
+      checkpoint: file, epoch: report.admittedEpoch, planId: plan.id, ownerPid: fence.owner.pid };
+    const record = certifiedSourceInput(source, decision.acceptedAt);
+    await writePrivateRecord(file, record);
+    await installation.artifact(source.review.runtime);
+    if (!same((await checkpoint(file)).record, record) || (await certifiedSourceEvidence(installation)).review.review !== review)
+      throw Error('Certified source changed before admission');
+    ProjectRegistry.withRecoveryCatalogue(registryFile, { lifecycle: true, lockWriters: true }, catalogue => {
+      if (catalogue.registryDigest !== report.registryDigest || catalogue.lifecycleDigest !== report.lifecycleDigest)
+        throw Error('Source catalogue changed before recovery');
+      installation.continueCertifiedSource(activation, fence.selection, decision, {
+        plan, proof, original: original.record, admitted: admitted.record, receipt, authority: owner, report, record,
+      });
+    });
+    return decision;
+  });
 }
 
 /** A deliberate cold start from persisted intent. Never grants a second live writer or invents a final snapshot. */
@@ -584,17 +725,18 @@ async function observeOwner(home: string, directory: string, phase: 'active' | '
       throw Error('Execution journal disagrees with the current owner grant');
     const ownerPid = new PidManager(path.join(directory, 'owner.pid')).getPid();
     if (ownerPid !== snapshot.status.owner.pid) throw Error('Owner marker differs from the current owner');
+    const observedGuardian = reviewed?.unloaded ? undefined : await managedJobPid(config, 'backend');
     if (reviewed?.unloaded) {
       if (phase !== 'prepared' || ownerPid === reviewed.unloaded.pid || await managedJobPid(config, 'owner') !== ownerPid)
         throw Error('Resident owner changed while the guardian was unloaded');
       assertGuardianUnloaded(config, reviewed.unloaded);
     } else {
-      await verifyManagedIsolation(config, ownerPid, await managedJobPid(config, 'backend'));
+      await verifyManagedIsolation(config, ownerPid, observedGuardian!);
     }
     const native = await attestManagedOwnerRuntime(home, snapshot.status.owner);
     assertObserved(await client.recoverySnapshot(), expected, identity, expectedPhase);
     if (reviewed?.unloaded) assertGuardianUnloaded(config, reviewed.unloaded);
-    return { snapshot, config, native };
+    return { snapshot, config, native, observedGuardian };
   } finally { await client.close(); }
 }
 

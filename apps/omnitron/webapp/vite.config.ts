@@ -75,14 +75,7 @@ export default defineConfig({
       // react-apexcharts imports /client. Register the renderers and accessible
       // interactions this Console uses, while keeping chart loading lazy.
       'apexcharts/client': path.resolve(here, 'src/charts.ts'),
-      // Netron browser — resolve from dist (compiled, no Node.js deps).
-      // Subpath first: Vite matches aliases by prefix, so the bare entry would
-      // otherwise swallow `/middleware` and try to load
-      // `dist/index.js/middleware` ("Not a directory").
-      '@omnitron-dev/netron-browser/middleware': path.resolve(
-        here,
-        '../../../packages/netron-browser/dist/middleware/index.js',
-      ),
+      // Middleware is matched first by the shared Console aliases.
       '@omnitron-dev/netron-browser': path.resolve(here, '../../../packages/netron-browser/dist/index.js'),
       // Omnitron DTO
       '@omnitron-dev/omnitron/dto/services': path.resolve(here, '../src/shared/dto/services.ts'),

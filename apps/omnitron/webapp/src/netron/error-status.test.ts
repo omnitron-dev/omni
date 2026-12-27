@@ -14,10 +14,21 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { QueryCache, errorStatus as prismStatus } from '@omnitron-dev/prism/netron';
 
 import { errorStatus } from './client.js';
 
 describe('errorStatus', () => {
+  it('uses the same refusal contract in the Console and the Prism cache', () => {
+    const cache = new QueryCache({ gcEnabled: false });
+    const error = { details: { error: { code: 'PERMISSION_DENIED' } } };
+    expect(errorStatus).toBe(prismStatus);
+    expect(errorStatus(error)).toBe(403);
+    cache.set(['inventory'], 'previous');
+    cache.setError(['inventory'], error);
+    expect(cache.get(['inventory'])).toBeUndefined();
+  });
+
   it('reads a numeric status from each shape a client produces', () => {
     expect(errorStatus({ status: 401 })).toBe(401);
     expect(errorStatus({ statusCode: 403 })).toBe(403);

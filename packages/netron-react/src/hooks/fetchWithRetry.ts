@@ -1,3 +1,4 @@
+import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import type { QueryOptions, RetryConfig } from '../core/types.js';
 import { calculateRetryDelay } from '../cache/utils.js';
 
@@ -26,7 +27,9 @@ export async function fetchWithRetry<TData, TError>(
     try {
       return await read();
     } catch (err) {
-      if (signal.aborted || !(attempt < config.attempts) || config.retryCondition?.(err as Error, attempt) === false) {
+      // Authentication middleware has already had its opportunity to refresh.
+      // A final refusal must reach the observers without a backoff window.
+      if (signal.aborted || isAuthError(err) || !(attempt < config.attempts) || config.retryCondition?.(err as Error, attempt) === false) {
         throw err;
       }
       const delay = typeof retryDelay === 'function'

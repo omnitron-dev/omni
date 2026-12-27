@@ -79,9 +79,8 @@ describe('initialize', () => {
     expect(clearSession).not.toHaveBeenCalled();
   });
 
-  it('still runs the ladder for an expired token', async () => {
-    // The behaviour this replaces must survive for the case it was for.
-    authRpc.mockRejectedValue(withCode('Token expired', 401));
+  it.each([401, '401', 'UNAUTHORIZED', 'SESSION_REVOKED'])('attempts refresh for an expired token (%s)', async code => {
+    authRpc.mockRejectedValue(withCode('Token expired', code));
     refresh.mockResolvedValue(false);
     const useAuthStore = await freshStore();
 
@@ -90,6 +89,15 @@ describe('initialize', () => {
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(clearSession).toHaveBeenCalled();
     expect(useAuthStore.getState().initError).toBeNull();
+  });
+
+  it('uses the transport failure when a 503 wraps a prior session failure', async () => {
+    authRpc.mockRejectedValue({ status: 503, code: 'UNAUTHORIZED' });
+    const useAuthStore = await freshStore();
+    await useAuthStore.getState().initialize();
+    expect(useAuthStore.getState().initError).toBeTruthy();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(clearSession).not.toHaveBeenCalled();
   });
 
   it('treats an error with no code as an auth failure, as before', async () => {

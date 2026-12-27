@@ -114,7 +114,235 @@ it.each([0, Infinity])('uses the retained page window during provider hydration 
   }
 });
 
+it('honours a detached observer’s retention deadline after a refusal', () => {
+  vi.useFakeTimers();
+  const cache = new QueryCache({ defaultCacheTime: 50, gcInterval: 1_000 });
+  try {
+    cache.set(key, 'private');
+    const unsubscribe = cache.subscribe(key, () => {}, 75);
+    unsubscribe();
+    cache.setError(key, { status: 403 });
+    vi.advanceTimersByTime(74);
+    expect(cache.getQuery(key)?.state.readDenied).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(cache.getQuery(key)).toBeUndefined();
+  } finally {
+    cache.destroy();
+    vi.useRealTimers();
+  }
+});
+
+it('applies a denial update even when only the page window is present', () => {
+  const cache = new QueryCache({ gcEnabled: false });
+  cache.set(key, { pages: ['private'], pageParams: ['cursor'] }, Infinity, true);
+  const snapshot = cache.dehydrate();
+  cache.update(key, { error: { code: 'PERMISSION_DENIED' } });
+  expect(cache.get(key, true)).toBeUndefined();
+  expect(cache.getQuery(key, true)?.state.readDenied).toBe(true);
+  const fresh = new QueryCache({ gcEnabled: false });
+  snapshot[0]!.state.readDenied = true;
+  fresh.hydrate(snapshot);
+  expect(fresh.get(key, true)).toBeUndefined();
+});
+
 describe.each(['single', 'multi'] as const)('%s backend cache ordering', provider => {
+  it('revokes data carried into a different key without cancelling that new read', async () => {
+    const app = mount(provider);
+    const cache = app.client.getQueryCache();
+    let direct!: QueryResult<string>, grouped!: QueryResult;
+    let pages!: ReturnType<typeof useInfiniteQuery<number, Error, number>>;
+    const active = deferred<string>();
+    function View({ id }: { id: string }) {
+      const options = { queryKey: [id], enabled: false, keepPreviousData: true };
+      const regular = { ...options, queryFn: () => active.promise };
+      direct = useQuery<string>(regular);
+      grouped = useQueries({ queries: [regular] })[0]!;
+      pages = useInfiniteQuery<number, Error, number>({
+        ...options, queryFn: async () => 2, initialPageParam: 0, getNextPageParam: n => n + 1,
+      });
+      return null;
+    }
+    try {
+      cache.set(['a'], 'old');
+      cache.set(['a'], { pages: [1], pageParams: [0] }, Infinity, true);
+      app.show(<View id="a" />);
+      app.show(<View id="b" />);
+      for (const query of [direct, grouped, pages]) expect(query.isPreviousData).toBe(true);
+      let read!: ReturnType<typeof direct.refetch>;
+      act(() => { read = direct.refetch(); });
+      act(() => cache.setError(['a'], { code: 'FORBIDDEN' }));
+      for (const query of [direct, grouped, pages]) {
+        expect(query.data).toBeUndefined();
+        expect(query.isPreviousData).toBe(false);
+      }
+      expect(cache.isFetching(['b'])).toBe(true);
+      await act(async () => { active.resolve('new'); await read; });
+      expect(direct.data).toBe('new');
+      expect(grouped.data).toBe('new');
+    } finally { await app.close(); }
+  });
+
+  it('clears seeds without a prior cache entry and does not restore them after an outage', async () => {
+    const app = mount(provider);
+    const cache = app.client.getQueryCache();
+    const seed = vi.fn(() => 'private');
+    const denied = Object.assign(new Error('Denied'), { status: 403 });
+    const unavailable = Object.assign(new Error('Offline'), { status: 503 });
+    let direct!: QueryResult<string>, grouped!: QueryResult;
+    function View() {
+      const options = { queryKey: key, enabled: false, initialData: seed, queryFn: async () => 'allowed' };
+      direct = useQuery<string>(options);
+      grouped = useQueries({ queries: [options] })[0]!;
+      return null;
+    }
+    try {
+      app.show(<View />);
+      expect(grouped.data).toBe('private');
+      seed.mockClear();
+      await act(async () => {
+        await expect(cache.getOrCreateFetch(key, async () => { throw denied; }, 0, true)).rejects.toBe(denied);
+      });
+      expect(direct.data).toBeUndefined();
+      expect(grouped.data).toBeUndefined();
+      app.show(null);
+      await expect(cache.getOrCreateFetch(key, async () => { throw unavailable; })).rejects.toBe(unavailable);
+      cache.update(key, { data: 'old' });
+      app.show(<View />);
+      expect(seed).not.toHaveBeenCalled();
+      for (const query of [direct, grouped]) expect(query).toMatchObject({ data: undefined, error: unavailable });
+      await act(async () => { await direct.refetch(); });
+      expect(grouped.data).toBe('allowed');
+    } finally { await app.close(); }
+  });
+
+  it('recognizes a revocation between render and subscription and rejects a late raw result', async () => {
+    const app = mount(provider);
+    const cache = app.client.getQueryCache();
+    const denied = { code: 'SESSION_REVOKED' };
+    const pending = deferred<string>();
+    let direct!: QueryResult<string>, grouped!: QueryResult;
+    function View() {
+      const options = { queryKey: key, enabled: false, queryFn: async () => 'allowed' };
+      direct = useQuery<string>(options);
+      grouped = useQueries({ queries: [options] })[0]!;
+      React.useLayoutEffect(() => cache.setError(key, denied), []);
+      return null;
+    }
+    try {
+      cache.set(key, 'private');
+      const snapshot = cache.dehydrate();
+      const read = cache.getOrCreateFetch(key, () => pending.promise);
+      app.show(<View />);
+      cache.hydrate(snapshot);
+      for (const query of [direct, grouped]) expect(query).toMatchObject({ data: undefined, error: denied });
+      pending.resolve('late');
+      await expect(read).rejects.toBe(denied);
+      expect(cache.dehydrate()).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  it('discards a denied result in all observers without retry, placeholders or carry-over', async () => {
+    const app = mount(provider);
+    const cache = app.client.getQueryCache();
+    const refused = Object.assign(new Error('refused'), { details: { error: { code: '403' } } });
+    const read = vi.fn().mockRejectedValue(refused);
+    const placeholder = vi.fn(() => 'old page');
+    const onError = vi.fn();
+    let direct!: QueryResult<string>, grouped!: QueryResult;
+    function View({ id }: { id: string }) {
+      const options = { queryKey: [id], queryFn: read, retry: 3, retryDelay: 0,
+        keepPreviousData: true, placeholderData: placeholder, enabled: false };
+      direct = useQuery<string>({ ...options, onError });
+      grouped = useQueries({ queries: [options] })[0]!;
+      return null;
+    }
+    try {
+      cache.set(['first'], 'private');
+      app.show(<View id="first" />);
+      expect(direct.data).toBe('private');
+      await act(async () => { await direct.refetch(); });
+      expect(read).toHaveBeenCalledOnce();
+      expect(onError).toHaveBeenCalledExactlyOnceWith(refused);
+      const check = () => {
+        for (const query of [direct, grouped]) expect(query).toMatchObject({
+          data: undefined, dataUpdatedAt: 0, error: refused, isPreviousData: false, status: 'error',
+        });
+      };
+      check();
+      expect(cache.dehydrate()).toEqual([]);
+      expect(cache.isStale(['first'], Infinity)).toBe(true);
+      cache.set(['next'], 'allowed');
+      app.show(<View id="next" />);
+      app.show(<View id="first" />);
+      check();
+      app.show(null);
+      app.show(<View id="first" />);
+      check();
+      expect(placeholder).not.toHaveBeenCalled();
+      read.mockResolvedValueOnce('new grant');
+      await act(async () => { await direct.refetch(); });
+      expect(direct.data).toBe('new grant');
+      expect(grouped.data).toBe('new grant');
+    } finally { await app.close(); }
+  });
+
+  it('drops all pages and a concurrent regular read even if the transport ignores cancellation', async () => {
+    const app = mount(provider);
+    const cache = app.client.getQueryCache();
+    const pending = deferred<string>();
+    const success = vi.fn();
+    const readPage = vi.fn().mockRejectedValue({ status: 401 });
+    let pages!: ReturnType<typeof useInfiniteQuery<number, Error, number>>;
+    let single!: QueryResult<string>;
+    function View() {
+      single = useQuery<string>({ queryKey: key, queryFn: () => pending.promise, enabled: false, onSuccess: success });
+      pages = useInfiniteQuery<number, Error, number>({
+        queryKey: key, queryFn: readPage, initialPageParam: 0, getNextPageParam: n => n + 1,
+        enabled: false, keepPreviousData: true,
+      });
+      return null;
+    }
+    try {
+      cache.set(key, 'private');
+      cache.set(key, { pages: [1, 2], pageParams: [0, 1] }, Infinity, true);
+      cache.set(['other'], 'unrelated');
+      app.show(<View />);
+      let request!: ReturnType<typeof single.refetch>;
+      act(() => { request = single.refetch(); });
+      await act(async () => { await pages.fetchNextPage(); });
+      expect(readPage).toHaveBeenCalledOnce();
+      expect(pages).toMatchObject({ data: undefined, isError: true, hasNextPage: false, isFetching: false });
+      expect(single).toMatchObject({ data: undefined, isError: true, isFetching: false });
+      await act(async () => {
+        pending.resolve('late');
+        expect((await request).data).toBeUndefined();
+      });
+      expect(success).not.toHaveBeenCalled();
+      expect(cache.get(key)).toBeUndefined();
+      expect(cache.get(key, true)).toBeUndefined();
+      expect(cache.get(['other'])).toBe('unrelated');
+    } finally { await app.close(); }
+  });
+
+  it('keeps transient failures readable and ignores a superseded refusal after a newer write', async () => {
+    const app = mount(provider);
+    const cache = app.client.getQueryCache();
+    try {
+      cache.set(key, 'available');
+      const outage = Object.assign(new Error('Unavailable'), { status: 503 });
+      await expect(cache.getOrCreateFetch(key, async () => { throw outage; })).rejects.toBe(outage);
+      expect(cache.get(key)).toBe('available');
+      const pending = deferred<string>();
+      const read = cache.getOrCreateFetch(key, () => pending.promise);
+      cache.set(key, 'new owner');
+      pending.reject(Object.assign(new Error(), { code: 'FORBIDDEN' }));
+      await expect(read).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(cache.get(key)).toBe('new owner');
+      cache.setError(key, { code: '401' });
+      expect(cache.get(key)).toBeUndefined();
+    } finally { await app.close(); }
+  });
+
   it.each(['remove', 'clear'])('keeps observers subscribed when %s interrupts a shared read', async action => {
     const app = mount(provider);
     const pending = deferred<string>();

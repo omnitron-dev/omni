@@ -20,5 +20,16 @@ export function withPrismSourceAliases(other: Record<string, string>) {
     if (!replacement) throw Error('Missing Prism source entry: ' + subpath);
     aliases.push({ find: exact(subpath === '.' ? manifest.name : manifest.name + subpath.slice(1)), replacement });
   }
+  // Keep the React provider, hooks and cache on one module graph. The error
+  // classifier used by the Console must be the one used by that cache, even
+  // when an older application still relies on the compiled workspace.
+  for (const [specifier, source] of Object.entries({
+    'netron-react': 'netron-react/src/index.ts',
+    'netron-react/auth': 'netron-react/src/auth/index.ts',
+    'netron-react/cache': 'netron-react/src/cache/index.ts',
+    'netron-browser/middleware': 'netron-browser/src/middleware/index.ts',
+  })) {
+    aliases.push({ find: exact('@omnitron-dev/' + specifier), replacement: path.resolve(prism, '..', source) });
+  }
   return [...aliases, ...Object.entries(other).map(([find, replacement]) => ({ find, replacement }))];
 }

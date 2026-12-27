@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import workspace from './vitest.config.js';
 
 export default defineConfig({
   test: {
@@ -17,9 +18,5 @@ export default defineConfig({
       exclude: ['src/**/*.test.{ts,tsx}', 'src/**/index.ts', 'src/test/**', 'src/devtools/**'],
     },
   },
-  resolve: {
-    alias: {
-      '@': './src',
-    },
-  },
+  resolve: workspace.resolve,
 });

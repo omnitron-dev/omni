@@ -185,6 +185,8 @@ export {
 export {
   createAuthErrorMiddleware,
   createSimpleAuthErrorMiddleware,
+  errorStatus,
+  isAuthError,
   type AccessDeniedDetails,
   type AuthErrorMiddlewareOptions,
 } from '@omnitron-dev/netron-browser/middleware';

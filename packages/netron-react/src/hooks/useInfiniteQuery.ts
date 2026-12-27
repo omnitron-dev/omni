@@ -111,7 +111,7 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   const [observed, setObserved] = useState({ client, key: queryKeyHash });
   if (observed.client !== client || observed.key !== queryKeyHash) {
     const cached = cachedQueryOnInit?.state;
-    const previous = keepPreviousData && observed.client === client ? data : undefined;
+    const previous = keepPreviousData && observed.client === client && !cached?.readDenied ? data : undefined;
     setObserved({ client, key: queryKeyHash });
     setData(cached?.data ?? previous);
     setError(cached?.error ?? null);
@@ -269,6 +269,13 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   // gated on the option (default off → always false).
   const isPreviousData =
     keepPreviousData && dataKeyRef.current !== queryKeyHash && data !== undefined;
+  const carriedFrom = isPreviousData ? dataKeyRef.current : undefined;
+  useEffect(() => {
+    if (!carriedFrom) return undefined;
+    return client.getQueryCache().watchPrevious(carriedFrom, () => {
+      if (dataKeyRef.current === carriedFrom) setData(undefined);
+    }, true);
+  }, [client, carriedFrom]);
 
   // Return result
   const result = useMemo(

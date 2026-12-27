@@ -3,6 +3,7 @@
  */
 
 import type { NetronError } from '@omnitron-dev/netron-browser';
+import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import type { QueryKey, QueryStatus, QueryFilters, Query } from '../core/types.js';
 import { hashQueryKey, matchQueryFilters, timeUtils } from './utils.js';
 
@@ -31,6 +32,7 @@ interface QueryState<TData = unknown, TError = unknown> {
   status: QueryStatus;
   dataUpdatedAt: number;
   errorUpdatedAt: number;
+  readDenied?: boolean;
   isInvalidated: boolean;
   /** NR-13: effective `staleTime` (ms) captured from the fetching/writing
    *  observer, so `matchQueryFilters({ stale })` can compute staleness as
@@ -143,6 +145,7 @@ export class QueryCache {
         status: state.status,
         dataUpdatedAt: state.dataUpdatedAt,
         errorUpdatedAt: state.errorUpdatedAt,
+        ...(state.readDenied && { readDenied: true }),
         isInvalidated: state.isInvalidated,
         staleTime: state.staleTime, // NR-13
       },
@@ -183,6 +186,10 @@ export class QueryCache {
    * Set error in cache
    */
   setError<E>(queryKey: QueryKey, error: E): void {
+    if (isAuthError(error)) {
+      this.denyRead(queryKey, error);
+      return;
+    }
     const hash = hashQueryKey(queryKey);
     const existing = this.cache.get(hash);
 
@@ -190,11 +197,12 @@ export class QueryCache {
       queryKey,
       queryHash: hash,
       data: existing?.data,
+      readDenied: existing?.readDenied,
       error,
       status: 'error',
       dataUpdatedAt: existing?.dataUpdatedAt ?? 0,
       errorUpdatedAt: timeUtils.now(),
-      isInvalidated: false,
+      isInvalidated: !!existing?.readDenied,
       fetchStatus: 'idle',
     };
 
@@ -205,14 +213,47 @@ export class QueryCache {
     this.ensureGcScheduled(); // NR-2: lazy-start periodic GC now that an entry exists
   }
 
-  /**
-   * Update query state
-   */
+  /** A denial applies to the public resource key. Revoke ownership of both
+   * its page window and regular read before any observer or abort callback
+   * can run. Only the request delivering this error keeps its callbacks. */
+  private denyRead(queryKey: QueryKey, error: unknown, source?: QueryState): void {
+    const base = source ? source.queryHash.split(INFINITE_MARKER)[0]! : hashQueryKey(queryKey);
+    const cancelled: AbortController[] = [];
+    const affected: string[] = [];
+    const errorUpdatedAt = timeUtils.now();
+    for (const hash of [base, base + INFINITE_MARKER]) {
+      const previous = this.cache.get(hash);
+      const ownFailure = source && previous === source;
+      if (previous?.abortController && !ownFailure) cancelled.push(previous.abortController);
+      // A disabled observer may display seed data without any cache entry.
+      // Publish the refusal for both shapes and preserve the object captured
+      // by any pending GC timer for an unmounted observer.
+      const denied: QueryState = {
+        queryKey, queryHash: hash, data: undefined, dataUpdatedAt: 0, error, errorUpdatedAt,
+        isInvalidated: true, status: 'error', fetchStatus: 'idle',
+        readDenied: true, pending: undefined, abortController: undefined,
+        fetchId: ownFailure ? source.fetchId : undefined,
+      };
+      if (previous) Object.assign(previous, denied);
+      else this.cache.set(hash, denied);
+      affected.push(hash);
+    }
+    for (const controller of cancelled) controller.abort(error);
+    for (const hash of affected) this.notifyObservers(hash);
+    this.enforceMaxEntries(source?.queryHash ?? base);
+    this.ensureGcScheduled();
+  }
+
+  /** Update query state. */
   update(queryKey: QueryKey, updater: Partial<QueryState>): void {
+    if (isAuthError(updater.error)) {
+      this.denyRead(queryKey, updater.error);
+      return;
+    }
     const hash = hashQueryKey(queryKey);
     const existing = this.cache.get(hash);
 
-    if (existing) {
+    if (existing && !existing.readDenied) {
       Object.assign(existing, updater);
       this.notifyObservers(hash);
     }
@@ -323,6 +364,7 @@ export class QueryCache {
           status: state.status,
           dataUpdatedAt: state.dataUpdatedAt,
           errorUpdatedAt: state.errorUpdatedAt,
+          ...(state.readDenied && { readDenied: true }),
           isInvalidated: state.isInvalidated,
           staleTime: state.staleTime, // NR-13: needed by the { stale } filter
         },
@@ -357,6 +399,24 @@ export class QueryCache {
   /** Subscribe independently of the cached data, including before SSR hydration. */
   subscribe(queryKey: QueryKey, observer: () => void, cacheTime?: number, isInfinite = false): () => void {
     const hash = this.resolveHash(queryKey, isInfinite);
+    const unsubscribe = this.subscribeHash(hash, observer, cacheTime);
+    // A parent layout effect may revoke access between render and subscribe.
+    if (this.cache.get(hash)?.readDenied) observer();
+    return unsubscribe;
+  }
+
+  /** @internal Observe the source only while a hook carries its previous data. */
+  watchPrevious(base: string, clear: () => void, isInfinite = false): () => void {
+    const hash = isInfinite ? base + INFINITE_MARKER : base;
+    const unsubscribe = this.subscribeHash(hash, () => {
+      const state = this.cache.get(hash);
+      if (!state || state.readDenied) clear();
+    });
+    if (this.cache.get(hash)?.readDenied) clear();
+    return unsubscribe;
+  }
+
+  private subscribeHash(hash: string, observer: () => void, cacheTime?: number): () => void {
     const listeners = this.observers.get(hash) ?? new Set<() => void>();
     listeners.add(observer);
     this.observers.set(hash, listeners);
@@ -373,7 +433,7 @@ export class QueryCache {
       this.observers.delete(hash);
       // Give StrictMode a chance to re-subscribe before cancelling the last
       // observer's page read. Other mounted observers still own a shared read.
-      const pending = isInfinite && this.cache.get(hash)?.pending;
+      const pending = hash.endsWith(INFINITE_MARKER) && this.cache.get(hash)?.pending;
       if (pending) queueMicrotask(() => {
         const current = this.cache.get(hash);
         if (current?.pending === pending && !this.observers.has(hash)) this.detachFetch(current);
@@ -522,10 +582,12 @@ export class QueryCache {
     const invoke = async () => fetchFn(controller.signal);
     const promise = invoke()
       .then((data) => {
+        if (controller.signal.aborted && isAuthError(controller.signal.reason)) throw controller.signal.reason;
         // Only update if this is still the current fetch (not aborted/replaced)
         const currentState = this.cache.get(hash);
         if (currentState?.fetchId === fetchId) {
           currentState.data = data;
+          currentState.readDenied = false;
           currentState.error = null;
           currentState.status = 'success';
           currentState.dataUpdatedAt = timeUtils.now();
@@ -540,10 +602,13 @@ export class QueryCache {
         // Only update if this is still the current fetch
         const currentState = this.cache.get(hash);
         if (currentState?.fetchId === fetchId) {
-          currentState.error = error;
-          currentState.status = 'error';
-          currentState.errorUpdatedAt = timeUtils.now();
-          this.finishFetch(currentState);
+          if (isAuthError(error)) this.denyRead(queryKey, error, currentState);
+          else {
+            currentState.error = error;
+            currentState.status = 'error';
+            currentState.errorUpdatedAt = timeUtils.now();
+            this.finishFetch(currentState);
+          }
         }
         throw error;
       });
@@ -693,6 +758,7 @@ export class QueryCache {
    */
   hydrate(queries: Array<{ queryKey: QueryKey; queryHash: string; state: Query['state'] }>): void {
     for (const { queryKey, queryHash, state } of queries) {
+      if (state.status !== 'success' || state.error != null || state.readDenied) continue;
       // Never overwrite a client-side result or a pending request.
       if (this.cache.has(queryHash)) continue;
 

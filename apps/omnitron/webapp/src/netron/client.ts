@@ -112,36 +112,9 @@ export const daemonClient = createMultiBackendClient<OmnitronConsoleSchema>({
   defaultBackend: 'daemon',
 });
 
-// -----------------------------------------------------------------------------
-// Expired-session handling
-//
-// Without this, an expired JWT produced a console that LOOKED functional: every
-// RPC came back 401, and the dashboard rendered "Applications 0 / No apps yet"
-// with the status bar showing "Offline". An operator reading that would
-// reasonably conclude their applications had died. Reproduced in the browser —
-// nine 401s on a single page load, no redirect.
-//
-// The session manager already handles expiry it can PREDICT (it schedules a
-// refresh before the token's expiry). This covers the case it cannot: a token
-// that expired while the tab was closed or asleep, where the first request
-// after waking is already rejected.
-//
-// `createSimpleAuthErrorMiddleware` attempts a refresh first and only reports
-// expiry when that fails, so a recoverable session is not thrown away.
-// -----------------------------------------------------------------------------
-
-// NOTE ON THE IMPLEMENTATION
-//
-// `createSimpleAuthErrorMiddleware` in netron-browser looks like the right
-// tool and is documented for exactly this, but it cannot fire on the HTTP
-// client: it is written as a wrapper (`try { await next() } catch`), while
-// the client invokes the ERROR stage AFTER catching the failure itself and
-// parks it in `ctx.error`. `next()` therefore never throws and the handler's
-// catch never runs. Reported to netron-browser's owner; once the shared
-// middleware reads `ctx.error`, this collapses into a call to it.
-//
-// Until then the console carries the minimum that makes the symptom go away,
-// and no refresh logic — the session manager already owns that.
+// The session manager owns proactive refresh. A final 401 invalidates the
+// Console session. A 403 belongs to the individual resource and leaves other
+// authorized views available.
 daemonClient.use(
   async (ctx, next) => {
     await next();

@@ -656,6 +656,8 @@ export interface Query<TData = unknown, TError = NetronError> {
     status: QueryStatus;
     dataUpdatedAt: number;
     errorUpdatedAt: number;
+    /** No placeholder or previous data until a new read or write succeeds. */
+    readDenied?: boolean;
     isInvalidated: boolean;
     /** NR-13: effective staleTime (ms) used by `matchQueryFilters({ stale })`.
      *  `0` ⇒ immediately stale, `Infinity` ⇒ never, undefined ⇒ treated as 0. */

@@ -91,6 +91,23 @@ describe('usePolledResource under StrictMode', () => {
 });
 
 describe('usePolledResource', () => {
+  it('retires a disabled reader and its pending refresh even when the selected key stays the same', async () => {
+    let answer!: (value: string) => void;
+    const fetcher = vi.fn().mockResolvedValueOnce('old')
+      .mockImplementationOnce(() => new Promise<string>(resolve => { answer = resolve; }))
+      .mockResolvedValueOnce('authorized');
+    const root = render(strict(<Resource paused scope="same" fetcher={fetcher} />));
+    await screen.findByText('old', { selector: '[data-testid="data"]' });
+    await act(async () => { screen.getByRole('button', { name: 'refresh' }).click(); });
+    root.rerender(strict(<Resource paused scope="same" fetcher={fetcher} enabled={false} />));
+    expect(screen.getByTestId('data')).toHaveTextContent('null');
+    root.rerender(strict(<Resource paused scope="same" fetcher={fetcher} />));
+    await screen.findByText('authorized', { selector: '[data-testid="data"]' });
+    await act(async () => { answer('late'); });
+    expect(screen.getByTestId('data')).toHaveTextContent('authorized');
+    expect(fetcher.mock.calls).toEqual([[null], ['old'], [null]]);
+  });
+
   it('refreshes a paused resource after an already outstanding reading instead of losing the request', async () => {
     let finishOld!: (value: string) => void, finishNew!: (value: string) => void;
     const fetcher = vi.fn().mockImplementationOnce(() => new Promise<string>(resolve => { finishOld = resolve; }))

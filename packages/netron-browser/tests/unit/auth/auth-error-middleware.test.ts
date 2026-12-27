@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { createAuthErrorMiddleware } from '../../../src/middleware/built-in/auth-error-handler.js';
+import { createAuthErrorMiddleware, errorStatus, isAuthError, isRateLimitError } from '../../../src/middleware/index.js';
 import type { ClientMiddlewareContext } from '../../../src/middleware/types.js';
 
 function makeCtx(): ClientMiddlewareContext {
@@ -38,6 +38,35 @@ function makeAuthClient(overrides: Record<string, unknown> = {}) {
 }
 
 const err401 = () => Object.assign(new Error('Unauthorized'), { code: 401 });
+
+describe('RPC status classification', () => {
+  it.each([
+    [{ code: '401' }, 401], [{ status: 403, code: 'OTHER' }, 403],
+    [{ status: 200, code: 'FORBIDDEN' }, 403], [{ httpStatus: '401' }, 401],
+    [{ code: 'SESSION_REVOKED' }, 401], [{ details: { code: 'PERMISSION_DENIED' } }, 403],
+    [{ details: { error: { code: '403' } } }, 403], [{ data: { error: { code: 401 } } }, 401],
+    [{ response: { status: 403 } }, 403], [{ code: 'RATE_LIMITED' }, 429],
+    [{ statusCode: '503', code: 'UNAUTHORIZED' }, 503],
+  ] as const)('reads %j without guessing from the message', (error, expected) => {
+    expect(errorStatus(error)).toBe(expected);
+    expect(isAuthError(error)).toBe(expected === 401 || expected === 403);
+    expect(isRateLimitError(error)).toBe(expected === 429);
+  });
+
+  it('ignores arbitrary thrown values and malformed codes', () => {
+    for (const value of [null, undefined, 401, new Error('403'), { code: '4010' }, { status: 42 }, { code: ['401'] },
+      { data: '403' }, { response: 401 }, { details: { error: '401' } }])
+      expect(errorStatus(value)).toBeUndefined();
+  });
+
+  it('checks available fields even if an optional transport property throws', () => {
+    const response = vi.fn(() => { throw new Error('No response'); });
+    const err = Object.defineProperty({ code: 'FORBIDDEN' }, 'response', { get: response });
+    expect(errorStatus(err)).toBe(403);
+    expect(response).toHaveBeenCalledOnce();
+    expect(errorStatus({ status: 503, get details() { throw new Error('Unavailable'); } })).toBe(503);
+  });
+});
 
 describe('createAuthErrorMiddleware — 401 refresh + retry (NB-6)', () => {
   it('performs a REAL token refresh and signals a re-invoke on 401', async () => {

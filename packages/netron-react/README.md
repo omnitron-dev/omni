@@ -56,6 +56,19 @@ Both providers keep cached results visible when you call `await client.invalidat
 
 A later `setQueryData` or invalidation supersedes an unfinished read for the affected entry and signals cancellation. Even if the transport ignores cancellation, late responses and errors cannot replace that write or run its observer callbacks. A superseded `useQuery` or `useQueries` refetch resolves to the current snapshot for the original key and cache. If there was no data before invalidation, that snapshot can be idle. Regular and infinite queries have separate entries. A key filter matches both.
 
+### Access changes during a read
+
+After the transport finishes any token refresh, a final 401 or 403 clears both forms of the exact query key, including retained pages and cursors. Observers also drop any copy they were showing through `keepPreviousData`. A transient outage can leave the last successful response visible. If access was already refused, a later outage keeps the result empty.
+
+When the server sends an access-revoked event before the next read, mark the affected key immediately.
+
+```ts
+const key = ['documents', workspaceId, documentId] as const;
+client.getQueryCache().setError(key, { code: 'FORBIDDEN' });
+```
+
+The cache cancels pending reads for this key. A late response cannot repopulate it. While the refusal is cached, observers ignore `initialData` and `placeholderData` until a successful read or an explicit data write for that shape. Refetch after access is granted again. Include the workspace and user scope in query keys, handle related keys such as listings separately and replace the provider on a session change. Keep private data out of placeholders and server snapshots from older sessions.
+
 Both clients support `removeQueries(filters)` and `clear()`. Removing results resets mounted observers to idle and keeps them subscribed to later writes. An enabled Suspense query with no data can start a fresh read during render. Clearing the caches also removes mutation records. It does not disconnect the transport or roll back a mutation on the server.
 
 ### Switching accounts

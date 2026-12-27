@@ -53,7 +53,12 @@ function createInitialState<TData, TError>(
   cachedError: TError | null = null,
   cachedErrorUpdatedAt = 0,
   cachedDataUpdatedAt?: number,
+  readDenied = false,
 ): QueryState<TData, TError> {
+  if (readDenied) {
+    return { data: undefined, error: cachedError, status: 'error', isFetching: false,
+      dataUpdatedAt: 0, errorUpdatedAt: cachedErrorUpdatedAt };
+  }
   // NR-3: the shared cache holds RAW data — project it for this query.
   const selected = projectQueryData<TData, TError>(cached, query.select);
   if (selected.error !== null) {
@@ -138,7 +143,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   const readInitialState = (index: number) => {
     const query = queries[index]!;
     const cached = client.getQueryCache().getQuery<unknown, NonNullable<TResults[number]['error']>>(query.queryKey)?.state;
-    return createInitialState(query, cached?.data, cached?.error ?? null, cached?.errorUpdatedAt, cached?.dataUpdatedAt);
+    return createInitialState(query, cached?.data, cached?.error ?? null, cached?.errorUpdatedAt, cached?.dataUpdatedAt, cached?.readDenied);
   };
   // A recycled slot may have the same key and client as a removed observer.
   // Retain an identity only for a continuously mounted key at this index.
@@ -158,9 +163,11 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
     setStates(queries.map((query, i) => {
       if (client === observed.client && observed.hashes[i] === queryKeyHashes[i]) return states[i]!;
       const next = readInitialState(i);
-      if (client === observed.client && query.keepPreviousData && next.data === undefined && states[i]?.data !== undefined) {
+      if (client === observed.client && query.keepPreviousData && next.error === null &&
+          next.data === undefined && states[i]?.data !== undefined) {
         return { ...next, data: states[i]?.data };
       }
+      dataKeyRefs.current[i] = queryKeyHashes[i]!;
       return next;
     }));
   }
@@ -383,6 +390,20 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
     return () => { unsubscribers.forEach(unsubscribe => unsubscribe()); };
   });
   useEffect(subscribeObservers, [client, activation, subscribeObservers]);
+  const previousKeys = states.map((state, index) =>
+    state.data !== undefined && dataKeyRefs.current[index] !== queryKeyHashes[index]
+      ? dataKeyRefs.current[index] : undefined);
+  const previousKeysId = JSON.stringify(previousKeys);
+  const watchPrevious = useCommittedCallback(() => {
+    const subscriptions = previousKeys.map((hash, index) => {
+      if (!hash) return undefined;
+      return client.getQueryCache().watchPrevious(hash, () => {
+        if (dataKeyRefs.current[index] === hash) updateState(index, { data: undefined, dataUpdatedAt: 0 });
+      });
+    });
+    return () => subscriptions.forEach(stop => stop?.());
+  });
+  useEffect(watchPrevious, [client, previousKeysId, watchPrevious]);
   useEffect(activateObservers, [client, activation, isHydrating, activateObservers]);
 
   // Refetch intervals

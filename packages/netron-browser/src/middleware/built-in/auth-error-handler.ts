@@ -182,7 +182,7 @@ export function createAuthErrorMiddleware(options: AuthErrorMiddlewareOptions): 
    */
   async function dispatch(ctx: ClientMiddlewareContext, error: any): Promise<boolean> {
     // Extract error code - check multiple places
-    const errorCode = extractErrorCode(error);
+    const errorCode = errorStatus(error);
 
     // `retryStatusCodes` was declared with `@default [401]` and read by
     // nothing: the list a caller configured had no effect, because the code
@@ -190,15 +190,15 @@ export function createAuthErrorMiddleware(options: AuthErrorMiddlewareOptions): 
     // behaviour exactly, so this only starts honouring a setting that was
     // already documented — a deployment answering 419 or 440 for an expired
     // session can now route it through the refresh path.
-    if (errorCode === ErrorCode.UNAUTHORIZED || retryStatusCodes.includes(errorCode as number)) {
+    if (errorCode === ErrorCode.UNAUTHORIZED || (errorCode !== undefined && retryStatusCodes.includes(errorCode))) {
       await handleUnauthorized(ctx, error);
       return true;
     }
-    if (errorCode === ErrorCode.FORBIDDEN || errorCode === 403) {
+    if (errorCode === ErrorCode.FORBIDDEN) {
       await handleForbidden(ctx, error);
       return true;
     }
-    if (errorCode === ErrorCode.TOO_MANY_REQUESTS || errorCode === 429) {
+    if (errorCode === ErrorCode.TOO_MANY_REQUESTS) {
       await handleRateLimited(ctx, error);
       return true;
     }
@@ -407,8 +407,6 @@ export function createAuthErrorMiddleware(options: AuthErrorMiddlewareOptions): 
       (authClient as any).emit(event, data);
     }
   }
-
-  // Use module-level extractErrorCode and parseErrorCode functions
 }
 
 /**
@@ -441,52 +439,50 @@ export const AuthErrorEvents = {
 /**
  * Type guard to check if error is an auth error
  */
-export function isAuthError(error: any): boolean {
-  const code = extractErrorCode(error);
-  return code === 401 || code === 403 || code === ErrorCode.UNAUTHORIZED || code === ErrorCode.FORBIDDEN;
+export function isAuthError(error: unknown): boolean {
+  const code = errorStatus(error);
+  return code === ErrorCode.UNAUTHORIZED || code === ErrorCode.FORBIDDEN;
 }
 
 /**
  * Type guard to check if error is a rate limit error
  */
-export function isRateLimitError(error: any): boolean {
-  const code = extractErrorCode(error);
-  return code === 429 || code === ErrorCode.TOO_MANY_REQUESTS;
+export function isRateLimitError(error: unknown): boolean {
+  return errorStatus(error) === ErrorCode.TOO_MANY_REQUESTS;
 }
 
-/**
- * Extract error code helper (exported for testing)
- */
-function extractErrorCode(error: any): number | string | undefined {
-  if (error.code !== undefined) {
-    return typeof error.code === 'string' ? parseErrorCode(error.code) : error.code;
-  }
+const statusPaths = [
+  ['status'], ['statusCode'], ['httpStatus'], ['response', 'status'], ['code'],
+  ['details', 'code'], ['data', 'code'], ['details', 'error', 'code'], ['data', 'error', 'code'],
+] as const;
 
-  if (error.details?.code !== undefined) {
-    return typeof error.details.code === 'string' ? parseErrorCode(error.details.code) : error.details.code;
+/** Prefer an explicit transport failure to any nested RPC payload. An RPC
+ * error inside a successful HTTP response still has its own status. */
+export function errorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  for (const path of statusPaths) {
+    let code: unknown = error;
+    try {
+      for (const key of path) {
+        if (!code || typeof code !== 'object') {
+          code = undefined;
+          break;
+        }
+        code = (code as Record<string, unknown>)[key];
+      }
+    } catch {
+      // A third-party transport may expose a throwing getter for a missing response.
+      continue;
+    }
+    if (typeof code === 'number' && Number.isInteger(code) && code >= 400 && code < 600) return code;
+    if (typeof code !== 'string') continue;
+    if (/^[45]\d\d$/.test(code)) return Number(code);
+    switch (code) {
+      case 'UNAUTHORIZED': case 'SESSION_REVOKED': return ErrorCode.UNAUTHORIZED;
+      case 'FORBIDDEN': case 'PERMISSION_DENIED': return ErrorCode.FORBIDDEN;
+      case 'RATE_LIMITED': case 'TOO_MANY_REQUESTS': return ErrorCode.TOO_MANY_REQUESTS;
+      default: continue;
+    }
   }
-
-  if (error.httpStatus !== undefined) {
-    return error.httpStatus;
-  }
-
-  if (error.statusCode !== undefined) {
-    return error.statusCode;
-  }
-
   return undefined;
-}
-
-/**
- * Parse error code helper (exported for testing)
- */
-function parseErrorCode(code: string): number | string {
-  const codeMap: Record<string, number> = {
-    UNAUTHORIZED: 401,
-    FORBIDDEN: 403,
-    TOO_MANY_REQUESTS: 429,
-    RATE_LIMITED: 429,
-  };
-
-  return codeMap[code] || code;
 }

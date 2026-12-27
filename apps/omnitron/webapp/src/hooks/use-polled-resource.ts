@@ -129,6 +129,8 @@ export function usePolledResource<T>(
   const describeRef = useRef(describeError);
   describeRef.current = describeError;
 
+  // A disabled reader can outlive its authorization. Retire its value, cursor
+  // and any pending response. Pausing the timer alone keeps the current view.
   const resource = useMemo(() => {
     let notify: (() => void) | undefined;
     const runner = new PollRunner<T>({
@@ -138,6 +140,7 @@ export function usePolledResource<T>(
     });
     return {
       key: resourceKey,
+      enabled,
       runner,
       snapshot: () => runner.current,
       subscribe(listener: () => void) {
@@ -145,7 +148,7 @@ export function usePolledResource<T>(
         return () => { notify = undefined; };
       },
     };
-  }, [resourceKey]);
+  }, [resourceKey, enabled]);
   const { runner } = resource;
   const state = useSyncExternalStore(resource.subscribe, resource.snapshot, resource.snapshot);
 
@@ -157,7 +160,7 @@ export function usePolledResource<T>(
     return () => runner.stop();
   }, [runner]);
 
-  usePollingEffect(() => void runner.tick(), { intervalMs, enabled: enabled && !paused, pauseWhileHidden, resourceKey: resource.key });
+  usePollingEffect(() => void runner.tick(), { intervalMs, enabled: resource.enabled && !paused, pauseWhileHidden, resourceKey: resource.key });
   useEffect(() => {
     if (enabled && paused && runner.current.loading) void runner.tick();
   }, [runner, enabled, paused]);

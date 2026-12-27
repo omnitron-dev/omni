@@ -73,6 +73,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
   const cachedQueryOnInit = client.getQueryCache().getQuery<TData, TError>(queryKey);
   const readInitialData = () => {
     const cached = cachedQueryOnInit?.state;
+    if (cached?.readDenied) return { data: undefined, error: cached.error };
     const selected = projectQueryData<TData, TError>(cached?.data, select);
     let seed = selected.data;
     if (cached?.data === undefined) {
@@ -142,7 +143,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
     setDataUpdatedAt(cached?.dataUpdatedAt ?? initialDataUpdatedAt ?? 0);
     setErrorUpdatedAt(cached?.errorUpdatedAt ?? 0);
     if (seed.data !== undefined || observed.client !== client) dataKeyRef.current = queryKeyHash;
-    if (observed.client !== client) previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
+    if (observed.client !== client || cached?.readDenied) previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
   }
   useEffect(() => () => { fetchCount.current++; }, [client, queryKeyHash]);
 
@@ -259,6 +260,10 @@ export function useQuery<TData = unknown, TError = NetronError>(
           return;
         }
         const s = query.state;
+        if (s.readDenied) {
+          dataKeyRef.current = queryKeyHash;
+          previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
+        }
         if (s.status === 'loading' && s.data === undefined) {
           // Retain placeholder or previous-key data until this read settles.
           setIsFetching(true);
@@ -349,9 +354,18 @@ export function useQuery<TData = unknown, TError = NetronError>(
   // keepPreviousData: while the new key has no data yet, display the carried-
   // over snapshot (status 'success', isPreviousData true) instead of blanking.
   const showingPrevious =
-    keepPreviousData &&
+    keepPreviousData && error === null &&
     dataKeyRef.current !== queryKeyHash &&
     previousDataRef.current.data !== undefined;
+  const carriedFrom = showingPrevious ? dataKeyRef.current : undefined;
+  useEffect(() => {
+    if (!carriedFrom) return undefined;
+    return client.getQueryCache().watchPrevious(carriedFrom, () => {
+      if (dataKeyRef.current !== carriedFrom) return;
+      previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
+      setValue(current => ({ ...current }));
+    });
+  }, [client, carriedFrom]);
   const displayData = showingPrevious ? previousDataRef.current.data : data;
   const displayStatus: typeof status = showingPrevious ? 'success' : status;
   const displayDataUpdatedAt = showingPrevious ? previousDataRef.current.dataUpdatedAt : dataUpdatedAt;

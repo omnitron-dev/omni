@@ -14,6 +14,7 @@ import {
 } from 'src/netron/client';
 import { sessionManager } from './session-manager';
 import { sanitizeReturnTo } from 'src/utils/errors';
+import { errorStatus } from 'src/utils/rpc-error';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -114,9 +115,10 @@ let initializing: Promise<void> | null = null;
  * failure, which is what the ladder always assumed.
  */
 function isAuthFailure(err: unknown): boolean {
+  const status = errorStatus(err);
+  if (status !== undefined) return status === 401;
   const code = (err as { code?: unknown } | null)?.code;
-  if (code === undefined || code === null) return true;
-  return code === 401 || code === 'UNAUTHORIZED' || code === 'SESSION_REVOKED';
+  return code === undefined || code === null;
 }
 
 /** What to show an operator when the daemon itself could not answer. */

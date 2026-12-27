@@ -30,6 +30,13 @@ export function bindIssuer(template, profile, builder, pin) {
   if (sdkReceipt !== 'reproduce' && (typeof sdkReceipt !== 'string' || !/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(sdkReceipt)))
     throw Error('Invalid issuer SDK receipt');
   const fields = { commit, tree, attempt, short: commit.slice(0, 12), bundleSha256, bundle: commit + '.bundle', sdkReceipt };
+  if (builder.returnRef !== undefined) {
+    const { base, returnRef: ref, returnReview } = builder;
+    if (builder.step !== 'build-return' || !sha(base) || !digest(returnReview) ||
+        ref !== 'refs/omnitron/recovery/handlers-' + returnReview)
+      throw Error('Invalid registry return binding');
+    Object.assign(fields, { base, ref, returnReview });
+  }
   if (builder.publisher !== undefined) {
     const { commit: publisherCommit, archive: publisherArchive, runtime: publisherRuntime, cli: publisherCli, directory } = builder.publisher;
     if (!sha(publisherCommit) || !digest(publisherArchive) || !digest(publisherRuntime) || !digest(publisherCli) || !isAbsolute(directory))
@@ -49,6 +56,7 @@ export function bindIssuer(template, profile, builder, pin) {
       target.projectCommit !== commit || target.omniCommit !== builder.sdk ||
       !['127.0.0.1', '::1'].includes(target.host) || !target.fingerprint ||
       !['commit', 'tree', 'bundleSha256', 'bundle', 'attempt'].every(key => used.has(key)) ||
+      (builder.returnRef !== undefined && (!used.has('base') || !used.has('ref'))) ||
       (builder.publisher && !['publisherCommit', 'publisherArchive', 'publisherRuntime', 'publisherCli'].every(key => used.has(key))) ||
       !steps.length || steps.at(-1).name !== builder.step ||
       steps.some((step, i) => step.kind !== 'xec' || step.nodeId !== 'local' || step.retries !== 0 ||

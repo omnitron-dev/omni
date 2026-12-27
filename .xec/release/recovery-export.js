@@ -8,6 +8,8 @@ import { recoveryInputs, reviewedReader, selectPackages } from './adopt-sdk.js';
 import { assertRecoveryCheckout, recoverySnapshotDigest } from './recovery-source.js';
 import { gitFor } from './stack.js';
 import { checkReleaseCapacity } from './stack-issuer.js';
+import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
+import { checkRegistryReceipt, verifyRegistryProjection } from './recovery-handlers.js';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const inventory = 'vendor/framework-manifest.json', lock = 'pnpm-lock.yaml';
@@ -55,15 +57,22 @@ async function verifyProjection(profile, root, receipt, delta) {
 async function inspectSource({ profile, builder }, bytes, signal) {
   assertRecoveryCheckout();
   const digest = hash(bytes);
-  const receipt = JSON.parse(bytes);
+  const receipt = parseStrict(bytes);
+  const registry = receipt.kind === 'registry-handlers';
   const { base, revision, files, recovery, snapshot } = receipt;
   const { ref, commit, tree } = snapshot;
   for (const pin of [base, commit, tree, revision]) assert.match(pin, /^[a-f0-9]{40}$/);
   for (const pin of [receipt.manifest, receipt.lock, recovery.snapshotDigest]) assert.match(pin, /^[a-f0-9]{64}$/);
   assert.equal(receipt.applied, false);
   assert.equal(recovery.previousSdk, builder.sdk, 'Candidate SDK differs from issuer policy');
-  assert.ok(revision !== builder.sdk && recovery.changedArchives > 0);
-  assert.equal(ref, 'refs/omnitron/recovery/' + base);
+  if (registry) {
+    assert.equal(revision, builder.sdk, 'Handler returns require the exact candidate SDK');
+    assert.equal(receipt.state, 'pinned');
+    assert.equal(ref, 'refs/omnitron/recovery/handlers-' + recovery.snapshotDigest);
+  } else {
+    assert.ok(revision !== builder.sdk && recovery.changedArchives > 0);
+    assert.equal(ref, 'refs/omnitron/recovery/' + base);
+  }
   const git = gitFor(profile), branch = 'refs/heads/' + profile.publication.branch;
   const sourceRoot = join(builder.store, 'return-source-' + commit);
   const bundle = join(builder.input, commit + '.bundle');
@@ -79,7 +88,8 @@ async function inspectSource({ profile, builder }, bytes, signal) {
     assert.equal(await git('--no-optional-locks', 'status', '--porcelain'), '', 'Expected a clean candidate');
     assert.equal(await git('for-each-ref', '--format=%(objectname) %(refname) %(symref)', ref), head, 'Expected the direct return ref');
     assert.equal(await git('show', '-s', '--format=%T %P %B', commit),
-      tree + ' ' + base + ' Prepare SDK return source ' + recovery.snapshotDigest, 'Unexpected return lineage');
+      tree + ' ' + base + ' Prepare ' + (registry ? 'handler' : 'SDK') + ' return source ' + recovery.snapshotDigest,
+      'Unexpected return lineage');
   };
   await check();
   const rows = (await git('diff-tree', '-r', '--no-renames', '--name-status', '-z', base, commit)).split('\0');
@@ -89,7 +99,8 @@ async function inspectSource({ profile, builder }, bytes, signal) {
     delta.set(rows[i + 1], rows[i]);
   }
   assert.deepEqual(files.toSorted(), [...delta.keys()].sort(), 'Return paths differ from the review');
-  const pin = { role: 'return', issued: false, review: digest, base, ref, commit, tree, sdk: revision, sourceRoot, bundle };
+  const pin = { role: 'return', issued: false, review: digest, base, ref, commit, tree, sdk: revision, sourceRoot, bundle,
+    ...(registry && { kind: receipt.kind }) };
   const readBundle = async file => {
     const stat = await fs.lstat(file);
     assert.ok(stat.isFile() && !(stat.mode & 0o222) && await fs.realpath(file) === file, 'Expected immutable issuer input');
@@ -101,7 +112,9 @@ async function inspectSource({ profile, builder }, bytes, signal) {
     assert.deepEqual(prerequisites.map(line => line.split(' ')[0]), ['-' + base], 'Expected only the candidate prerequisite');
     return hash(content);
   };
-  return { pin, git, branch, head, check, readBundle, project: target => verifyProjection(profile, target, receipt, delta) };
+  const project = registry ? verifyRegistryProjection : verifyProjection;
+  if (registry) await checkRegistryReceipt(profile, git, receipt, delta);
+  return { pin, git, branch, head, check, readBundle, project: target => project(profile, target, receipt, delta) };
 }
 
 export async function verifyRecoveryExport(policy, bytes, staged) {

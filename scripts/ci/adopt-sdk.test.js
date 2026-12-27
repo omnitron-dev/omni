@@ -8,6 +8,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { adoptSdk, resolveSdkLock, selectPackages } from '../../.xec/release/adopt-sdk.js';
 import { exportRecovery, verifyRecoveryExport } from '../../.xec/release/recovery-export.js';
 import { issueRecovery } from '../../.xec/release/recovery-issuer.js';
+import { snapshotRecoveryHandlers } from '../../.xec/release/recovery-handlers.js';
 import { issuerFile, placementFile } from '../../.xec/release/stack-auto.js';
 import { projectRegistry } from '../../.xec/release-registry.js';
 
@@ -86,8 +87,11 @@ async function checkIssue(policy, bytes, staged) {
     projectCommit: '{{commit}}', omniCommit: staged.sdk, fingerprint: 'fixed' } } :
   { name: step, kind: 'xec', nodeId: 'local', retries: 0, dependsOn: [names[i - 1]],
     run: i === 4 ? '{{tree}} {{bundle}} {{attempt}} {{bundleSha256}} {{sdkReceipt}}' : step });
+  const registry = staged.kind === 'registry-handlers';
+  const candidateWorkflow = json({ name: 'return', description: 'pinned', steps, triggers: [{ type: 'manual', config: {} }] });
+  const enrolled = candidateWorkflow.replace(staged.sdk, builder.sdk).replace('build-return', builder.step);
+  if (registry) steps.at(-1).run = '{{base}} {{ref}} {{returnReview}} ' + steps.at(-1).run;
   const workflow = json({ name: 'return', description: 'pinned', steps, triggers: [{ type: 'manual', config: {} }] });
-  const enrolled = workflow.replace(staged.sdk, builder.sdk).replace('build-return', builder.step);
   builder.template = path.join(directory, 'candidate.json');
   builder.sha256 = sha(enrolled);
   await fs.writeFile(builder.template, enrolled, { mode: 0o600 });
@@ -100,6 +104,8 @@ async function checkIssue(policy, bytes, staged) {
       registrations++;
       assert.equal(def.steps[0].target.projectCommit, staged.commit);
       assert.match(def.steps.at(-1).run, / reproduce$/);
+      if (registry) assert.ok(def.steps.at(-1).run.startsWith(staged.base + ' ' + staged.ref + ' ' +
+        staged.ref.split('-').at(-1) + ' '));
       stored = { ...def, revision: review.definitionRevision, id: pipelineId };
       return stored;
     },
@@ -174,6 +180,17 @@ async function checkIssue(policy, bytes, staged) {
   assert.equal(intake.runId, issued.buildRun);
   assert.equal(intake.role, 'return');
   const complete = await fs.readFile(journal);
+  if (registry) {
+    const evidence = JSON.parse(complete);
+    assert.equal(evidence.candidateManifestSha256, sha('candidate'));
+    assert.equal(evidence.candidateRunId, candidateId);
+    assert.equal(evidence.tree, staged.tree);
+    assert.equal(evidence.bundleSha256, staged.bundleSha256);
+    assert.equal(evidence.sourceRoot, staged.sourceRoot);
+    await fs.writeFile(journal, json({ ...evidence, candidateRunId: randomUUID() }));
+    await assert.rejects(issue(preview), /identity changed/);
+    await fs.writeFile(journal, complete);
+  }
   await fs.unlink(journal);
   await assert.rejects(issue(preview), /without an issued checkpoint/);
   await assert.rejects(issue(apply), /without an issued checkpoint/);
@@ -187,7 +204,7 @@ async function checkIssue(policy, bytes, staged) {
   assert.equal(starts, 1);
   assert.equal(registrations, 1);
   assert.equal(await fs.readFile(file, 'utf8'), prior);
-  await checkCapacityRetry({ ...policy, directory: path.join(directory, 'capacity') }, bytes, staged, template, JSON.parse(prior));
+  if (!registry) await checkCapacityRetry({ ...policy, directory: path.join(directory, 'capacity') }, bytes, staged, template, JSON.parse(prior));
   assert.equal(await fs.readFile(file, 'utf8'), prior);
 }
 
@@ -354,6 +371,68 @@ async function checkCapacityRetry(policy, bytes, staged, template, candidate) {
   assert.equal(definitions.size, 2);
   assert.equal(await fs.readFile(original, 'utf8'), prior);
 }
+
+test('same-SDK handler return pins one reviewed parent, exports actual bytes and resumes a single issuer', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'handlers-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project'), scratch = path.join(root, 'scratch');
+  const input = path.join(root, 'input'), store = path.join(root, 'store');
+  const git = (...args) => releaseCommand(project, 'git', ['--no-optional-locks', ...args]);
+  for (const dir of [input, store, scratch, project]) await fs.mkdir(dir, { mode: 0o700 });
+  const file = 'apps/article/src/database/repositories/approval.repository.ts';
+  const changes = path.join(scratch, 'changes.json');
+  const source = 'approval.ts', target = path.join(scratch, source);
+  const before = 'export const handler = 1;\n', replacement = 'export const handler = 2;\n';
+  await fs.mkdir(path.dirname(path.join(project, file)), { recursive: true });
+  await fs.writeFile(path.join(root, 'STORE.json'), '{}');
+  await fs.writeFile(path.join(project, 'pnpm-lock.yaml'), 'packages: {}\n');
+  await fs.writeFile(path.join(project, file), before);
+  await fs.writeFile(target, replacement, { mode: 0o600 });
+  const list = entries => fs.writeFile(changes, json(entries), { mode: 0o600 });
+  await git('init', '--quiet', '--initial-branch=main');
+  await git('add', '--force', '.');
+  await git('-c', 'user.name=Unit', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '-q', '-m', 'Candidate');
+  const candidate = await git('rev-parse', 'HEAD');
+  const pin = options => snapshotRecoveryHandlers({ project, candidate, sdk: revision, scratch, changes, ...options });
+  const dryRun = { dryRun: true };
+  for (const bad of ['pnpm-lock.yaml', 'apps/article/src/database/migrate.ts',
+    'apps/article/src/database/migrations/01.ts', '../src/other.ts', 'apps/article/src/review.d.ts']) {
+    await list([{ file: bad, source }]);
+    await assert.rejects(pin(dryRun), /handlers/);
+  }
+  await list([{ file, source }, { file, source }]);
+  await assert.rejects(pin(dryRun), /unique/);
+  await list([{ file, source }]);
+  const preview = await pin(dryRun);
+  assert.equal(preview.state, 'reviewed');
+  assert.equal(await git('for-each-ref', 'refs/omnitron/'), '');
+  await fs.writeFile(target, before + 'export const changed = 3;\n');
+  await assert.rejects(pin({ review: preview.review }), /differ/);
+  await fs.writeFile(target, replacement);
+  const receipt = await pin({ review: preview.review });
+  assert.deepEqual(await pin({ review: preview.review }), receipt);
+  assert.equal(await git('rev-parse', receipt.snapshot.ref + '^'), candidate);
+  assert.equal(await git('rev-parse', 'HEAD'), candidate);
+  assert.equal(await git('status', '--porcelain'), '');
+  assert.equal(await fs.readFile(path.join(project, file), 'utf8'), before);
+  const issuer = { kind: 'lima', backing: root, exchange: root, markerSha256: sha('{}'), instance: 'builder', mount: '/output' };
+  const builder = { store, input, issuer, base: 'a'.repeat(40), sdk: revision, step: 'build-candidate' };
+  const policy = { directory: root, builder, profile: { project: 'sample', stack: 'test', nodeId: 'recipient',
+    repository: project, publication: { branch: 'main' } } };
+  const bytes = Buffer.from(json(receipt)), review = sha(bytes);
+  assert.equal((await exportRecovery(policy, bytes, dryRun)).review, review);
+  const modified = structuredClone(receipt);
+  modified.hashes[0].recoverySha256 = sha('unapproved');
+  await assert.rejects(exportRecovery(policy, json(modified), dryRun));
+  await assert.rejects(exportRecovery({ ...policy, builder: { ...builder, sdk: '9'.repeat(40) } }, bytes, dryRun));
+  const staged = await exportRecovery(policy, bytes, { review });
+  assert.equal(await fs.readFile(path.join(staged.sourceRoot, file), 'utf8'), replacement);
+  assert.equal(staged.sdk, revision);
+  assert.equal(staged.base, candidate);
+  assert.equal(staged.bundleSha256, sha(await fs.readFile(staged.bundle)));
+  await checkIssue(policy, bytes, staged);
+});
 
 async function checkExport(root, project, branch, snapshot, git) {
   const input = path.join(root, 'input'), store = path.join(root, 'store');

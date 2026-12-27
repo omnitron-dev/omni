@@ -20,7 +20,7 @@ function probePolicy(bytes) {
   return policy;
 }
 
-async function checkSyntax(bytes) {
+export async function checkSyntax(bytes) {
   // Parse a single in-memory source. Do not resolve imports, load project
   // configuration, transpile the program or run any part of the probe.
   const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -35,7 +35,7 @@ async function checkSyntax(bytes) {
   assert.ok(file.statements.some(statement => !ts.isEmptyStatement(statement)), 'Empty Xec probe');
 }
 
-async function privateInput(directory, file) {
+export async function privateInput(directory, file) {
   assert.ok(file.startsWith(directory + path.sep) && await fs.realpath(file) === file,
     'Use a physical input file inside scratch');
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -69,6 +69,18 @@ export async function snapshotRecoveryProbe({ project, candidate, policy, source
   const [policyBytes, sourceBytes] = await inputs();
   const settings = probePolicy(policyBytes);
   await checkSyntax(sourceBytes);
+  const result = await pinReviewedSource({
+    root, directory, candidate, dryRun,
+    async verify() {
+      const [nextPolicy, nextSource] = await inputs();
+      assert.ok(nextPolicy.equals(policyBytes) && nextSource.equals(sourceBytes), 'Reviewed QA inputs changed');
+    },
+    pin: clean => snapshotProbeSource(root, directory, candidate, policyBytes, sourceBytes, review, clean),
+  });
+  return { ...settings, ...result };
+}
+
+export async function pinReviewedSource({ root, directory, candidate, dryRun, verify, pin }) {
   const run = gitFor({ repository: root });
   const git = (...args) => run('--no-optional-locks', '-c', 'core.fsmonitor=false', ...args);
   const gitDir = path.join(root, '.git');
@@ -82,16 +94,14 @@ export async function snapshotRecoveryProbe({ project, candidate, policy, source
       'Expected a fully visible candidate index');
     assert.ok(!await git('status', '--porcelain', '--untracked-files=all'), 'Expected a clean candidate');
     assert.equal(await git('rev-parse', 'HEAD'), candidate, 'Candidate revision changed');
-    const [nextPolicy, nextSource] = await inputs();
-    assert.ok(nextPolicy.equals(policyBytes) && nextSource.equals(sourceBytes), 'Reviewed QA inputs changed');
+    await verify();
   };
   await clean();
-  const capture = () => snapshotProbeSource(root, directory, candidate, policyBytes, sourceBytes, review, clean);
-  if (dryRun) return { ...settings, ...await capture() };
+  const capture = () => pin(clean);
+  if (dryRun) return capture();
   // Serialize with SDK publication while preserving its separate reference.
   const guard = path.join(gitDir, 'sdk-publication');
   await fs.mkdir(guard, { mode: 0o700, recursive: true });
   assert.equal(await fs.realpath(guard), guard);
-  const result = await withKernelFileLock(path.join(guard, 'adopt.lock'), capture);
-  return { ...settings, ...result };
+  return withKernelFileLock(path.join(guard, 'adopt.lock'), capture);
 }

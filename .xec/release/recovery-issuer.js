@@ -58,7 +58,8 @@ export async function issueRecovery(policy, snapshot, staged, template, options,
     await privateFile(template);
     const sha256 = hash(await readFile(template));
     assert.ok(template !== builder.template && sha256 !== builder.sha256, 'Use a separate return workflow');
-    const config = { ...builder, base, sdk, step: 'build-return', template, sha256 };
+    const config = { ...builder, base, sdk, step: 'build-return', template, sha256,
+      ...(staged.kind === 'registry-handlers' && { returnRef: staged.ref, returnReview: staged.ref.split('-').at(-1) }) };
     await (services.validate ?? validateIssuer)(profile, config);
     const body = await issuerTemplate(config);
     const definition = attempt => bindIssuer(body, profile, config, { commit, tree, bundleSha256, attempt, sdkReceipt: 'reproduce' });
@@ -71,10 +72,15 @@ export async function issueRecovery(policy, snapshot, staged, template, options,
       'Return workflow changed the enrolled issuer');
     assert.ok(!graph.steps.some(step => step.name === builder.step), 'Candidate step in return workflow');
     const pin = digest({ schema: 1, policy: prior.pin, candidate, staged, sha256, step: config.step });
+    const identity = staged.kind === 'registry-handlers'
+      ? { tree, bundleSha256, sourceRoot, candidateManifestSha256: candidate.manifestSha256, candidateRunId: candidate.buildRun }
+      : {};
     const saved = await checkpoint(file);
+    if (saved) for (const [field, value] of Object.entries(identity))
+      assert.equal(saved[field], value, 'Return issuer identity changed');
     if (retryCapacity !== undefined) {
       assert.ok(saved?.pipelineId && retryCapacity.split('/')[0] === saved.runId &&
-        Object.keys(saved).every(key => ['role', 'pin', 'commit', 'runId', 'pipelineId', 'revision'].includes(key)),
+        Object.keys(saved).every(key => ['role', 'pin', 'commit', 'runId', 'pipelineId', 'revision', ...Object.keys(identity)].includes(key)),
       'Expected the original unissued return attempt without a predecessor');
     }
     if (saved !== undefined) {
@@ -104,7 +110,7 @@ export async function issueRecovery(policy, snapshot, staged, template, options,
       candidate: candidate.release, steps: graph.steps.map(step => step.name), intake, runId: saved?.runId };
     if (dryRun) return { ...plan, state: saved?.issued ? 'issued' : saved ? 'recorded' : 'reviewed' };
     assert.equal(review, pin, 'Return review changed');
-    const state = saved ?? { pin, role: 'return', commit, runId: randomUUID() };
+    const state = saved ?? { pin, role: 'return', commit, runId: randomUUID(), ...identity };
     const save = async fields => { Object.assign(state, fields); await saveEvidence(file, state); };
     if (!saved) {
       if (config.publisher) await stagePublisher(config);

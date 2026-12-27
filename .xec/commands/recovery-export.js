@@ -5,7 +5,7 @@ import { exportRecovery } from '../release/recovery-export.js';
 
 export function command(program) {
   program.command('recovery-export <policy> <snapshot>')
-    .description('Stage a reviewed SDK return checkout and issuer bundle without starting a build')
+    .description('Stage a reviewed SDK or handler return and issuer bundle without starting a build')
     .option('--dry-run', 'Review the pinned input and print its receipt digest')
     .option('--review <sha256>', 'Match the exact reviewed snapshot receipt before staging')
     .allowExcessArguments(false)

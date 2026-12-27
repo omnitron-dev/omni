@@ -64,7 +64,19 @@ export async function snapshotProbeSource(root, directory, base, policy, source,
   return { ...plan, ...snapshot, state: 'pinned' };
 }
 
-// Only the two reviewed operations above can supply a tree projection.
+// Same-SDK handler returns are disjoint from SDK swaps and QA probes.
+export async function snapshotHandlerSource(root, directory, plan, changes, clean) {
+  const { base, recovery: { snapshotDigest } } = plan;
+  assertRecoveryCheckout();
+  assert.match(base, /^[a-f0-9]{40}$/);
+  assert.equal(recoverySnapshotDigest(plan, changes), snapshotDigest);
+  const ref = 'refs/omnitron/recovery/handlers-' + snapshotDigest;
+  const message = 'Prepare handler return source ' + snapshotDigest;
+  return commitSnapshot(root, directory, base, changes.map(([file, next, prior]) => [file, next, blob(prior)]),
+    { ref, message, name: 'Omnitron handler snapshot' }, clean);
+}
+
+// Only the reviewed operations above can supply a tree projection.
 async function commitSnapshot(root, directory, base, changes, { ref, message, name }, clean) {
   const temp = await fs.mkdtemp(path.join(directory, 'return-source-'));
   try {

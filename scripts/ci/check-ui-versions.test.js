@@ -3,8 +3,9 @@ import * as fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 import test from 'node:test';
-import { command } from '../../.xec/commands/check-ui-versions.js';
+import { command, writeUiVersionReport } from '../../.xec/commands/check-ui-versions.js';
 import { checkUiVersions } from '../../.xec/release/check-ui-versions.js';
 import { registry } from '../../.xec/release/registry-reader.js';
 
@@ -94,6 +95,22 @@ test('UI version checks require one explicit mode, without registry or credentia
     await assert.rejects(cli.parseAsync(['check-ui-versions', ...flags], { from: 'user' }), e => e.code?.startsWith('commander.'));
   }
   await assert.rejects(checkUiVersions({}), /Select either/);
+});
+
+test('incomplete inventories reach a slow pipe in full before the CLI reports failure', async () => {
+  const report = { complete: false, rows: Array(2000).fill({ name: 'example', status: 'unavailable' }) };
+  let received;
+  const output = new Writable({
+    highWaterMark: 1024,
+    write(chunk, encoding, done) {
+      setImmediate(() => {
+        received = chunk.toString();
+        done();
+      });
+    },
+  });
+  await assert.rejects(writeUiVersionReport(report, output), /Incomplete UI version check/);
+  assert.equal(received, JSON.stringify(report) + '\n');
 });
 
 test('offline inventory uses the actual linked, aliased, peer and overridden selections without a session', async t => {

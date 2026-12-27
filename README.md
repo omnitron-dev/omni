@@ -93,6 +93,9 @@ within range may still require a patch port or coordinated peer upgrades.
 Inspect `local-ahead`, `outside-range`, unpublished pins and packages
 without stable versions separately. Review patches and test consumers before
 upgrading. Registry errors and missing lock entries make the check incomplete.
+When an inventory is incomplete, the command finishes writing the JSON report
+to standard output before exiting with an error. Keep diagnostics on standard
+error separate when saving the report.
 
 ### Verify the original Xec archives
 

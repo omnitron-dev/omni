@@ -17,7 +17,9 @@
 
 import { describe, it, expect } from 'vitest';
 
-import { verdictOf, omnitronVerdict, firstReason, isMeasured, clusterParticipation, clusterDisagreement, clusterAuthorityProblems } from './node-diagnosis';
+import type { INodeStatus, INodeWithStatus } from '@omnitron-dev/omnitron/dto/services';
+import { NOT_INSTALLED, NOT_RUNNING } from '@omnitron-dev/omnitron/node-check';
+import { directoryCheck, matchesNode, verdictOf, omnitronVerdict, firstReason, isMeasured, clusterParticipation, clusterDisagreement, clusterAuthorityProblems } from './node-diagnosis';
 
 describe('an absence is not a failure', () => {
   it('reads a null layer as not measured', () => {
@@ -240,4 +242,44 @@ it('keeps a non-electing recipient and a standalone daemon out of controller com
   expect(clusterDisagreement([leader, { ...worker, cluster: { clusterId: 'test' } }])).toEqual({kind: 'none'});
   expect(clusterParticipation(standalone)).toBe('Standalone');
   expect(clusterParticipation({nodeId: 'w', reachable: false, cluster: null, error: 'Link lost'})).toBe('Link lost');
+});
+
+describe('node directory triage', () => {
+  const checkedAt = '2026-01-01T00:00:00Z';
+  const now = Date.parse(checkedAt);
+  const status: INodeStatus = {
+    nodeId: 'alpha', checkedAt, pingReachable: true, pingLatencyMs: 12,
+    sshConnected: null, sshLatencyMs: null, omnitronConnected: true, omnitronVersion: '0.4.40',
+  };
+  const read = (patch: Partial<INodeStatus>, at = now) =>
+    directoryCheck({ isLocal: false, status: { ...status, ...patch } }, at);
+
+  it('keeps a skipped SSH check distinct from actual transport failures and a stopped daemon', () => {
+    expect(read({})).toEqual({ title: 'Running', color: 'success' });
+    expect(read({ pingReachable: false }).title).toBe('Running · Ping failed');
+    expect(read({ sshConnected: false }).title).toBe('Running · SSH failed');
+    expect(read({ omnitronConnected: false, omnitronError: 'timeout' }).title).toBe('No daemon reading');
+    expect(read({ omnitronConnected: false, omnitronError: NOT_RUNNING }).title).toBe('Not running');
+    expect(read({ omnitronConnected: null, omnitronError: NOT_INSTALLED }).title).toBe('Not installed');
+    expect(read({ omnitronConnected: null, sshConnected: false }).title).toBe('SSH failed');
+  });
+
+  it('expires old remote observations without calling them outages', () => {
+    expect(directoryCheck({ isLocal: false, status: null }, now).title).toBe('Not checked');
+    expect(read({}, now + 300_000).color).toBe('success');
+    expect(read({}, now + 300_001).title).toBe('Check expired');
+    expect(read({}, now - 300_001).title).toBe('Check time unknown');
+    expect(read({ checkedAt: 'invalid' }).title).toBe('Check time unknown');
+  });
+
+  it('requires every search word across inventory fields and leaves connection credentials out', () => {
+    const item: INodeWithStatus = {
+      id: 'alpha', name: 'West Coast', host: 'host.example', daemonPort: 9700, sshPort: 22,
+      runtime: 'bun', isLocal: false, tags: ['Payments'], createdAt: checkedAt, updatedAt: checkedAt,
+      status, sshUser: 'operator', sshAuthMethod: 'key', sshPrivateKey: 'private-key-path',
+    };
+    expect(matchesNode(item, ['west', 'host.example:9700', 'payments', 'bun', '0.4.40'])).toBe(true);
+    expect(matchesNode(item, ['west', 'extra'])).toBe(false);
+    expect(matchesNode(item, ['private-key-path'])).toBe(false);
+  });
 });

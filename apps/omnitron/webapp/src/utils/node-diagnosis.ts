@@ -9,7 +9,7 @@
  * differently by the next component that needs them.
  */
 
-import type { INodeClusterState } from '@omnitron-dev/omnitron/dto/services';
+import type { INodeClusterState, INodeWithStatus } from '@omnitron-dev/omnitron/dto/services';
 import { omnitronFinding } from '@omnitron-dev/omnitron/node-check';
 
 /**
@@ -118,6 +118,45 @@ export function isMeasured(check: CheckLayers): boolean {
     answered(verdictOf(check.sshConnected, check.sshError)) ||
     answered(omnitronVerdict(check))
   );
+}
+
+/** A directory check is an observation about one daemon, not application readiness. */
+export interface DirectoryCheck {
+  title: string;
+  color: 'success' | 'warning' | 'error' | 'default';
+}
+
+export function directoryCheck(node: Pick<INodeWithStatus, 'status' | 'isLocal'>, now: number): DirectoryCheck {
+  const { status, isLocal } = node;
+  if (!status) return { title: 'Not checked', color: 'default' };
+  // The controller reads its own process when answering listNodes. A remote
+  // observation may predate the current worker or lack a usable clock.
+  if (!isLocal) {
+    const age = now - Date.parse(status.checkedAt);
+    if (!Number.isFinite(age) || age < -300_000) return { title: 'Check time unknown', color: 'warning' };
+    if (age > 300_000) return { title: 'Check expired', color: 'warning' };
+  }
+  switch (omnitronFinding(status)) {
+    case 'not-installed': return { title: 'Not installed', color: 'warning' };
+    case 'not-running': return { title: 'Not running', color: 'error' };
+    case 'unreachable': return { title: 'SSH failed', color: 'warning' };
+    case 'running':
+      if (!isLocal && verdictOf(status.sshConnected, status.sshError) === 'failed')
+        return { title: 'Running · SSH failed', color: 'warning' };
+      if (!isLocal && verdictOf(status.pingReachable, status.pingError) === 'failed')
+        return { title: 'Running · Ping failed', color: 'warning' };
+      return { title: 'Running', color: 'success' };
+    default: return { title: 'No daemon reading', color: 'warning' };
+  }
+}
+
+/** Match displayed inventory fields only. Credentials and check errors are never searched. */
+export function matchesNode(node: INodeWithStatus, terms: readonly string[]): boolean {
+  if (!terms.length) return true;
+  const fields = [node.name, node.id, node.host, node.runtime, node.status?.omnitronVersion,
+    ...node.tags, node.host + ':' + node.daemonPort, node.isLocal ? 'local' : 'remote'];
+  const searchable = fields.join(' ').toLowerCase();
+  return terms.every(term => searchable.includes(term));
 }
 
 /** One node's view of the fleet's leadership, as the daemon returns it. */

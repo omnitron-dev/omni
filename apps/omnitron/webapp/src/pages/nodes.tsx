@@ -1,19 +1,11 @@
 import { relayReading } from '@omnitron-dev/omnitron/relay-reading';
 import { OperationStatus } from 'src/components/operation-status';
 import { Can, useAccess } from 'src/auth/access';
-/**
- * Nodes Page — Infrastructure node management
- *
- * Card layout: PING + OMNITRON indicators, uptime bars from PG history.
- * Uptime bars: vertical 4px segments, green→red by uptime %, two rows.
- */
-
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Link as RouterLink, useSearchParams } from 'react-router-dom';
 import Box from '@mui/material/Box';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
-import Grid from '@mui/material/Grid';
 import Typography from '@mui/material/Typography';
 import Button from '@mui/material/Button';
 import IconButton from '@mui/material/IconButton';
@@ -33,7 +25,7 @@ import Checkbox from '@mui/material/Checkbox';
 import InputLabel from '@mui/material/InputLabel';
 import Divider from '@mui/material/Divider';
 import LinearProgress from '@mui/material/LinearProgress';
-import { alpha, keyframes, useTheme, type Theme } from '@mui/material/styles';
+import { alpha, useTheme, type Theme } from '@mui/material/styles';
 
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { EmptyContent } from '@omnitron-dev/prism/components/empty-content';
@@ -46,17 +38,15 @@ import { FleetRollout } from 'src/components/fleet-rollout';
 import { RuntimeDiagnosticDetails } from 'src/components/runtime-diagnostic-details';
 import { nodes as nodesRpc } from 'src/netron/client';
 import { usePolledResource, usePollingEffect } from 'src/hooks/use-polled-resource';
-// One contract, imported. These four were local copies of types the daemon
-// already publishes, and they had drifted: this file declared
-// `omnitronRole?: string` where the daemon says `'master' | 'slave'`, so a
-// role it can never send would have type-checked here.
 import type {
-  INodeStatus, INodeWithStatus, IMeshNodeStatus, INodeIndicators, INodeSyncStatus, INodeRelayStats, INodeClusterState,
+  SshKeyInfo, NodeCheckConfig, FleetHistoryConfig,
+  INodeWithStatus, IMeshNodeStatus, INodeIndicators, INodeSyncStatus, INodeRelayStats, INodeClusterState,
   INodeDaemonAnswer, DaemonStatusDto, AggregatedHealthDto, NodeUpgradeProgress as INodeUpgradeProgress,
 } from '@omnitron-dev/omnitron/dto/services';
 import { isAccessDenied } from 'src/utils/rpc-error';
-import { verdictOf, omnitronVerdict, firstReason, clusterDisagreement, clusterAuthorityProblems, clusterParticipation, type LayerVerdict } from 'src/utils/node-diagnosis';
-import { omnitronFinding } from '@omnitron-dev/omnitron/node-check';
+import { directoryCheck, matchesNode, type DirectoryCheck, verdictOf, omnitronVerdict, firstReason, clusterDisagreement, clusterAuthorityProblems, clusterParticipation, type LayerVerdict } from 'src/utils/node-diagnosis';
+import { SearchInput } from '@omnitron-dev/prism/components/search-input';
+import { RowActions, type RowAction } from 'src/components/row-actions';
 import { runtimeRoleVersions } from '@omnitron-dev/omnitron/dto/services';
 import { meshReading, syncFinding, syncSeverity, syncWords, syncProgressWords, historyWords } from '@omnitron-dev/omnitron/sync-reading';
 import { appsMemoryOf } from 'src/utils/daemon-memory';
@@ -64,13 +54,10 @@ import { logHref } from 'src/utils/log-location';
 import { useRealtimeStore } from 'src/stores/realtime.store';
 import {
   PlusIcon,
-  NodesIcon,
   DeployIcon,
   SettingsIcon,
   DeleteIcon,
   RefreshIcon,
-  ChipIcon,
-  EyeIcon,
 } from 'src/assets/icons';
 /**
  * Fallbacks for the bar's shape, used until the daemon answers.
@@ -99,15 +86,6 @@ function bucketsFor(retentionDays: number, intervalMs: number): number {
  */
 const UPTIME_POLL_MS = 300_000;
 
-/**
- * A reading older than this is called out rather than shown as current.
- *
- * The console displayed `checkedAt` nowhere. A fleet whose checker had
- * stopped rendered exactly like a healthy one — observed live: two days of
- * "PING ● / OMNITRON ●" taken from a worker that died shortly after boot.
- */
-const STALE_AFTER_MS = 300_000;
-
 /** How long ago a status was taken, at the resolution an operator cares about. */
 function formatAge(iso: string | undefined): string {
   if (!iso) return 'never';
@@ -121,99 +99,13 @@ function formatAge(iso: string | undefined): string {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-/** Whether a status is old enough that it should not be read as current. */
-function isStale(iso: string | undefined): boolean {
-  if (!iso) return true;
-  const ts = Date.parse(iso);
-  return !Number.isFinite(ts) || Date.now() - ts > STALE_AFTER_MS;
-}
-
 // =============================================================================
 // Types
 // =============================================================================
 
-interface SshKeyInfo { name: string; path: string; type: string }
 const NO_SSH_KEYS: SshKeyInfo[] = [];
-
-/** The operator-tunable half of how the fleet is checked. */
-interface NodeCheckConfig {
-  pingEnabled: boolean;
-  pingTimeout: number;
-  sshTimeout: number;
-  omnitronCheckTimeout: number;
-  concurrency: number;
-}
-
-/** How much history the daemon keeps, and how wide one bar segment is. */
-interface FleetHistoryConfig {
-  uptimeIntervalMs: number;
-  retentionDays: number;
-}
-
-/** Backend UptimeBucket — per-interval aggregation */
-interface UptimeBucket {
-  t: string;
-  /** 0.0–1.0 uptime pct, -1 = no data */
-  ping: number;
-  /** 0.0–1.0 over the checks that could measure it; -1 when none could. */
-  omnitron: number;
-  checks: number;
-  /**
-   * Why `omnitron` is -1 on a bucket that ran checks: `absent` when they found
-   * no omnitron installed, `unreachable` when they could not get to the
-   * machine to look. Optional so a daemon that predates the field renders as
-   * it did before rather than throwing.
-   */
-  omnitronUnmeasured?: 'absent' | 'unreachable' | 'unread';
-}
-
-// =============================================================================
-// Animations
-// =============================================================================
-
-const spin = keyframes`
-  from { transform: rotate(0deg); }
-  to   { transform: rotate(360deg); }
-`;
-
-const pulse = keyframes`
-  0%, 100% { opacity: 1; }
-  50%      { opacity: 0.3; }
-`;
-
-// =============================================================================
-// Status Dot
-// =============================================================================
-
-type DotState = 'online' | 'offline' | 'unknown' | 'unchecked' | 'checking' | 'not-installed';
-
-function StatusDot({ state, label, tooltip }: { state: DotState; label: string; tooltip?: string }) {
-  const colors: Record<DotState, string> = {
-    online: 'success.main', offline: 'error.main', unknown: 'warning.light', unchecked: 'text.disabled',
-    checking: 'warning.main', 'not-installed': 'text.disabled',
-  };
-  const texts: Record<DotState, string> = {
-    online: 'Connected', offline: 'Offline', unknown: 'Unknown', unchecked: 'Not checked',
-    checking: 'Checking...', 'not-installed': 'Not installed',
-  };
-
-  return (
-    <Tooltip title={tooltip ?? texts[state]} arrow>
-      <Stack direction="row" spacing={0.5} sx={{
-        alignItems: "center"
-      }}>
-        <Box sx={{
-          width: 8, height: 8, borderRadius: '50%', bgcolor: colors[state], flexShrink: 0,
-          ...(state === 'checking' && { animation: `${pulse} 1s ease-in-out infinite` }),
-          ...(state === 'not-installed' && { border: '1px dashed', borderColor: 'text.disabled', bgcolor: 'transparent' }),
-        }} />
-        <Typography variant="caption" noWrap sx={{
-          color: "text.secondary"
-        }}>{label}</Typography>
-      </Stack>
-    </Tooltip>
-  );
-}
+type UptimeBucket = Awaited<ReturnType<typeof nodesRpc.getUptimeBar>>[number];
+type HealthCheckRow = Awaited<ReturnType<typeof nodesRpc.getCheckHistory>>[number];
 
 // =============================================================================
 // Uptime Bar — vertical 4px segments, green→red gradient
@@ -301,7 +193,7 @@ function hexToHsl(hex: string): [number, number, number] {
  *   gap         — gap between segments in px (default: 4)
  *   height      — strip height in px (default: 10)
  */
-function UptimeStrip<T extends Record<string, any>>({
+function UptimeStrip({
   data,
   metric,
   label,
@@ -310,8 +202,8 @@ function UptimeStrip<T extends Record<string, any>>({
   height = 10,
   lastCheckAt,
 }: {
-  data: T[];
-  metric: keyof T & string;
+  data: UptimeBucket[];
+  metric: 'omnitron' | 'ping';
   label: string;
   segWidth?: number;
   gap?: number;
@@ -346,16 +238,16 @@ function UptimeStrip<T extends Record<string, any>>({
       segments.push({ val: -1, time: '' });
     }
     for (const entry of tail) {
-      const val = entry[metric] as number;
-      const time = entry['t'] ? new Date(entry['t'] as string).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+      const val = entry[metric];
+      const time = entry.t ? new Date(entry.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
       segments.push({
         val,
         time,
-        ...(entry['t'] ? { iso: entry['t'] as string } : {}),
-        checks: entry['checks'] as number | undefined,
+        ...(entry.t ? { iso: entry.t } : {}),
+        checks: entry.checks,
         // Only the omnitron metric has a reason to give; ping either ran or
         // it did not.
-        unmeasured: entry['omnitronUnmeasured'] as 'absent' | 'unreachable' | 'unread' | undefined,
+        unmeasured: entry.omnitronUnmeasured,
       });
     }
   }
@@ -459,7 +351,7 @@ function UptimeStrip<T extends Record<string, any>>({
 }
 
 // =============================================================================
-// Omnitron dot state
+// Fleet build comparison
 // =============================================================================
 
 /**
@@ -511,44 +403,6 @@ export function newestVersion(versions: readonly (string | undefined)[]): string
   return best;
 }
 
-function getOmnitronDotState(status: INodeStatus | null, isLocal: boolean): { state: DotState; tooltip: string } {
-  if (!status) return { state: 'unchecked', tooltip: 'Not checked' };
-  if (isLocal) {
-    return status.omnitronConnected
-      ? { state: 'online', tooltip: `v${status.omnitronVersion ?? '?'} PID ${status.omnitronPid ?? '?'}` }
-      : { state: 'offline', tooltip: status.omnitronError ?? 'Not running' };
-  }
-  // The uptime strip reads the same check the same way (`omnitronFinding`):
-  // «offline» only when the node said omnitron is not running. A timeout,
-  // output that was not JSON, an exec that failed were read as offline
-  // here — and a timeout, whose text echoes «omnitron: command not found»,
-  // as «Not installed on this node».
-  const finding = omnitronFinding(status);
-  switch (finding) {
-    case 'running':
-      return { state: 'online', tooltip: `v${status.omnitronVersion ?? '?'} (${status.omnitronRole ?? '?'})` };
-    case 'not-running':
-      return { state: 'offline', tooltip: status.omnitronError ?? 'Not running' };
-    case 'not-installed':
-      return { state: 'not-installed', tooltip: 'Not installed on this node' };
-    case 'unreachable':
-      // An SSH session that was REFUSED: the check never got far enough to
-      // look. `null` is not that — it means this round did not use SSH.
-      return { state: 'unchecked', tooltip: status.sshError ? `SSH refused: ${status.sshError}` : 'SSH refused' };
-    case 'unread':
-      // Asked, and nothing could be read — a timeout, output that was not
-      // JSON, no path answering (`null`, 66dae3dc). Not «offline».
-      return status.omnitronError
-        ? { state: 'unknown', tooltip: `Unknown — ${status.omnitronError}` }
-        : { state: 'unchecked', tooltip: 'Not checked yet' };
-    default: {
-      // Exhaustive at compile time; a finding added later fails to build here.
-      const unexpected: never = finding;
-      return { state: 'unchecked', tooltip: String(unexpected) };
-    }
-  }
-}
-
 // =============================================================================
 // Node Card
 // =============================================================================
@@ -565,27 +419,6 @@ const SEG_HEIGHT = 10;
 /** The most history the daemon will return in one call. */
 const MAX_HISTORY = 500;
 const HISTORY_CHOICES = [50, 200, MAX_HISTORY] as const;
-
-/** One check row, as the daemon records it. */
-interface HealthCheckRow {
-  nodeId: string;
-  checkedAt: string;
-  checkDurationMs: number;
-  pingReachable: boolean;
-  pingLatencyMs: number | null;
-  pingError: string | null;
-  sshConnected: boolean;
-  sshLatencyMs: number | null;
-  sshError: string | null;
-  /** `null` when the check measured nothing about omnitron. */
-  omnitronConnected: boolean | null;
-  omnitronVersion: string | null;
-  omnitronPid: number | null;
-  omnitronUptime: number | null;
-  omnitronRole: string | null;
-  omnitronError: string | null;
-  os: { platform: string; arch: string; hostname: string; release: string } | null;
-}
 
 const VERDICT_TONE: Record<LayerVerdict, 'success' | 'error' | 'warning' | 'default'> = {
   ok: 'success',
@@ -624,7 +457,7 @@ function DiagnosisLayer({
 }) {
   return (
     <Box sx={{ py: 1 }}>
-      <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+      <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
         <Typography variant="body2" sx={{ fontWeight: 600, minWidth: 96 }}>{label}</Typography>
         <Chip
           size="small"
@@ -637,7 +470,7 @@ function DiagnosisLayer({
           <Typography variant="caption" sx={{ color: 'text.secondary' }}>{latencyMs}ms</Typography>
         )}
         {detail && (
-          <Typography variant="caption" noWrap sx={{ color: 'text.secondary' }}>{detail}</Typography>
+          <Typography variant="caption" sx={{ color: 'text.secondary', overflowWrap: 'anywhere' }}>{detail}</Typography>
         )}
       </Stack>
       {error && (
@@ -645,7 +478,7 @@ function DiagnosisLayer({
           variant="caption"
           component="pre"
           sx={{
-            mt: 0.5, ml: '104px', p: 1, borderRadius: 1,
+            mt: 0.5, ml: { xs: 0, sm: '104px' }, p: 1, borderRadius: 1,
             bgcolor: (t) => alpha(t.palette.error.main, 0.08),
             color: 'error.main',
             fontFamily: 'monospace', fontSize: 11,
@@ -693,7 +526,7 @@ function HistoryRow({ row, isLocal }: { row: HealthCheckRow; isLocal: boolean })
         <Typography
           variant="caption"
           sx={{
-            display: 'block', mt: 0.25, ml: '156px',
+            display: 'block', mt: 0.25, ml: { xs: 0, sm: '156px' },
             color: 'error.main', fontFamily: 'monospace', fontSize: 11,
             wordBreak: 'break-word',
           }}
@@ -1092,19 +925,39 @@ type NodeDiagnosisProps = {
   open: boolean;
   onClose: () => void;
   node: INodeWithStatus | null;
+  onChecked?: () => void;
 };
 
-/** A new subject must never inherit another node's readings, even for one render. */
+function diagnosisAccess(can: ReturnType<typeof useAccess>['can']) {
+  const readApps = can('OmnitronNodes.getNodeDaemonStatus');
+  return {
+    readApps,
+    readHealth: readApps && can('OmnitronNodes.getNodeDaemonHealth'),
+    readHistory: can('OmnitronNodes.getCheckHistory'),
+    readIndicators: can('OmnitronNodes.getNodeIndicators'),
+    readSync: can('OmnitronNodes.getNodeSyncStatus'),
+    readRelay: can('OmnitronNodes.getNodeRelayStats'),
+    readSummary: can('OmnitronNodes.getNodeHealthSummaries'),
+    readUpgrade: can('OmnitronNodes.getUpgradeProgress'),
+    readMesh: can('OmnitronNodes.getMeshStatus'),
+  };
+}
+
 export function NodeDiagnosisDialog(props: NodeDiagnosisProps) {
-  return <NodeDiagnosisSession key={props.open ? props.node?.id ?? 'none' : 'closed'} {...props} />;
+  const { can, snapshot } = useAccess();
+  const reads = diagnosisAccess(can);
+  // Retire all readings (including any pending requests) when the reader,
+  // visible instruments or selected node change, even for the same node ID.
+  const key = JSON.stringify([props.open ? props.node?.id : null, snapshot?.userId, reads]);
+  return <NodeDiagnosisSession key={key} {...props} reads={reads} />;
 }
 
 function NodeDiagnosisSession({
-  open, onClose, node, cluster,
-}: NodeDiagnosisProps) {
-  const { can } = useAccess();
-  const readApps = can('OmnitronNodes.getNodeDaemonStatus');
-  const readHealth = readApps && can('OmnitronNodes.getNodeDaemonHealth');
+  open, onClose, node, cluster, reads, onChecked,
+}: NodeDiagnosisProps & { reads: ReturnType<typeof diagnosisAccess> }) {
+  const { readApps, readHealth, readHistory, readIndicators, readSync, readRelay, readSummary, readUpgrade, readMesh } = reads;
+  const hasReads = Object.values(reads).some(Boolean);
+  const selectedId = node?.id;
   const [history, setHistory] = useState<HealthCheckRow[]>([]);
   const [indicators, setIndicators] = useState<INodeIndicators | null>(null);
   const [sync, setSync] = useState<INodeSyncStatus | null>(null);
@@ -1116,7 +969,7 @@ function NodeDiagnosisSession({
   const [appHealth, setAppHealth] = useState<INodeDaemonAnswer<AggregatedHealthDto> | null>(null);
   const [upgrade, setUpgrade] = useState<INodeUpgradeProgress | null>(null);
   const [upgrading, setUpgrading] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(hasReads);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const snackbar = useSnackbar();
@@ -1125,22 +978,18 @@ function NodeDiagnosisSession({
   const load = useCallback(async (nodeId: string, n: number) => {
     const current = ++request.current;
     setLoading(true);
-    setError(null);
     try {
-      // Two independent answers, so one failing must not blank the other: the
-      // history comes from this master's database and the indicators from the
-      // node itself, and a node that cannot be reached still has a history
-      // worth reading — that history is how you find out when it stopped.
+      // Each layer is independent. A failed RPC must not hide the other readings.
       const [rows, ind, syn, rel, sums, running, upgrades, health, mesh] = await Promise.allSettled([
-        nodesRpc.getCheckHistory({ nodeId, limit: n }),
-        nodesRpc.getNodeIndicators({ nodeId }),
-        nodesRpc.getNodeSyncStatus({ nodeId }),
-        nodesRpc.getNodeRelayStats({ nodeId }),
-        nodesRpc.getNodeHealthSummaries(),
+        readHistory ? nodesRpc.getCheckHistory({ nodeId, limit: n }) : [],
+        readIndicators ? nodesRpc.getNodeIndicators({ nodeId }).then(reply => nodeReply(nodeId, reply)) : null,
+        readSync ? nodesRpc.getNodeSyncStatus({ nodeId }).then(reply => nodeReply(nodeId, reply)) : null,
+        readRelay ? nodesRpc.getNodeRelayStats({ nodeId }).then(reply => nodeReply(nodeId, reply)) : null,
+        readSummary ? nodesRpc.getNodeHealthSummaries() : [],
         readApps ? nodesRpc.getNodeDaemonStatus({ nodeId }).then(reply => nodeReply(nodeId, reply)) : null,
-        nodesRpc.getUpgradeProgress(),
+        readUpgrade ? nodesRpc.getUpgradeProgress() : [],
         readHealth ? nodesRpc.getNodeDaemonHealth({ nodeId }).then(reply => nodeReply(nodeId, reply)) : null,
-        nodesRpc.getMeshStatus(),
+        readMesh ? nodesRpc.getMeshStatus() : [],
       ]);
       if (current !== request.current) return;
       setConnection(mesh.status === 'fulfilled' ? mesh.value.find(item => item.nodeId === nodeId) ?? null : null);
@@ -1152,24 +1001,31 @@ function NodeDiagnosisSession({
       });
       setUpgrade(
         upgrades.status === 'fulfilled'
-          ? ((upgrades.value as INodeUpgradeProgress[]).find((u) => u.nodeId === nodeId) ?? null)
+          ? (upgrades.value.find((u) => u.nodeId === nodeId) ?? null)
           : null,
       );
-      setIndicators(ind.status === 'fulfilled' ? (ind.value as INodeIndicators) : null);
-      setSync(syn.status === 'fulfilled' ? (syn.value as INodeSyncStatus) : { nodeId, reachable: false, sync: null, error: syn.reason instanceof Error ? syn.reason.message : String(syn.reason) });
-      setRelay(rel.status === 'fulfilled' ? (rel.value as INodeRelayStats) : null);
+      setIndicators(ind.status === 'fulfilled' ? ind.value : {
+        nodeId, reachable: false, status: null, indicators: {},
+        error: ind.reason instanceof Error ? ind.reason.message : 'Node indicators unavailable',
+      });
+      setSync(syn.status === 'fulfilled' ? syn.value : { nodeId, reachable: false, sync: null, error: syn.reason instanceof Error ? syn.reason.message : String(syn.reason) });
+      setRelay(rel.status === 'fulfilled' ? rel.value : {
+        nodeId, reachable: false, relay: null, error: rel.reason instanceof Error ? rel.reason.message : 'Relay statistics unavailable',
+      });
       // `consecutiveFailures` and `lastSeenOnline` live only here: a node that
       // blinked once and a node that has been down since Tuesday look the same
       // in every other reading on this page, and they are not the same
       // problem. The worker keeps this; nothing displayed it.
       setSummary(
         sums.status === 'fulfilled'
-          ? ((sums.value as Array<{ nodeId: string; status: string; lastSeenOnline: string | null; consecutiveFailures: number }>)
+          ? (sums.value
               .find((x) => x.nodeId === nodeId) ?? null)
           : null,
       );
       if (rows.status === 'rejected') throw rows.reason;
-      setHistory(rows.value as HealthCheckRow[]);
+      for (const row of rows.value) nodeReply(nodeId, row);
+      setError(null);
+      setHistory(rows.value);
     } catch (err) {
       if (current !== request.current) return;
       // An empty list and a failed read are different answers, and a reader
@@ -1179,13 +1035,13 @@ function NodeDiagnosisSession({
     } finally {
       if (current === request.current) setLoading(false);
     }
-  }, [readApps, readHealth]);
+  }, [readApps, readHealth, readHistory, readIndicators, readSync, readRelay, readSummary, readUpgrade, readMesh]);
 
   useEffect(() => {
     const cursor = request;
-    if (open && node) void load(node.id, limit);
+    if (open && selectedId && hasReads) void load(selectedId, limit);
     return () => { cursor.current++; };
-  }, [open, node, limit, load]);
+  }, [open, selectedId, hasReads, limit, load]);
 
   // Connection recovery, replication and upgrades can change while this
   // dialog is open. The initial request above owns the first loading state;
@@ -1196,7 +1052,7 @@ function NodeDiagnosisSession({
     () => {
       if (open && node && !loading) void load(node.id, limit);
     },
-    { intervalMs: 5_000, enabled: open },
+    { intervalMs: 5_000, enabled: open && hasReads },
   );
 
   /**
@@ -1229,23 +1085,27 @@ function NodeDiagnosisSession({
     setChecking(true);
     try {
       await nodesRpc.triggerNodeCheck({ nodeId: node.id });
-      await load(node.id, limit);
+      onChecked?.();
+      if (hasReads) await load(node.id, limit);
       snackbar.success('Check complete');
     } catch (err) {
       snackbar.error(err instanceof Error ? err.message : 'Check failed');
     } finally {
       setChecking(false);
     }
-  }, [node, limit, load, snackbar]);
+  }, [node, limit, load, snackbar, hasReads, onChecked]);
 
   if (!node) return null;
   const s = node.status;
   const isLocal = node.isLocal;
 
   return (
-    <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
+    <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth
+      slotProps={{ paper: { sx: {
+        m: { xs: 1, sm: 4 }, width: { xs: 'calc(100% - 16px)', sm: '100%' }, overflowWrap: 'anywhere',
+      } } }}>
       <DialogTitle>
-        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+        <Stack direction="row" sx={{ gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
           <Box component="span">Diagnostics — {node.name}</Box>
           <Typography variant="caption" sx={{ color: 'text.secondary' }}>
             {isLocal ? 'this daemon' : `${node.host}:${node.daemonPort}`}
@@ -1303,7 +1163,7 @@ function NodeDiagnosisSession({
                 : undefined}
             />
             <Typography variant="caption" sx={{ display: 'block', mt: 1, color: 'text.disabled' }}>
-              {s.checkedAt ? `Taken ${new Date(s.checkedAt).toLocaleString()}` : 'Never checked'}
+              {Number.isFinite(Date.parse(s.checkedAt)) ? `Taken ${new Date(s.checkedAt).toLocaleString()}` : 'No check time'}
             </Typography>
           </Box>
         ) : (
@@ -1314,12 +1174,14 @@ function NodeDiagnosisSession({
 
         <Divider sx={{ my: 2 }} />
 
-        <Typography variant="overline" sx={{ color: 'text.secondary' }}>
-          Indicators, from the node&apos;s own titan-health
-        </Typography>
-        <NodeIndicators data={indicators} nodeName={node.name} />
+        {readIndicators && <>
+          <Typography variant="overline" sx={{ color: 'text.secondary' }}>
+            Indicators, from the node&apos;s own titan-health
+          </Typography>
+          <NodeIndicators data={indicators} nodeName={node.name} />
 
-        <Divider sx={{ my: 2 }} />
+          <Divider sx={{ my: 2 }} />
+        </>}
 
         <Can permission="OmnitronNodes.getNodeDaemonStatus"><Typography variant="overline" sx={{ color: 'text.secondary' }}>
           Running on this node
@@ -1327,55 +1189,60 @@ function NodeDiagnosisSession({
         <NodeApps data={apps} health={appHealth} />
         <Divider sx={{ my: 2 }} /></Can>
 
-        <Typography variant="overline" sx={{ color: 'text.secondary' }}>Replication</Typography>
-        {!node.isLocal && connection && (
-          <Box sx={{ py: 1, overflowWrap: 'anywhere' }}>
-            <Typography variant="body2">{meshReading(connection).connection}</Typography>
-            {meshReading(connection).error && <Typography variant="caption" color="error.main">{meshReading(connection).error}</Typography>}
-            {!(sync?.reachable && sync.sync) && (
-              <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary' }}>Replication: {meshReading(connection).replication}</Typography>
-            )}
-          </Box>
-        )}
-        {cluster && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
-          Cluster · {clusterParticipation(cluster)}
-        </Typography>}
-        <NodeSyncStatus data={sync} />
-        <NodeRelay data={relay} />
+        {(readSync || readRelay || cluster || (!isLocal && connection)) && <>
+          <Typography variant="overline" sx={{ color: 'text.secondary' }}>Replication</Typography>
+          {!node.isLocal && connection && (
+            <Box sx={{ py: 1, overflowWrap: 'anywhere' }}>
+              <Typography variant="body2">{meshReading(connection).connection}</Typography>
+              {meshReading(connection).error && <Typography variant="caption" color="error.main">{meshReading(connection).error}</Typography>}
+              {!(sync?.reachable && sync.sync) && (
+                <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary' }}>Replication: {meshReading(connection).replication}</Typography>
+              )}
+            </Box>
+          )}
+          {cluster && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
+            Cluster · {clusterParticipation(cluster)}
+          </Typography>}
+          {readSync && <NodeSyncStatus data={sync} />}
+          {readRelay && <NodeRelay data={relay} />}
 
-        <Divider sx={{ my: 2 }} />
+          <Divider sx={{ my: 2 }} />
+        </>}
 
-        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mb: 1 }}>
-          <Typography variant="overline" sx={{ color: 'text.secondary' }}>History</Typography>
-          <FormControl size="small" sx={{ ml: 'auto', minWidth: 120 }}>
-            <Select
-              value={limit}
-              inputProps={{ 'aria-label': 'History entries' }}
-              onChange={(e) => setLimit(Number(e.target.value))}
-              sx={{ height: 30, fontSize: 12 }}
-            >
-              {HISTORY_CHOICES.map((n) => (
-                <MenuItem key={n} value={n} sx={{ fontSize: 12 }}>last {n} checks</MenuItem>
+        {readHistory && <>
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mb: 1 }}>
+            <Typography variant="overline" sx={{ color: 'text.secondary' }}>History</Typography>
+            <FormControl size="small" sx={{ ml: 'auto', minWidth: 120 }}>
+              <Select
+                value={limit}
+                inputProps={{ 'aria-label': 'History entries' }}
+                onChange={(e) => setLimit(Number(e.target.value))}
+                sx={{ height: 30, fontSize: 12 }}
+              >
+                {HISTORY_CHOICES.map((n) => (
+                  <MenuItem key={n} value={n} sx={{ fontSize: 12 }}>last {n} checks</MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+          </Stack>
+
+          {error && <FormAlert>{error}</FormAlert>}
+
+          {loading && history.length === 0 ? (
+            <Skeleton height={120} />
+          ) : history.length === 0 && !error ? (
+            <Typography variant="body2" sx={{ py: 2, color: 'text.secondary' }}>
+              No checks recorded. History is kept by the daemon that runs the health worker.
+            </Typography>
+          ) : (
+            <Box sx={{ maxHeight: 360, overflowY: 'auto' }}>
+              {history.map((row) => (
+                <HistoryRow key={`${row.nodeId}-${row.checkedAt}`} row={row} isLocal={isLocal} />
               ))}
-            </Select>
-          </FormControl>
-        </Stack>
+            </Box>
+          )}
+        </>}
 
-        {error && <FormAlert onClose={() => setError(null)}>{error}</FormAlert>}
-
-        {loading && history.length === 0 ? (
-          <Skeleton height={120} />
-        ) : history.length === 0 && !error ? (
-          <Typography variant="body2" sx={{ py: 2, color: 'text.secondary' }}>
-            No checks recorded. History is kept by the daemon that runs the health worker.
-          </Typography>
-        ) : (
-          <Box sx={{ maxHeight: 360, overflowY: 'auto' }}>
-            {history.map((row) => (
-              <HistoryRow key={`${row.nodeId}-${row.checkedAt}`} row={row} isLocal={isLocal} />
-            ))}
-          </Box>
-        )}
         {upgrade && (
           <>
             <Divider sx={{ my: 2 }} />
@@ -1387,7 +1254,7 @@ function NodeDiagnosisSession({
         )}
       </DialogContent>
 
-      <DialogActions>
+      <DialogActions sx={{ flexWrap: 'wrap', gap: 1 }}>
         <Can permission="OmnitronNodes.triggerNodeCheck"><Button onClick={recheck} disabled={checking} startIcon={<RefreshIcon sx={{ fontSize: 16 }} />}>
           {checking ? 'Checking…' : 'Check now'}
         </Button></Can>
@@ -1410,9 +1277,10 @@ function NodeDiagnosisSession({
 }
 
 function NodeCard({
-  node, onEdit, onRemove, onCheckSsh, onDiagnose, checking, uptimeData, lastCheckAt, newest, mesh,
+  node, check, onEdit, onRemove, onCheckSsh, onDiagnose, checking, uptimeData, lastCheckAt, version, mesh,
 }: {
   node: INodeWithStatus;
+  check: DirectoryCheck;
   onEdit: (n: INodeWithStatus) => void;
   onRemove: (id: string) => void;
   onCheckSsh: (id: string) => void;
@@ -1420,182 +1288,95 @@ function NodeCard({
   checking: boolean;
   uptimeData: UptimeBucket[];
   lastCheckAt: string | null;
-  /** The newest version anything in this fleet reports. */
-  newest: string | undefined;
-  /** Whether this node is replicating, or undefined before the first answer. */
-  mesh: IMeshNodeStatus | undefined;
+  version: VersionStanding;
+  mesh: MeshStanding | undefined;
 }) {
-  const { status } = node;
-  // PING/OMNITRON dots reflect periodic worker checks — NOT the SSH button state
-  const omnState = getOmnitronDotState(status, node.isLocal);
-  const pingState: DotState = status?.pingReachable == null ? 'unchecked'
-    : status.pingReachable ? 'online' : 'offline';
-  // The local node's facts are read from this daemon's own process on every
-  // request, so they are never stale; only a remote node's reading has an age.
-  const stale = !node.isLocal && isStale(status?.checkedAt);
-
+  const { can } = useAccess();
+  const { status, name, isLocal } = node;
+  const actions: RowAction[] = [];
+  if (!isLocal && can('OmnitronNodes.checkNodeStatus')) actions.push({
+    id: 'check', label: checking ? 'Checking SSH…' : 'Check SSH connection', disabled: checking,
+    icon: <RefreshIcon />, onClick: () => onCheckSsh(node.id),
+  });
+  if (!isLocal && can('OmnitronNodes.updateNode')) actions.push({
+    id: 'edit', label: 'Edit node', icon: <SettingsIcon />, onClick: () => onEdit(node),
+  });
+  if (!isLocal && can('OmnitronNodes.removeNode')) actions.push({
+    id: 'remove', label: 'Remove node', icon: <DeleteIcon />, color: 'error', onClick: () => onRemove(node.id),
+  });
+  const single = actions.length === 1 && actions[0]?.color !== 'error' ? actions[0] : undefined;
   return (
-    <Card sx={{
-      height: '100%', display: 'flex', flexDirection: 'column',
-      transition: 'box-shadow 0.2s', '&:hover': { boxShadow: (t) => t.shadows[8] },
-    }}>
-      <CardContent sx={{ pb: '12px !important', flexGrow: 1, display: 'flex', flexDirection: 'column' }}>
-        {/* Header */}
-        <Stack
-          direction="row"
-          sx={{
-            alignItems: "flex-start",
-            justifyContent: "space-between",
-            flexWrap: 'wrap',
-            gap: 1,
-            mb: 1.5
-          }}>
-          <Stack
-            direction="row"
-            spacing={1}
-            sx={{
-              alignItems: "center",
-              minWidth: 0
-            }}>
-            {node.isLocal
-              ? <ChipIcon sx={{ fontSize: 24, color: 'primary.main', flexShrink: 0 }} />
-              : <NodesIcon sx={{ fontSize: 24, color: 'text.secondary', flexShrink: 0 }} />}
-            <Box sx={{ minWidth: 0 }}>
-              <Typography variant="subtitle2" noWrap>{node.name}</Typography>
-              <Typography variant="caption" noWrap sx={{
-                color: "text.disabled"
-              }}>
-                {node.host}{node.isLocal ? '' : `:${node.sshPort}`}
-              </Typography>
-            </Box>
-          </Stack>
-          <Stack direction="row" spacing={0.5} useFlexGap sx={{ flexWrap: 'wrap', justifyContent: 'flex-end', flexShrink: 0, maxWidth: '100%' }}>
-            <Can permission="OmnitronNodes.getNodeDaemonStatus">
-              <Button component={RouterLink} to={'/nodes?' + new URLSearchParams({ node: node.id })} size="small"
-                aria-label={`Applications on ${node.name}`}>
-                Applications
-              </Button>
-            </Can>
-            {!node.isLocal && <Can permission="OmnitronNodes.removeNode"><Tooltip title="Remove"><IconButton size="small" aria-label={`Remove node ${node.name}`} onClick={() => onRemove(node.id)} color="error" sx={{ marginInlineEnd: 1 }}><DeleteIcon sx={{ fontSize: 18 }} /></IconButton></Tooltip></Can>}
-            {!node.isLocal && <Can permission="OmnitronTerminal.open"><Button component={RouterLink} to={`/terminal?${new URLSearchParams({ node: node.id })}`} size="small">SSH</Button></Can>}
-            {!node.isLocal && (
-              <Tooltip title={checking ? 'Checking...' : 'Check SSH connection'}>
-                {/* MUI needs a span to hold a tooltip over a DISABLED button,
-                    and the tooltip's label lands on that span rather than on
-                    the button — so the button itself announced as just
-                    "button". Every other icon button in the console gets its
-                    name from its tooltip; this one has to say it directly. */}
-                <span>
-                  <Can permission="OmnitronNodes.checkNodeStatus"><IconButton
-                    size="small"
-                    aria-label="Check SSH connection"
-                    onClick={() => onCheckSsh(node.id)}
-                    disabled={checking}
-                  >
-                    <RefreshIcon sx={{ fontSize: 18, ...(checking && { animation: `${spin} 1s linear infinite` }) }} />
-                  </IconButton></Can>
-                </span>
-              </Tooltip>
-            )}
-            {/* Available for the local node too: a daemon can be unwell on the
-                machine you are standing on, and the reason is recorded the
-                same way. */}
-            <Tooltip title="Diagnostics">
-              <IconButton size="small" aria-label={`Diagnostics for ${node.name}`} onClick={() => onDiagnose(node)}>
-                <EyeIcon sx={{ fontSize: 18 }} />
-              </IconButton>
-            </Tooltip>
-            {!node.isLocal && (
-              <>
-                <Can permission="OmnitronNodes.updateNode"><Tooltip title="Edit"><IconButton size="small" aria-label={`Edit node ${node.name}`} onClick={() => onEdit(node)}><SettingsIcon sx={{ fontSize: 18 }} /></IconButton></Tooltip></Can>
-              </>
-            )}
-          </Stack>
+    <Card component="article" aria-label={name} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+      <CardContent sx={{ display: 'flex', flexDirection: 'column', gap: 1, height: '100%',
+        p: { xs: 1.5, sm: 2 }, '&:last-child': { pb: { xs: 1.5, sm: 2 } } }}>
+        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1 }}>
+          <Typography variant="subtitle2" component="h2" sx={{ flex: '1 1 8rem', minWidth: 0 }}>{name}</Typography>
+          <Chip size="small" variant="outlined" color={check.color} label={check.title} />
         </Stack>
+        <Box>
+          <Typography component="div" variant="body2" sx={{ fontFamily: 'monospace' }}>
+            {node.host}:{node.daemonPort}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            {isLocal ? 'Local controller' : 'Remote'} · {node.id}
+          </Typography>
+        </Box>
 
-        {/* Status dots: PING + OMNITRON, and when the reading was taken */}
-        <Stack
-          direction="row"
-          spacing={2}
-          sx={{ mb: 1.5, alignItems: 'center' }}
-        >
-          {node.isLocal ? (
-            <StatusDot state={omnState.state} label="OMNITRON" tooltip={omnState.tooltip} />
-          ) : (
-            <>
-              <StatusDot state={pingState} label="PING"
-                tooltip={status?.pingReachable ? `${status.pingLatencyMs ?? '?'}ms` : status?.pingError ?? 'Not checked'} />
-              <StatusDot state={omnState.state} label="OMNITRON" tooltip={omnState.tooltip} />
-            </>
-          )}
-          {/* A reachability answer is worth what its age says it is worth.
-              Without this the card showed a two-day-old reading and a
-              freshly-taken one identically. */}
-          <Tooltip
-            arrow
-            title={
-              status?.checkedAt
-                ? `Last checked ${new Date(status.checkedAt).toLocaleString()}`
-                : 'This node has never been checked'
-            }
-          >
-            <Typography
-              variant="caption"
-              noWrap
-              sx={{
-                ml: 'auto',
-                fontSize: 10,
-                color: stale ? 'warning.main' : 'text.disabled',
-              }}
-            >
-              {formatAge(status?.checkedAt)}
-            </Typography>
-          </Tooltip>
+        <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap', minWidth: 0 }}>
+          <Typography variant="caption" color="text.secondary">
+            {status?.checkedAt && Number.isFinite(Date.parse(status.checkedAt))
+              ? <time dateTime={status.checkedAt} title={new Date(status.checkedAt).toLocaleString()}>
+                  Checked {formatAge(status.checkedAt)}
+                </time>
+              : 'No check time'}
+          </Typography>
+          {!isLocal && status?.pingLatencyMs != null &&
+            <Typography variant="caption">Ping {status.pingLatencyMs} ms</Typography>}
+          {checking && <Typography role="status" variant="caption">Checking SSH…</Typography>}
         </Stack>
-
-        <Divider sx={{ mb: 1.5 }} />
-
-        {/* Details */}
-        <Stack spacing={0.5}>
-          {status?.omnitronVersion && (
-            <VersionRow version={status.omnitronVersion} standing={versionStanding(status.omnitronVersion, newest)} />
-          )}
+        <Box>
+          {status?.omnitronVersion && <VersionRow version={status.omnitronVersion} standing={version} />}
+          {mesh && <MeshRow standing={mesh} />}
+        </Box>
+        <Box component="details">
+          <Typography component="summary" variant="body2" sx={{ py: 0.75, cursor: 'pointer', color: 'text.secondary' }}>
+            Host details{node.tags.length ? ` · ${node.tags.length} ${node.tags.length === 1 ? 'tag' : 'tags'}` : ''}
+          </Typography>
           <DetailRow label="Runtime" value={node.runtime} />
-          <DetailRow label="Daemon Port" value={String(node.daemonPort)} />
-          {!node.isLocal && <DetailRow label="SSH User" value={node.sshUser} />}
+          {!isLocal && <DetailRow label="SSH" value={`${node.sshUser} · port ${node.sshPort}`} />}
           {status?.os && <DetailRow label="OS" value={`${status.os.platform} ${status.os.arch}`} />}
-          {status?.omnitronUptime != null && status.omnitronUptime > 0 && (
-            <DetailRow label="Uptime" value={formatUptime(status.omnitronUptime)} />
-          )}
-          {!node.isLocal && <Can permission="OmnitronNodes.getMeshStatus"><MeshRow mesh={mesh} /></Can>}
-        </Stack>
+          {status?.omnitronUptime != null && status.omnitronUptime >= 0 &&
+            <DetailRow label="Uptime" value={formatUptime(status.omnitronUptime)} />}
+          {node.tags.length > 0 && <Stack direction="row" sx={{ gap: 0.5, mt: 1, flexWrap: 'wrap' }}>
+            {node.tags.map(tag => <Chip key={tag} label={tag} size="small" variant="outlined" />)}
+          </Stack>}
+        </Box>
 
-        {node.tags.length > 0 && (
-          <Stack
-            direction="row"
-            spacing={0.5}
-            useFlexGap
-            sx={{
-              mt: 1.5,
-              flexWrap: "wrap"
-            }}>
-            {node.tags.map((tag) => (
-              <Chip key={tag} label={tag} size="small" variant="outlined" sx={{ height: 22, fontSize: 11 }} />
-            ))}
+        {!isLocal && <Can permission="OmnitronNodes.getUptimeBar">
+          <Stack spacing={0.75}>
+            <UptimeStrip data={uptimeData} metric="ping" label="PING" segWidth={SEG_WIDTH} gap={SEG_GAP}
+              height={SEG_HEIGHT} lastCheckAt={lastCheckAt} />
+            <UptimeStrip data={uptimeData} metric="omnitron" label="OMNITRON" segWidth={SEG_WIDTH} gap={SEG_GAP}
+              height={SEG_HEIGHT} lastCheckAt={lastCheckAt} />
           </Stack>
-        )}
-
-        {/* Uptime bars — remote nodes only */}
-        {!node.isLocal && (
-          <Can permission="OmnitronNodes.getUptimeBar">
-          <Box sx={{ mt: 'auto', pt: 1.5 }}>
-            <Stack spacing={0.75}>
-              <UptimeStrip data={uptimeData} metric="ping" label="PING" segWidth={SEG_WIDTH} gap={SEG_GAP} height={SEG_HEIGHT} lastCheckAt={lastCheckAt} />
-              <UptimeStrip data={uptimeData} metric="omnitron" label="OMNITRON" segWidth={SEG_WIDTH} gap={SEG_GAP} height={SEG_HEIGHT} lastCheckAt={lastCheckAt} />
-            </Stack>
-          </Box>
+        </Can>}
+        <Stack direction="row" sx={{ mt: 'auto', pt: 1, gap: 0.5, flexWrap: 'wrap', alignItems: 'center',
+          borderTop: 1, borderColor: 'divider', '& .MuiButtonBase-root': { minHeight: 36, minWidth: 36 } }}>
+          <Button size="small" variant="outlined" aria-label={`Diagnostics for ${name}`} onClick={() => onDiagnose(node)}>
+            Diagnostics
+          </Button>
+          <Can permission="OmnitronNodes.getNodeDaemonStatus">
+            <Button component={RouterLink} to={'/nodes?' + new URLSearchParams({ node: node.id })} size="small"
+              aria-label={`Applications on ${name}`}>Applications</Button>
           </Can>
-        )}
+          {!isLocal && <Can permission="OmnitronTerminal.open">
+            <Button component={RouterLink} to={`/terminal?${new URLSearchParams({ node: node.id })}`}
+              size="small" aria-label={`SSH to ${name}`}>SSH</Button>
+          </Can>}
+          {single ? <Button size="small" aria-label={`${single.label} ${name}`} disabled={single.disabled}
+            onClick={single.onClick}>{single.id === 'edit' ? 'Edit' : 'Check SSH'}</Button>
+            : actions.length > 0 && <RowActions label={`More actions for ${name}`} actions={actions} />}
+        </Stack>
       </CardContent>
     </Card>
   );
@@ -1646,7 +1427,7 @@ export function meshStanding(mesh: IMeshNodeStatus): MeshStanding {
 }
 
 const MESH_TONE: Record<MeshStanding['tone'], string> = {
-  idle: 'text.disabled',
+  idle: 'text.secondary',
   quiet: 'text.secondary',
   bad: 'error.main',
   warn: 'warning.main',
@@ -1654,13 +1435,11 @@ const MESH_TONE: Record<MeshStanding['tone'], string> = {
   good: 'success.main',
 };
 
-function MeshRow({ mesh }: { mesh: IMeshNodeStatus | undefined }) {
-  if (!mesh) return null;
-  const standing = meshStanding(mesh);
+function MeshRow({ standing }: { standing: MeshStanding }) {
 
   return (
     <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center' }}>
-      <Typography variant="caption" sx={{ color: 'text.disabled', fontSize: 11 }}>Mesh</Typography>
+      <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: 12 }}>Mesh</Typography>
       <Tooltip arrow title={standing.tooltip}>
         <Typography variant="caption" noWrap sx={{ fontSize: 11, color: MESH_TONE[standing.tone], maxWidth: 190 }}>
           {standing.text}
@@ -1694,7 +1473,7 @@ function VersionRow({ version, standing }: { version: string; standing: VersionS
 
   return (
     <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center' }}>
-      <Typography variant="caption" sx={{ color: 'text.disabled', fontSize: 11 }}>Version</Typography>
+      <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: 12 }}>Version</Typography>
       <Tooltip arrow title={version}>
         <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center' }}>
           {mark && (
@@ -1709,12 +1488,7 @@ function VersionRow({ version, standing }: { version: string; standing: VersionS
 
 function DetailRow({ label, value }: { label: string; value: string }) {
   return (
-    <Stack
-      direction="row"
-      sx={{
-        justifyContent: "space-between",
-        alignItems: "center"
-      }}>
+    <Stack direction="row" sx={{ gap: 1, justifyContent: 'space-between', alignItems: 'baseline', minWidth: 0 }}>
       <Typography variant="caption" sx={{
         color: "text.disabled"
       }}>{label}</Typography>
@@ -2030,7 +1804,7 @@ export default function NodesPage() {
   return <NodeApplicationsPage key={JSON.stringify([nodeId, snapshot?.userId])} nodeId={nodeId} />;
 }
 
-function nodeReply<T>(nodeId: string, reply: INodeDaemonAnswer<T>) {
+function nodeReply<T extends { nodeId: string }>(nodeId: string, reply: T) {
   if (reply.nodeId !== nodeId) throw new Error('The controller returned a reading for a different node.');
   return reply;
 }
@@ -2074,20 +1848,20 @@ function NodeApplicationsPage({ nodeId }: { nodeId: string }) {
 function NodeDirectory() {
   const { can } = useAccess();
   const mayListSshKeys = can('OmnitronNodes.listSshKeys');
-  const readChecks = can('OmnitronNodes.getCheckHistory');
   const readMesh = can('OmnitronNodes.getMeshStatus');
   const readCluster = can('OmnitronNodes.getNodeClusterState');
   const readUptime = can('OmnitronNodes.getUptimeBar');
+  const readChecks = readUptime && can('OmnitronNodes.getCheckHistory');
   const readHistoryConfig = readUptime && can('OmnitronNodes.getHistoryConfig');
   const [nodeList, setNodeList] = useState<INodeWithStatus[]>([]);
-  const keys = usePolledResource(async () => nodesRpc.listSshKeys(), {
-    enabled: mayListSshKeys, paused: true, intervalMs: 0, resourceKey: Number(mayListSshKeys),
-  });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const refreshInFlight = useRef(false);
-  const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [checkingIds, setCheckingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dialogOpen, setDialogOpen] = useState(false);
+  const keys = usePolledResource(async () => nodesRpc.listSshKeys(), {
+    enabled: mayListSshKeys && dialogOpen, paused: true, intervalMs: 0, resourceKey: Number(mayListSshKeys),
+  });
   const [editNode, setEditNode] = useState<INodeWithStatus | null>(null);
   const [diagnoseNode, setDiagnoseNode] = useState<INodeWithStatus | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -2125,11 +1899,13 @@ function NodeDirectory() {
       const list: INodeWithStatus[] = await nodesRpc.listNodes();
       if (generation !== directoryReading.current) return nodeListRef.current;
       setNodeList(list);
+      setLoading(false);
       setListError(null);
       if (!readChecks) return list;
       // Freshness follows current checks, not the five-minute aggregation
       // of historical bars. Otherwise the UI's own cache creates an outage.
-      const latest = await Promise.allSettled(list.map(async node => ({
+      const remote = list.filter(node => !node.isLocal);
+      const latest = await Promise.allSettled(remote.map(async node => ({
         id: node.id,
         at: (await nodesRpc.getCheckHistory({ nodeId: node.id, limit: 1 }))[0]?.checkedAt ?? null,
       })));
@@ -2139,7 +1915,7 @@ function NodeDirectory() {
       latest.forEach((result, index) => {
         if (result.status === 'fulfilled') recorded[result.value.id] = result.value.at;
         else {
-          if (isAccessDenied(result.reason)) recorded[list[index]!.id] = null;
+          if (isAccessDenied(result.reason)) recorded[remote[index]!.id] = null;
           failure ??= result.reason?.message ?? 'Could not read the latest recorded checks';
         }
       });
@@ -2194,7 +1970,7 @@ function NodeDirectory() {
     const results: Record<string, UptimeBucket[]> = {};
     const denied: string[] = [];
     let failure: string | null = null;
-    await Promise.allSettled(nodes.map(async (node) => {
+    await Promise.allSettled(nodes.filter(node => !node.isLocal).map(async (node) => {
       try {
         // Request more buckets than can fit — UptimeStrip will trim to visible width
         const { uptimeIntervalMs, retentionDays } = historyRef.current;
@@ -2295,10 +2071,11 @@ function NodeDirectory() {
   const handleCheckSsh = useCallback(async (id: string) => {
     const node = nodeList.find((n) => n.id === id);
     const label = node?.name ?? id;
-    setCheckingId(id);
+    setCheckingIds(previous => new Set(previous).add(id));
     try {
       // checkNodeStatus triggers a full check via the worker — we only care about SSH result
-      const result: INodeStatus = await nodesRpc.checkNodeStatus({ id });
+      const result = nodeReply(id, await nodesRpc.checkNodeStatus({ id }));
+      void fetchNodes();
       if (result.sshConnected) {
         const latency = result.sshLatencyMs != null ? ` (${result.sshLatencyMs}ms)` : '';
         snackbar.success(`${label}: SSH connected${latency}`);
@@ -2310,12 +2087,16 @@ function NodeDirectory() {
         // failed" here blames the node for the daemon's state.
         snackbar.warning(`${label}: this check did not use SSH — ${result.omnitronConnected ? 'omnitron answered on its Netron port' : result.omnitronError ?? 'no answer on the Netron port'}`);
       }
-    } catch (err: any) {
-      snackbar.error(`${label}: ${err?.message ?? 'Check failed'}`);
+    } catch (err) {
+      snackbar.error(`${label}: ${err instanceof Error ? err.message : 'Check failed'}`);
     } finally {
-      setCheckingId(null);
+      setCheckingIds(previous => {
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
     }
-  }, [nodeList, snackbar]);
+  }, [nodeList, snackbar, fetchNodes]);
 
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
@@ -2362,7 +2143,9 @@ function NodeDirectory() {
 
   useEffect(() => {
     if (editNode && !nodeList.some(node => node.id === editNode.id)) handleCloseDialog();
-  }, [editNode, nodeList, handleCloseDialog]);
+    if (diagnoseNode && !nodeList.some(node => node.id === diagnoseNode.id)) setDiagnoseNode(null);
+    if (confirmRemoveId && !confirmRemoveNode) closeRemoveDialog();
+  }, [nodeList, editNode, handleCloseDialog, diagnoseNode, confirmRemoveId, confirmRemoveNode, closeRemoveDialog]);
 
   const handleSubmit = useCallback(async (form: NodeFormData) => {
     setSubmitting(true);
@@ -2396,25 +2179,53 @@ function NodeDirectory() {
     if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
+  // Search is a local view of the directory. Rollouts and comparisons always
+  // use the full registry, even while the operator is inspecting one host.
+  const [query, setQuery] = useState('');
+  const [attentionOnly, setAttentionOnly] = useState(false);
+  const search = useRef<HTMLInputElement>(null);
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const now = Date.now();
+  const matching = sorted.filter(node => matchesNode(node, terms)).map(node => {
+    const check = directoryCheck(node, now);
+    const version = versionStanding(node.status?.omnitronVersion, newestInFleet);
+    const membership = !node.isLocal && readMesh ? mesh.data?.[node.id] : undefined;
+    const standing = membership && meshStanding(membership);
+    const attention = check.color !== 'success' || version === 'behind' ||
+      standing?.tone === 'bad' || standing?.tone === 'warn' || standing?.tone === 'idle';
+    return { node, check, version, standing, attention };
+  });
+  const attention = matching.filter(item => item.attention);
+  const visible = attentionOnly ? attention : matching;
+  const grid = { display: 'grid', gap: 2, minWidth: 0,
+    gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 21rem), 1fr))' };
+  const refreshDirectory = async () => {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    setRefreshing(true);
+    try {
+      const list = await fetchNodes();
+      await Promise.all([fetchUptimeBars(list), readMesh && mesh.refresh(), fetchClusterStates(list)]);
+    } finally {
+      refreshInFlight.current = false;
+      setRefreshing(false);
+    }
+  };
+
   const historyError = (readUptime && barsError) || (readChecks && checksError);
 
   return (
-    <Stack spacing={3}>
+    <Stack spacing={2} sx={{ minWidth: 0 }}>
       <Breadcrumbs
         links={[{ name: 'Nodes' }]}
         action={
-          <Stack direction="row" spacing={1}>
+          <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1, justifyContent: 'flex-end' }}>
             <Can permission="OmnitronNodes.setCheckConfig"><Button variant="outlined" size="small" startIcon={<SettingsIcon sx={{ fontSize: 18 }} />}
               onClick={() => setSettingsOpen(true)}>
               Check Settings
             </Button></Can>
             <Tooltip title="Refresh"><IconButton data-console-command="refresh" size="small" aria-label="Refresh" loading={refreshing}
-              onClick={async () => {
-                if (refreshInFlight.current) return;
-                refreshInFlight.current = true; setRefreshing(true);
-                try { const n = await fetchNodes(); await Promise.all([fetchUptimeBars(n), readMesh && mesh.refresh(), fetchClusterStates(n)]); }
-                finally { refreshInFlight.current = false; setRefreshing(false); }
-              }}><RefreshIcon sx={{ fontSize: 18 }} /></IconButton></Tooltip>
+              onClick={refreshDirectory}><RefreshIcon sx={{ fontSize: 18 }} /></IconButton></Tooltip>
             <Can permission="OmnitronNodes.addNode"><Button variant="contained" size="small" startIcon={<PlusIcon sx={{ fontSize: 18 }} />} onClick={handleOpenAdd}>
               Add Node
             </Button></Can>
@@ -2434,7 +2245,8 @@ function NodeDirectory() {
       <FleetRollout nodes={nodeList} />
 
       {listError && (
-        <FormAlert severity="warning" onClose={() => setListError(null)}>
+        <FormAlert severity="warning" action={<Button color="inherit" size="small" disabled={refreshing}
+          onClick={refreshDirectory}>Retry</Button>}>
           Could not refresh the node list — {listError}.
           {nodeList.length > 0 && ' The cards below are the last state the daemon reported.'}
         </FormAlert>
@@ -2449,36 +2261,57 @@ function NodeDirectory() {
       )}
 
       {loading ? (
-        <Grid container spacing={3}>
-          {[1, 2, 3].map((i) => <Grid key={i} size={{ xs: 12, sm: 6, md: 4 }}><Skeleton variant="rounded" height={300} /></Grid>)}
-        </Grid>
+        <Box sx={grid} aria-busy="true" aria-label="Loading nodes">
+          {[1, 2, 3].map(i => <Skeleton key={i} variant="rounded" height={240} />)}
+        </Box>
       ) : sorted.length === 0 ? (
-        <EmptyContent
+        <EmptyContent compact
           title={listError ? 'No nodes to show' : 'No nodes registered'}
-          description={
-            listError
-              ? 'The list could not be refreshed, so this may not be the whole picture.'
-              : 'Add a node to manage a remote host from here.'
-          }
+          description={listError ? 'Retry to read the node directory.' :
+            can('OmnitronNodes.addNode') ? 'Add a node to manage a remote host from here.' : undefined}
         />
-      ) : (
-        <Grid container spacing={3}>
-          {sorted.map((node) => (
-            <Grid key={node.id} size={{ xs: 12, sm: 6, md: 4 }}>
-              <NodeCard node={node} onEdit={handleOpenEdit} onRemove={setConfirmRemoveId}
-                onCheckSsh={handleCheckSsh} onDiagnose={setDiagnoseNode} checking={checkingId === node.id}
-                uptimeData={uptimeBars[node.id] ?? []} lastCheckAt={readChecks ? lastCheckAt[node.id] ?? null : null}
-                newest={newestInFleet} mesh={mesh.data?.[node.id]} />
-            </Grid>
-          ))}
-        </Grid>
-      )}
+      ) : <>
+        <Stack direction="row" sx={{ minWidth: 0, alignItems: 'center', flexWrap: 'wrap', gap: 1 }}>
+          <Box data-console-command="search" sx={{ flex: '1 1 16rem', minWidth: 0 }}>
+            <SearchInput ref={search} value={query} onChange={setQuery} aria-label="Search nodes"
+              placeholder="Node, host, tag or version" clearTooltip="Clear node search"
+              onKeyDown={event => {
+                if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setQuery('');
+              }} sx={{ '&.Mui-focused': { outline: '2px solid', outlineColor: 'primary.main' } }} />
+          </Box>
+          <Button size="small" variant={attentionOnly ? 'contained' : 'outlined'} aria-pressed={attentionOnly}
+            sx={{ minHeight: 40 }} onClick={() => setAttentionOnly(value => !value)}>
+            Needs attention ({attention.length})
+          </Button>
+          <Typography role="status" variant="caption" color="text.secondary">
+            {visible.length} of {sorted.length} nodes
+          </Typography>
+        </Stack>
+        {visible.length ? <Box sx={grid}>
+          {visible.map(({ node, check, version, standing }) => <NodeCard key={node.id}
+            node={node} check={check} onEdit={handleOpenEdit} onRemove={setConfirmRemoveId}
+            onCheckSsh={handleCheckSsh} onDiagnose={setDiagnoseNode} checking={checkingIds.has(node.id)}
+            uptimeData={uptimeBars[node.id] ?? []} lastCheckAt={readChecks ? lastCheckAt[node.id] ?? null : null}
+            version={version} mesh={standing} />)}
+        </Box> : <EmptyContent compact title={matching.length ? 'No matching nodes need attention' : 'No matching nodes'}
+          action={<Button onClick={() => { setQuery(''); setAttentionOnly(false); search.current?.focus(); }}>Clear filters</Button>} />}
+      </>}
 
       <NodeDiagnosisDialog
         cluster={readCluster && diagnoseNode ? clusterStates[diagnoseNode.id] : undefined}
         open={!!diagnoseNode}
-        onClose={() => setDiagnoseNode(null)}
-        node={diagnoseNode ? (nodeList.find((n) => n.id === diagnoseNode.id) ?? diagnoseNode) : null}
+        onChecked={fetchNodes}
+        onClose={() => {
+          setDiagnoseNode(null);
+          // The normal dialog focus target disappears when a recheck
+          // resolves the only fault keeping the card in this view.
+          if (diagnoseNode && !visible.some(item => item.node.id === diagnoseNode.id))
+            requestAnimationFrame(() => search.current?.focus());
+        }}
+        node={diagnoseNode ? (nodeList.find((n) => n.id === diagnoseNode.id) ?? null) : null}
       />
 
       <Dialog open={!!confirmRemoveId} onClose={closeRemoveDialog} maxWidth="xs" fullWidth>

@@ -114,3 +114,104 @@ test('a controller reply for another node cannot supply the application inventor
   await expect(page.getByText(/returned a reading for a different node/)).toBeVisible();
   await expect(page.getByText(/running no applications/)).toHaveCount(0);
 });
+
+test('phone fleet triage preserves the filter and keyboard focus without extra node permissions', async ({ page, context, url }) => {
+  const host = 'worker-' + 'west'.repeat(14) + '.example';
+  const checkedAt = new Date().toISOString();
+  const reads = await setup(context, ['OmnitronNodes.listNodes'], {
+    'OmnitronNodes.listNodes': [
+      { ...registry[0], status: { nodeId: 'local', omnitronConnected: true, checkedAt } },
+      { ...registry[1], host, tags: ['Payments'], status: { nodeId: 'worker-west', pingReachable: true,
+        sshConnected: null, omnitronConnected: null, omnitronError: 'Probe timed out', checkedAt } },
+    ],
+  });
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto(url + '/nodes');
+  const search = page.getByRole('textbox', { name: 'Search nodes' });
+  const attention = page.getByRole('button', { name: 'Needs attention (1)' });
+  await expect(attention).toBeVisible();
+  await attention.press('Enter');
+  await expect(page.getByText('1 of 2 nodes')).toBeVisible();
+  await page.keyboard.press('/');
+  await expect(search).toBeFocused();
+  await search.fill('controller');
+  await expect(page.getByText('No matching nodes need attention')).toBeVisible();
+  await search.press('Escape');
+  await expect(attention).toHaveAttribute('aria-pressed', 'true');
+  await search.fill('PAYMENTS worker-west');
+  const card = page.getByRole('article', { name: 'West worker' });
+  await expect(card.getByText('No daemon reading')).toBeVisible();
+  const diagnostics = card.getByRole('button', { name: 'Diagnostics for West worker' });
+  await diagnostics.press('Enter');
+  const dialog = page.getByRole('dialog', { name: /Diagnostics — West worker/ });
+  await expect(dialog.getByText('Probe timed out')).toBeVisible();
+  await expect(dialog.getByText('History')).toHaveCount(0);
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(diagnostics).toBeFocused();
+  expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await search.fill('nonexistent');
+  await expect(page.getByText('No matching nodes', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Clear filters' }).press('Enter');
+  await expect(search).toBeFocused();
+  await expect(page.getByText('2 of 2 nodes')).toBeVisible();
+  expect([...new Set(reads.map(([method]) => method))]).toEqual(['listNodes']);
+});
+
+test('fleet directory retry preserves known nodes through a transient read failure', async ({ page, context, url }) => {
+  let fail = true;
+  await setup(context, ['OmnitronNodes.listNodes'], {
+    'OmnitronNodes.listNodes': () => fail ? new Error('Directory unavailable') : registry,
+  });
+  await page.goto(url + '/nodes');
+  await expect(page.getByText('No nodes to show')).toBeVisible();
+  await expect(page.getByText('No nodes registered')).toHaveCount(0);
+  const retry = page.getByRole('button', { name: 'Retry' });
+  fail = false;
+  await retry.click();
+  const card = page.getByRole('article', { name: 'West worker' });
+  await expect(card).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  fail = true;
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(page.getByText(/last state the daemon reported/)).toBeVisible();
+  await expect(card).toBeVisible();
+  fail = false;
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect(card).toBeVisible();
+});
+
+test('fleet operator can recheck a node and return to search when the healthy card leaves the filter', async ({ page, context, url }) => {
+  let online = false;
+  const status = nodeId => ({ nodeId, checkedAt: new Date().toISOString(), pingReachable: true, sshConnected: true,
+    omnitronConnected: online, omnitronError: online ? undefined : 'omnitron status reported no running daemon',
+    omnitronVersion: online ? '0.4.40' : undefined });
+  const reads = await setup(context, ['OmnitronNodes.listNodes', 'OmnitronNodes.triggerNodeCheck',
+    'OmnitronNodes.checkNodeStatus', 'OmnitronNodes.removeNode', 'OmnitronNodes.updateNode', 'OmnitronNodes.listSshKeys'], {
+    'OmnitronNodes.listNodes': () => [{ ...registry[1], status: status(registry[1].id) }],
+    'OmnitronNodes.triggerNodeCheck': ({ nodeId }) => {
+      online = nodeId === registry[1].id;
+      return [{ nodeId, status: 'online' }];
+    },
+  });
+  await page.goto(url + '/nodes');
+  await page.getByRole('button', { name: 'Needs attention (1)' }).press('Enter');
+  const card = page.getByRole('article', { name: 'West worker' });
+  await expect(card.getByText('Not running')).toBeVisible();
+  await card.getByRole('button', { name: 'More actions for West worker' }).press('Enter');
+  await expect(page.getByRole('menuitem', { name: 'Remove node' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await card.getByRole('button', { name: 'Diagnostics for West worker' }).press('Enter');
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Check now' }).press('Enter');
+  await expect(dialog.getByText('v0.4.40')).toBeVisible();
+  await expect(dialog.getByText(/reported no running daemon/)).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Close' }).press('Enter');
+  await expect(page.getByText('No matching nodes need attention')).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Search nodes' })).toBeFocused();
+  await page.getByRole('button', { name: 'Needs attention (0)' }).press('Enter');
+  await expect(card.getByText('Running', { exact: true })).toBeVisible();
+  expect(reads.filter(([method]) => method !== 'listNodes')).toEqual([['triggerNodeCheck', 'worker-west']]);
+});

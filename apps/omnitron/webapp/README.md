@@ -102,7 +102,11 @@ Open **Deployments** in a project and select its stack. **Reviewed deployment** 
 
 For a remote stack with one enrolled receiver, administrators can follow **Node file activity** on the same page. It shows retained incoming Files jobs from all accounts, with their IDs, states and byte counts. Other projects can use the same receiver. The account that requested a copy controls it in **Files**.
 
-In **Nodes**, open **Applications** to see the processes reported by a particular node. The address is `/nodes?node=<registry-id>`. The inventory requires `OmnitronNodes.getNodeDaemonStatus`. Health and logs use their respective read permissions. A log link carries the application handle and node ID. Back returns to that node's inventory.
+In **Nodes**, press `/` to search by name, registry ID, host, tag, runtime or version. Combine words to narrow the directory. **Needs attention** highlights missing or expired checks, failed checks, older timestamped builds and mesh warnings. The count follows the search. Press Escape in the field to clear the text and keep the filter. Filtering leaves fleet comparisons and managed rollout targets unchanged.
+
+Open **Diagnostics** to distinguish a stopped daemon from an unanswered probe. A remote check expires after five minutes. A skipped SSH check is normal when the controller probes over Netron. The dialog shows the recorded check plus the live readings and history your account can read. **Check now** refreshes the selected host. If it leaves the filtered view, closing the dialog returns focus to search.
+
+Open **Applications** on a node to see the processes reported by a particular node. The address is `/nodes?node=<registry-id>`. The inventory requires `OmnitronNodes.getNodeDaemonStatus`. Health and logs use their respective read permissions. A log link carries the application handle and node ID. Back returns to that node's inventory.
 
 **Pipelines** reads system automation definitions and run history independently. **Alerts** does the same for rules and firing alerts. A zero means the corresponding read succeeded with an empty list. A dash means the count is unavailable. When a refresh fails, the affected list identifies the error and retains its last available rows. A run opens its details when the account can read `OmnitronPipelines.getRunStatus`. The status bar links to `/alerts#firing` for readers of the alert summary and firing list.
 

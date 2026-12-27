@@ -10,7 +10,11 @@ const rpc = vi.hoisted(() => Object.fromEntries([
   'getMeshStatus', 'getNodeDaemonStatus', 'getUpgradeProgress', 'getNodeDaemonHealth', 'triggerNodeCheck',
 ].map(name => [name, vi.fn()])));
 vi.mock('src/netron/client', () => ({ nodes: rpc }));
-vi.mock('src/auth/access', () => ({ Can: ({ children }: { children: React.ReactNode }) => children, useAccess: () => ({ can: () => true }) }));
+const denied = vi.hoisted(() => new Set<string>());
+vi.mock('src/auth/access', () => ({
+  Can: ({ children, permission }: { children: React.ReactNode; permission: string }) => denied.has(permission) ? null : children,
+  useAccess: () => ({ can: (permission: string) => !denied.has(permission) }),
+}));
 vi.mock('@omnitron-dev/prism/components/snackbar', () => ({ useSnackbar: () => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() }) }));
 
 const node = (id: string) => ({ id, name: id, host: '127.0.0.1', daemonPort: 9700, isLocal: true }) as INodeWithStatus;
@@ -23,6 +27,7 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  denied.clear();
   Object.values(rpc).forEach(fn => fn.mockReset());
   for (const name of ['getCheckHistory', 'getNodeHealthSummaries', 'getUpgradeProgress', 'getMeshStatus']) rpc[name]!.mockResolvedValue([]);
   for (const name of ['getNodeSyncStatus', 'getNodeRelayStats']) rpc[name]!.mockImplementation(async ({ nodeId }: { nodeId: string }) => ({ nodeId, reachable: false, error: 'not measured' }));
@@ -100,4 +105,29 @@ it('uses delivery acknowledgements instead of the unused push-connection flag', 
   expect(screen.getByText('unavailable')).toBeTruthy();
   expect(screen.getByText('Heartbeat timeout')).toBeTruthy();
   expect(screen.queryByText('behind')).toBeNull();
+});
+
+it('retires readings immediately on a permission change without repeating them on a directory poll', async () => {
+  rpc['getNodeIndicators']!.mockResolvedValue(indicators('local', 'local-only measurement'));
+  const rendered = render(view('local'));
+  await screen.findByText('local-only measurement');
+  rendered.rerender(view('local'));
+  expect(rpc['getNodeIndicators']).toHaveBeenCalledTimes(1);
+  for (const name of Object.keys(rpc)) denied.add('OmnitronNodes.' + name);
+  rendered.rerender(view('local'));
+  expect(screen.queryByText('local-only measurement')).toBeNull();
+  expect(screen.queryByRole('progressbar')).toBeNull();
+  expect(screen.queryByText('History')).toBeNull();
+  expect(screen.getByText('This node has never been checked.')).toBeTruthy();
+  for (const [name, read] of Object.entries(rpc)) expect(read).toHaveBeenCalledTimes(name === 'triggerNodeCheck' ? 0 : 1);
+});
+
+it('rejects diagnostics for another node while retaining independently verified application data', async () => {
+  rpc['getNodeIndicators']!.mockResolvedValue(indicators('other', 'unrelated memory'));
+  rpc['getCheckHistory']!.mockResolvedValue([{ nodeId: 'other', checkedAt: '2025-01-10T00:00:00Z' }]);
+  render(view('local'));
+  await screen.findByText('The node answered and is running no applications.');
+  expect(screen.getAllByText(/returned a reading for a different node/)).toHaveLength(2);
+  expect(screen.queryByText('unrelated memory')).toBeNull();
+  expect(screen.queryByText(/No checks recorded/)).toBeNull();
 });

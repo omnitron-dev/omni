@@ -3,7 +3,8 @@ import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import type { ResearchEditTransport } from './collaboration.js';
 import type { ResearchLiveSelection, ResearchLivePeer } from './presence.js';
 
-export type ResearchSignal = 'ready' | 'changed' | 'denied' | 'disconnected' | 'discussions';
+export type ResearchSignal =
+  'ready' | 'changed' | 'denied' | 'disconnected' | 'discussions' | 'suggestions' | 'notifications';
 
 export interface ResearchSubscription {
   select?(selection: ResearchLiveSelection | null): void;
@@ -12,6 +13,8 @@ export interface ResearchSubscription {
 }
 
 export interface NetronResearchOptions {
+  /** Disable during a rolling upgrade until every writer can serve migrations 005 and 006. */
+  review?: boolean;
   /** Presence is ephemeral and independent from the durable edit RPCs. */
   onSelectionError?: (error: unknown) => void;
   /** If the host authenticates by task, authenticate the peer again after reconnect.
@@ -23,7 +26,7 @@ export interface NetronResearchOptions {
  * separate subscription. Nothing here owns the socket or its reconnect policy. */
 export function createNetronResearchTransport(
   socket: WebSocketClient,
-  { authorize, onSelectionError }: NetronResearchOptions = {}
+  { authorize, onSelectionError, review = true }: NetronResearchOptions = {}
 ): ResearchEditTransport {
   let authorized: Promise<void> | undefined;
   let subscriptions = 0;
@@ -38,6 +41,13 @@ export function createNetronResearchTransport(
     listLiveDiscussions: (input) => call('listLiveDiscussions', input),
     getLiveDiscussion: (input) => call('getLiveDiscussion', input),
     writeLiveDiscussion: (input) => call('writeLiveDiscussion', input),
+    ...(review && {
+      listLiveSuggestions: (input) => call('listLiveSuggestions', input),
+      writeLiveSuggestion: (input) => call('writeLiveSuggestion', input),
+      listLiveMentionTargets: (input) => call('listLiveMentionTargets', input),
+      listLiveNotifications: (input) => call('listLiveNotifications', input),
+      markLiveNotificationRead: (input) => call('markLiveNotificationRead', input),
+    }),
     watch(docId, signal, onPeers) {
       subscriptions++;
       let current: string | undefined;
@@ -64,7 +74,13 @@ export function createNetronResearchTransport(
         if (!('subscriptionId' in event) || event.subscriptionId !== current || !('type' in event)) return;
         if (event.type === 'presence') {
           if ('peers' in event) onPeers?.(event.peers as readonly ResearchLivePeer[]);
-        } else if (event.type === 'changed' || event.type === 'denied' || event.type === 'discussions')
+        } else if (
+          event.type === 'changed' ||
+          event.type === 'denied' ||
+          event.type === 'discussions' ||
+          event.type === 'suggestions' ||
+          event.type === 'notifications'
+        )
           signal(event.type);
         else if (event.type === 'closed') {
           resetSelections();

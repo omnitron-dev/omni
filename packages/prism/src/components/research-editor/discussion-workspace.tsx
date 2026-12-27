@@ -1,8 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { Box, Button, IconButton, Stack, Typography } from '@mui/material';
-import { ArrowLeftIcon, CheckIcon, CloseIcon } from '../../icons/controls.js';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Box, Button, Stack, Typography } from '@mui/material';
+import { ArrowLeftIcon, CheckIcon } from '../../icons/controls.js';
 import type { ResearchCollaboration, ResearchCollaborationState } from './collaboration.js';
 import { DiscussionContext } from './discussion-selection.js';
 import { validComment } from './discussions.js';
@@ -15,8 +15,16 @@ import type {
   ResearchReply,
   ResearchThread,
 } from './discussions.js';
+import { ReviewPanel, DeliveryError } from './review-panel.js';
+import { available } from './review-channel.js';
+import { useReviewPage } from './use-review-page.js';
+import { MentionInput, MentionText, mentionLabels, type CommentText } from './mention-input.js';
+import { suggestionLabels, useSuggestionPanel } from './suggestion-panel.js';
+import type { DiscussionLink } from './inbox.js';
 
 export const discussionLabels = {
+  ...mentionLabels,
+  ...suggestionLabels,
   comments: 'Comments',
   openThreads: 'Open',
   resolvedThreads: 'Resolved',
@@ -59,6 +67,10 @@ type Props = {
   state: ResearchCollaborationState;
   labels: Labels;
   open: boolean;
+  suggesting: boolean;
+  endReview: () => void;
+  onUnsentSuggestion: (value: boolean) => void;
+  notification?: DiscussionLink;
   setOpen: (open: boolean) => void;
   onUnsaved: (unsaved: boolean) => void;
   id: string;
@@ -68,36 +80,10 @@ type Props = {
 const empty: readonly ResearchThread[] = [];
 type Page = ResearchDiscussionPage | ResearchDiscussionDetail;
 type Query = { id?: number; status: 'open' | 'resolved'; pages: number[]; replies: number[] };
-type Result = { query: Query; revisionId: string; version: number; page?: Page; failed?: boolean };
-
-function useThreads(api: ResearchDiscussions, query: Query, revisionId?: string) {
-  const version = useSyncExternalStore(api.subscribe, api.getVersion, api.getVersion);
-  const [result, setResult] = useState<Result>();
-  useEffect(() => {
-    if (!revisionId) return undefined;
-    let stale = false;
-    const request =
-      query.id === undefined
-        ? api.list({ status: query.status, beforeId: query.pages.at(-1) })
-        : api.get(query.id, query.replies.at(-1));
-    void request.then(
-      (page) => {
-        if (!stale) setResult({ query, revisionId, version, ...(page ? { page } : { failed: true }) });
-      },
-      () => {
-        if (!stale) setResult({ query, revisionId, version, failed: true });
-      }
-    );
-    return () => {
-      stale = true;
-    };
-  }, [api, version, query, revisionId]);
-  const current = result?.query === query && result.revisionId === revisionId ? result : undefined;
-  return {
-    page: current?.page,
-    failed: current?.failed && current.version === version,
-    loading: current?.version !== version,
-  };
+function loadThreads(api: ResearchDiscussions, query: Query): Promise<Page | null> {
+  return query.id === undefined
+    ? api.list({ status: query.status, beforeId: query.pages.at(-1) })
+    : api.get(query.id, query.replies.at(-1));
 }
 
 function Message({ item }: { item: ResearchReply }) {
@@ -121,7 +107,7 @@ function Message({ item }: { item: ResearchReply }) {
         </Typography>
       </Stack>
       <Typography variant="body2" dir="auto" sx={{ whiteSpace: 'pre-wrap' }}>
-        {item.body}
+        <MentionText item={item} />
       </Typography>
     </Box>
   );
@@ -135,16 +121,11 @@ function Quote({ text }: { text: string }) {
   );
 }
 
-function available(state: ResearchCollaborationState) {
-  return (
-    state.status === 'ready' &&
-    !state.pending &&
-    state.connection !== 'disconnected' &&
-    state.connection !== 'connecting'
-  );
-}
-
 function Pane({
+  suggesting,
+  endReview,
+  onUnsentSuggestion,
+  notification,
   api,
   session,
   children,
@@ -156,17 +137,17 @@ function Pane({
   id,
   mode,
   setMode,
-}: Props & { api: ResearchDiscussions }) {
+}: Props & { api?: ResearchDiscussions }) {
   const [query, navigate] = useState<Query>({ status: 'open', pages: [], replies: [] });
   const [selected, pick] = useState<ResearchAnchor>();
   const [jump, requestJump] = useState<ResearchAnchor>();
-  const [draft, setDraft] = useState<{ text: string; anchor?: ResearchAnchor }>({ text: '' });
-  const [responses, setResponses] = useState<Record<number, string>>({});
+  const [draft, setDraft] = useState<CommentText & { anchor?: ResearchAnchor }>({ body: '' });
+  const [responses, setResponses] = useState<Record<number, CommentText>>({});
   const [conflict, setConflict] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState<ResearchDiscussionChange>();
   const [sending, setSending] = useState(false);
   const inFlight = useRef(false);
-  const unsaved = !!(sending || unconfirmed || draft.text || Object.values(responses).some(Boolean));
+  const unsaved = !!(sending || unconfirmed || draft.body || Object.values(responses).some((item) => !!item.body));
   useEffect(() => {
     onUnsaved(unsaved);
   }, [unsaved, onUnsaved]);
@@ -178,9 +159,15 @@ function Pane({
   const ready = available(state);
   const matches = (a?: ResearchAnchor) =>
     a && ready && state.revision === a.baseRevision && state.hash === a.baseHash ? a : undefined;
-  const selection = mode === 'preview' ? undefined : matches(selected);
-  const anchor = draft.text ? matches(draft.anchor) : selection;
-  const { page, loading, failed } = useThreads(api, query, open && ready ? state.revisionId : undefined);
+  const passage = mode === 'preview' ? undefined : matches(selected);
+  const selection = passage?.quote.trim() ? passage : undefined;
+  const anchor = draft.body ? matches(draft.anchor) : selection;
+  const { page, loading, failed } = useReviewPage(
+    api,
+    query,
+    open && ready ? state.revisionId : undefined,
+    loadThreads
+  );
   const details = page && 'thread' in page ? page : undefined;
   const active = details?.thread;
   const threads = useMemo(() => (page ? ('thread' in page ? [page.thread] : page.threads) : empty), [page]);
@@ -191,12 +178,57 @@ function Pane({
   const arrived = useCallback(() => requestJump(undefined), []);
   const showSource = useCallback(() => setMode('source'), [setMode]);
   const destination = matches(jump);
+  const reviewing = suggesting && !open;
+  const {
+    panel: reviewPanel,
+    suggestions,
+    start,
+    showSuggestion,
+  } = useSuggestionPanel({
+    api: session.suggestions,
+    state,
+    selection: passage,
+    open: reviewing,
+    close: endReview,
+    onUnsaved: onUnsentSuggestion,
+    id: id + '-review',
+    labels: l,
+    reveal: (range) => {
+      if (mode === 'preview') setMode('visual');
+      requestJump(range);
+    },
+  });
   const context = useMemo(
-    () => ({ pick, threads, active: query.id, show, jump: destination, arrived, showSource }),
-    [threads, query.id, show, destination, arrived, showSource]
+    () => ({
+      pick,
+      threads,
+      reviewing: suggesting,
+      suggestions,
+      start: reviewing ? start : undefined,
+      showSuggestion,
+      active: query.id,
+      show,
+      jump: destination,
+      arrived,
+      showSource,
+    }),
+    [
+      threads,
+      suggesting,
+      suggestions,
+      start,
+      showSuggestion,
+      reviewing,
+      query.id,
+      show,
+      destination,
+      arrived,
+      showSource,
+    ]
   );
   const response = query.id !== undefined;
-  const text = response ? (responses[query.id!] ?? '') : draft.text;
+  const value = response ? (responses[query.id!] ?? { body: '' }) : draft;
+  const text = value.body;
   const blocked = !!unconfirmed || sending || loading || !ready || failed;
   const composing = !response || (active && !active.resolved);
   const canPost = validComment(text) && !blocked && (response ? !!active && !active.resolved : !!anchor);
@@ -207,19 +239,41 @@ function Pane({
   useEffect(() => {
     if (open && panel.current) panel.current.scrollTop = 0;
   }, [query, open]);
+  const pendingLink = useRef<DiscussionLink | undefined>(undefined);
+  useEffect(() => {
+    if (!notification) return;
+    pendingLink.current = notification;
+    setConflict(false);
+    navigate({
+      id: notification.threadId,
+      status: 'open',
+      pages: [],
+      replies: notification.version > 1 ? [notification.version - 1] : [],
+    });
+  }, [notification]);
+  useEffect(() => {
+    if (open && active && pendingLink.current?.threadId === active.id) {
+      const target = panel.current?.querySelector<HTMLElement>('[data-message="' + pendingLink.current.version + '"]');
+      if (target) {
+        pendingLink.current = undefined;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ block: 'nearest' });
+      }
+    }
+  }, [active, open, query]);
   const back = () => {
     navigate((q) => ({ ...q, id: undefined, replies: [] }));
     setConflict(false);
   };
   function reveal(item: ResearchThread) {
     if (item.from === null || item.to === null) return;
-    const range = api.anchor(item.from, item.to);
+    const range = api?.anchor(item.from, item.to);
     if (!range || range.quote !== item.quote) return;
     if (mode === 'preview') setMode('visual');
     requestJump(range);
   }
   async function submit(change: ResearchDiscussionChange) {
-    if (inFlight.current || !available(session.getSnapshot())) return;
+    if (!api || inFlight.current || !available(session.getSnapshot())) return;
     inFlight.current = true;
     setSending(true);
     setConflict(false);
@@ -231,11 +285,11 @@ function Pane({
         return;
       }
       if (change.action === 'create') {
-        setDraft({ text: '' });
+        setDraft({ body: '' });
         pick(undefined);
         navigate({ id: result.id, status: 'open', pages: [], replies: [] });
       } else if (change.action === 'reply') {
-        setResponses((old) => ({ ...old, [change.id]: '' }));
+        setResponses((old) => ({ ...old, [change.id]: { body: '' } }));
         show(result.id);
       } else if (change.action === 'reattach') show(result.id);
       else navigate({ status: change.action === 'resolve' ? 'open' : 'resolved', pages: [], replies: [] });
@@ -249,10 +303,11 @@ function Pane({
   function post() {
     if (!canPost) return;
     const operationId = crypto.randomUUID();
-    if (active) void submit({ action: 'reply', id: active.id, version: active.version, body: text, operationId });
-    else if (anchor) void submit({ ...anchor, action: 'create', body: text, operationId });
+    const payload = { body: text, operationId, ...(value.mentions?.length && { mentions: value.mentions }) };
+    if (active) void submit({ action: 'reply', id: active.id, version: active.version, ...payload });
+    else if (anchor) void submit({ ...anchor, action: 'create', ...payload });
   }
-  const remind = !!draft.text && !anchor;
+  const remind = !!draft.body && !anchor;
   const cursors = response ? query.replies : query.pages;
   const changePage = (next: boolean) => {
     const last = details?.replies.at(-1) ?? threads.at(-1);
@@ -262,46 +317,19 @@ function Pane({
   };
   return (
     <DiscussionContext.Provider value={context}>
-      <div className="prism-discussions">
-        <div className="prism-discussions__grid" data-open={open || undefined}>
+      <div className="prism-discussions" data-review={suggesting || undefined}>
+        <div className="prism-discussions__grid" data-open={open || reviewing || undefined}>
           <div style={{ minWidth: 0 }}>{children}</div>
-          {open && (
-            <Stack
-              component="aside"
-              ref={panel}
+          {reviewPanel}
+          {open && api && (
+            <ReviewPanel
+              panel={panel}
               id={id}
-              aria-label={l.comments}
-              spacing={1.5}
-              className="prism-discussions__panel"
-              onKeyDown={(event) => {
-                if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
-                  event.stopPropagation();
-                  closePanel();
-                }
-              }}
-              sx={{
-                border: 1,
-                borderColor: 'divider',
-                borderRadius: 1,
-                p: 1.5,
-                bgcolor: 'background.paper',
-                '& .MuiButton-root': { textTransform: 'none', fontWeight: 550 },
-              }}
-            >
-              <Stack
-                direction="row"
-                useFlexGap
-                sx={{
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  gap: 0.5,
-                  position: 'sticky',
-                  top: 0,
-                  bgcolor: 'background.paper',
-                  zIndex: 1,
-                }}
-              >
-                {response ? (
+              label={l.comments}
+              closeLabel={l.hideComments}
+              close={closePanel}
+              header={
+                response ? (
                   <Button size="small" startIcon={<ArrowLeftIcon />} onClick={back}>
                     {l.allThreads}
                   </Button>
@@ -320,11 +348,9 @@ function Pane({
                       {status === 'open' ? l.openThreads : l.resolvedThreads}
                     </Button>
                   ))
-                )}
-                <IconButton sx={{ ml: 'auto' }} size="small" aria-label={l.hideComments} onClick={closePanel}>
-                  <CloseIcon fontSize="small" />
-                </IconButton>
-              </Stack>
+                )
+              }
+            >
               {!ready ? (
                 <Typography variant="body2" role="status">
                   {l.syncComments}
@@ -347,21 +373,15 @@ function Pane({
                     </Typography>
                   )}
                   {unconfirmed && (
-                    <div role="alert">
-                      {l.writeDiscussionError}
-                      <Button disabled={sending} onClick={() => void submit(unconfirmed)}>
-                        {l.retryDiscussion}
-                      </Button>
-                      <Button
-                        disabled={sending}
-                        onClick={() => {
-                          setUnconfirmed(undefined);
-                          api.invalidate();
-                        }}
-                      >
-                        {l.dismissDiscussion}
-                      </Button>
-                    </div>
+                    <DeliveryError
+                      labels={l}
+                      disabled={sending}
+                      retry={() => void submit(unconfirmed)}
+                      dismiss={() => {
+                        setUnconfirmed(undefined);
+                        api.invalidate();
+                      }}
+                    />
                   )}
                   {active && (
                     <>
@@ -415,9 +435,16 @@ function Pane({
                           {active.resolved ? l.reopenThread : l.closeThread}
                         </Button>
                       </Stack>
-                      <Message item={active} />
+                      <Box tabIndex={-1} data-message={1}>
+                        <Message item={active} />
+                      </Box>
                       {details!.replies.map((item) => (
-                        <Box key={item.id} sx={{ borderTop: 1, borderColor: 'divider', pt: 1 }}>
+                        <Box
+                          key={item.id}
+                          tabIndex={-1}
+                          data-message={item.id}
+                          sx={{ borderTop: 1, borderColor: 'divider', pt: 1 }}
+                        >
                           <Message item={item} />
                         </Box>
                       ))}
@@ -441,33 +468,25 @@ function Pane({
                           </Typography>
                         ))}
                       {!response &&
-                        draft.text &&
+                        draft.body &&
                         selection &&
                         (!anchor || selection.from !== anchor.from || selection.to !== anchor.to) && (
                           <Button onClick={() => setDraft({ ...draft, anchor: selection })}>{l.useSelection}</Button>
                         )}
                       {(response || anchor || text) && (
                         <>
-                          <textarea
-                            className="prism-collaboration__source"
-                            rows={3}
-                            maxLength={4000}
-                            dir="auto"
-                            aria-label={response ? l.replyBody : l.commentBody}
-                            placeholder={response ? l.replyBody : l.commentBody}
-                            aria-invalid={!!text.trim() && !validComment(text)}
-                            value={text}
+                          <MentionInput
+                            key={query.id ?? 'create'}
+                            value={value}
+                            api={session.notifications}
+                            label={response ? l.replyBody : l.commentBody}
+                            labels={l}
+                            revisionId={ready ? state.revisionId : undefined}
                             readOnly={sending || !!unconfirmed}
-                            onChange={(e) => {
-                              const value = e.currentTarget.value;
-                              if (response) setResponses((old) => ({ ...old, [query.id!]: value }));
-                              else setDraft({ text: value, anchor: anchor ?? draft.anchor });
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
-                                e.preventDefault();
-                                post();
-                              }
+                            post={post}
+                            onChange={(next) => {
+                              if (response) setResponses((old) => ({ ...old, [query.id!]: next }));
+                              else setDraft({ ...next, anchor: anchor ?? draft.anchor });
                             }}
                           />
                           {!!text.trim() && !validComment(text) && (
@@ -525,7 +544,7 @@ function Pane({
                   )}
                 </>
               )}
-            </Stack>
+            </ReviewPanel>
           )}
         </div>
       </div>
@@ -535,5 +554,5 @@ function Pane({
 
 export function DiscussionWorkspace(props: Props) {
   const api = props.session.discussions;
-  return api ? <Pane {...props} api={api} /> : props.children;
+  return api || props.session.suggestions ? <Pane {...props} api={api} /> : props.children;
 }

@@ -8,6 +8,23 @@ export {
 } from './editor.js';
 export type { ResearchSnapshot } from './source.js';
 export type {
+  ResearchSuggestion,
+  ResearchSuggestions,
+  ResearchSuggestionStatus,
+  ResearchSuggestionChange,
+  ResearchSuggestionTransport,
+  ResearchSuggestionResult,
+  ResearchSuggestionPage,
+} from './suggestions.js';
+export type {
+  ResearchNotification,
+  ResearchNotifications,
+  ResearchMention,
+  ResearchMentionTargets,
+  ResearchNotificationTransport,
+  ResearchNotificationPage,
+} from './notifications.js';
+export type {
   ResearchDiscussionTransport,
   ResearchDiscussions,
   ResearchDiscussionPage,

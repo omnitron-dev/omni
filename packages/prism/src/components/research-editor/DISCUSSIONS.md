@@ -36,6 +36,37 @@ invalidate the thread version. Review the refreshed thread and post again.
 If delivery is uncertain, **Retry** reuses the same operation ID. **Stop retrying**
 abandons that attempt. Check the thread before making a new submission.
 
+## Mention a coauthor
+
+Type **@** and a name or use **Mention coauthor**. Choose an entry with
+the arrow keys and Enter, or click the name. Escape closes the list.
+Check the selected recipients below the input before posting. Pasted handles
+and email addresses are ordinary text. Editing through a selected handle
+removes the link. Select it again to address the person.
+
+The server sends one private notification per recipient and message. Replies
+reach the original author and previous respondents. An explicit mention takes
+precedence when the same person also participates in the thread. The sender
+does not receive a copy.
+
+## Read replies
+
+**Notifications** shows messages for the current document. The badge counts
+the first unread page. A trailing plus means more are available. Choose
+**Open discussion** to mark the notification as read and jump to its message,
+or **Mark as read** to stay in the inbox. **All** includes read items.
+The server saves read state across tabs and reconnects.
+
+Configure [the document directory](../../../../titan-lumen/NOTIFICATIONS.md)
+with `liveEdit.resolveMentionTargets`. Without it, the picker has no matches
+and replies still notify participants. A custom transport must implement
+`ResearchNotificationTransport` alongside `ResearchDiscussionTransport`.
+The public `session.notifications` exposes `targets`, `list`, `markRead`
+and `subscribe`. Forward only explicitly chosen accounts via the optional
+`mentions` property of a create or reply operation. Each `{userId, from, to}`
+identifies an exact, standalone `@userId` in the submitted comment. Use
+ordered half-open UTF-16 ranges and at most 16 mentions per message.
+
 ## Host integration
 
 Follow the [collaborative editor setup](../../../README.md#collaborative-tiptap-editing-over-netron)

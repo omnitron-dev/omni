@@ -11,7 +11,7 @@ import { EnhancedEventEmitter } from '../../eventemitter/src/index.js';
 import { LIVE_EDIT_TASK, LumenService, LiveEditService, type LiveEditNotice, type LiveRangeEdit, type LumenAuthoringDatabase } from '../src/index.js';
 import { admin, hash, openAuthoringDatabase } from './authoring-fixture.js';
 import { redisEndpoint } from './redis-fixture.js';
-import type { LiveEditBus } from '../src/index.js';
+import type { LiveEditBus, LiveMentionResolver } from '../src/index.js';
 
 const docId = 'article.md';
 const seed = 'Private draft';
@@ -36,7 +36,10 @@ async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string } })
     ? await redisEndpoint(corpusId, cleanup)
     : cluster?.peer?.bus ?? new EventBusService(new EnhancedEventEmitter());
   const { manager, filename } = await openAuthoringDatabase(cluster?.peer?.filename, !cluster?.peer);
-  const options = { corpusId, bus, shareSelections: !!cluster };
+  const resolveMentionTargets: LiveMentionResolver = ({author, userIds, query, limit}) =>
+    ['alice', 'bob'].filter(name => name !== author && (userIds ? userIds.includes(name) : name.includes(query)))
+      .slice(0, limit).map(userId => ({userId, roles: ['staff']}));
+  const options = { corpusId, bus, shareSelections: !!cluster, resolveMentionTargets };
   const live = new LiveEditService(options, manager);
   if (!cluster?.peer) await live.applyEdit({ docId, patch: seed, baseRevision: 0, baseHash: hash('') }, admin);
   const revoked = new Set<string>();
@@ -82,27 +85,115 @@ async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string } })
   return { netron, port, live, connect, revoked, expires, options, filename, bus, newSocket, service };
 }
 
+async function reviewTabs(primary: number, peer: number, corpusId: string) {
+  const { launchResearchBrowser, mount } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+  const browser = await launchResearchBrowser(primary);
+  const errors: string[] = [];
+  try {
+    const context = await browser.newContext({ colorScheme: 'dark' });
+    context.setDefaultTimeout(6500);
+    const tab = async (userId: string, port: number) => {
+      const page = await context.newPage();
+      page.on('pageerror', e => errors.push(e.message));
+      await page.goto('http://127.0.0.1:' + primary + '/');
+      await mount(page, { docId, userId, port, corpusId });
+      await page.getByText('Live · Revision 1 · Saved').waitFor();
+      return page;
+    };
+    const alice = await tab('alice', primary), bob = await tab('bob', peer);
+    await bob.setViewportSize({ width: 360, height: 720 });
+    const button = (page: typeof alice, name: string) => page.getByRole('button', { name, exact: true });
+    const click = (page: typeof alice, name: string) => button(page, name).click();
+    return { alice, bob, button, click, browser, errors };
+  } catch (error) {
+    await browser.close();
+    throw error;
+  }
+}
+
 describe('Lumen push over native Netron WebSocket', () => {
-  it.runIf(process.env.PRISM_CHROMIUM_PATH)('discusses an exact passage across Netron instances, preserving a detached quote through reattachment', async () => {
-    const { launchResearchBrowser, mount, field, insert } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('reviews changes and opens addressed replies between two visual editors on independent instances', async () => {
+    const { field } = await import('../../prism/tests/fixtures/research-editor-browser.js');
     const a = await room({}), b = await room({ peer: a });
-    const browser = await launchResearchBrowser(a.port);
-    const errors: string[] = [];
+    const { alice, bob, button, click, browser, errors } = await reviewTabs(a.port, b.port, a.options.corpusId);
     try {
-      const context = await browser.newContext();
-      context.setDefaultTimeout(6000);
-      const tab = async (userId: string, port: number) => {
-        const page = await context.newPage();
-        page.on('pageerror', e => errors.push(e.message));
-        await page.goto('http://127.0.0.1:' + a.port + '/');
-        await page.emulateMedia({colorScheme:'dark'});
-        await mount(page,{docId,userId,port,corpusId:a.options.corpusId});
-        await page.getByText('Live · Revision 1 · Saved').waitFor();
-        return page;
+      const select = async (length:number) => {
+        await field(alice).locator('p').first().evaluate((p,len)=>{
+          (p.closest('[contenteditable]') as HTMLElement).focus();
+          window.getSelection()!.setBaseAndExtent(p.firstChild!,len,p.firstChild!,0);
+        },length);
       };
-      const alice = await tab('alice', a.port), bob = await tab('bob', b.port);
-      const click = (page: typeof alice,name:string) => page.getByRole('button',{name,exact:true}).click();
-      await bob.setViewportSize({width:360,height:720});
+      await click(bob,'Review');
+      await bob.getByText('No suggestions in this view.').waitFor();
+      await select(7);
+      await click(alice,'Review');
+      await click(alice,'Suggest edit');
+      const proposed = alice.getByRole('textbox',{name:'Proposed text'});
+      expect(await proposed.inputValue()).toBe('Private');
+      await proposed.fill('Public');
+      await click(alice,'Propose change');
+      await bob.locator('ins').filter({hasText:'Public'}).waitFor();
+      expect(await field(bob).locator('[data-suggestion]').textContent()).toBe('Private');
+      expect(await field(alice).textContent()).toBe(seed);
+      expect((await a.live.getHistory(docId,admin,{limit:1}))[0]?.revision).toBe(1);
+      await click(bob,'Accept');
+      await alice.getByText('Live · Revision 2 · Saved').waitFor();
+      await bob.getByText('Live · Revision 2 · Saved').waitFor();
+      await expect.poll(()=>field(alice).textContent()).toBe('Public draft');
+      await select(6);
+      await button(alice,'Suggest edit').waitFor();
+      await alice.getByText('Public',{exact:true}).waitFor();
+      await alice.keyboard.insertText('X');
+      await proposed.waitFor();
+      expect(await proposed.inputValue()).toBe('X');
+      await proposed.fill('');
+      await click(alice,'Delete selection');
+      await click(bob,'Reject');
+      await click(alice,'Rejected');
+      await alice.getByText('Reviewed by bob').waitFor();
+      expect(await field(bob).textContent()).toBe('Public draft');
+      await click(alice,'Accepted');
+      await alice.locator('ins').filter({hasText:'Public'}).waitFor();
+      await click(alice,'Close review');
+      await click(bob,'Close review');
+      await select(6);
+      await click(alice,'Comments');
+      const comment = alice.getByRole('textbox',{name:'Comment on selection'});
+      await comment.fill('Check 😀 @bo');
+      await alice.getByRole('option',{name:'@bob'}).waitFor();
+      await comment.press('Enter');
+      expect(await comment.inputValue()).toBe('Check 😀 @bob ');
+      await click(alice,'Post comment');
+      await bob.getByText('1 unread notification',{exact:true}).waitFor({state:'attached'});
+      await click(bob,'Notifications');
+      await bob.getByText('alice mentioned you').waitFor();
+      await click(bob,'Open discussion');
+      await bob.locator('mark').filter({hasText:'@bob'}).waitFor();
+      await bob.getByRole('textbox',{name:'Reply to thread'}).fill('Yes, I reviewed it');
+      await click(bob,'Post reply');
+      await alice.getByText('1 unread notification',{exact:true}).waitFor({state:'attached'});
+      await click(alice,'Notifications');
+      await alice.getByText('bob replied').waitFor();
+      await click(alice,'Open discussion');
+      await alice.locator('[data-message="2"]').filter({hasText:'Yes, I reviewed it'}).waitFor();
+      await click(alice,'Notifications');
+      await click(alice,'Unread');
+      await alice.getByText('No notifications here.').waitFor();
+      expect(await bob.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+      expect((await a.live.getHistory(docId,admin,{limit:1}))[0]?.revision).toBe(2);
+      a.revoked.add('alice');
+      await a.live.revokeLiveEdits({userId:'alice',docId});
+      await alice.getByText('Access to this document has ended.').waitFor();
+      expect(await alice.getByRole('dialog').count()).toBe(0);
+    } finally {await browser.close();}
+    expect(errors).toEqual([]);
+  },60000);
+
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('discusses an exact passage across Netron instances, preserving a detached quote through reattachment', async () => {
+    const { field, insert } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+    const a = await room({}), b = await room({ peer: a });
+    const { alice, bob, click, browser, errors } = await reviewTabs(a.port, b.port, a.options.corpusId);
+    try {
       await click(bob,'Comments');
       await bob.getByText('No open comments').waitFor();
       await field(alice).locator('p').first().evaluate(p=>{
@@ -396,6 +487,28 @@ describe('Lumen push over native Netron WebSocket', () => {
         return [before.toString(), range.toString()];
       }), { timeout: 6000 }).toEqual([prefix, quote]);
       expect(await tab.getByRole('textbox', { name: 'Markdown source' }).count()).toBe(0);
+      // Review the same visual range, leave the window, then return by the
+      // proposal's persisted offset. No other occurrence should change.
+      await click('Review');
+      await click('Suggest edit');
+      const proposed = tab.getByRole('textbox', { name: 'Proposed text' });
+      expect(await proposed.inputValue()).toBe(quote);
+      await proposed.fill('revised');
+      await click('Propose change');
+      await tab.locator('ins').filter({ hasText: 'revised' }).waitFor();
+      await click('Previous page');
+      await first.waitFor();
+      await click('Show passage');
+      await second.waitFor();
+      await selected.locator('[data-suggestion]').waitFor();
+      await click('Accept');
+      await tab.getByText('Live · Revision 2 · Saved').waitFor();
+      const expected = initial.content!.slice(0, start) + 'revised' + initial.content!.slice(start + quote.length);
+      const [accepted] = await live.getHistory(article, admin, { limit: 1 });
+      expect(accepted?.hash).toBe(hash(expected));
+      expect((await live.listLiveDiscussions({ docId: article }, admin)).threads[0]).toMatchObject({
+        quote, detached: true, from: null, to: null,
+      });
     } finally { await browser.close(); }
     expect(errors).toEqual([]);
   }, 60000);

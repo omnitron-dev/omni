@@ -1,12 +1,24 @@
-import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
-import type { ResearchCollaboration, ResearchCollaborationState } from './collaboration.js';
-import { validSelection } from './presence.js';
+import type { ResearchCollaborationState } from './collaboration.js';
+import {
+  ReviewChannel,
+  check,
+  positive,
+  time,
+  text,
+  researchAnchor,
+  operationId,
+  type ResearchAnchor,
+  type Page,
+} from './review-channel.js';
+import { validMentions, type ResearchMention } from './notifications.js';
+export type { ResearchAnchor } from './review-channel.js';
 
 export interface ResearchReply {
   readonly id: number;
   readonly author: string;
   readonly createdAt: number;
   readonly body: string;
+  readonly mentions?: readonly ResearchMention[];
 }
 export interface ResearchThread extends ResearchReply {
   readonly version: number;
@@ -19,12 +31,6 @@ export interface ResearchThread extends ResearchReply {
   readonly anchorRevision: number;
   readonly detached: boolean;
 }
-interface Page {
-  readonly docId: string;
-  readonly headRevision: number;
-  readonly headHash: string;
-  readonly more: boolean;
-}
 export interface ResearchDiscussionPage extends Page {
   readonly threads: readonly ResearchThread[];
 }
@@ -32,17 +38,10 @@ export interface ResearchDiscussionDetail extends Page {
   readonly thread: ResearchThread;
   readonly replies: readonly ResearchReply[];
 }
-export interface ResearchAnchor {
-  readonly from: number;
-  readonly to: number;
-  readonly quote: string;
-  readonly baseRevision: number;
-  readonly baseHash: string;
-}
 type Existing = { id: number; version: number };
 export type ResearchDiscussionChange = (
-  | ({ action: 'create'; body: string } & ResearchAnchor)
-  | ({ action: 'reply'; body: string } & Existing)
+  | ({ action: 'create'; body: string; mentions?: readonly ResearchMention[] } & ResearchAnchor)
+  | ({ action: 'reply'; body: string; mentions?: readonly ResearchMention[] } & Existing)
   | ({ action: 'resolve' | 'reopen' } & Existing)
   | ({ action: 'reattach' } & Existing & ResearchAnchor)
 ) & { operationId: string };
@@ -60,46 +59,18 @@ export interface ResearchDiscussionTransport {
   writeLiveDiscussion(input: ResearchDiscussionChange & { docId: string }): Promise<ResearchDiscussionResult>;
 }
 
-function check(condition: unknown): asserts condition {
-  if (!condition) throw new Error('Invalid or stale discussion');
-}
-const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
-const time = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= 8.64e15;
-const text = (value: string, limit: number) =>
-  typeof value === 'string' &&
-  value.length <= limit &&
-  !!value.trim() &&
-  !/[\uD800-\uDFFF]/u.test(value) &&
-  !value.includes('\0');
 export const validComment = (value: string) => text(value, 4000);
 function message(reply: ResearchReply) {
   check(
-    reply && positive(reply.id) && typeof reply.author === 'string' && time(reply.createdAt) && text(reply.body, 4000)
+    reply &&
+      positive(reply.id) &&
+      typeof reply.author === 'string' &&
+      time(reply.createdAt) &&
+      validComment(reply.body) &&
+      validMentions(reply.body, reply.mentions)
   );
 }
 
-/** Only anchor an acknowledged, exact range. No searching by quote. */
-export function researchAnchor(
-  state: ResearchCollaborationState,
-  from: number,
-  to: number
-): ResearchAnchor | undefined {
-  const { source, hash, revision } = state;
-  if (
-    state.status !== 'ready' ||
-    state.pending ||
-    source === undefined ||
-    hash === undefined ||
-    revision === undefined ||
-    from >= to ||
-    to - from > 4096 ||
-    !validSelection(source, { anchor: from, head: to })
-  )
-    return undefined;
-  const quote = source.slice(from, to);
-  if (!quote.trim()) return undefined;
-  return { from, to, baseRevision: revision, baseHash: hash, quote };
-}
 function thread(item: ResearchThread, state: ResearchCollaborationState) {
   message(item);
   check(
@@ -125,59 +96,11 @@ function thread(item: ResearchThread, state: ResearchCollaborationState) {
 }
 
 /** Shares the authenticated document lifetime, not the document edit queue. */
-export class ResearchDiscussions {
-  private epoch = 0;
-  private readonly listeners = new Set<() => void>();
-  constructor(
-    private readonly session: ResearchCollaboration,
-    private readonly rpc: ResearchDiscussionTransport,
-    private readonly notify: (listener: () => void) => void
-  ) {}
-  getVersion = () => this.epoch;
-  subscribe = (callback: () => void) => {
-    this.listeners.add(callback);
-    return () => {
-      this.listeners.delete(callback);
-    };
-  };
-  invalidate() {
-    this.epoch++;
-    for (const callback of this.listeners) this.notify(callback);
-  }
+export class ResearchDiscussions extends ReviewChannel<ResearchDiscussionTransport> {
   anchor(from: number, to: number) {
     return researchAnchor(this.session.getSnapshot(), from, to);
   }
 
-  private current() {
-    const state = this.session.getSnapshot();
-    check(
-      state.status === 'ready' &&
-        !state.pending &&
-        state.revisionId !== undefined &&
-        state.connection !== 'disconnected' &&
-        state.connection !== 'connecting'
-    );
-    return state;
-  }
-  private async request<T>(fn: () => Promise<T>) {
-    try {
-      return await fn();
-    } catch (error) {
-      if (isAuthError(error)) this.session.revoke();
-      throw error;
-    }
-  }
-  private page(page: Page, expected: ResearchCollaborationState) {
-    const state = this.current();
-    check(
-      page &&
-        page.docId === this.session.docId &&
-        state.revisionId === expected.revisionId &&
-        page.headRevision === state.revision &&
-        page.headHash === state.hash &&
-        typeof page.more === 'boolean'
-    );
-  }
   async list({ status, beforeId, limit = 20 }: List = {}): Promise<ResearchDiscussionPage> {
     const state = this.current();
     check(positive(limit) && limit <= 50 && (beforeId === undefined || positive(beforeId)));
@@ -228,8 +151,8 @@ export class ResearchDiscussions {
   /** Reuse the exact change, including its operationId, after an uncertain response. */
   async write(change: ResearchDiscussionChange): Promise<ResearchDiscussionResult> {
     this.current();
-    check(typeof change.operationId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(change.operationId));
-    if ('body' in change) check(validComment(change.body));
+    check(operationId(change.operationId));
+    if ('body' in change) check(validComment(change.body) && validMentions(change.body, change.mentions));
     if ('id' in change) check(positive(change.id) && positive(change.version));
     if ('quote' in change) {
       const { baseRevision, baseHash, quote, from, to } = change;

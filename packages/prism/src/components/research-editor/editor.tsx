@@ -41,6 +41,7 @@ import {
 } from './source.js';
 import type { ResearchCollaboration, ResearchEdit } from './collaboration.js';
 import { inputTarget, isRemote, remoteTransaction, visualEdit } from './visual-sync.js';
+import { useDiscussionSelection } from './discussion-selection.js';
 import { PeerCursors } from './peer-cursors.js';
 import { toEditorPosition, toMarkdownOffset } from './visual-positions.js';
 import { edgeKey, expandPage, joinAtSeam, replaceAcrossBlocks, type PageEdges } from './page-edge.js';
@@ -242,6 +243,10 @@ export function ResearchEditor({
   }
   const remote = useRef<ResearchEdit | undefined>(undefined);
   const nativeTarget = useRef<ReturnType<typeof inputTarget>>(undefined);
+  const review = useDiscussionSelection();
+  const reviewRef = useRef(review);
+  reviewRef.current = review;
+  const reviewing = !!review?.reviewing;
   const staleDialog = useRef(false);
   notify.current = onChange;
   const frame = useContext(ArticleFormulaContext);
@@ -261,6 +266,8 @@ export function ResearchEditor({
           accept: collaboration
             ? (tr) => {
                 if (isRemote(tr)) return true;
+                // Guard keyboard shortcuts, drop, IME, commands and history, not only beforeinput.
+                if (reviewRef.current?.reviewing && tr.docChanged) return false;
                 const target = nativeTarget.current;
                 if (tr.docChanged) nativeTarget.current = undefined;
                 const edit = visualEdit(tr, target);
@@ -282,7 +289,7 @@ export function ResearchEditor({
   const editor = useEditor({
     extensions,
     content: initial,
-    editable: !readOnly,
+    editable: !readOnly || reviewing,
     immediatelyRender: false,
     shouldRerenderOnTransaction: false,
     editorProps: {
@@ -290,6 +297,27 @@ export function ResearchEditor({
       handleDOMEvents: {
         beforeinput(view, event) {
           nativeTarget.current = undefined;
+          if (reviewRef.current?.reviewing) {
+            const target = inputTarget(view, event);
+            event.preventDefault();
+            if (target && collaboration) {
+              const { doc, from, to, patch } = target;
+              const start = toMarkdownOffset(doc, from, true);
+              const end = from === to ? start : toMarkdownOffset(doc, to, false);
+              const offset = windowRef.current.sourceOffset;
+              const current = collaboration.getSnapshot().source;
+              if (
+                start !== undefined &&
+                end !== undefined &&
+                current !== undefined &&
+                matchesWindow(current, editorSource(doc), offset)
+              ) {
+                const anchor = collaboration.suggestions?.anchor(start + (offset ?? 0), end + (offset ?? 0));
+                if (anchor) reviewRef.current.start?.(anchor, patch);
+              }
+            }
+            return true;
+          }
           if (replaceAcrossBlocks(view, event)) return true;
           if (collaboration) nativeTarget.current = inputTarget(view, event);
           return false;
@@ -304,6 +332,7 @@ export function ResearchEditor({
         },
       },
       handleKeyDown: (view, event) => {
+        if (reviewRef.current?.reviewing) return false;
         if (windowRef.current.pageEdges) {
           const key = edgeKey(view, event);
           if (key && extend(view, key.direction, key.action)) return true;
@@ -425,16 +454,16 @@ export function ResearchEditor({
     }),
     [editor, initial, initialSource]
   );
-  // Changing editable must also stop the contenteditable surface; a disabled fieldset alone does not.
+  // Review keeps native caret navigation. Its transaction filter blocks direct edits.
   const setLocalFormula = local.setLocal;
   useEffect(() => {
-    editor?.setEditable(!readOnly, false);
+    editor?.setEditable(!readOnly || reviewing, false);
     if (readOnly) {
       setPalette(false);
       setLocalFormula(undefined);
       setDialog(undefined);
     }
-  }, [editor, readOnly, setLocalFormula]);
+  }, [editor, readOnly, reviewing, setLocalFormula]);
   const selection = useEditorState({
     editor,
     selector: ({ editor: e }) =>

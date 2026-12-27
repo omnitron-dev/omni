@@ -10,7 +10,14 @@ import { editorSource } from './source.js';
 import { fieldValue, sourceOffset } from './source-input.js';
 import { toEditorPosition, toMarkdownOffset } from './visual-positions.js';
 
+import { researchAnchor } from './review-channel.js';
+import type { ResearchSuggestion } from './suggestions.js';
+
 interface DiscussionSelection {
+  reviewing: boolean;
+  suggestions: readonly ResearchSuggestion[];
+  start?: (range: ResearchAnchor, patch: string) => void;
+  showSuggestion: (id: number) => void;
   pick: (range?: ResearchAnchor) => void;
   threads: readonly ResearchThread[];
   active?: number;
@@ -35,14 +42,12 @@ export function useDiscussionSource(
     if (!field || !pick) return undefined;
     const capture = () => {
       if (document.activeElement !== field || field.value !== value) return;
-      if (field.selectionStart === field.selectionEnd) {
-        pick();
-        return;
-      }
       pick(
-        session.discussions?.anchor(
+        researchAnchor(
+          session.getSnapshot(),
           sourceOffset(source, field.selectionStart),
-          sourceOffset(source, field.selectionEnd)
+          sourceOffset(source, field.selectionEnd),
+          true
         )
       );
     };
@@ -70,24 +75,22 @@ export function useDiscussionSource(
 /** The same exact source map is used to capture, paint and revisit a passage. */
 export function useVisualDiscussion(editor: Editor, session: ResearchCollaboration, offset: number, source: string) {
   const discussion = useDiscussionSelection();
-  const { pick, jump, arrived, showSource, show } = discussion ?? {};
+  const { pick, jump, arrived, showSource, show, showSuggestion } = discussion ?? {};
   useLayoutEffect(() => {
     if (!pick || editor.isDestroyed) return undefined;
     const capture = () => {
       if (editor.isDestroyed || !editor.isFocused) return;
       const { doc, selection } = editor.state;
-      if (
-        selection.empty ||
-        !session.getSnapshot().source?.startsWith(source, offset) ||
-        editorSource(doc) !== source
-      ) {
+      if (!session.getSnapshot().source?.startsWith(source, offset) || editorSource(doc) !== source) {
         pick();
         return;
       }
       const from = toMarkdownOffset(doc, selection.from, true);
-      const to = toMarkdownOffset(doc, selection.to, false);
+      const to = selection.empty ? from : toMarkdownOffset(doc, selection.to, false);
       pick(
-        from === undefined || to === undefined ? undefined : session.discussions?.anchor(offset + from, offset + to)
+        from === undefined || to === undefined
+          ? undefined
+          : researchAnchor(session.getSnapshot(), offset + from, offset + to, true)
       );
     };
     const open = (event: MouseEvent) => {
@@ -99,6 +102,8 @@ export function useVisualDiscussion(editor: Editor, session: ResearchCollaborati
         return;
       const id = event.target.closest<HTMLElement>('[data-discussion]')?.dataset.discussion;
       if (id) show?.(Number(id));
+      const suggestion = event.target.closest<HTMLElement>('[data-suggestion]')?.dataset.suggestion;
+      if (suggestion) showSuggestion?.(Number(suggestion));
     };
     const dom = editor.view.dom;
     dom.addEventListener('click', open);
@@ -109,7 +114,7 @@ export function useVisualDiscussion(editor: Editor, session: ResearchCollaborati
       dom.removeEventListener('click', open);
       pick();
     };
-  }, [editor, session, source, offset, pick, show]);
+  }, [editor, session, source, offset, pick, show, showSuggestion]);
 
   useLayoutEffect(() => {
     if (!jump || jump.from < offset || jump.to > offset + source.length) return undefined;
@@ -120,11 +125,11 @@ export function useVisualDiscussion(editor: Editor, session: ResearchCollaborati
       if (editorSource(state.doc) !== source || source.slice(jump.from - offset, jump.to - offset) !== jump.quote)
         return;
       const from = toEditorPosition(state.doc, jump.from - offset, true);
-      const to = toEditorPosition(state.doc, jump.to - offset, false);
+      const to = jump.from === jump.to ? from : toEditorPosition(state.doc, jump.to - offset, false);
       if (
         from === undefined ||
         to === undefined ||
-        from >= to ||
+        from > to ||
         !state.doc.resolve(from).parent.inlineContent ||
         !state.doc.resolve(to).parent.inlineContent
       ) {
@@ -161,6 +166,31 @@ export function discussionMarks(editor: Editor, offset: number, length: number, 
         'data-discussion': String(item.id),
       })
     );
+  }
+  for (const item of discussion.suggestions) {
+    if (item.from === null || item.to === null || item.to < offset || item.from > offset + length) continue;
+    const { doc } = editor.state;
+    const from = item.from < offset ? 0 : toEditorPosition(doc, item.from - offset, true);
+    if (from === undefined) continue;
+    if (item.from === item.to) {
+      marks.push(
+        Decoration.widget(
+          from,
+          () => {
+            const node = document.createElement('span');
+            node.className = 'prism-suggestion-caret';
+            node.dataset.suggestion = String(item.id);
+            node.setAttribute('aria-hidden', 'true');
+            return node;
+          },
+          { key: 'suggestion-' + item.id, side: -1, ignoreSelection: true }
+        )
+      );
+      continue;
+    }
+    const to = item.to > offset + length ? doc.content.size : toEditorPosition(doc, item.to - offset, false);
+    if (to !== undefined && from < to)
+      marks.push(Decoration.inline(from, to, { 'data-suggestion': String(item.id), class: 'prism-suggestion-mark' }));
   }
   return marks;
 }

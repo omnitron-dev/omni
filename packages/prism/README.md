@@ -367,12 +367,16 @@ With an authorized draft store, unfinished equations can survive a page reload.
 Select text and open **Comments** to [discuss a passage](src/components/research-editor/DISCUSSIONS.md).
 Each discussion follows the selected occurrence across revisions, including
 when identical passages appear on other pages.
+Choose **Review** to [propose edits, accept or reject changes](src/components/research-editor/REVIEWS.md).
+Use **@** in a discussion to select a coauthor. **Notifications** opens
+your private inbox for this document and links to the specific reply.
 Open **History** to view, compare or restore saved revisions. The
 [revision and conflict guide](src/components/research-editor/HISTORY.md)
 covers individual overlap decisions, partial reviews and recovery.
 
 Enable Titan Lumen authoring and run `lumenAuthoringMigration`,
-`lumenCollaborationMigration`, `lumenRevisionHistoryMigration` and `lumenDiscussionMigration` in that
+`lumenCollaborationMigration`, `lumenRevisionHistoryMigration`, `lumenDiscussionMigration`,
+`lumenSuggestionMigration` and `lumenNotificationMigration` in that
 order through the application's normal migration
 workflow. Follow [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing)
 to expose the service and configure revocation and delivery across hosts.
@@ -412,6 +416,9 @@ listener. The service sends a wake-up without text or document paths.
 
 - Idle views issue no recurring reads. A document notification triggers a
   cursor read. A discussion notification refreshes the open comment panel.
+  Suggestions and inbox notifications refresh independently. Use
+  `createNetronResearchTransport(socket, { review: false })` during a
+  rolling upgrade until every server supports both new migrations.
   A local edit schedules delivery within a 120 ms batching
   window while connected. Pass `autoSave={false}` for manual submission.
   A headless view can attach with `const detach = session.connect()`, call

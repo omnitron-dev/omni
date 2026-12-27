@@ -26,9 +26,12 @@ import { useDiscussionSource } from './discussion-selection.js';
 import { createResearchArticleAsync, type ResearchArticleIndex } from '../research/article.js';
 import type { ResearchCollaboration, ResearchCollaborationState } from './collaboration.js';
 import { comparisonRanges, fieldEdit, fieldValue, sourceOffset } from './source-input.js';
+import { Inbox, inboxLabels, type DiscussionLink } from './inbox.js';
+import { available } from './review-channel.js';
 import './editor.css';
 
 const defaults = {
+  ...inboxLabels,
   ...discussionLabels,
   ...historyLabels,
   ...conflictLabels,
@@ -358,6 +361,9 @@ function SessionView({
   const [mode, setMode] = useState(initialMode);
   const [comments, setComments] = useState(false);
   const [unsentComment, setUnsentComment] = useState(false);
+  const [suggesting, setSuggesting] = useState(false);
+  const [unsentSuggestion, setUnsentSuggestion] = useState(false);
+  const [notification, setNotification] = useState<DiscussionLink>();
   const panelId = useId();
   const [history, setHistory] = useState(false);
   const historyPosition = useRef(0);
@@ -387,18 +393,26 @@ function SessionView({
     return () => clearTimeout(save);
   }, [session, maySend]);
 
-  const protect = unsaved || unsentComment || state.storage === 'writing' || state.storage === 'error';
+  const protect =
+    unsaved || unsentComment || unsentSuggestion || state.storage === 'writing' || state.storage === 'error';
   useEffect(() => {
     if (!protect || closed) return undefined;
     const warn = (event: BeforeUnloadEvent) => {
       const latest = session.getSnapshot();
-      if (!unsentComment && !latest.pending && latest.storage !== 'writing' && latest.storage !== 'error') return;
+      if (
+        !unsentSuggestion &&
+        !unsentComment &&
+        !latest.pending &&
+        latest.storage !== 'writing' &&
+        latest.storage !== 'error'
+      )
+        return;
       event.preventDefault();
       event.returnValue = true;
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [session, protect, closed, unsentComment]);
+  }, [session, protect, closed, unsentComment, unsentSuggestion]);
 
   if (closed)
     return (
@@ -450,6 +464,35 @@ function SessionView({
               {option === 'source' ? labels.edit : labels[option]}
             </Button>
           ))}
+        {session.suggestions && source !== undefined && !review && (
+          <Button
+            size="small"
+            id={panelId + '-review-toggle'}
+            aria-pressed={suggesting}
+            aria-controls={suggesting && !comments ? panelId + '-review' : undefined}
+            disabled={!suggesting && !available(state)}
+            variant={suggesting ? 'outlined' : 'text'}
+            onClick={() => {
+              setComments(false);
+              setSuggesting(!suggesting || comments);
+            }}
+          >
+            {labels.reviewMode}
+          </Button>
+        )}
+        {session.notifications &&
+          status === 'ready' &&
+          state.connection !== 'connecting' &&
+          state.connection !== 'disconnected' && (
+            <Inbox
+              api={session.notifications}
+              labels={labels}
+              go={(link) => {
+                setNotification(link);
+                setComments(true);
+              }}
+            />
+          )}
         {session.discussions && state.revision !== undefined && !review && (
           <Button
             size="small"
@@ -463,7 +506,7 @@ function SessionView({
             {labels.comments}
           </Button>
         )}
-        {session.hasHistory && state.revision !== undefined && !review && (
+        {session.hasHistory && !suggesting && state.revision !== undefined && !review && (
           <Button
             size="small"
             disabled={status !== 'ready' || state.connection === 'connecting'}
@@ -521,6 +564,13 @@ function SessionView({
         state={state}
         labels={labels}
         open={comments && !review}
+        suggesting={suggesting && !review}
+        onUnsentSuggestion={setUnsentSuggestion}
+        notification={notification}
+        endReview={() => {
+          setSuggesting(false);
+          document.getElementById(panelId + '-review-toggle')?.focus();
+        }}
         mode={mode}
         setMode={setMode}
         setOpen={setComments}
@@ -548,18 +598,23 @@ function SessionView({
               labels={labels}
               articleLabels={articleLabels}
               position={position}
-              readOnly={state.readOnly}
+              readOnly={state.readOnly || suggesting}
             />
           ) : active === 'visual' ? (
             <ErrorBoundary fallback={<Typography role="alert">{labels.visualError}</Typography>}>
-              <ResearchEditor {...editor} collaboration={session} initialSource={source} readOnly={state.readOnly} />
+              <ResearchEditor
+                {...editor}
+                collaboration={session}
+                initialSource={source}
+                readOnly={state.readOnly || suggesting}
+              />
             </ErrorBoundary>
           ) : (
             <Source
               source={source}
               label={labels.source}
               session={session}
-              readOnly={state.readOnly}
+              readOnly={state.readOnly || suggesting}
               position={position}
             />
           ))

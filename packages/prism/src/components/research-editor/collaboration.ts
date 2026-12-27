@@ -10,6 +10,8 @@ import {
 } from './merge.js';
 import type { ResearchSignal, ResearchSubscription } from './live-transport.js';
 import { ResearchDiscussions, type ResearchDiscussionTransport } from './discussions.js';
+import { ResearchSuggestions, type ResearchSuggestionTransport } from './suggestions.js';
+import { ResearchNotifications, type ResearchNotificationTransport } from './notifications.js';
 import type { ResearchDraft, ResearchDraftStore } from './drafts.js';
 import { DraftJournal, type DraftStatus } from './draft-journal.js';
 import { draftCapacity } from './draft-snapshot.js';
@@ -63,7 +65,12 @@ export interface ResearchEditCursor {
 }
 
 /** Structural subset of the authorized Titan Lumen RPC service. */
-export interface ResearchEditTransport extends Partial<ResearchHistoryTransport>, Partial<ResearchDiscussionTransport> {
+export interface ResearchEditTransport
+  extends
+    Partial<ResearchHistoryTransport>,
+    Partial<ResearchDiscussionTransport>,
+    Partial<ResearchSuggestionTransport>,
+    Partial<ResearchNotificationTransport> {
   watch?(
     docId: string,
     signal: (event: ResearchSignal) => void,
@@ -198,6 +205,8 @@ export class ResearchCollaboration {
   readonly sessionId = crypto.randomUUID();
   private readonly rpc: ResearchEditTransport;
   readonly discussions?: ResearchDiscussions;
+  readonly suggestions?: ResearchSuggestions;
+  readonly notifications?: ResearchNotifications;
   private readonly onCommit?: ResearchCollaborationOptions['onCommit'];
   private readonly onListenerError?: ResearchCollaborationOptions['onListenerError'];
   private base?: Canonical;
@@ -270,10 +279,18 @@ export class ResearchCollaboration {
     if (!docId) throw Error('Missing document ID');
     this.docId = docId;
     this.rpc = transport;
+    const notify = (listener: () => void) => this.notify(listener);
     if (transport.listLiveDiscussions && transport.getLiveDiscussion && transport.writeLiveDiscussion)
-      this.discussions = new ResearchDiscussions(this, transport as ResearchDiscussionTransport, (listener) =>
-        this.notify(listener)
-      );
+      this.discussions = new ResearchDiscussions(this, transport as ResearchDiscussionTransport, notify);
+    if (transport.listLiveSuggestions && transport.writeLiveSuggestion)
+      this.suggestions = new ResearchSuggestions(this, transport as ResearchSuggestionTransport, notify);
+    if (
+      this.discussions &&
+      transport.listLiveMentionTargets &&
+      transport.listLiveNotifications &&
+      transport.markLiveNotificationRead
+    )
+      this.notifications = new ResearchNotifications(this, transport as ResearchNotificationTransport, notify);
     this.onCommit = onCommit;
     this.onListenerError = onListenerError;
     if (draftStore) {
@@ -348,11 +365,11 @@ export class ResearchCollaboration {
     }
     if (event === 'ready') this.connection = 'live';
     if (this.connection !== 'live') return;
-    if (event === 'discussions') {
-      this.discussions?.invalidate();
+    if (event === 'discussions' || event === 'notifications' || event === 'suggestions') {
+      this[event]?.invalidate();
       return;
     }
-    if (event === 'ready') this.discussions?.invalidate();
+    if (event === 'ready') this.refreshReview();
     const submit = this.autoSend > 0 || this.syncOnReconnect;
     this.syncOnReconnect = false;
     if (this.flight) {
@@ -361,11 +378,20 @@ export class ResearchCollaboration {
     } else void this.synchronize(submit);
   };
 
+  private refreshReview() {
+    this.discussions?.invalidate();
+    this.suggestions?.invalidate();
+    this.notifications?.invalidate();
+  }
+
   refresh = () => {
     if (this.connection === 'disconnected') {
       this.syncOnReconnect = true;
       this.subscription?.reconnect();
-    } else if (this.connection !== 'connecting') void this.synchronize();
+    } else if (this.connection !== 'connecting') {
+      this.refreshReview();
+      void this.synchronize();
+    }
   };
 
   getSnapshot = () => this.state;

@@ -149,7 +149,10 @@ export function PeerCursors({ editor, session, source, offset, label, title }: C
       const { state, view } = editor;
       if (!key.getState(state)) return;
       const decorations: Decoration[] = [];
-      if ((badges.length || discussion?.threads.length) && editorSource(state.doc) === source) {
+      if (
+        (badges.length || discussion?.threads.length || discussion?.suggestions.length) &&
+        editorSource(state.doc) === source
+      ) {
         if (discussion) decorations.push(...discussionMarks(editor, offset, source.length, discussion));
         for (const peer of badges) {
           const position = (point: number, other: number) =>

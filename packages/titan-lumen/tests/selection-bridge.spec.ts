@@ -1,0 +1,401 @@
+import { EventEmitter } from 'node:events';
+import { redisEndpoint } from './redis-fixture.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Netron } from '@omnitron-dev/titan/netron';
+import { AuthenticationManager } from '@omnitron-dev/titan/netron/auth';
+import { WebSocketTransport } from '@omnitron-dev/titan/netron/transport/websocket';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { WebSocketClient } from '../../netron-browser/src/client/ws-client.js';
+import { EventBusService } from '../../titan-events/src/event-bus.service.js';
+import { EnhancedEventEmitter } from '../../eventemitter/src/index.js';
+import {
+  createRedisLiveEditBus, liveEditChannels, LIVE_EDIT_TASK, LumenService, LiveEditService,
+  type LiveEditBus, type LiveEditNotice, type LiveSelection, type LiveSelectionSignal,
+} from '../src/index.js';
+import { SELECTION_LEASE_MS, SelectionBridge } from '../src/live/selection-bridge.js';
+import { SelectionIndex } from '../src/live/selection.js';
+import { admin, hash, openAuthoringDatabase } from './authoring-fixture.js';
+
+const docId = 'chapter.md';
+const corpusId = 'shared-corpus';
+const seed = 'Private 🔬 manuscript';
+const position = { revision: 1, hash: hash(seed), anchor: 6, head: 1 };
+const channel = 'lumen.presence.' + hash(corpusId);
+const cleanup: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  for (const close of cleanup.splice(0).reverse()) await close();
+});
+
+async function endpoint(bus: LiveEditBus, file?: string, corpus = corpusId) {
+  const { manager, filename } = await openAuthoringDatabase(file, !file);
+  const options = { corpusId: corpus, bus, shareSelections: true };
+  const live = new LiveEditService(options, manager);
+  const logger = createNullLogger();
+  const netron = new Netron(logger, { id: crypto.randomUUID() });
+  const blocked = new Set<string>();
+  netron.configureAuth(new AuthenticationManager(logger, {
+    authenticate: () => { throw Error('Login required'); },
+    validateToken: userId => {
+      if (blocked.has(userId)) throw Error('Session ended');
+      return { userId, roles: ['staff'], permissions: ['lumen.documents.write'], token: { type: 'bearer' as const } };
+    },
+    tokenCache: { enabled: false },
+  }));
+  netron.registerTransport('ws', () => new WebSocketTransport());
+  netron.registerTransportServer('ws', { name: 'ws', options: { host: '127.0.0.1', port: 0 } });
+  await netron.start();
+  const service = new LumenService({ liveEdit: options }, undefined, live, netron);
+  cleanup.push(async () => { service.onDestroy(); await netron.stop(); });
+  await netron.peer.exposeService(service);
+  const { port } = netron.transportServers.get('ws') as { port: number };
+  const connect = async (user: string, path = docId) => {
+    const socket = new WebSocketClient({ url: 'ws://127.0.0.1:' + port, enableServiceDiscovery: true, reconnect: false });
+    cleanup.push(async () => { await socket.disconnect(); });
+    const notices: LiveEditNotice[] = [];
+    socket.on('task', (name, event) => { if (name === LIVE_EDIT_TASK) notices.push(event); });
+    await socket.connect();
+    expect(await socket.runTask('authenticate', { token: user })).toMatchObject({ success: true });
+    const subscriptionId = crypto.randomUUID();
+    const invoke = (method: string, data = {}) => socket.invoke('Lumen', method, [{ subscriptionId, ...data }]);
+    await invoke('subscribeLiveEdits', { docId: path });
+    return {
+      notices, socket, subscriptionId,
+      move: (selection: LiveSelection | null) => invoke('updateLiveSelection', { selection }),
+      peers: () => notices.findLast(message => message.type === 'presence')?.peers,
+      leave: () => invoke('unsubscribeLiveEdits'),
+    };
+  };
+  const create = (path = docId) => live.applyEdit({ docId: path, baseHash: hash(''), baseRevision: 0, patch: seed }, admin);
+  return { filename, connect, live, blocked, create, service };
+}
+
+describe('Cross-instance Lumen selections on Titan Events', () => {
+  it('replays idle positions on admission, merges each origin once and removes only departing editors', async () => {
+    const bus = new EventBusService(new EnhancedEventEmitter());
+    const a = await endpoint(bus);
+    const b = await endpoint(bus, a.filename);
+    await a.create();
+    const publish = vi.spyOn(bus, 'publish');
+    const alice = await a.connect('alice');
+    await alice.move(position);
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledWith(channel, expect.objectContaining({ type: 'snapshot' })));
+    const bob = await b.connect('bob');
+    await vi.waitFor(() => expect(bob.peers()).toMatchObject([position]));
+    const alicePeer = bob.peers()![0]!;
+    expect(alicePeer).toEqual({ ...position, id: expect.any(String) });
+    const self = await b.connect('alice');
+    const caret = { ...position, anchor: 10, head: 10 };
+    await bob.move(caret);
+    await vi.waitFor(() => expect(alice.peers()).toMatchObject([caret]));
+    await vi.waitFor(() => expect(self.peers()).toMatchObject([caret]));
+    const carol = await b.connect('carol');
+    await vi.waitFor(() => expect(carol.peers()).toHaveLength(2));
+    expect(carol.peers()).toEqual(expect.arrayContaining([alicePeer, alice.peers()![0]]));
+    await bob.leave();
+    await vi.waitFor(() => expect(alice.peers()).toEqual([]));
+    await vi.waitFor(() => expect(carol.peers()).toEqual([alicePeer]));
+    await alice.socket.disconnect();
+    await vi.waitFor(() => expect(carol.peers()).toEqual([]));
+    const sent = JSON.stringify(publish.mock.calls);
+    for (const secret of [docId, seed, corpusId, 'alice', 'bob', 'carol', alice.subscriptionId, bob.subscriptionId])
+      expect(sent).not.toContain(secret);
+    expect(await b.live.getHistory(docId, admin)).toHaveLength(2);
+  });
+
+  it('isolates equal document versions, rechecks the recipient and withdraws on revocation or shutdown', async () => {
+    const bus = new EventBusService(new EnhancedEventEmitter());
+    const a = await endpoint(bus);
+    const b = await endpoint(bus, a.filename);
+    const c = await endpoint(bus, a.filename, 'different-corpus');
+    await a.create();
+    await a.create('another.md');
+    await c.create();
+    const alice = await a.connect('alice'), bob = await b.connect('bob');
+    const reader = await b.connect('reader'), other = await b.connect('reader', 'another.md');
+    const foreign = await c.connect('reader');
+    b.blocked.add('bob');
+    await alice.move(position);
+    await vi.waitFor(() => expect(reader.peers()).toMatchObject([position]));
+    await vi.waitFor(() => expect(bob.notices).toEqual([{ subscriptionId: bob.subscriptionId, type: 'denied' }]));
+    await b.live.revokeLiveEdits({ userId: 'alice', docId });
+    await vi.waitFor(() => expect(reader.peers()).toEqual([]));
+    await expect(alice.move(position)).rejects.toThrow();
+    const next = await a.connect('new-user');
+    await next.move(position);
+    await vi.waitFor(() => expect(reader.peers()).toMatchObject([position]));
+    a.service.onDestroy();
+    await vi.waitFor(() => expect(reader.peers()).toEqual([]));
+    expect(other.notices).toEqual([]);
+    expect(foreign.notices).toEqual([]);
+  });
+
+  const verifyRoundTrip = async (first: LiveEditBus, second: LiveEditBus) => {
+    const a = await endpoint(first);
+    const b = await endpoint(second, a.filename);
+    await a.create();
+    const alice = await a.connect('alice'), bob = await b.connect('bob');
+    await Promise.all([alice.move(position), bob.move(position)]);
+    await vi.waitFor(() => expect(alice.peers()).toMatchObject([position]));
+    await vi.waitFor(() => expect(bob.peers()).toMatchObject([position]));
+    const ack = await a.live.applyEdit({ docId, baseHash: position.hash, baseRevision: 1, patch: '!' }, admin);
+    await vi.waitFor(() => expect(alice.peers()).toEqual([]));
+    await vi.waitFor(() => expect(bob.peers()).toEqual([]));
+    await expect(bob.move(position)).resolves.toEqual({ success: false, conflict: true });
+    const latest = { ...position, revision: ack.revision, hash: ack.hash! };
+    await bob.move(latest);
+    await vi.waitFor(() => expect(alice.peers()).toMatchObject([latest]));
+    await a.live.revokeLiveEdits({ userId: 'bob', docId });
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toMatchObject({ type: 'denied' }));
+    await vi.waitFor(() => expect(alice.peers()).toEqual([]));
+  };
+
+  it('clears both namespaces at commit and accepts only the newly authorized revision', async () => {
+    const bus = new EventBusService(new EnhancedEventEmitter());
+    await verifyRoundTrip(bus, bus);
+  });
+
+  it.runIf(process.env.LUMEN_REDIS_SOCKET)('shares positions through a private Redis socket', async () => {
+    await verifyRoundTrip(await redisEndpoint(corpusId, cleanup), await redisEndpoint(corpusId, cleanup));
+  });
+});
+
+describe('Transient selection snapshots', () => {
+  const document = hash(docId), corpus = hash(corpusId);
+  const index = new SelectionIndex({ ...position, docId, content: seed, access: 'internal' });
+  const entry = { author: hash('alice'), selection: { ...position, id: crypto.randomUUID() } };
+  const callbacks = () => ({ refresh: vi.fn(), changed: vi.fn() });
+
+  it('requires a trusted bus when opted in', () => {
+    expect(() => new LiveEditService({ corpusId, shareSelections: true })).toThrow(/Titan Events/);
+  });
+
+  it('drops malformed, foreign, stale, duplicate and reordered packets without resurrecting a cleared cursor', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const bus = new EventBusService(new EnhancedEventEmitter());
+    const handlers = callbacks();
+    const bridge = new SelectionBridge(bus, liveEditChannels(corpusId), handlers, vi.fn());
+    bridge.join(document, index);
+    const first: LiveSelectionSignal = {
+      origin: crypto.randomUUID(), sequence: 1, type: 'snapshot', corpus, document, issuedAt: Date.now(), entries: [entry],
+    };
+    const send = (signal: LiveSelectionSignal) => bus.publish(channel, signal);
+    for (const invalid of [
+      { corpus: hash('another') }, { document: hash('elsewhere') }, { issuedAt: Date.now() - SELECTION_LEASE_MS },
+      { issuedAt: Date.now() + SELECTION_LEASE_MS }, { sequence: -1 }, { entries: [null] },
+      { entries: [{ ...entry, selection: { ...entry.selection, head: 9 } }] }, { entries: [entry, entry] },
+    ]) await send({ ...first, ...invalid } as LiveSelectionSignal);
+    expect(bridge.remote(document)).toEqual([]);
+    await send(first);
+    await send(first);
+    expect(bridge.remote(document)).toEqual([entry]);
+    expect(handlers.changed).toHaveBeenCalledOnce();
+    await send({ ...first, sequence: 3, entries: [] });
+    await send({ ...first, sequence: 2 });
+    expect(bridge.remote(document)).toEqual([]);
+    await send({ ...first, sequence: 4 });
+    bridge.revoke(entry.author, document);
+    await send({ ...first, sequence: 5 });
+    expect(bridge.remote(document)).toEqual([]);
+    bridge.dispose();
+  });
+
+  it('keeps an empty snapshot ahead of an older entry when an owner clock steps back', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const bus = new EventBusService(new EnhancedEventEmitter());
+    const bridge = new SelectionBridge(bus, liveEditChannels(corpusId), callbacks(), vi.fn());
+    bridge.join(document, index);
+    const original: LiveSelectionSignal = {
+      origin: crypto.randomUUID(), sequence: 1, type: 'snapshot', corpus, document,
+      issuedAt: Date.now() + 1000, entries: [entry],
+    };
+    await bus.publish(channel, original);
+    expect(bridge.remote(document)).toEqual([entry]);
+    await bus.publish(channel, { ...original, issuedAt: Date.now(), sequence: 2, entries: [] });
+    await vi.advanceTimersByTimeAsync(SELECTION_LEASE_MS);
+    await bus.publish(channel, original);
+    expect(bridge.remote(document)).toEqual([]);
+    bridge.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('revalidates after a stalled publication and ignores its late completion', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const bus = new EventBusService(new EnhancedEventEmitter());
+    const handlers = callbacks(), failure = vi.fn();
+    const bridge = new SelectionBridge(bus, liveEditChannels(corpusId), handlers, failure);
+    bridge.join(document, index);
+    const delayed = Promise.withResolvers<void>();
+    const publish = vi.spyOn(bus, 'publish').mockImplementationOnce(() => delayed.promise);
+    const moved = { ...entry, selection: { ...entry.selection, head: 0 } };
+    handlers.refresh.mockImplementation(() => bridge.publish(document, [moved]));
+    bridge.publish(document, [entry]);
+    bridge.publish(document, [moved]);
+    expect(publish).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(SELECTION_LEASE_MS / 3);
+    expect(failure).toHaveBeenCalledOnce();
+    expect(handlers.refresh).toHaveBeenCalledOnce();
+    expect(publish.mock.calls[1]![1]).toMatchObject({ entries: [moved] });
+    delayed.resolve();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(publish).toHaveBeenCalledTimes(2);
+    bridge.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('renews an idle selection without client input and expires a lost owner even after replay', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const bus = new EventBusService(new EnhancedEventEmitter());
+    const publish = vi.spyOn(bus, 'publish');
+    const handlers = callbacks(), owner = callbacks();
+    const origin = new SelectionBridge(bus, liveEditChannels(corpusId), owner, vi.fn());
+    const remote = new SelectionBridge(bus, liveEditChannels(corpusId), handlers, vi.fn());
+    remote.join(document, index);
+    origin.join(document, index);
+    owner.refresh.mockImplementation(() => origin.publish(document, [entry]));
+    origin.publish(document, [entry]);
+    await vi.advanceTimersByTimeAsync(SELECTION_LEASE_MS * 2);
+    expect(remote.remote(document)).toEqual([entry]);
+    expect(handlers.changed).toHaveBeenCalledOnce();
+    owner.refresh.mockReset();
+    const latest = publish.mock.calls.at(-1)![1];
+    await vi.advanceTimersByTimeAsync(SELECTION_LEASE_MS - 1);
+    await bus.publish(channel, latest);
+    expect(remote.remote(document)).toEqual([entry]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(remote.remote(document)).toEqual([]);
+    expect(handlers.changed).toHaveBeenCalledTimes(2);
+    remote.dispose();
+    origin.dispose();
+  });
+});
+
+// Each host owns a real Titan Events bus and Netron. Only this Pub/Sub
+// boundary is in memory. No JS object or local event reaches the other host.
+class Subscriber extends EventEmitter {
+  status = 'ready';
+  channels = new Set<string>();
+  disconnect() { this.status = 'end'; this.channels.clear(); }
+}
+
+function redisFixture() {
+  const clients: Subscriber[] = [];
+  const redis = {
+    createSubscriber: vi.fn((_namespace?: string) => {
+      const client = new Subscriber();
+      clients.push(client);
+      return client;
+    }),
+    subscribeClient: vi.fn(async (client: Subscriber, channels: string[]) => {
+      client.channels = new Set(channels);
+    }),
+    unsubscribeClient: vi.fn(async (client: Subscriber, channels: string[]) => {
+      for (const name of channels) client.channels.delete(name);
+    }),
+    publish: vi.fn(async (name: string, message: unknown, _namespace?: string) => {
+      const targets = clients.filter(client => client.status === 'ready' && client.channels.has(name));
+      for (const target of targets) target.emit('message', name, JSON.stringify(message));
+      return targets.length;
+    }),
+  };
+  const attach = async () => {
+    const events = new EventBusService(new EnhancedEventEmitter());
+    const bus = await createRedisLiveEditBus({ corpusId, redis, events, namespace: 'editor-redis' });
+    cleanup.push(() => bus.close());
+    return bus;
+  };
+  return { redis, clients, attach };
+}
+
+describe('Redis transport between independent Titan Events buses', () => {
+  it('closes views during a gap and waits for confirmed subscription before a new authenticated session', async () => {
+    const { redis, clients, attach } = redisFixture();
+    const first = await attach(), second = await attach();
+    const a = await endpoint(first), b = await endpoint(second, a.filename);
+    const client = clients[1]!;
+    expect(redis.createSubscriber).toHaveBeenCalledWith('editor-redis');
+    expect([...client.channels]).toEqual(['lumen.live-edit.' + hash(corpusId), channel]);
+    await a.create();
+    const alice = await a.connect('alice'), bob = await b.connect('bob');
+    await alice.move(position);
+    await vi.waitFor(() => expect(bob.peers()).toMatchObject([position]));
+    expect(redis.publish).toHaveBeenCalledWith(channel, expect.objectContaining({ type: 'snapshot' }), 'editor-redis');
+    client.status = 'close';
+    client.emit('close');
+    expect(second.available).toBe(false);
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual({ type: 'closed', subscriptionId: bob.subscriptionId }));
+    await expect(b.connect('during-gap')).rejects.toThrow();
+    const edit = await a.live.applyEdit({ docId, patch: '!', baseHash: position.hash, baseRevision: 1 }, admin);
+    const resume = Promise.withResolvers<void>();
+    redis.subscribeClient.mockImplementationOnce(() => resume.promise);
+    client.status = 'ready';
+    client.emit('ready');
+    expect(second.available).toBe(false);
+    resume.resolve();
+    await vi.waitFor(() => expect(second.available).toBe(true));
+    const resumed = await b.connect('bob');
+    const latest = { ...position, revision: edit.revision, hash: edit.hash! };
+    expect(await resumed.socket.invoke('Lumen', 'getEditableDocument', [docId])).toMatchObject({
+      revision: latest.revision, hash: latest.hash,
+    });
+    await alice.move(latest);
+    await vi.waitFor(() => expect(resumed.peers()).toMatchObject([latest]));
+    await a.live.revokeLiveEdits({ userId: 'bob', docId });
+    await vi.waitFor(() => expect(resumed.notices.at(-1)).toMatchObject({ type: 'denied' }));
+    await Promise.all([second.close(), second.close()]);
+    expect(redis.unsubscribeClient).toHaveBeenCalledOnce();
+    expect(client.status).toBe('end');
+    expect(client.eventNames()).toEqual([]);
+    expect(first.available).toBe(true);
+  });
+
+  it('rejects mixed channels and invalid ingress and releases the duplicate on admission failure', async () => {
+    const { redis, clients, attach } = redisFixture();
+    redis.subscribeClient.mockRejectedValueOnce(Error('Channel unavailable'));
+    await expect(attach()).rejects.toThrow('Channel unavailable');
+    expect(clients[0]!.status).toBe('end');
+    expect(clients[0]!.eventNames()).toEqual([]);
+    const bus = await attach();
+    const handler = vi.fn();
+    const { edits, presence } = liveEditChannels(corpusId);
+    const signal = { type: 'changed', origin: crypto.randomUUID(), document: hash(docId) } as const;
+    expect(() => bus.subscribeToChannel('other', handler)).toThrow();
+    await expect(bus.publish(presence, signal)).rejects.toThrow();
+    await expect(bus.publish(liveEditChannels('another').edits, signal)).rejects.toThrow();
+    bus.subscribeToChannel(presence, handler);
+    bus.subscribeToChannel(edits, handler);
+    for (const input of ['not json', 'null', '{}', JSON.stringify(signal), JSON.stringify({ ...signal, type: 'denied' })])
+      clients[1]!.emit('message', presence, input);
+    expect(handler).not.toHaveBeenCalled();
+    await bus.publish(edits, signal);
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledOnce());
+    await bus.close();
+    await expect(bus.publish(edits, signal)).rejects.toThrow();
+  });
+
+  it('ignores stale subscription responses after a second gap and always releases its subscriber', async () => {
+    const { redis, clients } = redisFixture();
+    const events = new EventBusService(new EnhancedEventEmitter());
+    const bus = await createRedisLiveEditBus({ redis, events, corpusId }), client = clients[0]!;
+    const gap = Promise.withResolvers<void>();
+    redis.subscribeClient.mockImplementationOnce(() => gap.promise);
+    const transitions: boolean[] = [];
+    bus.watchConnection!(ready => transitions.push(ready));
+    client.emit('close');
+    client.emit('ready');
+    client.emit('close');
+    client.emit('ready');
+    await vi.waitFor(() => expect(bus.available).toBe(true));
+    gap.reject(Error('Superseded connection'));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(transitions).toEqual([true, false, true]);
+    expect(bus.available).toBe(true);
+    redis.unsubscribeClient.mockRejectedValueOnce(Error('Already disconnected'));
+    await expect(bus.close()).rejects.toThrow('Already disconnected');
+    expect(client.eventNames()).toEqual([]);
+    expect(client.status).toBe('end');
+    expect(bus.available).toBe(false);
+  });
+});

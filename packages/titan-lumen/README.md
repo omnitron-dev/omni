@@ -174,11 +174,82 @@ stable for one subscription. Other tabs of the same account are excluded.
 Clear remote decorations on disconnect, access loss and revision changes.
 Send a fresh selection after reconnecting or synchronizing.
 
-The server keeps selections in memory for one service instance. Route
-collaborators on the same document to the same instance to share cursors.
-Movement produces no history entry, database write or Titan Events message.
-The server removes selections on blur, unsubscribe, disconnect, expiry,
-revocation and commit. Idle readers keep their position while admitted.
+By default selections stay in the memory of the current service instance,
+even when you configure an event bus for edits. Movement never writes a
+revision or a database row. Blur, unsubscribe, disconnect, expiry, revocation
+and commit clear the selection.
+
+### Share cursors across Netron instances
+
+Use the same authoring database and corpus ID on each instance. In one
+process inject a shared Titan Events `EventBusService` as `bus`. Enable
+sharing on every server that accepts editor connections. The browser uses
+the same subscription and selection calls.
+
+```ts
+const liveEdit = { corpusId: 'research', bus, shareSelections: true };
+const live = new LiveEditService(liveEdit, databaseManager);
+const service = new LumenService({ liveEdit }, undefined, live, netron);
+```
+
+With Titan dependency injection, pass the same `liveEdit` options to
+`LumenModule.forRoot` or `forRootAsync`. Enabling sharing requires a bus.
+For separate processes connect both private channels to the application's
+server transport. Their suffix is the lowercase SHA-256 of the UTF-8 corpus ID.
+
+| Channel | Data |
+| --- | --- |
+| `lumen.live-edit.<digest>` | Commit notifications and revocations |
+| `lumen.presence.<digest>` | Join requests and transient owner snapshots |
+
+Give only trusted Lumen servers permission to publish and consume these
+channels. Keep presence out of durable transports, client subscriptions and
+logs. Snapshots carry hashed document and author identifiers, random cursor IDs,
+revision hashes and UTF-16 offsets. Peers receive only other users' positions
+after the receiving server checks membership and document access.
+
+Each owner publishes its complete selection set after rechecking access.
+Newly admitted viewers request the current set once. Higher sequence numbers
+replace earlier snapshots from that owner. Duplicate and reordered snapshots
+cannot restore a cleared cursor. Idle selections renew every 10 seconds while
+authorized, without client heartbeats or polling. If the owner crashes or its
+withdrawal is lost, positions expire 30 seconds after issue. Keep server clocks
+synchronized. Frames more than two seconds in the future are rejected.
+Call `service.onDestroy()` on shutdown to withdraw immediately.
+
+### Connect separate processes through Titan Redis
+
+Create one adapter for each corpus on each host before exposing Lumen.
+Pass the application's existing `RedisService` and a local `EventBusService`.
+Use the same Redis deployment and corpus ID on each host. Obtain the exact
+channel names for the server ACL from `liveEditChannels(corpusId)`.
+
+```ts
+import { createRedisLiveEditBus, LumenModule } from '@omnitron-dev/titan-lumen';
+
+const corpusId = 'research';
+const bus = await createRedisLiveEditBus({
+  corpusId, redis, events, namespace: 'editor-redis',
+});
+const lumen = LumenModule.forRoot({
+  liveEdit: { corpusId, bus, shareSelections: true },
+});
+```
+
+Omit `namespace` for the default Titan Redis client. The adapter publishes
+through the configured command connection. It owns one subscriber that
+forwards only the two private channels to Titan Events. Avoid enabling a
+second bridge on these channels. On shutdown, stop the Lumen service
+before calling `await bus.close()`. This releases the subscriber and
+leaves the application's Redis client and event bus available.
+
+If the subscription breaks, the server closes active views and refuses
+new subscriptions. A revocation could have occurred during the gap.
+After Redis reconnects, `bus.available` becomes true only when Redis has
+acknowledged both subscriptions. Prism's `session.refresh()` then opens a
+fresh view and catches up from the verified revision. Custom clients should
+repeat the admission and cursor read above. Documents remain in Titan
+Database throughout.
 
 ### Access changes and multiple writers
 
@@ -209,12 +280,14 @@ through the durable cursor.
 ### Check the whole editing path
 
 Set `PRISM_CHROMIUM_PATH` to a local Chrome or Chromium executable to include
-browser tests. From the workspace root run both suites with that environment
-variable exported.
+browser tests. Set `LUMEN_REDIS_SOCKET` to the absolute path of a running
+private Redis Unix socket to exercise two independent Redis clients and
+event buses. The suite never starts Redis. From the workspace root run both
+suites with the desired variables exported.
 
 ```sh
 pnpm --dir packages/prism exec vitest run --maxWorkers 1 src/components/research-editor/
-pnpm --dir packages/titan-lumen exec vitest run --maxWorkers 1 tests/live-push.spec.ts
+pnpm --dir packages/titan-lumen exec vitest run --maxWorkers 1 tests/live-push.spec.ts tests/selection-bridge.spec.ts
 ```
 
 The second suite opens two TipTap tabs on loopback, authenticates each

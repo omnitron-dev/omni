@@ -8,18 +8,20 @@ import type {
   LiveEditActor, LiveEditNotice, LiveEditSignal, LiveEditSubscription, LiveSelectionPeer,
   LiveSelectionResult, LiveSelectionUpdate, LumenEditableDocument,
 } from '../types.js';
-import { sha256, type LiveEditService } from './live-edit.service.js';
+import type { LiveEditService } from './live-edit.service.js';
+import { sha256 } from './channels.js';
 import { parseSelection, sameVersion, SelectionIndex, type Version } from './selection.js';
+import { MAX_SELECTIONS, type SelectionBridge } from './selection-bridge.js';
 
 export const LIVE_EDIT_TASK = 'lumen:live-edit';
 const MAX_PER_PEER = 16;
-const MAX_SUBSCRIPTIONS = 1024;
 
 // Scoped to one document invalidation, never shared across commits. Only
 // document projection is role-based. Each peer still revalidates its session.
 type Projections = Map<string, Promise<SelectionIndex | null>>;
 
 interface Room {
+  document: string;
   members: Set<Subscription>;
   selections: Map<Subscription, LiveSelectionPeer>;
   index?: SelectionIndex;
@@ -27,6 +29,7 @@ interface Room {
   scheduled?: NodeJS.Timeout;
   broadcasting?: boolean;
   changed?: boolean;
+  share?: boolean;
 }
 
 interface Subscription extends LiveEditSubscription {
@@ -53,14 +56,16 @@ function validId(id: unknown): id is string {
   return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id);
 }
 
-/** Wake-ups and selection snapshots go directly to each authorized peer.
- * Document identifiers, positions and edits stay off the shared emitter. */
+/** Only authorized Netron peers receive snapshots. A trusted server bridge
+ * may relay positions separately from edit and revocation signals. */
 export class LiveEditSubscriptions {
   private readonly peers = new Map<RemotePeer, Map<string, Subscription>>();
   private readonly rooms = new Map<string, Room>();
   private count = 0;
   private disposed = false;
+  private available = true;
   private readonly stop: () => void;
+  private readonly bridge?: SelectionBridge;
   // RemotePeer.getAuthContext() pins the incoming identity inside an RPC.
   // A delivery must examine the live recipient, outside the writer's frame.
   private readonly detached = AsyncLocalStorage.snapshot();
@@ -70,7 +75,22 @@ export class LiveEditSubscriptions {
     private readonly read: (path: string, roles: readonly string[]) => Promise<LumenEditableDocument | null>,
     private readonly version: (path: string) => Promise<Version | null>,
   ) {
-    this.stop = live.observeLiveEdits(signal => this.detached(() => this.signal(signal)));
+    this.stop = live.observeLiveEdits(signal => this.detached(() => this.signal(signal)), available => {
+      this.available = available;
+      if (!available) this.closeAll();
+    });
+    this.bridge = live.connectSelections({
+      refresh: document => this.detached(() => {
+        const room = this.rooms.get(document);
+        if (!room?.selections.size) return;
+        room.share = true;
+        this.schedule(room);
+      }),
+      changed: document => this.detached(() => {
+        const room = this.rooms.get(document);
+        if (room) this.notify(room);
+      }),
+    });
     netron.on(NETRON_EVENT_PEER_DISCONNECT, this.disconnected);
   }
 
@@ -86,6 +106,11 @@ export class LiveEditSubscriptions {
     this.disposed = true;
     this.netron.off(NETRON_EVENT_PEER_DISCONNECT, this.disconnected);
     this.stop();
+    this.bridge?.dispose();
+    this.closeAll();
+  }
+
+  private closeAll(): void {
     this.detached(() => {
       for (const entries of this.peers.values())
         for (const sub of entries.values()) this.remove(sub, 'closed');
@@ -103,15 +128,16 @@ export class LiveEditSubscriptions {
   async subscribe(
     peerId: string | undefined, userId: string, { docId, subscriptionId }: LiveEditSubscription & { docId: string },
   ): Promise<LiveEditSubscription> {
+    if (!this.available) throw Errors.unavailable('Live edit notifications are unavailable');
     if (!validId(subscriptionId)) throw Errors.badRequest('Invalid subscription ID');
     const peer = this.connection(peerId);
     const authority = this.detached(() => peer.getAuthContext());
     if (!authority || authority.userId !== userId) throw Errors.unauthorized('Lumen subscription identity changed');
     const entries = this.peers.get(peer) ?? new Map<string, Subscription>();
     if (entries.has(subscriptionId)) throw Errors.conflict('This connection already uses that subscription ID');
-    if (entries.size >= MAX_PER_PEER || this.count >= MAX_SUBSCRIPTIONS) throw Errors.tooManyRequests(1);
+    if (entries.size >= MAX_PER_PEER || this.count >= MAX_SELECTIONS) throw Errors.tooManyRequests(1);
     const document = sha256(docId);
-    const room: Room = this.rooms.get(document) ?? { members: new Set(), selections: new Map() };
+    const room: Room = this.rooms.get(document) ?? { document, members: new Set(), selections: new Map() };
     const sub: Subscription = {
       peer, authority, author: sha256(userId), docId, document, subscriptionId, busy: true,
       room, id: randomUUID(), sequence: 0,
@@ -220,6 +246,7 @@ export class LiveEditSubscriptions {
     sub.room.members.delete(sub);
     if (!sub.room.members.size) {
       clearTimeout(sub.room.scheduled);
+      this.bridge?.leave(sub.document);
       this.rooms.delete(sub.document);
     }
     this.clear(sub);
@@ -278,6 +305,7 @@ export class LiveEditSubscriptions {
       return;
     }
     sub.admitted = { index: sub.room.index ??= index, roles: key };
+    this.bridge?.join(sub.document, sub.admitted.index);
     sub.admission?.resolve();
     sub.admission = undefined;
   }
@@ -288,6 +316,7 @@ export class LiveEditSubscriptions {
       return;
     }
     if (signal.type !== 'denied') return;
+    this.bridge?.revoke(signal.author, signal.document);
     for (const entries of this.peers.values()) for (const sub of entries.values()) {
       if (sub.author === signal.author && (signal.document === undefined || signal.document === sub.document))
         this.remove(sub, 'denied');
@@ -297,6 +326,8 @@ export class LiveEditSubscriptions {
   private invalidate(document: string): void {
     const room = this.rooms.get(document);
     if (!room) return;
+    this.bridge?.leave(document);
+    room.share = false;
     room.index = undefined;
     room.checking = undefined;
     room.selections.clear();
@@ -338,19 +369,20 @@ export class LiveEditSubscriptions {
   }
 
   private newView(sub: Subscription): void {
-    if (sub.seen || sub.room.selections.size) {
+    if (sub.seen || sub.room.selections.size || this.bridge?.remote(sub.document).length) {
       sub.needed = true;
       this.schedule(sub.room);
     }
   }
 
-  private notify(room: Room, author: string): void {
+  private notify(room: Room, author?: string): void {
+    if (this.bridge && author) room.share = true;
     let needed = false;
     for (const sub of room.members) if (sub.author !== author) {
       sub.needed = true;
       needed = true;
     }
-    if (needed) this.schedule(room);
+    if (needed || room.share) this.schedule(room);
   }
 
   /** A one-shot flush on a change. An idle room has no refresh timer. */
@@ -366,6 +398,8 @@ export class LiveEditSubscriptions {
     if (!index || this.disposed) return;
     room.broadcasting = true;
     room.changed = false;
+    const share = room.share;
+    room.share = false;
     try {
       const projections: Projections = new Map();
       const members = [...room.members].filter(sub => sub.admitted?.index === index && (sub.needed || room.selections.has(sub)));
@@ -385,9 +419,18 @@ export class LiveEditSubscriptions {
         const selection = room.selections.get(sub);
         return selection ? [{ author: sub.author, selection }] : [];
       });
+      if (share) this.bridge?.publish(room.document, [...selected]);
+      if (this.bridge && recipients.size) {
+        const ids = new Set(selected.map(mark => mark.selection.id));
+        for (const entry of this.bridge.remote(room.document)) {
+          if (ids.has(entry.selection.id)) continue;
+          ids.add(entry.selection.id);
+          selected.push(entry);
+        }
+      }
       for (const sub of current) {
         if (!recipients.has(sub)) continue;
-        const peers = selected.flatMap(other => other.author !== sub.author ? [other.selection] : []);
+        const peers = selected.flatMap(other => other.author !== sub.author ? [other.selection] : []).slice(0, MAX_SELECTIONS);
         if (!peers.length && !sub.seen) continue;
         sub.seen = !!peers.length;
         sub.sending = true;

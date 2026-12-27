@@ -128,10 +128,24 @@ export type LiveEditSignal = { origin: string } & (
   | { type: 'denied'; author: string; document?: string }
 );
 
+/** Private server channel. An origin replaces only its own document snapshot. */
+export type LiveSelectionSignal = {
+  origin: string;
+  corpus: string;
+  document: string;
+  sequence: number;
+  issuedAt: number;
+} & (
+  | { type: 'join' }
+  | { type: 'snapshot'; entries: readonly { author: string; selection: LiveSelectionPeer }[] }
+);
+
 /** Structural subset of Titan Events' EventBusService. */
 export interface LiveEditBus {
-  publish(channel: string, data: LiveEditSignal): Promise<void>;
-  subscribeToChannel(channel: string, handler: (message: { data: LiveEditSignal }) => void): { unsubscribe(): void };
+  /** Reports current delivery availability immediately and on transitions. */
+  watchConnection?(handler: (available: boolean) => void): () => void;
+  publish(channel: string, data: LiveEditSignal | LiveSelectionSignal): Promise<void>;
+  subscribeToChannel(channel: string, handler: (message: { data: LiveEditSignal | LiveSelectionSignal }) => void): { unsubscribe(): void };
 }
 
 /** Supplied by the admitted Netron invocation, never by the edit payload. */
@@ -180,6 +194,8 @@ export interface LiveEditServiceOptions extends Partial<LiveEditLimits> {
   connectionName?: string;
   /** Share the same bus (or bridged channel) among all writers and subscribers. */
   bus?: LiveEditBus;
+  /** Share transient positions on a separate, trusted Titan Events channel. */
+  shareSelections?: boolean;
 }
 
 export interface LumenModuleOptions {

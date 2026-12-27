@@ -14,8 +14,10 @@ export function parseSelection(input: LiveSelectionUpdate): LiveSelection | null
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
     Object.keys(input).some(key => key !== 'subscriptionId' && key !== 'selection'))
     throw Errors.badRequest('Expected a subscription ID and a selection');
-  const selection = input.selection;
-  if (selection === null) return null;
+  return input.selection === null ? null : checkedSelection(input.selection);
+}
+
+export function checkedSelection(selection: LiveSelection): LiveSelection {
   if (!selection || typeof selection !== 'object' || Array.isArray(selection) ||
     Object.keys(selection).some(key => !keys.has(key)))
     throw Errors.badRequest('Invalid live selection');

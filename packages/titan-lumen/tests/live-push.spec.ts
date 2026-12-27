@@ -9,7 +9,9 @@ import { createNetronResearchTransport } from '../../prism/src/components/resear
 import { EventBusService } from '../../titan-events/src/event-bus.service.js';
 import { EnhancedEventEmitter } from '../../eventemitter/src/index.js';
 import { LIVE_EDIT_TASK, LumenService, LiveEditService, type LiveEditNotice, type LiveRangeEdit, type LumenAuthoringDatabase } from '../src/index.js';
-import { admin, createAuthoringFixture, hash, openAuthoringDatabase } from './authoring-fixture.js';
+import { admin, hash, openAuthoringDatabase } from './authoring-fixture.js';
+import { redisEndpoint } from './redis-fixture.js';
+import type { LiveEditBus } from '../src/index.js';
 
 const docId = 'article.md';
 const seed = 'Private draft';
@@ -17,25 +19,31 @@ const cursor = { docId, afterRevision: 1, afterHash: hash(seed) };
 const edit: LiveRangeEdit = { docId, mode: 'range', from: 0, to: 0, patch: 'Update ',
   baseRevision: 1, baseHash: hash(seed), operationId: 'remote-1' };
 const clients: WebSocketClient[] = [];
-let server: Netron | undefined;
-let service: LumenService | undefined;
+const servers: Netron[] = [];
+const services: LumenService[] = [];
+const cleanup: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
   for (const socket of clients.splice(0)) await socket.disconnect();
-  service?.onDestroy();
-  await server?.stop();
-  service = undefined;
-  server = undefined;
+  for (const service of services.splice(0)) service.onDestroy();
+  for (const server of servers.splice(0)) await server.stop();
+  for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-async function room() {
-  const bus = new EventBusService(new EnhancedEventEmitter());
-  const { live, options, filename } = await createAuthoringFixture({ bus });
-  await live.applyEdit({ docId, patch: seed, baseRevision: 0, baseHash: hash('') }, admin);
+async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string } }) {
+  const corpusId = 'test-corpus';
+  const bus = cluster && process.env.LUMEN_REDIS_SOCKET
+    ? await redisEndpoint(corpusId, cleanup)
+    : cluster?.peer?.bus ?? new EventBusService(new EnhancedEventEmitter());
+  const { manager, filename } = await openAuthoringDatabase(cluster?.peer?.filename, !cluster?.peer);
+  const options = { corpusId, bus, shareSelections: !!cluster };
+  const live = new LiveEditService(options, manager);
+  if (!cluster?.peer) await live.applyEdit({ docId, patch: seed, baseRevision: 0, baseHash: hash('') }, admin);
   const revoked = new Set<string>();
   const expires = new Map<string, Date>();
   const logger = createNullLogger();
-  const netron = server = new Netron(logger, { id: crypto.randomUUID() });
+  const netron = new Netron(logger, { id: crypto.randomUUID() });
+  servers.push(netron);
   netron.configureAuth(new AuthenticationManager(logger, {
     authenticate: () => { throw new Error('Login required'); },
     validateToken: token => {
@@ -48,7 +56,8 @@ async function room() {
   netron.registerTransport('ws', () => new WebSocketTransport());
   netron.registerTransportServer('ws', { name: 'ws', options: { host: '127.0.0.1', port: 0 } });
   await netron.start();
-  service = new LumenService({ liveEdit: options }, undefined, live, netron);
+  const service = new LumenService({ liveEdit: options }, undefined, live, netron);
+  services.push(service);
   await netron.peer.exposeService(service);
   const port = (netron.transportServers.get('ws') as { port: number }).port;
   const newSocket = (reconnect = false) => {
@@ -70,13 +79,72 @@ async function room() {
       unsubscribe: (subscriptionId: string) => invoke('unsubscribeLiveEdits', { subscriptionId }),
     };
   };
-  return { netron, port, live, connect, revoked, expires, options, filename, bus, newSocket };
+  return { netron, port, live, connect, revoked, expires, options, filename, bus, newSocket, service };
 }
 
 describe('Lumen push over native Netron WebSocket', () => {
-  it.runIf(process.env.PRISM_CHROMIUM_PATH)('keeps a visual selection and a global edit anchored in a million-character article', async () => {
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('publishes a continued table column atomically from page two and restores it on undo', async () => {
+    const { launchResearchBrowser, mount } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+    const a = await room({}), b = await room({ peer: a });
+    const docId = 'appendix.md';
+    const tail = '\r\n' + ('x'.repeat(1200) + '\r\n\r\n').repeat(220);
+    const seed = '| A | B |\r\n| --- | --- |\r\n' + '| 😀 | $x$ |\r\n'.repeat(1250) + tail;
+    const original = seed.replace(' A ', ' Label ');
+    const initial = await a.live.applyEdit({ docId, mode: 'range', baseHash: hash(seed), baseRevision: 0,
+      from: 2, to: 3, patch: 'Label', operationId: 'label' }, admin, seed);
+    expect(initial.hash).toBe(hash(original));
+    const browser = await launchResearchBrowser(a.port);
+    const errors: string[] = [];
+    try {
+      const context = await browser.newContext();
+      context.setDefaultTimeout(15000);
+      const tab = async (userId: string, port: number) => {
+        const page = await context.newPage();
+        page.on('pageerror', error => errors.push(error.message));
+        await page.goto('http://127.0.0.1:' + a.port + '/');
+        await mount(page, { docId, userId, port, corpusId: a.options.corpusId }, page.getByRole('table'));
+        return page;
+      };
+      const first = await tab('one', a.port), second = await tab('two', b.port);
+      await first.setViewportSize({ width: 390, height: 810 });
+      const button = (name: string) => first.getByRole('button', { name, exact: true });
+      await button('Next page').click();
+      await first.getByRole('region', { name: /Page 2 of/ }).waitFor();
+      await button('Edit column 2 heading').click();
+      await first.getByRole('textbox', { name: 'Edit column 2 heading' }).fill('Power');
+      await button('Apply').click();
+      const saved = async (revision: number) => {
+        const label = 'Live · Revision ' + revision + ' · Saved';
+        for (const page of [first, second])
+          await page.getByRole('status').filter({ hasText: label }).waitFor();
+        return (await b.live.getHistory(docId, admin, { limit: 1 }))[0]!;
+      };
+      const renamed = original.replace(' B ', ' Power ');
+      expect((await saved(2)).hash).toBe(hash(renamed));
+      await second.getByRole('button', { name: 'Edit column 2 heading' }).filter({ hasText: 'Power' }).waitFor();
+      await first.getByRole('textbox', { name: 'Row 1, column 1', exact: true }).focus();
+      await button('Column actions').click();
+      await first.getByRole('menuitem', { name: 'Insert column right' }).click();
+      const updated = '| Label |  | Power |\r\n| --- | --- | --- |\r\n' + '| 😀 |  | $x$ |\r\n'.repeat(1250) + tail;
+      expect((await saved(3)).hash).toBe(hash(updated));
+      await second.getByRole('button', { name: 'Edit column 3 heading' }).waitFor();
+      await button('Undo table change').click();
+      expect((await saved(4)).hash).toBe(hash(renamed));
+      await button('Redo table change').click();
+      expect((await saved(5)).hash).toBe(hash(updated));
+      expect(await first.getByRole('textbox', { name: 'Markdown source' }).count()).toBe(0);
+      expect(await first.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    } finally { await browser.close(); }
+    expect(errors).toEqual([]);
+  }, 60000);
+
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('shares selections and edits across two Netron instances and adjacent pages of a million-character article', async () => {
     const { field, launchResearchBrowser, mount } = await import('../../prism/tests/fixtures/research-editor-browser.js');
-    const { port, options, live } = await room();
+    const primary = await room({});
+    const { port, options, live } = primary;
+    const secondary = await room({ peer: primary });
+    expect(secondary.port).not.toBe(port);
+    if (process.env.LUMEN_REDIS_SOCKET) expect(secondary.bus).not.toBe(primary.bus);
     const article = 'paper.md';
     const section = (n: number) => '## Section ' + n + '\r\n\r\n' +
       'Observation ' + n + ' 🔬, proof of $x^2$ and **repeated** text. ' +
@@ -93,13 +161,14 @@ describe('Lumen push over native Netron WebSocket', () => {
     try {
       const context = await browser.newContext();
       context.setDefaultTimeout(15000);
-      const tab = async (userId: string) => {
+      const tab = async (userId: string, node: typeof primary) => {
         const page = await context.newPage();
         page.on('pageerror', error => errors.push(error.message));
-        await mount(page, { docId: article, userId, port, corpusId: options.corpusId });
+        await page.goto('http://127.0.0.1:' + port + '/');
+        await mount(page, { docId: article, userId, port: node.port, corpusId: options.corpusId });
         return page;
       };
-      const first = await tab('alice'), second = await tab('bob');
+      const first = await tab('alice', primary), second = await tab('bob', secondary);
       const advance = async (page: typeof first) => {
         await page.getByRole('button', { name: 'Next page', exact: true }).click();
         const region = page.locator('[data-article-window]');
@@ -143,6 +212,50 @@ describe('Lumen push over native Netron WebSocket', () => {
       }
       expect(head?.hash).toBe(hash(expected));
       expect(head?.author).toBe('alice');
+      const boundary = Number(await first.locator('[data-article-window]').getAttribute('data-source-to'));
+      const blocks = '[data-research-block] > p';
+      const count = await field(first).locator(blocks).count();
+      for (const page of [second, first]) {
+        await page.getByRole('button', { name: 'Include next page' }).click();
+        await page.getByRole('region', { name: /Pages 2–3 of/ }).waitFor();
+      }
+      const suffix = 'Another line of the argument.';
+      const from = expected.lastIndexOf(suffix, boundary);
+      const to = expected.indexOf('Observation', boundary) + 'Observation'.length;
+      expect(from).toBeLessThan(boundary);
+      expect(to).toBeGreaterThan(boundary);
+      await field(first).evaluate((el, { count, suffix, blocks }) => {
+        const paragraphs = el.querySelectorAll(blocks);
+        const find = (index: number, word: string) => {
+          const paragraph = paragraphs[index]!;
+          const walker = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT);
+          let match: Node | undefined;
+          for (let node = walker.nextNode(); node; node = walker.nextNode())
+            if (node.textContent?.includes(word)) match = node;
+          if (!match) throw Error('Expected ' + word + ' in ' + paragraph.outerHTML.slice(-200));
+          return match;
+        };
+        const a = find(count - 1, suffix), b = find(count, 'Observation');
+        (el as HTMLElement).focus();
+        window.getSelection()!.setBaseAndExtent(a, a.textContent!.lastIndexOf(suffix), b, 'Observation'.length);
+      }, { count, suffix, blocks });
+      await expect.poll(async () => {
+        const parts = await highlight.allTextContents();
+        return parts[0]?.startsWith(suffix) && parts.at(-1) === 'Observation';
+      }, { timeout: 5000 }).toBe(true);
+      await first.keyboard.insertText('Combined');
+      await second.getByRole('status').filter({ hasText: 'Live · Revision 4 · Saved' }).waitFor();
+      const [joined] = await secondary.live.getHistory(article, admin, { limit: 1 });
+      const combined = expected.slice(0, from) + 'Combined' + expected.slice(to);
+      if (joined?.hash !== hash(combined)) {
+        let at = 0;
+        while (at < combined.length && combined[at] === joined?.content[at]) at++;
+        expect(joined?.content.slice(Math.max(0, at-30),at+50)).toBe(combined.slice(Math.max(0, at-30),at+50));
+      }
+      expect(joined?.hash).toBe(hash(combined));
+      await first.keyboard.press('ControlOrMeta+z');
+      await second.getByRole('status').filter({ hasText: 'Live · Revision 5 · Saved' }).waitFor();
+      expect((await live.getHistory(article, admin, { limit: 1 }))[0]?.hash).toBe(hash(expected));
     } finally { await browser.close(); }
     expect(errors).toEqual([]);
   }, 60000);
@@ -449,7 +562,7 @@ describe('Lumen push over native Netron WebSocket', () => {
   });
 
   it('resumes the cursor on a new WebSocket peer and closes the last subscription on shutdown', async () => {
-    const { live, connect, netron } = await room();
+    const { live, connect, netron, service } = await room();
     const alice = await connect('alice', true);
     await alice.subscribe('lost');
     const ready = Promise.withResolvers<void>();
@@ -463,7 +576,7 @@ describe('Lumen push over native Netron WebSocket', () => {
     expect(await alice.invoke('readLiveEdits', cursor)).toMatchObject({ changes: [{ revision: 2, hash: ack.hash }] });
     await live.applyEdit({ ...edit, baseHash: ack.hash!, baseRevision: 2, operationId: 'remote-2' }, admin);
     await vi.waitFor(() => expect(alice.notices).toEqual([{ subscriptionId: 'fresh', type: 'changed' }]));
-    service!.onDestroy();
+    service.onDestroy();
     await vi.waitFor(() => expect(alice.notices.at(-1)).toEqual({ subscriptionId: 'fresh', type: 'closed' }));
     await expect(alice.subscribe('late')).rejects.toThrow();
   }, 8000);
@@ -566,7 +679,7 @@ describe('ephemeral Lumen selections', () => {
   });
 
   it('admits a position on a just-acknowledged commit while its projection is still being checked', async () => {
-    const { live, connect } = await room();
+    const { live, connect, service } = await room();
     const alice = await connect('alice'), bob = await connect('bob');
     await alice.subscribe('a');
     await bob.subscribe('b');
@@ -580,7 +693,7 @@ describe('ephemeral Lumen selections', () => {
     const ack = await alice.invoke('saveLiveEdit', edit);
     await started.promise;
     const latest = { ...selection, revision: ack.revision, hash: ack.hash };
-    const update = vi.spyOn(service!, 'updateLiveSelection');
+    const update = vi.spyOn(service, 'updateLiveSelection');
     const receipt = alice.invoke('updateLiveSelection', { subscriptionId: 'a', selection: latest });
     try { await vi.waitFor(() => expect(update).toHaveBeenCalledOnce()); }
     finally { resume.resolve(); }

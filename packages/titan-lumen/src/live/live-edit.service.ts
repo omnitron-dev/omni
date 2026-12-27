@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
 import { Injectable } from '@omnitron-dev/titan';
 import { Errors } from '@omnitron-dev/titan/errors';
@@ -11,6 +11,8 @@ import type {
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { applyRange, rangeRecord, recordedChange, resetPage, validCursor, validRange } from './range.js';
+import { SelectionBridge, type SelectionCallbacks } from './selection-bridge.js';
+import { liveEditChannels, sha256 } from './channels.js';
 import { isCanonicalDocumentPath } from '../corpus-files.js';
 
 export const DEFAULT_MAX_PATCH_BYTES = 262_144;
@@ -37,7 +39,6 @@ export interface DocumentState {
 }
 export type DocumentRevision = Omit<DocumentState, 'origin' | 'seedHash'>;
 
-export function sha256(content: string): string { return createHash('sha256').update(content).digest('hex'); }
 function validPath(path: unknown): path is string {
   return isCanonicalDocumentPath(path, DOCUMENT_EXTENSIONS) && path.isWellFormed() && extname(path) !== '';
 }
@@ -69,12 +70,16 @@ export class LiveEditService extends EventEmitter {
   private readonly accessFilter: AccessFilterService;
   private readonly origin = randomUUID();
   private readonly observers = new Set<(signal: LiveEditSignal) => void>();
+  private readonly channels?: ReturnType<typeof liveEditChannels>;
 
   constructor(options?: LiveEditServiceOptions, private readonly database?: DatabaseManager, accessFilter?: AccessFilterService) {
     super();
-    if (options && (typeof options.corpusId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(options.corpusId)))
-      throw new Error('Live editing requires a stable corpusId (1–128 characters)');
+    if (options) this.channels = liveEditChannels(options.corpusId);
     this.options = options && Object.freeze({ ...options });
+    if (this.options?.shareSelections !== undefined && typeof this.options.shareSelections !== 'boolean')
+      throw new Error('shareSelections must be a boolean');
+    if (this.options?.shareSelections && !this.options.bus)
+      throw new Error('Cross-instance Lumen selections require a trusted Titan Events bus');
     this.limits = Object.freeze({
       maxPatchBytes: bounded(options?.maxPatchBytes, DEFAULT_MAX_PATCH_BYTES, MAX_DOCUMENT_BYTES, 'maxPatchBytes'),
       maxDocumentBytes: bounded(options?.maxDocumentBytes, DEFAULT_MAX_DOCUMENT_BYTES, MAX_DOCUMENT_BYTES, 'maxDocumentBytes'),
@@ -84,23 +89,30 @@ export class LiveEditService extends EventEmitter {
 
   isEnabled(): boolean { return this.options !== undefined; }
 
-  private get channel() { return 'lumen.live-edit.' + sha256(this.options!.corpusId); }
+  /** @internal Keep the presence channel bound to the store's corpus. */
+  connectSelections(callbacks: SelectionCallbacks): SelectionBridge | undefined {
+    if (!this.options?.shareSelections || !this.options.bus) return undefined;
+    return new SelectionBridge(this.options.bus, this.channels!, callbacks,
+      () => this.database?.logger.warn('Lumen selection delivery failed. Remote positions will expire.'));
+  }
 
   /** Separate from the process-local full edit event. Only hashes leave this instance. */
-  observeLiveEdits(notify: (signal: LiveEditSignal) => void): () => void {
-    const bridge = this.options?.bus?.subscribeToChannel(this.channel, ({ data }) => {
-      if (data && data.origin !== this.origin) notify(data);
+  observeLiveEdits(notify: (signal: LiveEditSignal) => void, connection?: (available: boolean) => void): () => void {
+    const bridge = this.options?.bus?.subscribeToChannel(this.channels!.edits, ({ data }) => {
+      if (data && data.origin !== this.origin && (data.type === 'changed' || data.type === 'denied')) notify(data);
     });
+    const unwatch = connection && this.options?.bus?.watchConnection?.(connection);
     this.observers.add(notify);
     return () => {
       this.observers.delete(notify);
       bridge?.unsubscribe();
+      unwatch?.();
     };
   }
 
   private async signal(change: LiveEditSignal): Promise<void> {
     for (const notify of this.observers) notify(change);
-    await this.options?.bus?.publish(this.channel, change);
+    await this.options?.bus?.publish(this.channels!.edits, change);
   }
 
   /** Server-only. Call after the authorization adapter has invalidated this grant.

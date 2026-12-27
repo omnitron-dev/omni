@@ -1,5 +1,6 @@
 import type { ResearchEdit, ResearchEditLimits } from './collaboration.js';
 import { matches } from '../research/changes.js';
+import { formulaCheckpoint, loadFormula, type FormulaCheckpoint } from './formula-source.js';
 import type { ReviewOrigin, ResearchMergeDecisions } from './merge.js';
 
 /** An exact local editing checkpoint. A lost response must retain its original operation ID. */
@@ -13,6 +14,8 @@ export interface ResearchDraft {
   readonly decisions?: ResearchMergeDecisions;
   readonly merged?: string;
   readonly limits?: ResearchEditLimits;
+  /** Unapplied input, never a document operation. A null range is copy-only. */
+  readonly formula?: FormulaCheckpoint;
 }
 
 const maxBytes = 8 * 1024 * 1024;
@@ -40,7 +43,9 @@ export function snapshot(value: ResearchDraft): ResearchDraft {
   check(typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash));
   textBytes(content);
   textBytes(draft);
-  check(Array.isArray(queue) && queue.length > 0 && queue.length <= maxEdits);
+  const formula = value.formula === undefined ? undefined : formulaCheckpoint(loadFormula(value.formula, draft));
+  check(Array.isArray(queue) && queue.length <= maxEdits);
+  if (!queue.length) check(formula && content === draft && review === undefined && sent === undefined);
   const pending: ResearchDraft['queue'][number][] = [];
   const ids = new Set<string>();
   let remaining = maxBytes;
@@ -101,6 +106,7 @@ export function snapshot(value: ResearchDraft): ResearchDraft {
     ...(merged !== undefined && { merged }),
     ...(sent !== undefined && { sent }),
     ...(budgets && { limits: budgets }),
+    ...(formula && { formula }),
   };
 }
 

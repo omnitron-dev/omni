@@ -50,7 +50,8 @@ Close or revoke each document that is leaving the authorized workspace.
 ## Recovery and failures
 
 - `listResearchDrafts({ userId, corpusId, docId })` lists slot IDs, update
-  times, base revisions, pending counts and any review state, newest first.
+  times, base revisions, pending counts, any review state and a
+  `hasFormula` flag for open equation dialogs, newest first.
   After authorization, let the author select a saved slot to resume.
 - The checkpoint includes the base text, its revision and SHA-256, the local
   text, ordered UTF-16 edits, the outstanding operation ID, editing limits
@@ -98,3 +99,22 @@ can leave the device once its ID and exact payload are durably stored. Later
 typing can continue to save independently. If removal of an acknowledged
 draft fails, use **Sync now** to retry cleanup. When reopening an unfinished
 merge, review the latest saved version before submitting it.
+
+## Equation drafts
+
+The [equation dialog](FORMULAS.md) shares the same private store, writer
+generation and conflict checks. A slot with `pending: 0` and
+`hasFormula: true` contains an unapplied expression. Do not clear that
+slot when the last document edit reaches the server. The session keeps
+the checkpoint until the author applies or cancels the formula. Waiting
+for `session.flushDraft()` also covers these changes.
+
+The optional `ResearchDraft.formula` holds the input, equation kind,
+insertion or edit mode and a half-open UTF-16 range in the saved local
+text. The range includes the original selection or TeX. It becomes
+`null` if a merge, reset or overlapping edit breaks continuity. The
+remaining input is available for copying only. A checkpoint with no
+queued edits requires a formula and exact equality between the local
+text and verified base. Formula inputs and original selections are each
+limited to 65,536 UTF-16 units. The journal accepts incomplete LaTeX
+so the author can finish it later.

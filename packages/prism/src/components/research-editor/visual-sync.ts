@@ -2,6 +2,7 @@ import { Fragment, type Node as ProseNode } from '@tiptap/pm/model';
 import { Transform } from '@tiptap/pm/transform';
 import { closeHistory, isHistoryTransaction } from '@tiptap/pm/history';
 import type { EditorState, Transaction } from '@tiptap/pm/state';
+import type { EditorView } from '@tiptap/pm/view';
 import { editorSource, forEachEditorBlock, hydrateSource } from './source.js';
 import type { ResearchEdit } from './collaboration.js';
 import { compareVersions } from './source-input.js';
@@ -75,11 +76,49 @@ export function markVisualEdit(tr: Transaction, edit: ResearchEdit) {
   }
 }
 
-export function visualEdit(tr: Transaction): ResearchEdit | undefined {
+// A DOM mutation can be represented by several identical PM steps when
+// adjacent text repeats. Capture the user's target *before* the browser
+// inserts text. Only an exact match against both sources is authoritative.
+export function inputTarget(view: EditorView, event: InputEvent) {
+  if (event.defaultPrevented || !view.editable || event.isComposing || view.composing) return undefined;
+  const patch =
+    event.inputType === 'insertText'
+      ? event.data
+      : event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContentForward'
+        ? ''
+        : null;
+  if (patch === null) return undefined;
+  const { doc, selection } = view.state;
+  const ranges = event.getTargetRanges?.() ?? [];
+  if (ranges.length > 1) return undefined;
+  const range = ranges[0];
+  if (range && (!view.dom.contains(range.startContainer) || !view.dom.contains(range.endContainer))) return undefined;
+  const from = range ? view.posAtDOM(range.startContainer, range.startOffset) : selection.from;
+  const to = range ? view.posAtDOM(range.endContainer, range.endOffset) : selection.to;
+  if (from < 0 || to < from || (!patch && from === to)) return undefined;
+  return { doc, from, to, patch };
+}
+
+export function visualEdit(tr: Transaction, target?: ReturnType<typeof inputTarget>): ResearchEdit | undefined {
   if (!tr.docChanged || isRemote(tr)) return undefined;
   if (mapped.has(tr)) return mapped.get(tr);
   const before = editorSource(tr.before),
     after = editorSource(tr.doc);
+  if (target?.doc === tr.before && before !== after && !isHistoryTransaction(tr)) {
+    const from = toMarkdownOffset(tr.before, target.from, true);
+    const to = target.from === target.to ? from : toMarkdownOffset(tr.before, target.to, false);
+    const { patch } = target;
+    if (
+      from !== undefined &&
+      to !== undefined &&
+      after.startsWith(patch, from) &&
+      matches(before, after, [{ fromA: from, toA: to, fromB: from, toB: from + patch.length }])
+    ) {
+      const change = { from, to, patch };
+      mapped.set(tr, change);
+      return change;
+    }
+  }
   if (isHistoryTransaction(tr)) {
     const pair = blockChange(tr);
     const known = pair && changes.get(pair.before)?.get(pair.after);

@@ -7,6 +7,17 @@ export {
   type ResearchInsertion,
 } from './editor.js';
 export type { ResearchSnapshot } from './source.js';
+export type {
+  ResearchDiscussionTransport,
+  ResearchDiscussions,
+  ResearchDiscussionPage,
+  ResearchThread,
+  ResearchReply,
+  ResearchDiscussionDetail,
+  ResearchDiscussionChange,
+  ResearchDiscussionResult,
+  ResearchAnchor,
+} from './discussions.js';
 
 export {
   MathInput,
@@ -16,6 +27,11 @@ export {
   type MathExit,
 } from './math-input.js';
 export type { ResearchMathOptions } from './math-node.js';
+export type {
+  FormulaState as ResearchFormulaState,
+  FormulaTarget as ResearchFormulaTarget,
+  FormulaCheckpoint as ResearchFormulaCheckpoint,
+} from './formula-source.js';
 export {
   ResearchCollaboration,
   type ResearchCollaborationOptions,

@@ -157,6 +157,72 @@ describe.runIf(process.env.PRISM_CHROMIUM_PATH)('visual collaboration in Chromiu
     await expect.poll(() => content).toBe('$x^{2}$Alpha Beta');
   }, 20000);
 
+  it.each(['document', 'article'])(
+    'restores a private equation draft in a %s after reload without queuing it',
+    async (kind) => {
+      const large = kind === 'article';
+      const prefix = large ? '# Start\n\n' + ('x'.repeat(1200) + '\n\n').repeat(225) + '## End\n\n' : '';
+      const original = prefix + 'Same $x$, then $x$.';
+      const source = second.getByRole('textbox', { name: 'Markdown source' });
+      await second.getByRole('button', { name: 'Edit source' }).click();
+      await source.fill(original);
+      if (large) {
+        await first.getByText(/Article sections/).click({ timeout: 9000 });
+        await first.getByRole('link', { name: 'End' }).click();
+      }
+      await first
+        .getByRole('button', { name: /^Equation:/ })
+        .nth(1)
+        .click();
+      await first.getByRole('button', { name: 'Edit equation' }).click();
+      const dialog = first.getByRole('dialog');
+      const latex = dialog.getByRole('textbox', { name: 'LaTeX source' });
+      const apply = dialog.getByRole('button', { name: 'Apply' });
+      const saved = dialog.getByText('Equation draft saved on this device.');
+      await latex.fill('x^{17}');
+      await saved.waitFor();
+      expect(changes).toHaveLength(1);
+      expect(content === original).toBe(true);
+      await first.evaluate(() => notifyEditor('disconnected'));
+      // The peer edits the same equation in the short paper, or inserts
+      // before a different page in the article, while Ada is offline.
+      const at = large ? 2 : original.lastIndexOf('$x$') + 1;
+      await source.evaluate((el: HTMLTextAreaElement, at) => el.setSelectionRange(at, at), at);
+      await second.keyboard.insertText(large ? '😀 ' : 'q');
+      await expect.poll(() => changes.length).toBe(2);
+      await first.reload();
+      if (!large) {
+        await mount(first, { docId, userId: 'Grace' });
+        expect(await dialog.count()).toBe(0);
+        await first.reload();
+      }
+      await mount(first, { docId, userId: 'Ada' }, dialog);
+      await first.getByText(/Live · Revision 2/).waitFor();
+      await saved.waitFor();
+      expect(await latex.inputValue()).toBe('x^{17}');
+      expect(changes).toHaveLength(2);
+      if (large) {
+        await apply.click({ timeout: 9000 });
+        await expect.poll(() => changes.length).toBe(3);
+        const shifted = original.replace('# Start', '# 😀 Start');
+        expect(content === shifted.replace('then $x$', 'then $x^{17}$')).toBe(true);
+        const expected = shifted.lastIndexOf('$x$') + 1;
+        expect(changes[2]).toMatchObject({ from: expected, to: expected + 1, patch: 'x^{17}' });
+      } else {
+        expect(await apply.isDisabled()).toBe(true);
+        expect(await dialog.getByRole('alert').textContent()).toContain('Copy your input');
+        await first.evaluate(() => notifyEditor('denied'));
+        await dialog.waitFor({ state: 'detached' });
+        expect(changes).toHaveLength(2);
+      }
+      await first.getByText(/Saving.*device/).waitFor({ state: 'detached' });
+      await first.reload();
+      await mount(first, { docId, userId: 'Ada' });
+      expect(await dialog.count()).toBe(0);
+    },
+    30000
+  );
+
   it('keeps another author’s insertion when the first author uses keyboard undo', async () => {
     await insert(first, 'start', 'New ');
     await expect.poll(() => field(second).textContent()).toBe('New Alpha Beta');

@@ -5,17 +5,8 @@ import type { Node as ProseNode } from '@tiptap/pm/model';
 import { editorSource, forEachEditorBlock, hydrateSource } from './source.js';
 import { toEditorPosition, toMarkdownOffset } from './visual-positions.js';
 import { markVisualEdit } from './visual-sync.js';
-import { formulaEdit } from './formula-source.js';
-import type { ResearchEdit } from './collaboration.js';
-
-export interface FormulaTarget {
-  source: string;
-  from: number;
-  to: number;
-  display: boolean;
-  editing: boolean;
-  initial: string;
-}
+import { formulaEdit, type FormulaTarget } from './formula-source.js';
+export { rebaseFormula, type FormulaTarget } from './formula-source.js';
 
 function requireTarget(condition: unknown): asserts condition {
   if (!condition) throw Error('stale_formula');
@@ -71,22 +62,6 @@ export function formulaTarget(
   const initial = editing ? String(atom!.attrs.tex) : source.slice(from, to);
   if (!editing) requireTarget(doc.textBetween(selection.from, selection.to) === initial);
   return { display: editing && atom!.type.name === 'mathBlock', editing, from, to, source, initial };
-}
-
-/** Never rediscover an equation by matching TeX. Repeated expressions are
- * distinct. Only a confirmed disjoint operation may move the target. */
-export function rebaseFormula(target: FormulaTarget, edit: ResearchEdit, old: string): FormulaTarget | undefined {
-  if (old !== target.source) return undefined;
-  const before = edit.to <= target.from;
-  if (!before && edit.from < target.to) return undefined;
-  if (target.from === target.to && edit.from <= target.from && edit.to >= target.from) return undefined;
-  const delta = before ? edit.patch.length - (edit.to - edit.from) : 0;
-  return {
-    ...target,
-    source: old.slice(0, edit.from) + edit.patch + old.slice(edit.to),
-    from: target.from + delta,
-    to: target.to + delta,
-  };
 }
 
 // The candidate must parse as one equation in its actual Markdown context.

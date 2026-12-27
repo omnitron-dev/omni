@@ -84,6 +84,70 @@ function service() {
 }
 
 describe('offline recovery and push delivery', () => {
+  it('keeps unapplied TeX private after losing the ACK of the last queued document edit', async () => {
+    const slot = memory(),
+      { rpc } = service();
+    const open = () => new ResearchCollaboration({ docId, transport: rpc, draftStore: slot.store });
+    const session = open();
+    await session.synchronize();
+    session.edit({ from: 1, to: 2, patch: 'L' }, 'abc');
+    expect(
+      session.openFormulaDraft({ source: 'aLc', from: 3, to: 3, initial: '', editing: false, display: true })
+    ).toBe(true);
+    const target = session.getFormulaDraft()!.target;
+    session.updateFormulaDraft(target, '\\frac{1');
+    const publish = rpc.saveLiveEdit;
+    rpc.saveLiveEdit = vi.fn(async (request) => {
+      await publish(request);
+      throw Error('lost ACK');
+    });
+    await session.synchronize();
+    await session.flushDraft();
+    expect(slot.saved?.sent).toBeTruthy();
+    const reopened = open();
+    await reopened.synchronize();
+    expect(await reopened.flushDraft()).toBe('saved');
+    expect(rpc.saveLiveEdit).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(vi.mocked(rpc.saveLiveEdit).mock.calls)).not.toContain('frac');
+    expect(slot.saved).toMatchObject({ queue: [], draft: 'aLc', formula: { value: '\\frac{1' } });
+    expect(reopened.updateFormulaDraft(target, 'stale')).toBe(false);
+    const current = reopened.getFormulaDraft()!.target;
+    expect(reopened.updateFormulaDraft(current)).toBe(true);
+    expect(reopened.updateFormulaDraft(current, 'too late')).toBe(false);
+    expect(await reopened.flushDraft()).toBe('empty');
+    expect(slot.saved).toBeUndefined();
+  });
+
+  it('allows copying but never relinks an insertion after a reset to identical text', async () => {
+    const slot = memory(),
+      { rpc } = service();
+    const open = () => new ResearchCollaboration({ docId, transport: rpc, draftStore: slot.store });
+    const session = open();
+    await session.synchronize();
+    expect(
+      session.openFormulaDraft({ source: 'abc', from: 1, to: 2, initial: 'b', editing: false, display: false })
+    ).toBe(true);
+    const target = session.getFormulaDraft()!.target;
+    session.updateFormulaDraft(target, 'q^{2}');
+    await session.flushDraft();
+    rpc.readLiveEdits = async () => ({ docId, changes: [], more: false, reset: true });
+    rpc.getEditableDocument = async () => ({ ...base, docId, revision: 4 });
+    const reopened = open();
+    await reopened.synchronize();
+    expect(await reopened.flushDraft()).toBe('saved');
+    expect(slot.saved?.formula?.range).toBeNull();
+    expect(reopened.getFormulaDraft()).toMatchObject({ value: 'q^{2}', stale: true });
+    const detached = reopened.getFormulaDraft()!.target;
+    expect(reopened.edit({ from: 1, to: 2, patch: 'x' }, 'abc', detached)).toBe(false);
+    expect(reopened.updateFormulaDraft(detached, 'restore')).toBe(false);
+    expect(rpc.saveLiveEdit).not.toHaveBeenCalled();
+    reopened.revoke();
+    expect(reopened.getFormulaDraft()).toBeUndefined();
+    expect(reopened.updateFormulaDraft(detached, 'late')).toBe(false);
+    await reopened.flushDraft();
+    expect(slot.saved).toBeUndefined();
+  });
+
   it('enforces the queue budget before applying input and still allows a contiguous typing run', async () => {
     const queue = Array.from({ length: 4096 }, (_, i) => ({
       from: 0,

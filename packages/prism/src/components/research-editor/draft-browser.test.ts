@@ -39,7 +39,7 @@ describe.runIf(process.env.PRISM_CHROMIUM_PATH)('native research draft transacti
 
   beforeAll(async () => {
     const { chromium } = await import('@playwright/test');
-    for (const name of ['drafts', 'draft-snapshot', '../research/changes']) {
+    for (const name of ['drafts', 'draft-snapshot', 'formula-source', '../research/changes']) {
       files.set(
         new URL(name + '.js', origin).href,
         stripTypeScriptTypes(await readFile(new URL('./' + name + '.ts', import.meta.url), 'utf8'))
@@ -83,6 +83,21 @@ describe.runIf(process.env.PRISM_CHROMIUM_PATH)('native research draft transacti
     expect(await restore(first)).toEqual(draft);
     await first.evaluate(() => slot.clear());
     expect(await first.evaluate(() => slot.load())).toBeUndefined();
+  });
+
+  it('discovers a formula-only slot without returning the expression or a document edit', async () => {
+    const value = {
+      base: draft.base,
+      draft: content,
+      queue: [],
+      formula: { editing: false, display: true, value: '\\frac{123}', range: { from: 9, to: 9, initial: '' } },
+    };
+    await first.evaluate((value) => slot.save(value), value);
+    const entries = await first.evaluate((scope) => drafts.listResearchDrafts(scope), scope);
+    expect(entries).toMatchObject([{ slotId: scope.slotId, pending: 0, hasFormula: true }]);
+    expect(JSON.stringify(entries)).not.toContain('frac');
+    await first.reload();
+    expect(await restore(first)).toEqual(value);
   });
 
   it('preserves the last complete version on bad hashes and quota failure between stores', async () => {

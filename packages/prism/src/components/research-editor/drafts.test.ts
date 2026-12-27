@@ -17,6 +17,52 @@ const draft = {
 } satisfies ResearchDraft;
 
 describe('research draft checkpoints', () => {
+  it('restores a display draft only at a matching CRLF-delimited source interval', () => {
+    const text = 'Proof.\r\n\r\n$$$$\r\n x^{2} \r\n$$$$';
+    const draft = {
+      base: { content: text, revision: 0, hash: createHash('sha256').update(text).digest('hex') },
+      draft: text,
+      queue: [],
+      formula: {
+        display: true,
+        editing: true,
+        value: 'x^{',
+        range: { from: text.indexOf('$'), to: text.length, initial: ' x^{2} ' },
+      },
+    };
+    expect(snapshot(draft)).toStrictEqual(draft);
+    draft.formula.range.initial = 'x^{2}';
+    expect(() => snapshot(draft)).toThrow(TypeError);
+  });
+
+  it('stores an empty queue only for an exact, bounded private equation checkpoint', () => {
+    const formula = {
+      value: '\\frac{',
+      display: false,
+      editing: false,
+      range: { from: 0, to: 8, initial: 'Question' },
+    };
+    const paper = { base, draft: content, queue: [], formula };
+    const secret = { token: 'do not retain' };
+    expect(
+      snapshot({ ...paper, formula: { ...formula, ...secret, range: { ...formula.range, ...secret } } })
+    ).toStrictEqual(paper);
+    expect(snapshot({ ...paper, formula: { ...formula, value: '', range: null } }).formula?.range).toBeNull();
+    for (const invalid of [
+      { draft: content + '!' },
+      { sent: 'missing' },
+      { review: 'rejected' as const },
+      { formula: { ...formula, value: '\ud800' } },
+      { formula: { ...formula, value: 'a'.repeat(65537) } },
+      { formula: { ...formula, range: { ...formula.range, initial: 'Mismatch' } } },
+      { formula: { ...formula, range: { from: 10, to: 10, initial: '' } } },
+      { formula: { ...formula, range: { from: 12, to: 12, initial: '' } } },
+      { formula: { ...formula, range: { from: 16, to: 16, initial: '' } } },
+      { formula: { ...formula, editing: true } },
+    ])
+      expect(() => snapshot({ ...paper, ...invalid })).toThrow(TypeError);
+  });
+
   it('takes an exact copy with no extra transport or credential fields', async () => {
     const secret = { token: 'discard' };
     const input = {

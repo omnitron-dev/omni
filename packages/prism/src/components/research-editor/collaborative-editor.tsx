@@ -21,12 +21,15 @@ import { ResearchDocument } from '../research/document.js';
 import { researchLimits } from '../research/parse.js';
 import { ResearchArticle, type ResearchArticleProps } from '../research/article-view.js';
 import { ArticleEditor, defaultWindowLabels } from './article-editor.js';
+import { DiscussionWorkspace, discussionLabels } from './discussion-workspace.js';
+import { useDiscussionSource } from './discussion-selection.js';
 import { createResearchArticleAsync, type ResearchArticleIndex } from '../research/article.js';
 import type { ResearchCollaboration, ResearchCollaborationState } from './collaboration.js';
 import { comparisonRanges, fieldEdit, fieldValue, sourceOffset } from './source-input.js';
 import './editor.css';
 
 const defaults = {
+  ...discussionLabels,
   ...historyLabels,
   ...conflictLabels,
   ...defaultWindowLabels,
@@ -283,6 +286,7 @@ function Source({
     }
   }, [start]);
   const value = useMemo(() => fieldValue(source), [source]);
+  useDiscussionSource(input, source, session, value);
   const beforeInput = useRef<{ from: number; to: number } | undefined>(undefined);
   useLayoutEffect(() => {
     const field = input.current!;
@@ -352,6 +356,9 @@ function SessionView({
   const labels = useMemo(() => ({ ...defaults, ...overrides }), [overrides]);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const [mode, setMode] = useState(initialMode);
+  const [comments, setComments] = useState(false);
+  const [unsentComment, setUnsentComment] = useState(false);
+  const panelId = useId();
   const [history, setHistory] = useState(false);
   const historyPosition = useRef(0);
   const position = useRef(0);
@@ -380,16 +387,18 @@ function SessionView({
     return () => clearTimeout(save);
   }, [session, maySend]);
 
+  const protect = unsaved || unsentComment || state.storage === 'writing' || state.storage === 'error';
   useEffect(() => {
-    if (!unsaved) return undefined;
+    if (!protect || closed) return undefined;
     const warn = (event: BeforeUnloadEvent) => {
-      if (!session.getSnapshot().pending) return;
+      const latest = session.getSnapshot();
+      if (!unsentComment && !latest.pending && latest.storage !== 'writing' && latest.storage !== 'error') return;
       event.preventDefault();
       event.returnValue = true;
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [session, unsaved]);
+  }, [session, protect, closed, unsentComment]);
 
   if (closed)
     return (
@@ -409,7 +418,17 @@ function SessionView({
     return syncing ? labels.syncing : labels.pending(pending);
   };
   return (
-    <Stack spacing={1.5} sx={{ minWidth: 0 }}>
+    <Stack
+      spacing={1.5}
+      sx={{ minWidth: 0 }}
+      onKeyDown={(event) => {
+        if (session.discussions && !review && event.ctrlKey && event.altKey && event.key.toLowerCase() === 'm') {
+          event.preventDefault();
+          setComments(true);
+          requestAnimationFrame(() => document.getElementById(panelId)?.querySelector('textarea')?.focus());
+        }
+      }}
+    >
       <Stack direction="row" useFlexGap sx={{ gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
         <Typography variant="body2" color="text.secondary" role="status" sx={{ flex: '1 1 12rem' }}>
           {state.connection === 'live' && labels.live + ' · '}
@@ -431,6 +450,19 @@ function SessionView({
               {option === 'source' ? labels.edit : labels[option]}
             </Button>
           ))}
+        {session.discussions && state.revision !== undefined && !review && (
+          <Button
+            size="small"
+            aria-expanded={comments}
+            id={panelId + '-toggle'}
+            aria-controls={comments ? panelId : undefined}
+            aria-keyshortcuts="Control+Alt+M"
+            variant={comments ? 'outlined' : 'text'}
+            onClick={() => setComments(!comments)}
+          >
+            {labels.comments}
+          </Button>
+        )}
         {session.hasHistory && state.revision !== undefined && !review && (
           <Button
             size="small"
@@ -470,7 +502,7 @@ function SessionView({
       )}
       {state.storage === 'error' && (
         <Typography role="alert">
-          {!pending && revision !== undefined ? labels.clearError : labels.storageError}
+          {!pending && !session.getFormulaDraft() && revision !== undefined ? labels.clearError : labels.storageError}
         </Typography>
       )}
       {state.inputError && (
@@ -484,43 +516,55 @@ function SessionView({
                 : labels.documentLimit(state.limits.maxDocumentBytes)}
         </Typography>
       )}
-      {review ? (
-        <Review session={session} state={state} labels={labels} comparisonLabels={comparisonLabels} />
-      ) : (
-        source !== undefined &&
-        (active === 'preview' ? (
-          <ArticlePreview
-            source={source}
-            profile={sourceProfile}
-            labels={labels}
-            position={position}
-            articleLabels={articleLabels}
-          />
-        ) : active === 'visual' && paged ? (
-          <ArticleEditor
-            session={session}
-            source={source}
-            profile={sourceProfile}
-            editor={editor}
-            labels={labels}
-            articleLabels={articleLabels}
-            position={position}
-            readOnly={state.readOnly}
-          />
-        ) : active === 'visual' ? (
-          <ErrorBoundary fallback={<Typography role="alert">{labels.visualError}</Typography>}>
-            <ResearchEditor {...editor} collaboration={session} initialSource={source} readOnly={state.readOnly} />
-          </ErrorBoundary>
+      <DiscussionWorkspace
+        session={session}
+        state={state}
+        labels={labels}
+        open={comments && !review}
+        mode={mode}
+        setMode={setMode}
+        setOpen={setComments}
+        onUnsaved={setUnsentComment}
+        id={panelId}
+      >
+        {review ? (
+          <Review session={session} state={state} labels={labels} comparisonLabels={comparisonLabels} />
         ) : (
-          <Source
-            source={source}
-            label={labels.source}
-            session={session}
-            readOnly={state.readOnly}
-            position={position}
-          />
-        ))
-      )}
+          source !== undefined &&
+          (active === 'preview' ? (
+            <ArticlePreview
+              source={source}
+              profile={sourceProfile}
+              labels={labels}
+              position={position}
+              articleLabels={articleLabels}
+            />
+          ) : active === 'visual' && paged ? (
+            <ArticleEditor
+              session={session}
+              source={source}
+              profile={sourceProfile}
+              editor={editor}
+              labels={labels}
+              articleLabels={articleLabels}
+              position={position}
+              readOnly={state.readOnly}
+            />
+          ) : active === 'visual' ? (
+            <ErrorBoundary fallback={<Typography role="alert">{labels.visualError}</Typography>}>
+              <ResearchEditor {...editor} collaboration={session} initialSource={source} readOnly={state.readOnly} />
+            </ErrorBoundary>
+          ) : (
+            <Source
+              source={source}
+              label={labels.source}
+              session={session}
+              readOnly={state.readOnly}
+              position={position}
+            />
+          ))
+        )}
+      </DiscussionWorkspace>
     </Stack>
   );
 }

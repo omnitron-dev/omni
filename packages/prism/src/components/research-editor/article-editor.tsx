@@ -6,6 +6,7 @@ import { ErrorBoundary } from '../error-boundary/error-boundary.js';
 import { CursorPagination } from '../table/cursor-pagination.js';
 import { ArticleContents, defaultResearchArticleLabels } from '../research/article-view.js';
 import { createResearchArticleAsync } from '../research/article.js';
+import { useDiscussionSelection } from './discussion-selection.js';
 import {
   articleBook,
   hasNeighbor,
@@ -79,6 +80,26 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
   const ready = book && book.profile === profile;
   const navigation = { ...defaultResearchArticleLabels, ...articleLabels };
   const current = ready && book.pages[book.page];
+  const { jump, showSource } = useDiscussionSelection() ?? {};
+  useLayoutEffect(() => {
+    if (!jump) return;
+    if (error) {
+      showSource?.();
+      return;
+    }
+    if (!book || book.source !== source) return;
+    const target = book.pages.findIndex((p) => p.from <= jump.from && jump.to <= p.to);
+    if (target < 0 || tablePage(book, target)) {
+      showSource?.();
+      return;
+    }
+    if (target === book.page) return;
+    setMount((n) => n + 1);
+    setBlocked(false);
+    setExtensionFailed(false);
+    setVisit(undefined);
+    setBook({ ...book, page: target });
+  }, [book, source, jump, error, showSource]);
   const page = book?.page ?? 0;
   const left = book ? pageText(book, page - 1) : '';
   const right = book ? pageText(book, page + 1) : '';
@@ -161,7 +182,7 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
   }, [visit]);
 
   function frame(content: ReactNode) {
-    const { formula, setFormula } = draft;
+    const { formula, update } = draft;
     const target = formula?.target;
     const indexing = !book || !current || book.source !== source;
     const stale =
@@ -175,16 +196,19 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
     return (
       <ArticleFormulaContext.Provider value={{ ...draft, apply, setReady: setEditorReady }}>
         {content}
-        {target && (
+        {formula && target && (
           <FormulaDialog
             target={target}
+            value={formula.value}
+            onChange={update}
+            storage={session.getSnapshot().storage}
             labels={{ ...defaultResearchEditorLabels, ...editor?.labels }}
             math={editor?.math}
             stale={stale}
             pending={indexing || readOnly || !editorReady}
             onApply={(tex) => apply.current?.(tex) ?? false}
             onCancel={() => {
-              setFormula(undefined);
+              update();
               visual.current?.focus();
             }}
           />

@@ -15,6 +15,7 @@ export interface ResearchDraftInfo {
   readonly revision: number;
   readonly pending: number;
   readonly review?: ResearchDraft['review'];
+  readonly hasFormula?: boolean;
 }
 
 export interface ResearchDraftStore {
@@ -130,12 +131,13 @@ export async function listResearchDrafts(scope: DocumentScope): Promise<Research
   try {
     const entries: Entry[] = await atomic(db, 'readonly', (metadata) => result(metadata.getAll(slots(key))));
     return entries
-      .map(({ slotId, updatedAt, revision, pending, review }) => ({
+      .map(({ slotId, updatedAt, revision, pending, review, hasFormula }) => ({
         slotId,
         updatedAt,
         revision,
         pending,
         ...(review && { review }),
+        ...(hasFormula && { hasFormula: true }),
       }))
       .sort((a, b) => b.updatedAt - a.updatedAt);
   } finally {
@@ -228,6 +230,7 @@ export async function openResearchDraft(input: ResearchDraftScope): Promise<Rese
           revision: value.base.revision,
           pending: value.queue.length,
           review: value.review,
+          ...(value.formula && { hasFormula: true }),
         };
         await result(drafts.put(value, key));
         await result(metadata.put(entry, key));

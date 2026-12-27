@@ -6,6 +6,7 @@ import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import type { ResearchCollaboration } from './collaboration.js';
 import { editorSource } from './source.js';
+import { discussionMarks, useVisualDiscussion } from './discussion-selection.js';
 import { toEditorPosition, toMarkdownOffset } from './visual-positions.js';
 
 const key = new PluginKey<DecorationSet>('research:presence');
@@ -44,6 +45,7 @@ function cursor(name: string, number: number) {
 
 /** Presence decorates the live view. Neither the Markdown nor undo stores it. */
 export function PeerCursors({ editor, session, source, offset, label, title }: CursorProps) {
+  const discussion = useVisualDiscussion(editor, session, offset, source);
   const peers = useSyncExternalStore(
     session.subscribePeerSelections,
     session.getPeerSelections,
@@ -147,7 +149,8 @@ export function PeerCursors({ editor, session, source, offset, label, title }: C
       const { state, view } = editor;
       if (!key.getState(state)) return;
       const decorations: Decoration[] = [];
-      if (badges.length && editorSource(state.doc) === source) {
+      if ((badges.length || discussion?.threads.length) && editorSource(state.doc) === source) {
+        if (discussion) decorations.push(...discussionMarks(editor, offset, source.length, discussion));
         for (const peer of badges) {
           const position = (point: number, other: number) =>
             point < offset
@@ -188,7 +191,7 @@ export function PeerCursors({ editor, session, source, offset, label, title }: C
     return () => {
       disposed = true;
     };
-  }, [editor, source, offset, revision, peers, badges]);
+  }, [editor, source, offset, revision, peers, badges, discussion]);
 
   return badges.length ? (
     <ul className="prism-science__peers" aria-label={title}>

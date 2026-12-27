@@ -83,6 +83,81 @@ async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string } })
 }
 
 describe('Lumen push over native Netron WebSocket', () => {
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('discusses an exact passage across Netron instances, preserving a detached quote through reattachment', async () => {
+    const { launchResearchBrowser, mount, field, insert } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+    const a = await room({}), b = await room({ peer: a });
+    const browser = await launchResearchBrowser(a.port);
+    const errors: string[] = [];
+    try {
+      const context = await browser.newContext();
+      context.setDefaultTimeout(6000);
+      const tab = async (userId: string, port: number) => {
+        const page = await context.newPage();
+        page.on('pageerror', e => errors.push(e.message));
+        await page.goto('http://127.0.0.1:' + a.port + '/');
+        await page.emulateMedia({colorScheme:'dark'});
+        await mount(page,{docId,userId,port,corpusId:a.options.corpusId});
+        await page.getByText('Live · Revision 1 · Saved').waitFor();
+        return page;
+      };
+      const alice = await tab('alice', a.port), bob = await tab('bob', b.port);
+      const click = (page: typeof alice,name:string) => page.getByRole('button',{name,exact:true}).click();
+      await bob.setViewportSize({width:360,height:720});
+      await click(bob,'Comments');
+      await bob.getByText('No open comments').waitFor();
+      await field(alice).locator('p').first().evaluate(p=>{
+        (p.closest('[contenteditable]') as HTMLElement).focus();
+        window.getSelection()!.setBaseAndExtent(p.firstChild!,7,p.firstChild!,0);
+      });
+      await click(alice,'Comments');
+      await alice.getByRole('textbox',{name:'Comment on selection'}).fill('Check the definition');
+      await click(alice,'Post comment');
+      await bob.getByText('Check the definition').waitFor();
+      await click(bob,'Read discussion');
+      await bob.getByRole('textbox',{name:'Reply to thread'}).fill('Agreed <b>literal</b>');
+      await click(bob,'Post reply');
+      await alice.getByText('Agreed <b>literal</b>',{exact:true}).waitFor();
+      expect(await bob.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+      expect((await a.live.getHistory(docId,admin,{limit:1}))[0]?.revision).toBe(1);
+      await insert(bob,'start','Private 😀 ');
+      await alice.getByText('Live · Revision 2 · Saved').waitFor();
+      expect((await a.live.readLiveEdits(cursor,admin))?.changes[0]).toMatchObject({from:0,to:0,patch:'Private 😀 '});
+      await click(alice,'Show passage');
+      await expect.poll(()=>field(alice).evaluate(root=>{
+        const range=window.getSelection()!.getRangeAt(0);
+        const prefix=document.createRange();
+        prefix.selectNodeContents(root);
+        prefix.setEnd(range.startContainer,range.startOffset);
+        return [prefix.toString(),range.toString()];
+      })).toEqual(['Private 😀 ','Private']);
+      await alice.keyboard.insertText('Updated');
+      await bob.getByText('Live · Revision 3 · Saved').waitFor();
+      await bob.getByText('Original passage changed or removed').waitFor();
+      expect(await field(bob).textContent()).toBe('Private 😀 Updated draft');
+      expect(await field(bob).locator('[data-discussion]').count()).toBe(0);
+      await click(bob,'Edit source');
+      await bob.getByRole('textbox',{name:'Markdown source'}).evaluate(el=>{
+        const textarea=el as HTMLTextAreaElement;
+        textarea.focus();
+        textarea.setSelectionRange(11,18);
+      });
+      await click(bob,'Reattach to selection');
+      await alice.locator('blockquote').filter({hasText:'Updated'}).waitFor();
+      await click(alice,'Resolve thread');
+      await bob.getByRole('button',{name:'Reopen thread'}).waitFor();
+      await click(bob,'Reopen thread');
+      await alice.getByText('Check the definition').waitFor();
+      await click(alice,'1 reply');
+      await alice.getByText('Agreed <b>literal</b>',{exact:true}).waitFor();
+      a.revoked.add('alice');
+      await a.live.revokeLiveEdits({userId:'alice',docId});
+      await alice.getByText('Access to this document has ended.').waitFor();
+      expect(await alice.getByText('Check the definition').count()).toBe(0);
+      expect((await a.live.getHistory(docId,admin,{limit:1}))[0]?.revision).toBe(3);
+    } finally {await browser.close();}
+    expect(errors).toEqual([]);
+  },60000);
+
   it.runIf(process.env.PRISM_CHROMIUM_PATH)('resumes a partial conflict review after an offline edit and tab reload without losing either independent change', async () => {
     const { launchResearchBrowser, mount, field } = await import('../../prism/tests/fixtures/research-editor-browser.js');
     const { port, options, live, netron } = await room();
@@ -249,6 +324,78 @@ describe('Lumen push over native Netron WebSocket', () => {
       expect((await saved(5)).hash).toBe(hash(updated));
       expect(await first.getByRole('textbox', { name: 'Markdown source' }).count()).toBe(0);
       expect(await first.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    } finally { await browser.close(); }
+    expect(errors).toEqual([]);
+  }, 60000);
+
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('returns to the exact repeated passage on page two after reloading a commented article', async () => {
+    const { field, launchResearchBrowser, mount } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+    const { port, live, options } = await room();
+    const article = 'repeated.md';
+    const quote = 'repeated';
+    const prefix = 'Lemma 😀 repeated, then ';
+    const paragraph = prefix + quote + '. ' + 'Consider the same argument. '.repeat(40) + '\r\n\r\n';
+    const content = paragraph.repeat(250);
+    const title = '# Paper\r\n\r\n';
+    const initial = await live.applyEdit({
+      docId: article, mode: 'range', baseRevision: 0, baseHash: hash(content), from: 0, to: 0,
+      patch: title, operationId: 'paper-title',
+    }, admin, content);
+    expect(initial.success).toBe(true);
+    const browser = await launchResearchBrowser(port);
+    const errors: string[] = [];
+    try {
+      const context = await browser.newContext();
+      context.setDefaultTimeout(12000);
+      const tab = await context.newPage();
+      tab.on('pageerror', error => errors.push(error.message));
+      const author = { docId: article, userId: 'alice', port, corpusId: options.corpusId };
+      const click = (name: string) => tab.getByRole('button', { name, exact: true }).click();
+      const first = tab.getByRole('region', { name: /^Page 1 of / });
+      const second = tab.getByRole('region', { name: /^Page 2 of / });
+      await mount(tab, author);
+      await first.waitFor();
+      await click('Next page');
+      const offset = Number(await second.getAttribute('data-source-from'));
+      expect(offset).toBeGreaterThan(title.length);
+      // Every paragraph on every page contains both occurrences. Select the
+      // second one in the third paragraph, after an astral character.
+      const blocks = '[data-research-block] > p';
+      const selected = field(tab).locator(blocks).nth(2);
+      const start = offset + 2 * paragraph.length + prefix.length;
+      expect((title + content).slice(start, start + quote.length)).toBe(quote);
+      await selected.evaluate((p, { from, to }) => {
+        (p.closest('[contenteditable]') as HTMLElement).focus();
+        window.getSelection()!.setBaseAndExtent(p.firstChild!, to, p.firstChild!, from);
+      }, { from: prefix.length, to: prefix.length + quote.length });
+      await click('Comments');
+      await tab.getByRole('textbox', { name: 'Comment on selection' }).fill('Explain this occurrence');
+      await click('Post comment');
+      await tab.getByText('Explain this occurrence', { exact: true }).waitFor();
+      const saved = await live.listLiveDiscussions({ docId: article }, admin);
+      expect(saved).toMatchObject({
+        headRevision: 1, headHash: initial.hash,
+        threads: [{ from: start, to: start + quote.length, quote, detached: false }],
+      });
+      await click('Previous page');
+      await first.waitFor();
+      await tab.reload();
+      await mount(tab, author);
+      await first.waitFor();
+      await click('Comments');
+      await click('Show passage');
+      expect(Number(await second.getAttribute('data-source-from'))).toBe(offset);
+      await expect.poll(() => selected.evaluate(p => {
+        const selection = window.getSelection();
+        if (!selection?.rangeCount) return;
+        const range = selection.getRangeAt(0);
+        if (!p.contains(range.startContainer) || !p.contains(range.endContainer)) return;
+        const before = document.createRange();
+        before.selectNodeContents(p);
+        before.setEnd(range.startContainer, range.startOffset);
+        return [before.toString(), range.toString()];
+      }), { timeout: 6000 }).toEqual([prefix, quote]);
+      expect(await tab.getByRole('textbox', { name: 'Markdown source' }).count()).toBe(0);
     } finally { await browser.close(); }
     expect(errors).toEqual([]);
   }, 60000);
@@ -604,6 +751,38 @@ describe('Lumen push over native Netron WebSocket', () => {
     late.resume();
     await refused;
     await vi.waitFor(() => expect(alice.notices.at(-1)).toEqual({ subscriptionId: 'delayed', type: 'denied' }));
+  });
+
+  it('pushes discussion invalidations between rooms without clearing selections or leaking a message', async () => {
+    const a = await room({}), b = await room({ peer: a });
+    const alice = await a.connect('alice'), bob = await b.connect('bob'), reader = await b.connect('reader');
+    await alice.subscribe('a');
+    await bob.subscribe('b');
+    const mark = { revision: 1, hash: hash(seed), anchor: 1, head: 3 };
+    await alice.invoke('updateLiveSelection', { subscriptionId: 'a', selection: mark });
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toMatchObject({ type: 'presence', peers: [mark] }));
+    const publish = vi.spyOn(a.bus, 'publish');
+    const request = { action: 'create', docId, operationId: 'private-operation', baseRevision: 1,
+      baseHash: hash(seed), from: 0, to: 7, quote: 'Private', body: 'Explain this term' };
+    const ack = { id: 1, version: 1, success: true };
+    await expect(reader.invoke('writeLiveDiscussion', request)).rejects.toThrow();
+    expect(await alice.invoke('writeLiveDiscussion', request)).toEqual(ack);
+    expect(await alice.invoke('writeLiveDiscussion', request)).toEqual(ack);
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual({ subscriptionId: 'b', type: 'discussions' }));
+    expect(await bob.invoke('getLiveDiscussion', { docId, id: 1 }))
+      .toMatchObject({ thread: { author: 'alice', body: request.body }, replies: [] });
+    const signals = publish.mock.calls.filter(([, notice]) => notice.type === 'discussions');
+    expect(signals).toHaveLength(1);
+    expect(signals[0]![1]).toEqual({ origin: expect.any(String), document: hash(docId), type: 'discussions' });
+    const late = await b.connect('late');
+    await late.subscribe('late');
+    await vi.waitFor(() => expect(late.notices.at(-1)).toMatchObject({ type: 'presence', peers: [mark] }));
+    expect(bob.notices.filter(n => n.type !== 'presence')).toEqual([{ subscriptionId: 'b', type: 'discussions' }]);
+    b.revoked.add('bob');
+    expect(await alice.invoke('writeLiveDiscussion', {
+      docId, id: 1, version: 1, operationId: 'resolve', action: 'resolve',
+    })).toEqual({ success: true, id: 1, version: 2 });
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual({ subscriptionId: 'b', type: 'denied' }));
   });
 
   it('propagates commits and idle revocation through Titan Events without exposing edits or identity', async () => {

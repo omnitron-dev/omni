@@ -3,7 +3,7 @@ import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import type { ResearchEditTransport } from './collaboration.js';
 import type { ResearchLiveSelection, ResearchLivePeer } from './presence.js';
 
-export type ResearchSignal = 'ready' | 'changed' | 'denied' | 'disconnected';
+export type ResearchSignal = 'ready' | 'changed' | 'denied' | 'disconnected' | 'discussions';
 
 export interface ResearchSubscription {
   select?(selection: ResearchLiveSelection | null): void;
@@ -35,6 +35,9 @@ export function createNetronResearchTransport(
     listLiveRevisions: (cursor) => call('listLiveRevisions', cursor),
     getLiveRevision: (key) => call('getLiveRevision', key),
     restoreLiveRevision: (request) => call('restoreLiveRevision', request),
+    listLiveDiscussions: (input) => call('listLiveDiscussions', input),
+    getLiveDiscussion: (input) => call('getLiveDiscussion', input),
+    writeLiveDiscussion: (input) => call('writeLiveDiscussion', input),
     watch(docId, signal, onPeers) {
       subscriptions++;
       let current: string | undefined;
@@ -61,7 +64,8 @@ export function createNetronResearchTransport(
         if (!('subscriptionId' in event) || event.subscriptionId !== current || !('type' in event)) return;
         if (event.type === 'presence') {
           if ('peers' in event) onPeers?.(event.peers as readonly ResearchLivePeer[]);
-        } else if (event.type === 'changed' || event.type === 'denied') signal(event.type);
+        } else if (event.type === 'changed' || event.type === 'denied' || event.type === 'discussions')
+          signal(event.type);
         else if (event.type === 'closed') {
           resetSelections();
           current = undefined;

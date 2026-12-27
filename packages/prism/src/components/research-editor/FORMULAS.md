@@ -60,10 +60,26 @@ editor finds the page containing the updated range. **Apply** becomes
 available once the page is ready. If the target is lost, select and copy
 the draft from **LaTeX source**.
 
-Uncommitted formulas live in memory for this visual editing session.
-Only applied changes enter the document and its optional offline journal.
-Apply or copy your draft before leaving the visual editor or reloading.
-Revoking access immediately dismisses the dialog and discards its draft.
+## Recover a formula after reload
+
+With [private drafts](DRAFTS.md) enabled, the collaborative editor saves
+the open dialog in the same workspace slot as the document. The dialog
+shows when the device confirms the save. Reload with the same authorized
+user, corpus, document and slot to resume in visual mode. For a long
+article, the editor opens the page containing the tracked interval.
+An unfinished expression such as `\frac{1` survives reload. A document
+can show zero pending edits while a formula is saved privately.
+
+Only **Apply** changes the document. **Cancel** removes the formula
+checkpoint while preserving other pending edits. A cursor reset, an
+overlapping edit or a manual merge breaks the association with the
+original range. Copy the expression from **LaTeX source**, dismiss the
+dialog and select the intended location again. The editor never searches
+for another occurrence of the same TeX.
+
+Without a draft store, apply or copy your input before reloading.
+Revoking access dismisses the dialog, removes the session copy and
+requests erasure of the document's private slots on this device.
 
 ## Supported input
 
@@ -78,5 +94,6 @@ templates and preview remain available. Validation uses strict KaTeX
 syntax with untrusted commands disabled and bounded expansion. It checks
 renderability only. Custom MathLive macros may require expansion into
 supported TeX before application. The field defaults to 65,536 UTF-16
-units. The editor, article index and collaboration server apply their
-own document and operation limits.
+units. The collaborative draft limit is 65,536 UTF-16 units, even if
+the host permits longer standalone input. The editor, article index and
+collaboration server apply their own document and operation limits.

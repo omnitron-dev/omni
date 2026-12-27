@@ -9,9 +9,19 @@ import {
   type ReviewOrigin,
 } from './merge.js';
 import type { ResearchSignal, ResearchSubscription } from './live-transport.js';
+import { ResearchDiscussions, type ResearchDiscussionTransport } from './discussions.js';
 import type { ResearchDraft, ResearchDraftStore } from './drafts.js';
 import { DraftJournal, type DraftStatus } from './draft-journal.js';
 import { draftCapacity } from './draft-snapshot.js';
+import {
+  formulaCheckpoint,
+  loadFormula,
+  rebaseFormula,
+  validFormulaInput,
+  validFormulaRange,
+  type FormulaState,
+  type FormulaTarget,
+} from './formula-source.js';
 import {
   validPage,
   validRevision,
@@ -53,7 +63,7 @@ export interface ResearchEditCursor {
 }
 
 /** Structural subset of the authorized Titan Lumen RPC service. */
-export interface ResearchEditTransport extends Partial<ResearchHistoryTransport> {
+export interface ResearchEditTransport extends Partial<ResearchHistoryTransport>, Partial<ResearchDiscussionTransport> {
   watch?(
     docId: string,
     signal: (event: ResearchSignal) => void,
@@ -90,6 +100,7 @@ export interface ResearchCollaborationState {
   readonly revision?: number;
   /** Opaque key for selections on the committed source, scoped by document and hash. */
   readonly revisionId?: string;
+  readonly hash?: string;
   /** A failed refresh must never discard a pending manual review. */
   readonly reviewError?: 'invalid' | 'offline';
   readonly limits?: ResearchEditLimits;
@@ -186,6 +197,7 @@ export class ResearchCollaboration {
   readonly docId: string;
   readonly sessionId = crypto.randomUUID();
   private readonly rpc: ResearchEditTransport;
+  readonly discussions?: ResearchDiscussions;
   private readonly onCommit?: ResearchCollaborationOptions['onCommit'];
   private readonly onListenerError?: ResearchCollaborationOptions['onListenerError'];
   private base?: Canonical;
@@ -201,6 +213,7 @@ export class ResearchCollaboration {
   private mergePlan?: ResearchMergePlan;
   private decisions?: ResearchMergeDecisions;
   private readonly journal?: DraftJournal;
+  private formula?: FormulaState;
   private restoration?: Promise<void>;
   private connection: ResearchCollaborationState['connection'] = 'manual';
   private subscription?: ResearchSubscription;
@@ -257,6 +270,10 @@ export class ResearchCollaboration {
     if (!docId) throw Error('Missing document ID');
     this.docId = docId;
     this.rpc = transport;
+    if (transport.listLiveDiscussions && transport.getLiveDiscussion && transport.writeLiveDiscussion)
+      this.discussions = new ResearchDiscussions(this, transport as ResearchDiscussionTransport, (listener) =>
+        this.notify(listener)
+      );
     this.onCommit = onCommit;
     this.onListenerError = onListenerError;
     if (draftStore) {
@@ -331,6 +348,11 @@ export class ResearchCollaboration {
     }
     if (event === 'ready') this.connection = 'live';
     if (this.connection !== 'live') return;
+    if (event === 'discussions') {
+      this.discussions?.invalidate();
+      return;
+    }
+    if (event === 'ready') this.discussions?.invalidate();
     const submit = this.autoSend > 0 || this.syncOnReconnect;
     this.syncOnReconnect = false;
     if (this.flight) {
@@ -519,6 +541,7 @@ export class ResearchCollaboration {
       source: this.draft,
       revision: this.base?.revision,
       revisionId: this.base && this.key(this.base),
+      hash: this.base?.hash,
       remote: this.reviewing() ? this.base?.content : undefined,
       reviewError: this.reviewError,
       limits: this.limits,
@@ -559,6 +582,7 @@ export class ResearchCollaboration {
     this.merged = undefined;
     this.origin = this.mergePlan = undefined;
     this.draft = undefined;
+    this.formula = undefined;
     this.limits = this.inputError = undefined;
     this.draftBytes = 0;
     this.queue = [];
@@ -574,6 +598,44 @@ export class ResearchCollaboration {
   async flushDraft() {
     await this.journal?.flush();
     return this.journal?.status;
+  }
+
+  /** Private author input. It never appears in a live edit or presence signal. */
+  getFormulaDraft = () => this.formula;
+
+  openFormulaDraft(target: FormulaTarget): boolean {
+    if (!this.editable() || this.formula || target.source !== this.draft || !validFormulaRange(target.source, target))
+      return false;
+    this.formula = Object.freeze({ target: Object.freeze({ ...target }), value: target.initial });
+    this.persist();
+    this.publish();
+    return true;
+  }
+
+  /** Passing undefined dismisses only the exact draft that is still visible.
+   * A delayed input from a detached field cannot resurrect a canceled draft. */
+  updateFormulaDraft(target: FormulaTarget, value?: string): boolean {
+    const current = this.formula;
+    if (!current || current.target !== target || this.closed()) return false;
+    if (value === undefined) this.formula = undefined;
+    else {
+      if (current.stale || !this.editable() || target.source !== this.draft || !validFormulaInput(value)) return false;
+      if (value === current.value) return true;
+      this.formula = Object.freeze({ ...current, value });
+    }
+    this.persist();
+    this.publish();
+    return true;
+  }
+
+  /** Only contiguous, verified edits may carry an interval to a new source. */
+  private moveFormula(edit?: ResearchEdit, before?: string) {
+    const current = this.formula;
+    if (!current || current.stale || this.draft === undefined) return;
+    const target = edit && before !== undefined && rebaseFormula(current.target, edit, before, this.draft);
+    if (target && validFormulaRange(this.draft, target))
+      this.formula = Object.freeze({ target: Object.freeze(target), value: current.value });
+    else this.formula = loadFormula({ ...formulaCheckpoint(current), range: null }, '');
   }
 
   /** Preserve the human merge independently of the original local draft. */
@@ -608,7 +670,7 @@ export class ResearchCollaboration {
     if (!this.journal || !this.base || this.draft === undefined) return;
     const review = this.status === 'rejected' || this.status === 'conflict' ? this.status : undefined;
     this.journal.write(
-      this.queue.length
+      this.queue.length || this.formula
         ? {
             base: this.base,
             draft: this.draft,
@@ -619,6 +681,7 @@ export class ResearchCollaboration {
             decisions: this.decisions,
             merged: this.merged,
             limits: this.limits,
+            ...(this.formula && { formula: formulaCheckpoint(this.formula) }),
           }
         : undefined
     );
@@ -642,15 +705,20 @@ export class ResearchCollaboration {
     await verify(saved.base);
     if (saved.origin) await verify(saved.origin);
     if (this.closed()) return;
-    check(saved.queue.length && (!saved.sent || saved.sent === saved.queue[0]?.operationId));
+    check(
+      (saved.queue.length || (saved.formula && !saved.review && saved.base.content === saved.draft)) &&
+        (saved.sent === undefined || saved.sent === saved.queue[0]?.operationId)
+    );
     if (!saved.review || saved.origin) {
       let source = saved.origin?.content ?? saved.base.content;
       for (const edit of saved.queue) source = apply(source, edit);
       check(source === saved.draft);
     }
+    const formula = saved.formula && loadFormula(saved.formula, saved.draft);
     this.base = saved.base;
     this.limits = saved.limits;
     this.draft = saved.draft;
+    this.formula = formula;
     this.draftBytes = bytes(saved.draft);
     this.queue = saved.queue.slice();
     this.queuedBytes = this.queue.reduce((total, item) => total + bytes(item.patch), 0);
@@ -723,8 +791,9 @@ export class ResearchCollaboration {
     return this.draft === expected && this.editable() && !!this.prepare(edit, expected, this.draftBytes);
   }
 
-  edit(edit: ResearchEdit, expected: string): boolean {
+  edit(edit: ResearchEdit, expected: string, appliedFormula?: FormulaTarget): boolean {
     if (this.draft !== expected || !this.editable()) return false;
+    if (appliedFormula && (this.formula?.target !== appliedFormula || this.formula.stale)) return false;
     const { from, to, patch } = edit;
     const input = this.prepare(edit, expected, this.draftBytes);
     if (!input) return false;
@@ -740,6 +809,9 @@ export class ResearchCollaboration {
     }
     this.draft = input.draft;
     this.draftBytes = input.total;
+    // Applying an equation and dismissing its dialog share one checkpoint.
+    if (appliedFormula) this.formula = undefined;
+    else this.moveFormula(edit, expected);
     this.persist();
     this.publish();
     return true;
@@ -772,6 +844,7 @@ export class ResearchCollaboration {
     const input = edit && this.prepare(edit, source, size);
     if (edit && !input) return false;
     this.draft = merged;
+    this.moveFormula();
     this.draftBytes = input?.total ?? size;
     this.inputError = this.limits && this.draftBytes > this.limits.maxDocumentBytes ? 'documentLimit' : undefined;
     this.queue = edit ? [{ ...edit, operationId: crypto.randomUUID() }] : [];
@@ -847,6 +920,9 @@ export class ResearchCollaboration {
     const size = await verify(base);
     if (this.closed()) return;
     check(!this.base || base.revision >= this.base.revision);
+    // A cursor reset offers no evidence of interval continuity, even if a
+    // later revision happens to contain the same formula in the same place.
+    this.moveFormula();
     this.base = base;
     this.origin = this.mergePlan = undefined;
     this.limits = limits;
@@ -861,6 +937,7 @@ export class ResearchCollaboration {
       this.draftBytes = size;
       this.inputError = limits && size > limits.maxDocumentBytes ? 'documentLimit' : undefined;
       this.status = 'ready';
+      if (this.formula) this.persist();
     }
   }
 
@@ -915,6 +992,8 @@ export class ResearchCollaboration {
     }
     this.base = next;
     this.sent = undefined;
+    if (this.reviewing()) this.moveFormula();
+    else if (remote) this.moveFormula(remote, previousDraft);
     if (!this.reviewing()) this.status = 'ready';
     this.persist();
     if (remote)

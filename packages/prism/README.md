@@ -363,12 +363,16 @@ remounting the editor. Remote transactions stay out of local undo history.
 The durable version is the lossless Markdown source.
 
 Use **Inline equation** or **Display equation** for [visual math input](src/components/research-editor/FORMULAS.md).
+With an authorized draft store, unfinished equations can survive a page reload.
+Select text and open **Comments** to [discuss a passage](src/components/research-editor/DISCUSSIONS.md).
+Each discussion follows the selected occurrence across revisions, including
+when identical passages appear on other pages.
 Open **History** to view, compare or restore saved revisions. The
 [revision and conflict guide](src/components/research-editor/HISTORY.md)
 covers individual overlap decisions, partial reviews and recovery.
 
 Enable Titan Lumen authoring and run `lumenAuthoringMigration`,
-`lumenCollaborationMigration` and `lumenRevisionHistoryMigration` in that
+`lumenCollaborationMigration`, `lumenRevisionHistoryMigration` and `lumenDiscussionMigration` in that
 order through the application's normal migration
 workflow. Follow [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing)
 to expose the service and configure revocation and delivery across hosts.
@@ -406,8 +410,9 @@ catching up from the durable cursor. The host owns closing the socket.
 Keep the task name `lumen:live-edit` available for Netron's shared task
 listener. The service sends a wake-up without text or document paths.
 
-- Idle views issue no recurring reads. A server notification triggers a
-  cursor read. A local edit schedules delivery within a 120 ms batching
+- Idle views issue no recurring reads. A document notification triggers a
+  cursor read. A discussion notification refreshes the open comment panel.
+  A local edit schedules delivery within a 120 ms batching
   window while connected. Pass `autoSave={false}` for manual submission.
   A headless view can attach with `const detach = session.connect()`, call
   `session.synchronize()` to send edits, and call `detach()` when finished.

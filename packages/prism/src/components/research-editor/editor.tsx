@@ -12,6 +12,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type Ref,
 } from 'react';
 import { getSchema, type JSONContent } from '@tiptap/core';
@@ -39,7 +40,7 @@ import {
   type ResearchSnapshot,
 } from './source.js';
 import type { ResearchCollaboration, ResearchEdit } from './collaboration.js';
-import { isRemote, remoteTransaction, visualEdit } from './visual-sync.js';
+import { inputTarget, isRemote, remoteTransaction, visualEdit } from './visual-sync.js';
 import { PeerCursors } from './peer-cursors.js';
 import { toEditorPosition, toMarkdownOffset } from './visual-positions.js';
 import { edgeKey, expandPage, joinAtSeam, replaceAcrossBlocks, type PageEdges } from './page-edge.js';
@@ -51,13 +52,8 @@ import { EditorTableTools } from './table-tools.js';
 import { tableLabels } from './table-grid.js';
 import { ResearchMathContext, type ResearchMathOptions } from './math-node.js';
 import { FormulaDialog, formulaLabels } from './formula-dialog.js';
-import {
-  formulaTarget,
-  formulaTransaction,
-  rebaseFormula,
-  selectedFormula,
-  type FormulaTarget,
-} from './formula-transaction.js';
+import { formulaTarget, formulaTransaction, selectedFormula, type FormulaTarget } from './formula-transaction.js';
+import type { FormulaState } from './formula-source.js';
 import './editor.css';
 
 export const defaultResearchEditorLabels = {
@@ -160,22 +156,31 @@ function shiftEdit(edit: ResearchEdit, by: number): ResearchEdit {
   return by ? { from: edit.from + by, to: edit.to + by, patch: edit.patch } : edit;
 }
 
-// Only the article frame survives an index rebuild. It must keep observing
-// edits even while no TipTap instance exists for the target fragment.
+const noSession = () => undefined;
+const noSubscription = () => noSession;
+
+// The session tracks the interval even when no page is mounted. A standalone
+// editor retains its local dialog only for the lifetime of this component.
 export function useFormulaSession(session?: ResearchCollaboration) {
-  const [formula, setFormula] = useState<{ target: FormulaTarget; stale?: boolean }>();
-  useLayoutEffect(
-    () =>
-      session?.observeRemoteEdit((edit, old) => {
-        setFormula((previous) => {
-          if (!previous || previous.stale) return previous;
-          const target = rebaseFormula(previous.target, edit, old);
-          return target ? { target } : { ...previous, stale: true };
-        });
-      }),
-    [session]
+  const [local, setLocal] = useState<FormulaState>();
+  const saved = useSyncExternalStore(
+    session?.subscribe ?? noSubscription,
+    session?.getFormulaDraft ?? noSession,
+    noSession
   );
-  return { formula, setFormula };
+  const formula = session ? saved : local;
+  function open(target: FormulaTarget) {
+    if (session) return session.openFormulaDraft(target);
+    setLocal({ target, value: target.initial });
+    return true;
+  }
+  function update(value?: string) {
+    if (!formula) return false;
+    if (session) return session.updateFormulaDraft(formula.target, value);
+    setLocal(value === undefined ? undefined : { ...formula, value });
+    return true;
+  }
+  return { formula, open, update, setLocal };
 }
 
 export const ArticleFormulaContext = createContext<
@@ -236,12 +241,13 @@ export function ResearchEditor({
     return true;
   }
   const remote = useRef<ResearchEdit | undefined>(undefined);
+  const nativeTarget = useRef<ReturnType<typeof inputTarget>>(undefined);
   const staleDialog = useRef(false);
   notify.current = onChange;
   const frame = useContext(ArticleFormulaContext);
   const shared = sourceOffset !== undefined ? frame : null;
   const local = useFormulaSession(shared ? undefined : collaboration);
-  const { formula, setFormula } = shared ?? local;
+  const { formula, open, update } = shared ?? local;
   const [palette, setPalette] = useState(false),
     [dialog, setDialog] = useState<{ kind: 'document' | 'block' | 'link'; text: string; pos?: number }>(),
     [invalid, setInvalid] = useState('');
@@ -255,7 +261,9 @@ export function ResearchEditor({
           accept: collaboration
             ? (tr) => {
                 if (isRemote(tr)) return true;
-                const edit = visualEdit(tr);
+                const target = nativeTarget.current;
+                if (tr.docChanged) nativeTarget.current = undefined;
+                const edit = visualEdit(tr, target);
                 if (!edit) return true;
                 const { sourceOffset: start, acceptWindowEdit: guard } = windowRef.current;
                 const source = collaboration.getSnapshot().source;
@@ -279,7 +287,22 @@ export function ResearchEditor({
     shouldRerenderOnTransaction: false,
     editorProps: {
       attributes: { role: 'textbox', 'aria-multiline': 'true', 'aria-label': labels.editor },
-      handleDOMEvents: { beforeinput: replaceAcrossBlocks },
+      handleDOMEvents: {
+        beforeinput(view, event) {
+          nativeTarget.current = undefined;
+          if (replaceAcrossBlocks(view, event)) return true;
+          if (collaboration) nativeTarget.current = inputTarget(view, event);
+          return false;
+        },
+        input() {
+          const captured = nativeTarget.current;
+          if (captured)
+            queueMicrotask(() => {
+              if (nativeTarget.current === captured) nativeTarget.current = undefined;
+            });
+          return false;
+        },
+      },
       handleKeyDown: (view, event) => {
         if (windowRef.current.pageEdges) {
           const key = edgeKey(view, event);
@@ -321,7 +344,7 @@ export function ResearchEditor({
           if (
             source === undefined ||
             !matchesWindow(source, editorSource(transaction.before), offset) ||
-            !collaboration.edit(shiftEdit(edit, offset ?? 0), source)
+            !collaboration.edit(shiftEdit(edit, offset ?? 0), source, transaction.getMeta('prismAppliedFormula'))
           )
             return;
         }
@@ -403,7 +426,7 @@ export function ResearchEditor({
     [editor, initial, initialSource]
   );
   // Changing editable must also stop the contenteditable surface; a disabled fieldset alone does not.
-  const setLocalFormula = local.setFormula;
+  const setLocalFormula = local.setLocal;
   useEffect(() => {
     editor?.setEditable(!readOnly, false);
     if (readOnly) {
@@ -450,7 +473,8 @@ export function ResearchEditor({
     try {
       const source = collaboration ? collaboration.getSnapshot().source : editorSource(editor.state.doc);
       if (source === undefined) throw Error('stale_formula');
-      setFormula({ target: formulaTarget(editor.state, mode, source, windowRef.current.sourceOffset) });
+      if (!open(formulaTarget(editor.state, mode, source, windowRef.current.sourceOffset)))
+        throw Error('stale_formula');
       setInvalid('');
     } catch {
       setInvalid(labels.formulaBoundary);
@@ -460,18 +484,15 @@ export function ResearchEditor({
     if (!formula || formula.stale || readOnly || !editor?.isEditable) return false;
     const { target } = formula;
     const source = collaboration ? collaboration.getSnapshot().source : editorSource(editor.state.doc);
-    if (source !== target.source) {
-      setFormula({ ...formula, stale: true });
-      return false;
-    }
+    if (source !== target.source || (collaboration && collaboration.getFormulaDraft()?.target !== target)) return false;
     try {
       const tr = formulaTransaction(editor.state, target, tex, windowRef.current.sourceOffset);
       if (tr) {
-        editor.view.dispatch(tr);
+        editor.view.dispatch(tr.setMeta('prismAppliedFormula', target));
         if (!tr.doc.eq(editor.state.doc)) return false;
         editor.view.dispatch(closeHistory(editor.state.tr));
       }
-      setFormula(undefined);
+      update();
       editor.view.focus();
       return true;
     } catch {
@@ -764,11 +785,15 @@ export function ResearchEditor({
       {formula && !readOnly && !shared && (
         <FormulaDialog
           target={formula.target}
+          value={formula.value}
+          onChange={update}
+          storage={collaboration?.getSnapshot().storage}
+          pending={!editor}
           math={math}
           labels={labels}
           stale={!!formula.stale}
           onCancel={() => {
-            setFormula(undefined);
+            update();
             editor?.view.focus();
           }}
           onApply={applyFormula}

@@ -6,6 +6,7 @@ import katex from 'katex';
 import { MathInputSurface, type FormulaControl } from './math-input.js';
 import type { ResearchMathOptions } from './math-node.js';
 import type { FormulaTarget } from './formula-transaction.js';
+import type { DraftStatus } from './draft-journal.js';
 
 export const formulaLabels = {
   displayMath: 'Display equation',
@@ -22,6 +23,9 @@ export const formulaLabels = {
     'The formula cannot be placed here without changing adjacent content. Try a different position or expression.',
   formulaShortcut: 'Ctrl/⌘ + Enter applies the equation. Escape cancels.',
   formulaWaiting: 'Waiting for the article editor. Your draft will stay open.',
+  formulaWriting: 'Saving the equation draft on this device…',
+  formulaSaved: 'Equation draft saved on this device.',
+  formulaStorageError: 'This device could not save the latest equation. Copy your input before closing.',
   formulaFraction: 'Fraction',
   formulaRoot: 'Square root',
   formulaPower: 'Power',
@@ -114,6 +118,9 @@ function validate(tex: string, display: boolean, max: number, element?: HTMLElem
 
 export function FormulaDialog({
   target,
+  value,
+  onChange,
+  storage,
   math,
   labels,
   stale,
@@ -122,6 +129,9 @@ export function FormulaDialog({
   onApply,
 }: {
   target: FormulaTarget;
+  value: string;
+  onChange: (value: string) => boolean;
+  storage?: DraftStatus;
   math?: ResearchMathOptions;
   labels: Labels;
   stale: boolean;
@@ -129,7 +139,6 @@ export function FormulaDialog({
   onCancel: () => void;
   onApply: (value: string) => boolean;
 }) {
-  const [value, setValue] = useState(target.initial);
   const [error, setError] = useState<ReturnType<typeof validate>>();
   const [rejected, setRejected] = useState(false);
   const control = useRef<FormulaControl>(null);
@@ -147,7 +156,7 @@ export function FormulaDialog({
     if (stale || pending) return;
     const current = control.current?.read() ?? value;
     const problem = validate(current, display, limit);
-    setValue(current);
+    if (current !== value && !onChange(current)) return;
     if (problem) {
       setError(problem);
       return;
@@ -246,8 +255,9 @@ export function FormulaDialog({
             readOnly={stale}
             control={control}
             onChange={(text) => {
+              if (!onChange(text)) return false;
               setRejected(false);
-              setValue(text);
+              return true;
             }}
           />
           <Typography variant="caption">{labels.previewFormula}</Typography>
@@ -288,6 +298,17 @@ export function FormulaDialog({
           <Typography variant="caption" color="text.secondary">
             {labels.formulaShortcut}
           </Typography>
+          {storage === 'error' ? (
+            <Typography variant="caption" color="error" role="alert">
+              {labels.formulaStorageError}
+            </Typography>
+          ) : (
+            (storage === 'writing' || storage === 'saved') && (
+              <Typography variant="caption" color="text.secondary">
+                {storage === 'writing' ? labels.formulaWriting : labels.formulaSaved}
+              </Typography>
+            )
+          )}
         </Stack>
       </DialogContent>
       <DialogActions>

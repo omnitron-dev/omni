@@ -19,6 +19,26 @@
   padding: 0;
   list-style: none;
 }
+.prism-research__contents summary {
+  cursor: pointer;
+}
+.prism-research__contents li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.prism-research__contents a {
+  display: inline-block;
+  padding-block: 0.35rem;
+}
+.prism-research__page,
+.prism-research__page :is(h1, h2, h3, h4, h5, h6) {
+  scroll-margin-block-start: var(--prism-research-scroll-margin, 5rem);
+}
+.prism-research__page:focus-visible,
+.prism-research__page :is(h1, h2, h3, h4, h5, h6):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
 .prism-research__diagram {
   margin: 1.5rem 0;
   min-width: 0;

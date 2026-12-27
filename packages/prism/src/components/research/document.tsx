@@ -16,6 +16,7 @@ import { Accordion, AccordionSummary, AccordionDetails, Box, Typography } from '
 import type { SxProps, Theme } from '@mui/material/styles';
 import { TipTapRenderer, type TipTapNode } from '../tiptap-renderer/index.js';
 import { parseResearchDocument, researchLimits } from './parse.js';
+import type { ResearchArticleIndex } from './article.js';
 import {
   createResearchSelection,
   unavailableSelection,
@@ -138,7 +139,14 @@ function Widget({ node, widgets, labels }: { node: TipTapNode; widgets: Research
   }
 }
 const emptyWidgets: ResearchWidgets = Object.freeze({});
-export function ResearchDocument({
+export function ResearchDocument(props: ResearchDocumentProps) {
+  return <ResearchView {...props} />;
+}
+
+/** The same rendering and exact-selection path for a document or one indexed page. */
+export function ResearchView({
+  article,
+  page,
   selection,
   ref,
   source,
@@ -149,7 +157,7 @@ export function ResearchDocument({
   contents = false,
   className,
   sx,
-}: ResearchDocumentProps) {
+}: ResearchDocumentProps & { article?: ResearchArticleIndex; page?: number }) {
   const uid = useId();
   const root = useRef<HTMLDivElement>(null);
   const prefix = documentId ?? `research-${uid.replace(/[^\w-]/g, '')}`;
@@ -162,12 +170,15 @@ export function ResearchDocument({
         typeof revision === 'string' && revision.trim() && typeof project === 'function'
           ? createResearchSelection(root, source, revision, project)
           : undefined;
-      const data = parseResearchDocument(source, prefix, sourceProfile, binding?.positions);
+      const data =
+        article && page !== undefined
+          ? article.readPage(page, binding?.positions)
+          : parseResearchDocument(source, prefix, sourceProfile, binding?.positions);
       return { data, binding };
     } catch {
       return { error: true };
     }
-  }, [source, prefix, sourceProfile, revision, project]);
+  }, [source, prefix, sourceProfile, revision, project, article, page]);
   useImperativeHandle(ref, () => parsed.binding?.handle ?? unavailableSelection, [parsed.binding]);
   const nodes = useMemo(() => {
     const failure = (raw: string) => (

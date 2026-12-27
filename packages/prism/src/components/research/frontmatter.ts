@@ -1,7 +1,9 @@
+export const frontmatterOpening = /^(?:\uFEFF)?---[ \t]*\r?\n/;
+
 /** Recognize a leading YAML envelope without interpreting tags, aliases or values.
  * Masking preserves every UTF-16 offset and line ending in subsequent source spans. */
 export function splitFrontmatter(source: string) {
-  const opening = /^(?:\uFEFF)?---[ \t]*\r?\n/.exec(source);
+  const opening = frontmatterOpening.exec(source);
   if (!opening) return { body: source, metadata: undefined };
   let offset = opening[0].length;
   while (offset < source.length) {

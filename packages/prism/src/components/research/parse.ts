@@ -31,7 +31,7 @@ const plain = (n: Ast): string => str(n.value) || (n.children ?? []).map(plain).
 
 const admonitions = new Set(['note', 'tip', 'warning', 'danger', 'info', 'caution']);
 
-function researchTree(input: string, profile: 'research' | 'docusaurus'): Ast {
+function researchTree(input: string, profile: 'research' | 'docusaurus', incomplete = false): Ast {
   const parse = (source: string) =>
     fromMarkdown(source, {
       extensions: [gfm(), directive(), math()],
@@ -62,6 +62,10 @@ function researchTree(input: string, profile: 'research' | 'docusaurus'): Ast {
     );
   const tree = parse(bom + mask());
   if (!titles.size) return tree;
+  // A block boundary scan may stop before a titled admonition closes.
+  // Keep that last candidate intact until its closing fence is in view.
+  // Only a complete, reparsed page may be used for rendering.
+  if (incomplete) return tree;
 
   // Only a closed container recognized by the Markdown grammar is eligible.
   // Reparse from unmodified source if examples in code, math, HTML or
@@ -143,6 +147,28 @@ export function parseResearchMarkdown(
   return parseResearchDocument(source, prefix, sourceProfile);
 }
 
+/** One namespace across all pages, including collisions with explicit IDs. */
+export function createHeadingAllocator() {
+  const ids = new Set<string>();
+  const suffixes = new Map<string, number>();
+  return (base: string) => {
+    let id = base,
+      suffix = suffixes.get(base) ?? 1;
+    while (ids.has(id)) id = `${base}-${++suffix}`;
+    suffixes.set(base, suffix);
+    ids.add(id);
+    return id;
+  };
+}
+
+interface ResearchPageContext {
+  continuation?: boolean;
+  incomplete?: boolean;
+  headingId?: (base: string, position?: Position) => string;
+  /** Complete, previously parsed link definitions from other pages. */
+  references?: { raw: string; lines: number };
+}
+
 /** Mounted readers can retain exact text positions separately from the public JSON. */
 export function parseResearchDocument(
   source: string,
@@ -164,29 +190,58 @@ export function prepareResearchSource(
   source: string,
   prefix = 'research',
   sourceProfile: 'research' | 'docusaurus' = 'research',
-  textPositions?: WeakMap<TipTapNode, Position>
+  textPositions?: WeakMap<TipTapNode, Position>,
+  page: ResearchPageContext = {}
 ) {
-  if (source.length > researchLimits.source) throw new Error('document_limit');
+  const references = page.references;
+  if (source.length + (references?.raw.length ?? 0) > researchLimits.source) throw new Error('document_limit');
   if (!/^[a-zA-Z][\w-]{0,100}$/.test(prefix)) throw new Error('invalid_document_prefix');
-  const { body, metadata } = splitFrontmatter(source);
-  const tree = researchTree(body, sourceProfile);
+  const { body, metadata } = page.continuation ? { body: source, metadata: undefined } : splitFrontmatter(source);
   // A frontmatter mask already accounts for every character, including a BOM.
   const adjustBom = body.startsWith('\uFEFF');
+  const tree = researchTree(
+    references ? references.raw + body.slice(adjustBom ? 1 : 0) : body,
+    sourceProfile,
+    page.incomplete
+  );
   const headings: ResearchDocumentData['headings'] = [],
     diagnostics: ResearchDiagnostic[] = [];
-  const ids = new Set<string>();
-  const suffixes = new Map<string, number>();
+  const headingId = page.headingId ?? createHeadingAllocator();
   let count = 0;
   const definitions = new Map<string, Ast>();
+  const declarations: Ast[] = [];
+  function sourcePoint(point: Point): Point {
+    const local = references
+      ? {
+          ...point,
+          line: point.line - references.lines,
+          offset: point.offset === undefined ? undefined : point.offset - references.raw.length,
+        }
+      : point;
+    return adjustBom ? includeBom(local) : local;
+  }
   const collect = (n: Ast, depth: number) => {
     if (++count > researchLimits.nodes || depth > researchLimits.depth) throw new Error('structure_limit');
-    if (adjustBom && n.position) {
-      n.position = { start: includeBom(n.position.start), end: includeBom(n.position.end) };
+    if ((adjustBom || references) && n.position) {
+      n.position = { start: sourcePoint(n.position.start), end: sourcePoint(n.position.end) };
     }
-    if (n.type === 'definition') definitions.set(str(n.identifier), n);
+    if (n.type === 'definition') {
+      // The article scanner must see every declaration, even when a later
+      // definition in a lookahead block has the same normalized identifier.
+      declarations.push(n);
+      definitions.set(str(n.identifier), n);
+    }
     for (const c of n.children ?? []) collect(c, depth + 1);
   };
   collect(tree, 0);
+  if (references) {
+    tree.children = (tree.children ?? []).filter((child) => {
+      if ((child.position?.start.offset ?? -1) >= 0) return true;
+      if (child.type !== 'definition' || (child.position?.end.offset ?? 1) > 0)
+        throw new Error('article_reference_boundary');
+      return false;
+    });
+  }
   const fallback = (n: Ast, code: string, inline = false): TipTapNode => {
     diagnostics.push({ code, line: n.position?.start.line ?? 1 });
     const raw = source.slice(n.position?.start.offset ?? 0, n.position?.end.offset ?? 0) || plain(n);
@@ -235,13 +290,9 @@ export function prepareResearchSource(
             .replace(/^-|-$/g, '') ||
           'section'
         }`;
-        let id = base,
-          suffix = suffixes.get(base) ?? 1;
-        while (ids.has(id)) id = `${base}-${++suffix}`;
-        suffixes.set(base, suffix);
+        const id = headingId(base, n.position);
         if (explicit && id !== base)
           diagnostics.push({ code: 'duplicate_heading_id', line: n.position?.start.line ?? 1 });
-        ids.add(id);
         headings.push({ id, title, level: Number(n.depth) });
         return node(
           'heading',
@@ -367,5 +418,5 @@ export function prepareResearchSource(
         ];
     }
   };
-  return { tree, metadata, convert, headings, diagnostics };
+  return { tree, metadata, convert, headings, diagnostics, declarations };
 }

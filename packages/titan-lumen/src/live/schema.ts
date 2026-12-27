@@ -23,6 +23,7 @@ export interface RangeRow {
   start_offset: number;
   end_offset: number;
   request_hash: string;
+  restored_from?: number | null;
 }
 
 export interface LumenAuthoringDatabase {

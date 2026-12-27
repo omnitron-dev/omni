@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
+import { sha256 } from './channels.js';
 import type { LiveEditChange, LiveEditCursor, LiveEditPage, LiveRangeEdit } from '../types.js';
 import type { RangeRow } from './schema.js';
 import type { DocumentRevision } from './live-edit.service.js';
 
-const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+export const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CURSOR_KEYS = new Set(['docId', 'afterRevision', 'afterHash', 'limit']);
 
 export function validCursor(cursor: LiveEditCursor): boolean {
@@ -39,12 +39,15 @@ export function applyRange(source: string, edit: LiveRangeEdit): string | undefi
   return next;
 }
 
-export function rangeRecord(corpus: string, author: string, edit: LiveRangeEdit): RangeRow {
+export function rangeRecord(corpus: string, author: string, edit: LiveRangeEdit, restoredFrom?: number): RangeRow {
   const { docId, baseRevision, baseHash, operationId, from, to, patch } = edit;
-  const request = JSON.stringify([corpus, docId, author, operationId, baseRevision, baseHash, from, to, patch]);
+  const request = restoredFrom === undefined
+    ? [corpus, docId, author, operationId, baseRevision, baseHash, from, to, patch]
+    : ['restore', corpus, docId, author, operationId, baseRevision, baseHash, restoredFrom, sha256(patch)];
   return {
     corpus, path: docId, revision: baseRevision + 1, author, operation_id: operationId,
-    start_offset: from, end_offset: to, request_hash: createHash('sha256').update(request).digest('hex'),
+    start_offset: from, end_offset: to, request_hash: sha256(JSON.stringify(request)),
+    ...(restoredFrom === undefined ? {} : { restored_from: restoredFrom }),
   };
 }
 
@@ -54,6 +57,10 @@ export function recordedChange(
   before: DocumentRevision, after: DocumentRevision, record: RangeRow, userId: string,
 ): LiveEditChange {
   const { start_offset: from, end_offset: to, operation_id: operationId } = record;
+  const restoredFrom = record.restored_from == null ? undefined : Number(record.restored_from);
+  if (restoredFrom !== undefined && (!Number.isSafeInteger(restoredFrom) || restoredFrom < 0 ||
+    restoredFrom >= before.revision || from !== 0 || to !== before.content.length))
+    throw new Error('Lumen restored range integrity check failed');
   const inserted = after.content.length - before.content.length + to - from;
   const patch = after.content.slice(from, from + inserted);
   const edit: LiveRangeEdit = {
@@ -63,7 +70,7 @@ export function recordedChange(
   if (Number(record.revision) !== after.revision || before.revision + 1 !== after.revision ||
     record.path !== before.docId || before.docId !== after.docId || record.author !== after.author ||
     !validRange(edit) || inserted < 0 || !patch.isWellFormed() || applyRange(before.content, edit) !== after.content ||
-    record.request_hash !== rangeRecord(record.corpus, after.author, edit).request_hash)
+    record.request_hash !== rangeRecord(record.corpus, after.author, edit, restoredFrom).request_hash)
     throw new Error('Lumen edit range integrity check failed');
   return {
     revision: after.revision, hash: after.hash, from, to, patch,

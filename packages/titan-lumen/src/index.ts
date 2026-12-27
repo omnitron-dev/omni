@@ -14,7 +14,7 @@ export {
   type DocumentState,
   type DocumentRevision,
 } from './live/live-edit.service.js';
-export { lumenAuthoringMigration, lumenCollaborationMigration } from './live/migration.js';
+export { lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration } from './live/migration.js';
 export { LIVE_EDIT_TASK } from './live/subscriptions.js';
 export { liveEditChannels } from './live/channels.js';
 export { createRedisLiveEditBus, type RedisLiveEditBus, type RedisLiveEditBusOptions } from './live/redis-bus.js';

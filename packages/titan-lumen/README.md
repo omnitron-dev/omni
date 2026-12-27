@@ -8,6 +8,7 @@ Lumen document services for Titan applications. The module exposes authorized re
 - Symbol contracts and theorem graphs.
 - Explicitly authorized playground execution.
 - Revision-checked editing backed by the application's database.
+- Paginated history, attributed revisions and conflict-checked restoration.
 - Authenticated WebSocket notifications with cursor recovery after reconnect.
 
 ## Quick start
@@ -31,11 +32,59 @@ An empty corpus returns empty results. A missing configured corpus is an error. 
 
 ## Authorization and editing
 
-Netron supplies the verified invocation identity. `getEditableDocument`, `readLiveEdits` and `saveLiveEdit` require `lumen.documents.write`. `executePlayground` independently requires `lumen.playground.execute`. Caller-supplied roles or extra arguments cannot grant those permissions.
+Netron supplies the verified invocation identity. Editing and revision history require `lumen.documents.write`. `executePlayground` independently requires `lumen.playground.execute`. Caller-supplied roles or extra arguments cannot grant those permissions.
 
-Without `liveEdit`, the service reads files and refuses edits. Durable authoring uses `liveEdit: { corpusId, connectionName }`, the existing `TitanDatabaseModule`, and PostgreSQL or file-backed SQLite. Apply `lumenAuthoringMigration` followed by `lumenCollaborationMigration` through the application's migration workflow before enabling collaborative editing. For an existing installation add the second migration to the migration list. It preserves existing documents and revisions. An unavailable store or missing schema is an error.
+Without `liveEdit`, the service reads files and refuses edits. Durable authoring uses `liveEdit: { corpusId, connectionName }`, the existing `TitanDatabaseModule`, and PostgreSQL or file-backed SQLite. Register these migrations in order through the application's migration workflow.
+
+1. `lumenAuthoringMigration` creates documents and immutable snapshots.
+2. `lumenCollaborationMigration` records exact edits and operation receipts.
+3. `lumenRevisionHistoryMigration` adds the nullable restoration source to receipts.
+
+On an existing database append missing migrations before enabling the new
+methods. The third migration preserves previous receipt hashes and snapshots.
+Its down migration refuses to discard the source of a committed restoration.
+An unavailable store or missing schema is an error.
 
 `getEditableDocument` returns the original source, revision and hash only when the caller can edit the whole document. Pass that source to Prism's `ResearchEditor.initialSource`, then save snapshot `getSource()` with `baseRevision` and `baseHash`. `saveLiveEdit` reports a conflict when those no longer match. Projected Markdown is for reading or export, not overwriting the original.
+
+## Review and restore a revision
+
+Use the authenticated `Lumen` proxy. Keep the head you reviewed when opening
+the history. If someone edits the document during review, a restore against
+that head reports a conflict.
+
+```ts
+const page = await lumen.listLiveRevisions({ docId, limit: 10 });
+const selected = await lumen.getLiveRevision({ docId, revision: selectedRevision });
+if (!selected || selected.revision >= page.headRevision) throw Error('Select an earlier revision');
+
+// After the user has reviewed the selected text and confirmed the restore
+const request = {
+  docId, revision: selected.revision, hash: selected.hash,
+  baseRevision: page.headRevision, baseHash: page.headHash,
+  operationId: crypto.randomUUID(),
+};
+const result = await lumen.restoreLiveRevision(request);
+```
+
+- `listLiveRevisions` returns `headRevision`, `headHash`, `revisions` and `more`.
+  Entries include `revision`, SHA-256 `hash`, UTF-8 `byteLength`, `updatedAt`
+  in milliseconds since the Unix epoch, the server-verified `author` ID and
+  `restoredFrom` when applicable. Revision zero has no author. A disk source
+  with no saved history uses `updatedAt: 0` for unknown time.
+- Pages run newest first. While `more` is true pass the last revision number
+  as the exclusive `beforeRevision`. The default page holds 20 entries and
+  the maximum is 50. Authorization examines at most 8 MiB of historical
+  text per page, so a short page can have a successor.
+- `getLiveRevision` adds `content` and `docId` or returns `null` for a missing
+  version. Each call checks access to the entire current and requested
+  sources. A page containing a restricted section fails with 403 before
+  revealing any metadata.
+- `restoreLiveRevision` verifies both revision/hash pairs and appends a new
+  revision. The server retrieves the exact text from storage, subject to the
+  document size limit. Collaborators receive one full-range replacement.
+  On a lost response, resend the exact request with the same operation ID.
+  On `conflict: true`, refresh and review the new head before another attempt.
 
 ## Collaborative editing
 

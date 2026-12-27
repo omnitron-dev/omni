@@ -8,7 +8,10 @@ import { DatabaseManager, sql, type DatabaseConnection } from '@omnitron-dev/tit
 import { MigrationRunner } from '@omnitron-dev/titan-database/migration';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 // Exercise the compiled package entry, including migration and public type exports.
-import { LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, type LumenAuthoringDatabase } from '@omnitron-dev/titan-lumen';
+import {
+  LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration,
+  type LumenAuthoringDatabase,
+} from '@omnitron-dev/titan-lumen';
 
 const author = { userId: 'postgres-qualified-author', roles: ['admin'] };
 const hash = (content: string) => createHash('sha256').update(content).digest('hex');
@@ -58,7 +61,9 @@ beforeAll(async () => {
   }, pool: { max: 1, acquireTimeoutMillis: 5000, idleTimeoutMillis: 1000 } };
   const manager = await connect();
   await expect(new LiveEditService({ corpusId: 'before-migration' }, manager).getDocument('guide.pdx')).rejects.toThrow('lumen_documents');
-  await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [lumenAuthoringMigration, lumenCollaborationMigration], {
+  await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
+    lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration,
+  ], {
     useTransactions: true, enforceChecksums: true,
   }).up();
   await closeConnections();
@@ -80,7 +85,9 @@ describe('durable authoring on real PostgreSQL', () => {
     const db = await manager.getConnection<LumenAuthoringDatabase>();
     const settings = await sql<{ engine: string; fsync: string; sync: string }>`select version() as engine, current_setting('fsync') as fsync, current_setting('synchronous_commit') as sync`.execute(db);
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
-    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration], { useTransactions: true, enforceChecksums: true }).up();
+    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration], {
+      useTransactions: true, enforceChecksums: true,
+    }).up();
     expect(await db.selectFrom('lumen_documents').selectAll().execute()).toEqual([]);
     const inspected = JSON.parse(execFileSync('docker', ['inspect', container!.name], { encoding: 'utf8' }))[0];
     expect(inspected.HostConfig).toMatchObject({ Memory: 512 * 1024 * 1024, NanoCpus: 1_000_000_000, PidsLimit: 128 });
@@ -134,6 +141,25 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(events).toHaveBeenCalledTimes(2);
     expect(await services[0]!.readLiveEdits({ docId, afterRevision: 0, afterHash: hash('') }, author))
       .toMatchObject({ changes: [{ revision: 1, patch: 'draft' }, { revision: 2, patch: 'revision' }], more: false });
+  });
+
+  it('restores one source exactly once across PostgreSQL connections and bigint modes', async () => {
+    const options = { corpusId: 'restore' };
+    const left = new LiveEditService(options, await connect({ coerceBigint: false }));
+    const right = new LiveEditService(options, await connect({ coerceBigint: true }));
+    const docId = 'restore.md', seed = '# Initial 🌍\r\nSource';
+    const head = await left.applyEdit({ docId, patch: 'new', mode: 'replace', baseRevision: 0, baseHash: hash(seed) }, author, seed);
+    const input = { docId, revision: 0, hash: hash(seed), baseRevision: 1, baseHash: head.hash!, operationId: 'receipt' };
+    const notified = vi.fn();
+    left.observeLiveEdits(notified);
+    right.observeLiveEdits(notified);
+    const [a, b] = await Promise.all([left.restoreLiveRevision(input, author), right.restoreLiveRevision(input, author)]);
+    expect(a).toEqual({ success: true, revision: 2, hash: hash(seed), content: seed });
+    expect(b).toEqual(a);
+    expect(notified).toHaveBeenCalledOnce();
+    expect((await left.listLiveRevisions({ docId, limit: 1 }, author)).revisions[0])
+      .toMatchObject({ revision: 2, restoredFrom: 0, byteLength: Buffer.byteLength(seed) });
+    expect(await right.getLiveRevision({ docId, revision: 2 }, author)).toMatchObject({ restoredFrom: 0, content: seed });
   });
 
   it('rolls back both tables and sends no event when a deferred constraint rejects COMMIT', async () => {

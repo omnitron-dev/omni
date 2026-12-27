@@ -66,3 +66,19 @@ export const lumenCollaborationMigration: Migration<LumenAuthoringDatabase> = {
     await db.schema.dropTable('lumen_document_ranges').execute();
   },
 };
+
+// Restoration shares the exact range ledger, operation namespace and FK.
+// Legacy writes and all previous records retain their original digest format.
+export const lumenRevisionHistoryMigration: Migration<LumenAuthoringDatabase> = {
+  name: 'lumen_003_revision_history',
+  checksum: createHash('sha256').update('lumen-authoring-v3:ranges+restored_from:bigint:null').digest('hex'),
+  async up(db) {
+    await db.schema.alterTable('lumen_document_ranges').addColumn('restored_from', 'bigint').execute();
+  },
+  async down(db) {
+    const used = await db.selectFrom('lumen_document_ranges').select('revision')
+      .where('restored_from', 'is not', null).executeTakeFirst();
+    if (used) throw new Error('Cannot remove Lumen restoration provenance from committed revisions');
+    await db.schema.alterTable('lumen_document_ranges').dropColumn('restored_from').execute();
+  },
+};

@@ -26,6 +26,11 @@ import type {
   LiveEditPayload,
   LiveEditResult,
   LiveEditSubscription,
+  LiveRevision,
+  LiveRevisionCursor,
+  LiveRevisionKey,
+  LiveRevisionPage,
+  LiveRevisionRestore,
   LiveSelectionUpdate,
   LiveSelectionResult,
   LumenEditableDocument,
@@ -268,6 +273,12 @@ export class LumenService implements LumenServiceContract {
       throw Errors.forbidden('The operation must enter through its published Netron method');
     }
     return invocation.auth;
+  }
+
+  private requireAuthor(method: keyof LumenServiceContract) {
+    const auth = this.requireMutation(method);
+    if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
+    return { userId: auth.userId, roles: auth.roles ?? [] };
   }
 
   private activeCorpusReads = 0;
@@ -574,12 +585,11 @@ export class LumenService implements LumenServiceContract {
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
   async getEditableDocument(path: string): Promise<LumenEditableDocument | null> {
     return this.withCorpusRead(async () => {
-      const actor = this.requireMutation('getEditableDocument');
+      const actor = this.requireAuthor('getEditableDocument');
       if (!isCanonicalDocumentPath(path, ALLOWED_DOC_EXTENSIONS) || !extname(path)) {
         throw Errors.badRequest('Editing requires a canonical document path with its extension');
       }
-      if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
-      return this.editableState(path, actor.roles ?? []);
+      return this.editableState(path, actor.roles);
     });
   }
 
@@ -778,9 +788,7 @@ export class LumenService implements LumenServiceContract {
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
   async readLiveEdits(cursor: LiveEditCursor): Promise<LiveEditPage> {
     return this.withCorpusRead(async () => {
-      const auth = this.requireMutation('readLiveEdits');
-      const actor = { userId: auth.userId, roles: auth.roles ?? [] };
-      if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
+      const actor = this.requireAuthor('readLiveEdits');
       const page = await this.liveEdit.readLiveEdits(cursor, actor);
       if (page) return page;
       // A disk seed has no history yet. Check access even on an empty cursor read.
@@ -793,10 +801,26 @@ export class LumenService implements LumenServiceContract {
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async listLiveRevisions(cursor: LiveRevisionCursor): Promise<LiveRevisionPage> {
+    const actor = this.requireAuthor('listLiveRevisions');
+    return this.withCorpusRead(() => this.liveEdit.listLiveRevisions(cursor, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async getLiveRevision(key: LiveRevisionKey): Promise<LiveRevision | null> {
+    const actor = this.requireAuthor('getLiveRevision');
+    return this.withCorpusRead(() => this.liveEdit.getLiveRevision(key, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult> {
+    const actor = this.requireAuthor('restoreLiveRevision');
+    return this.liveEdit.restoreLiveRevision(input, actor);
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
   async saveLiveEdit(payload: LiveEditPayload): Promise<LiveEditResult> {
-    const auth = this.requireMutation('saveLiveEdit');
-    const actor = { userId: auth.userId, roles: auth.roles ?? [] };
-    if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
+    const actor = this.requireAuthor('saveLiveEdit');
     return this.liveEdit.applyEdit(payload, actor, path => this.readDiskSource(path));
   }
 }

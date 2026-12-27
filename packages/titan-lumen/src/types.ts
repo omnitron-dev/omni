@@ -98,6 +98,48 @@ export interface LiveEditPage {
   reset?: true;
 }
 
+export interface LiveRevisionCursor {
+  docId: string;
+  /** Exclusive upper bound. Omit for the newest page. */
+  beforeRevision?: number;
+  limit?: number;
+}
+
+export interface LiveRevisionSummary {
+  revision: number;
+  hash: string;
+  updatedAt: number;
+  /** Revision zero is the initial source, with no attributed edit. */
+  author: string | null;
+  byteLength: number;
+  restoredFrom: number | null;
+}
+
+export interface LiveRevisionPage {
+  docId: string;
+  headRevision: number;
+  headHash: string;
+  revisions: LiveRevisionSummary[];
+  more: boolean;
+}
+
+export interface LiveRevisionKey {
+  docId: string;
+  revision: number;
+}
+
+export interface LiveRevision extends LiveRevisionKey, LiveRevisionSummary {
+  content: string;
+}
+
+export interface LiveRevisionRestore extends LiveRevisionKey {
+  /** Exact historical hash the user reviewed. */
+  hash: string;
+  baseRevision: number;
+  baseHash: string;
+  operationId: string;
+}
+
 export interface LiveEditSubscription {
   /** One fresh ID per subscription, scoped to its authenticated WebSocket peer. */
   subscriptionId: string;
@@ -228,6 +270,9 @@ export interface LumenServiceContract {
   getDocument(path: string): Promise<string | null>;
   getEditableDocument(path: string): Promise<LumenEditableDocument | null>;
   readLiveEdits(cursor: LiveEditCursor): Promise<LiveEditPage>;
+  listLiveRevisions(cursor: LiveRevisionCursor): Promise<LiveRevisionPage>;
+  getLiveRevision(key: LiveRevisionKey): Promise<LiveRevision | null>;
+  restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
   subscribeLiveEdits(input: LiveEditSubscription & { docId: string }): Promise<LiveEditSubscription>;
   updateLiveSelection(input: LiveSelectionUpdate): Promise<LiveSelectionResult>;
   unsubscribeLiveEdits(input: LiveEditSubscription): Promise<{ success: true }>;

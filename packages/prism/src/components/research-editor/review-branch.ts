@@ -8,11 +8,15 @@ export interface ResearchReviewCondition {
 export interface ResearchReviewBranch {
   readonly when: ResearchReviewCondition;
   readonly otherwise: readonly ResearchRouteStage[];
+  readonly matchedBranch?: ResearchReviewBranch;
+  readonly otherwiseBranch?: ResearchReviewBranch;
 }
+export const maxDepth = 3;
 export interface ResearchWorkflowBranch {
   readonly when: ResearchReviewCondition;
   readonly actual: number;
   readonly selected: 'primary' | 'otherwise';
+  readonly next?: ResearchWorkflowBranch;
 }
 export function validCondition(c: ResearchReviewCondition) {
   return (
@@ -22,22 +26,38 @@ export function validCondition(c: ResearchReviewCondition) {
     c.atLeast <= 2147483647
   );
 }
-export function branchOf(branch?: ResearchWorkflowBranch) {
+export function branchOf(
+  branch?: ResearchWorkflowBranch,
+  depth = 1,
+  measurements = new Map<string, number>()
+): ResearchWorkflowBranch | undefined {
   if (branch === undefined) return undefined;
   check(
-    branch &&
+    depth <= maxDepth &&
+      branch &&
       validCondition(branch.when) &&
       (branch.actual === 0 || positive(branch.actual)) &&
       branch.actual <= 2147483647 &&
       branch.selected === (branch.actual >= branch.when.atLeast ? 'primary' : 'otherwise')
   );
-  return Object.freeze({ ...branch, when: Object.freeze({ ...branch.when }) });
+  const metric = branch.when.metric;
+  check(!measurements.has(metric) || measurements.get(metric) === branch.actual);
+  measurements.set(metric, branch.actual);
+  const next = branchOf(branch.next, depth + 1, measurements);
+  return Object.freeze({ ...branch, when: Object.freeze({ ...branch.when }), ...(next && { next }) });
 }
 export const branchLabels = {
   sourceLength: 'Source length (UTF-16)',
   tableCount: 'Tables',
   formulaCount: 'Formulas',
   addBranch: 'Choose a path by document content',
+  splitPath: 'Split this path',
+  showUnfinished: 'Open unfinished path',
+  conditionLevel: (level: number) => 'Condition ' + level,
+  conditionLimit: 'Use at most three levels of conditions.',
+  nestedRemoval: 'Keep the first path and remove this condition and every condition below it?',
+  editCondition: 'Edit condition',
+  pathCount: (n: number) => n + ' paths',
   metric: 'Measure',
   atLeast: 'At least',
   primary: 'If matched',
@@ -52,6 +72,10 @@ export const branchLabels = {
   branchResult: (path: string, metric: string, actual: number, minimum: number) =>
     metric + ' ' + actual + (actual >= minimum ? ' ≥ ' : ' < ') + minimum + ' · ' + path,
 };
-export function branchSummary(b: ResearchWorkflowBranch, l: typeof branchLabels) {
-  return l.branchResult(l[b.selected], l[b.when.metric], b.actual, b.when.atLeast);
+export function branchSummary(b: ResearchWorkflowBranch, l: typeof branchLabels): string {
+  const steps: string[] = [];
+  for (let step: ResearchWorkflowBranch | undefined = b; step && steps.length < maxDepth; step = step.next) {
+    steps.push(l.branchResult(l[step.selected], l[step.when.metric], step.actual, step.when.atLeast));
+  }
+  return steps.join(' → ');
 }

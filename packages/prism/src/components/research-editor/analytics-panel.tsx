@@ -1,13 +1,27 @@
 'use client';
 
 import { useId, useState } from 'react';
-import { Box, Button, Stack, Typography } from '@mui/material';
+import { Box, Button, Stack, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
 import { branchLabels, branchSummary } from './review-branch.js';
 import { reviewMetrics, type ResearchReviewAnalytics } from './review-analytics.js';
 import { useReviewPage } from './use-review-page.js';
+import type { ResearchReviewOverview } from './review-overview.js';
 import type { ResearchWorkflow } from './workflow.js';
 
 export const analyticsLabels = {
+  scope: 'Report scope',
+  currentDocument: 'This document',
+  collection: 'All documents',
+  reviewCoverage: (reviewed: number, count: number) => reviewed + ' of ' + count + ' documents submitted',
+  totalRounds: (n: number) => (n === 1 ? '1 review round' : n + ' review rounds'),
+  activeQueue: 'In review',
+  readyQueue: 'Awaiting publication',
+  stageQueue: 'Work by stage',
+  timingOmitted: (n: number) => 'Rounds excluded from timing due to clock differences · ' + n,
+  groupHint: 'Up to ten stage names, ordered by open reviews, overdue reviews and average decision time.',
+  stageAverage: (n: number, time: string) => n + ' decided · ' + time + ' avg.',
+  collectionHint:
+    'Snapshot of accessible documents saved in this workspace. Refresh to include changes to other documents.',
   reviewInsights: 'Review analytics',
   roundsCaption: (count: number) => (count === 1 ? '1 round in this view' : count + ' rounds in this view'),
   averages: 'Average time to decision',
@@ -55,15 +69,7 @@ type Labels = typeof analyticsLabels & typeof branchLabels;
 const defaults: Labels = { ...branchLabels, ...analyticsLabels };
 const load = (api: ResearchWorkflow, before?: number) => api.analytics(before);
 
-export function ResearchReviewInsights({
-  report,
-  labels,
-}: {
-  report: ResearchReviewAnalytics;
-  labels?: Partial<Labels>;
-}) {
-  const l = { ...defaults, ...labels };
-  const m = reviewMetrics(report);
+function DecisionMetrics({ m, l }: { m: Omit<ReturnType<typeof reviewMetrics>, 'overdue'>; l: Labels }) {
   const duration = (ms: number | null) => (ms === null ? '—' : l.elapsedTime(ms));
   const summary = [
     [l.averages, duration(m.averageDecisionMs)],
@@ -71,16 +77,9 @@ export function ResearchReviewInsights({
     [l.decisionRatio, m.decisions ? m.approvals + ' / ' + m.decisions : '—'],
     [l.deadlinesMet, m.deadlines ? m.onTime + ' / ' + m.deadlines : '—'],
   ] as const;
-  const elapsed = (from: number, to = report.observedAt) => Math.max(0, to - from);
-  const longest = Math.max(
-    1,
-    ...report.rounds.flatMap((r) => (r.clockSkew ? [] : r.stages.map((s) => elapsed(s.openedAt, s.closedAt))))
-  );
   return (
-    <Stack spacing={1.25} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-      <Typography variant="caption" color="text.secondary">
-        {l.roundsCaption(m.rounds)} · {l.asOf(new Date(report.observedAt).toLocaleString())}
-      </Typography>
+    <>
+      {' '}
       <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 1 }}>
         {summary.map(([name, value], i) => (
           <Box key={i} sx={{ p: 1.25, borderRadius: 1, bgcolor: 'action.hover' }}>
@@ -104,6 +103,112 @@ export function ResearchReviewInsights({
       <Typography variant="caption" color="text.secondary">
         {l.decisionHelp}
       </Typography>
+    </>
+  );
+}
+
+export function ResearchReviewDashboard({
+  report: m,
+  labels,
+}: {
+  report: ResearchReviewOverview;
+  labels?: Partial<Labels>;
+}) {
+  const l = { ...defaults, ...labels };
+  const approvals = m.awaitingPublication + m.published;
+  const scale = Math.max(1, ...m.stages.map((stage) => stage.active));
+  return (
+    <Stack spacing={1.25} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+      <Typography variant="body2" sx={{ fontWeight: 600 }}>
+        {l.reviewCoverage(m.reviewedDocuments, m.documents)} · {l.totalRounds(m.rounds)}
+      </Typography>
+      <Typography variant="caption" color="text.secondary">
+        {l.asOf(new Date(m.observedAt).toLocaleString())} · {l.collectionHint}
+      </Typography>
+      <Stack direction="row" useFlexGap sx={{ gap: 1.5, flexWrap: 'wrap' }}>
+        <Typography variant="body2">
+          {l.activeQueue} <b>{m.active}</b>
+        </Typography>
+        <Typography variant="body2" color={m.overdue ? 'warning.main' : 'text.secondary'}>
+          {l.stageLate} <b>{m.overdue}</b>
+        </Typography>
+        <Typography variant="body2">
+          {l.readyQueue} <b>{m.awaitingPublication}</b>
+        </Typography>
+      </Stack>
+      {!!m.pendingVotes && <Typography variant="caption">{l.activeVotes(m.pendingVotes)}</Typography>}
+      <DecisionMetrics m={{ ...m, approvals, decisions: approvals + m.changesRequested }} l={l} />
+      {!!m.clockSkew && (
+        <Typography variant="caption" color="warning.main">
+          {l.timingOmitted(m.clockSkew)}
+        </Typography>
+      )}
+      {m.stages.length > 0 && (
+        <>
+          <Typography component="h4" variant="subtitle2">
+            {l.stageQueue}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            {l.groupHint}
+          </Typography>
+        </>
+      )}
+      {m.stages.map((stage) => (
+        <Box key={stage.label}>
+          <Stack direction="row" useFlexGap sx={{ justifyContent: 'space-between', gap: 0.5, flexWrap: 'wrap' }}>
+            <Typography variant="body2" sx={{ fontWeight: 600 }} dir="auto">
+              {stage.label}
+            </Typography>
+            <Typography variant="caption">
+              {l.activeQueue} {stage.active}
+            </Typography>
+          </Stack>
+          <Box aria-hidden sx={{ my: 0.5, height: 6, bgcolor: 'action.hover', borderRadius: 1, overflow: 'hidden' }}>
+            <Box sx={{ width: (100 * stage.active) / scale + '%', height: 1, bgcolor: 'primary.main' }}>
+              <Box
+                sx={{ width: (100 * stage.overdue) / (stage.active || 1) + '%', height: 1, bgcolor: 'warning.main' }}
+              />
+            </Box>
+          </Box>
+          <Typography variant="caption" color="text.secondary">
+            {l.stageAverage(
+              stage.decisions,
+              stage.averageDecisionMs === null ? '—' : l.elapsedTime(stage.averageDecisionMs)
+            )}
+          </Typography>
+          {!!stage.overdue && (
+            <Typography variant="caption" color="warning.main">
+              {' '}
+              · {l.stageLate} {stage.overdue}
+            </Typography>
+          )}
+        </Box>
+      ))}
+    </Stack>
+  );
+}
+
+export function ResearchReviewInsights({
+  report,
+  labels,
+}: {
+  report: ResearchReviewAnalytics;
+  labels?: Partial<Labels>;
+}) {
+  const l = { ...defaults, ...labels };
+  const m = reviewMetrics(report);
+  const duration = (ms: number | null) => (ms === null ? '—' : l.elapsedTime(ms));
+  const elapsed = (from: number, to = report.observedAt) => Math.max(0, to - from);
+  const longest = Math.max(
+    1,
+    ...report.rounds.flatMap((r) => (r.clockSkew ? [] : r.stages.map((s) => elapsed(s.openedAt, s.closedAt))))
+  );
+  return (
+    <Stack spacing={1.25} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+      <Typography variant="caption" color="text.secondary">
+        {l.roundsCaption(m.rounds)} · {l.asOf(new Date(report.observedAt).toLocaleString())}
+      </Typography>
+      <DecisionMetrics m={m} l={l} />
       <Typography component="h4" variant="subtitle2">
         {l.roundBreakdown}
       </Typography>
@@ -118,6 +223,7 @@ export function ResearchReviewInsights({
               {l.clockSkew}
             </Typography>
           )}
+          {r.outcome === 'active' && !r.stages.length && <Typography variant="caption">{l.activeVotes(1)}</Typography>}
           {r.templateLabel && (
             <Typography variant="caption" color="text.secondary">
               <bdi>{r.templateLabel}</bdi>
@@ -162,6 +268,7 @@ export function ResearchReviewInsights({
 }
 
 export function AnalyticsPanel({
+  overview,
   api,
   labels: l,
   snapshot,
@@ -169,18 +276,64 @@ export function AnalyticsPanel({
   api: ResearchWorkflow;
   labels: Labels;
   snapshot: string;
+  overview: boolean;
 }) {
   const panel = useId();
   const [open, toggle] = useState(false);
+  const [all, setAll] = useState(false);
   return (
     <Box component="section">
       <Button aria-controls={panel} aria-expanded={open} size="small" onClick={() => toggle(!open)}>
         {l.reviewInsights}
       </Button>
       <Box id={panel} hidden={!open}>
-        {open && <Pages api={api} labels={l} snapshot={snapshot} key={snapshot} />}
+        {open && (
+          <Stack spacing={1.5}>
+            {overview && (
+              <ToggleButtonGroup
+                size="small"
+                fullWidth
+                exclusive
+                value={all ? 'all' : 'one'}
+                aria-label={l.scope}
+                onChange={(_, next) => {
+                  if (next) setAll(next === 'all');
+                }}
+                sx={{ '& button': { textTransform: 'none', minWidth: 0 } }}
+              >
+                <ToggleButton value="one">{l.currentDocument}</ToggleButton>
+                <ToggleButton value="all">{l.collection}</ToggleButton>
+              </ToggleButtonGroup>
+            )}
+            {overview && all ? (
+              <Overview api={api} labels={l} snapshot={snapshot} />
+            ) : (
+              <Pages api={api} labels={l} snapshot={snapshot} key={snapshot} />
+            )}
+          </Stack>
+        )}
       </Box>
     </Box>
+  );
+}
+
+const loadOverview = (api: ResearchWorkflow) => api.overview();
+
+function Overview({ api, labels: l, snapshot }: { api: ResearchWorkflow; labels: Labels; snapshot: string }) {
+  const { page, failed, loading } = useReviewPage(api, undefined, snapshot, loadOverview);
+  return (
+    <Stack spacing={1} aria-busy={loading}>
+      {failed ? (
+        <Typography role="alert">{l.unavailableReport}</Typography>
+      ) : !loading && page ? (
+        <ResearchReviewDashboard report={page} labels={l} />
+      ) : (
+        <span role="status">…</span>
+      )}
+      <Button size="small" disabled={loading} onClick={() => api.invalidate()}>
+        {l.refreshReport}
+      </Button>
+    </Stack>
   );
 }
 

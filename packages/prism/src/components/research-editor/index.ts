@@ -91,7 +91,8 @@ export type { ResearchSelection, ResearchLiveSelection, ResearchPeerSelection, R
 
 export { ResearchNotificationCenter, type ResearchNotificationCenterProps } from './inbox.js';
 export { ResearchRouteBuilder, type ResearchRouteBuilderProps } from './route-builder.js';
-export { ResearchReviewInsights } from './analytics-panel.js';
+export { ResearchReviewInsights, ResearchReviewDashboard } from './analytics-panel.js';
+export type { ResearchReviewOverview } from './review-overview.js';
 export type { ResearchReviewBranch, ResearchReviewCondition, ResearchWorkflowBranch } from './review-branch.js';
 export {
   reviewMetrics as researchReviewMetrics,

@@ -132,13 +132,13 @@ export function validateReport(
  * withdrawn stages separate from decision-time and deadline denominators. */
 export function reviewMetrics(report: ResearchReviewAnalytics) {
   const rounds = report.rounds;
-  const stages = rounds.flatMap((r) => r.stages);
   const decisions = rounds.filter((r) => r.outcome !== 'active' && r.outcome !== 'withdrawn');
   const closed = rounds
     .flatMap((r) => (r.clockSkew ? [] : r.stages))
     .filter((s) => s.outcome === 'approved' || s.outcome === 'changesRequested');
   const timed = closed.filter((s) => s.dueAt !== undefined);
-  const active = stages.find((s) => s.outcome === 'active');
+  const open = rounds.find((r) => r.outcome === 'active');
+  const active = open?.stages.find((s) => s.outcome === 'active');
   const average = (durations: number[]) =>
     durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : null;
   const published = rounds.filter((r) => r.outcome === 'published');
@@ -157,7 +157,7 @@ export function reviewMetrics(report: ResearchReviewAnalytics) {
     ),
     onTime: timed.filter((s) => s.closedAt! <= s.dueAt!).length,
     deadlines: timed.length,
-    pendingVotes: active ? active.quorum - active.approvals : 0,
-    overdue: !!active && active.dueAt !== undefined && report.observedAt > active.dueAt,
+    pendingVotes: active ? active.quorum - active.approvals : open ? 1 : 0,
+    overdue: !!active && !open?.clockSkew && active.dueAt !== undefined && report.observedAt > active.dueAt,
   };
 }

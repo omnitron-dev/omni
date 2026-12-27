@@ -224,6 +224,12 @@ describe('Lumen push over native Netron WebSocket', () => {
         await alice.getByLabel('Stage name').fill('Mathematical review');
         await click(alice, '+ Choose a path by document content');
         await click(alice, 'Otherwise (1)');
+        await alice.getByLabel('Stage name').fill('Data review');
+        await click(alice, '+ Split this path');
+        await alice
+          .getByRole('group', { name: 'Condition 2', exact: true })
+          .getByRole('button', { name: 'Otherwise (1)' })
+          .click();
         await alice.getByLabel('Stage name').fill('Editorial review');
         await alice.getByLabel('Set a deadline').check();
         await alice.getByLabel('Time to review', { exact: true }).fill('2');
@@ -232,7 +238,7 @@ describe('Lumen push over native Netron WebSocket', () => {
         expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
         await click(alice, 'Save template');
         await alice.getByText(/^Template saved/).waitFor();
-        await alice.getByText('Formulas 0 < 1 · Otherwise', { exact: true }).waitFor();
+        await alice.getByText('Formulas 0 < 1 · Otherwise → Tables 0 < 1 · Otherwise', { exact: true }).waitFor();
         await click(alice, 'Submit for review');
         await click(alice, 'Auto-assign reviewers');
         const picked = alice.getByRole('combobox', { name: 'Reviewer for Editorial review', exact: true });
@@ -242,11 +248,24 @@ describe('Lumen push over native Netron WebSocket', () => {
         await alice.getByText('Decision recorded.').waitFor();
         await click(alice, 'Review analytics');
         await alice.getByText(/1 vote outstanding/).waitFor();
+        expect(await alice.getByRole('button', { name: 'All documents' }).count()).toBe(0);
+        const pat = await tab('pat', b.port);
+        await pat.setViewportSize({ width: 320, height: 740 });
+        await click(pat, 'Review & publication');
+        await click(pat, 'Review analytics');
+        await click(pat, 'All documents');
+        await pat.getByText(/2 of 2 documents submitted/).waitFor();
+        await pat.getByText('2 votes outstanding', { exact: true }).waitFor();
         await click(charlie, 'Review & publication');
         await click(charlie, 'Approve revision');
         await click(charlie, 'Confirm');
         await charlie.getByText('Decision recorded.').waitFor();
         await alice.getByText(/Revision 1 · #1 · Approved/).waitFor();
+        await pat.getByText('1 vote outstanding', { exact: true }).waitFor();
+        const overview = pat.getByRole('dialog');
+        expect(await overview.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await click(pat, 'This document');
+        await pat.getByText(/Revision 1 · #1 · Approved/).waitFor();
         expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
         expect(errors).toEqual([]);
       } finally {

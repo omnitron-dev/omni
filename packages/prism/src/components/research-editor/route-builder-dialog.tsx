@@ -93,6 +93,7 @@ export function RouteBuilderDialog({
             )}
             <ResearchRouteBuilder
               branching={!!flow.reviewTools?.branching}
+              nestedBranching={!!flow.reviewTools?.nestedBranching}
               designer={designer}
               labels={l}
               value={draft.value}

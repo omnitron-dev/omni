@@ -88,7 +88,7 @@ example, set **Measure** to **Formulas** and **At least** to 1. Under
 add the editorial check for articles without formulas. Each tab shows
 its own stage count and order. Save after both paths are valid.
 
-Each template supports one condition. Choose formulas, tables or source
+For each condition choose formulas, tables or source
 length in UTF-16 units. Each path allows up to eight stages and sixteen
 seats. Use distinct stage IDs across paths. For a custom designer with
 an existing primary route and an authorized copy editor role, supply
@@ -110,6 +110,33 @@ examples do not count towards formula or table totals. Changing the text
 requires a new preview. After submission, the history retains the choice
 for that revision. For older hosts pass `branching={false}` to the
 standalone builder. The built-in dialog checks `reviewTools.branching`.
+
+### Split a path again
+
+Select **Otherwise** in the example above. Change its stage to **Data
+review**. Choose **+ Split this path**, set **Tables** to **At least** 1
+and name its **Otherwise** stage **Editorial review**. A short prose
+article without tables or formulas now needs only an editorial review.
+
+```mermaid
+flowchart LR
+  A{Any formulas?} -->|Yes| M[Mathematical review]
+  A -->|No| B{Any tables?}
+  B -->|Yes| D[Data review]
+  B -->|No| E[Editorial review]
+```
+
+The parent stays visible above the condition you are editing. Select
+**Edit condition** to change its threshold. Each split keeps the current
+stages under **If matched** and adds an independent alternative. Select
+**Open unfinished path** to complete a hidden stage before saving.
+Removing a split asks for confirmation and keeps the original first path.
+
+Each template supports up to three levels and eight final paths. The
+preview and history display the actual measurement for each decision in
+order. The host signals support with `reviewTools.nestedBranching`.
+When building a custom screen, pass this flag to `nestedBranching` and
+follow the [nested template example](../../../../titan-lumen/WORKFLOW.md#refine-either-choice).
 
 ## Assign reviewers
 
@@ -155,6 +182,12 @@ the draft immediately. Publication still requires the publisher's action.
 **Reassign** replaces one person who has not voted. It preserves completed
 votes and the deadline. Review the updated route if an assignment changes
 while a decision is open. History retains a snapshot of every decision.
+
+If [automatic reassignment](../../../../titan-lumen/REBALANCING.md) is enabled,
+the same history shows the service account and reason for a transfer.
+Only pending votes can move. A transfer preserves the deadline, earlier
+votes and the document revision. Check the latest team before retrying
+a decision after a transfer.
 
 ## Delegate a review
 
@@ -239,10 +272,38 @@ function ReviewSummary({ report }: { report: ResearchReviewAnalytics }) {
 Pass translated `labels` to customize the panel. When `report.more` is true,
 pass `report.rounds.at(-1)!.first` to `api.analytics` to load the next page.
 
+### Compare all documents
+
+Publishers can open **Review analytics → All documents**. The report
+counts accessible submissions across the workspace. Check **In review**
+and **Overdue** to find waiting work. **Awaiting publication** counts
+approved rounds that a publisher can still process. **Work by stage**
+groups equal stage names across routes, largest open queue first. The
+orange part of each bar marks overdue reviews. Counts are also in text.
+
+The report refreshes on opening and after a workflow update to the open
+document. Choose **Refresh analytics** for changes to other documents.
+The timestamp identifies the snapshot. To render it outside the editor,
+load `await api.overview()` when `api.supportsOverview` and
+`reviewed.reviewTools?.overview` are both true. Clear the previous
+snapshot on logout, connection change or a failed authorization check.
+
+```tsx
+import {
+  ResearchReviewDashboard, type ResearchReviewOverview,
+} from '@omnitron-dev/prism/components/research-editor';
+
+function WorkspaceReviews({ report }: { report: ResearchReviewOverview }) {
+  return <ResearchReviewDashboard report={report} />;
+}
+```
+
+See [report scope and timing rules](../../../../titan-lumen/WORKFLOW.md#compare-reviews-across-the-corpus).
+
 ## Connect the editor
 
 Follow the [Netron setup](../../../README.md#collaborative-tiptap-editing-over-netron).
-Use the same role policy and migrations 001–013 on every writer. The host
+Use the same role policy and migrations 001–014 on every writer. The host
 controls the directory, document permissions and authenticated socket.
 Without a configured workflow the panel stays hidden.
 

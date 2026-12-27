@@ -1,5 +1,5 @@
 import { stageLabel } from './review-route.js';
-import { branchLabels, validCondition } from './review-branch.js';
+import { branchLabels, validCondition, maxDepth, type ResearchReviewBranch } from './review-branch.js';
 import { stageLabels } from './review-stages.js';
 import { operationId, positive } from './review-channel.js';
 import type { ResearchRouteDefinition, ResearchRouteDesigner, ResearchRouteStage } from './workflow.js';
@@ -84,8 +84,17 @@ export function designError(
   )
     return l.invalidName;
   const ids = new Set<string>();
-  if (value.branch && !validCondition(value.branch.when)) return l.invalidCondition;
-  for (const stages of value.branch ? [value.stages, value.branch.otherwise] : [value.stages]) {
+  const paths = [value.stages];
+  function visit(branch: ResearchReviewBranch | undefined, level: number): string | undefined {
+    if (branch === undefined) return undefined;
+    if (level > maxDepth) return l.conditionLimit;
+    if (!branch || !validCondition(branch.when) || !Array.isArray(branch.otherwise)) return l.invalidCondition;
+    paths.push(branch.otherwise);
+    return visit(branch.matchedBranch, level + 1) ?? visit(branch.otherwiseBranch, level + 1);
+  }
+  const issue = visit(value.branch, 1);
+  if (issue) return issue;
+  for (const stages of paths) {
     const names = new Set<string>();
     if (!stages.length || stages.length > 8 || seatCount({ ...value, stages }) > 16) return l.invalidSeats;
     for (const s of stages) {
@@ -111,10 +120,36 @@ export function designError(
 }
 export function trimmedRoute(route: ResearchRouteDefinition): ResearchRouteDefinition {
   const trim = (s: ResearchRouteStage) => ({ ...s, label: s.label.trim(), roles: [...s.roles] });
+  function copy(b: ResearchReviewBranch, level: number): ResearchReviewBranch {
+    if (level > maxDepth) throw Error(designLabels.conditionLimit);
+    return {
+      when: { ...b.when },
+      otherwise: b.otherwise.map(trim),
+      ...(b.matchedBranch && { matchedBranch: copy(b.matchedBranch, level + 1) }),
+      ...(b.otherwiseBranch && { otherwiseBranch: copy(b.otherwiseBranch, level + 1) }),
+    };
+  }
   return {
     ...route,
     label: route.label.trim(),
     stages: route.stages.map(trim),
-    ...(route.branch && { branch: { when: { ...route.branch.when }, otherwise: route.branch.otherwise.map(trim) } }),
+    ...(route.branch && { branch: copy(route.branch, 1) }),
   };
+}
+
+/** Jump to the affected leaf instead of asking an author to search the tree. */
+export function unfinishedPath(value: ResearchRouteDefinition, designer: ResearchRouteDesigner) {
+  function visit(
+    stages: readonly ResearchRouteStage[],
+    branch: ResearchReviewBranch | undefined,
+    path: boolean[]
+  ): boolean[] | undefined {
+    if (!branch) return designError({ id: value.id, label: value.label, stages }, designer) ? path : undefined;
+    if (path.length >= maxDepth || !validCondition(branch.when)) return path;
+    return (
+      visit(stages, branch.matchedBranch, [...path, false]) ??
+      visit(branch.otherwise, branch.otherwiseBranch, [...path, true])
+    );
+  }
+  return visit(value.stages, value.branch, []);
 }

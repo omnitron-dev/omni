@@ -16,6 +16,7 @@ import {
 export type { ResearchReviewStage, ResearchReviewSlot, ResearchReviewTemplate } from './review-route.js';
 import { verifiedSize } from './revisions.js';
 import { validateReport, type ResearchReviewAnalytics } from './review-analytics.js';
+import { validateOverview, type ResearchReviewOverview } from './review-overview.js';
 import { branchOf, type ResearchReviewBranch, type ResearchWorkflowBranch } from './review-branch.js';
 import type { ResearchCollaborationState } from './collaboration.js';
 
@@ -83,7 +84,13 @@ export interface ResearchRouteDefinition {
 }
 export type ResearchRouteReceipt = { success: true; templateId: string } | { success: false; conflict: true };
 export interface ResearchWorkflowState extends NamedRoute {
-  readonly reviewTools?: { readonly analytics: true; readonly autoAssign?: true; readonly branching?: true };
+  readonly reviewTools?: {
+    readonly analytics: true;
+    readonly autoAssign?: true;
+    readonly branching?: true;
+    readonly nestedBranching?: true;
+    readonly overview?: true;
+  };
   readonly designer?: ResearchRouteDesigner;
   readonly templates?: readonly ResearchReviewTemplate[];
   readonly docId: string;
@@ -144,6 +151,7 @@ export type ResearchReviewerProposal =
   | { success: false; conflict: true }
   | { success: false; unavailable: true };
 export interface ResearchWorkflowTransport {
+  getLiveReviewOverview?(input: Record<string, never>): Promise<ResearchReviewOverview>;
   getLiveReviewAnalytics?(input: { docId: string; beforeVersion?: number }): Promise<ResearchReviewAnalytics>;
   suggestLiveReviewers?(input: {
     docId: string;
@@ -311,7 +319,9 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
         tools &&
           tools.analytics === true &&
           (tools.autoAssign === undefined || tools.autoAssign === true) &&
-          (tools.branching === undefined || tools.branching === true)
+          (tools.branching === undefined || tools.branching === true) &&
+          (tools.nestedBranching === undefined || (tools.nestedBranching === true && tools.branching === true)) &&
+          (tools.overview === undefined || tools.overview === true)
       );
     if (branch) check(item.templateId && item.stages);
     const templates = item.templates === undefined ? undefined : templatesOf(item.templates);
@@ -366,6 +376,18 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
   }
   get supportsAnalytics() {
     return typeof this.rpc.getLiveReviewAnalytics === 'function';
+  }
+  get supportsOverview() {
+    return typeof this.rpc.getLiveReviewOverview === 'function';
+  }
+  async overview(): Promise<ResearchReviewOverview> {
+    const { workflow: flow } = this.current();
+    const load = this.rpc.getLiveReviewOverview;
+    check(flow?.reviewTools?.overview && load);
+    const result = await this.request(() => load.call(this.rpc, {}));
+    const next = this.current();
+    check(next.workflow === flow && !next.workflowError);
+    return validateOverview(result);
   }
   get supportsAutoAssign() {
     return typeof this.rpc.suggestLiveReviewers === 'function';

@@ -501,11 +501,18 @@ export function WorkflowControl({
                 />
               )}
               {!active &&
-                flow.version > 0 &&
+                (flow.version > 0 || (flow.reviewTools?.overview && api.supportsOverview)) &&
                 flow.reviewTools?.analytics &&
                 api.supportsAnalytics &&
                 current &&
-                key && <AnalyticsPanel api={api} labels={l} snapshot={key} />}
+                key && (
+                  <AnalyticsPanel
+                    api={api}
+                    labels={l}
+                    snapshot={key}
+                    overview={!!flow.reviewTools.overview && api.supportsOverview}
+                  />
+                )}
               <Box component="section" aria-label={l.approvalHistory}>
                 <Typography component="h3" variant="subtitle2">
                   {l.approvalHistory}

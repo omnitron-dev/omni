@@ -2,8 +2,10 @@
 
 import { useId, useRef, useState } from 'react';
 import { BranchControl } from './branch-control.js';
+import { routePath } from './route-path.js';
+import { maxDepth } from './review-branch.js';
 import { Autocomplete, Box, Button, ButtonBase, Stack, TextField, Typography } from '@mui/material';
-import { designError, designLabels, newStage, seatCount, type DesignLabels } from './route-design.js';
+import { designError, designLabels, newStage, seatCount, unfinishedPath, type DesignLabels } from './route-design.js';
 import { RouteTiming } from './route-timing.js';
 import type { ResearchRouteDefinition, ResearchRouteDesigner, ResearchRouteStage } from './workflow.js';
 
@@ -15,6 +17,7 @@ export interface ResearchRouteBuilderProps {
   labels?: Partial<DesignLabels>;
   disabled?: boolean;
   branching?: boolean;
+  nestedBranching?: boolean;
 }
 
 /** Ordered stages, parallel review inside each stage. Stage IDs survive edits and moves. */
@@ -26,11 +29,13 @@ export function ResearchRouteBuilder({
   labels,
   disabled = false,
   branching = true,
+  nestedBranching = branching,
 }: ResearchRouteBuilderProps) {
   const l = { ...designLabels, ...labels };
   const [selected, select] = useState(value.stages[0]?.id);
-  const [other, showOther] = useState(false);
-  const alternate = value.branch !== undefined && other;
+  const [choices, choose] = useState<boolean[]>([]);
+  const { levels, stages, edit, update } = routePath(value, choices);
+  const path = levels.map((level) => level.alternate);
   // A late input event must not alter a save whose acknowledgement is pending.
   const onChange = (next: ResearchRouteDefinition) => {
     if (!disabled) commit(next);
@@ -39,9 +44,7 @@ export function ResearchRouteBuilder({
   const drag = useRef<string | null>(null);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
   const name = useRef<HTMLInputElement>(null);
-  const stages = alternate ? value.branch!.otherwise : value.stages;
-  const updateStages = (next: readonly ResearchRouteStage[]) =>
-    onChange(alternate ? { ...value, branch: { ...value.branch!, otherwise: next } } : { ...value, stages: next });
+  const updateStages = (next: readonly ResearchRouteStage[]) => onChange(edit(next));
   const index = Math.max(
     0,
     stages.findIndex((s) => s.id === selected)
@@ -55,6 +58,7 @@ export function ResearchRouteBuilder({
     problem &&
     problem !== l.invalidCondition &&
     !designError({ id: value.id, label: value.label, stages }, designer, existing, l);
+  const unfinished = otherProblem ? unfinishedPath(value, designer) : undefined;
   const patch = (next: ResearchRouteStage) => updateStages(stages.map((s) => (s.id === next.id ? next : s)));
   const focus = (id: string) => {
     select(id);
@@ -115,21 +119,41 @@ export function ResearchRouteBuilder({
         helperText={nameError ? l.invalidName : undefined}
       />
       {(branching || value.branch) && (
-        <BranchControl
-          {...(value.branch && { branch: value.branch })}
-          primary={value.stages}
-          alternate={alternate}
-          select={showOther}
-          labels={l}
-          disabled={disabled}
-          designer={designer}
-          change={(branch) => {
-            const next = { ...value };
-            if (branch) next.branch = branch;
-            else delete next.branch;
-            onChange(next);
-          }}
-        />
+        <Stack spacing={1}>
+          {levels.map(({ branch, primary, alternate }, i) => (
+            <BranchControl
+              key={path.slice(0, i).join('/') + ':' + i}
+              level={i + 1}
+              compact={i < levels.length - 1}
+              branch={branch}
+              primary={primary}
+              alternate={alternate}
+              labels={l}
+              disabled={disabled}
+              select={(other) => choose([...path.slice(0, i), other])}
+              change={(next) => {
+                if (!next) choose(path.slice(0, i));
+                onChange(update(i, next));
+              }}
+            />
+          ))}
+          {(!levels.length || (nestedBranching && levels.length < maxDepth)) && (
+            <Button
+              size="small"
+              disabled={disabled}
+              sx={{ alignSelf: 'start' }}
+              onClick={() => {
+                const metric = (['formulaCount', 'tableCount', 'sourceLength'] as const).find((key) =>
+                  levels.every((item) => item.branch.when.metric !== key)
+                )!;
+                choose(path);
+                onChange(update(levels.length, { when: { metric, atLeast: 1 }, otherwise: [newStage(designer)] }));
+              }}
+            >
+              + {levels.length ? l.splitPath : l.addBranch}
+            </Button>
+          )}
+        </Stack>
       )}
       <Box
         sx={{
@@ -359,6 +383,21 @@ export function ResearchRouteBuilder({
         <Typography role="alert" variant="body2" color="error">
           {otherProblem ? l.invalidAlternate : problem}
         </Typography>
+      )}
+      {unfinished && (
+        <Button
+          size="small"
+          disabled={disabled}
+          sx={{ alignSelf: 'start' }}
+          onClick={() => {
+            const target = routePath(value, unfinished).stages;
+            choose(unfinished);
+            select((target.find((s) => !s.label.trim()) ?? target[0])?.id);
+            requestAnimationFrame(() => name.current?.focus());
+          }}
+        >
+          {l.showUnfinished}
+        </Button>
       )}
       <Typography variant="caption" color="text.secondary">
         {l.designNote}

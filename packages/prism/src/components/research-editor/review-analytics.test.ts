@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { reviewMetrics, validateReport, type ResearchReviewRound } from './review-analytics.js';
+import { validateOverview, type ResearchReviewOverview } from './review-overview.js';
 
 const base: ResearchReviewRound = {
   first: 1,
@@ -46,6 +47,51 @@ const pending: ResearchReviewRound = {
   stages: [{ id: 'panel', label: 'Panel', openedAt: 4500, dueAt: 4750, outcome: 'active', approvals: 1, quorum: 3 }],
 };
 const report = { docId: 'paper', rounds: [pending, skewed, dismissed, base], observedAt: 5000, more: false };
+it('counts independent votes and avoids overdue claims with inconsistent clocks', () => {
+  expect(reviewMetrics({ ...report, rounds: [{ ...pending, stages: [] }] })).toMatchObject({
+    pendingVotes: 1,
+    overdue: false,
+  });
+  expect(reviewMetrics({ ...report, rounds: [{ ...pending, clockSkew: true }] })).toMatchObject({
+    pendingVotes: 2,
+    overdue: false,
+  });
+});
+it('verifies summary counts and timing denominators before rendering an overview', () => {
+  const view: ResearchReviewOverview = {
+    observedAt: 5000,
+    documents: 3,
+    reviewedDocuments: 2,
+    rounds: 2,
+    active: 1,
+    awaitingPublication: 0,
+    published: 1,
+    changesRequested: 0,
+    withdrawn: 0,
+    overdue: 1,
+    pendingVotes: 2,
+    delegations: 1,
+    reassignments: 1,
+    onTime: 1,
+    deadlines: 1,
+    clockSkew: 0,
+    averageDecisionMs: 2000,
+    averagePublicationDelayMs: 600,
+    stages: [{ label: 'Proof', active: 1, overdue: 1, decisions: 1, averageDecisionMs: 2000 }],
+  };
+  expect(validateOverview(view)).toBe(view);
+  for (const changes of [
+    { documents: 1 },
+    { active: 0 },
+    { overdue: 0 },
+    { pendingVotes: -1 },
+    { onTime: 2 },
+    { stages: [...view.stages, ...view.stages] },
+    { averageDecisionMs: null },
+  ]) {
+    expect(() => validateOverview({ ...view, ...changes })).toThrow();
+  }
+});
 it('counts quorum once, separates publication wait, and excludes clock skew and active work from averages', () => {
   expect(publishedAt).toBe(2800);
   expect(reviewMetrics(report)).toEqual({

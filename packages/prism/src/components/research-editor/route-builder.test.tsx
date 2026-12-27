@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { TestWrapper } from '../../../tests/fixtures/test-utils.js';
 import type { ResearchRouteDefinition, ResearchWorkflow } from './workflow.js';
 import { RouteBuilderDialog, type RouteDraft } from './route-builder-dialog.js';
 import { ResearchRouteBuilder } from './route-builder.js';
-import { newRoute, designError, designLabels as l } from './route-design.js';
+import { newRoute, designError, designLabels as l, trimmedRoute } from './route-design.js';
+import { branchOf, branchSummary, type ResearchReviewBranch } from './review-branch.js';
 
 const designer = { version: 'a'.repeat(64), scheduling: true, escalations: true, reviewerRoles: ['editor', 'peer'] };
 const proof = {
@@ -75,6 +76,57 @@ it('preserves paths independently, validates the hidden path and confirms its re
   fireEvent.click(button(l.removeCondition));
   expect(latest()).toEqual(route);
 });
+it('edits and removes nested paths independently and goes straight to a hidden invalid leaf', () => {
+  const latest = mounted();
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const pick = (level: number, name: string) =>
+    fireEvent.click(within(screen.getByRole('group', { name: l.conditionLevel(level) })).getByRole('button', { name }));
+  const change = (value: string) => fireEvent.change(screen.getByLabelText(l.nameStage), { target: { value } });
+  click('+ ' + l.addBranch);
+  click(l.showUnfinished);
+  change('Short article');
+  click('+ ' + l.splitPath);
+  pick(2, 'Otherwise (1)');
+  change('  Short article without tables  ');
+  click('+ ' + l.splitPath);
+  expect(screen.queryByText('+ ' + l.splitPath)).toBeNull();
+  pick(1, 'If matched (2)');
+  change('New proof');
+  click(l.showUnfinished);
+  change('Brief');
+  expect(designError(latest(), designer)).toBeUndefined();
+  const saved = trimmedRoute(latest());
+  expect(saved.stages[0]).toMatchObject({ ...proof, label: 'New proof' });
+  expect(saved.branch!.otherwise[0]!.label).toBe('Short article');
+  expect(saved.branch!.otherwiseBranch).toMatchObject({
+    otherwise: [{ label: 'Short article without tables' }],
+    otherwiseBranch: { when: { metric: 'sourceLength' }, otherwise: [{ label: 'Brief' }] },
+  });
+  click(l.removeCondition);
+  click(l.removeCondition);
+  expect(latest().branch!.otherwiseBranch!.otherwiseBranch).toBeUndefined();
+  expect(latest().branch!.otherwiseBranch!.otherwise[0]!.label.trim()).toBe('Short article without tables');
+});
+
+it('bounds each decision trace and rejects contradictory measurements and reused identifiers', () => {
+  const when = { metric: 'formulaCount' as const, atLeast: 1 };
+  const step = { when, actual: 2, selected: 'primary' as const };
+  const second = { ...step, when: { ...when, atLeast: 4 }, selected: 'otherwise' as const };
+  const trace = branchOf({ ...step, next: second })!;
+  expect(branchSummary(trace, l)).toBe('Formulas 2 ≥ 1 · If matched → Formulas 2 < 4 · Otherwise');
+  expect(Object.isFrozen(trace.next?.when)).toBe(true);
+  expect(() => branchOf({ ...step, next: { ...second, actual: 1 } })).toThrow();
+  expect(() => branchOf({ ...step, next: { ...step, next: { ...step, next: step } } })).toThrow();
+  const root: ResearchReviewBranch = {
+    when,
+    otherwise: [{ ...proof, id: 'outer' }],
+    matchedBranch: { when, otherwise: [proof] },
+  };
+  expect(designError({ ...route, branch: root }, designer)).toBe(l.invalidName);
+  const deep = { ...root, otherwiseBranch: { ...root, otherwiseBranch: root } };
+  expect(designError({ ...route, branch: deep }, designer)).toBe(l.conditionLimit);
+});
+
 it('edits the grace period and removes both timers when a deadline is disabled', () => {
   const latest = mounted();
   fireEvent.click(screen.getByRole('button', { name: l.delayed }));

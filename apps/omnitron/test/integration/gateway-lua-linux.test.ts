@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ExecutionEngine } from '@xec-sh/core';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { readPrivateRecord } from '../../src/daemon/execution-journal.js';
 import { nodeConfigRoot, type ConfigFile } from '../../src/infrastructure/config-payload.js';
@@ -11,6 +11,7 @@ import { containerSpecHash, createContainer, disposeEngine } from '../../src/inf
 import {
   existingContainerProbes, nativeFingerprint, preservationDigest, reviewExistingContainers,
 } from '../../src/infrastructure/existing-containers.js';
+import { applyCheckoutGateway, confirmCheckoutGateway, reviewCheckoutGateway } from '../../src/infrastructure/gateway-checkout.js';
 import { luaFingerprint } from '../../src/infrastructure/gateway-lua.js';
 import { reverseLuaPair } from '../../src/infrastructure/gateway-lua-pair.js';
 import {
@@ -83,13 +84,50 @@ async function portalBuild(portal: string, name: string, text: string) {
   return { name, tree: await releaseTreeDigest(directory, true) };
 }
 
-it.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')(
-  'validates, reloads and returns a direct gateway on Linux, refusing to repeat an unacknowledged signal',
-  async () => {
-    expect(process.platform).toBe('linux');
+async function checkoutFixture(engine: ExecutionEngine, repository: string, directory: string) {
+  const git = async (...args: string[]) => {
+    const result = await engine.execute({ adapter: 'local', command: 'git', cwd: repository, shell: false,
+      args: ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', '-c', 'core.hooksPath=/dev/null', ...args],
+      envMode: 'replace', env: { PATH: process.env['PATH'] ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0' }, signal: AbortSignal.timeout(12_000), timeout: 0 });
+    expect(result.exitCode).toBe(0);
+    return result.stdout.trim();
+  };
+  const commit = async () => {
+    await git('add', '--', 'infra/nginx');
+    await git('commit', '-qm', 'Gateway configuration');
+    const sha = await git('rev-parse', 'HEAD');
+    expect(sha).toMatch(/^[a-f0-9]{40}$/);
+    return sha;
+  };
+  const location = path.join(directory, file);
+  const switchTo = async (sha: string) => {
+    await git('checkout', '-q', '--detach', sha);
+    await fs.chmod(location, 0o644);
+  };
+  // The private temporary home encloses the tree. Keep the actual bind
+  // searchable and pin both public and private modes regardless of umask.
+  for (const dir of [repository, path.dirname(directory), directory, path.dirname(location)])
+    await fs.chmod(dir, 0o755);
+  await git('init', '-q', '--object-format=sha1');
+  await fs.chmod(path.join(repository, '.git'), 0o700);
+  const sibling = path.join(directory, 'lua/unchanged.lua');
+  await fs.writeFile(sibling, 'return true;\n');
+  await fs.chmod(sibling, 0o644);
+  const a = await commit();
+  await fs.writeFile(location, rule(201));
+  const b = await commit();
+  await switchTo(a);
+  return { a, b, switchTo };
+}
+
+describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux OpenResty', () => {
+  async function exercise(origin: 'managed' | 'checkout') {
     const scope = { project: 'lua-' + randomUUID(), stack: 'qa' };
     const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gateway-linux-')));
-    const root = nodeConfigRoot(home, scope.project, scope.stack, 'gateway');
+    const repository = path.join(home, 'project');
+    const root = origin === 'managed' ? nodeConfigRoot(home, scope.project, scope.stack, 'gateway')
+      : path.join(repository, 'infra/nginx');
     const portal = path.join(home, 'portal');
     const link = 'current-' + scope.project + '-' + scope.stack;
     const configSha256 = hash(Object.entries({
@@ -120,12 +158,14 @@ it.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')(
         await fs.writeFile(location, entry.content);
         await fs.chmod(location, Number.parseInt(entry.mode, 8));
       }
+      const checkout = origin === 'checkout' ? await checkoutFixture(engine, repository, root) : undefined;
+      if (checkout) await fs.mkdir(path.join(home, '.omnitron'), { recursive: true, mode: 0o700 });
       const bind = path.join(root, 'lua');
       const inode = (await fs.stat(bind)).ino;
       const declaration = () => {
         const spec = withInfrastructureScope(scope.project, scope.stack, () => resolveGateway(
-          { image, configDir: '.', staticLinkRoot: portal, staticLinkName: link },
-          { host: '127.0.0.1', port: 6379, db: 0 }, root));
+          { image, configDir: checkout ? 'infra/nginx' : '.', staticLinkRoot: portal, staticLinkName: link },
+          { host: '127.0.0.1', port: 6379, db: 0 }, checkout ? repository : root));
         spec.ports = [];
         spec.network = 'none';
         spec.extraHosts = [];
@@ -173,6 +213,53 @@ it.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')(
         return group;
       };
 
+      await check(200, 'static-A', 0);
+      if (checkout) {
+        const journal = path.join(home, '.omnitron', 'gateway-reloads', id, 'checkout.json');
+        const changeCheckout = async (sourceCommit: string, targetCommit: string, retained: typeof created,
+          baseline: typeof review, before: GatewayWorkers, from: number, to: number, signals: number) => {
+          await checkout.switchTo(targetCommit);
+          const planned = declaration(), modulePath = path.join(root, file);
+          const materialized = await fs.stat(modulePath);
+          const change = { root: repository, commits: { sourceCommit, targetCommit }, retained: [retained], planned: [planned], baseline };
+          // The mount already exposes the target. Old workers still serve the
+          // source, even on return to the immutable Docker creation label.
+          expect((await reviewExistingContainers([planned], undefined, scope)).digest).toBeNull();
+          const plan = await reviewCheckoutGateway(change);
+          expect(plan.operation).toBe('reload');
+          expect(plan.group).toEqual({ ...before, sha256: hash(rule(to)) });
+          expect(await http('lua')).toBe(String(from));
+          const operation = luaFingerprint([change.commits, plan.generation, plan.observed.digest]);
+          await applyCheckoutGateway(change, plan, operation, verify);
+          await confirmCheckoutGateway({ change, plan, review: operation, verify });
+
+          // The caller still has its old baseline after durable confirmation.
+          // A stale plan must fail, and a fresh review can adopt the same workers.
+          await expect(applyCheckoutGateway(change, plan, operation, verify)).rejects.toThrow('review superseded');
+          const adopt = await reviewCheckoutGateway(change);
+          expect(adopt.operation).toBe('adopt');
+          expect(adopt.generation).not.toBe(plan.generation);
+          const adoption = luaFingerprint([change.commits, adopt.generation, adopt.observed.digest]);
+          await applyCheckoutGateway(change, adopt, adoption, verify);
+          await confirmCheckoutGateway({ change, plan: adopt, review: adoption, verify });
+          const group = await check(to, 'static-A', signals, before);
+          expect(group).toEqual(adopt.group);
+          expect(await readPrivateRecord(journal)).toMatchObject({ phase: 'confirmed', sourceCommit, targetCommit, operation, group });
+          expect(await receipt()).toBeNull();
+          expect(await fs.stat(modulePath)).toMatchObject({ ino: materialized.ino, ctimeMs: materialized.ctimeMs });
+          expect(await fs.readFile(modulePath, 'utf8')).toBe(rule(to));
+          expect(await attestGatewayModule(scope, planned, id, member.fingerprint, label)).toBe(true);
+          const accepted = await reviewExistingContainers([planned], undefined, scope);
+          expect(accepted.digest).toBeTruthy();
+          expect(accepted).toEqual(plan.observed);
+          return { planned, accepted, group };
+        };
+        const forward = await changeCheckout(checkout.a, checkout.b, created, review, first, 200, 201, 1);
+        const back = await changeCheckout(checkout.b, checkout.a, forward.planned, forward.accepted, forward.group, 201, 200, 2);
+        expect(back.accepted).toEqual(review);
+        return;
+      }
+
       const preview = async (from: number, to: number) => {
         const spec = declaration();
         const target = payload(to);
@@ -200,7 +287,6 @@ it.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')(
         return input;
       };
 
-      await check(200, 'static-A', 0);
       const invalid = await preview(200, 1000);
       const refused = { phase: 'refused', operation: invalid.input.operation };
       expect(await selectGatewayModule(invalid.input, verify)).toEqual(refused);
@@ -251,6 +337,14 @@ it.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')(
         await Promise.all([engine.dispose(), disposeEngine(), fs.rm(home, { recursive: true, force: true })]);
       }
     }
+  }
+
+  it('validates, reloads and returns managed and checkout gateways without repeating a signal', async () => {
+    expect(process.platform).toBe('linux');
+    // Each fixture owns its own native lifetime, journal and home. Leave the
+    // managed receiver's unacknowledged dispatch intact through teardown.
+    await exercise('managed');
+    await exercise('checkout');
     // A skipped or undiscovered test must not qualify the application job.
     const evidence = process.env['OMNITRON_TEST_EVIDENCE_DIR'];
     if (evidence) {
@@ -259,5 +353,5 @@ it.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')(
       await fs.mkdir(evidence, { recursive: true, mode: 0o700 });
       await fs.writeFile(path.join(evidence, 'gateway-lua-linux.sha'), commit, { flag: 'wx', mode: 0o600 });
     }
-  }, 240_000,
-);
+  }, 240_000);
+});

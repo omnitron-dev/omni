@@ -566,6 +566,48 @@ updates monitoring alone. Review the launch separately with
 `omnitron stack start acme dev --infrastructure preserve --dry-run` before
 any restart. The running backend must support `stack revalidate`.
 
+## Reloading a gateway Lua module from a local checkout
+
+Use `stack reload-gateway` when the working tree already contains the new
+module but the preserved gateway still has its original Docker label.
+The command requires an administrator, a CLI and backend with checkout reload
+support, and a running, independently owned local stack using the working tree.
+It does not write the checkout, restart applications, provision containers or
+change the selected release.
+
+1. Identify the approved source commit A from the previous deployment or Git
+   history. Supply its full lowercase commit ID. Omnitron reads A from the
+   local object database. The creation label proves the mounted bytes, but
+   cannot distinguish commits with identical mounted content.
+2. Confirm B is the current HEAD of the registered project. The index, file
+   modes and bytes under the gateway directory must match B. Only one existing
+   `lua/*.lua` module with mode `0644` and unmounted test scripts may differ.
+3. Preview, verify the exact gateway ID, module, generation and direction, then
+   pass the returned digest to the same command. Keep other lifecycle work
+   and source edits paused for this stack during the operation.
+
+```sh
+omnitron stack reload-gateway acme dev --from "$A" --to "$B"
+omnitron stack reload-gateway acme dev --from "$A" --to "$B" --review "$DIGEST"
+omnitron stack start acme dev --working-tree --infrastructure preserve --dry-run
+```
+
+The preview sends no signal. A reviewed `reload` checks the running owner,
+applications, watchers, native inventory, mount permissions and actual Lua
+bytes. It tests the OpenResty configuration before recording intent and
+sending one HUP. Confirmation requires the same master, complete retirement
+of the old worker group, stable replacements and a fresh preservation check.
+If the launch decision is `separate-review-required`, the saved application
+start approval remains unchanged. Review any new start separately.
+
+If a reply is lost, inspect the stack and request a fresh preview. A confirmed
+reload awaiting a monitor update appears as `adopt` and requires its own
+review. It sends no signal. An unresolved dispatch blocks further reloads.
+Keep the private journal and reconcile the actual gateway before proceeding.
+For rollback, first restore the approved A content through the project's
+normal Git workflow. Use B as the source and the resulting HEAD as the target.
+Preview and review the return independently, then repeat the preserve dry run.
+
 ## Starting with existing infrastructure
 
 For a newly built or previously published release on an independently owned local

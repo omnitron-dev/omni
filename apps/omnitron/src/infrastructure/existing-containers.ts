@@ -318,9 +318,28 @@ export function reviewPreservedInventory(scope: { project: string; stack: string
   return { digest: previous.digest, containers: structuredClone(previous.containers) };
 }
 
+/** A checkout already exposes the next bytes. Verify only identity, health and
+ * the immutable creation labels against the incumbent inventory here. This
+ * observation cannot issue a preservation receipt for the new declaration. */
+export async function verifyGatewayCreation(desired: readonly ResolvedContainer[], baseline: ExistingInfrastructureReview,
+  created: string): Promise<void> {
+  if (!baseline.scope || !baseline.digest || baseline.digest !== preservationDigest(desired, baseline) ||
+      !/^[0-9a-f]{16}$/.test(created) || desired.filter(c => c.labels['omnitron.service'] === 'gateway').length !== 1)
+    throw Error('Missing retained gateway declaration');
+  const original = desired.map(c => c.labels['omnitron.service'] === 'gateway' ? { ...c, configDigest: created } : c);
+  const { review } = await inspectInventory(original, existingContainerProbes, baseline.scope, undefined, true);
+  if (!review.digest || preservationDigest(desired, review) !== baseline.digest)
+    throw Error('Gateway creation label, native inventory or health changed');
+}
+
 /** Project the receipt and service states from a single complete Docker observation. */
-export async function inspectExistingInfrastructure(desired: readonly ResolvedContainer[], probes = existingContainerProbes,
-  scope?: { project: string; stack: string }, handoff?: ExistingInfrastructureReview):
+export function inspectExistingInfrastructure(desired: readonly ResolvedContainer[], probes = existingContainerProbes,
+  scope?: { project: string; stack: string }, handoff?: ExistingInfrastructureReview) {
+  return inspectInventory(desired, probes, scope, handoff, false);
+}
+
+async function inspectInventory(desired: readonly ResolvedContainer[], probes: ExistingContainerProbes,
+  scope: { project: string; stack: string } | undefined, handoff: ExistingInfrastructureReview | undefined, creationOnly: boolean):
   Promise<{ review: ExistingInfrastructureReview; state: InfrastructureState; verifiedHandoffOrder?: true;
     verifiedContainers?: Array<{ name: string; id: string }> }> {
   const review: ExistingInfrastructureReview = { protocol: 1, mode: 'preserve', digest: null, checks: [], containers: [] };
@@ -360,7 +379,7 @@ export async function inspectExistingInfrastructure(desired: readonly ResolvedCo
         const image = await probes.image(declaration.image);
         // A module-only reload never changes the creation label. Prove the
         // linked native lifetime and active workers, even on return to origin.
-        const moduleAttested = declaration.labels['omnitron.service'] === 'gateway' && !!declaration.configDigest &&
+        const moduleAttested = !creationOnly && declaration.labels['omnitron.service'] === 'gateway' && !!declaration.configDigest &&
           !!project && !!stack && await (await import('./gateway-lua-selection.js')).attestGatewayModule(
             { project, stack }, declaration, native['Id'], nativeFingerprint(native), native['Config']?.Labels?.['omnitron.spec-hash']);
         mismatch = configurationMismatch(declaration, native, image, moduleAttested);

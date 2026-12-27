@@ -225,6 +225,34 @@ export interface StackRevalidation {
   applied: boolean;
 }
 
+/** Both commits are local Git objects. The client cannot submit a path, file contents or a reload action. */
+export interface CheckoutGatewayRequest extends RuntimeStackScope {
+  sourceCommit: string;
+  targetCommit: string;
+  review?: string;
+}
+
+export function isCheckoutGatewayRequest(value: unknown): value is CheckoutGatewayRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const fields = ['project', 'stack', 'sourceCommit', 'targetCommit'];
+  if ('review' in value) fields.push('review');
+  const input = value as Partial<CheckoutGatewayRequest>;
+  return Reflect.ownKeys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key)) &&
+    typeof input.project === 'string' && !!input.project.trim() && typeof input.stack === 'string' && !!input.stack.trim() &&
+    typeof input.sourceCommit === 'string' && /^[0-9a-f]{40}$/.test(input.sourceCommit) &&
+    typeof input.targetCommit === 'string' && /^[0-9a-f]{40}$/.test(input.targetCommit) && input.sourceCommit !== input.targetCommit &&
+    (!('review' in input) || typeof input.review === 'string' && /^[0-9a-f]{64}$/.test(input.review));
+}
+
+export interface CheckoutGatewayReport extends StackRevalidation {
+  sourceCommit: string;
+  targetCommit: string;
+  file: string;
+  container: string;
+  generation: string;
+  operation: 'reload' | 'adopt';
+}
+
 export interface PlacementProvisionIntent {
   placementDigest: string;
   stopOperationId: string;

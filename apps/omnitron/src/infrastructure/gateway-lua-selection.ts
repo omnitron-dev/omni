@@ -6,7 +6,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { readPrivateRecord, writePrivateRecord } from '../daemon/execution-journal.js';
 import type { GatewayLuaPair, GatewayModuleInput, RuntimeStackScope as Scope } from '../shared/dto/project.js';
 import { homeDir } from '../shared/env-config.js';
-import { nodeConfigRoot, readConfigDirectory, type ConfigFile } from './config-payload.js';
+import { MAX_PAYLOAD_BYTES, nodeConfigRoot, readConfigDirectory, type ConfigFile } from './config-payload.js';
 import { containerSpecHash } from './container-runtime.js';
 import { gatewayDelta, gatewayFiles, gatewayMount, luaFingerprint } from './gateway-lua.js';
 import { validLuaPair } from './gateway-lua-pair.js';
@@ -24,12 +24,12 @@ type Receipt = {
   group: GatewayWorkers;
 };
 
-function location(scope: Scope, id: string) {
+export function gatewayLocation(scope: Scope, id: string) {
   if (![scope.project, scope.stack].every(s => /^[a-z0-9][a-z0-9-]{0,63}$/i.test(s)) || !/^[a-f0-9]{64}$/.test(id))
     throw Error('Invalid gateway receiver identity');
   const root = nodeConfigRoot(homeDir(), scope.project, scope.stack, 'gateway');
   const state = join(homeDir(), '.omnitron', 'gateway-reloads', id);
-  return { root, state, record: join(state, 'selection.json') };
+  return { root, state, record: join(state, 'selection.json'), checkout: join(state, 'checkout.json') };
 }
 
 async function directory(path: string, privateDir = false) {
@@ -46,7 +46,7 @@ async function writableDirectory(path: string, privateDir = false) {
   await fs.access(path, fs.constants.W_OK | fs.constants.X_OK);
 }
 
-async function checkJournalParent(state: string) {
+export async function checkJournalParent(state: string) {
   // A first review must not create the receipt directory. Check the nearest
   // existing parent, stopping at the daemon home that holds the config tree.
   for (const path of [state, dirname(state)]) {
@@ -58,24 +58,54 @@ async function checkJournalParent(state: string) {
   return writableDirectory(dirname(dirname(state)));
 }
 
+/** A JSON null or a truncated/removed record must never look like a first
+ * activation. Both publication modes share one container lock. */
+export async function readGatewayReceipt<T>(file: string) {
+  const exists = await fs.lstat(file).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!exists) return null;
+  const value = await readPrivateRecord<T>(file);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid gateway reload receipt');
+  return value;
+}
+
 async function checkPublicationParents(root: string, paths: string[]) {
   for (const parent of new Set(paths.map(file => dirname(join(root, file))))) await writableDirectory(parent);
 }
 
-async function readTree(root: string) {
+export async function readGatewayTree(root: string) {
+  let entries = 0, bytesLeft = MAX_PAYLOAD_BYTES;
+  let expected: Awaited<ReturnType<typeof fs.lstat>> | undefined;
   const tree = await readConfigDirectory(root, {
-    readdir: async dir => { await directory(dir); return fs.readdir(dir, { withFileTypes: true }); },
+    readdir: async dir => {
+      await directory(dir);
+      const children = await fs.readdir(dir, { withFileTypes: true });
+      entries += children.length;
+      if (entries > 1024) throw Error('Too many gateway configuration entries');
+      return children;
+    },
     stat: async path => {
       const st = await fs.lstat(path);
       if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || (st.mode & 0o7022) || st.size > 1024 * 1024)
         throw Error('Unsafe gateway file');
+      if ((bytesLeft -= st.size) < 0) throw Error('Gateway configuration too large');
+      expected = st;
       return st;
     },
     readFile: async path => {
-      const bytes = await fs.readFile(path);
-      const content = bytes.toString();
-      if (!Buffer.from(content).equals(bytes)) throw Error('Non-text gateway configuration');
-      return content;
+      const handle = await fs.open(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const st = await handle.stat();
+        if (!expected || !st.isFile() || expected.ino !== st.ino || expected.dev !== st.dev || expected.size !== st.size ||
+            expected.ctimeMs !== st.ctimeMs || st.nlink !== 1) throw Error('Gateway file changed before reading');
+        const bytes = Buffer.alloc(st.size);
+        if ((await handle.read(bytes)).bytesRead !== st.size || (await handle.stat()).ctimeMs !== st.ctimeMs)
+          throw Error('Gateway file changed during reading');
+        const content = bytes.toString();
+        if (!Buffer.from(content).equals(bytes)) throw Error('Non-text gateway configuration');
+        return content;
+      } finally { await handle.close(); }
     },
   });
   if (tree.skipped.length) throw Error('Incomplete gateway configuration');
@@ -86,8 +116,9 @@ const sum = (content: string) => createHash('sha256').update(content).digest('he
 const moduleHash = (files: ConfigFile[], file: string) => sum(files.find(entry => entry.path === file)!.content);
 
 async function accepted(scope: Scope, id: string, files: ConfigFile[], native: string) {
-  const { record, state } = location(scope, id);
-  const current = await readPrivateRecord<Receipt>(record);
+  const { record, state, checkout } = gatewayLocation(scope, id);
+  if (await readGatewayReceipt(checkout)) throw Error('Gateway is bound to a local checkout');
+  const current = await readGatewayReceipt<Receipt>(record);
   if (!current) return null;
   await directory(state, true);
   const { phase, pair, group, source, target, created } = current;
@@ -105,9 +136,14 @@ async function accepted(scope: Scope, id: string, files: ConfigFile[], native: s
  * lifetime can attest a later module. All other native checks still apply. */
 export async function attestGatewayModule(scope: Scope, declaration: ResolvedContainer, id: string, native: string,
   label: string | undefined) {
-  const { root, record } = location(scope, id);
-  if (!await readPrivateRecord<Receipt>(record)) return false;
-  const files = await readTree(root);
+  const { root, record, checkout } = gatewayLocation(scope, id);
+  if (await readGatewayReceipt(checkout)) {
+    if (await readGatewayReceipt(record)) throw Error('Ambiguous gateway receipts');
+    const { attestCheckoutGateway } = await import('./gateway-checkout.js');
+    return attestCheckoutGateway(scope, declaration, id, native, label);
+  }
+  if (!await readGatewayReceipt<Receipt>(record)) return false;
+  const files = await readGatewayTree(root);
   const receipt = await accepted(scope, id, files, native);
   if (!receipt || gatewayMount(files) !== declaration.configDigest ||
       containerSpecHash({ ...declaration, configDigest: receipt.created }) !== label ||
@@ -119,14 +155,14 @@ export async function attestGatewayModule(scope: Scope, declaration: ResolvedCon
 export async function previewGatewayModule(scope: Scope, declaration: ResolvedContainer,
   member: { id: string; fingerprint: string }, source: ConfigFile[], target: ConfigFile[]) {
   const delta = gatewayDelta(source, target);
-  const { root, state } = location(scope, member.id);
+  const { root, state } = gatewayLocation(scope, member.id);
   const mounts = declaration.volumes.filter(v => v.source === root || v.source.startsWith(root + '/') ||
     v.target === '/etc/nginx/lua' || v.target.startsWith('/etc/nginx/lua/'));
   const names = [['nginx.conf', '/etc/nginx/templates/nginx.conf'], ['docker-entrypoint.sh', '/docker-entrypoint.sh'],
     ['maintenance.html', '/etc/nginx/html/maintenance.html'], ['lua', '/etc/nginx/lua']] as const;
   if (mounts.length !== names.length || names.some(([name, path]) => !mounts.some(v => v.readonly && v.target === path &&
       (v.source === root + '/' + name || v.source === root + '/./' + name))) ||
-      declaration.configDigest !== delta.before || !isDeepStrictEqual(await readTree(root), delta.previous))
+      declaration.configDigest !== delta.before || !isDeepStrictEqual(await readGatewayTree(root), delta.previous))
     throw Error('Gateway mounts or current configuration changed');
   await checkJournalParent(state);
   await checkPublicationParents(root, delta.paths);
@@ -157,7 +193,7 @@ async function install(root: string, source: ConfigFile[], target: ConfigFile[])
       finally { await h.close(); }
     }
     try {
-      const live = (await readTree(root)).filter(f => join(root, f.path) !== temp);
+      const live = (await readGatewayTree(root)).filter(f => join(root, f.path) !== temp);
       if (!isDeepStrictEqual(live, expected)) throw Error('Gateway changed before publication');
       if (next) await fs.rename(temp, destination);
       else await fs.unlink(destination);
@@ -167,7 +203,7 @@ async function install(root: string, source: ConfigFile[], target: ConfigFile[])
     }
     expected = gatewayFiles([...expected.filter(f => f.path !== path), ...(next ? [next] : [])]);
   }
-  if (!isDeepStrictEqual(await readTree(root), delta.next)) throw Error('Gateway config publication unconfirmed');
+  if (!isDeepStrictEqual(await readGatewayTree(root), delta.next)) throw Error('Gateway config publication unconfirmed');
 }
 
 /** The caller has a live stop lease and a reviewed, immutable pair. Neither a
@@ -175,12 +211,12 @@ async function install(root: string, source: ConfigFile[], target: ConfigFile[])
 export async function selectGatewayModule(input: GatewayModuleInput, verify: () => Promise<void>) {
   const { pair, operation } = input, scope = { project: input.project, stack: input.stack };
   if (!validLuaPair(pair) || !/^[a-f0-9]{64}$/.test(operation)) throw Error('Invalid gateway review');
-  const { root, record, state } = location(scope, pair.container);
+  const { root, record, state } = gatewayLocation(scope, pair.container);
   await checkJournalParent(state);
   await fs.mkdir(state, { recursive: true, mode: 0o700 });
   await writableDirectory(state, true);
   return withKernelFileLock(join(state, 'lock'), async () => {
-    const source = await readTree(root), target = gatewayFiles(input.target);
+    const source = await readGatewayTree(root), target = gatewayFiles(input.target);
     if (luaFingerprint(target) !== pair.to) throw Error('Expected the reviewed gateway files');
     const prior = await accepted(scope, pair.container, source, pair.native);
     if (prior?.operation === operation) {
@@ -194,7 +230,7 @@ export async function selectGatewayModule(input: GatewayModuleInput, verify: () 
     if (delta.from !== pair.from || delta.file !== pair.file) throw Error('Gateway source changed');
     await verify();
     const group = await observeGateway(pair.container, pair.file, moduleHash(source, pair.file));
-    const actual = await readTree(root);
+    const actual = await readGatewayTree(root);
     if (!isDeepStrictEqual(actual, source) || luaFingerprint([scope, group, prior?.operation ?? null]) !== pair.generation ||
         !isDeepStrictEqual(await accepted(scope, pair.container, actual, pair.native), prior))
       throw Error('Gateway review superseded');
@@ -215,7 +251,7 @@ export async function selectGatewayModule(input: GatewayModuleInput, verify: () 
         throw Error('Gateway restoration unconfirmed', { cause: error });
       next.phase = 'refused';
     }
-    if (!isDeepStrictEqual(await readTree(root), next.phase === 'confirmed' ? target : source))
+    if (!isDeepStrictEqual(await readGatewayTree(root), next.phase === 'confirmed' ? target : source))
       throw Error('Gateway selection drifted before confirmation');
     await writePrivateRecord(record, next);
     return { operation, phase: next.phase };

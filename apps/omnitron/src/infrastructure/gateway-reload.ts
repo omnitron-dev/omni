@@ -247,3 +247,19 @@ export async function reloadGateway(id: string, file: string, sha256: string, be
     return gateway.reload(expected);
   });
 }
+
+/** A developer checkout already exposes the target file to the container.
+ * The source comes from the approved declaration, never a synthetic worker
+ * observation. Persist dispatch intent only after a successful config test. */
+export async function reloadMountedGateway(before: GatewayWorkers, verify: () => Promise<void>, record: () => Promise<void>) {
+  const expected = structuredClone(before);
+  return withGateway(expected.id, expected.file, expected.sha256, 'reload', async gateway => {
+    if (!isDeepStrictEqual(await gateway.current(), expected)) throw Error('Gateway changed before checkout validation');
+    await gateway.validate(expected);
+    await verify();
+    if (!isDeepStrictEqual(await gateway.current(), expected)) throw Error('Gateway changed before checkout reload');
+    await record();
+    if (!isDeepStrictEqual(await gateway.current(), expected)) throw Error('Gateway changed after checkout dispatch was recorded');
+    return gateway.reload(expected);
+  });
+}

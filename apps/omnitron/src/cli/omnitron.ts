@@ -691,6 +691,18 @@ stack
   });
 
 stack
+  .command('reload-gateway <project> <stack>')
+  .allowExcessArguments(false)
+  .description('Preview a local gateway Lua change between two checkout commits')
+  .requiredOption('--from <sha>', 'Full commit ID of the approved gateway configuration')
+  .requiredOption('--to <sha>', 'Full commit ID matching the mounted gateway configuration')
+  .option('--review <sha256>', 'Apply the exact reviewed gateway operation after a fresh inspection')
+  .structuredAction(async (projectName, stackName, options) => {
+    const { stackReloadGatewayCommand } = await import('../commands/stack.js');
+    await stackReloadGatewayCommand(projectName, stackName, options);
+  });
+
+stack
   .command('confirm-start <project> <stack>')
   .description('Confirm a previously selected release from its current recipient and running application generations')
   .requiredOption('--release <id>', 'Selected immutable release ID')

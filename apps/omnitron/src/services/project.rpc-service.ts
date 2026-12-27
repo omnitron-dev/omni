@@ -16,12 +16,14 @@ import { publicStackName, type ConfigurationImport } from '../project/configurat
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { VIEWER_ROLES, OPERATOR_ROLES, ADMIN_ROLES } from '../shared/roles.js';
-import { isDeploymentRecoveryInput } from '../shared/dto/project.js';
+import { isCheckoutGatewayRequest, isDeploymentRecoveryInput } from '../shared/dto/project.js';
 import type { ProjectService } from './project.service.js';
 import type { IProjectRpcService } from '../shared/dto/services.js';
 import type { DeployProgressRecord } from './remote-deployer.service.js';
 import type {
   CheckReleaseRequest,
+  CheckoutGatewayRequest,
+  CheckoutGatewayReport,
   PlanRecoveryQualificationRequest,
   ReviewedReleaseRequest,
   RuntimeStackScope,
@@ -271,6 +273,25 @@ export class ProjectRpcService {
       details: { stack: result.runtime.stack, review: result.digest, previous: result.previous, current: result.current, launch: result.launch },
     });
     return result;
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async reloadCheckoutGateway(data: CheckoutGatewayRequest): Promise<CheckoutGatewayReport> {
+    if (!isCheckoutGatewayRequest(data))
+      throw Errors.badRequest('Supply a project, stack, two distinct full commit IDs and optionally the exact gateway review digest');
+    const { protocol, scope, runtime, applied, digest, operation, sourceCommit, targetCommit, file, container, generation,
+      previous, current, launch, savedStart, currentStart, containers } = await this.projectService.reloadCheckoutGateway(data);
+    // Keep local Git paths, file contents and worker observations off the wire and out of the audit trail.
+    const evidence = { operation, sourceCommit, targetCommit, file, container, generation, previous, current, launch };
+    if (applied) await this.audit?.record({
+      action: 'project.infrastructure.reload-gateway', resourceType: 'project', resourceId: runtime.project,
+      details: { stack: runtime.stack, review: digest, ...evidence },
+    });
+    return {
+      protocol, applied, digest, ...evidence, savedStart, currentStart,
+      scope: { project: scope.project, stack: scope.stack }, runtime: { project: runtime.project, stack: runtime.stack },
+      containers: containers.map(({ name, id, changed }) => ({ name, id, changed })),
+    };
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

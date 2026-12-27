@@ -432,18 +432,42 @@ export class InfrastructureService {
     return reviewPreservedInventory(scope, this.desiredContainers, this.preservation, current);
   }
 
-  /** Keep the running monitor and its definition. A failed last inspection or policy write leaves both receipts intact. */
-  async revalidatePreservation(scope: { project: string; stack: string }, previous: string, current: string, commit: () => void): Promise<void> {
+  /** Retain the exact historical launch digest separately from a canonical
+   * Docker observation already proven during a backend handoff. */
+  gatewayBaseline(scope: { project: string; stack: string }) {
+    this.reviewRevalidation(scope);
+    return structuredClone(this.handoffObservations.get(this.preservation!) ?? this.preservation!);
+  }
+
+  /** A failed last inspection or policy write leaves both monitor receipts intact. */
+  async revalidatePreservation(scope: { project: string; stack: string }, previous: string, current: string, commit: () => void,
+    checkout?: import('./gateway-checkout.js').CheckoutTransition): Promise<void> {
     if (this.ownershipFrozen || this.reviewRevalidation(scope).digest !== previous)
       throw Error('Preserved infrastructure ownership changed during revalidation');
     this.ownershipFrozen = true;
     try {
       const drained = await Promise.allSettled([...this.activeSweeps, ...this.reconcileTasks.values()]);
       if (drained.some(result => result.status === 'rejected')) throw Error('An infrastructure observation failed during revalidation');
-      const { review, state } = await inspectExistingInfrastructure(this.desiredContainers, undefined, scope);
-      if (!state.ready || !review.digest || review.digest !== current || this.reviewRevalidation(scope, review).digest !== previous)
+      if (checkout) {
+        const { change, plan } = checkout;
+        if (!isDeepStrictEqual(this.desiredContainers, change.retained) ||
+            !isDeepStrictEqual(this.gatewayBaseline(scope), change.baseline) || plan.observed.digest !== current)
+          throw Error('Retained gateway allocation changed');
+        const { applyCheckoutGateway } = await import('./gateway-checkout.js');
+        await applyCheckoutGateway(change, plan, checkout.review, checkout.verify);
+      }
+      const desired = checkout?.change.planned ?? this.desiredContainers;
+      const { review, state } = await inspectExistingInfrastructure(desired, undefined, scope);
+      if (!state.ready || !review.digest || review.digest !== current ||
+          this.reviewRevalidation(scope, checkout ? undefined : review).digest !== previous)
         throw Error('Native infrastructure changed during revalidation');
+      if (checkout) {
+        await checkout.verify();
+        const { confirmCheckoutGateway } = await import('./gateway-checkout.js');
+        await confirmCheckoutGateway(checkout);
+      }
       commit();
+      if (checkout) this.desiredContainers = desired;
       this.preservation = review;
       delete this.state.preservationIssues;
       Object.assign(this.state, state);

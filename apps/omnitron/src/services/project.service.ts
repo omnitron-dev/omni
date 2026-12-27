@@ -1,6 +1,9 @@
 import { readColdBatch, reviewedColdStart, claimColdStart, type ColdStartPermit } from '../project/cold-stack-start.js';
 import { readRestartConfiguration, restartLaunchIntent } from '../project/runtime-restart.js';
 import { assertRenewalReceipt, preservedLaunchMaterial } from '../project/preservation-renewal.js';
+import { gatewayExecution } from '../project/gateway-execution.js';
+import { isCheckoutGatewayRequest, type CheckoutGatewayReport, type CheckoutGatewayRequest } from '../shared/dto/project.js';
+import type { CheckoutChange, CheckoutPlan } from '../infrastructure/gateway-checkout.js';
 import { assertAttemptedApplicationOwner, deferredRuntimeApplications, interruptedApplicationStack, type RuntimeApplicationResumeRequest } from '../project/deferred-runtime-apps.js';
 import type { RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import type { HostStartupObservation, IOmnitronInfraService } from '../shared/dto/services.js';
@@ -2399,6 +2402,82 @@ export class ProjectService extends EventEmitter {
     });
   }
 
+  /** Explicitly reload one already-mounted local module. Unlike a release
+   * receiver, a checkout owns its files and remains the only writer of them. */
+  async reloadCheckoutGateway(input: CheckoutGatewayRequest): Promise<CheckoutGatewayReport> {
+    if (!isCheckoutGatewayRequest(input)) throw Error('Invalid gateway checkout request');
+    const { sourceCommit, targetCommit, review } = input;
+    const scope = { project: input.project, stack: input.stack };
+    return this.withInfrastructureOwnership(async () => {
+      await this.requireNoColdBatch();
+      const runtime = await this.resolveProjectStack(scope, { readOnly: true });
+      const { project, stack } = runtime;
+      const registration = this.registry.get(project);
+      const config = this.getLoadedConfig(project);
+      const declaration = config && this.resolveStack(config, project, stack);
+      if (!registration?.registeredAt || !config || !declaration || declaration.type !== 'local' || declaration.managedOrigin ||
+          !ownsStackInfrastructure(declaration) || this.placement(project, stack) || this.localSelection(project, stack).read().release)
+        throw Error('A checkout reload requires a registered local working tree with its own infrastructure');
+      this.assertStartAuthority(runtime, declaration);
+      const { registeredAt, path: root } = registration;
+      const savedStart = this.infrastructurePolicy(project, stack, declaration)?.review;
+      const owner = this.infraManager.getInstance(project, stack);
+      const allocation = this.infraManager.getPortAllocation(project, stack);
+      if (!savedStart || !owner || !allocation) throw Error('A reviewed preserved allocation is required');
+      const assertAuthority = () => {
+        this.migrations.assertIdle();
+        const current = this.registry.get(project);
+        if (current?.registeredAt !== registeredAt || current?.path !== root ||
+            !isDeepStrictEqual(this.registry.resolveStack(scope), runtime) || this.getLoadedConfig(project) !== config ||
+            this.placement(project, stack) || this.localSelection(project, stack).read().release ||
+            this.infraManager.getInstance(project, stack) !== owner || this.infraManager.getPortAllocation(project, stack) !== allocation ||
+            this.infrastructurePolicy(project, stack, declaration)?.review !== savedStart)
+          throw Error('Stack registration or authority changed during checkout reload');
+      };
+      const prior: { digest: string; start?: string } = { digest: owner.reviewRevalidation(runtime).digest };
+      const applications = this.resolveStackApps(declaration, config).map(app => app.name);
+      const execution = await gatewayExecution(this.orchestrator, runtime, applications);
+      const { reviewCheckoutGateway } = await import('../infrastructure/gateway-checkout.js');
+      const commits = { sourceCommit, targetCommit };
+      const projection: { change?: CheckoutChange; plan?: CheckoutPlan } = {};
+      const start = await this.reviewStackStartIntent(project, stack, { workingTree: true, infrastructure: 'preserve' }, {
+        prior, checkout: async planned => {
+          const change = { commits, root, planned, retained: owner.getDesiredContainers(), baseline: owner.gatewayBaseline(runtime) };
+          const plan = await reviewCheckoutGateway(change);
+          Object.assign(projection, { change, plan });
+          return plan.observed;
+        },
+      });
+      const { plan, change } = projection;
+      if (!plan || !change || !plan.observed.digest || !start.digest || !prior.start || start.targets.length !== 1 ||
+          start.targets[0]?.node !== 'local' || start.targets[0].infrastructure !== plan.observed)
+        throw Error('Cannot prove the checkout, native gateway and preserved working-tree launch');
+      const { generation, operation, binding, group } = plan;
+      const launch = savedStart === start.digest ? 'unchanged' : savedStart === prior.start ? 'renew' : 'separate-review-required';
+      const evidence = { scope, runtime, ...commits, file: binding.file, container: group.id, generation, operation,
+        previous: prior.digest, current: plan.observed.digest, savedStart, currentStart: start.digest, launch } as const;
+      const digest = stackDefinitionFingerprint(['omnitron/checkout-gateway/v1', registeredAt, execution, evidence]);
+      const verify = async () => {
+        if (execution !== await gatewayExecution(this.orchestrator, runtime, applications))
+          throw Error('Gateway application owner or generation changed');
+        assertAuthority();
+      };
+      await verify();
+      if (review !== undefined) {
+        if (review !== digest) throw Error('Gateway checkout review changed. Request a fresh preview.');
+        await this.nodeStackStop.withRunningGateway(runtime, async () => {
+          await this.drainHostedProvisioning(runtime);
+          await this.infraManager.revalidatePreservation(runtime, owner, evidence.previous, evidence.current, () => {
+            assertAuthority();
+            if (launch === 'renew') this.renewPreservedStart(runtime, savedStart, evidence.currentStart);
+          }, { change, plan, review, verify });
+        });
+      }
+      const containers = plan.observed.containers.map(({ name, id }) => ({ name, id, changed: id === group.id }));
+      return { protocol: 1, ...evidence, containers, digest, applied: review !== undefined };
+    });
+  }
+
   private renewPreservedStart(scope: RuntimeStackScope, previous: string, current: string) {
     this.daemonStateStore.kvUpdateSync<{ mode: 'preserve'; review: string }>(
       this.infrastructurePolicyKey(scope.project, scope.stack), held => {
@@ -2410,6 +2489,7 @@ export class ProjectService extends EventEmitter {
   private async reviewStackStartIntent(project: string, stackName: string, options: StackStartOptions = {}, context: {
     retained?: RuntimeRestartStack | undefined; prepare?: boolean;
     prior?: { digest: string; start?: string };
+    checkout?: (planned: CheckoutChange['planned']) => Promise<CheckoutPlan['observed']>;
     remoteSource?: Awaited<ReturnType<ProjectService['preparedRemoteRelease']>>;
     gatewayPair?: GatewayPairReview;
     directPreview?: { serving: string; pair: import('../shared/dto/project.js').DirectGatewayPair };
@@ -2477,7 +2557,10 @@ export class ProjectService extends EventEmitter {
       if (applicationOnly) {
         report.targets.push({ node: 'local', applicationOnly: true });
       } else if (stack.type === 'local') {
-        const infrastructure = await this.infraManager.reviewPreservation(project, stackName, stack, effective ?? {}, definitions, this.registry.get(project)!.path);
+        const directory = this.registry.get(project)!.path;
+        const infrastructure = context.checkout
+          ? await context.checkout(await this.infraManager.planStack(project, stackName, stack, effective ?? {}, definitions, directory))
+          : await this.infraManager.reviewPreservation(project, stackName, stack, effective ?? {}, definitions, directory);
         report.targets.push({ node: 'local', infrastructure });
       } else {
         const services = await this.collectDeclaredServices(project, stack, config, { definitions });

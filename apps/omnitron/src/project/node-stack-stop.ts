@@ -100,7 +100,7 @@ export class NodeStackStop {
   }
   assertMutable(scope?: StackExecutionScope): void {
     if (scope ? this.gatewayChanges.has(stackExecutionKey(scope)) : this.gatewayChanges.size)
-      throw Error('A gateway transition owns the stopped allocation');
+      throw Error('A gateway transition owns the allocation');
     const records = this.records();
     const keys = scope ? [stackExecutionKey(scope)] : Object.keys(records);
     for (const key of keys) {
@@ -110,14 +110,34 @@ export class NodeStackStop {
       }
     }
   }
-  /** Scope an in-place reload to the exact completed application stop.
-   * Re-observe the stopped owner and every retained container under the fence. */
-  async withStoppedGateway<T>(scope: StackExecutionScope, stop: string, id: string, inventory: string, work: () => Promise<T>) {
+  private async withGateway<T>(scope: StackExecutionScope, work: (key: string) => Promise<T>) {
     const key = stackExecutionKey(scope);
     this.assertMutable(scope);
     if (this.preparing) throw Error('A stop review is in progress');
     this.gatewayChanges.add(key);
-    try {
+    try { return await work(key); }
+    finally { this.gatewayChanges.delete(key); }
+  }
+
+  /** Reserve a running local allocation before draining earlier provisioning.
+   * The caller must recheck the owner generations around the native effect. */
+  withRunningGateway<T>(scope: StackExecutionScope, work: () => Promise<T>) {
+    return this.withGateway(scope, async key => {
+      const record = this.records()[key];
+      if (this.recipient || (record?.phase === 'prepared' &&
+          (!Number.isSafeInteger(record.plan.expiresAt) || record.plan.expiresAt >= Date.now())))
+        throw Error('A local gateway requires independent ownership without a pending stop');
+      const execution = await this.ports.execution.inspectStackExecution(scope);
+      if (execution.phase !== 'running' || stackExecutionKey(execution) !== key || !execution.apps.length)
+        throw Error('A local gateway requires the running stack');
+      return work();
+    });
+  }
+
+  /** Scope an in-place reload to the exact completed application stop.
+   * Re-observe the stopped owner and every retained container under the fence. */
+  withStoppedGateway<T>(scope: StackExecutionScope, stop: string, id: string, inventory: string, work: () => Promise<T>) {
+    return this.withGateway(scope, async key => {
       const record = this.records()[key], plan = record?.plan, result = record?.receipt;
       const apps = result?.applications;
       if (!stop || !plan || record?.phase !== 'stopped' || record.suspended || record.provisioned || !plan.keepInfrastructure ||
@@ -136,8 +156,8 @@ export class NodeStackStop {
           stackExecutionKey(now.execution) !== stackExecutionKey(apps) || now.definition !== plan.definition ||
           provisionedInventory(now.containers) !== inventory || !isDeepStrictEqual(this.records()[key], record))
         throw Error('Stopped gateway ownership changed');
-      return await work();
-    } finally { this.gatewayChanges.delete(key); }
+      return work();
+    });
   }
 
   completedStop(scope: StackExecutionScope): { plan: NodeStackStopPlan; receipt: NodeStackStopReceipt } {

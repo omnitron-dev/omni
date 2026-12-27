@@ -10,8 +10,9 @@ import { assertPreparationReceipt, migrationHistoryAdvice, observeStackStart, pr
 import { log, table, note, prism } from '@xec-sh/kit';
 import { createDaemonClient, LONG_REQUEST_TIMEOUT, isRequestTimeout } from '../daemon/daemon-client.js';
 import { MAX_STARTUP_MS } from '../infrastructure/container-lifecycle.js';
+import { gatewayLuaModule } from '../infrastructure/gateway-lua-pair.js';
 import { FIRST_WRITE_PHYSICAL_TIMEOUT_MS, isLostRpcAcknowledgement, type IProjectRpcService, type IOmnitronNodesService } from '../shared/dto/services.js';
-import { stackStartRefusals, type DeploymentRecoveryInput, type ReleaseAdmission } from '../shared/dto/project.js';
+import { isCheckoutGatewayRequest, stackStartRefusals, type DeploymentRecoveryInput, type ReleaseAdmission } from '../shared/dto/project.js';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { emitJson, emitError, emitStep, emitSuccess, emitInfo, isJsonMode } from './output.js';
 import { shellEscape } from '../shared/shell-escape.js';
@@ -225,6 +226,46 @@ export async function stackRevalidateCommand(project: string, stack: string, opt
     if (/Unknown member: ['"]revalidateStack['"]/.test((error as Error)?.message ?? ''))
       emitError('The connected backend does not support stack revalidation. Check omnitron status and update the backend before retrying. No containers were changed.');
     else emitError(error);
+    process.exitCode = 1;
+  } finally { await client.disconnect(); }
+}
+
+export async function stackReloadGatewayCommand(project: string, stack: string, options: {
+  from: string; to: string; review?: string;
+}): Promise<void> {
+  const { from: sourceCommit, to: targetCommit, review } = options;
+  const request = { project, stack, sourceCommit, targetCommit, ...(review !== undefined && { review }) };
+  if (!isCheckoutGatewayRequest(request)) {
+    emitError('Supply a project, stack, distinct full lowercase commit IDs for --from and --to, and a lowercase SHA-256 for --review if provided.');
+    process.exitCode = 1;
+    return;
+  }
+  const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
+  try {
+    const service = await client.service<IProjectRpcService>('OmnitronProject');
+    const report = await service.reloadCheckoutGateway(request);
+    if (report?.protocol !== 1 || report.scope?.project !== project || report.scope.stack !== stack ||
+        report.sourceCommit !== sourceCommit || report.targetCommit !== targetCommit ||
+        (report.operation !== 'reload' && report.operation !== 'adopt') || typeof report.file !== 'string' || !gatewayLuaModule.test(report.file) ||
+        ![report.digest, report.container, report.generation].every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)) ||
+        report.applied !== (review !== undefined) || (review !== undefined && report.digest !== review)) {
+      emitError('The backend did not confirm the requested gateway operation. Inspect the gateway before continuing.', { outcome: 'unknown' });
+      process.exitCode = 1;
+      return;
+    }
+    if (emitJson(report)) return;
+    emitInfo(`Gateway ${report.operation} · ${report.file} · container ${report.container}`);
+    emitInfo(`${sourceCommit} → ${targetCommit} · generation ${report.generation}`);
+    if (report.launch === 'separate-review-required') emitInfo('Application startup needs a separate review.');
+    if (report.applied) emitSuccess('Gateway operation confirmed · ' + report.digest);
+    else emitInfo('Preview only. Run the same command with --review ' + report.digest + ' to confirm.');
+  } catch (error) {
+    const message = (error as Error)?.message;
+    if (/Unknown member: ['"]reloadCheckoutGateway['"]/.test(message ?? ''))
+      emitError('The connected backend does not support checkout gateway reloads.');
+    else if (review !== undefined && (isRequestTimeout(error) || isLostRpcAcknowledgement(error)))
+      emitError('Gateway confirmation was lost. Inspect the gateway and request a fresh preview without --review.', { outcome: 'unknown' });
+    else emitError(message || 'Gateway operation unavailable.');
     process.exitCode = 1;
   } finally { await client.disconnect(); }
 }

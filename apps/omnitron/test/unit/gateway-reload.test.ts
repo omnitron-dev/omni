@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { GatewayValidationRefused, observeGateway, reloadGateway, type GatewayWorkers } from '../../src/infrastructure/gateway-reload.js';
+import { GatewayValidationRefused, observeGateway, reloadGateway, reloadMountedGateway, type GatewayWorkers } from '../../src/infrastructure/gateway-reload.js';
 
 type Command = { command: string; args: string[]; adapter: string; shell: boolean; signal: AbortSignal };
 const engine = vi.hoisted(() => ({ execute: vi.fn(), dispose: vi.fn() }));
@@ -94,6 +94,86 @@ async function mounted() {
   state.sha = next;
   return { state, before, reload: () => settle(reloadGateway(id, file, next, before)) };
 }
+
+async function checkout() {
+  const state = fixture();
+  state.sha = next;
+  const before = await settle(observeGateway(id, file, next));
+  const phases: string[] = [];
+  state.validation = () => { phases.push('validate'); return output('', ok); };
+  const verify = vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, 1)); phases.push('verify'); });
+  const record = vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, 1)); phases.push('record'); });
+  state.afterSignal = () => { phases.push('signal'); state.workers = fresh(); };
+  return { state, before, phases, verify, record, reload: () => settle(reloadMountedGateway(before, verify, record)) };
+}
+
+it('reloads an already mounted checkout SHA only after validation, fresh verification and durable intent', async () => {
+  const { before, phases, reload } = await checkout();
+  expect(before.sha256).toBe(next);
+  const after = await reload();
+  expect(phases).toEqual(['validate', 'verify', 'record', 'signal']);
+  expect(after).toEqual({ ...before, workers: [{ pid: 31, start: '310' }, { pid: 32, start: '320' }] });
+  expect(before.workers).toEqual([{ pid: 21, start: '210' }, { pid: 22, start: '220' }]);
+});
+
+it('leaves the checkout untouched when OpenResty rejects validation or the reviewed SHA changes', async () => {
+  const { state, verify, record, reload } = await checkout();
+  state.validation = () => output('', failed, 1);
+  await expect(reload()).rejects.toBeInstanceOf(GatewayValidationRefused);
+  state.validation = () => { state.sha = old; return output('', ok); };
+  await expect(reload()).rejects.toThrow('mounted Lua');
+  expect(verify).not.toHaveBeenCalled();
+  expect(record).not.toHaveBeenCalled();
+  expect(state.hup).toBe(0);
+});
+
+it('avoids even a configuration test on a changed checkout and refuses drift while recording dispatch', async () => {
+  for (const change of [{ sha: old }, { workers: fresh() }]) {
+    const stale = await checkout();
+    Object.assign(stale.state, change);
+    await expect(stale.reload()).rejects.toThrow(/mounted Lua|changed before checkout validation/);
+    expect(stale.state.tests).toBe(0);
+    expect(stale.record).not.toHaveBeenCalled();
+    expect(stale.state.hup).toBe(0);
+
+    const { state, record, reload } = await checkout();
+    record.mockImplementationOnce(async () => { Object.assign(state, change); });
+    await expect(reload()).rejects.toThrow(/mounted Lua|changed after checkout dispatch/);
+    expect(record).toHaveBeenCalledOnce();
+    expect(state.hup).toBe(0);
+  }
+});
+
+it('rechecks checkout bytes, master, workers and rendered configuration after verifying the source', async () => {
+  for (const change of [{ sha: old }, { masterPid: 999 }, { workers: fresh() }, { conf: '9'.repeat(64) }]) {
+    const { state, verify, record, reload } = await checkout();
+    verify.mockImplementationOnce(async () => { Object.assign(state, change); });
+    await expect(reload()).rejects.toThrow(/mounted Lua|changed/);
+    expect(verify).toHaveBeenCalledOnce();
+    expect(record).not.toHaveBeenCalled();
+    expect(state.hup).toBe(0);
+  }
+});
+
+it('never signals the mounted gateway when checkout verification or intent publication fails', async () => {
+  const { state, verify, record, reload } = await checkout();
+  verify.mockRejectedValueOnce(Error('checkout changed'));
+  await expect(reload()).rejects.toThrow('checkout changed');
+  expect(record).not.toHaveBeenCalled();
+  record.mockRejectedValueOnce(Error('journal write failed'));
+  await expect(reload()).rejects.toThrow('journal write failed');
+  expect(record).toHaveBeenCalledOnce();
+  expect(state.hup).toBe(0);
+});
+
+it('records and dispatches at most once when the checkout reload acknowledgement is lost', async () => {
+  const { state, phases, reload } = await checkout();
+  state.reply = () => { throw Error('lost acknowledgement'); };
+  await expect(reload()).rejects.toThrow('outcome is unknown');
+  expect(phases).toEqual(['validate', 'verify', 'record', 'signal']);
+  expect(state.hup).toBe(1);
+  expect(state.workers).toEqual(fresh());
+});
 
 it('rejects invalid IDs, checksums and all paths except one Lua basename before touching Docker', async () => {
   for (const name of ['../lua/test.lua', 'lua/dir/test.lua', 'lua/../test.lua', '/lua/test.lua', 'lua/test.sh', 'lua/$(id).lua',

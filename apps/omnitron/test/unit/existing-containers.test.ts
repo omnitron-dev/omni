@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existingContainerMismatch, existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, preservationDigest,
-  preservationIssues, reconcileLegacyContainer, reviewExistingContainers } from '../../src/infrastructure/existing-containers.js';
+  preservationIssues, reconcileLegacyContainer, reviewExistingContainers, verifyGatewayCreation } from '../../src/infrastructure/existing-containers.js';
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
@@ -252,6 +252,81 @@ describe('preservation from actual Docker resources', () => {
       await expect(InfrastructureService.validateHandoff(snapshot)).rejects.toThrow('changed during handoff');
       expect(inspect).toHaveBeenCalledOnce();
     });
+  });
+
+  describe('gateway creation evidence after a retained configuration change', () => {
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    async function retainedGateway() {
+      const gateway = fixture(), database = fixture(), created = '1'.repeat(16);
+      gateway.desired.name = 'sample-dev-gateway';
+      gateway.desired.labels['omnitron.service'] = 'gateway';
+      gateway.desired.configDigest = created;
+      gateway.desired.volumes = [{ source: '/checkout/infra/nginx/lua', target: '/etc/nginx/lua', readonly: true }];
+      gateway.native.Name = '/' + gateway.desired.name;
+      gateway.native.Id = 'd'.repeat(64);
+      gateway.native.Mounts = [{ Type: 'bind', Name: '', Source: '/checkout/infra/nginx/lua', Destination: '/etc/nginx/lua', RW: false }];
+      gateway.native.Config.Labels = { ...gateway.desired.labels, 'omnitron.spec-hash': containerSpecHash(gateway.desired) };
+      const members = [gateway, database], desired = members.map(member => member.desired);
+      vi.spyOn(existingContainerProbes, 'inventory').mockImplementation(async () => ({
+        containers: members.map(member => ({ name: member.desired.name, id: member.native.Id })),
+      }));
+      const inspect = vi.spyOn(existingContainerProbes, 'inspect').mockImplementation(async () => members.map(member => member.native));
+      vi.spyOn(existingContainerProbes, 'image').mockResolvedValue(gateway.image);
+      const selection = await import('../../src/infrastructure/gateway-lua-selection.js');
+      const attest = vi.spyOn(selection, 'attestGatewayModule').mockResolvedValue(false);
+      const original = await reviewExistingContainers(desired);
+      expect(original.digest).toBeTruthy();
+      gateway.desired.configDigest = '2'.repeat(16);
+      expect((await reviewExistingContainers(desired)).digest).toBeNull();
+      // A prior reload changed the retained declaration, never Docker's label.
+      attest.mockResolvedValue(true);
+      const baseline = await reviewExistingContainers(desired);
+      expect(baseline.digest).toBeTruthy();
+      expect(baseline.digest).not.toBe(original.digest);
+      expect(baseline.containers).toEqual(original.containers);
+      attest.mockClear();
+      inspect.mockClear();
+      const verify = (digest = created) => verifyGatewayCreation(desired, baseline, digest);
+      return { gateway, database, verify, attest, inspect, desired, baseline };
+    }
+
+    it('proves the immutable creation label without granting a new preservation receipt', async () => {
+      const { verify, attest, inspect, desired, baseline } = await retainedGateway();
+      const retained = structuredClone({ desired, baseline });
+      await expect(verify()).resolves.toBeUndefined();
+      expect(inspect).toHaveBeenCalledExactlyOnceWith(desired.map(container => container.name));
+      expect(attest).not.toHaveBeenCalled();
+      expect({ desired, baseline }).toEqual(retained);
+    });
+
+    it('never substitutes a retained digest or a module receipt for the original creation label', async () => {
+      const { verify, gateway, attest } = await retainedGateway();
+      await expect(verify(gateway.desired.configDigest!)).rejects.toThrow(/creation label/);
+      gateway.native.Config.Labels['omnitron.spec-hash'] = containerSpecHash(gateway.desired);
+      await expect(verify()).rejects.toThrow(/creation label/);
+      expect(attest).not.toHaveBeenCalled();
+    });
+
+    it('requires the same approved declaration before inspecting any member', async () => {
+      const { verify, database, inspect } = await retainedGateway();
+      database.desired.network = 'another_default';
+      await expect(verify()).rejects.toThrow(/retained gateway declaration/);
+      expect(inspect).not.toHaveBeenCalled();
+    });
+
+    for (const member of ['gateway', 'database'] as const) {
+      type Native = ReturnType<typeof fixture>['native'];
+      it.each([
+        ['replacement', (native: Native) => { native.Id = 'e'.repeat(64); }],
+        ['restart', (native: Native) => { native.State.StartedAt = '2026-11-11T00:00:00Z'; }],
+        ['health failure', (native: Native) => { native.State.Health.Status = 'unhealthy'; }],
+      ])('rejects ' + member + ' %s despite the correct creation label', async (_name, change) => {
+        const retained = await retainedGateway();
+        change(retained[member].native);
+        await expect(retained.verify()).rejects.toThrow(/native inventory or health/);
+      });
+    }
   });
 
   it('preserves the exact anonymous image volume across a stack restart review', async () => {

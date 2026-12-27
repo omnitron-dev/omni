@@ -5,7 +5,8 @@ export type * from './flow-runtime.js';
 export type { InstalledReleaseInspection, InstalledArtifactObservation, InstalledReleaseCandidate } from './installed-release.js';
 import type { TopologyScope, TopologySpec, TopologyDraft, TopologyPlan, TopologyInventory, TopologyWorkspace } from './topology.js';
 export type { TopologyScope, TopologySpec, TopologyDraft, TopologyPlan, TopologyInventory, TopologyWorkspace, TopologyChange, TopologyIssue } from './topology.js';
-import type { CheckReleaseRequest, PlanRecoveryQualificationRequest, ProjectTopology, ReviewedReleaseRequest } from './project.js';
+import type { CheckReleaseRequest, CheckoutGatewayRequest, CheckoutGatewayReport, PlanRecoveryQualificationRequest, ProjectTopology, ReviewedReleaseRequest } from './project.js';
+export type { CheckoutGatewayRequest, CheckoutGatewayReport } from './project.js';
 export type { FirstWriteInspection, InspectFirstWrite, PrepareRehearsalRequest, PrepareRehearsalResult } from './first-write.js';
 export type { MigrationRehearsalResult, RehearseMigrationsRequest } from './first-write.js';
 export { FIRST_WRITE_PHYSICAL_TIMEOUT_MS } from './first-write.js';
@@ -412,6 +413,7 @@ export interface IProjectRpcService {
   addProject(data: { name: string; path: string }): Promise<IProjectInfo>;
   updateProject(data: { name: string; path?: string }): Promise<IProjectInfo>;
   refreshInfrastructureOwnership(data: { project: string; stack: string }): Promise<{ released: string[]; adopted: string[] }>;
+  reloadCheckoutGateway(data: CheckoutGatewayRequest): Promise<CheckoutGatewayReport>;
   removeProject(data: { name: string }): Promise<{ success: boolean }>;
 
   // --- Apps (Viewer) ---

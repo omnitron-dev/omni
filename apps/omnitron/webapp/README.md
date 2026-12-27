@@ -114,6 +114,32 @@ also needs the stack inventory. Unmatched remote processes stay outside
 the project charts. With only snapshot access, the system page shows how
 many handles reported recently.
 
+### Arrange a dashboard
+
+In **Dashboard Builder**, press `/` and combine words from a panel title,
+metric, application filter or width. Escape in the search field clears
+the filter. The saved layout and the readings stay unchanged.
+
+Choose **Edit layout** to see the complete panel order, including panels
+hidden by the search. Live refresh pauses while this editor is open.
+Use the arrows on a row or press Alt + ↑ or Alt + ↓ to move it. To jump
+directly to another position, select the panel, enter **Position** and
+choose **Apply to draft**. **Undo** reverses the most recent edit,
+including removal. **Save layout** writes the draft to this browser.
+Cancel and confirm **Discard** to leave the saved layout unchanged.
+
+If another tab changes the layout, copy **Draft layout JSON** before
+closing the editor. Once the latest layouts appear, open **Dashboard
+options → Import layout** to keep the draft as a separate dashboard.
+The Console checks the stored version before saving. Browsers with Web
+Locks also prevent simultaneous writes from two Console tabs.
+If browser storage is unavailable, export the layout before leaving.
+
+CPU and memory panels total online applications only. A dash means there
+is no measured total. A panel marked **Read access required** can be
+arranged and saved without granting access to its data. Project history
+uses confirmed stack mappings and the node registry for remote sources.
+
 ### Follow a failing request
 
 Expand an entry in **Logs**. **View trace logs** keeps the current log scope.

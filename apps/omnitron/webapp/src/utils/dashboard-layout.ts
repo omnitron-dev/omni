@@ -37,6 +37,23 @@ export interface DashboardPanel {
   size: Size;
   config: { metric?: StatMetric; app?: string };
 }
+export function panelSource(type: PanelType, metric?: StatMetric) {
+  if (type === 'cpu-chart' || type === 'memory-chart') return 'history';
+  if (type === 'alert-summary') return 'alerts';
+  if (type === 'daemon-info' || (type === 'stat' && metric === 'uptime')) return 'status';
+  return 'apps';
+}
+
+export function panelReading({ type, config }: DashboardPanel) {
+  return type === 'stat' ? STAT_METRICS[config.metric ?? 'online_apps'] : PANEL_TYPES[type];
+}
+
+export function matchesPanel(panel: DashboardPanel, query: string) {
+  const text = [panel.title, panelReading(panel), PANEL_TYPES[panel.type], PANEL_SIZES[panel.size], panel.config.app]
+    .join(' ').toLowerCase();
+  return query.trim().toLowerCase().split(/\s+/).every(word => text.includes(word));
+}
+
 export interface DashboardConfig {
   id: string;
   name: string;

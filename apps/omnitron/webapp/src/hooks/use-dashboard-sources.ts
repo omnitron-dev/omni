@@ -5,7 +5,7 @@ import { usePolledResource, type PolledResource } from './use-polled-resource';
 import type { PollState } from 'src/utils/poll-runner';
 import { shownApps } from 'src/utils/app-address';
 import { METRIC_WINDOWS, metricScope } from 'src/utils/metric-series';
-import type { DashboardConfig } from 'src/utils/dashboard-layout';
+import { panelSource, type DashboardConfig } from 'src/utils/dashboard-layout';
 import type { ChartData, DashboardSources } from 'src/components/dashboard-panels';
 
 function reading<T>(resource: PollState<T>, granted: boolean): PollState<T> {
@@ -16,30 +16,27 @@ function reading<T>(resource: PollState<T>, granted: boolean): PollState<T> {
 
 /** Subscribe once per data source, regardless of how many panels display it. */
 export function useDashboardSources(board: DashboardConfig, live: boolean) {
-  const { can } = useAccess();
+  const { can, snapshot } = useAccess();
   const { activeProject, activeStack, namespacePrefix } = useStackContext();
   const canStatus = can('OmnitronDaemon.status');
   const canApps = activeProject ? can('OmnitronProject.getProjectApps') : canStatus;
   const canAlerts = can('OmnitronAlerts.getSummary');
   const canNodes = can('OmnitronNodes.listNodes');
   const canHistory =
-    can('OmnitronMetrics.querySeries') && (!activeProject || (can('OmnitronProject.listStacks') && canNodes));
-  const needHistory = board.panels.some((p) => p.type === 'cpu-chart' || p.type === 'memory-chart');
-  const needAlerts = board.panels.some((p) => p.type === 'alert-summary');
-  const needApps = board.panels.some(
-    (p) => p.type === 'app-grid' || p.type === 'recent-errors' || (p.type === 'stat' && p.config.metric !== 'uptime')
-  );
-  const needStatus =
-    (!activeProject && needApps) ||
-    board.panels.some((p) => p.type === 'daemon-info' || (p.type === 'stat' && p.config.metric === 'uptime'));
+    can('OmnitronMetrics.querySeries') && (!activeProject || can('OmnitronProject.listStacks'));
+  const required = new Set(board.panels.map(p => panelSource(p.type, p.config.metric)));
+  const needHistory = required.has('history');
+  const needAlerts = required.has('alerts');
+  const needApps = required.has('apps');
+  const needStatus = required.has('status') || (!activeProject && needApps);
   const subject = activeProject ? [activeProject, activeStack].filter(Boolean).join(' / ') : 'Connected daemon';
-  const scopeKey = JSON.stringify([activeProject, activeStack]);
+  const scopeKey = JSON.stringify([activeProject, activeStack, snapshot?.userId]);
   const intervalMs = board.refreshInterval;
   const status = usePolledResource(() => daemon.status(), {
     intervalMs,
     paused: !live,
     enabled: needStatus && canStatus,
-    resourceKey: Number(canStatus),
+    resourceKey: snapshot?.userId,
   });
   const inventory = usePolledResource(
     async () => {
@@ -57,7 +54,7 @@ export function useDashboardSources(board: DashboardConfig, live: boolean) {
     intervalMs,
     paused: !live,
     enabled: needAlerts && canAlerts,
-    resourceKey: Number(canAlerts),
+    resourceKey: snapshot?.userId,
   });
   const history = usePolledResource<ChartData>(
     async () => {
@@ -73,7 +70,7 @@ export function useDashboardSources(board: DashboardConfig, live: boolean) {
           limit: 120,
         }),
         activeProject ? project.listStacks({ project: activeProject }) : [],
-        activeProject ? nodes.listNodes() : [],
+        activeProject && canNodes ? nodes.listNodes() : [],
       ]);
       return {
         series: activeProject ? series : series.filter((row) => !row.labels?.['node']),
@@ -87,7 +84,7 @@ export function useDashboardSources(board: DashboardConfig, live: boolean) {
       intervalMs,
       paused: !live,
       enabled: needHistory && canHistory,
-      resourceKey: JSON.stringify([scopeKey, board.window, canHistory]),
+      resourceKey: JSON.stringify([scopeKey, board.window, canHistory, canNodes]),
     }
   );
   const apps = activeProject
@@ -112,5 +109,6 @@ export function useDashboardSources(board: DashboardConfig, live: boolean) {
     read(Boolean(activeProject) && needApps && canApps, inventory);
     return Promise.all(requests);
   };
-  return { sources, refresh };
+  const available = { apps: canApps, status: canStatus, alerts: canAlerts, history: canHistory };
+  return { sources, refresh, available };
 }

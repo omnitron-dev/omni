@@ -14,7 +14,7 @@ import {
   resourceTotal,
   type MetricScope,
 } from 'src/utils/metric-series';
-import { STAT_METRICS, type DashboardPanel, type DashboardConfig } from 'src/utils/dashboard-layout';
+import { panelSource, STAT_METRICS, type DashboardPanel, type DashboardConfig } from 'src/utils/dashboard-layout';
 import type { PollState } from 'src/utils/poll-runner';
 
 export interface ChartData {
@@ -47,19 +47,20 @@ function Fact({ label, value }: { label: string; value: ReactNode }) {
 }
 
 function appStat(metric: keyof typeof STAT_METRICS, apps: ShownApp[]): string | number {
+  const online = apps.filter(app => app.status === 'online');
   switch (metric) {
     case 'total_apps':
       return apps.length;
     case 'online_apps':
-      return apps.filter((app) => app.status === 'online').length;
+      return online.length;
     case 'errored_apps':
       return apps.filter((app) => ['crashed', 'errored'].includes(app.status)).length;
     case 'restarts':
       return resourceTotal(apps.map((app) => app.restarts)) ?? '—';
     case 'total_cpu':
-      return formatCpu(resourceTotal(apps.map((app) => app.cpu)));
+      return formatCpu(online.length ? resourceTotal(online.map((app) => app.cpu)) : null);
     case 'total_memory': {
-      const bytes = resourceTotal(apps.map((app) => app.memory));
+      const bytes = online.length ? resourceTotal(online.map((app) => app.memory)) : null;
       return bytes === null ? '—' : formatMemory(bytes);
     }
     default:
@@ -71,14 +72,13 @@ export function DashboardWidget({
   panel,
   board,
   sources,
-  actions,
 }: {
   panel: DashboardPanel;
   board: DashboardConfig;
   sources: DashboardSources;
-  actions: ReactNode;
 }) {
   const metric = panel.config.metric ?? 'online_apps';
+  const sourceKey = panelSource(panel.type, metric);
   const name = panel.config.app;
   const apps = name ? sources.apps.data?.filter((app) => app.name === name) : sources.apps.data;
   const subtitle = name ? `${sources.subject} · ${name}` : sources.subject;
@@ -90,7 +90,6 @@ export function DashboardWidget({
     return (
       <MetricChart
         title={panel.title}
-        actions={actions}
         description={`${subtitle} · ${period.label} · ${period.interval} averages`}
         lines={metricLines(
           series,
@@ -105,16 +104,18 @@ export function DashboardWidget({
         from={history.data?.from ?? Date.now() - period.duration}
         to={history.data?.to ?? Date.now()}
         loading={history.loading}
-        error={history.error}
+        error={history.error ?? (history.data?.scope?.remote.some(item => !item.nodeIds.length)
+          ? 'Some remote sources could not be matched to a node. Only confirmed sources are displayed.' : null)}
         height={220}
       />
     );
   }
-  const controller =
-    panel.type === 'daemon-info' || panel.type === 'alert-summary' || (panel.type === 'stat' && metric === 'uptime');
-  const source = panel.type === 'alert-summary' ? sources.alerts : controller ? sources.status : sources.apps;
+  const controller = sourceKey === 'status' || sourceKey === 'alerts';
+  const source = sources[sourceKey];
   let body: ReactNode;
-  if (panel.type === 'stat') {
+  if (!controller && name && apps && !apps.length) {
+    body = <Typography variant="body2" color="text.secondary">No matching application in this scope.</Typography>;
+  } else if (panel.type === 'stat') {
     const value =
       metric === 'uptime'
         ? sources.status.data
@@ -159,7 +160,7 @@ export function DashboardWidget({
         {rows.map((app) => (
           <Fact
             key={app.key}
-            label={[app.stack, app.name].filter(Boolean).join(' / ')}
+            label={sources.prefix ? [app.stack, app.name].filter(Boolean).join(' / ') : app.key}
             value={
               <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center' }}>
                 {panel.type === 'recent-errors' && <span>{app.restarts} restarts</span>}
@@ -181,10 +182,9 @@ export function DashboardWidget({
     <DashboardBlock
       title={panel.title}
       subtitle={controller ? 'Connected daemon' : subtitle}
-      actions={actions}
       variant="outlined"
       size="small"
-      sx={{ height: '100%', minWidth: 0 }}
+      sx={{ height: '100%', minWidth: 0, overflowWrap: 'anywhere' }}
       loading={source.loading}
       error={!source.data && Boolean(source.error)}
       errorConfig={{ message: source.error ?? 'Measurement unavailable' }}

@@ -192,7 +192,7 @@ describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux Open
         // Its response cannot stand in for the reviewed worker transition.
         const original = await observeGateway(id, file, hash(rule(200)));
         await checkout.switchTo(checkout.b);
-        expect(await docker('restart', '--time', '2', id)).toBe(id);
+        expect(await docker('restart', '--timeout', '2', id)).toBe(id);
         await healthy();
         const [native] = await existingContainerProbes.inspect([id]);
         if (!native || native['Id'] !== id) throw Error('Restart replaced the fixture');

@@ -193,6 +193,50 @@ it('requires both the capability and grant, and never silently drops a reviewed 
   expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', tests: 'all', projectCommit: samplePreview.projectCommit });
 });
 
+it('retains only the two reviewed commits when a grant returns for the same selection', async () => {
+  const p = { ...props(), preflight: previewable, pinned: true, defaultStack: 'prod' };
+  const view = render(<BuildReleaseDialog {...p} />);
+  mocks.preview.mockResolvedValue(samplePreview);
+  await chooseTests('Affected tests');
+  fireEvent.click(preview());
+  await screen.findByText(samplePreview.projectCommit);
+  mocks.can.mockReturnValue(false);
+  view.rerender(<BuildReleaseDialog {...p} />);
+  expect(screen.queryByRole('region', { name: 'Test preview' })).toBeNull();
+  expect(screen.queryByPlaceholderText(samplePreview.projectCommit)).toBeNull();
+  expect(screen.queryByPlaceholderText(samplePreview.testPlan.base)).toBeNull();
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  mocks.can.mockReturnValue(true);
+  view.rerender(<BuildReleaseDialog {...p} />);
+  const previewRegion = screen.getByRole('region', { name: 'Test preview' });
+  expect(previewRegion.textContent).toContain(samplePreview.projectCommit);
+  expect(previewRegion.textContent).toContain(samplePreview.testPlan.base);
+  expect(previewRegion.textContent).not.toContain('unit:api');
+  expect(mocks.preview).toHaveBeenCalledTimes(1);
+  await act(async () => { fireEvent.click(submit()); });
+  expect(mocks.build).toHaveBeenCalledExactlyOnceWith({ project: 'sample', forStack: 'prod', tests: 'affected',
+    projectCommit: samplePreview.projectCommit, testBase: samplePreview.testPlan.base });
+});
+
+it('requires a choice after losing access during a pending preview, even for all tests', async () => {
+  const p = { ...props(), preflight: previewable };
+  const view = render(<BuildReleaseDialog {...p} />);
+  let resolve!: (value: unknown) => void;
+  mocks.preview.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  await chooseTests('All tests');
+  fireEvent.click(preview());
+  mocks.can.mockReturnValue(false);
+  view.rerender(<BuildReleaseDialog {...p} />);
+  mocks.can.mockReturnValue(true);
+  view.rerender(<BuildReleaseDialog {...p} />);
+  await act(async () => resolve({ ...samplePreview, stackPolicy: 'unscoped', testPlan: { mode: 'all', selected: ['compile'], omitted: [] } }));
+  expect(screen.queryByText(samplePreview.projectCommit)).toBeNull();
+  expect(mocks.preview).toHaveBeenCalledTimes(1);
+  expect(submit().hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Clear preview' }));
+  expect(submit().hasAttribute('disabled')).toBe(false);
+});
+
 it('pins the deployment workspace and uses the selected release as the comparison base', async () => {
   render(<BuildReleaseDialog {...props()} pinned defaultStack="prod" preflight={selective} />);
   expect(screen.queryByRole('combobox', { name: 'Project' })).toBeNull();

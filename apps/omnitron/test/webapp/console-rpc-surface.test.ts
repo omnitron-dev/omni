@@ -74,36 +74,65 @@ function clientInterfaces(source: string): Map<string, string> {
   return services;
 }
 
-/**
- * Methods the console calls on each alias.
- *
- * Array and promise members are excluded by name: a local `const alerts =
- * [...]` shadows the client alias and would otherwise contribute `filter`
- * and `map` as if they were RPCs. The first version of this sweep reported
- * fourteen missing methods, and all fourteen were that.
- */
-const NOT_AN_RPC = new Set([
-  'filter', 'map', 'reduce', 'some', 'every', 'push', 'pop', 'slice', 'split',
-  'join', 'find', 'forEach', 'sort', 'concat', 'includes', 'indexOf', 'then',
-  'catch', 'finally', 'trim', 'replace', 'toString', 'flatMap', 'at',
-]);
-
-function consoleCalls(aliases: Map<string, string>): Map<string, Set<string>> {
-  const calls = new Map<string, Set<string>>([...aliases.keys()].map((a) => [a, new Set<string>()]));
+/** Bind calls to the imported client, including renamed imports and local
+ * shadowing. Check static method names, including literal bracket access.
+ * Resolving the local symbol needs neither dependencies nor DOM
+ * libraries. A same-named hook, mock or function parameter is a different symbol. */
+function consoleCalls(aliases: Map<string, string>, fixture?: string): Map<string, Set<string>> {
+  const calls = new Map([...aliases.keys()].map(alias => [alias, new Set<string>()] as const));
+  const sources = new Map<string, ts.SourceFile>();
+  const add = (name: string, text: string) => {
+    sources.set(name, ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true));
+  };
   const walk = (dir: string): void => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) { walk(full); continue; }
       if (!/\.tsx?$/.test(entry.name)) continue;
       const text = fs.readFileSync(full, 'utf8');
-      for (const alias of aliases.keys()) {
-        for (const m of text.matchAll(new RegExp(String.raw`(?<![\w.])` + alias + String.raw`\.(\w+)\(`, 'g'))) {
-          if (!NOT_AN_RPC.has(m[1]!)) calls.get(alias)!.add(m[1]!);
-        }
-      }
+      if (text.includes('client')) add(full, text);
     }
   };
-  walk(WEBAPP);
+  if (fixture === undefined) walk(WEBAPP);
+  else add(path.join(WEBAPP, 'fixture.ts'), fixture);
+
+  const options = { noLib: true, noResolve: true, types: [], jsx: ts.JsxEmit.Preserve };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = name => sources.get(name);
+  const checker = ts.createProgram([...sources.keys()], options, host).getTypeChecker();
+  for (const [name, file] of sources) {
+    const imports = new Map<ts.Symbol, string>();
+    for (const statement of file.statements) {
+      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+      const specifier = statement.moduleSpecifier.text.replace(/\.[jt]s$/, '');
+      if (specifier !== 'src/netron/client' && path.resolve(path.dirname(name), specifier) !== path.join(WEBAPP, 'netron/client')) continue;
+      const bindings = statement.importClause?.namedBindings;
+      if (!bindings || !ts.isNamedImports(bindings) || statement.importClause?.isTypeOnly) continue;
+      for (const binding of bindings.elements) {
+        const alias = (binding.propertyName ?? binding.name).text;
+        if (binding.isTypeOnly || !aliases.has(alias)) continue;
+        const symbol = checker.getSymbolAtLocation(binding.name);
+        if (!symbol) throw Error('Unbound Console RPC client in ' + name);
+        imports.set(symbol, alias);
+      }
+    }
+    if (!imports.size) continue;
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        const call = node.expression;
+        if ((ts.isPropertyAccessExpression(call) || ts.isElementAccessExpression(call)) && ts.isIdentifier(call.expression)) {
+          const symbol = checker.getSymbolAtLocation(call.expression);
+          const alias = symbol && imports.get(symbol);
+          if (alias) {
+            if (ts.isPropertyAccessExpression(call)) calls.get(alias)!.add(call.name.text);
+            else if (ts.isStringLiteralLike(call.argumentExpression)) calls.get(alias)!.add(call.argumentExpression.text);
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+  }
   return calls;
 }
 
@@ -171,12 +200,30 @@ function declaredMethods(service: string): Set<string> {
 }
 
 describe('console RPC surface', () => {
+  it('follows client imports through renaming and skips only unrelated bindings', () => {
+    const fixture = consoleCalls(aliases, `
+      import { alerts, flows as jobs } from 'src/netron/client';
+      import { health } from './netron/client.js';
+      alerts.map();
+      function render(alerts: any) { alerts.refresh(); }
+      const flows = vi.fn();
+      flows.mockReset();
+      jobs?.run();
+      health['check']();
+    `);
+    expect([...fixture.get('alerts')!]).toEqual(['map']);
+    expect([...fixture.get('flows')!]).toEqual(['run']);
+    expect([...fixture.get('health')!]).toEqual(['check']);
+  });
+
   it('found all three layers', () => {
     // Each of these was wrong on a first attempt: the interface lookup
     // matched `IInfraService` instead of `IOmnitronInfraService` and reported
     // six healthy methods as missing. A sweep that mismaps its own inputs
     // reports confidently and wrongly.
     expect(aliases.size, 'console client aliases').toBeGreaterThanOrEqual(15);
+    expect(calls.get('alerts')).toContain('getActiveAlerts');
+    expect(calls.get('releases')).toContain('build');
     expect(interfaces.size, 'DTO interfaces').toBeGreaterThanOrEqual(15);
     expect(exposed.size, 'services with @Public methods').toBeGreaterThanOrEqual(18);
     expect(exposed.get('OmnitronDaemon')?.size ?? 0, 'daemon methods').toBeGreaterThan(10);

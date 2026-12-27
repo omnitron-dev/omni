@@ -100,7 +100,11 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
   const [envText, setEnvText] = useState('');
   const [tests, setTests] = useState<keyof typeof TEST_MODES | 'diagnostic'>('none');
   const [testBase, setTestBase] = useState('');
-  const [requestedPreview, setRequestedPreview] = useState<string | null>(null);
+  const [requestedPreview, setRequestedPreview] = useState<{
+    key: string;
+    retired?: boolean;
+    pins?: { projectCommit: string; testBase?: string };
+  } | null>(null);
   const [previewAttempt, setPreviewAttempt] = useState(0);
   const [checking, setChecking] = useState(false);
   const [keepSource, setKeepSource] = useState(false);
@@ -166,15 +170,28 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
   };
   const canPreview = supportsTests && preflight.testPreview === 1 && !skipGates && can('OmnitronRelease.previewTests');
   const previewKey = JSON.stringify([open, snapshot?.userId, project, forStack, projectCommit.trim(), tests, base]);
-  const requested = requestedPreview === previewKey;
+  const request = requestedPreview?.key === previewKey ? requestedPreview : null;
+  const requested = !!request;
   useEffect(() => { setRequestedPreview(null); }, [previewKey]);
-  // Hide the preview while access is unavailable. A restored grant alone must
-  // never resolve HEAD again and substitute a revision the operator didn't see.
+  // Retire the reader on access loss. Restoring access must not resolve HEAD
+  // again or show a late reply. Only the validated build inputs survive.
   const preview = usePolledResource(() => releaseApi.previewTests(selection), {
-    enabled: canPreview && requested, paused: true, intervalMs: 0, resourceKey: requested ? previewKey + previewAttempt : null,
+    enabled: canPreview && requested && !request.retired, paused: true, intervalMs: 0, resourceKey: requested ? previewKey + previewAttempt : null,
   });
   const reviewed = canPreview && requested ? preview.data : null;
-  const waiting = requested && (!canPreview || preview.loading || (tests !== 'all' && !reviewed));
+  useEffect(() => {
+    if (!request || request.retired) return;
+    if (!canPreview) setRequestedPreview({ ...request, retired: true });
+    else if (reviewed && !request.pins) {
+      const testBaseCommit = reviewed.testPlan.base;
+      setRequestedPreview({ ...request, pins: {
+        projectCommit: reviewed.projectCommit,
+        ...(testBaseCommit && { testBase: testBaseCommit }),
+      } });
+    }
+  }, [request, canPreview, reviewed]);
+  const restored = canPreview && request?.retired ? request.pins : undefined;
+  const waiting = requested && (!canPreview || (request.retired ? !restored : preview.loading || (tests !== 'all' && !reviewed)));
   const invalidPreviewCommit = !!selection.projectCommit && !/^[0-9a-f]{40}$/.test(selection.projectCommit);
   const buildBlocked = !project || Boolean(existing) || starting || Boolean(unavailable) || checking || preflight?.canBuild === false || invalidBase ||
     waiting || missingCapability || (publish && (preflight?.publish !== 1 || skipGates)) || (pinned && (!forStack || project !== defaultProject));
@@ -215,6 +232,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
     try {
       const record = await releaseRpc.build({
         ...selection,
+        ...restored,
         ...(reviewed && { projectCommit: reviewed.projectCommit }),
         ...(reviewed?.testPlan.base && { testBase: reviewed.testPlan.base }),
         ...(omniCommit.trim() ? { omniCommit: omniCommit.trim() } : {}),
@@ -318,7 +336,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
           <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
             <TextField
               label="Project commit"
-              placeholder={reviewed?.projectCommit ?? 'HEAD'}
+              placeholder={reviewed?.projectCommit ?? restored?.projectCommit ?? 'HEAD'}
               helperText={canPreview && invalidPreviewCommit ? 'Preview needs a full lowercase Git commit or a blank field for HEAD.' : undefined}
               value={projectCommit}
               onChange={(e) => setProjectCommit(e.target.value)}
@@ -353,19 +371,23 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
           {tests === 'affected' && <TextField
             label="Compare with" size="small" fullWidth disabled={starting || missingCapability}
             required={needsBase} value={testBase} onChange={e => setTestBase(e.target.value)}
-            placeholder={reviewed?.testPlan.base ?? (forStack ? 'Selected release on ' + forStack : 'Full Git commit')}
+            placeholder={reviewed?.testPlan.base ?? restored?.testBase ?? (forStack ? 'Selected release on ' + forStack : 'Full Git commit')}
             error={invalidBase}
             helperText={invalidBase ? 'Enter a 40-character lowercase Git commit.' :
-              reviewed ? 'The next build will use the reviewed base.' :
+              reviewed || restored ? 'The next build will use the reviewed base.' :
               forStack ? 'Leave blank to use the selected release, or enter a full Git commit.' : undefined}
           />}
           {(canPreview || requested) && <Box sx={{ overflowWrap: 'anywhere' }}>
             <Button size="small" disabled={starting || (!requested && (!project || invalidBase || invalidPreviewCommit || Boolean(unavailable) || checking))}
-              onClick={() => setRequestedPreview(requested ? null : previewKey)}>
+              onClick={() => setRequestedPreview(requested ? null : { key: previewKey })}>
               {requested ? 'Clear preview' : 'Preview tests'}
             </Button>
-            {requested && (!canPreview
+            {requested && (!canPreview || (request.retired && !restored)
               ? <Alert severity="warning">Preview access changed. Clear the preview to continue.</Alert>
+              : restored ? <Box component="section" aria-label="Test preview" aria-live="polite">
+                  <Typography variant="body2">Next build · <code>{restored.projectCommit}</code></Typography>
+                  {restored.testBase && <Typography variant="body2">Compared with <code>{restored.testBase}</code></Typography>}
+                </Box>
               : preview.loading ? <Typography variant="body2" role="status">Reading test selection…</Typography>
               : preview.error ? <Alert severity="warning">
                   Test preview unavailable · {preview.error}

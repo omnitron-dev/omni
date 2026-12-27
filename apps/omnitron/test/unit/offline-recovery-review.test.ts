@@ -68,8 +68,14 @@ describe('public offline post-write recovery review', () => {
   it('exposes offline checks and reads all three pinned, nested checkouts without evaluating them', async () => {
     const pkg = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
     expect(pkg.exports['./recovery-review']).toEqual({ types: './dist/recovery-review.d.ts', default: './dist/recovery-review.js' });
-    expect(Object.keys(review).sort()).toEqual(['prepareHandlerRecovery', 'reviewEsbuildInputs', 'reviewHandlerRecovery',
-      'reviewHistoricalMigrationScope', 'reviewPostWriteRecovery', 'stageHandlerRecoveryInputs', 'verifyRecoveryTranscript']);
+    const inspection = ['prepareHandlerRecovery', 'reviewEsbuildInputs', 'reviewHandlerRecovery',
+      'reviewHistoricalMigrationScope', 'reviewPostWriteRecovery', 'reviewRegistryCliRelease',
+      'stageHandlerRecoveryInputs', 'verifyRecoveryTranscript'];
+    const owner = ['PostgresMigrationFence', 'PostgresMigrationStore', 'createPostgresDataOwner',
+      'createPreservedMigrationRunner', 'migrationReviewDigest', 'observePostgresMigration',
+      'readPostgresMigrationBarrier', 'serveMigrationDataOwner'];
+    expect(Object.keys(review).sort()).toEqual([...inspection, ...owner].sort());
+    for (const entry of Object.values(review)) expect(entry).toBeTypeOf('function');
     const { request, marker, git } = await fixture();
     const refs = git('show-ref');
     const result = await review.reviewPostWriteRecovery(request);

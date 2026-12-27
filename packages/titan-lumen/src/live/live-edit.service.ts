@@ -14,7 +14,7 @@ import type {
   LiveSuggestionCursor, LiveSuggestionPage, LiveSuggestionResult, LiveSuggestionWrite,
   LiveWorkflow, LiveWorkflowCursor, LiveWorkflowKey, LiveWorkflowPage, LiveWorkflowResult, LiveWorkflowWrite, PublishedDocument,
   LiveReviewerQuery, LiveReviewerPage, LiveRouteCreate, LiveRouteReceipt, LiveWorkflowOptions,
-  LiveReviewerSelection, LiveReviewerProposal, LiveReviewAnalytics,
+  LiveReviewerSelection, LiveReviewerProposal, LiveReviewAnalytics, LiveReviewOverviewFilter,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { advanceDiscussionAnchors, Discussions, validateDiscussionPage, validateDiscussionWrite } from './discussions.js';
@@ -22,7 +22,7 @@ import { copyMentions, validateInbox } from './mentions.js';
 import { Notifications } from './notifications.js';
 import { editable, privileges, workflowPolicy } from './workflow-policy.js';
 import { validateWorkflow, Workflow } from './workflow.js';
-import { reviewOverview } from './review-overview.js';
+import { overviewFilter, reviewOverview } from './review-overview.js';
 import { validateReviewers } from './reviewers.js';
 import { ReviewerSelection, validateReviewerSelection } from './reviewer-selection.js';
 import { reviewAnalytics } from './review-analytics.js';
@@ -178,6 +178,40 @@ export class LiveEditService extends EventEmitter {
 
   canReadWorkflow(roles: readonly string[]): boolean {
     return privileges(this.options?.workflow, roles).participant;
+  }
+
+  canReadReviewOverview(roles: readonly string[]): boolean {
+    return !!this.options?.workflow && privileges(this.options.workflow, roles).publisher;
+  }
+
+  /** The bus carries only SHA-256(path). Resolve first claims and other
+   * cache misses in one bounded, path-only pass, never via a corpus read. */
+  async findReviewPaths(missing: ReadonlySet<string>, remember: (digest: string, path: string) => void) {
+    const docs = (await this.connection()).selectFrom('lumen_documents').select('path')
+      .where('corpus', '=', this.options!.corpusId).orderBy('path').limit(512);
+    let cursor: string | undefined;
+    while (missing.size) {
+      this.stopping.signal.throwIfAborted();
+      const rows: { path: string }[] = await (cursor ? docs.where('path', '>', cursor) : docs).execute();
+      for (const { path } of rows) remember(sha256(path), path);
+      if (rows.length < 512) break;
+      cursor = rows.at(-1)!.path;
+    }
+  }
+
+  /** Read text and latest workflow version in the same SQL snapshot.
+   * An old or duplicated bus message cannot roll this marker back. */
+  async reviewOverviewStamp(path: string, roles: readonly string[], hostFilter?: AccessFilterService) {
+    if (!this.canReadReviewOverview(roles)) throw Errors.forbidden('A workflow publisher is required');
+    const row = await (await this.connection()).selectFrom('lumen_documents as d').selectAll('d')
+      .select(eb => eb.selectFrom('lumen_workflow_events as w').select('w.version')
+        .whereRef('w.corpus', '=', 'd.corpus').whereRef('w.path', '=', 'd.path')
+        .orderBy('w.version', 'desc').limit(1).as('version'))
+      .where('d.corpus', '=', this.options!.corpusId).where('d.path', '=', path).executeTakeFirst();
+    if (!row) return null;
+    const { content, revision } = asRevision(row);
+    return this.permitsDocument(content, roles, extractDocumentAccess(content), hostFilter)
+      ? { revision, version: row.version ?? 0 } : null;
   }
 
   /** @internal Keep the presence channel bound to the store's corpus. */
@@ -467,15 +501,16 @@ export class LiveEditService extends EventEmitter {
     return selection.suggest(request);
   }
 
-  async getLiveReviewOverview(input: Record<string, never>, actor: LiveEditActor, hostFilter?: AccessFilterService) {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length)
-      throw Errors.badRequest('Review overview does not accept filters');
+  async getLiveReviewOverview(input: LiveReviewOverviewFilter, actor: LiveEditActor, hostFilter?: AccessFilterService,
+    onVisible?: (documentHash: string, path: string, revision: number, version: number) => void,
+    onDeadline?: (dueAt: number) => void) {
+    const filter = overviewFilter(input);
     this.checkActor(actor);
     if (!this.options?.workflow || !privileges(this.options.workflow, actor.roles).publisher)
       throw Errors.forbidden('A workflow publisher is required');
     const roles = [...actor.roles];
     return reviewOverview(await this.connection(), this.options.corpusId, await this.currentPolicy(), text =>
-      this.permitsDocument(text, roles, extractDocumentAccess(text), hostFilter), this.stopping.signal);
+      this.permitsDocument(text, roles, extractDocumentAccess(text), hostFilter), this.stopping.signal, filter, onVisible, onDeadline);
   }
 
   async getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }, actor: LiveEditActor, seed?: Seed,

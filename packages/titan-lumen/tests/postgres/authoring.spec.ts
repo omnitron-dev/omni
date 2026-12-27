@@ -465,6 +465,34 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(current.templates?.map(t => t.id)).toEqual(['short', request.template.id]);
   });
 
+  it('filters a retired route by submission time across PostgreSQL connections', async () => {
+    const corpusId = 'overview-period', docId = 'report.md', source = '# Quarterly report';
+    const peer = { userId: 'reviewer-1', roles: ['peer'] };
+    const policy = { authorRoles: ['admin'], reviewerRoles: ['peer'], publisherRoles: ['admin'] };
+    const writer = new LiveEditService({ corpusId, workflow: { ...policy,
+      templates: [{ id: 'retired', label: 'Old route', stages: [{ id: 'math', label: 'Proof', roles: ['peer'] }] }],
+      resolveReviewers: () => [peer],
+    } }, await connect());
+    const observer = new LiveEditService({ corpusId, workflow: policy }, await connect({ coerceBigint: false }));
+    const base = { docId, baseHash: hash(source), baseRevision: 0 };
+    const { reviewPolicy } = (await writer.getLiveWorkflow({ docId }, author, source))!;
+    expect(await writer.writeLiveWorkflow({ ...base, version: 0, operationId: 'open', action: 'submit', templateId: 'retired',
+      reviewPolicy, reviewerIds: [peer.userId] }, author, source)).toMatchObject({ success: true });
+    const from = (await writer.listLiveWorkflow({ docId }, author)).events[0]!.createdAt;
+    expect(await writer.writeLiveWorkflow({ ...base, version: 1, operationId: 'stop', action: 'withdraw' }, author))
+      .toMatchObject({ success: true });
+    expect(await observer.writeLiveWorkflow({ ...base, version: 2, operationId: 'new', action: 'submit' }, author))
+      .toMatchObject({ success: true });
+    expect(await observer.getLiveReviewOverview({ templateId: 'retired', from, until: from + 1 }, author)).toMatchObject({
+      documents: 1, reviewedDocuments: 1, rounds: 1, active: 0, withdrawn: 1, fixed: true,
+      templates: [{ id: 'retired', label: 'Old route' }], moreTemplates: false,
+    });
+    expect(await writer.getLiveReviewOverview({ templateId: 'retired', until: from }, author)).toMatchObject({
+      rounds: 0, reviewedDocuments: 0, documents: 1,
+    });
+    expect(await observer.getLiveReviewOverview({ templateId: null }, author)).toMatchObject({ active: 1, withdrawn: 0 });
+  });
+
   it('rebalances a due review exactly once on independent workers and preserves its deadline', async () => {
     const scheduler = { userId: 'review-scheduler', roles: ['admin'] };
     const first = { userId: 'initial-expert', roles: ['reviewer'], available: true };

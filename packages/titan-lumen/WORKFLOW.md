@@ -654,22 +654,58 @@ Keep its counts and omit its durations and deadline comparisons.
 
 ## Compare reviews across the corpus
 
+The [Netron subscription guide](OVERVIEW-PUSH.md) covers live delivery
+and reconnects. The [Prism editor](../prism/src/components/research-editor/WORKFLOW.md#compare-all-documents)
+provides the publisher view, date and route filters and CSV and JSON exports.
+
 Use the authenticated Netron client with `lumen.documents.write` and a
 configured publisher role. The service obtains the corpus and identity
-from the host. The request takes an empty object. A client cannot choose
-another corpus, provide roles or select arbitrary document IDs.
+from the host. Pass `{}` for all submissions or narrow the report by
+submission date and route. A client cannot choose another corpus, provide
+roles or select arbitrary document IDs.
 
 ```ts
-const report = await lumen.getLiveReviewOverview({});
+const report = await lumen.getLiveReviewOverview({
+  from: Date.UTC(2026, 0, 1),
+  until: Date.UTC(2026, 1, 1),
+  templateId: 'scientific-review',
+});
 const decisions = report.published + report.awaitingPublication + report.changesRequested;
 const overdueShare = report.active ? report.overdue / report.active : null;
 ```
 
-| Field | What it counts |
+The example follows January submissions through their latest decisions.
+Each submission starts a separate round. A February decision or publication
+for a January submission remains part of this report. A February resubmission
+starts a new round outside the period. Either bound can be omitted.
+Use integer Unix milliseconds from zero through 8,640,000,000,000,000.
+The server includes submissions at `from`, excludes those at `until`, and
+requires `from < until` when both are present.
+
+Omit `templateId` to include all routes. Pass `null` to select rounds
+without a named template, including fixed stage sequences and independent
+reviews. The string `"fixed"` selects a named template with exactly that ID.
+An ID must begin with an ASCII letter or digit and may contain up to 128
+characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`. An unknown or
+inaccessible ID yields an empty selection. Check the returned `filter`
+against the requested criteria before presenting or exporting the report.
+
+The route picker stays available even if the selected period contains no
+rounds. It includes only routes used in accessible submissions across all
+dates. A retired template remains selectable. Each ID uses the latest
+recorded label by submission time, with lexical order breaking ties.
+The server returns up to 50 named routes sorted by ID, keeping the selected
+ID if it is visible. A client can also request a known historical ID
+outside that list. The cap affects only the picker.
+
+| Field | Meaning |
 | --- | --- |
+| `filter` | The applied criteria, or `{}` for an unfiltered report. |
+| `templates`, `moreTemplates` | Visible historical `{id, label}` choices and whether the list was truncated. |
+| `fixed` | Whether at least one visible submission used no named template. |
 | `documents` | Accessible documents in durable authoring storage, including drafts. Files never claimed for editing or review have no workflow record. |
-| `reviewedDocuments` | Distinct documents with at least one visible submission. |
-| `rounds` | Visible submissions across all revisions, including resubmissions. Each contributes one outcome. |
+| `reviewedDocuments` | Distinct documents with at least one visible submission matching the filter. |
+| `rounds` | Matching visible submissions across all revisions, including resubmissions. Each contributes one outcome. |
 | `active`, `overdue`, `pendingVotes` | Open reviews, the subset past its deadline, and votes needed to reach the current quorums. An independent review needs one vote. |
 | `awaitingPublication`, `published` | Final approvals still waiting for publication and completed publications. |
 | `stages` | Up to ten stage labels ranked by open reviews, then overdue count and mean decision time. Totals cover every stage. |
@@ -681,10 +717,11 @@ comparisons while preserving vote counts. Delegations and reassignments
 are counted separately. The latter include automatic transfers.
 
 The server reads one consistent database snapshot in bounded batches.
+It verifies complete accessible rounds before applying the filter.
 It checks access to all sections of each current source and each reviewed
 revision against both the host and the authoring store. An inaccessible
 head excludes the document. A restricted past revision contributes no
-rounds to an otherwise accessible document. The response contains no
+rounds or route choices to an otherwise accessible document. The response contains no
 paths, reviewer identities, comments or source text. Load it on demand.
 Use `observedAt` to show when the snapshot was taken.
 

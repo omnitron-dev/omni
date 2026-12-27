@@ -100,7 +100,17 @@ for pending seats through Titan Scheduler and a dedicated author account.
 Use [review analytics](WORKFLOW.md#measure-review-time)
 to see which stages took longest and how long publication took after approval.
 Publishers can [compare the full review queue](WORKFLOW.md#compare-reviews-across-the-corpus)
-across accessible documents.
+across accessible documents. [Subscribe through Netron](OVERVIEW-PUSH.md)
+to update a view on changes and deadlines without polling.
+
+`getLiveReviewOverview({ from, until, templateId })` selects submissions
+in the interval `[from, until)` measured in Unix milliseconds. A decision
+or publication after the interval still counts for the selected round.
+Omit `templateId` for all routes, pass `null` for fixed and independent
+reviews, or choose an ID from `templates`. The list includes retired routes
+that appear in readable review history. Check `moreTemplates` for truncation.
+The report echoes the applied `filter`. `documents` counts the readable corpus
+and `reviewedDocuments` counts distinct documents in the selection.
 
 See [the workflow guide](WORKFLOW.md) for reassignment, eligibility checks
 at publication and migration of existing submissions. Set `dueInMs` for a

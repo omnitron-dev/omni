@@ -325,9 +325,20 @@ export interface LiveReviewAnalytics extends LiveWorkflowKey {
   rounds: LiveReviewRound[];
   more: boolean;
 }
+/** Submission window in Unix milliseconds. Null selects unnamed routes. */
+export interface LiveReviewOverviewFilter {
+  from?: number;
+  until?: number;
+  templateId?: string | null;
+}
 /** Counts visible rounds once, independently of the number of votes. */
 export interface LiveReviewOverview {
   observedAt: number;
+  filter: LiveReviewOverviewFilter;
+  /** Bounded choices from visible submissions, independently of the current filter. */
+  templates: { id: string; label: string }[];
+  fixed: boolean;
+  moreTemplates: boolean;
   documents: number;
   reviewedDocuments: number;
   rounds: number;
@@ -558,6 +569,7 @@ export type LiveInboxItem = LiveInboxKey & {
 );
 export interface LiveInboxPage { items: LiveInboxItem[]; next?: string; boundary?: string }
 export type LiveInboxNotice = LiveEditSubscription & { type: 'notifications' | 'denied' | 'closed' };
+export type LiveReviewOverviewNotice = LiveEditSubscription & { type: 'overview' | 'denied' | 'closed' };
 
 /** The host returns only accounts discoverable by this author in this corpus
  * and currently authorized for collaboration. Roles never go on the wire. */
@@ -712,7 +724,9 @@ export interface LumenServiceContract {
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
   getLiveWorkflow(input: LiveWorkflowKey): Promise<LiveWorkflow | null>;
   getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }): Promise<LiveReviewAnalytics>;
-  getLiveReviewOverview(input: Record<string, never>): Promise<LiveReviewOverview>;
+  getLiveReviewOverview(input: LiveReviewOverviewFilter & Partial<LiveEditSubscription>): Promise<LiveReviewOverview>;
+  subscribeLiveReviewOverview(input: LiveEditSubscription): Promise<LiveEditSubscription>;
+  unsubscribeLiveReviewOverview(input: LiveEditSubscription): Promise<{ success: true }>;
   suggestLiveReviewers(input: LiveReviewerSelection): Promise<LiveReviewerProposal>;
   createLiveReviewTemplate(input: LiveRouteCreate): Promise<LiveRouteReceipt>;
   listLiveReviewers(input: LiveReviewerQuery): Promise<LiveReviewerPage>;

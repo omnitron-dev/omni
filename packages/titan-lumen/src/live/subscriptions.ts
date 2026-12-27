@@ -10,6 +10,8 @@ import type {
 } from '../types.js';
 import type { LiveEditService } from './live-edit.service.js';
 import { InboxSubscriptions } from './inbox-subscriptions.js';
+import { OverviewSubscriptions, type OverviewRead } from './overview-subscriptions.js';
+import type { AccessFilterService } from '../access/access-filter.service.js';
 import { DIGEST, sha256 } from './channels.js';
 import { parseSelection, sameVersion, SelectionIndex, type Version } from './selection.js';
 import { MAX_SELECTIONS, type SelectionBridge } from './selection-bridge.js';
@@ -67,6 +69,7 @@ function validId(id: unknown): id is string {
  * may relay positions separately from edit and revocation signals. */
 export class LiveEditSubscriptions {
   private readonly inbox: InboxSubscriptions;
+  private readonly overview: OverviewSubscriptions;
   private readonly readBatches = new Set<string>();
   private readonly routeReceipts = new Set<string>();
   private readonly peers = new Map<RemotePeer, Map<string, Subscription>>();
@@ -84,8 +87,10 @@ export class LiveEditSubscriptions {
     private readonly netron: Netron, live: LiveEditService,
     private readonly read: (path: string, roles: readonly string[]) => Promise<LumenEditableDocument | null>,
     private readonly version: (path: string) => Promise<Version | null>,
+    hostFilter?: AccessFilterService,
   ) {
     this.inbox = new InboxSubscriptions(netron, live);
+    this.overview = new OverviewSubscriptions(netron, live, hostFilter);
     this.stop = live.observeLiveEdits(signal => this.detached(() => this.signal(signal)), available => {
       this.available = available;
       if (!available) this.closeAll();
@@ -107,6 +112,7 @@ export class LiveEditSubscriptions {
 
   private readonly disconnected = (event: { peerId: string }) => {
     this.inbox.disconnect(event.peerId);
+    this.overview.disconnect(event.peerId);
     for (const [peer, entries] of this.peers) {
       if (peer.id === event.peerId && this.netron.peers.get(peer.id) !== peer)
         for (const sub of entries.values()) this.remove(sub);
@@ -125,6 +131,7 @@ export class LiveEditSubscriptions {
   private closeAll(): void {
     this.detached(() => {
       this.inbox.close();
+      this.overview.close();
       for (const entries of this.peers.values())
         for (const sub of entries.values()) this.remove(sub, 'closed');
     });
@@ -138,19 +145,34 @@ export class LiveEditSubscriptions {
     return peer;
   }
 
-  private inboxId(input: LiveEditSubscription) {
-    if (!input || Object.keys(input).some(k => k !== 'subscriptionId') || !validId(input.subscriptionId))
-      throw Errors.badRequest('Expected an inbox subscription ID');
+  private subscriptionId(input: LiveEditSubscription) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.hasOwn(input, 'subscriptionId') ||
+      Object.keys(input).length !== 1 || !validId(input.subscriptionId))
+      throw Errors.badRequest('Expected a subscription ID');
     return input.subscriptionId;
+  }
+
+  async subscribeOverview(peerId: string | undefined, userId: string, input: LiveEditSubscription) {
+    if (!this.available) throw Errors.unavailable('Review notifications unavailable');
+    return this.overview.subscribe(this.connection(peerId), userId, this.subscriptionId(input));
+  }
+
+  unsubscribeOverview(peerId: string | undefined, userId: string, input: LiveEditSubscription) {
+    this.overview.unsubscribe(this.connection(peerId), userId, this.subscriptionId(input));
+  }
+
+  observeOverview(peerId: string | undefined, userId: string, id: string | undefined, read: OverviewRead) {
+    if (!validId(id)) throw Errors.badRequest('Invalid subscription ID');
+    return this.overview.observe(this.connection(peerId), userId, id, read);
   }
 
   async subscribeInbox(peerId: string | undefined, userId: string, input: LiveEditSubscription) {
     if (!this.available) throw Errors.unavailable('Inbox notifications unavailable');
-    return this.inbox.subscribe(this.connection(peerId), userId, this.inboxId(input));
+    return this.inbox.subscribe(this.connection(peerId), userId, this.subscriptionId(input));
   }
 
   unsubscribeInbox(peerId: string | undefined, userId: string, input: LiveEditSubscription) {
-    this.inbox.unsubscribe(this.connection(peerId), userId, this.inboxId(input));
+    this.inbox.unsubscribe(this.connection(peerId), userId, this.subscriptionId(input));
   }
 
   observeInbox(peerId: string, userId: string) {
@@ -366,6 +388,7 @@ export class LiveEditSubscriptions {
       return;
     }
     this.inbox.signal(signal);
+    this.overview.signal(signal);
     if (signal.type === 'changed') {
       this.invalidate(signal.document);
       return;

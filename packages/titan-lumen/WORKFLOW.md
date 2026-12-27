@@ -10,15 +10,19 @@ the same saved Markdown, revision and SHA-256 hash.
 Run the [authoring migrations](README.md#authorization-and-editing) in order.
 Append `lumenWorkflowMigration` (`lumen_007_workflow`) after 006 and
 `lumenInboxMigration` (`lumen_008_inbox`) after 007. Follow those with
-`lumenStageMigration` (`lumen_009_stages`) and `lumenReminderMigration`
-(`lumen_010_reminders`) before starting the current server. PostgreSQL and file-backed
+`lumenStageMigration` (`lumen_009_stages`), `lumenReminderMigration`
+(`lumen_010_reminders`), `lumenEscalationMigration` (`lumen_011_escalations`)
+and `lumenRouteMigration` (`lumen_012_review_routes`) before starting the
+current server. PostgreSQL and file-backed
 SQLite use the same contract. Existing files and database revisions begin
 as drafts. No content is implicitly published. Migration 007 refuses to
 discard a nonempty decision log on downgrade. Migration 009 adds a nullable
 snapshot to the log. Previous decision hashes and published copies remain
 valid. Migration 010 refuses to remove pending or delivered reminders.
-After rolling it back, you can roll back 009 until the first assigned round
-is recorded. Keep older writers offline once you enable parallel review.
+Migration 012 preserves saved routes and refuses to drop a nonempty
+catalogue. Roll back migrations in reverse order. You can roll back 009
+until the first assigned round is recorded. Upgrade all writers before
+enabling parallel review or delegation.
 
 ```ts
 import { LumenModule } from '@omnitron-dev/titan-lumen';
@@ -59,7 +63,7 @@ stateDiagram-v2
     [*] --> draft
     draft --> submitted: submit
     submitted --> draft: withdraw
-    submitted --> submitted: approve intermediate stage or reassign
+    submitted --> submitted: record vote, transfer or delegate
     submitted --> changesRequested: requestChanges
     changesRequested --> draft: save
     changesRequested --> submitted: submit
@@ -72,7 +76,7 @@ stateDiagram-v2
 | Participant | Available actions |
 | --- | --- |
 | Author | Edit and restore, discuss, suggest, decide on suggestions, submit, assign reviewers and withdraw |
-| Reviewer | Discuss and suggest, approve or request changes on an independent submission |
+| Reviewer | Discuss and suggest, approve or request changes on an independent submission, delegate an eligible seat when enabled |
 | Publisher | Read the draft and decision history, publish an approved revision |
 
 A submitted or approved text is frozen. This applies to first claims,
@@ -328,6 +332,126 @@ lost response retry the identical request with its original version and
 operation ID. A successful retry describes the original decision. Reload
 the workflow to display the latest overall status.
 
+## Delegate your own review
+
+Set `liveEdit.workflow.allowDelegation: true` on the host to let an assigned
+reviewer transfer their current seat once. This requires a reviewer directory
+and either named templates or ordered stages. Delegation is off by default.
+Turning the permission off blocks new delegations while preserving past
+decisions and their acknowledgements.
+
+When `capabilities.delegate` is true, open the directory for the active stage
+with `purpose: 'delegate'`. The host receives the same purpose on searches
+and checks of the proposed replacement. The server derives the outgoing
+reviewer from the authenticated session. The request only names the new
+reviewer. A reason is required and follows the 2,000 UTF-16 unit note limit.
+
+```ts
+const state = await lumen.getLiveWorkflow({ docId });
+const current = state?.stages?.find(stage => stage.status === 'current');
+if (!current || !state?.capabilities.delegate) throw Error('Delegation unavailable');
+const page = await lumen.listLiveReviewers({
+  docId, stageId: current.id, purpose: 'delegate',
+  ...(state.templateId && { templateId: state.templateId }),
+});
+if (page.purpose !== 'delegate' || page.stageId !== current.id ||
+    page.version !== state.version || page.reviewPolicy !== state.reviewPolicy ||
+    page.templateId !== state.templateId || page.headRevision !== state.headRevision ||
+    page.headHash !== state.headHash) throw Error('Reload the assignment');
+
+const command = {
+  docId, action: 'delegate' as const, operationId: crypto.randomUUID(),
+  stageId: current.id, reviewerId: await chooseReviewer(current.label, page.targets, []),
+  note: 'On leave until next month', version: state.version,
+  baseRevision: state.headRevision, baseHash: state.headHash,
+};
+const receipt = await lumen.writeLiveWorkflow(command);
+```
+
+The server checks both participants against the directory, stage roles and
+full document access. A replacement must be independent of the text, cannot
+be the submitter and must never have held a seat in this submission.
+Each seat can be delegated once per submission. A later author transfer
+does not reset this limit. The author can still use `reassign` to resolve
+an unavailable replacement. Delegations and author transfers share the
+limit of 16 changes per submission.
+
+Success retains the current stage, existing votes, quorum and deadline.
+The new reviewer receives a personal task. The old reviewer loses the right
+to vote on that seat. The history records `author` as the outgoing reviewer,
+`reviewerId` as the incoming reviewer, the `stageId`, reason and resulting
+assignments. A competing vote or transfer invalidates a stale delegation.
+Reload before choosing again. After a lost response retry the exact command.
+
+## Save a reusable route
+
+Enable the designer on a host with at least one static template. A creator
+needs an author role and one of the designer roles, the document write
+permission and full access to the document. A saved route becomes available
+to authors throughout the corpus. Grant this permission to people trusted
+to choose the review requirements for future submissions.
+
+```ts
+const editorialPolicy = {
+  ...journal,
+  routeDesigner: { roles: ['editor-in-chief'], scheduling: false },
+} satisfies LiveWorkflowOptions;
+```
+
+On an eligible draft, `getLiveWorkflow` exposes the catalogue version and
+approved role names in `designer`. Templates can reuse the reviewer pools
+from static templates. They cannot introduce new roles. Each stage must have
+a distinct label. Use a unique template ID and label. The catalogue holds
+up to 16 static and saved templates combined. Hide the create action when
+`designer.full` is true. To schedule reminders for
+saved routes enable `routeDesigner.scheduling` and start Titan Scheduler.
+Escalations also require a configured `resolveEscalations` directory.
+
+```ts
+const state = await lumen.getLiveWorkflow({ docId });
+const designer = state?.designer;
+if (!designer?.reviewerRoles.includes('scientist')) throw Error('Designer unavailable');
+const request = {
+  docId,
+  expectedVersion: designer.version,
+  template: {
+    id: 'replication', label: 'Replication study',
+    stages: [
+      { id: 'evidence', label: 'Verify results', roles: ['scientist'], reviewers: 3, quorum: 2 },
+    ],
+  },
+};
+const receipt = await lumen.createLiveReviewTemplate(request);
+const refreshed = await lumen.getLiveWorkflow({ docId });
+```
+
+The catalogue version covers the entire corpus. Two creators starting from
+the same version on different documents can save only one new route. On
+conflict, inspect the refreshed catalogue before deciding whether to submit
+another definition. Retry a lost acknowledgement with the original document,
+template, version and user. Definitions are immutable. To change a route,
+create a new ID and label. Existing submissions retain their own decisions
+and stage snapshots.
+
+Create a template from a draft or a revision returned for changes. Once
+the draft enters review, new definitions from that document are refused.
+An authorized creator may still recover the acknowledgement of a previously
+saved request. Concurrent identical requests record a single definition.
+
+When a host removes a reviewer pool or a scheduling permission, affected
+saved templates leave the active list. Their IDs, labels and storage slots
+stay reserved. A static definition that gives a saved ID a different
+meaning suspends both definitions until the host resolves the collision.
+If a host expands the static list beyond the combined limit, static routes
+take priority and eligible saved routes fill remaining slots in creation
+order. Creation stays disabled at or above capacity.
+
+Existing history remains readable and an author can withdraw a frozen
+submission even if its route is suspended. Restore the original configuration
+to reactivate the route. If no active routes remain, the server disables
+submission and omits the template list and designer. Unrelated drafts
+remain editable.
+
 ## Assignments, deadlines and reminders
 
 Each active reviewer receives a personal [inbox task](INBOX.md) even without
@@ -396,7 +520,13 @@ Use the [live subscription](README.md) and the host's existing private bus.
 After commit, `lumen:live-edit` delivers a `workflow` invalidation to admitted
 peers. Fetch the state on that signal, on a text change and after reconnect.
 The authoritative decisions are in the database. The signal carries no
-review note or document text. Configure
+review note or document text. When a template is saved, a private
+`routes` signal with a receipt digest tells each host to refresh the
+catalogue across the corpus. Hosts deduplicate recent receipts and send
+the same `workflow` invalidation to editors of other documents. Each
+editor fetches the templates available to its authenticated user.
+
+Configure
 [`workflow.resolveRecipients`](INBOX.md) to direct private inbox alerts.
 The host receives the corpus ID, document ID, action, actor, revision, hash,
 new version and a limit of up to 64. One slot is reserved when a reviewer

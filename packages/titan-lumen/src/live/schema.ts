@@ -162,7 +162,27 @@ export interface ReminderDelivery {
   id: string;
 }
 
+export interface EscalationTask {
+  corpus: string;
+  path: string;
+  stage_id: string;
+  round: number;
+  version: number;
+  escalate_at: number;
+  ready_at: number;
+  due_at: number;
+}
+
 export interface LumenAuthoringDatabase {
+  lumen_review_routes: {
+    corpus: string;
+    ordinal: number;
+    template_id: string;
+    definition: string;
+    created_by: string;
+    created_at: number;
+    request_hash: string;
+  };
   lumen_publication_locks: { corpus: string };
   lumen_publications: { corpus: string; path: string; version: number; bytes: number };
   lumen_publication_ids: { corpus: string; path: string; kind: 'document' | 'theorem'; id_hash: string };
@@ -178,5 +198,8 @@ export interface LumenAuthoringDatabase {
   lumen_inbox: InboxRow;
   lumen_reminder_tasks: ReminderTask;
   lumen_reminder_deliveries: ReminderDelivery;
+  lumen_escalation_tasks: EscalationTask;
+  lumen_escalation_deliveries: ReminderDelivery;
+  lumen_escalation_fences: { corpus: string; generation: string };
   lumen_inbox_heads: { corpus: string; recipient: string; position: number };
 }

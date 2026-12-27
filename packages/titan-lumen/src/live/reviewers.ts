@@ -9,7 +9,8 @@ import { matchesRoles, reviewerId, route, stageId } from './routes.js';
 export function validateReviewers(input: LiveReviewerQuery) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || !validPath(input.docId) ||
     !stageId(input.stageId) || (input.templateId !== undefined && !stageId(input.templateId)) ||
-    Object.keys(input).some(k => !['docId', 'stageId', 'templateId', 'query', 'limit'].includes(k)) ||
+    (input.purpose !== undefined && input.purpose !== 'delegate') ||
+    Object.keys(input).some(k => !['docId', 'stageId', 'templateId', 'query', 'limit', 'purpose'].includes(k)) ||
     (input.query !== undefined && (typeof input.query !== 'string' || input.query.length > 256 ||
       !input.query.isWellFormed() || /[\p{Cc}\p{Cf}]/u.test(input.query))) ||
     (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 50)))
@@ -19,14 +20,14 @@ export function validateReviewers(input: LiveReviewerQuery) {
 /** Exact checks are server-side lookups, even when the client presented a
  * previously valid directory result. Never accept roles from the wire. */
 export async function directory(session: Pick<ReviewSession, 'corpus' | 'path' | 'author' | 'workflow'>,
-  stage: string, query: string, limit: number, userId?: string, templateId?: string) {
+  stage: string, query: string, limit: number, userId?: string, templateId?: string, purpose?: 'delegate') {
   const { corpus, path: docId, author, workflow } = session;
   if (!workflow?.resolveReviewers || !route(workflow, templateId)?.some(s => s.id === stage))
     throw Errors.notFound('Reviewer directory');
   let raw: readonly LiveEditActor[];
   try {
     raw = await workflow.resolveReviewers({ corpusId: corpus, docId, stageId: stage, author, query, limit,
-      ...(templateId && { templateId }), ...(userId && { userIds: [userId] }) });
+      ...(purpose && { purpose }), ...(templateId && { templateId }), ...(userId && { userIds: [userId] }) });
   } catch { throw Errors.unavailable('Reviewer directory unavailable'); }
   if (!Array.isArray(raw) || raw.length > limit) throw Errors.unavailable('Invalid reviewer directory response');
   const found = new Map<string, LiveEditActor>();

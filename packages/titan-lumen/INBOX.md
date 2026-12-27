@@ -8,9 +8,10 @@ does not have to be open.
 ## Enable delivery
 
 Run the application’s [authoring migrations](README.md) in order through
-`lumenWorkflowMigration` (007), `lumenInboxMigration` (008) and
-`lumenStageMigration` (009), then `lumenReminderMigration` (010). The inbox
-reads both streams even in installations without a staged review policy.
+`lumenWorkflowMigration` (007), `lumenInboxMigration` (008),
+`lumenStageMigration` (009), `lumenReminderMigration` (010),
+`lumenEscalationMigration` (011) and `lumenRouteMigration` (012). The inbox
+reads all delivery streams even in installations without a staged review policy.
 Coordinate the upgrade across writers. Older writers do not populate the
 cross-document index. Run the migration in the host migration transaction
 before accepting new writes.
@@ -81,7 +82,7 @@ This clears the corresponding pending task even across an in-flight lookup.
   stage or review round starts its own clock. A deadline is advisory and
   does not close voting.
 - `dueInMs` accepts integer milliseconds from 1 through 365 days. Omit
-  `remindBeforeMs` for a deadline alone. Set it to an integer strictly
+  `remindBeforeMs` to skip the personal reminder. Set it to an integer strictly
   between zero and `dueInMs` for one personal reminder at or after
   `dueAt - remindBeforeMs`. The same keys work on template stages.
 - At dispatch the server rechecks the document, workflow version,
@@ -96,18 +97,68 @@ This clears the corresponding pending task even across an in-flight lookup.
   shows `stageLabel` and `dueAt`. Historical reminders remain in the
   authorized user's history after the stage ends.
 
+## Escalate an overdue stage
+
+Set `escalateAfterMs` on a stage with `dueInMs`. Zero schedules delivery
+at the deadline. A positive integer adds up to 365 days of grace. Omit
+this field to keep any personal reminder without escalating. The
+following example notifies the person who submitted the document when
+the review is one hour overdue.
+
+```ts
+const policy = {
+  ...workflow,
+  stages: [{ ...workflow.stages[0]!, escalateAfterMs: 60 * 60_000 }],
+  async resolveEscalations({ corpusId, docId, submittedBy }) {
+    const actor = await directory.activeAuthor({ corpusId, docId, userId: submittedBy });
+    return actor ? [actor] : [];
+  },
+} satisfies LiveWorkflowOptions;
+```
+
+The server requires a resolver for escalation. Implement
+`directory.activeAuthor` in the host using current account, document and
+`lumen.documents.write` grants. The submitter must still have an author
+role. You may also return designated authors or publishers who are
+responsible for the stage. Return at most `limit` people (16 including
+the submitter). The worker checks role eligibility and full article
+visibility for each recipient. The roster comes from the host each time
+the worker attempts delivery. Return an empty list to deny delivery.
+Throw on a temporary failure so the worker retries. When revoking access,
+invalidate the directory grant before calling `live.revokeLiveEdits` so
+the next lookup will exclude it. The call invalidates in-flight
+escalation lookups across workers sharing the database.
+
+The worker can deliver one escalation to each eligible recipient for a
+stage in a submission round. It records the whole audience in one
+transaction. Further votes and transfers preserve the delivery and read
+state. They never reopen a delivered alert. A new round starts a fresh
+schedule. Quorum, withdrawal and a request for changes cancel pending
+work. Escalation leaves the decision, voting rights and quorum unchanged.
+
+Look for a workflow item with `escalation: true`. Its own ID and cursor
+stay stable while the UI refreshes. While the same stage is active,
+`stageLabel`, `dueAt` and `pendingVotes` describe its current state.
+For a two-of-three quorum with one approval, `pendingVotes` is one.
+After the stage closes the historical entry omits those fields.
+
+## Run the scheduler
+
 Titan registers one non-overlapping interval per live provider and runs
 the same due check on startup. The default interval is 60 seconds, with
 an allowed range from 1 second through 1 hour. Each run selects up to 32
-due tasks, so load or downtime can delay delivery past the deadline.
+due personal reminders and 32 escalations. Load or downtime can delay
+delivery past the deadline.
 Outstanding tasks survive a restart. Multiple instances may run against
 the same database. The worker that consumes the pending row appends the
 inbox entry in the same transaction, then emits a private refresh. The
 database remains authoritative if delivery of that refresh is interrupted.
-The migration refuses a downgrade with pending tasks or delivered reminders.
+The two scheduling migrations refuse a downgrade that would discard
+pending tasks or delivered entries.
 
-When reminders are configured, a missing or stopped scheduler fails provider
-initialization. Deadline-only policies need no scheduler. A host that builds
+When reminders, escalations or `routeDesigner.scheduling` are enabled, a
+missing or stopped scheduler fails provider initialization. Deadline-only
+policies need no scheduler. A host that builds
 `LiveEditService` directly must pass its running Titan Scheduler as the
 fourth constructor argument, await `live.onInit()`, and await
 `live.onDestroy()` before closing the scheduler or database.
@@ -140,8 +191,8 @@ to the root. For a specific reply use `getLiveDiscussion` with
 `afterId: item.version - 1` and verify the returned reply ID. Workflow entries
 carry the event version and document revision. Fetch authorized event details
 through `listLiveWorkflow` when opening one. Notes stay out of the inbox.
-Only a currently assigned reviewer with matching roles can receive the
-optional `stageLabel` on the latest decision for the current revision.
+The optional `stageLabel` appears for reviewers with a current assignment
+and for authorized recipients of an active escalation.
 Treat it as a prompt to open the review. Refresh after reassignment or
 approval, even if the current user received no new entry.
 

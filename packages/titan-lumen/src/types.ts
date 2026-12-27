@@ -140,7 +140,7 @@ export interface LiveRevisionRestore extends LiveRevisionKey {
   operationId: string;
 }
 
-export type LiveWorkflowAction = 'submit' | 'approve' | 'requestChanges' | 'withdraw' | 'publish' | 'reassign';
+export type LiveWorkflowAction = 'submit' | 'approve' | 'requestChanges' | 'withdraw' | 'publish' | 'reassign' | 'delegate';
 export type LiveWorkflowStatus = 'draft' | 'submitted' | 'approved' | 'changesRequested' | 'published';
 export interface LiveReviewStage {
   id: string;
@@ -150,12 +150,28 @@ export interface LiveReviewStage {
   quorum?: number;
   dueInMs?: number;
   remindBeforeMs?: number;
+  escalateAfterMs?: number;
 }
 export interface LiveReviewTemplate {
   id: string;
   label: string;
   stages: readonly LiveReviewStage[];
 }
+/** Returned only to authors with corpus-wide template design rights. */
+export interface LiveRouteDesigner {
+  version: string;
+  /** Includes saved definitions currently suspended by host policy. */
+  full?: true;
+  reviewerRoles: readonly string[];
+  scheduling: boolean;
+  escalations: boolean;
+}
+export interface LiveRouteCreate {
+  docId: string;
+  expectedVersion: string;
+  template: LiveReviewTemplate;
+}
+export type LiveRouteReceipt = { success: true; templateId: string } | { success: false; conflict: true };
 export interface LiveWorkflowReviewer {
   reviewerId: string | null;
   status: 'pending' | 'current' | 'approved' | 'changesRequested';
@@ -170,8 +186,10 @@ export interface LiveWorkflowStage extends LiveWorkflowReviewer {
   quorum?: number;
   dueInMs?: number;
   remindBeforeMs?: number;
+  escalateAfterMs?: number;
   dueAt?: number;
   remindAt?: number;
+  escalateAt?: number;
 }
 export interface LiveWorkflowTemplate {
   id: string;
@@ -182,6 +200,7 @@ export interface LiveWorkflowTemplate {
 export interface LiveReviewerQuery {
   docId: string;
   stageId: string;
+  purpose?: 'delegate';
   templateId?: string;
   query?: string;
   limit?: number;
@@ -189,6 +208,7 @@ export interface LiveReviewerQuery {
 export interface LiveReviewerPage {
   docId: string;
   stageId: string;
+  purpose?: 'delegate';
   templateId?: string;
   reviewPolicy?: string;
   headRevision: number;
@@ -198,12 +218,21 @@ export interface LiveReviewerPage {
 }
 export type LiveReviewerResolver = (input: {
   corpusId: string; docId: string; stageId: string; author: string; templateId?: string;
+  purpose?: 'delegate';
   query: string; limit: number; userIds?: readonly string[];
 }) => readonly LiveEditActor[] | Promise<readonly LiveEditActor[]>;
+/** A server directory must supply current roles even for the submitter. */
+export type LiveEscalationResolver = (input: {
+  corpusId: string; docId: string; stageId: string; templateId?: string;
+  submittedBy: string; version: number; revision: number; hash: string; dueAt: number; limit: number;
+}) => readonly LiveEditActor[] | Promise<readonly LiveEditActor[]>;
 export interface LiveWorkflowOptions {
+  allowDelegation?: boolean;
+  routeDesigner?: { roles: readonly string[]; scheduling?: boolean };
   stages?: readonly LiveReviewStage[];
   templates?: readonly LiveReviewTemplate[];
   reminderIntervalMs?: number;
+  resolveEscalations?: LiveEscalationResolver;
   resolveReviewers?: LiveReviewerResolver;
   authorRoles: readonly string[];
   reviewerRoles: readonly string[];
@@ -216,6 +245,7 @@ export interface LiveWorkflowOptions {
 }
 export interface LiveWorkflowKey { docId: string }
 export interface LiveWorkflow extends LiveWorkflowKey {
+  designer?: LiveRouteDesigner;
   stages?: readonly LiveWorkflowStage[];
   templates?: readonly LiveWorkflowTemplate[];
   templateId?: string;
@@ -229,11 +259,15 @@ export interface LiveWorkflow extends LiveWorkflowKey {
   submittedBy: string | null;
   reviewedBy: string | null;
   publishedRevision: number | null;
-  capabilities: Record<Exclude<LiveWorkflowAction, 'reassign'> | 'edit' | 'suggest' | 'decide' | 'comment', boolean> & { reassign?: boolean };
+  capabilities: Record<Exclude<LiveWorkflowAction, 'reassign' | 'delegate'> | 'edit' | 'suggest' | 'decide' | 'comment', boolean>
+    & { reassign?: boolean; delegate?: boolean };
 }
 export interface LiveWorkflowCursor extends LiveWorkflowKey { beforeVersion?: number; limit?: number }
 export interface LiveWorkflowEvent {
   stages?: readonly LiveWorkflowStage[];
+  /** For a delegation the event author held this seat, reviewerId takes over. */
+  stageId?: string;
+  reviewerId?: string;
   templateId?: string;
   templateLabel?: string;
   version: number;
@@ -406,7 +440,8 @@ export type LiveInboxItem = LiveInboxKey & {
   docId: string; author: string; createdAt: number; version: number; read: boolean;
 } & (
   | { kind: 'mention' | 'reply'; threadId: number; body: string }
-  | { kind: 'workflow'; action: LiveWorkflowAction; revision: number; stageLabel?: string; dueAt?: number; reminder?: true }
+  | { kind: 'workflow'; action: LiveWorkflowAction; revision: number; stageLabel?: string; dueAt?: number;
+    reminder?: true; escalation?: true; pendingVotes?: number }
 );
 export interface LiveInboxPage { items: LiveInboxItem[]; next?: string; boundary?: string }
 export type LiveInboxNotice = LiveEditSubscription & { type: 'notifications' | 'denied' | 'closed' };
@@ -445,6 +480,7 @@ export type LiveEditNotice = LiveEditSubscription & (
 
 /** Cross-instance invalidations contain only opaque identifiers. */
 export type LiveEditSignal = { origin: string } & (
+  | { type: 'routes'; receipt: string; document?: never }
   | { type: 'changed' | 'discussions' | 'suggestions' | 'workflow'; document: string }
   | { type: 'notifications'; document: string; author: string }
   | { type: 'inbox-read'; author: string; document?: never; items: readonly LiveReadReceipt[] }
@@ -562,6 +598,7 @@ export interface LumenServiceContract {
   getLiveRevision(key: LiveRevisionKey): Promise<LiveRevision | null>;
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
   getLiveWorkflow(input: LiveWorkflowKey): Promise<LiveWorkflow | null>;
+  createLiveReviewTemplate(input: LiveRouteCreate): Promise<LiveRouteReceipt>;
   listLiveReviewers(input: LiveReviewerQuery): Promise<LiveReviewerPage>;
   listLiveWorkflow(input: LiveWorkflowCursor): Promise<LiveWorkflowPage>;
   writeLiveWorkflow(input: LiveWorkflowWrite): Promise<LiveWorkflowResult>;

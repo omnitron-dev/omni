@@ -40,6 +40,8 @@ function belongsTo(channel: string, names: ReturnType<typeof liveEditChannels>, 
   if (data.type === 'denied')
     return channel === names.edits && typeof data.author === 'string' && DIGEST.test(data.author);
   if (data.type === 'inbox-read') return channel === names.edits && validRead(data);
+  if (data.type === 'routes') return channel === names.edits && data.document === undefined &&
+    typeof data.receipt === 'string' && DIGEST.test(data.receipt);
   if (!data.document) return false;
   if (data.type === 'notifications')
     return channel === names.edits && typeof data.author === 'string' && DIGEST.test(data.author);

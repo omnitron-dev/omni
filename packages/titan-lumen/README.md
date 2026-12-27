@@ -51,6 +51,8 @@ Without `liveEdit`, the service reads files and refuses edits. Durable authoring
 8. `lumenInboxMigration` indexes existing notifications and stores personal workflow deliveries.
 9. `lumenStageMigration` records the ordered reviewers and their decisions for each submission.
 10. `lumenReminderMigration` stores pending reminders and their delivery receipts.
+11. `lumenEscalationMigration` tracks overdue stages and delivery to the responsible people.
+12. `lumenRouteMigration` stores reusable review templates in the corpus.
 
 On an existing database append missing migrations before enabling the new
 methods. The third migration preserves previous receipt hashes and snapshots.
@@ -58,7 +60,7 @@ Its down migration refuses to discard the source of a committed restoration.
 The fourth migration preserves all revisions. Its down migration refuses to
 drop existing discussions.
 
-Apply all ten migrations before serving new writes. Coordinate all writers
+Apply all twelve migrations before serving new writes. Coordinate all writers
 when switching policies. Older servers cannot enforce approval or index
 deliveries in the shared inbox. A host that supports mentions provides an
 authorized directory with `liveEdit.resolveMentionTargets`. Ordinary replies
@@ -91,6 +93,14 @@ See [the workflow guide](WORKFLOW.md) for reassignment, eligibility checks
 at publication and migration of existing submissions. Set `dueInMs` for a
 deadline. To schedule [personal reminders](INBOX.md#set-deadlines-and-deliver-a-reminder),
 register Titan Scheduler and set `remindBeforeMs` on the stage.
+
+With named templates, `routeDesigner` lets designated authors
+[save a route](WORKFLOW.md#save-a-reusable-route) in Prism. Enable
+`allowDelegation` to let a reviewer [transfer their own pending
+vote](WORKFLOW.md#delegate-your-own-review). To [escalate an overdue
+stage](INBOX.md#escalate-an-overdue-stage), provide `resolveEscalations`,
+register Titan Scheduler and set `escalateAfterMs` on the stage. A value
+of zero makes the alert eligible at the deadline.
 
 Use [the personal inbox](INBOX.md) on each device. Netron signals a change
 after a read receipt commits, including when the last unread item is cleared.

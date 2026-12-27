@@ -10,7 +10,7 @@ import type {
 } from '../types.js';
 import type { LiveEditService } from './live-edit.service.js';
 import { InboxSubscriptions } from './inbox-subscriptions.js';
-import { sha256 } from './channels.js';
+import { DIGEST, sha256 } from './channels.js';
 import { parseSelection, sameVersion, SelectionIndex, type Version } from './selection.js';
 import { MAX_SELECTIONS, type SelectionBridge } from './selection-bridge.js';
 
@@ -68,6 +68,7 @@ function validId(id: unknown): id is string {
 export class LiveEditSubscriptions {
   private readonly inbox: InboxSubscriptions;
   private readonly readBatches = new Set<string>();
+  private readonly routeReceipts = new Set<string>();
   private readonly peers = new Map<RemotePeer, Map<string, Subscription>>();
   private readonly rooms = new Map<string, Room>();
   private count = 0;
@@ -343,6 +344,15 @@ export class LiveEditSubscriptions {
   }
 
   private signal(signal: LiveEditSignal): void {
+    if (signal.type === 'routes') {
+      // A catalogue addition affects all drafts, including other documents
+      // open on peer instances. Re-authorize via the usual workflow drain.
+      if (typeof signal.receipt !== 'string' || !DIGEST.test(signal.receipt) || this.routeReceipts.has(signal.receipt)) return;
+      this.routeReceipts.add(signal.receipt);
+      if (this.routeReceipts.size > 32) this.routeReceipts.delete(this.routeReceipts.values().next().value!);
+      for (const document of this.rooms.keys()) this.review(document, 'workflow');
+      return;
+    }
     if (signal.type === 'inbox-read') {
       // A subscriber/bridge can replay the same committed batch. Receipts
       // are monotonic and scoped to this principal for the entire corpus.

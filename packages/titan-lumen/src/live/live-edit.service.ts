@@ -13,7 +13,7 @@ import type {
   LiveRevision, LiveRevisionKey, LiveRevisionCursor, LiveRevisionPage, LiveRevisionRestore,
   LiveSuggestionCursor, LiveSuggestionPage, LiveSuggestionResult, LiveSuggestionWrite,
   LiveWorkflow, LiveWorkflowCursor, LiveWorkflowKey, LiveWorkflowPage, LiveWorkflowResult, LiveWorkflowWrite, PublishedDocument,
-  LiveReviewerQuery, LiveReviewerPage,
+  LiveReviewerQuery, LiveReviewerPage, LiveRouteCreate, LiveRouteReceipt, LiveWorkflowOptions,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { advanceDiscussionAnchors, Discussions, validateDiscussionPage, validateDiscussionWrite } from './discussions.js';
@@ -22,6 +22,7 @@ import { Notifications } from './notifications.js';
 import { editable, privileges, workflowPolicy } from './workflow-policy.js';
 import { validateWorkflow, Workflow } from './workflow.js';
 import { validateReviewers } from './reviewers.js';
+import { designerFor, ReviewCatalogue, routeRequest, withSavedRoutes } from './route-catalogue.js';
 import { publications } from './publications.js';
 import { Inbox, validateCenter } from './inbox.js';
 import { DEFAULT_REMINDER_INTERVAL, dispatchReminders, hasReminders, type ReminderScheduler } from './reminders.js';
@@ -127,8 +128,8 @@ export class LiveEditService extends EventEmitter {
     if (!policy || !hasReminders(policy) || this.stopping.signal.aborted) return 0;
     if (this.reminderRun) return this.reminderRun;
     const signal = this.stopping.signal;
-    this.reminderRun = this.connection().then(db => dispatchReminders(db, {
-      signal, policy, corpus: this.options!.corpusId,
+    this.reminderRun = this.connection().then(async db => dispatchReminders(db, {
+      signal, policy: await withSavedRoutes(db, this.options!.corpusId, policy), corpus: this.options!.corpusId,
       postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
       canRead: (content, roles) => this.canReadWorkflow(roles) &&
         this.accessFilter.canReadEntireDocument(content, [...roles], extractDocumentAccess(content)),
@@ -156,7 +157,7 @@ export class LiveEditService extends EventEmitter {
     const bridge = this.options?.bus?.subscribeToChannel(this.channels!.edits, ({ data }) => {
       if (data && data.origin !== this.origin &&
         (data.type === 'changed' || data.type === 'discussions' || data.type === 'suggestions' ||
-          data.type === 'workflow' || data.type === 'notifications' || data.type === 'denied' ||
+          data.type === 'workflow' || data.type === 'routes' || data.type === 'notifications' || data.type === 'denied' ||
           (data.type === 'inbox-read' && validRead(data)))) notify(data);
     });
     const unwatch = connection && this.options?.bus?.watchConnection?.(connection);
@@ -184,11 +185,16 @@ export class LiveEditService extends EventEmitter {
     await Promise.all([
       this.signal({ origin: this.origin, type: 'denied', author: sha256(userId),
         ...(docId !== undefined && { document: sha256(docId) }) }),
-      hasReminders(this.options?.workflow) && this.connection().then(db => {
-        const pending = db.deleteFrom('lumen_reminder_tasks')
-          .where('corpus', '=', this.options!.corpusId).where('recipient', '=', userId);
+      hasReminders(this.options?.workflow) && this.connection().then(db => withTransactionRetry(db, async tx => {
+        const corpus = this.options!.corpusId;
+        // The host resolves escalation recipients only at dispatch. Discard
+        // grants returned by every in-flight lookup across this revocation.
+        await tx.updateTable('lumen_escalation_fences').set({ generation: randomUUID() })
+          .where('corpus', '=', corpus).execute();
+        const pending = tx.deleteFrom('lumen_reminder_tasks')
+          .where('corpus', '=', corpus).where('recipient', '=', userId);
         return (docId === undefined ? pending : pending.where('path', '=', docId)).execute();
-      }),
+      }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 })),
     ]);
   }
 
@@ -349,11 +355,11 @@ export class LiveEditService extends EventEmitter {
 
   private async review<T extends ReviewContext>(
     Store: new (db: Kysely<LumenAuthoringDatabase>, session: ReviewSession) => T,
-    path: string, actor: LiveEditActor, source?: Seed,
+    path: string, actor: LiveEditActor, source?: Seed, workflow = this.options?.workflow,
   ): Promise<T> {
     const db = await this.connection();
     return new Store(db, {
-      corpus: this.options!.corpusId, path, author: actor?.userId, roles: actor?.roles, workflow: this.options!.workflow,
+      corpus: this.options!.corpusId, path, author: actor?.userId, roles: actor?.roles, workflow,
       postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
       ...this.limits, seed: await this.seed(db, path, source),
       authorize: text => this.authorize(text, actor),
@@ -371,17 +377,36 @@ export class LiveEditService extends EventEmitter {
     return { docId, revision, hash, content, publishedAt };
   }
 
+  private async currentPolicy(): Promise<LiveWorkflowOptions> {
+    const policy = this.options!.workflow!;
+    if (!policy.routeDesigner) return policy;
+    return withSavedRoutes(await this.connection(), this.options!.corpusId, policy);
+  }
+
+  async createLiveReviewTemplate(input: LiveRouteCreate, actor: LiveEditActor, seed?: Seed): Promise<LiveRouteReceipt> {
+    const request = routeRequest(input, this.options?.workflow);
+    const store = await this.review(ReviewCatalogue, request.docId, actor, seed);
+    const receipt = await store.create(request);
+    if (receipt.success) void this.signal({ origin: this.origin, type: 'routes', receipt: sha256(receipt.templateId) })
+      .catch(() => this.database!.logger.warn('A saved review template could not publish its invalidation'));
+    return receipt;
+  }
+
   async getLiveWorkflow(input: LiveWorkflowKey, actor: LiveEditActor, seed?: Seed): Promise<LiveWorkflow | null> {
     validateWorkflow(input, 'get');
     if (!this.options?.workflow) return null;
-    return (await this.review(Workflow, input.docId, actor, seed)).get();
+    const path = input.docId;
+    const policy = await this.currentPolicy();
+    const state = await (await this.review(Workflow, path, actor, seed, policy)).get();
+    const designer = state.capabilities.submit && designerFor(policy, actor.roles);
+    return designer ? { ...state, designer } : state;
   }
 
   async listLiveReviewers(input: LiveReviewerQuery, actor: LiveEditActor, seed?: Seed): Promise<LiveReviewerPage> {
     validateReviewers(input);
     if (!this.options?.workflow?.stages && !this.options?.workflow?.templates) throw Errors.notFound('Reviewer directory');
     const request = { ...input };
-    return (await this.review(Workflow, request.docId, actor, seed)).reviewers(request);
+    return (await this.review(Workflow, request.docId, actor, seed, await this.currentPolicy())).reviewers(request);
   }
 
   async listLiveWorkflow(input: LiveWorkflowCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveWorkflowPage> {
@@ -396,7 +421,7 @@ export class LiveEditService extends EventEmitter {
     validateWorkflow(input, 'write');
     if (!this.options?.workflow) throw Errors.notFound('Workflow');
     const request = { ...input, ...(input.reviewerIds && { reviewerIds: [...input.reviewerIds] }) };
-    const store = await this.review(Workflow, request.docId, actor, seed);
+    const store = await this.review(Workflow, request.docId, actor, seed, await this.currentPolicy());
     const { result, delivery } = await store.write(request, {
       maxEntries: bounded(limits.maxEntries, MAX_CORPUS_ENTRIES, MAX_CORPUS_ENTRIES, 'maxEntries'),
       maxBytes: bounded(limits.maxBytes, MAX_CORPUS_BYTES, MAX_CORPUS_BYTES, 'maxBytes'),
@@ -502,7 +527,7 @@ export class LiveEditService extends EventEmitter {
     return new Inbox(db, {
       corpus: this.options!.corpusId, recipient: current.userId,
       postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
-      workflow: this.options!.workflow, roles: current.roles,
+      workflow: this.options!.workflow && await this.currentPolicy(), roles: current.roles,
       authorize: content => this.authorize(content, current),
     });
   }

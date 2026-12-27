@@ -10,7 +10,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 // Exercise the compiled package entry, including migration and public type exports.
 import {
   LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
-  lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration,
+  lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
   type LumenAuthoringDatabase,
 } from '@omnitron-dev/titan-lumen';
 
@@ -64,7 +64,7 @@ beforeAll(async () => {
   await expect(new LiveEditService({ corpusId: 'before-migration' }, manager).getDocument('guide.pdx')).rejects.toThrow('lumen_documents');
   await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
     lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
-    lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration,
+    lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
   ], {
     useTransactions: true, enforceChecksums: true,
   }).up();
@@ -88,7 +88,7 @@ describe('durable authoring on real PostgreSQL', () => {
     const settings = await sql<{ engine: string; fsync: string; sync: string }>`select version() as engine, current_setting('fsync') as fsync, current_setting('synchronous_commit') as sync`.execute(db);
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
     await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
-      lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration,
+      lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
     ], {
       useTransactions: true, enforceChecksums: true,
     }).up();
@@ -378,6 +378,88 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(inbox.items[0]!.id).not.toEqual(inbox.items[1]!.id);
     expect(await peers[1]!.markLiveInboxReadThrough({ boundary: inbox.items[0]!.id }, reviewer)).toEqual({ updated: 2 });
     expect((await peers[0]!.listLiveInbox({ unreadOnly: true }, reviewer)).items).toEqual([]);
+  });
+
+  it('allows one delegate on a concurrent transfer and binds its receipt to that exact account', async () => {
+    const people = ['alice', 'bob', 'carol'].map(userId => ({ userId, roles: ['peer'] }));
+    const instances = await Promise.all([true, false].map(async coerceBigint =>
+      new LiveEditService({ corpusId: 'delegate-race', workflow: {
+        authorRoles: ['admin'], reviewerRoles: ['peer'], publisherRoles: ['admin'], allowDelegation: true,
+        stages: [{ id: 'proof', label: 'Proof', roles: ['peer'], dueInMs: 60_000 }],
+        resolveReviewers: ({ userIds }) => people.filter(person => userIds?.includes(person.userId)),
+      } }, await connect({ coerceBigint }))));
+    const original = people[0]!, docId = 'delegated.md', seed = '# Proof';
+    const base = { docId, baseRevision: 0, baseHash: hash(seed) };
+    const { reviewPolicy } = (await instances[0]!.getLiveWorkflow({ docId }, author, seed))!;
+    await instances[0]!.writeLiveWorkflow({ ...base, action: 'submit', operationId: 'submit', version: 0,
+      reviewPolicy, reviewerIds: [original.userId] }, author, seed);
+    const dueAt = (await instances[1]!.getLiveWorkflow({ docId }, original))!.stages![0]!.dueAt;
+    const commands = people.slice(1).map(to => ({ ...base, version: 1, action: 'delegate' as const,
+      stageId: 'proof', reviewerId: to.userId, note: 'Leave', operationId: 'delegate' }));
+    const results = await Promise.all(instances.map((live, i) => live.writeLiveWorkflow(commands[i]!, original)));
+    expect(results.filter(r => r.success)).toEqual([{ success: true, status: 'submitted', version: 2 }]);
+    const index = results.findIndex(r => r.success);
+    const winner = people[index + 1]!, other = instances[1 - index]!;
+    expect(await other.writeLiveWorkflow(commands[index]!, original)).toEqual(results[index]);
+    expect(await other.writeLiveWorkflow(commands[1 - index]!, original)).toEqual({ success: false, conflict: true });
+    expect((await other.listLiveInbox({}, winner)).items).toMatchObject([{ action: 'delegate', stageLabel: 'Proof', dueAt }]);
+    expect((await other.listLiveInbox({}, people[2 - index]!)).items).toHaveLength(0);
+    const vote = { ...base, action: 'approve' as const, version: 2, operationId: 'vote' };
+    expect(await other.writeLiveWorkflow(vote, original)).toMatchObject({ conflict: true });
+    expect(await other.writeLiveWorkflow(vote, winner)).toMatchObject({ status: 'approved' });
+    expect((await other.listLiveWorkflow({ docId }, author)).events).toHaveLength(3);
+  });
+
+  it('serializes one escalation from two workers without a prior reminder or a duplicate delivery', async () => {
+    const people = ['first', 'second', 'third'].map(userId => ({ userId, roles: ['peer'] }));
+    const peers = await Promise.all([true, false].map(async coerceBigint =>
+      new LiveEditService({ corpusId: 'overdue-race', workflow: {
+        authorRoles: ['admin'], reviewerRoles: ['peer'], publisherRoles: ['admin'],
+        stages: [{ id: 'proof', label: 'Evidence', roles: ['peer'], reviewers: 3, quorum: 2, dueInMs: 1, escalateAfterMs: 0 }],
+        resolveReviewers: ({ userIds }) => people.filter(person => userIds?.includes(person.userId)),
+        resolveEscalations: ({ submittedBy }) => [{ userId: submittedBy, roles: ['admin'] }],
+      } }, await connect({ coerceBigint }))));
+    const docId = 'overdue.md', seed = 'Article';
+    const { reviewPolicy } = (await peers[0]!.getLiveWorkflow({ docId }, author, seed))!;
+    expect(await peers[0]!.writeLiveWorkflow({ docId, baseRevision: 0, baseHash: hash(seed), operationId: 'send',
+      version: 0, action: 'submit', reviewerIds: people.map(actor => actor.userId), reviewPolicy }, author, seed))
+      .toMatchObject({ status: 'submitted' });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const dispatch = () => Promise.all(peers.map(peer => peer.dispatchReviewReminders()));
+    expect((await dispatch()).sort()).toEqual([0, 1]);
+    expect(await dispatch()).toEqual([0, 0]);
+    const inbox = await peers[1]!.listLiveInbox({}, author);
+    expect(inbox.items).toMatchObject([{ kind: 'workflow', escalation: true, stageLabel: 'Evidence',
+      dueAt: expect.any(Number), pendingVotes: 2 }]);
+    expect(await peers[1]!.markLiveInboxReadThrough({ boundary: inbox.items[0]!.id }, author)).toEqual({ updated: 1 });
+    expect((await peers[0]!.listLiveInbox({ unreadOnly: true }, author)).items).toEqual([]);
+  });
+
+  it('serializes a corpus route catalogue across documents and recovers its receipt on a fresh connection', async () => {
+    const configure = async () => new LiveEditService({ corpusId: 'route-race', workflow: {
+      authorRoles: ['admin'], reviewerRoles: ['peer'], publisherRoles: ['admin'], routeDesigner: { roles: ['admin'] },
+      templates: [{ id: 'short', label: 'Brief', stages: [{ id: 'check', label: 'Check', roles: ['peer'] }] }],
+      resolveReviewers: () => [],
+    } }, await connect());
+    const peers = await Promise.all([configure(), configure()]);
+    const seed = 'Manuscript';
+    const requests = await Promise.all(peers.map(async (live, i) => {
+      const docId = 'paper-' + i + '.md';
+      const state = (await live.getLiveWorkflow({ docId }, author, seed))!;
+      return { docId, expectedVersion: state.designer!.version,
+        template: { id: 'new-' + i, label: 'New ' + i, stages: [{ id: 'proof', label: 'Proof', roles: ['peer'] }] } };
+    }));
+    expect(requests[0]!.expectedVersion).toBe(requests[1]!.expectedVersion);
+    const results = await Promise.all(peers.map((live, i) => live.createLiveReviewTemplate(requests[i]!, author, seed)));
+    expect(results.filter(item => item.success)).toHaveLength(1);
+    const index = results.findIndex(item => item.success);
+    expect(results[1 - index]).toEqual({ success: false, conflict: true });
+    await closeConnections();
+    const fresh = await configure(), request = requests[index]!;
+    expect(await fresh.createLiveReviewTemplate(request, author, seed)).toEqual({ success: true, templateId: request.template.id });
+    const current = (await fresh.getLiveWorkflow({ docId: 'another.md' }, author, seed))!;
+    expect(current.designer!.version).not.toBe(request.expectedVersion);
+    expect(current.templates?.map(t => t.id)).toEqual(['short', request.template.id]);
   });
 
   it('lets one independent connection win first ownership and each subsequent revision CAS', async () => {

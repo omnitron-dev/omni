@@ -14,8 +14,8 @@ import { scheduleReviewReminder } from './reminders.js';
 import { contributors, directory } from './reviewers.js';
 import { emptyStages, matchesRoles, MAX_GROUP, policyId, route, templateChoices, validAssignments } from './routes.js';
 import {
-  advanceRound, beginRound, canReassign, currentReviewers, matchesAssignment, MAX_DECISIONS, mayMergeVote,
-  seats, stageRecord, type StageRecord,
+  advanceRound, beginRound, canDelegate, canReassign, currentReviewers, matchesAssignment, MAX_DECISIONS, mayMergeVote,
+  roundMembers, seats, stageRecord, type StageRecord,
 } from './stages.js';
 import { asRevision, validPath } from './revisions.js';
 import type { LumenAuthoringDatabase, WorkflowRow } from './schema.js';
@@ -46,7 +46,8 @@ export function validateWorkflow(input: LiveWorkflowKey, kind: 'get' | 'list' | 
       !Number.isSafeInteger(version) || version < 0 || version >= MAX_VERSION ||
       typeof operationId !== 'string' || !OPERATION_ID.test(operationId) ||
       (note !== undefined && (typeof note !== 'string' || note.length > 2000 || !note.trim() || !note.isWellFormed() || note.includes('\0'))) ||
-      (action === 'requestChanges' && !note?.trim())) throw Errors.badRequest('Invalid workflow action or review note');
+      ((action === 'requestChanges' || action === 'delegate') && !note?.trim()))
+      throw Errors.badRequest('Invalid workflow action or review note');
   }
 }
 
@@ -78,7 +79,7 @@ export class Workflow extends ReviewContext {
     const review = status === 'submitted' && rights.reviewer && submittedBy !== author && aligned &&
       (!round || (!!active && currentReviewers(active).includes(author) && matchesRoles(workflow!, active.id, roles, templateId))) &&
       !(await contributors(tx, this.session, publishedRevision ?? 0, [author])).has(author);
-    const submit = rights.author && (status === 'draft' || status === 'changesRequested');
+    const submit = rights.author && workflow?.templates?.length !== 0 && (status === 'draft' || status === 'changesRequested');
     return { round, decisions, state: {
       docId: path, headRevision: source.revision, headHash: source.hash, version: latest?.version ?? 0,
       ...(templateId && { templateId, templateLabel }),
@@ -88,6 +89,7 @@ export class Workflow extends ReviewContext {
         submit,
         approve: review, requestChanges: review, withdraw: rights.author && frozen(status),
         ...(stages && { reassign: !!round && aligned && rights.author && status === 'submitted' && canReassign(round, latest!.version) }),
+        ...(workflow?.allowDelegation && { delegate: !!round && review && canDelegate(round, decisions, author) }),
         publish: aligned && rights.publisher && status === 'approved' && !!reviewedBy && !!submittedBy && reviewedBy !== submittedBy,
       },
     } };
@@ -117,6 +119,7 @@ export class Workflow extends ReviewContext {
         fresh.state.headHash !== state.headHash || allowed?.length !== required.length ||
         !allowed.every(readableBy(this.session, fresh.source.content))) {
         fresh.state.capabilities.approve = fresh.state.capabilities.requestChanges = fresh.state.capabilities.publish = false;
+        if (fresh.state.capabilities.delegate) fresh.state.capabilities.delegate = false;
       }
       result = fresh.state;
     }
@@ -124,36 +127,53 @@ export class Workflow extends ReviewContext {
     return result;
   }
 
-  async reviewers({ docId, stageId, templateId, query = '', limit = 20 }: LiveReviewerQuery): Promise<LiveReviewerPage> {
-    const canSelect = (state: LiveWorkflow) => state.capabilities.submit
-      ? route(this.session.workflow!, templateId)?.some(s => s.id === stageId)
-      : state.capabilities.reassign && templateId === state.templateId &&
-        state.stages?.some(s => s.id === stageId && s.version === null);
+  async reviewers({ docId, stageId, templateId, purpose, query = '', limit = 20 }: LiveReviewerQuery): Promise<LiveReviewerPage> {
+    const canSelect = (state: LiveWorkflow) => {
+      if (purpose === 'delegate') return state.capabilities.delegate && templateId === state.templateId &&
+        state.stages?.some(s => s.status === 'current' && s.id === stageId);
+      return state.capabilities.submit
+        ? route(this.session.workflow!, templateId)?.some(s => s.id === stageId)
+        : state.capabilities.reassign && templateId === state.templateId &&
+          state.stages?.some(s => s.id === stageId && s.version === null);
+    };
     const before = await this.snapshot();
     if (!canSelect(before.state)) throw Errors.notFound('Reviewer directory');
-    const candidates = await directory(this.session, stageId, query, limit, undefined, templateId);
+    // An authenticated participant can still have lost their assignment or
+    // directory membership. Guard both sides of an asynchronous search.
+    const delegator = async () => (await this.resolve(before.round!, [this.session.author]))[0];
+    if (purpose) {
+      const actor = await delegator();
+      if (!actor || !readableBy(this.session, before.source.content)(actor)) throw Errors.notFound('Reviewer directory');
+    }
+    const candidates = await directory(this.session, stageId, query, limit, undefined, templateId, purpose);
+    const verified = purpose ? await delegator() : undefined;
     return this.db.transaction().setIsolationLevel('serializable').execute(async tx => {
       const source = await this.source(tx);
-      const { state } = await this.state(tx, source);
-      if (!canSelect(state)) throw Errors.notFound('Reviewer directory');
+      const { state, round, decisions } = await this.state(tx, source);
+      if (!canSelect(state) || (purpose && (before.state.version !== state.version || !verified ||
+        !readableBy(this.session, source.content)(verified)))) throw Errors.notFound('Reviewer directory');
       const excluded = await contributors(tx, this.session, state.publishedRevision ?? 0, candidates.map(c => c.userId));
       excluded.add(this.session.author);
-      if (state.capabilities.reassign) {
+      if (purpose) {
+        excluded.add(state.submittedBy!);
+        for (const id of roundMembers(round!, decisions)) excluded.add(id);
+      } else if (state.capabilities.reassign) {
         excluded.add(state.submittedBy!);
         for (const s of state.stages!.flatMap(seats)) excluded.add(s.reviewerId!);
       }
       const targets = candidates.filter(c => !excluded.has(c.userId)).filter(readableBy(this.session, source.content))
         .map(({ userId }) => ({ userId }));
-      return { docId, stageId, ...(templateId && { templateId }), reviewPolicy: policyId(this.session.workflow!, templateId),
+      return { docId, stageId, ...(templateId && { templateId }), ...(purpose && { purpose }),
+        reviewPolicy: policyId(this.session.workflow!, templateId),
         headRevision: source.revision, headHash: source.hash,
         version: state.version, targets };
     });
   }
 
-  private async resolve(round: StageRecord, ids: readonly string[]) {
+  private async resolve(round: StageRecord, ids: readonly string[], purpose?: 'delegate') {
     const actors = await Promise.all(round.stages.flatMap(stage => seats(stage)
       .filter(s => ids.includes(s.reviewerId!))
-      .map(s => directory(this.session, stage.id, '', 1, s.reviewerId!, round.templateId))));
+      .map(s => directory(this.session, stage.id, '', 1, s.reviewerId!, round.templateId, purpose))));
     return actors.flat();
   }
 
@@ -174,8 +194,10 @@ export class Workflow extends ReviewContext {
       }
       return { docId, more: rows.length > count, events: rows.slice(0, count).map(row => {
         const record = stageRecord(row.stage_record);
+        const delegated = row.action === 'delegate' && record?.stages.find(s => s.id === record.target);
         return {
           ...(record && { stages: record.stages }),
+          ...(delegated && { stageId: delegated.id, reviewerId: seats(delegated)[record!.delegatedSlot!]!.reviewerId! }),
           ...(record?.templateId && { templateId: record.templateId, templateLabel: record.templateLabel }),
           version: row.version, action: row.action, author: row.author, revision: Number(row.revision),
           hash: row.hash, note: row.note, createdAt: Number(row.created_at),
@@ -203,6 +225,11 @@ export class Workflow extends ReviewContext {
         if (!next) return undefined;
       } else if (input.reviewerIds) return undefined;
     } else if (round) {
+      if (action === 'delegate') {
+        if (roundMembers(round, decisions).has(input.reviewerId!)) return undefined;
+        const [actor] = await this.resolve(round, [author]);
+        if (!actor || !readableBy(this.session, source.content)(actor)) return undefined;
+      }
       next = advanceRound(round, input, author, version + 1, 0);
       if (!next || next.stages.flatMap(seats).some(s => s.reviewerId === state.submittedBy)) return undefined;
     }
@@ -213,7 +240,8 @@ export class Workflow extends ReviewContext {
     const required = next?.stages.flatMap(seats).filter(slot =>
       action === 'submit' || (action === 'publish' && slot.status === 'approved') ||
       slot.reviewerId === input.reviewerId || slot.version === version + 1).map(s => s.reviewerId!) ?? [];
-    const assignments = next ? (await this.resolve(next, [...required, ...current]))
+    const assignments = next ? (await this.resolve(next, [...required, ...current],
+      action === 'delegate' ? action : undefined))
       .filter(readableBy(this.session, source.content)) : [];
     const admitted = new Set(assignments.map(actor => actor.userId));
     if (!required.every(id => admitted.has(id))) return undefined;
@@ -221,6 +249,11 @@ export class Workflow extends ReviewContext {
     const activated = next?.stages.find(s => s.status === 'current');
     if (action === 'approve' && activated && current.length && active.length < (activated.quorum ?? 1)) return undefined;
     const audience = await this.audience({ ...input, version }, RECIPIENT_LIMIT - active.length);
+    if (action === 'delegate') {
+      const [verified] = await this.resolve(round!, [author]);
+      if (!verified || !readableBy(this.session, source.content)(verified)) return undefined;
+      assignments.push(verified);
+    }
     return { version, active, assignments, audience, next };
   }
 

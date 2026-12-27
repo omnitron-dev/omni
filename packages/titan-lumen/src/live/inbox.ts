@@ -5,7 +5,8 @@ import type {
 } from '../types.js';
 import { UUID } from './channels.js';
 import { readReceipt } from './inbox-receipts.js';
-import { assignedStage, stageRecord } from './stages.js';
+import { assignedStage, policyId, stageRecord } from './stages.js';
+import { canReceiveEscalation, outstandingVotes } from './reminder-escalations.js';
 import { asRevision, MAX_DOCUMENT_BYTES } from './revisions.js';
 import type { LumenAuthoringDatabase } from './schema.js';
 
@@ -30,14 +31,21 @@ export function validateCenter(input: LiveInboxCursor | LiveInboxKey | LiveInbox
     throw Errors.badRequest('Invalid inbox key, cursor or page size');
 }
 
-/** Both streams use the same commit-ordered inbox heads. Keep migration 008
+/** All streams use the same commit-ordered inbox heads. Keep migration 008
  * rows and their one-delivery-per-action constraint intact. */
 function pointers(tx: Tx, { corpus, recipient }: Principal) {
   const columns = ['corpus', 'recipient', 'path', 'position', 'id', 'document_hash'] as const;
+  const ordinary = [
+    sql<number | null>`cast(null as integer)`.as('escalation_round'),
+    sql<string | null>`cast(null as varchar(128))`.as('escalation_stage'),
+  ] as const;
   return tx.selectFrom('lumen_inbox').where('corpus', '=', corpus).where('recipient', '=', recipient)
-    .select(columns).select(['notification_id', 'workflow_version', 'workflow_seen', sql<number | null>`null`.as('sent_at')])
+    .select(columns).select(['notification_id', 'workflow_version', 'workflow_seen', sql<number | null>`null`.as('sent_at'), ...ordinary])
     .unionAll(tx.selectFrom('lumen_reminder_deliveries').where('corpus', '=', corpus).where('recipient', '=', recipient)
-      .select(columns).select([sql<number | null>`null`.as('notification_id'), 'workflow_version', 'workflow_seen', 'sent_at']));
+      .select(columns).select([sql<number | null>`null`.as('notification_id'), 'workflow_version', 'workflow_seen', 'sent_at', ...ordinary]))
+    .unionAll(tx.selectFrom('lumen_escalation_deliveries').where('corpus', '=', corpus).where('recipient', '=', recipient)
+      .select(columns).select([sql<number | null>`null`.as('notification_id'), 'workflow_version', 'workflow_seen', 'sent_at',
+        'round as escalation_round', 'stage_id as escalation_stage']));
 }
 
 function deliveries(tx: Tx, principal: Principal) {
@@ -64,6 +72,7 @@ function deliveries(tx: Tx, principal: Principal) {
         .whereRef('last.corpus', '=', 'w.corpus').whereRef('last.path', '=', 'w.path')
         .select('last.version').orderBy('last.version', 'desc').limit(1))))
     .select(['i.id', 'i.path', 'i.notification_id', 'i.workflow_version', 'i.workflow_seen', 'i.sent_at',
+      'i.escalation_round', 'i.escalation_stage', 'w.submitted_by',
       'h.bytes', 'h.revision as head', 'h.hash as head_hash',
       'n.kind', 'n.thread_id', 'n.seen', 'n.version', 'a.created_at', 'a.author', 'a.reply',
       'a.revision', 'a.anchor_revision as original_anchor', 'd.anchor_revision', 'd.created_revision', 'd.body',
@@ -77,12 +86,20 @@ const snapshotKey = (path: string, revision: number) => revision + '/' + path;
 function asItem(row: Delivery, principal: Principal): LiveInboxItem {
   const common = { id: row.id, docId: row.path };
   if (row.workflow_version !== null) {
+    const event = { ...common, version: row.workflow_version, author: row.event_author!, read: row.workflow_seen === 1,
+      kind: 'workflow' as const, createdAt: Number(row.sent_at ?? row.event_time), revision: Number(row.event_revision), action: row.action! };
+    const active = stageRecord(row.active_stage);
+    const stage = active?.stages.find(candidate => candidate.status === 'current');
+    if (row.escalation_round !== null) {
+      const current = stage && active && active.first === row.escalation_round && stage.id === row.escalation_stage &&
+        principal.workflow && policyId(principal.workflow, active.templateId) === active.policy;
+      return { ...event, escalation: true, ...(current && {
+        stageLabel: stage.label, pendingVotes: outstandingVotes(stage), dueAt: stage.dueAt,
+      }) };
+    }
     const stageLabel = assignedStage(row.active_stage, principal.recipient, principal.workflow, principal.roles,
       row.workflow_version, row.sent_at !== null, row.active_version ?? 0);
-    const dueAt = stageLabel ? stageRecord(row.active_stage)?.stages.find(stage => stage.status === 'current')?.dueAt : undefined;
-    return { ...common, version: row.workflow_version, author: row.event_author!, read: row.workflow_seen === 1,
-      kind: 'workflow', createdAt: Number(row.sent_at ?? row.event_time), revision: Number(row.event_revision), action: row.action!,
-      ...(stageLabel && { stageLabel }), ...(dueAt !== undefined && { dueAt }),
+    return { ...event, ...(stageLabel && { stageLabel }), ...(stageLabel && stage?.dueAt !== undefined && { dueAt: stage.dueAt }),
       ...(row.sent_at !== null && { reminder: true as const }) };
   }
   return { ...common, author: row.author!, version: row.version!, kind: row.kind!, read: row.seen === 1,
@@ -91,7 +108,7 @@ function asItem(row: Delivery, principal: Principal): LiveInboxItem {
 
 /** Gather every historical reference before fetching Markdown. The same
  * document or anchor is checked once per page, including for bulk reads. */
-async function visiblePrefix(tx: Tx, { corpus, authorize }: Principal, rows: Delivery[]) {
+async function visiblePrefix(tx: Tx, { corpus, authorize, workflow, roles, recipient }: Principal, rows: Delivery[]) {
   const revisions = tx.selectFrom('lumen_document_revisions').where('corpus', '=', corpus);
   const metadata = new Map<string, { path: string; revision: number; bytes: number; current: boolean }>();
   const refs = rows.map(row => {
@@ -146,6 +163,7 @@ async function visiblePrefix(tx: Tx, { corpus, authorize }: Principal, rows: Del
     }
   }
   const visible = rows.slice(0, count).filter((row, i) =>
+    (row.escalation_round === null || canReceiveEscalation(workflow, roles, row.submitted_by === recipient)) &&
     refs[i]!.every(key => hashes.has(key)) && hashes.get(snapshotKey(row.path, row.head)) === row.head_hash &&
     (row.workflow_version === null || hashes.get(snapshotKey(row.path, row.event_revision!)) === row.event_hash));
   return { visible, count };
@@ -188,7 +206,6 @@ export class Inbox {
       const { visible, next } = await this.page(tx, cursor, true);
       const comments = visible.filter(row => row.seen === 0);
       const events = visible.filter(row => row.workflow_seen === 0 && row.sent_at === null);
-      const reminders = visible.filter(row => row.workflow_seen === 0 && row.sent_at !== null);
       const changed: LiveReadReceipt[] = [];
       if (comments.length) {
         const marked = await tx.updateTable('lumen_notifications').set({ seen: 1 })
@@ -203,11 +220,15 @@ export class Inbox {
           .where('id', 'in', events.map(row => row.id)).returning(['path', 'workflow_version']).execute();
         changed.push(...marked.map(row => readReceipt(row.path, null, row.workflow_version!)));
       }
-      if (reminders.length) {
-        const marked = await tx.updateTable('lumen_reminder_deliveries').set({ workflow_seen: 1 })
+      for (const kind of ['reminder', 'escalation'] as const) {
+        const timed = visible.filter(row => row.workflow_seen === 0 && row.sent_at !== null &&
+          (row.escalation_round !== null) === (kind === 'escalation'));
+        if (!timed.length) continue;
+        const table = kind === 'reminder' ? 'lumen_reminder_deliveries' : 'lumen_escalation_deliveries';
+        const marked = await tx.updateTable(table).set({ workflow_seen: 1 })
           .where('corpus', '=', corpus).where('recipient', '=', recipient).where('workflow_seen', '=', 0)
-          .where('id', 'in', reminders.map(row => row.id)).returning(['path', 'workflow_version']).execute();
-        changed.push(...marked.map(row => readReceipt(row.path, null, row.workflow_version, true)));
+          .where('id', 'in', timed.map(row => row.id)).returning(['path', 'workflow_version']).execute();
+        changed.push(...marked.map(row => readReceipt(row.path, null, row.workflow_version, kind)));
       }
       return { success: visible.length > 0, changed, updated: changed.length, ...(next && { next }) };
     }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 });

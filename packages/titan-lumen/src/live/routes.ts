@@ -7,14 +7,17 @@ import { OPERATION_ID } from './range.js';
 export const MAX_STAGES = 8;
 export const MAX_SEATS = 16;
 export const MAX_GROUP = 8;
-const MAX_TEMPLATES = 16;
+export const MAX_TEMPLATES = 16;
 export const stageId = (id: unknown): id is string => typeof id === 'string' && OPERATION_ID.test(id);
 export const cleanText = (text: unknown, max: number): text is string => typeof text === 'string' &&
   text.length > 0 && text.length <= max && text.trim() === text && text.isWellFormed() && !/[\p{Cc}\p{Cf}]/u.test(text);
 export const reviewerId = (id: unknown): id is string => cleanText(id, 256);
 function positive(value: number, max: number) { return Number.isSafeInteger(value) && value >= 1 && value <= max; }
-export function validTiming({ dueInMs, remindBeforeMs }: Pick<LiveReviewStage, 'dueInMs' | 'remindBeforeMs'>) {
+export function validTiming({ dueInMs, remindBeforeMs, escalateAfterMs }:
+  Pick<LiveReviewStage, 'dueInMs' | 'remindBeforeMs' | 'escalateAfterMs'>) {
   return (dueInMs === undefined || positive(dueInMs, 365 * 86_400_000)) &&
+    (escalateAfterMs === undefined || (dueInMs !== undefined &&
+      (escalateAfterMs === 0 || positive(escalateAfterMs, 365 * 86_400_000)))) &&
     (remindBeforeMs === undefined || (dueInMs !== undefined && positive(remindBeforeMs, dueInMs - 1)));
 }
 
@@ -25,14 +28,15 @@ function configureRoute(list: readonly LiveReviewStage[], roles: ValidateRoles) 
   let count = 0;
   return Object.freeze([...list].map((stage: LiveReviewStage) => {
     if (!stage || !stageId(stage.id) || used.has(stage.id) || !cleanText(stage.label, 128) ||
-      Object.keys(stage).some(k => !['id', 'label', 'roles', 'reviewers', 'quorum', 'dueInMs', 'remindBeforeMs'].includes(k)))
+      Object.keys(stage).some(k => !['id', 'label', 'roles', 'reviewers', 'quorum', 'dueInMs', 'remindBeforeMs', 'escalateAfterMs'].includes(k)))
       throw new TypeError('Invalid or duplicate review stage');
-    const { id, label, reviewers = 1, quorum = reviewers, dueInMs, remindBeforeMs } = stage;
+    const { id, label, reviewers = 1, quorum = reviewers, dueInMs, remindBeforeMs, escalateAfterMs } = stage;
     if (!positive(reviewers, MAX_GROUP) || !positive(quorum, reviewers) || !validTiming(stage) ||
       (count += reviewers) > MAX_SEATS) throw new TypeError('Invalid review group, quorum or deadline');
     used.add(stage.id);
     return Object.freeze({ id, label, roles: roles(stage.roles), ...(reviewers > 1 && { reviewers, quorum }),
-      ...(dueInMs && { dueInMs }), ...(remindBeforeMs && { remindBeforeMs }) });
+      ...(dueInMs && { dueInMs }), ...(remindBeforeMs && { remindBeforeMs }),
+      ...(escalateAfterMs !== undefined && { escalateAfterMs }) });
   }));
 }
 
@@ -66,7 +70,8 @@ export function policyId(policy: LiveWorkflowOptions, templateId?: string) {
   return sha256(JSON.stringify([[...policy.authorRoles].sort(), [...policy.reviewerRoles].sort(),
     [...policy.publisherRoles].sort(), list.map(stage => [stage.id, stage.label, [...stage.roles].sort(),
       ...(stage.reviewers || stage.dueInMs
-        ? [stage.reviewers ?? 1, stage.quorum ?? stage.reviewers ?? 1, stage.dueInMs, stage.remindBeforeMs] : [])]),
+        ? [stage.reviewers ?? 1, stage.quorum ?? stage.reviewers ?? 1, stage.dueInMs, stage.remindBeforeMs] : []),
+      ...(stage.escalateAfterMs !== undefined ? [stage.escalateAfterMs] : [])]),
     ...(templateId ? [templateId, policy.templates!.find(t => t.id === templateId)!.label] : [])]));
 }
 
@@ -78,6 +83,8 @@ export function matchesRoles(policy: LiveWorkflowOptions, id: string, roles: rea
 export function validAssignments(input: LiveWorkflowWrite) {
   const { reviewerIds, reviewPolicy, stageId: target, reviewerId: assigned, previousReviewerId, templateId } = input;
   if (templateId !== undefined && (!stageId(templateId) || input.action !== 'submit' || !reviewerIds)) return false;
+  if (input.action === 'delegate') return stageId(target) && reviewerId(assigned) && reviewerIds === undefined &&
+    reviewPolicy === undefined && previousReviewerId === undefined;
   if (input.action === 'reassign') return stageId(target) && reviewerId(assigned) && reviewerIds === undefined &&
     reviewPolicy === undefined && (previousReviewerId === undefined || reviewerId(previousReviewerId));
   if (target !== undefined || assigned !== undefined || previousReviewerId !== undefined) return false;
@@ -89,10 +96,11 @@ export function validAssignments(input: LiveWorkflowWrite) {
 
 export function emptyStages(list: readonly LiveReviewStage[]): LiveWorkflowStage[] {
   const unassigned = () => ({ reviewerId: null, status: 'pending' as const, version: null });
-  return list.map(({ id, label, reviewers = 1, quorum = reviewers, dueInMs, remindBeforeMs }) => ({
+  return list.map(({ id, label, reviewers = 1, quorum = reviewers, dueInMs, remindBeforeMs, escalateAfterMs }) => ({
     id, label, ...unassigned(),
     ...(reviewers > 1 && { reviewers: Array.from({ length: reviewers }, unassigned), quorum }),
     ...(dueInMs && { dueInMs }), ...(remindBeforeMs && { remindBeforeMs }),
+    ...(escalateAfterMs !== undefined && { escalateAfterMs }),
   }));
 }
 

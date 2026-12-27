@@ -310,6 +310,46 @@ function redisFixture() {
 }
 
 describe('Redis transport between independent Titan Events buses', () => {
+  it('wakes only authorized recipient tabs across instances and refuses late private invalidations after revocation', async () => {
+    const { redis, attach } = redisFixture();
+    const a = await endpoint(await attach()), b = await endpoint(await attach(), a.filename);
+    await a.create();
+    const owner = await a.connect('alice'), otherTab = await b.connect('alice');
+    const observer = await a.connect('observer'), bob = await b.connect('bob');
+    const notices = (peer: typeof owner) => peer.notices.filter(n => n.type === 'notifications');
+    const task = (peer: typeof owner) => ({ subscriptionId: peer.subscriptionId, type: 'notifications' });
+    await owner.socket.invoke('Lumen', 'writeLiveDiscussion', [{
+      docId, action: 'create', operationId: 'open', baseHash: position.hash, baseRevision: 1,
+      from: 0, to: 7, quote: 'Private', body: 'Please review',
+    }]);
+    const reply = { docId, action: 'reply', operationId: 'answer', id: 1, version: 1, body: 'An answer' };
+    const post = () => bob.socket.invoke('Lumen', 'writeLiveDiscussion', [reply]);
+    const saved = await post();
+    expect(saved).toEqual({ success: true, id: 1, version: 2 });
+    await vi.waitFor(() => {
+      expect(notices(owner)).toEqual([task(owner)]);
+      expect(notices(otherTab)).toEqual([task(otherTab)]);
+    });
+    expect(await post()).toEqual(saved);
+    expect(await owner.socket.invoke('Lumen', 'listLiveNotifications', [{ docId }])).toMatchObject({
+      notifications: [{ id: 1, author: 'bob', body: reply.body, kind: 'reply', read: false }],
+    });
+    b.blocked.add('alice');
+    expect(await owner.socket.invoke('Lumen', 'markLiveNotificationRead', [{ docId, id: 1 }])).toEqual({ success: true });
+    await vi.waitFor(() => {
+      expect(notices(owner)).toEqual([task(owner), task(owner)]);
+      expect(otherTab.notices.at(-1)).toEqual({ subscriptionId: otherTab.subscriptionId, type: 'denied' });
+    });
+    expect(notices(otherTab)).toEqual([task(otherTab)]);
+    expect(notices(observer)).toEqual([]);
+    expect(notices(bob)).toEqual([]);
+    const publications = redis.publish.mock.calls.filter(([, message]) =>
+      (message as { type: string }).type === 'notifications');
+    const wake = { type: 'notifications', origin: expect.any(String), document: hash(docId), author: hash('alice') };
+    const publication = [liveEditChannels(corpusId).edits, wake, 'editor-redis'];
+    expect(publications).toEqual([publication, publication]);
+  });
+
   it('forwards only an opaque discussion notice while preserving the remote author selection', async () => {
     const { redis, attach } = redisFixture();
     const a = await endpoint(await attach()), b = await endpoint(await attach(), a.filename);

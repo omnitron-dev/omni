@@ -12,11 +12,42 @@ export interface DocumentRow {
   seed: string;
   /** Last document revision projected into the anchor index, from migration 004. */
   discussion_revision?: number | null;
+  /** Last revision projected into the open suggestions, from migration 005. */
+  suggestion_revision?: number | null;
 }
 
-export type RevisionRow = Omit<DocumentRow, 'origin' | 'seed' | 'discussion_revision'>;
+export type RevisionRow = Omit<DocumentRow, 'origin' | 'seed' | 'discussion_revision' | 'suggestion_revision'>;
+
+export interface SuggestionRow {
+  corpus: string;
+  path: string;
+  id: number;
+  author: string;
+  created_at: number;
+  created_revision: number;
+  status: 'open' | 'accepted' | 'rejected' | 'detached';
+  original_offset: number;
+  start_offset: number | null;
+  end_offset: number | null;
+  quote: string;
+  patch: string;
+  reviewer: string | null;
+  reviewed_at: number | null;
+  reviewed_revision: number | null;
+}
+
+export interface SuggestionActionRow {
+  corpus: string;
+  path: string;
+  author: string;
+  operation_id: string;
+  suggestion_id: number;
+  request_hash: string;
+  revision: number;
+}
 
 export interface DiscussionRow {
+  mentions?: string | null;
   corpus: string;
   path: string;
   id: number;
@@ -35,6 +66,7 @@ export interface DiscussionRow {
 }
 
 export interface DiscussionActionRow {
+  mentions?: string | null;
   corpus: string;
   path: string;
   thread_id: number;
@@ -60,10 +92,24 @@ export interface RangeRow {
   restored_from?: number | null;
 }
 
+export interface NotificationRow {
+  corpus: string;
+  path: string;
+  recipient: string;
+  id: number;
+  thread_id: number;
+  version: number;
+  kind: 'mention' | 'reply';
+  seen: number;
+}
+
 export interface LumenAuthoringDatabase {
   lumen_documents: DocumentRow;
   lumen_document_revisions: RevisionRow;
   lumen_document_ranges: RangeRow;
+  lumen_suggestions: SuggestionRow;
+  lumen_suggestion_actions: SuggestionActionRow;
   lumen_discussions: DiscussionRow;
   lumen_discussion_actions: DiscussionActionRow;
+  lumen_notifications: NotificationRow;
 }

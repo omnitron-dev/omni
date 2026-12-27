@@ -10,6 +10,8 @@ Lumen document services for Titan applications. The module exposes authorized re
 - Revision-checked editing backed by the application's database.
 - Paginated history, attributed revisions and conflict-checked restoration.
 - Threaded discussions tied to exact source passages.
+- [Suggestions and review decisions](https://github.com/omnitron-dev/omni/blob/main/packages/titan-lumen/REVIEWS.md) with version checks and attribution.
+- [Mentions and private reply notifications](https://github.com/omnitron-dev/omni/blob/main/packages/titan-lumen/NOTIFICATIONS.md) with read state per author and document.
 - Authenticated WebSocket notifications with cursor recovery after reconnect.
 
 ## Quick start
@@ -41,12 +43,20 @@ Without `liveEdit`, the service reads files and refuses edits. Durable authoring
 2. `lumenCollaborationMigration` records exact edits and operation receipts.
 3. `lumenRevisionHistoryMigration` adds the nullable restoration source to receipts.
 4. `lumenDiscussionMigration` adds a document anchor index, threads and action receipts.
+5. `lumenSuggestionMigration` stores proposals, their current ranges and idempotent review decisions.
+6. `lumenNotificationMigration` stores explicit mentions and the private inbox for each participant.
 
 On an existing database append missing migrations before enabling the new
 methods. The third migration preserves previous receipt hashes and snapshots.
 Its down migration refuses to discard the source of a committed restoration.
 The fourth migration preserves all revisions. Its down migration refuses to
 drop existing discussions.
+
+Apply 005 and 006 on the application's existing authoring database before
+deploying the new writers. The server uses the same document write permission
+for proposing and deciding. A host that supports mentions provides an
+authorized directory with `liveEdit.resolveMentionTargets`. Ordinary replies
+notify participants even when the directory is disabled.
 An unavailable store or missing schema is an error.
 
 `getEditableDocument` returns the original source, revision and hash only when the caller can edit the whole document. Pass that source to Prism's `ResearchEditor.initialSource`, then save snapshot `getSource()` with `baseRevision` and `baseHash`. `saveLiveEdit` reports a conflict when those no longer match. Projected Markdown is for reading or export, not overwriting the original.
@@ -251,7 +261,9 @@ For a custom client, follow the same order on every connection.
    drain `readLiveEdits` until `more` is false. A wake-up during a read requires
    another pass. Multiple commits may share one wake-up. On `discussions`,
    reload the open discussion page and selected thread. Also refresh them
-   after document changes and reconnect. The notice carries no message,
+   after document changes and reconnect. On `suggestions`, refresh the
+   current proposal page. On `notifications`, refresh the signed-in author's
+   inbox. Refresh both on reconnect. The notice carries no message,
    author, thread ID or quote. On `denied`, revoke
    the session and discard all private state. On `closed` or disconnect,
    establish a fresh subscription before resuming.

@@ -19,6 +19,10 @@ const MAX_PER_PEER = 16;
 // Scoped to one document invalidation, never shared across commits. Only
 // document projection is role-based. Each peer still revalidates its session.
 type Projections = Map<string, Promise<SelectionIndex | null>>;
+const REVIEW_METHOD = {
+  discussions: 'listLiveDiscussions', suggestions: 'listLiveSuggestions', notifications: 'listLiveNotifications',
+} as const;
+type ReviewSignal = keyof typeof REVIEW_METHOD;
 
 interface Room {
   document: string;
@@ -40,7 +44,7 @@ interface Subscription extends LiveEditSubscription {
   document: string;
   busy: boolean;
   pending?: Projections;
-  discussions?: Projections;
+  reviews: Map<ReviewSignal, Projections>;
   expiry?: NodeJS.Timeout;
   expiresAt?: number;
   id: string;
@@ -141,7 +145,7 @@ export class LiveEditSubscriptions {
     const room: Room = this.rooms.get(document) ?? { document, members: new Set(), selections: new Map() };
     const sub: Subscription = {
       peer, authority, author: sha256(userId), docId, document, subscriptionId, busy: true,
-      room, id: randomUUID(), sequence: 0,
+      room, id: randomUUID(), sequence: 0, reviews: new Map(),
     };
     // Install before the first await. Commits during admission coalesce into
     // one pending wake-up. The client reads its cursor again after the ACK.
@@ -154,7 +158,7 @@ export class LiveEditSubscriptions {
       await this.check(sub);
       if (!this.active(sub)) throw Errors.forbidden('Live edit subscription ended during admission');
       sub.busy = false;
-      if (sub.pending || sub.discussions) this.detached(() => void this.drain(sub, true));
+      if (sub.pending || sub.reviews.size) this.detached(() => void this.drain(sub, true));
       else this.newView(sub);
       return { subscriptionId };
     } catch (error) {
@@ -257,7 +261,7 @@ export class LiveEditSubscriptions {
       void this.send(sub, type).catch(() => undefined);
   }
 
-  private send(sub: Subscription, type: 'changed' | 'discussions' | 'closed' | 'denied'): Promise<unknown> {
+  private send(sub: Subscription, type: 'changed' | ReviewSignal | 'closed' | 'denied'): Promise<unknown> {
     return sub.peer.runTask(LIVE_EDIT_TASK, { subscriptionId: sub.subscriptionId, type } satisfies LiveEditNotice);
   }
 
@@ -317,10 +321,11 @@ export class LiveEditSubscriptions {
       this.invalidate(signal.document);
       return;
     }
-    if (signal.type === 'discussions') {
+    if (signal.type === 'discussions' || signal.type === 'suggestions' || signal.type === 'notifications') {
       const projections: Projections = new Map();
       for (const sub of this.rooms.get(signal.document)?.members ?? []) {
-        sub.discussions = projections;
+        if (signal.type === 'notifications' && signal.author !== sub.author) continue;
+        sub.reviews.set(signal.type, projections);
         if (!sub.busy) void this.drain(sub);
       }
       return;
@@ -346,7 +351,7 @@ export class LiveEditSubscriptions {
       sub.admitted = undefined;
       sub.sequence++;
       sub.pending = projections;
-      if (sub.discussions) sub.discussions = projections;
+      for (const type of sub.reviews.keys()) sub.reviews.set(type, projections);
       if (!sub.busy) void this.drain(sub);
     }
   }
@@ -356,22 +361,22 @@ export class LiveEditSubscriptions {
     this.remove(sub, code === 401 || code === 403 ? 'denied' : 'closed');
   }
 
-  /** One outstanding task. Coalesce discussion wake-ups separately so that
-   * posting a reply never clears the room's text selections. */
+  /** One outstanding task. Coalesce each kind of review separately so
+   * that a reply cannot suppress a suggestion or clear text selections. */
   private async drain(sub: Subscription, initial = false): Promise<void> {
     sub.busy = true;
     let refreshSelections = initial;
     try {
-      while (this.active(sub) && (sub.pending || sub.discussions)) {
-        const type = sub.pending ? 'changed' : 'discussions';
-        const projections = sub.pending ?? sub.discussions;
+      while (this.active(sub) && (sub.pending || sub.reviews.size)) {
+        const type = sub.pending ? 'changed' : sub.reviews.keys().next().value!;
+        const projections = type === 'changed' ? sub.pending : sub.reviews.get(type);
         if (type === 'changed') { sub.pending = undefined; refreshSelections = true; }
-        else sub.discussions = undefined;
+        else sub.reviews.delete(type);
         const auth = await this.check(sub, projections);
-        if (type === 'discussions' && sub.pending) sub.discussions ??= sub.pending;
+        if (type !== 'changed' && sub.pending) sub.reviews.set(type, sub.pending);
         if (sub.pending) continue; // Recheck a newer head before signaling.
         const acl = this.netron.authorizationManager;
-        if (type === 'discussions' && (!auth || (acl && !acl.canAccessMethod('Lumen', 'listLiveDiscussions', auth)))) continue;
+        if (type !== 'changed' && (!auth || (acl && !acl.canAccessMethod('Lumen', REVIEW_METHOD[type], auth)))) continue;
         if (this.active(sub) && this.connected(sub)) await this.send(sub, type);
         else this.remove(sub);
       }

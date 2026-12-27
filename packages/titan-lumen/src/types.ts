@@ -140,6 +140,53 @@ export interface LiveRevisionRestore extends LiveRevisionKey {
   operationId: string;
 }
 
+export type LiveSuggestionStatus = 'open' | 'accepted' | 'rejected' | 'detached';
+
+export interface LiveSuggestionCursor {
+  docId: string;
+  beforeId?: number;
+  limit?: number;
+  status?: LiveSuggestionStatus;
+}
+
+export interface LiveSuggestion {
+  id: number;
+  author: string;
+  createdAt: number;
+  status: LiveSuggestionStatus;
+  quote: string;
+  patch: string;
+  /** Only open proposals have coordinates in the current document. */
+  from: number | null;
+  to: number | null;
+  anchorRevision: number;
+  reviewer: string | null;
+  reviewedAt: number | null;
+  acceptedRevision: number | null;
+}
+
+export interface LiveSuggestionPage {
+  docId: string;
+  headRevision: number;
+  headHash: string;
+  suggestions: LiveSuggestion[];
+  more: boolean;
+}
+
+export type LiveSuggestionWrite = {
+  docId: string;
+  operationId: string;
+  baseRevision: number;
+  baseHash: string;
+} & (
+  | { action: 'propose'; from: number; to: number; quote: string; patch: string }
+  | { action: 'accept' | 'reject'; id: number }
+);
+
+export type LiveSuggestionResult =
+  | { success: true; id: number; status: Exclude<LiveSuggestionStatus, 'detached'>; revision: number; hash: string }
+  | { success: false; conflict: true };
+
 export interface LiveDiscussionCursor {
   docId: string;
   status?: 'open' | 'resolved';
@@ -159,6 +206,7 @@ export interface LiveReply {
   author: string;
   createdAt: number;
   body: string;
+  mentions?: readonly LiveMention[];
 }
 
 export interface LiveThread extends LiveReply {
@@ -199,15 +247,38 @@ interface LiveQuote {
 }
 
 export type LiveDiscussionWrite = { docId: string; operationId: string } & (
-  | LiveQuote & { action: 'create'; body: string }
+  | LiveQuote & { action: 'create'; body: string; mentions?: readonly LiveMention[] }
   | { id: number; version: number } & (
-    | { action: 'reply'; body: string }
+    | { action: 'reply'; body: string; mentions?: readonly LiveMention[] }
     | { action: 'resolve' | 'reopen' }
     | LiveQuote & { action: 'reattach' }
   )
 );
 
 export type LiveDiscussionResult = { success: true; id: number; version: number } | { success: false; conflict: true };
+
+/** Half-open UTF-16 interval covering exactly @userId in the message body. */
+export interface LiveMention { userId: string; from: number; to: number }
+export interface LiveMentionQuery { docId: string; query?: string; limit?: number }
+export interface LiveMentionPage extends DiscussionHead { targets: { userId: string }[] }
+export interface LiveNotificationCursor { docId: string; beforeId?: number; limit?: number; unreadOnly?: boolean }
+export interface LiveNotificationKey { docId: string; id: number }
+export interface LiveNotification extends Omit<LiveReply, 'mentions'> {
+  threadId: number;
+  /** One for the root, otherwise the original reply ID. */
+  version: number;
+  kind: 'mention' | 'reply';
+  read: boolean;
+}
+export interface LiveNotificationPage extends DiscussionHead { notifications: LiveNotification[] }
+
+/** The host returns only accounts discoverable by this author in this corpus
+ * and currently authorized for collaboration. Roles never go on the wire. */
+export type LiveMentionResolver = (input: {
+  corpusId: string; docId: string; author: string; query: string; limit: number;
+  /** Present for an exact lookup before a write. */
+  userIds?: readonly string[];
+}) => readonly LiveEditActor[] | Promise<readonly LiveEditActor[]>;
 
 export interface LiveEditSubscription {
   /** One fresh ID per subscription, scoped to its authenticated WebSocket peer. */
@@ -229,13 +300,14 @@ export interface LiveSelectionUpdate extends LiveEditSubscription {
 export type LiveSelectionResult = { success: true } | { success: false; conflict: true };
 export type LiveSelectionPeer = LiveSelection & { id: string };
 export type LiveEditNotice = LiveEditSubscription & (
-  | { type: 'changed' | 'discussions' | 'denied' | 'closed' }
+  | { type: 'changed' | 'discussions' | 'suggestions' | 'notifications' | 'denied' | 'closed' }
   | { type: 'presence'; peers: readonly LiveSelectionPeer[] }
 );
 
 /** Cross-instance invalidations contain only opaque identifiers. */
 export type LiveEditSignal = { origin: string } & (
-  | { type: 'changed' | 'discussions'; document: string }
+  | { type: 'changed' | 'discussions' | 'suggestions'; document: string }
+  | { type: 'notifications'; document: string; author: string }
   | { type: 'denied'; author: string; document?: string }
 );
 
@@ -307,6 +379,8 @@ export interface LiveEditServiceOptions extends Partial<LiveEditLimits> {
   bus?: LiveEditBus;
   /** Share transient positions on a separate, trusted Titan Events channel. */
   shareSelections?: boolean;
+  /** A private, document-scoped directory. Absent by default. */
+  resolveMentionTargets?: LiveMentionResolver;
 }
 
 export interface LumenModuleOptions {
@@ -342,9 +416,14 @@ export interface LumenServiceContract {
   listLiveRevisions(cursor: LiveRevisionCursor): Promise<LiveRevisionPage>;
   getLiveRevision(key: LiveRevisionKey): Promise<LiveRevision | null>;
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
+  listLiveSuggestions(cursor: LiveSuggestionCursor): Promise<LiveSuggestionPage>;
+  writeLiveSuggestion(input: LiveSuggestionWrite): Promise<LiveSuggestionResult>;
   listLiveDiscussions(cursor: LiveDiscussionCursor): Promise<LiveDiscussionPage>;
   getLiveDiscussion(key: LiveDiscussionKey): Promise<LiveDiscussion | null>;
   writeLiveDiscussion(input: LiveDiscussionWrite): Promise<LiveDiscussionResult>;
+  listLiveMentionTargets(input: LiveMentionQuery): Promise<LiveMentionPage>;
+  listLiveNotifications(input: LiveNotificationCursor): Promise<LiveNotificationPage>;
+  markLiveNotificationRead(input: LiveNotificationKey): Promise<{ success: boolean }>;
   subscribeLiveEdits(input: LiveEditSubscription & { docId: string }): Promise<LiveEditSubscription>;
   updateLiveSelection(input: LiveSelectionUpdate): Promise<LiveSelectionResult>;
   unsubscribeLiveEdits(input: LiveEditSubscription): Promise<{ success: true }>;

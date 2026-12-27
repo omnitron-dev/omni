@@ -9,7 +9,7 @@ import { MigrationRunner } from '@omnitron-dev/titan-database/migration';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 // Exercise the compiled package entry, including migration and public type exports.
 import {
-  LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration,
+  LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
   type LumenAuthoringDatabase,
 } from '@omnitron-dev/titan-lumen';
 
@@ -62,7 +62,7 @@ beforeAll(async () => {
   const manager = await connect();
   await expect(new LiveEditService({ corpusId: 'before-migration' }, manager).getDocument('guide.pdx')).rejects.toThrow('lumen_documents');
   await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
-    lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration,
+    lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
   ], {
     useTransactions: true, enforceChecksums: true,
   }).up();
@@ -85,7 +85,7 @@ describe('durable authoring on real PostgreSQL', () => {
     const db = await manager.getConnection<LumenAuthoringDatabase>();
     const settings = await sql<{ engine: string; fsync: string; sync: string }>`select version() as engine, current_setting('fsync') as fsync, current_setting('synchronous_commit') as sync`.execute(db);
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
-    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration], {
+    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration], {
       useTransactions: true, enforceChecksums: true,
     }).up();
     expect(await db.selectFrom('lumen_documents').selectAll().execute()).toEqual([]);
@@ -96,6 +96,33 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(inspected.Mounts).toMatchObject([{ Type: 'bind', Source: dataDirectory, Destination: '/var/lib/postgresql/data' }]);
     for (const resources of [{ cpus: 0 }, { cpus: Number.NaN }, { memoryBytes: 1 }, { pidsLimit: -1 }])
       await expect(docker.createContainer({ image: 'postgres:16-alpine', resources })).rejects.toThrow(RangeError);
+  });
+
+  it('accepts one proposal once across PostgreSQL sessions and replays its original ACK after another edit', async () => {
+    const peers = await Promise.all(Array.from({ length: 4 }, async (_, i) =>
+      new LiveEditService({ corpusId: 'review-race' }, await connect({ coerceBigint: i % 2 === 0 }))));
+    const notifications = vi.fn();
+    for (const service of peers) service.observeLiveEdits(notifications);
+    const docId = 'conclusion.md', seed = 'First result', baseHash = hash(seed);
+    const proposal = { docId, baseRevision: 0, baseHash, operationId: 'propose', action: 'propose' as const,
+      from: 0, to: 5, quote: 'First', patch: 'Final' };
+    const acknowledgements = await Promise.all(peers.map(api => api.writeLiveSuggestion(proposal, author, seed)));
+    expect(acknowledgements).toEqual(Array(4).fill({ success: true, status: 'open', id: 1, revision: 0, hash: baseHash }));
+    const decision = { docId, baseRevision: 0, baseHash, operationId: 'review', action: 'accept' as const, id: 1 };
+    const reviewers = peers.map((_, i) => ({ ...author, userId: 'reviewer-' + i }));
+    const attempts = await Promise.all(peers.map((api, i) => api.writeLiveSuggestion(decision, reviewers[i]!)));
+    const winner = attempts.findIndex(result => result.success);
+    expect(attempts.filter(result => !result.success)).toHaveLength(3);
+    expect(attempts[winner]).toMatchObject({ id: 1, status: 'accepted', revision: 1, hash: hash('Final result') });
+    expect(await peers[1]!.applyEdit({ docId, mode: 'range', from: 0, to: 0, patch: 'A ',
+      operationId: 'later', baseHash: hash('Final result'), baseRevision: 1 }, author)).toMatchObject({ revision: 2 });
+    expect(await peers[0]!.writeLiveSuggestion(decision, reviewers[winner]!)).toEqual(attempts[winner]);
+    expect(await peers[0]!.applyEdit({ docId, mode: 'range', from: 0, to: 5, patch: 'Final',
+      operationId: 'review', baseRevision: 0, baseHash }, reviewers[winner]!)).toMatchObject({ success: false, conflict: true });
+    expect(await peers[3]!.listLiveSuggestions({ docId }, author)).toMatchObject({ headRevision: 2, suggestions: [
+      { status: 'accepted', reviewer: reviewers[winner]!.userId, author: author.userId, acceptedRevision: 1 },
+    ] });
+    expect(notifications.mock.calls.map(([signal]) => signal.type)).toEqual(['suggestions', 'changed', 'suggestions', 'changed']);
   });
 
   it('serializes concurrent first discussions, competing replies and document edits under the same head lock', async () => {
@@ -129,6 +156,30 @@ describe('durable authoring on real PostgreSQL', () => {
     const { threads } = await services[1]!.listLiveDiscussions({ docId }, author);
     expect(threads).toHaveLength(opened.success ? 2 : 1);
     for (const thread of threads) expect(thread).toMatchObject({ detached: true, from: null, to: null });
+  });
+
+  it('numbers reply notifications separately for each recipient across connections and a retried reply', async () => {
+    const peers = await Promise.all(Array.from({ length: 4 }, async (_, i) =>
+      new LiveEditService({ corpusId: 'notification-race' }, await connect({ coerceBigint: i % 2 === 0 }))));
+    const docId = 'comments.md', seed = 'Private draft';
+    const alice = { ...author, userId: 'alice' }, bob = { ...author, userId: 'bob' }, carol = { ...author, userId: 'carol' };
+    const start = { docId, baseRevision: 0, baseHash: hash(seed), action: 'create' as const,
+      operationId: 'note', from: 0, to: 7, quote: 'Private', body: 'Review this' };
+    expect(await peers[0]!.writeLiveDiscussion(start, alice, seed)).toMatchObject({ success: true, id: 1 });
+    const reply = { docId, action: 'reply' as const, operationId: 'reply', id: 1, version: 1, body: 'Read' };
+    const answer = await peers[1]!.writeLiveDiscussion(reply, bob);
+    expect(answer).toMatchObject({ success: true, id: 1, version: 2 });
+    expect(await peers[2]!.writeLiveDiscussion(reply, bob)).toEqual(answer);
+    const inbox = async (actor: typeof alice) => (await peers[3]!.listLiveNotifications({ docId }, actor)).notifications;
+    expect(await inbox(alice)).toMatchObject([{ id: 1, threadId: 1, version: 2, kind: 'reply', read: false }]);
+    expect(await inbox(bob)).toEqual([]);
+    expect(await peers[2]!.markLiveNotificationRead({ docId, id: 1 }, alice)).toEqual({ success: true });
+    expect(await peers[0]!.writeLiveDiscussion({ ...reply, version: 2, body: 'Checked' }, carol)).toMatchObject({ version: 3 });
+    expect(await inbox(alice)).toMatchObject([
+      { id: 2, threadId: 1, version: 3, kind: 'reply', read: false }, { id: 1, version: 2, read: true },
+    ]);
+    expect(await inbox(bob)).toMatchObject([{ id: 1, threadId: 1, version: 3, kind: 'reply', read: false }]);
+    expect(await inbox(carol)).toEqual([]);
   });
 
   it('lets one independent connection win first ownership and each subsequent revision CAS', async () => {

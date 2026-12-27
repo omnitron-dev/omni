@@ -61,7 +61,9 @@ describe('live discussions', () => {
     expect(await owner.getLiveRevision({ docId, revision: 0 })).toMatchObject({ content: seed, author: null });
     expect(await owner.readLiveEdits({ docId, afterRevision: 0, afterHash: hash(seed) })).toEqual({ docId, changes: [], more: false });
     expect(await live.getDocument(docId)).toMatchObject({ revision: 0, content: seed, origin: 'disk' });
-    expect(notify).toHaveBeenCalledTimes(7);
+    expect(notify.mock.calls.filter(([event]) => event.type === 'discussions')).toHaveLength(7);
+    expect(notify.mock.calls.filter(([event]) => event.type === 'notifications')).toHaveLength(2);
+    expect(notify).toHaveBeenCalledTimes(9);
     expect(edits).not.toHaveBeenCalled();
   });
 

@@ -6,12 +6,18 @@ import { withTransactionRetry, type DatabaseManager, type Kysely, type Transacti
 import { AccessFilterService, extractDocumentAccess } from '../access/access-filter.service.js';
 import type {
   LiveDiscussion, LiveDiscussionCursor, LiveDiscussionKey, LiveDiscussionPage, LiveDiscussionResult, LiveDiscussionWrite,
+  LiveMentionPage, LiveMentionQuery, LiveNotificationCursor, LiveNotificationKey, LiveNotificationPage,
   LiveEditActor, LiveEditCursor, LiveEditEvent, LiveEditLimits, LiveEditMode, LiveEditPage,
   LiveEditPayload, LiveEditResult, LiveEditServiceOptions, LiveEditSignal, LiveRangeEdit,
   LiveRevision, LiveRevisionKey, LiveRevisionCursor, LiveRevisionPage, LiveRevisionRestore,
+  LiveSuggestionCursor, LiveSuggestionPage, LiveSuggestionResult, LiveSuggestionWrite,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { advanceDiscussionAnchors, Discussions, validateDiscussionPage, validateDiscussionWrite } from './discussions.js';
+import { copyMentions, validateInbox } from './mentions.js';
+import { Notifications } from './notifications.js';
+import type { ReviewContext, ReviewSession } from './review-context.js';
+import { advanceSuggestions, Suggestions, validateSuggestionCursor, validateSuggestionWrite } from './suggestions.js';
 import { applyRange, rangeRecord, recordedChange, resetPage, validCursor, validRange } from './range.js';
 import { SelectionBridge, type SelectionCallbacks } from './selection-bridge.js';
 import { liveEditChannels, sha256 } from './channels.js';
@@ -43,7 +49,7 @@ function bounded(value: number | undefined, fallback: number, maximum: number, l
 }
 function asDocument(row: DocumentRow): DocumentState { return { ...asRevision(row), origin: row.origin, seedHash: row.seed }; }
 function historyRow(row: DocumentRow): RevisionRow {
-  const { origin: _origin, seed: _seed, discussion_revision: _projected, ...revision } = row;
+  const { origin: _origin, seed: _seed, discussion_revision: _threads, suggestion_revision: _suggestions, ...revision } = row;
   return revision;
 }
 
@@ -85,7 +91,8 @@ export class LiveEditService extends EventEmitter {
   observeLiveEdits(notify: (signal: LiveEditSignal) => void, connection?: (available: boolean) => void): () => void {
     const bridge = this.options?.bus?.subscribeToChannel(this.channels!.edits, ({ data }) => {
       if (data && data.origin !== this.origin &&
-        (data.type === 'changed' || data.type === 'discussions' || data.type === 'denied')) notify(data);
+        (data.type === 'changed' || data.type === 'discussions' || data.type === 'suggestions' ||
+          data.type === 'notifications' || data.type === 'denied')) notify(data);
     });
     const unwatch = connection && this.options?.bus?.watchConnection?.(connection);
     this.observers.add(notify);
@@ -264,36 +271,92 @@ export class LiveEditService extends EventEmitter {
     return (await this.versions({ ...key }, actor, seed))?.revisions[0] ?? null;
   }
 
-  private async discussions(path: string, actor: LiveEditActor, source?: Seed): Promise<Discussions> {
+  private async review<T extends ReviewContext>(
+    Store: new (db: Kysely<LumenAuthoringDatabase>, session: ReviewSession) => T,
+    path: string, actor: LiveEditActor, source?: Seed,
+  ): Promise<T> {
     const db = await this.connection();
-    return new Discussions(db, {
+    return new Store(db, {
       corpus: this.options!.corpusId, path, author: actor?.userId,
       postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
-      maxDocumentBytes: this.limits.maxDocumentBytes, seed: await this.seed(db, path, source),
+      ...this.limits, seed: await this.seed(db, path, source),
       authorize: text => this.authorize(text, actor),
+      resolveMentionTargets: this.options!.resolveMentionTargets,
+      canReadAs: (content, roles) =>
+        this.accessFilter.canReadEntireDocument(content, [...roles], extractDocumentAccess(content)),
     });
+  }
+
+  async listLiveSuggestions(cursor: LiveSuggestionCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveSuggestionPage> {
+    validateSuggestionCursor(cursor);
+    const request = { ...cursor };
+    return (await this.review(Suggestions, request.docId, actor, seed)).list(request);
+  }
+
+  async writeLiveSuggestion(input: LiveSuggestionWrite, actor: LiveEditActor, seed?: Seed): Promise<LiveSuggestionResult> {
+    validateSuggestionWrite(input);
+    const request = { ...input };
+    const store = await this.review(Suggestions, request.docId, actor, seed);
+    const { result, changed, event } = await store.write(request, (tx, edit) => this.editTransaction(edit, actor)(tx));
+    if (event) this.notifyEdit(event);
+    if (changed) void this.signal({ origin: this.origin, type: 'suggestions', document: sha256(request.docId) })
+      .catch(error => this.database!.logger.error({ error }, 'A committed Lumen suggestion could not publish its invalidation'));
+    return result;
   }
 
   async listLiveDiscussions(cursor: LiveDiscussionCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveDiscussionPage> {
     validateDiscussionPage(cursor, false);
     const request = { ...cursor };
-    return (await this.discussions(request.docId, actor, seed)).list(request);
+    return (await this.review(Discussions, request.docId, actor, seed)).list(request);
   }
 
   async getLiveDiscussion(key: LiveDiscussionKey, actor: LiveEditActor, seed?: Seed): Promise<LiveDiscussion | null> {
     validateDiscussionPage(key, true);
     const request = { ...key };
-    return (await this.discussions(request.docId, actor, seed)).get(request);
+    return (await this.review(Discussions, request.docId, actor, seed)).get(request);
   }
 
   async writeLiveDiscussion(input: LiveDiscussionWrite, actor: LiveEditActor, seed?: Seed): Promise<LiveDiscussionResult> {
     validateDiscussionWrite(input);
     const request = { ...input };
-    const store = await this.discussions(request.docId, actor, seed);
-    const { result, changed } = await store.write(request);
+    if ((request.action === 'create' || request.action === 'reply') && request.mentions !== undefined) {
+      const mentions = copyMentions(request.body, request.mentions);
+      if (mentions.length) request.mentions = mentions;
+      else delete request.mentions;
+    }
+    const store = await this.review(Discussions, request.docId, actor, seed);
+    const { result, changed, delivery } = await store.write(request);
     if (changed) void this.signal({ origin: this.origin, type: 'discussions', document: sha256(request.docId) })
       .catch(error => this.database!.logger.error({ error }, 'A committed Lumen discussion could not publish its invalidation'));
+    if (delivery && result.success)
+      await store.notify(result.id, result.version, recipient => this.notifyAuthor(request.docId, recipient))
+        .catch(error => this.database!.logger.error({ error }, 'Could not dispatch committed Lumen notifications'));
     return result;
+  }
+
+  private async notifyAuthor(docId: string, recipient: string) {
+    await this.signal({ origin: this.origin, type: 'notifications', document: sha256(docId), author: sha256(recipient) })
+      .catch(error => this.database!.logger.error({ error }, 'Could not publish a private Lumen invalidation'));
+  }
+
+  async listLiveMentionTargets(input: LiveMentionQuery, actor: LiveEditActor, seed?: Seed): Promise<LiveMentionPage> {
+    validateInbox(input, 'targets');
+    const request = { ...input };
+    return (await this.review(Notifications, request.docId, actor, seed)).targets(request);
+  }
+
+  async listLiveNotifications(input: LiveNotificationCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveNotificationPage> {
+    validateInbox(input, 'list');
+    const request = { ...input };
+    return (await this.review(Notifications, request.docId, actor, seed)).list(request);
+  }
+
+  async markLiveNotificationRead(input: LiveNotificationKey, actor: LiveEditActor, seed?: Seed): Promise<{ success: boolean }> {
+    validateInbox(input, 'read');
+    const request = { ...input };
+    const { success, changed } = await (await this.review(Notifications, request.docId, actor, seed)).mark(request);
+    if (changed) await this.notifyAuthor(request.docId, actor.userId);
+    return { success };
   }
 
   /** A page observes one snapshot. A missing DB document is handled by the
@@ -357,9 +420,18 @@ export class LiveEditService extends EventEmitter {
   /** The head is already authorized. Recheck both historical versions before
    * returning a lost ACK, including after a change of roles or server restart. */
   private async replay(
-    transaction: Transaction<LumenAuthoringDatabase>, payload: LiveRangeEdit, actor: LiveEditActor, restoredFrom?: number,
+    transaction: Transaction<LumenAuthoringDatabase>, payload: LiveRangeEdit, actor: LiveEditActor,
+    current: DocumentRow, restoredFrom?: number,
   ): Promise<LiveEditResult | undefined> {
     const corpus = this.options!.corpusId, path = payload.docId, author = actor.userId;
+    if (current.suggestion_revision != null) {
+      // Acceptance records a real range, but only its decision can replay
+      // that operation ID. A direct save must not impersonate the reviewer.
+      const review = await transaction.selectFrom('lumen_suggestion_actions').select('revision')
+        .where('corpus', '=', corpus).where('path', '=', path).where('author', '=', author)
+        .where('operation_id', '=', payload.operationId).executeTakeFirst();
+      if (review) return { success: false, revision: payload.baseRevision, conflict: true, error: 'Operation ID already used for a suggestion' };
+    }
     const record = await transaction.selectFrom('lumen_document_ranges').selectAll()
       .where('corpus', '=', corpus).where('path', '=', path).where('author', '=', author)
       .where('operation_id', '=', payload.operationId).executeTakeFirst();
@@ -384,7 +456,7 @@ export class LiveEditService extends EventEmitter {
       asDocument(current);
       this.authorize(current.content, actor);
       if (payload.mode === 'range') {
-        const ack = await this.replay(transaction, payload, actor, restoredFrom);
+        const ack = await this.replay(transaction, payload, actor, current, restoredFrom);
         if (ack) return ack;
       }
     }
@@ -406,10 +478,19 @@ export class LiveEditService extends EventEmitter {
   }
 
   private async write(request: Write, actor: LiveEditActor, seed?: Seed): Promise<LiveEditResult> {
-    const { maxDocumentBytes } = this.limits;
     const db = await this.connection();
     const initialContent = await this.seed(db, request.docId, seed);
-    const { event, ...result } = await withTransactionRetry(db, async (transaction): Promise<LiveEditResult & { event?: LiveEditEvent }> => {
+    const { event, ...result } = await withTransactionRetry(db, this.editTransaction(request, actor, initialContent),
+      { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 });
+    if (event) this.notifyEdit(event);
+    return result;
+  }
+
+  /** Direct saves and accepted suggestions use the same transaction body.
+   * The caller owns commit, retry and post-commit delivery. */
+  private editTransaction(request: Write, actor: LiveEditActor, initialContent?: string) {
+    const { maxDocumentBytes } = this.limits;
+    return async (transaction: Transaction<LumenAuthoringDatabase>): Promise<LiveEditResult & { event?: LiveEditEvent }> => {
       const head = transaction.selectFrom('lumen_documents').selectAll().where('corpus', '=', this.options!.corpusId)
         .where('path', '=', request.docId);
       const lock = this.database!.getDialect(this.options!.connectionName) === 'postgres';
@@ -444,7 +525,7 @@ export class LiveEditService extends EventEmitter {
       let next: string;
       if (payload.mode === 'range') {
         if (existing) {
-          const receipt = await this.replay(transaction, payload, actor, restoredFrom);
+          const receipt = await this.replay(transaction, payload, actor, existing, restoredFrom);
           if (receipt) return receipt;
         }
         const target = applyRange(content, payload);
@@ -473,11 +554,14 @@ export class LiveEditService extends EventEmitter {
       };
       if (existing) {
         if (existing.discussion_revision != null) row.discussion_revision = row.revision;
+        if (existing.suggestion_revision != null) row.suggestion_revision = row.revision;
         const updated = await transaction.updateTable('lumen_documents').set(row).where('corpus', '=', row.corpus)
           .where('path', '=', row.path).where('revision', '=', payload.baseRevision).where('hash', '=', payload.baseHash)
           .returning('revision').executeTakeFirst();
         if (!updated) return this.conflict(transaction, payload, actor, restoredFrom);
-        await advanceDiscussionAnchors(transaction, existing, payload.mode === 'range' && restoredFrom === undefined ? payload : undefined);
+        const exact = payload.mode === 'range' && restoredFrom === undefined ? payload : undefined;
+        await advanceDiscussionAnchors(transaction, existing, exact);
+        await advanceSuggestions(transaction, existing, exact);
       } else {
         const inserted = await transaction.insertInto('lumen_documents').values(row)
           .onConflict(conflict => conflict.columns(['corpus', 'path']).doNothing()).returning('revision').executeTakeFirst();
@@ -492,14 +576,14 @@ export class LiveEditService extends EventEmitter {
       return { success: true, revision: row.revision, hash: row.hash, content: row.content,
         event: { docId: row.path, revision: row.revision, hash: row.hash, patch: payload.patch, author: actor.userId, mode, access,
           ...(payload.mode === 'range' && { from: payload.from, to: payload.to }) } };
-    }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 });
-    if (event) {
-      // Notification failure cannot undo a durable commit or pretend it did not occur.
-      void this.signal({ origin: this.origin, type: 'changed', document: sha256(event.docId) })
-        .catch(error => this.database!.logger.error({ error }, 'A committed Lumen edit could not publish its invalidation'));
-      try { this.emit('live-edit', event); }
-      catch (error) { this.database!.logger.error({ error, docId: event.docId, revision: event.revision }, 'A committed Lumen edit could not notify a listener'); }
-    }
-    return result;
+    };
+  }
+
+  private notifyEdit(event: LiveEditEvent): void {
+    // Notification failure cannot undo a durable commit or pretend it did not occur.
+    void this.signal({ origin: this.origin, type: 'changed', document: sha256(event.docId) })
+      .catch(error => this.database!.logger.error({ error }, 'A committed Lumen edit could not publish its invalidation'));
+    try { this.emit('live-edit', event); }
+    catch (error) { this.database!.logger.error({ error, docId: event.docId, revision: event.revision }, 'A committed Lumen edit could not notify a listener'); }
   }
 }

@@ -31,7 +31,7 @@ export function split(text: string, offset: number) {
 
 /** Both versions need legal mapping boundaries. Even a deletion can join
  * previously separate line endings into a CRLF across the splice. */
-export function applyRange(source: string, edit: LiveRangeEdit): string | undefined {
+export function applyRange(source: string, edit: Pick<LiveRangeEdit, 'from' | 'to' | 'patch'>): string | undefined {
   const { from, to, patch } = edit;
   if (to > source.length || split(source, from) || split(source, to)) return undefined;
   const next = source.slice(0, from) + patch + source.slice(to);

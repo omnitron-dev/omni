@@ -39,7 +39,9 @@ function belongsTo(channel: string, names: ReturnType<typeof liveEditChannels>, 
   if (data.type === 'denied')
     return channel === names.edits && typeof data.author === 'string' && DIGEST.test(data.author);
   if (!data.document) return false;
-  if (data.type === 'changed' || data.type === 'discussions') return channel === names.edits;
+  if (data.type === 'notifications')
+    return channel === names.edits && typeof data.author === 'string' && DIGEST.test(data.author);
+  if (data.type === 'changed' || data.type === 'discussions' || data.type === 'suggestions') return channel === names.edits;
   return (data.type === 'snapshot' || data.type === 'join') &&
     data.corpus === names.corpus && channel === names.presence;
 }

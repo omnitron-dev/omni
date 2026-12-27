@@ -27,6 +27,11 @@ import type {
   LiveDiscussionPage,
   LiveDiscussionResult,
   LiveDiscussionWrite,
+  LiveMentionPage,
+  LiveMentionQuery,
+  LiveNotificationCursor,
+  LiveNotificationKey,
+  LiveNotificationPage,
   LiveEditCursor,
   LiveEditPage,
   LiveEditPayload,
@@ -37,6 +42,10 @@ import type {
   LiveRevisionKey,
   LiveRevisionPage,
   LiveRevisionRestore,
+  LiveSuggestionCursor,
+  LiveSuggestionPage,
+  LiveSuggestionResult,
+  LiveSuggestionWrite,
   LiveSelectionUpdate,
   LiveSelectionResult,
   LumenEditableDocument,
@@ -825,6 +834,18 @@ export class LumenService implements LumenServiceContract {
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async listLiveSuggestions(cursor: LiveSuggestionCursor): Promise<LiveSuggestionPage> {
+    const actor = this.requireAuthor('listLiveSuggestions');
+    return this.withCorpusRead(() => this.liveEdit.listLiveSuggestions(cursor, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async writeLiveSuggestion(input: LiveSuggestionWrite): Promise<LiveSuggestionResult> {
+    const actor = this.requireAuthor('writeLiveSuggestion');
+    return this.liveEdit.writeLiveSuggestion(input, actor, path => this.readDiskSource(path));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
   async listLiveDiscussions(cursor: LiveDiscussionCursor): Promise<LiveDiscussionPage> {
     const actor = this.requireAuthor('listLiveDiscussions');
     return this.withCorpusRead(() => this.liveEdit.listLiveDiscussions(cursor, actor, path => this.readDiskSource(path)));
@@ -840,6 +861,24 @@ export class LumenService implements LumenServiceContract {
   async writeLiveDiscussion(input: LiveDiscussionWrite): Promise<LiveDiscussionResult> {
     const actor = this.requireAuthor('writeLiveDiscussion');
     return this.liveEdit.writeLiveDiscussion(input, actor, path => this.readDiskSource(path));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async listLiveMentionTargets(input: LiveMentionQuery): Promise<LiveMentionPage> {
+    const actor = this.requireAuthor('listLiveMentionTargets');
+    return this.withCorpusRead(() => this.liveEdit.listLiveMentionTargets(input, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async listLiveNotifications(input: LiveNotificationCursor): Promise<LiveNotificationPage> {
+    const actor = this.requireAuthor('listLiveNotifications');
+    return this.withCorpusRead(() => this.liveEdit.listLiveNotifications(input, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async markLiveNotificationRead(input: LiveNotificationKey): Promise<{ success: boolean }> {
+    const actor = this.requireAuthor('markLiveNotificationRead');
+    return this.liveEdit.markLiveNotificationRead(input, actor, path => this.readDiskSource(path));
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })

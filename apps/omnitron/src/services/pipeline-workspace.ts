@@ -51,6 +51,5 @@ export function pipelineWorkspaceQueries(db: Kysely<OmnitronDatabase>, workspace
     definitions: containsTarget(sql.ref('pipelines.steps')),
     runs: workspace.stack ? runTargets : sql<boolean>`(${runTargets} OR (${pinned} IS NULL
       AND EXISTS (SELECT 1 FROM ${legacy} WHERE project.value IN (${sql.join(projectNames)}))))`,
-    name: sql<string | null>`${pinned} ->> 'name'`,
   };
 }

@@ -189,7 +189,24 @@ Open **Diagnostics** to distinguish a stopped daemon from an unanswered probe. A
 
 Open **Applications** on a node to see the processes reported by a particular node. The address is `/nodes?node=<registry-id>`. The inventory requires `OmnitronNodes.getNodeDaemonStatus`. Health and logs use their respective read permissions. A log link carries the application handle and node ID. Back returns to that node's inventory.
 
-**Pipelines** reads system automation definitions and run history independently. A run opens its details when the account can read `OmnitronPipelines.getRunStatus`. In Pipelines and Alerts, zero means a successful empty reading. A dash means the count is unavailable. A temporary read failure leaves previous rows visible with a warning. Loss of access clears the affected list.
+**Pipelines** reads system automation definitions and run history independently.
+In Pipelines and Alerts, zero means a successful empty reading. A dash means
+the count is unavailable. A temporary read failure leaves previous rows visible
+with a warning. Loss of access clears the affected list.
+
+In **Pipelines → Runs**, search the latest 100 runs in the selected workspace.
+Combine words from the automation name, run or automation ID, actor, recorded
+stack and node. For example, `catalog/test nightly` narrows the results to
+runs with both terms. Search stays in the browser tab. If the controller
+has no recorded name, the row shows the full automation ID.
+
+**Needs attention** groups failed, interrupted and awaiting-review runs.
+**In progress** groups pending, running and cancelling runs. Choose a single
+status for a narrower list. Escape clears search and keeps the status filter.
+When a search leaves one result and your account can read
+`OmnitronPipelines.getRunStatus`, Enter opens its details. Escape closes
+the panel and restores focus. Use **Copy run ID** to share the exact request.
+If an update fails, **Refresh run details** before continuing or cancelling a run.
 
 **Notifications** in the header combines up to 100 firing alerts across workspaces with the latest 64 flow messages for the selected project and stack. Changing workspace switches the flow list. The unread count covers both sources even with desktop alerts and sound off.
 

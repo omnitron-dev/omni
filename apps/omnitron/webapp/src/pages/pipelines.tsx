@@ -3,9 +3,8 @@ import { flowHref, useWorkspace } from 'src/routes/workspace';
 import { useEffect, useState } from 'react';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
-import Chip from '@mui/material/Chip';
 import Dialog from '@mui/material/Dialog';
-import { PipelineRunDetail, activeRun as active, runColors as colors, pipelineCodeSx as codeSx } from 'src/components/pipeline-run-detail';
+import { PipelineRunDetail, activeRun as active, pipelineCodeSx as codeSx } from 'src/components/pipeline-run-detail';
 import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
@@ -13,12 +12,15 @@ import Drawer from '@mui/material/Drawer';
 import IconButton from '@mui/material/IconButton';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
+import Tooltip from '@mui/material/Tooltip';
+import { useCopyToClipboard } from '@omnitron-dev/prism/core';
+import { CheckIcon, CopyIcon } from '@omnitron-dev/prism/icons';
 import Typography from '@mui/material/Typography';
 import { Tabs } from '@omnitron-dev/prism/components/tabs';
 import { AdminDataTable, type ColumnDef } from '@omnitron-dev/prism/components/admin-filters';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { ConfirmDialog } from '@omnitron-dev/prism/components/confirm-dialog';
-import type { Pipeline, PipelineRun, PipelineRunSummary, PipelineSummary, PipelineWorkspace } from '@omnitron-dev/omnitron/dto/services';
+import type { Pipeline, PipelineRun, PipelineSummary, PipelineWorkspace } from '@omnitron-dev/omnitron/dto/services';
 import { Can, useAccess } from 'src/auth/access';
 import { PlayIcon, RefreshIcon, PlusIcon, CloseIcon } from 'src/assets/icons';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
@@ -26,7 +28,7 @@ import { PipelineEditor } from 'src/components/pipeline-editor';
 import { RegisteredDeploymentButton } from 'src/components/registered-deployment';
 import { defaultStepDirectory } from 'src/components/pipeline-graph';
 import { pipelines, nodes } from 'src/netron/client';
-import { formatDate, formatDuration } from 'src/utils/formatters';
+import { PipelineRunHistory, runLabel, runLimit } from 'src/components/pipeline-run-history';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -54,7 +56,9 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   const { can } = useAccess();
   const [search, setSearch] = useSearchParams();
   const [localRun, changeRun] = useState<string | null>(null);
-  const selectedRun = workspace ? localRun : reads.detail ? search.get('run') : null;
+  const requested = search.getAll('run');
+  const invalidRun = !workspace && (requested.length > 1 || (requested.length === 1 && !requested[0]?.trim()));
+  const selectedRun = workspace ? localRun : reads.detail && !invalidRun ? search.get('run') : null;
   const requestedView = search.get('view');
   const defaultView = !reads.definitions && reads.runs ? 'runs' : 'definitions';
   const globalView = requestedView === 'definitions' || requestedView === 'runs' ? requestedView : defaultView;
@@ -90,15 +94,17 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   const [pageSize, setPageSize] = useState(25);
   const { definitions: readDefinitions, runs: readRuns, detail: readDetail } = reads;
   const readNodes = can('OmnitronNodes.listNodes');
-  const definitionsPage = { offset: section === 'definitions' ? page * pageSize : 0, limit: pageSize };
+  const definitionsPage = { offset: page * pageSize, limit: pageSize };
   const pageKey = JSON.stringify(definitionsPage);
-  const scoped = usePolledResource(() => pipelines.listWorkspace({ ...workspace!, limit: 100, definitionsPage }), {
+  const scoped = usePolledResource(() => pipelines.listWorkspace({ ...workspace!, limit: runLimit, definitionsPage }), {
     intervalMs: 3000, enabled: !!workspace, resourceKey: pageKey,
   });
   const automations = usePolledResource(() => pipelines.listPipelines(definitionsPage), {
     intervalMs: 30_000, enabled: !workspace && readDefinitions, paused: section !== 'definitions', resourceKey: pageKey,
   });
-  const history = usePolledResource(() => pipelines.listRuns({ limit: 100 }), { intervalMs: 3000, enabled: !workspace && readRuns });
+  const history = usePolledResource(() => pipelines.listRuns({ limit: runLimit }), {
+    intervalMs: 3000, enabled: !workspace && readRuns, paused: section !== 'runs',
+  });
   const automationData = workspace ? scoped.data?.definitions : automations.data?.items;
   const definitionTotal = workspace ? scoped.data?.definitionTotal : automations.data?.total;
   const historyData = workspace ? scoped.data?.runs : history.data;
@@ -110,22 +116,27 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   const targetLabel = (id?: string) =>
     !id || id === 'local' ? 'Local daemon host' : (targets.error ? id : targets.data?.find((node) => node.id === id)?.name ?? id);
   const runs = historyData ?? [];
-  const total = section === 'definitions' ? definitionTotal : historyData?.length;
   useEffect(() => {
-    if (total !== undefined && page > 0 && page * pageSize >= total) setPage(Math.max(0, Math.ceil(total / pageSize) - 1));
-  }, [total, page, pageSize]);
+    if (definitionTotal !== undefined && page > 0 && page * pageSize >= definitionTotal)
+      setPage(Math.max(0, Math.ceil(definitionTotal / pageSize) - 1));
+  }, [definitionTotal, page, pageSize]);
   const automationError = workspace ? scoped.error : readDefinitions ? automations.error : 'Your account cannot read automation definitions.';
   const historyError = workspace ? scoped.error : readRuns ? history.error : 'Your account cannot read automation run history.';
   const refresh = () => workspace ? scoped.refresh() : Promise.all([readDefinitions && automations.refresh(), readRuns && history.refresh()]);
+  const mayReadSelection = readDetail && Boolean(selectedRun) && (!workspace || !!scoped.data);
   const detail = usePolledResource(() => pipelines.getRunStatus({ runId: selectedRun! }), {
     intervalMs: 3000,
-    enabled: readDetail && Boolean(selectedRun),
+    enabled: mayReadSelection,
     resourceKey: selectedRun,
   });
-  const run = detail.data?.id === selectedRun ? detail.data : null;
-  const runLabel = (item: PipelineRunSummary) =>
-    item.pipelineName ?? definitions.find(def => def.id === item.pipelineId)?.name ?? item.pipelineId.slice(0, 8);
   const selected = runs.find(item => item.id === selectedRun);
+  // Project history already resolves imported runtime aliases on the controller.
+  // Check the returned identities, never infer membership from display names.
+  const mismatch = detail.data && (detail.data.id !== selectedRun ||
+    (selected && detail.data.pipelineId !== selected.pipelineId));
+  const run = mayReadSelection && !mismatch ? detail.data : null;
+  const stale = detail.error !== null || (!!workspace && scoped.error !== null);
+  const blocked = pending || stale;
   const act = async (operation: () => Promise<unknown>) => {
     setPending(true);
     setActionError(null);
@@ -207,30 +218,6 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
       ),
     },
   ];
-  const runColumns: ColumnDef<PipelineRunSummary>[] = [
-    {
-      key: 'name',
-      header: 'Automation',
-      render: (item) => readDetail ? (
-        <Button size="small" onClick={() => { setParams('{}'); setActionError(null); setSelectedRun(item.id); }}>
-          {runLabel(item)}
-        </Button>
-      ) : runLabel(item),
-    },
-    {
-      key: 'status',
-      header: 'Status',
-      render: (item) => <Chip size="small" label={item.status} color={colors[item.status] ?? 'default'} />,
-    },
-    { key: 'startedAt', header: 'Recorded', render: (item) => formatDate(item.startedAt) },
-    {
-      key: 'duration',
-      header: 'Duration',
-      render: (item) =>
-        item.status === 'awaiting-review' ? '—' : formatDuration(Date.parse(item.completedAt ?? new Date().toISOString()) - Date.parse(item.startedAt)),
-    },
-    { key: 'triggeredBy', header: 'Actor', render: (item) => item.triggeredBy },
-  ];
   return (
     <Stack spacing={2} sx={{ minWidth: 0 }}>
       <Breadcrumbs
@@ -258,12 +245,12 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
           {actionError}
         </Alert>
       )}
+      {invalidRun && <Alert severity="warning" action={
+        <Button onClick={() => setSelectedRun(null)}>Clear selection</Button>
+      }>Choose one run ID.</Alert>}
       <Tabs
         value={section}
-        onChange={(value) => {
-          setSection(value);
-          setPage(0);
-        }}
+        onChange={setSection}
         aria-label="Pipeline views"
         tabs={[
           { value: 'definitions', label: `Automations · ${automationError ? '—' : definitionTotal ?? '—'}` },
@@ -292,26 +279,9 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
           dense
         />
       ) : (
-        <AdminDataTable<PipelineRunSummary>
-          data={runs.slice(page * pageSize, (page + 1) * pageSize)}
-          columns={runColumns}
-          rowKey={(item) => item.id}
-          total={runs.length}
-          page={page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={(size) => {
-            setPageSize(size);
-            setPage(0);
-          }}
-          loading={workspace ? scoped.loading : readRuns && history.loading}
-          loadError={historyError}
-          loadErrorLabels={{ partial: 'Showing the last available run history' }}
-          emptyMessage={workspace ? 'No recorded runs target this workspace.' : 'No automation runs yet.'}
-          minWidth={620}
-          scrollLabel="Automation run history"
-          dense
-        />
+        <PipelineRunHistory runs={runs} scoped={!!workspace}
+          onOpen={readDetail ? item => { setActionError(null); setSelectedRun(item.id); } : undefined}
+          loading={workspace ? scoped.loading : readRuns && history.loading} error={historyError} />
       )}
       {editor && (
         <PipelineEditor
@@ -429,84 +399,84 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
         onClose={() => setSelectedRun(null)}
         slotProps={{
           paper: { role: 'dialog', 'aria-labelledby': 'pipeline-run-title',
-            sx: { width: { xs: '100%', sm: 640 }, maxWidth: '100vw', p: 2, boxSizing: 'border-box' } },
+            sx: { width: { xs: '100%', sm: 640 }, maxWidth: '100vw', overflow: 'hidden', boxSizing: 'border-box' } },
         }}
       >
-        <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', mb: 2 }}>
-          <Box sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-            <Typography id="pipeline-run-title" component="h2" variant="subtitle1">{selected ? runLabel(selected) : run?.pipelineId ?? 'Run details'}</Typography>
-            {workspace && <Typography variant="caption" color="text.secondary">{[workspace.project, workspace.stack].filter(Boolean).join(' / ')}</Typography>}
+        <Stack direction="row" sx={{ alignItems: 'center', flexShrink: 0, p: 1, pl: 2,
+          borderBottom: 1, borderColor: 'divider' }}>
+          <Box sx={{ minWidth: 0, flex: 1 }}>
+            <Typography id="pipeline-run-title" component="h2" variant="subtitle1" noWrap
+              title={selected ? runLabel(selected) : run?.pipelineId}>
+              {selected ? runLabel(selected) : run?.pipelineId ?? 'Run details'}
+            </Typography>
+            {workspace && <Typography variant="caption" component="p" noWrap color="text.secondary">
+              {[workspace.project, workspace.stack].filter(Boolean).join(' / ')}
+            </Typography>}
           </Box>
+          {run && <CopyRunId key={run.id} id={run.id} />}
+          <IconButton title="Refresh run details" disabled={pending} onClick={() => {
+            if (workspace && scoped.error !== null) void scoped.refresh();
+            if (mayReadSelection) void detail.refresh();
+          }}><RefreshIcon /></IconButton>
           <IconButton title="Close run details" onClick={() => setSelectedRun(null)}>
             <CloseIcon />
           </IconButton>
         </Stack>
-        {detail.error && (
-          <Alert severity="warning" variant="outlined">
-            Updates unavailable. The displayed state may be stale.
-          </Alert>
-        )}
-        {actionError && (
-          <Alert severity="error" variant="outlined" sx={{ mb: 2 }}>
-            {actionError}
-          </Alert>
-        )}
-        {run ? (
-          <PipelineRunDetail run={run} targetLabel={targetLabel}>
-            {run.recovery && <Stack spacing={1}>
-              {run.steps.some(step => step.deployment && run.recovery!.blocked.includes(step.name)) && <Can permission="OmnitronPipelines.reconcileRun">
-                <Button variant="outlined" disabled={pending} onClick={() => act(async () => {
-                  await pipelines.reconcileRun({ runId: run.id }); await detail.refresh();
-                })}>Inspect remote receipts</Button>
-              </Can>}
-              <Can permission="OmnitronPipelines.resumeRun">
-                {Boolean(run.review?.parameterNames.length) && <TextField label="Original parameters (JSON)" multiline value={params}
-                  helperText={run.review!.parameterNames.join(', ')} disabled={pending} onChange={event => setParams(event.target.value)} />}
-                <Button variant="contained" disabled={pending || run.recovery.blocked.length > 0 || Boolean(detail.error)} onClick={() => act(async () => {
-                  await pipelines.resumeRun({ runId: run.id, expectedDigest: run.recovery!.digest, params: JSON.parse(params) });
-                  await detail.refresh();
-                })}>Continue remaining steps</Button>
-              </Can>
-            </Stack>}
-            {run.status === 'awaiting-review' && run.deployment && run.review && (
-              <RegisteredDeploymentButton existing={run} selection={{ id: run.pipelineId, revision: run.review.definitionRevision,
-                deployment: run.deployment }} workspace={workspace} nodeLabel={targetLabel(run.deployment.nodeId)} disabled={pending || Boolean(detail.error)} />
-            )}
-            {run.status === 'awaiting-review' && !run.deployment && (
-              <Can permission="OmnitronPipelines.startRun">
-                <Button sx={{ mt: 2 }} variant="contained" disabled={pending} onClick={() => act(async () => {
-                  const definition = await pipelines.getPipeline({ id: run.pipelineId, ...(workspace && { workspace }) });
-                  if (!definition || definition.revision !== run.review?.definitionRevision)
-                    throw new Error('Definition changed after review. Cancel this request and prepare the current definition.');
-                  setPreparedRun(run); setRequestId(run.id); setParams('{}');
-                  setRunDefinition(definition); setSelectedRun(null);
-                })}>Review request</Button>
-              </Can>
-            )}
-            <Can permission="OmnitronPipelines.cancelRun">
-              {(active(run) || run.status === 'awaiting-review') && (
-                <Button
-                  sx={{ mt: 2 }}
-                  color="warning"
-                  variant="outlined"
-                  disabled={pending || run.status === 'cancelling'}
-                  onClick={() =>
-                    act(async () => {
-                      await pipelines.cancelRun({ runId: run.id });
-                      await detail.refresh();
-                    })
-                  }
-                >
-                  Cancel run
-                </Button>
+        {run && stale && <Alert severity="warning" variant="outlined" sx={{ m: 1, flexShrink: 0 }}>
+          Updates unavailable. Refresh run details before issuing commands.
+        </Alert>}
+        <Box key={selectedRun} role="region" aria-label="Run details" tabIndex={0}
+          sx={{ minWidth: 0, minHeight: 0, overflow: 'auto', p: { xs: 1.5, sm: 2 }, overflowWrap: 'anywhere' }}>
+          {actionError && (
+            <Alert severity="error" variant="outlined" sx={{ mb: 2 }}>
+              {actionError}
+            </Alert>
+          )}
+          {run ? (
+            <PipelineRunDetail run={run} targetLabel={targetLabel}>
+              {run.recovery && <RecoveryActions key={run.id} run={run} disabled={blocked}
+                execute={operation => act(async () => { await operation(); await detail.refresh(); })} />}
+              {run.status === 'awaiting-review' && run.deployment && run.review && (
+                <RegisteredDeploymentButton existing={run} selection={{ id: run.pipelineId, revision: run.review.definitionRevision,
+                  deployment: run.deployment }} workspace={workspace} nodeLabel={targetLabel(run.deployment.nodeId)} disabled={blocked} />
               )}
-            </Can>
-          </PipelineRunDetail>
-        ) : (
-          <Alert severity="info" variant="outlined">
-            {detail.loading ? 'Loading run state…' : 'Run state is unavailable.'}
-          </Alert>
-        )}
+              {run.status === 'awaiting-review' && !run.deployment && (
+                <Can permission="OmnitronPipelines.startRun">
+                  <Button sx={{ mt: 2 }} variant="contained" disabled={blocked || !can('OmnitronPipelines.getPipeline')} onClick={() => act(async () => {
+                    const definition = await pipelines.getPipeline({ id: run.pipelineId, ...(workspace && { workspace }) });
+                    if (!definition || definition.id !== run.pipelineId || definition.revision !== run.review?.definitionRevision)
+                      throw new Error('Definition changed after review. Cancel this request and prepare the current definition.');
+                    setPreparedRun(run); setRequestId(run.id); setParams('{}');
+                    setRunDefinition(definition); setSelectedRun(null);
+                  })}>Review request</Button>
+                </Can>
+              )}
+              <Can permission="OmnitronPipelines.cancelRun">
+                {(active(run) || run.status === 'awaiting-review') && (
+                  <Button
+                    sx={{ mt: 2 }}
+                    color="warning"
+                    variant="outlined"
+                    disabled={blocked || run.status === 'cancelling'}
+                    onClick={() =>
+                      act(async () => {
+                        await pipelines.cancelRun({ runId: run.id });
+                        await detail.refresh();
+                      })
+                    }
+                  >
+                    Cancel run
+                  </Button>
+                )}
+              </Can>
+            </PipelineRunDetail>
+          ) : (
+            <Alert severity={mismatch || stale ? 'warning' : 'info'} variant="outlined">
+              {mismatch ? 'The response does not match the selected run.' :
+                mayReadSelection && detail.loading ? 'Loading run state…' : 'Run state is unavailable.'}
+            </Alert>
+          )}
+        </Box>
       </Drawer>
       <ConfirmDialog
         open={Boolean(remove)}
@@ -526,4 +496,42 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
       />
     </Stack>
   );
+}
+
+function CopyRunId({ id }: { id: string }) {
+  const { copy, state } = useCopyToClipboard();
+  const label = state === 'error' ? 'Copy failed. Select the run ID in the details.' :
+    state === 'success' ? 'Run ID copied' : 'Copy run ID';
+  return <Tooltip title={label}>
+    <IconButton aria-label={label} color={state === 'error' ? 'error' : 'default'} onClick={() => void copy(id)}>
+      {state === 'success' ? <CheckIcon fontSize="small" /> : <CopyIcon fontSize="small" />}
+    </IconButton>
+  </Tooltip>;
+}
+
+/** A recovery draft belongs to one run, independently of new-run parameters.
+ * Unmount on selection changes and access loss, including browser navigation. */
+function RecoveryActions({ run, disabled, execute }: {
+  run: PipelineRun;
+  disabled: boolean;
+  execute: (operation: () => Promise<unknown>) => Promise<void>;
+}) {
+  const [params, setParams] = useState('{}');
+  const recovery = run.recovery!;
+  return <Stack spacing={1}>
+    {run.steps.some(step => step.deployment && recovery.blocked.includes(step.name)) &&
+      <Can permission="OmnitronPipelines.reconcileRun">
+        <Button variant="outlined" disabled={disabled} onClick={() => execute(() => pipelines.reconcileRun({ runId: run.id }))}>
+          Inspect remote receipts
+        </Button>
+      </Can>}
+    <Can permission="OmnitronPipelines.resumeRun">
+      {Boolean(run.review?.parameterNames.length) && <TextField label="Original parameters (JSON)" multiline value={params}
+        helperText={run.review!.parameterNames.join(', ')} disabled={disabled} onChange={event => setParams(event.target.value)} />}
+      <Button variant="contained" disabled={disabled || recovery.blocked.length > 0}
+        onClick={() => execute(() => pipelines.resumeRun({ runId: run.id, expectedDigest: recovery.digest, params: JSON.parse(params) }))}>
+        Continue remaining steps
+      </Button>
+    </Can>
+  </Stack>;
 }

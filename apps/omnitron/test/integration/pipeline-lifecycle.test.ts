@@ -64,6 +64,11 @@ describe.skipIf(!postgres.ok)('durable Xec automation lifecycle', () => {
     const { admission } = await own.db.selectFrom('pipeline_runs').select('admission').where('id', '=', older.id).executeTakeFirstOrThrow();
     delete admission!['definition'];
     await own.db.updateTable('pipeline_runs').set({ admission: JSON.stringify(admission) }).where('id', '=', older.id).execute();
+    const history = await service.listRuns();
+    expect(history.find(item => item.id === first.id)?.pipelineName).toBe('first delivery');
+    expect(history.find(item => item.id === second.id)?.pipelineName).toBe('second delivery');
+    expect(history.find(item => item.id === older.id)).not.toHaveProperty('pipelineName');
+    expect(history.every(item => !('admission' in item) && !('steps' in item))).toBe(true);
     expect(await service.listWorkspace({ project: 'alpha', stack: 'test', limit: 1 })).toMatchObject({
       definitions: [], runs: [{ id: first.id, pipelineName: 'first delivery' }],
     });

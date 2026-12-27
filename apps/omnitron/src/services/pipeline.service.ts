@@ -357,7 +357,7 @@ export class PipelineService {
     const filters = this.workspaceQueries(workspace);
     if (workspace.activityOnly === true) {
       if (workspace.activityRunId !== undefined) validateRunId(workspace.activityRunId);
-      return { definitions: [], definitionTotal: 0, runs: await this.listRuns(undefined, workspace.limit, { name: filters.name, runs: filters.activity }, workspace.activityRunId) };
+      return { definitions: [], definitionTotal: 0, runs: await this.listRuns(undefined, workspace.limit, { runs: filters.activity }, workspace.activityRunId) };
     }
     const [definitions, runs] = await Promise.all([
       this.listPipelines(workspace.definitionsPage, filters.definitions), this.listRuns(undefined, workspace.limit, filters),
@@ -1039,11 +1039,11 @@ export class PipelineService {
     const row = await this.db.selectFrom('pipeline_runs').selectAll().where('id', '=', runId).executeTakeFirst();
     return row ? this.mapRun(row) : null;
   }
-  async listRuns(pipelineId?: string, limit = 50, workspace?: Pick<ReturnType<typeof pipelineWorkspaceQueries>, 'runs' | 'name'>,
+  async listRuns(pipelineId?: string, limit = 50, workspace?: Pick<ReturnType<typeof pipelineWorkspaceQueries>, 'runs'>,
     activityRunId?: string): Promise<PipelineRunSummary[]> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('Run limit must be between 1 and 200');
     for (const runId of this.pendingCompletions.keys()) await this.flushCompletion(runId);
-    const name = workspace?.name ?? sql<null>`NULL`;
+    const name = sql<string | null>`${pinnedPipelineDefinition(this.db)} ->> 'name'`;
     let query = this.db
       .selectFrom('pipeline_runs')
       .select(['id', 'pipelineId', 'status', 'startedAt', 'completedAt', 'triggeredBy'])

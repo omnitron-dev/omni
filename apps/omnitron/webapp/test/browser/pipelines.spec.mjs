@@ -321,6 +321,99 @@ for (const width of [1440, 360]) {
   });
 }
 
+for (const width of [320, 1360]) {
+  test(`run history identifies one exact request and disables stale actions at ${width}px`, async ({ page, url }) => {
+    const selected = { id: '2ebd18e7-c75b-4f50-8dec-c5418c3917b4', pipelineId: 'catalog-deploy',
+      pipelineName: 'Publish catalog', triggeredBy: 'operator', status: 'running', startedAt: '2026-02-13T12:00:00Z',
+      completedAt: null, activity: { kind: 'build', project: 'catalog', stack: 'test', nodeId: 'west' } };
+    const previous = { ...selected, id: '2ebd18e7-c75b-4f50-8dec-c5418c3917a3',
+      status: 'interrupted', triggeredBy: 'nightly' };
+    const steps = Array.from({ length: 15 }, (_, n) => ({ name: 'Preparation ' + (n + 1), status: 'success', duration: 100 }));
+    const calls = [];
+    let response = { ...selected, params: {}, steps };
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedId = text; } } });
+    });
+    await stubInventory(page, {
+      'OmnitronPipelines.listRuns': ({ limit }) => {
+        expect(limit).toBe(100);
+        return [selected, previous];
+      },
+      'OmnitronPipelines.getRunStatus': ({ runId }) => { calls.push(runId); return response; },
+      'OmnitronPipelines.cancelRun': () => { throw new Error('Unexpected command'); },
+    });
+    await page.setViewportSize({ width, height: 720 });
+    await page.goto(url + '/pipelines?view=runs');
+    const rows = page.getByRole('region', { name: 'Automation run history' });
+    const search = page.getByRole('textbox', { name: 'Search runs' });
+    const status = page.getByRole('combobox', { name: 'Run status' });
+    const target = rows.getByRole('button', { name: new RegExp(selected.id) });
+    await expect(target).toBeVisible();
+    await expect(rows.getByRole('button', { name: new RegExp(previous.id) })).toBeVisible();
+    expect(await rows.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await page.getByRole('main').evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    await search.fill('catalog/test west');
+    await search.press('Enter');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await status.selectOption('attention');
+    await expect(target).toHaveCount(0);
+    await search.fill('operator');
+    await expect(page.getByText('No runs match these filters.')).toBeVisible();
+    await status.selectOption('active');
+    await expect(target).toBeVisible();
+    expect(calls).toEqual([]);
+    await search.press('Enter');
+    await expect(page).toHaveURL(url + '/pipelines?view=runs&run=' + selected.id);
+    const drawer = page.getByRole('dialog', { name: 'Publish catalog' });
+    const control = drawer.getByRole('button', { name: 'Cancel run' });
+    const refresh = drawer.getByRole('button', { name: 'Refresh run details' });
+    const content = drawer.getByRole('region', { name: 'Run details' });
+    await expect(control).toBeEnabled();
+    await content.press('End');
+    await expect(drawer.getByText('Preparation 15', { exact: true })).toBeInViewport();
+    await expect(refresh).toBeInViewport();
+    await drawer.getByRole('button', { name: 'Copy run ID' }).press('Enter');
+    await expect(drawer.getByRole('button', { name: 'Run ID copied' })).toBeVisible();
+    expect(await page.evaluate(() => window.copiedId)).toBe(selected.id);
+    expect(await content.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    response = new Error('No connection');
+    await refresh.press('Enter');
+    await expect(drawer.getByText(/Updates unavailable/)).toBeVisible();
+    await expect(control).toBeDisabled();
+    response = { ...selected, pipelineId: 'foreign', params: {}, steps: [{ name: 'Foreign step', status: 'success' }] };
+    await refresh.press('Enter');
+    await expect(drawer.getByText(/does not match the selected run/)).toBeVisible();
+    await expect(drawer.getByText('Foreign step')).toHaveCount(0);
+    await expect(control).toHaveCount(0);
+    response = { ...selected, params: {}, steps };
+    await refresh.press('Enter');
+    await expect(control).toBeEnabled();
+    await page.keyboard.press('Escape');
+    await expect(drawer).toHaveCount(0);
+    await expect(search).toBeFocused();
+    await expect(search).toHaveValue('operator');
+    await expect(status).toHaveValue('active');
+    await search.press('Escape');
+    await expect(search).toHaveValue('');
+    await expect(status).toHaveValue('active');
+    expect(new Set(calls)).toEqual(new Set([selected.id]));
+  });
+}
+
+test('repeated run parameters never select an ambiguous target, even with detail access', async ({ page, url }) => {
+  const calls = [];
+  await stubInventory(page, {
+    'OmnitronPipelines.listRuns': [],
+    'OmnitronPipelines.getRunStatus': input => { calls.push(input); return null; },
+  });
+  await page.goto(url + '/pipelines?view=runs&run=first&run=second');
+  await expect(page.getByText('Choose one run ID.')).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Clear selection' }).click();
+  await expect(page).toHaveURL(url + '/pipelines?view=runs');
+  expect(calls).toEqual([]);
+});
+
 test('an older controller cannot mix global history into a project', async ({ page, url }) => {
   let globalReads = 0;
   await stubInventory(page, {

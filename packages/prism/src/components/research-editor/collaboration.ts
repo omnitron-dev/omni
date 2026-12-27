@@ -12,6 +12,8 @@ import type { ResearchSignal, ResearchSubscription } from './live-transport.js';
 import { ResearchDiscussions, type ResearchDiscussionTransport } from './discussions.js';
 import { ResearchSuggestions, type ResearchSuggestionTransport } from './suggestions.js';
 import { ResearchNotifications, type ResearchNotificationTransport } from './notifications.js';
+import { ResearchWorkflow, type ResearchWorkflowState, type ResearchWorkflowTransport } from './workflow.js';
+import { hasInbox, ResearchInbox, type ResearchInboxTransport } from './research-inbox.js';
 import type { ResearchDraft, ResearchDraftStore } from './drafts.js';
 import { DraftJournal, type DraftStatus } from './draft-journal.js';
 import { draftCapacity } from './draft-snapshot.js';
@@ -25,6 +27,7 @@ import {
   type FormulaTarget,
 } from './formula-source.js';
 import {
+  verifiedSize,
   validPage,
   validRevision,
   type ResearchHistoryTransport,
@@ -70,7 +73,9 @@ export interface ResearchEditTransport
     Partial<ResearchHistoryTransport>,
     Partial<ResearchDiscussionTransport>,
     Partial<ResearchSuggestionTransport>,
-    Partial<ResearchNotificationTransport> {
+    Partial<ResearchNotificationTransport>,
+    Partial<ResearchWorkflowTransport>,
+    Partial<ResearchInboxTransport> {
   watch?(
     docId: string,
     signal: (event: ResearchSignal) => void,
@@ -85,6 +90,7 @@ export interface ResearchEditTransport
     hash?: string;
     content?: string;
     conflict?: boolean;
+    workflowBlocked?: boolean;
   }>;
   readLiveEdits(cursor: ResearchEditCursor): Promise<{
     docId: string;
@@ -112,6 +118,9 @@ export interface ResearchCollaborationState {
   readonly reviewError?: 'invalid' | 'offline';
   readonly limits?: ResearchEditLimits;
   readonly readOnly: boolean;
+  /** Null is an explicit opt-out by the host. Failed checks keep the current draft read-only. */
+  readonly workflow?: ResearchWorkflowState | null;
+  readonly workflowError?: boolean;
   readonly inputError?: 'patchLimit' | 'documentLimit' | 'invalidInput' | 'draftLimit';
   readonly source?: string;
   readonly pending: number;
@@ -167,12 +176,10 @@ function apply(source: string, edit: ResearchEdit) {
   return result;
 }
 
-async function verify({ revision, hash, content }: Canonical) {
-  check(Number.isSafeInteger(revision) && revision >= 0 && validText(content));
-  const encoded = encoder.encode(content);
-  const digest = await crypto.subtle.digest('SHA-256', encoded);
-  check(hash === Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(''));
-  return encoded.byteLength;
+async function verifyRevision(current: Canonical) {
+  const size = await verifiedSize(current);
+  check(size !== undefined);
+  return size;
 }
 
 const delta = (edit: ResearchEdit) => edit.patch.length - (edit.to - edit.from);
@@ -207,6 +214,11 @@ export class ResearchCollaboration {
   readonly discussions?: ResearchDiscussions;
   readonly suggestions?: ResearchSuggestions;
   readonly notifications?: ResearchNotifications;
+  readonly workflow?: ResearchWorkflow;
+  readonly inbox?: ResearchInbox;
+  private policy?: ResearchWorkflowState | null;
+  private policyDirty = true;
+  private policyError = false;
   private readonly onCommit?: ResearchCollaborationOptions['onCommit'];
   private readonly onListenerError?: ResearchCollaborationOptions['onListenerError'];
   private base?: Canonical;
@@ -291,6 +303,17 @@ export class ResearchCollaboration {
       transport.markLiveNotificationRead
     )
       this.notifications = new ResearchNotifications(this, transport as ResearchNotificationTransport, notify);
+    if (transport.getLiveWorkflow || transport.writeLiveWorkflow || transport.listLiveWorkflow) {
+      if (
+        !transport.getLiveWorkflow ||
+        !transport.writeLiveWorkflow ||
+        !transport.listLiveWorkflow ||
+        !transport.getPublishedDocument
+      )
+        throw new Error('Incomplete editorial workflow transport');
+      this.workflow = new ResearchWorkflow(this, transport as ResearchWorkflowTransport, notify);
+    }
+    if (hasInbox(transport)) this.inbox = new ResearchInbox(transport);
     this.onCommit = onCommit;
     this.onListenerError = onListenerError;
     if (draftStore) {
@@ -369,6 +392,7 @@ export class ResearchCollaboration {
       this[event]?.invalidate();
       return;
     }
+    if (event === 'workflow' || event === 'ready') this.policyDirty = true;
     if (event === 'ready') this.refreshReview();
     const submit = this.autoSend > 0 || this.syncOnReconnect;
     this.syncOnReconnect = false;
@@ -382,9 +406,18 @@ export class ResearchCollaboration {
     this.discussions?.invalidate();
     this.suggestions?.invalidate();
     this.notifications?.invalidate();
+    this.inbox?.invalidate();
+  }
+
+  async refreshWorkflow() {
+    if (!this.workflow || this.closed()) return;
+    this.policyDirty = true;
+    if (this.flight) await this.flight;
+    if (!this.paused() && this.policyDirty) await this.synchronize(false);
   }
 
   refresh = () => {
+    this.policyDirty = true;
     if (this.connection === 'disconnected') {
       this.syncOnReconnect = true;
       this.subscription?.reconnect();
@@ -432,7 +465,7 @@ export class ResearchCollaboration {
       if (item === null) return null;
       check(validRevision(item) && item.docId === this.docId && item.revision === revision);
       const snapshot = Object.freeze({ ...item });
-      check((await verify(snapshot)) === snapshot.byteLength);
+      check((await verifyRevision(snapshot)) === snapshot.byteLength);
       return snapshot;
     });
   }
@@ -447,6 +480,7 @@ export class ResearchCollaboration {
     if (
       !base ||
       !this.hasHistory ||
+      !this.authorizedToEdit() ||
       this.paused() ||
       this.flight ||
       this.queue.length ||
@@ -469,7 +503,7 @@ export class ResearchCollaboration {
     let outcome: ResearchRestoreResult = 'unknown';
     this.flight = Promise.resolve()
       .then(async () => {
-        check((await verify(snapshot)) === snapshot.byteLength);
+        check((await verifyRevision(snapshot)) === snapshot.byteLength);
         if (this.paused()) return;
         try {
           const response = await this.rpc.restoreLiveRevision!({
@@ -495,9 +529,13 @@ export class ResearchCollaboration {
               to: base.content.length,
               patch: snapshot.content,
             });
+            await this.reconcileWorkflow();
             return;
           }
-          if (response?.success === false) outcome = response.conflict ? 'stale' : 'rejected';
+          if (response?.success === false) {
+            this.policyDirty = true;
+            outcome = response.conflict ? 'stale' : 'rejected';
+          }
         } catch (error) {
           if (isAuthError(error) || error instanceof InvalidStream) throw error;
         }
@@ -573,6 +611,8 @@ export class ResearchCollaboration {
       limits: this.limits,
       inputError: this.inputError,
       readOnly: !this.editable(),
+      workflow: this.policy,
+      workflowError: this.policyError,
       pending: this.queue.length,
       syncing: !!this.flight && !this.closed(),
     });
@@ -588,9 +628,49 @@ export class ResearchCollaboration {
     return this.closed() || this.connection === 'disconnected' || this.connection === 'connecting';
   }
 
+  private authorizedToEdit() {
+    if (!this.workflow) return true;
+    if (this.policyError) return false;
+    // An offline slot can be edited locally until the first handshake. Delivery
+    // always checks the server before attempting to send the queue.
+    if (this.policy === undefined) return this.status === 'offline';
+    return this.policy === null || this.policy.capabilities.edit;
+  }
+
+  private async reconcileWorkflow() {
+    if (!this.workflow || this.paused() || !this.base) return;
+    if (
+      !this.policyDirty &&
+      !this.policyError &&
+      (this.policy === null || (this.policy && this.isCurrentRevision(this.policy.headRevision, this.policy.headHash)))
+    )
+      return;
+    this.policyDirty = false;
+    try {
+      const next = await this.workflow.load();
+      if (this.paused()) return;
+      // A handoff to an older writer must not silently unlock a reviewed draft.
+      if (
+        (this.policy && !next) ||
+        (next &&
+          (!this.isCurrentRevision(next.headRevision, next.headHash) ||
+            (this.policy && next.version < this.policy.version)))
+      ) {
+        this.policyError = true;
+        return;
+      }
+      this.policyError = false;
+      this.policy = next;
+    } catch (error) {
+      if (isAuthError(error)) throw error;
+      if (!this.closed()) this.policyError = true;
+    }
+  }
+
   private editable() {
     return (
       !this.restoring &&
+      this.authorizedToEdit() &&
       this.draft !== undefined &&
       (this.status === 'ready' || this.status === 'offline') &&
       (!this.limits || this.draftBytes <= this.limits.maxDocumentBytes)
@@ -604,6 +684,8 @@ export class ResearchCollaboration {
     if (this.closed()) return;
     this.detach();
     this.base = undefined;
+    this.policy = undefined;
+    this.policyError = false;
     this.decisions = undefined;
     this.merged = undefined;
     this.origin = this.mergePlan = undefined;
@@ -728,8 +810,8 @@ export class ResearchCollaboration {
   private async restore() {
     const saved: ResearchDraft | undefined = await this.journal!.load();
     if (!saved || this.closed()) return;
-    await verify(saved.base);
-    if (saved.origin) await verify(saved.origin);
+    await verifyRevision(saved.base);
+    if (saved.origin) await verifyRevision(saved.origin);
     if (this.closed()) return;
     check(
       (saved.queue.length || (saved.formula && !saved.review && saved.base.content === saved.draft)) &&
@@ -845,7 +927,13 @@ export class ResearchCollaboration {
 
   /** Reconcile against the exact reviewed revision. A remote change invalidates the decision. */
   resolve(reviewed: ResearchCollaborationState, merged: string): boolean {
-    if (!this.reviewing() || this.reviewError || this.flight) return false;
+    if (
+      !this.reviewing() ||
+      this.reviewError ||
+      this.flight ||
+      (!this.authorizedToEdit() && merged !== this.base?.content)
+    )
+      return false;
     if (
       !this.base ||
       reviewed.revisionId !== this.key(this.base) ||
@@ -943,7 +1031,7 @@ export class ResearchCollaboration {
           Number.isSafeInteger(limits.maxPatchBytes) &&
           limits.maxPatchBytes > 0)
     );
-    const size = await verify(base);
+    const size = await verifyRevision(base);
     if (this.closed()) return;
     check(!this.base || base.revision >= this.base.revision);
     // A cursor reset offers no evidence of interval continuity, even if a
@@ -965,6 +1053,7 @@ export class ResearchCollaboration {
       this.status = 'ready';
       if (this.formula) this.persist();
     }
+    await this.reconcileWorkflow();
   }
 
   private async accept(event: ResearchEditEvent) {
@@ -973,7 +1062,7 @@ export class ResearchCollaboration {
     check(revision === previous.revision + 1 && (operationId === null || typeof operationId === 'string'));
     const edit = { from, to, patch };
     const next = { content: apply(previous.content, edit), revision, hash };
-    const size = await verify(next);
+    const size = await verifyRevision(next);
     if (this.closed()) return;
     if (this.restoring && this.restoring.operationId === operationId) {
       check(this.restoring.revision === revision && this.restoring.hash === hash);
@@ -1083,6 +1172,8 @@ export class ResearchCollaboration {
         if (turn === 15 && this.views) this.catchUp = true;
         continue;
       }
+      await this.reconcileWorkflow();
+      if (this.paused()) return;
       // A successful commit may have left a stale checkpoint if IndexedDB
       // failed while clearing it. A retry cannot require another local edit.
       if (this.journal?.status === 'error' && (!this.queue.length || this.reviewing() || !this.submitting))
@@ -1093,7 +1184,14 @@ export class ResearchCollaboration {
       }
       this.status = 'ready';
       const local = this.queue[0];
-      if (!this.submitting || !local || this.paused()) return;
+      if (
+        !this.submitting ||
+        !local ||
+        this.paused() ||
+        !this.authorizedToEdit() ||
+        (this.workflow && this.policyDirty)
+      )
+        return;
       const request: ResearchEditRequest = {
         ...local,
         docId: this.docId,
@@ -1109,6 +1207,14 @@ export class ResearchCollaboration {
       const ack = await this.rpc.saveLiveEdit(request);
       if (this.closed()) return;
       if (!ack?.success) {
+        if (ack?.workflowBlocked && this.workflow) {
+          this.sent = undefined;
+          this.persist();
+          this.policyDirty = true;
+          await this.reconcileWorkflow();
+          if (!this.closed() && this.authorizedToEdit()) this.policyError = true;
+          return;
+        }
         if (ack?.conflict === true) {
           contested = true;
           continue;
@@ -1120,7 +1226,10 @@ export class ResearchCollaboration {
       }
       check(ack.content === apply(this.base.content, request) && ack.hash);
       await this.accept({ ...request, revision: ack.revision, hash: ack.hash });
-      if (!this.queue.length) return;
+      if (!this.queue.length) {
+        await this.reconcileWorkflow();
+        return;
+      }
       if (turn === 15 && this.views) this.catchUp = true;
     }
   }

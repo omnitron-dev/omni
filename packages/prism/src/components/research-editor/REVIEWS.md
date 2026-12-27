@@ -46,10 +46,10 @@ page and the document after a missed notification.
 
 Follow the [authoring setup](../../../README.md#collaborative-tiptap-editing-over-netron)
 and [Titan Lumen review contract](../../../../titan-lumen/REVIEWS.md).
-The built-in transport uses Netron subscriptions. **Review** is a composing
-mode for authorized document writers. The existing document permission allows
-an author to review their own proposal. A separate approval role or two-person
-sign-off would require an additional policy on the server.
+The built-in transport uses Netron subscriptions. **Review** is for proposing
+edits to passages. With [editorial roles](WORKFLOW.md), both authors and
+reviewers can propose an edit. Only an author can apply it to an unlocked
+draft. The resulting revision still needs independent approval to be published.
 
 A custom transport supplies both methods in `ResearchSuggestionTransport`.
 The session provides `session.suggestions`, including for headless clients.

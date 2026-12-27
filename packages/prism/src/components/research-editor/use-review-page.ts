@@ -7,7 +7,7 @@ const idle = () => () => {};
 const zero = () => 0;
 
 /** Keep the current page visible during a push refresh, never across a cursor or revision change. */
-export function useReviewPage<A extends ReviewChannel<unknown>, Q, P>(
+export function useReviewPage<A extends Pick<ReviewChannel<unknown>, 'subscribe' | 'getVersion'>, Q, P>(
   api: A | undefined,
   query: Q,
   revisionId: string | undefined,

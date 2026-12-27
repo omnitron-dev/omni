@@ -4,7 +4,7 @@ import type { ResearchEditTransport } from './collaboration.js';
 import type { ResearchLiveSelection, ResearchLivePeer } from './presence.js';
 
 export type ResearchSignal =
-  'ready' | 'changed' | 'denied' | 'disconnected' | 'discussions' | 'suggestions' | 'notifications';
+  'ready' | 'changed' | 'denied' | 'disconnected' | 'discussions' | 'suggestions' | 'notifications' | 'workflow';
 
 export interface ResearchSubscription {
   select?(selection: ResearchLiveSelection | null): void;
@@ -15,6 +15,9 @@ export interface ResearchSubscription {
 export interface NetronResearchOptions {
   /** Disable during a rolling upgrade until every writer can serve migrations 005 and 006. */
   review?: boolean;
+  /** Disable these extensions on servers predating migrations 007 and 008. */
+  workflow?: boolean;
+  inbox?: boolean;
   /** Presence is ephemeral and independent from the durable edit RPCs. */
   onSelectionError?: (error: unknown) => void;
   /** If the host authenticates by task, authenticate the peer again after reconnect.
@@ -26,7 +29,7 @@ export interface NetronResearchOptions {
  * separate subscription. Nothing here owns the socket or its reconnect policy. */
 export function createNetronResearchTransport(
   socket: WebSocketClient,
-  { authorize, onSelectionError, review = true }: NetronResearchOptions = {}
+  { authorize, onSelectionError, review = true, workflow = review, inbox = review }: NetronResearchOptions = {}
 ): ResearchEditTransport {
   let authorized: Promise<void> | undefined;
   let subscriptions = 0;
@@ -48,128 +51,158 @@ export function createNetronResearchTransport(
       listLiveNotifications: (input) => call('listLiveNotifications', input),
       markLiveNotificationRead: (input) => call('markLiveNotificationRead', input),
     }),
-    watch(docId, signal, onPeers) {
-      subscriptions++;
-      let current: string | undefined;
-      let registered = false;
-      let closed = false;
-      let stopSelections: (() => void) | undefined;
-      let select: ((selection: ResearchLiveSelection | null) => void) | undefined;
-      const resetSelections = () => {
-        stopSelections?.();
-        stopSelections = select = undefined;
-      };
-      const release = (subscriptionId: string) => {
-        if (socket.isConnected()) void call('unsubscribeLiveEdits', { subscriptionId }).catch(() => undefined);
-      };
-      const disconnect = () => {
+    ...(workflow && {
+      getLiveWorkflow: (input) => call('getLiveWorkflow', input),
+      writeLiveWorkflow: (input) => call('writeLiveWorkflow', input),
+      listLiveWorkflow: (input) => call('listLiveWorkflow', input),
+      getPublishedDocument: (path) => call('getPublishedDocument', path),
+    }),
+    ...(inbox && {
+      listLiveInbox: (input) => call('listLiveInbox', input),
+      markLiveInboxRead: (input) => call('markLiveInboxRead', input),
+      markLiveInboxReadThrough: (input) => call('markLiveInboxReadThrough', input),
+      watchInbox: (signal) => subscribe(undefined, signal),
+    }),
+    watch: subscribe,
+  };
+
+  function subscribe(
+    docId: string | undefined,
+    signal: (event: ResearchSignal) => void,
+    onPeers?: (peers: readonly ResearchLivePeer[]) => void
+  ): ResearchSubscription {
+    const personal = docId === undefined;
+    const taskName = personal ? 'lumen:live-inbox' : 'lumen:live-edit';
+    subscriptions++;
+    let current: string | undefined;
+    let registered = false;
+    let closed = false;
+    let stopSelections: (() => void) | undefined;
+    let select: ((selection: ResearchLiveSelection | null) => void) | undefined;
+    const resetSelections = () => {
+      stopSelections?.();
+      stopSelections = select = undefined;
+    };
+    const release = (subscriptionId: string) => {
+      if (socket.isConnected())
+        void call(personal ? 'unsubscribeLiveInbox' : 'unsubscribeLiveEdits', { subscriptionId }).catch(
+          () => undefined
+        );
+    };
+    const disconnect = () => {
+      resetSelections();
+      current = undefined;
+      registered = false;
+      authorized = undefined;
+      if (!closed) signal('disconnected');
+    };
+    const task = (name: unknown, event: unknown) => {
+      if (closed || !current || name !== taskName || !event || typeof event !== 'object') return;
+      if (!('subscriptionId' in event) || event.subscriptionId !== current || !('type' in event)) return;
+      if (personal && event.type !== 'closed' && event.type !== 'notifications' && event.type !== 'denied') return;
+      if (event.type === 'presence') {
+        if ('peers' in event) onPeers?.(event.peers as readonly ResearchLivePeer[]);
+      } else if (
+        event.type === 'changed' ||
+        event.type === 'denied' ||
+        event.type === 'discussions' ||
+        event.type === 'suggestions' ||
+        event.type === 'workflow' ||
+        event.type === 'notifications'
+      )
+        signal(event.type);
+      else if (event.type === 'closed') {
         resetSelections();
         current = undefined;
         registered = false;
-        authorized = undefined;
-        if (!closed) signal('disconnected');
-      };
-      const task = (name: unknown, event: unknown) => {
-        if (closed || !current || name !== 'lumen:live-edit' || !event || typeof event !== 'object') return;
-        if (!('subscriptionId' in event) || event.subscriptionId !== current || !('type' in event)) return;
-        if (event.type === 'presence') {
-          if ('peers' in event) onPeers?.(event.peers as readonly ResearchLivePeer[]);
-        } else if (
-          event.type === 'changed' ||
-          event.type === 'denied' ||
-          event.type === 'discussions' ||
-          event.type === 'suggestions' ||
-          event.type === 'notifications'
-        )
-          signal(event.type);
-        else if (event.type === 'closed') {
-          resetSelections();
-          current = undefined;
-          registered = false;
-          signal('disconnected');
+        signal('disconnected');
+      }
+    };
+    const open = async () => {
+      if (closed || current) return;
+      const id = (current = crypto.randomUUID());
+      let issued = false;
+      try {
+        await socket.connect();
+        if (closed || id !== current) return;
+        if (authorize) {
+          const admission = (authorized ??= authorize(socket));
+          try {
+            await admission;
+          } catch (error) {
+            if (admission === authorized) authorized = undefined;
+            throw error;
+          }
         }
-      };
-      const open = async () => {
-        if (closed || current) return;
-        const id = (current = crypto.randomUUID());
-        let issued = false;
-        try {
-          await socket.connect();
-          if (closed || id !== current) return;
-          if (authorize) {
-            const admission = (authorized ??= authorize(socket));
-            try {
-              await admission;
-            } catch (error) {
-              if (admission === authorized) authorized = undefined;
-              throw error;
-            }
-          }
-          if (closed || id !== current) return;
-          issued = true;
-          const receipt = await call('subscribeLiveEdits', { docId, subscriptionId: id });
-          if (closed || id !== current) {
-            release(id);
-            return;
-          }
-          if (receipt?.subscriptionId !== id) throw Error('Invalid subscription acknowledgement');
-          registered = true;
-          const outbound = selectionSender(async (selection) => {
-            try {
-              const response = await call('updateLiveSelection', { subscriptionId: id, selection });
-              if (current !== id || closed || response?.conflict === true) return false;
-              if (response?.success !== true) throw Error('Invalid selection acknowledgement');
-              return true;
-            } catch (error) {
-              if (current !== id || closed) return false;
-              if (isAuthError(error)) signal('denied');
-              else onSelectionError?.(error);
-              return false;
-            }
-          });
-          select = outbound.select;
-          stopSelections = outbound.close;
-          // The catch-up read starts AFTER registration, including on reconnect.
+        if (closed || id !== current) return;
+        issued = true;
+        const receipt = personal
+          ? await call('subscribeLiveInbox', { subscriptionId: id })
+          : await call('subscribeLiveEdits', { docId, subscriptionId: id });
+        if (closed || id !== current) {
+          release(id);
+          return;
+        }
+        if (receipt?.subscriptionId !== id) throw Error('Invalid subscription acknowledgement');
+        registered = true;
+        if (personal) {
           signal('ready');
-        } catch (error) {
-          if (issued) release(id);
-          if (closed || id !== current) return;
-          current = undefined;
-          signal(isAuthError(error) ? 'denied' : 'disconnected');
+          return;
         }
-      };
-      const reconnect = () => {
-        void open();
-      };
-      // Use the generic task listener. onTask would replace the host's handler.
-      socket.on('task', task);
-      socket.on('disconnect', disconnect);
-      // Host-initiated reconnects (for example an online event) do not emit
-      // 'reconnect'. open() still awaits Netron's handshake before subscribing.
-      socket.on('connect', reconnect);
-      socket.on('reconnect', reconnect);
-      reconnect();
-      return {
-        reconnect,
-        select: (value) => select?.(value),
-        close() {
-          if (closed) return;
-          closed = true;
-          resetSelections();
-          socket.off('task', task);
-          socket.off('disconnect', disconnect);
-          socket.off('connect', reconnect);
-          socket.off('reconnect', reconnect);
-          if (registered && current) release(current);
-          current = undefined;
-          // No stale handshake is shared after the last subscriber leaves.
-          if (--subscriptions === 0) authorized = undefined;
-        },
-      };
-    },
-  };
+        const outbound = selectionSender(async (selection) => {
+          try {
+            const response = await call('updateLiveSelection', { subscriptionId: id, selection });
+            if (current !== id || closed || response?.conflict === true) return false;
+            if (response?.success !== true) throw Error('Invalid selection acknowledgement');
+            return true;
+          } catch (error) {
+            if (current !== id || closed) return false;
+            if (isAuthError(error)) signal('denied');
+            else onSelectionError?.(error);
+            return false;
+          }
+        });
+        select = outbound.select;
+        stopSelections = outbound.close;
+        // The catch-up read starts AFTER registration, including on reconnect.
+        signal('ready');
+      } catch (error) {
+        if (issued) release(id);
+        if (closed || id !== current) return;
+        current = undefined;
+        signal(isAuthError(error) ? 'denied' : 'disconnected');
+      }
+    };
+    const reconnect = () => {
+      void open();
+    };
+    // Use the generic task listener. onTask would replace the host's handler.
+    socket.on('task', task);
+    socket.on('disconnect', disconnect);
+    // Host-initiated reconnects (for example an online event) do not emit
+    // 'reconnect'. open() still awaits Netron's handshake before subscribing.
+    socket.on('connect', reconnect);
+    socket.on('reconnect', reconnect);
+    reconnect();
+    return {
+      reconnect,
+      ...(personal ? {} : { select: (value: ResearchLiveSelection | null) => select?.(value) }),
+      close() {
+        if (closed) return;
+        closed = true;
+        resetSelections();
+        socket.off('task', task);
+        socket.off('disconnect', disconnect);
+        socket.off('connect', reconnect);
+        socket.off('reconnect', reconnect);
+        if (registered && current) release(current);
+        current = undefined;
+        // No stale handshake is shared after the last subscriber leaves.
+        if (--subscriptions === 0) authorized = undefined;
+      },
+    };
+  }
 }
-
 // Leading edge plus at most one trailing selection. Nothing runs while idle.
 function selectionSender(send: (selection: ResearchLiveSelection | null) => Promise<boolean>) {
   let active = true;

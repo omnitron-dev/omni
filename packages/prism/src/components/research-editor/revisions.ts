@@ -76,3 +76,23 @@ export function validPage(page: ResearchRevisionPage, docId: string, limit: numb
   const remaining = expected >= 0;
   return page.more === remaining && (!remaining || page.revisions.length > 0);
 }
+
+/** Validate both stored revisions and independently published snapshots. */
+export async function verifiedSize({
+  revision,
+  hash,
+  content,
+}: Pick<ResearchHistoricalRevision, 'content' | 'hash' | 'revision'>) {
+  if (
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    typeof content !== 'string' ||
+    /[\uD800-\uDFFF]/u.test(content)
+  )
+    return undefined;
+  const encoded = new TextEncoder().encode(content);
+  const bytes = await crypto.subtle.digest('SHA-256', encoded);
+  return hash === Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
+    ? encoded.byteLength
+    : undefined;
+}

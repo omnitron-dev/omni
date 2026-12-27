@@ -88,3 +88,25 @@ export type {
   ResearchRestoreResult,
 } from './revisions.js';
 export type { ResearchSelection, ResearchLiveSelection, ResearchPeerSelection, ResearchLivePeer } from './presence.js';
+
+export { ResearchNotificationCenter, type ResearchNotificationCenterProps } from './inbox.js';
+export {
+  ResearchInbox,
+  type ResearchInboxItem,
+  type ResearchInboxPage,
+  type ResearchNotificationLink,
+  type ResearchInboxTransport,
+} from './research-inbox.js';
+export type {
+  ResearchCapabilities,
+  ResearchWorkflow,
+  ResearchWorkflowAction,
+  ResearchWorkflowState,
+  ResearchWorkflowStatus,
+  ResearchWorkflowEvent,
+  ResearchWorkflowHistory,
+  ResearchWorkflowCommand,
+  ResearchWorkflowReceipt,
+  ResearchWorkflowTransport,
+  ResearchPublication,
+} from './workflow.js';

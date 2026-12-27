@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import type { Page } from '@playwright/test';
-import type { ResearchEditTransport } from '../../src/components/research-editor/index.js';
+import type { ResearchEditTransport, ResearchNotificationLink } from '../../src/components/research-editor/index.js';
 
 // Intercept HTTP assets inside Playwright. The loopback origin provides a secure
 // context for WebCrypto and permits the optional, local Netron WebSocket.
@@ -107,13 +107,13 @@ export async function launchResearchBrowser(port?: number) {
   };
 }
 
-type EditorOptions = { docId: string; userId: string } & (
+type EditorOptions = { docId: string; userId: string; routeNotifications?: boolean } & (
   { port: number; corpusId: string; offline?: never } | { port?: never; corpusId?: never; offline?: boolean }
 );
 
 export async function mount(page: Page, editor: EditorOptions, surface = field(page)) {
   if (page.url() === 'about:blank') await page.goto(editorOrigin(editor.port));
-  await page.evaluate(async ({ docId, userId, corpusId = 'library', port, offline }) => {
+  await page.evaluate(async ({ docId, userId, corpusId = 'library', port, offline, routeNotifications }) => {
     const draftStore = await ui.openResearchDraft({ userId, corpusId, docId, slotId: 'editor' });
     const transport: ResearchEditTransport =
       port === undefined
@@ -148,8 +148,16 @@ export async function mount(page: Page, editor: EditorOptions, surface = field(p
           );
     const session = new ui.ResearchCollaboration({ docId, draftStore, transport });
     const mode = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    const children = ui.createElement(ui.CollaborativeResearchEditor, { session });
-    ui.createRoot(document.querySelector('main')!).render(ui.createElement(ui.TestWrapper, { mode, children }));
+    const root = ui.createRoot(document.querySelector('main')!);
+    function route(notification?: ResearchNotificationLink) {
+      const children = ui.createElement(ui.CollaborativeResearchEditor, {
+        session: notification ? new ui.ResearchCollaboration({ docId: notification.docId, transport }) : session,
+        onOpenDocument: routeNotifications ? route : undefined,
+        notification,
+      });
+      root.render(ui.createElement(ui.TestWrapper, { mode, children }));
+    }
+    route();
   }, editor);
   await surface.waitFor();
 }

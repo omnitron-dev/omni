@@ -1,0 +1,118 @@
+# From a draft to a published article
+
+With [editorial roles in Titan Lumen](../../../../titan-lumen/WORKFLOW.md)
+enabled, the editor shows a status button such as **Draft** or **In review**.
+It opens **Review & publication**. The panel shows the saved revision,
+the last publication, and a dated history of decisions. **Review** in the
+toolbar still means [suggest an edit to a passage](REVIEWS.md).
+
+| Who | What to do | What others see |
+| --- | --- | --- |
+| Author | Wait for **Saved**, open **Draft** and select **Submit for review**. Confirm the revision number. | The saved text is locked. Reviewers can discuss it and propose changes. |
+| Independent reviewer | Read the submitted version. Select **Request changes** with an explanation, or **Approve revision**. | A request reopens the draft. Approval keeps the text locked until publication or withdrawal. |
+| Author | Open **Changes requested**, read the note and revise. Submit the saved revision again. | Previous decisions remain in the history. |
+| Author | Choose **Withdraw submission** while in review or approved. | Editing resumes. Publishing requires a new review. |
+| Publisher | Check the revision and approval, choose **Publish revision** and confirm. | The reader APIs now serve this snapshot, subject to document access. |
+
+**View published copy** opens the reader version. The first subsequent edit
+starts a new draft. The previous publication stays visible during that draft,
+including after a review request, withdrawal or failed publication. Publishing
+here changes the Lumen corpus. A static site that consumes the corpus has
+its own build and deployment process.
+
+The server returns capabilities for the signed-in participant and current
+revision. Assigning multiple roles never authorizes self-approval. If an
+author's local edits arrive after a lock, Prism keeps the edits and pauses
+delivery. Wait for withdrawal or requested changes, then check the local text
+before continuing. With auto-save enabled the queue resumes when editing
+becomes available. A loss of access to the document ends the session.
+
+## Connect the editor
+
+Follow the [Netron setup](../../../README.md#collaborative-tiptap-editing-over-netron).
+Use the same role policy and migrations 001–008 on every writer. The host
+controls the directory, document permissions and authenticated socket.
+Without a configured workflow the panel stays hidden.
+
+A new decision includes the workflow version as well as the document
+revision and hash. A withdrawal and resubmission of unchanged text will
+invalidate the earlier review. After a connection failure, **Retry** reuses
+the exact command. If delivery is uncertain, check the history before
+starting a different action. An unsent review note stays in memory while
+the dialog is closed. Save or cancel it before leaving the tab.
+
+For a headless surface, keep the object returned by `command` until the
+server answers. Capture the workflow from the screen the user read.
+
+```ts
+import type { ResearchCollaboration, ResearchWorkflowState } from '@omnitron-dev/prism/components/research-editor';
+
+function prepareApproval(session: ResearchCollaboration, reviewed: ResearchWorkflowState) {
+  const api = session.workflow;
+  if (!api || !reviewed.capabilities.approve) throw new Error('Approval unavailable');
+  const decision = api.command(reviewed, 'approve');
+  return () => api.write(decision);
+}
+```
+
+Check `success`. A conflict calls for a fresh review of the current state.
+When `publicationBlocked` is set, ask the corpus owner to check document
+and theorem IDs, markup and corpus limits. A new approval does not correct
+a duplicate ID.
+
+## One inbox for many documents
+
+The built-in **Notifications** button collects mentions, replies and
+decisions for accessible documents in the current corpus. Set
+[`resolveRecipients`](../../../../titan-lumen/INBOX.md) for decision delivery.
+The host can pass `onOpenDocument` to open a destination in another tab
+and forward the link to the new editor's `notification` prop. Without a
+router, other documents remain readable in the inbox but their jump
+actions are unavailable.
+
+To keep the inbox available even when no article is open, create one
+`ResearchInbox` per authenticated corpus connection. Render it in the
+application header and hide the editor's own button.
+
+```tsx
+import {
+  CollaborativeResearchEditor, ResearchInbox, ResearchNotificationCenter,
+  type ResearchCollaboration, type ResearchNotificationLink,
+} from '@omnitron-dev/prism/components/research-editor';
+
+type Props = {
+  inbox: ResearchInbox;
+  session?: ResearchCollaboration;
+  destination?: ResearchNotificationLink;
+  open: (link: ResearchNotificationLink) => void;
+};
+
+export function ReadingRoom({ inbox, session, destination, open }: Props) {
+  return (
+    <>
+      <header><ResearchNotificationCenter inbox={inbox} onOpen={open} /></header>
+      {session && <CollaborativeResearchEditor session={session}
+        hideNotifications notification={destination} />}
+    </>
+  );
+}
+```
+
+Create `new ResearchInbox(transport)` once using the same Netron transport
+as the sessions. The host's `open` handler selects or opens a session by
+`link.docId` and saves the link as `destination`. Preserve other tabs'
+unsaved work. Links carry identifiers, never message bodies. Pass a new
+link for each navigation. On sign-out unmount the center, revoke open
+sessions and retire their transport before connecting another account.
+
+A separate `lumen:live-inbox` subscription refreshes the list without a
+timer. **Mark all as read** applies to accessible deliveries through the
+server's snapshot boundary. New arrivals stay unread. The bell counts the
+first unread page and shows a plus if more pages can be checked.
+
+For a different notification source, import the controlled
+`NotificationCenter` from `@omnitron-dev/prism/components/alert`.
+It accepts the visible items, filters, paging and action handlers. The
+host supplies read receipts and navigation. In Omnitron Console the
+same component presents operational alerts and workspace flow messages.
+Reading an alert never acknowledges the incident.

@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -26,12 +27,16 @@ import { useDiscussionSource } from './discussion-selection.js';
 import { createResearchArticleAsync, type ResearchArticleIndex } from '../research/article.js';
 import type { ResearchCollaboration, ResearchCollaborationState } from './collaboration.js';
 import { comparisonRanges, fieldEdit, fieldValue, sourceOffset } from './source-input.js';
-import { Inbox, inboxLabels, type DiscussionLink } from './inbox.js';
+import { WorkflowControl, workflowLabels } from './workflow-dialog.js';
+import { may } from './workflow.js';
+import type { ResearchNotificationLink } from './research-inbox.js';
+import { Inbox, inboxLabels, ResearchNotificationCenter, type DiscussionLink } from './inbox.js';
 import { available } from './review-channel.js';
 import './editor.css';
 
 const defaults = {
   ...inboxLabels,
+  ...workflowLabels,
   ...discussionLabels,
   ...historyLabels,
   ...conflictLabels,
@@ -88,6 +93,11 @@ export interface CollaborativeResearchEditorProps {
   session: ResearchCollaboration;
   /** Send local edits after a short typing pause. Remote notifications do not use timers. */
   autoSave?: boolean;
+  /** Render the center in a host shell instead of the document toolbar. */
+  hideNotifications?: boolean;
+  /** Preserve the host's navigation policy and unsaved work when opening a different document. */
+  onOpenDocument?: (destination: ResearchNotificationLink) => void;
+  notification?: ResearchNotificationLink;
   initialMode?: 'visual' | 'source' | 'preview';
   editor?: Pick<
     ResearchEditorProps,
@@ -349,6 +359,9 @@ function Source({
 function SessionView({
   session,
   autoSave = true,
+  hideNotifications = false,
+  onOpenDocument,
+  notification: destination,
   initialMode = 'visual',
   editor,
   labels: overrides,
@@ -364,6 +377,29 @@ function SessionView({
   const [suggesting, setSuggesting] = useState(false);
   const [unsentSuggestion, setUnsentSuggestion] = useState(false);
   const [notification, setNotification] = useState<DiscussionLink>();
+  const [approvalLink, setApprovalLink] = useState<{ version: number }>();
+  const [unsentDecision, setUnsentDecision] = useState(false);
+  const previewPosition = useRef(0);
+  const go = useCallback(
+    (link: ResearchNotificationLink) => {
+      if (link.docId !== session.docId) {
+        onOpenDocument?.(link);
+        return;
+      }
+      if (link.kind === 'workflow') {
+        setApprovalLink({ version: link.version });
+        return;
+      }
+      setNotification({ threadId: link.threadId, version: link.version });
+      setComments(true);
+    },
+    [session, onOpenDocument]
+  );
+  const opened = useRef<ResearchNotificationLink>(undefined);
+  useEffect(() => {
+    if (opened.current !== destination && destination?.docId === session.docId) go(destination);
+    opened.current = destination;
+  }, [destination, session, go]);
   const panelId = useId();
   const [history, setHistory] = useState(false);
   const historyPosition = useRef(0);
@@ -380,6 +416,7 @@ function SessionView({
   const unsaved = pending > 0;
   const maySend =
     autoSave &&
+    may(state, 'edit') &&
     status === 'ready' &&
     unsaved &&
     !syncing &&
@@ -394,12 +431,18 @@ function SessionView({
   }, [session, maySend]);
 
   const protect =
-    unsaved || unsentComment || unsentSuggestion || state.storage === 'writing' || state.storage === 'error';
+    unsaved ||
+    unsentDecision ||
+    unsentComment ||
+    unsentSuggestion ||
+    state.storage === 'writing' ||
+    state.storage === 'error';
   useEffect(() => {
     if (!protect || closed) return undefined;
     const warn = (event: BeforeUnloadEvent) => {
       const latest = session.getSnapshot();
       if (
+        !unsentDecision &&
         !unsentSuggestion &&
         !unsentComment &&
         !latest.pending &&
@@ -412,7 +455,7 @@ function SessionView({
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [session, protect, closed, unsentComment, unsentSuggestion]);
+  }, [session, protect, closed, unsentComment, unsentSuggestion, unsentDecision]);
 
   if (closed)
     return (
@@ -480,7 +523,39 @@ function SessionView({
             {labels.reviewMode}
           </Button>
         )}
-        {session.notifications &&
+        {session.workflow && state.workflow && !review && (
+          <WorkflowControl
+            api={session.workflow}
+            flow={state.workflow}
+            state={state}
+            labels={labels}
+            request={approvalLink}
+            onUnsaved={setUnsentDecision}
+            preview={(content) => (
+              <ErrorBoundary fallback={<Typography role="alert">{labels.previewError}</Typography>}>
+                <ArticlePreview
+                  source={content}
+                  profile={sourceProfile}
+                  position={previewPosition}
+                  labels={labels}
+                  articleLabels={articleLabels}
+                />
+              </ErrorBoundary>
+            )}
+          />
+        )}
+        {!hideNotifications && session.inbox && (
+          <ResearchNotificationCenter
+            key={session.sessionId}
+            inbox={session.inbox}
+            labels={labels}
+            onOpen={go}
+            canOpen={(link) => link.docId === session.docId || !!onOpenDocument}
+          />
+        )}
+        {!hideNotifications &&
+          !session.inbox &&
+          session.notifications &&
           status === 'ready' &&
           state.connection !== 'connecting' &&
           state.connection !== 'disconnected' && (
@@ -523,6 +598,16 @@ function SessionView({
           {labels.sync}
         </Button>
       </Stack>
+      {state.workflowError && (
+        <Typography variant="body2" role="alert">
+          {labels.policyUnavailable}
+        </Typography>
+      )}
+      {unsaved && state.workflow && !may(state, 'edit') && (
+        <Typography role="status" variant="body2">
+          {labels.protectedDraft}
+        </Typography>
+      )}
       {history && !review && state.connection !== 'disconnected' && (
         <RevisionDialog
           session={session}

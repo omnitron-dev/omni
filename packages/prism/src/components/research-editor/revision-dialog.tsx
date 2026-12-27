@@ -336,6 +336,7 @@ export function RevisionDialog({ session, state, labels: t, close, preview, comp
           <Typography role="alert">{outcome === 'rejected' ? t.restoreFailure : t.blocked}</Typography>
         )}
         {target &&
+          !state.readOnly &&
           target.revision < review.revision! &&
           (confirm && !stale ? (
             <>

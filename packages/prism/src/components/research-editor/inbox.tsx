@@ -1,9 +1,15 @@
 'use client';
 
-import { useId, useState } from 'react';
-import { Badge, Box, Button, IconButton, Popover, Stack, Typography } from '@mui/material';
-import { CloseIcon } from '../../icons/controls.js';
-import type { ResearchNotification, ResearchNotifications } from './notifications.js';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { NotificationCenter } from '../alert/notification-center.js';
+import { type ResearchNotification, type ResearchNotifications } from './notifications.js';
+import {
+  ResearchInbox,
+  linkFor,
+  type ResearchInboxItem,
+  type ResearchNotificationLink,
+  type ResearchInboxPage,
+} from './research-inbox.js';
 import { useReviewPage } from './use-review-page.js';
 
 export const inboxLabels = {
@@ -22,193 +28,207 @@ export const inboxLabels = {
   loadingInbox: 'Loading notifications…',
   readError: 'Could not mark the message as read.',
   inboxError: 'Could not load notifications.',
+
+  markAllNotifications: 'Mark all as read',
+  inboxOffline: 'Notifications are disconnected.',
+  openDecision: 'View approval history',
+  submittedNotice: (author: string) => author + ' requested a review',
+  withdrawNotice: (author: string) => author + ' withdrew the submission',
+  approvedNotice: (author: string) => author + ' approved a revision',
+  changesNotice: (author: string) => author + ' requested changes',
+  publishedNotice: (author: string) => author + ' published a revision',
+  inboxRevision: (revision: number) => 'Revision ' + revision,
 };
+type Labels = typeof inboxLabels & { retryDiscussion: string };
 export type DiscussionLink = Pick<ResearchNotification, 'threadId' | 'version'>;
-type Query = { unreadOnly: boolean; pages: number[] };
+type Query = { unreadOnly: boolean; pages: string[] };
 const unread: Query = { unreadOnly: true, pages: [] };
-const load = (api: ResearchNotifications, query: Query) =>
-  api.list({ unreadOnly: query.unreadOnly, beforeId: query.pages.at(-1) });
+type Feed = Pick<ResearchInbox, 'subscribe' | 'getVersion' | 'list' | 'markRead' | 'retry' | 'status'> &
+  Partial<Pick<ResearchInbox, 'markAllRead'>>;
+const load = (api: Feed, query: Query) => api.list(query.unreadOnly, query.pages.at(-1));
+
+/** A host can mount one center in the application shell and route only
+ * the document identifier and destination, without transferring message text. */
+export interface ResearchNotificationCenterProps {
+  inbox: ResearchInbox;
+  onOpen: (link: ResearchNotificationLink) => void;
+  labels?: Partial<Labels>;
+  canOpen?: (link: ResearchNotificationLink) => boolean;
+}
+export function ResearchNotificationCenter({ inbox, onOpen, canOpen, labels }: ResearchNotificationCenterProps) {
+  useSyncExternalStore(inbox.subscribe, inbox.getVersion, inbox.getVersion);
+  useEffect(() => inbox.connect(), [inbox]);
+  if (inbox.status === 'denied') return null;
+  return (
+    <Center
+      key={inbox.status}
+      api={inbox}
+      labels={{ ...inboxLabels, retryDiscussion: 'Retry', ...labels }}
+      go={onOpen}
+      canOpen={canOpen}
+    />
+  );
+}
+
+/** The document-only transport uses the same presentation, without cross-document actions. */
 export function Inbox({
   api,
-  labels: l,
+  labels,
   go,
 }: {
   api: ResearchNotifications;
-  labels: typeof inboxLabels & { retryDiscussion: string };
+  labels: Labels;
   go: (link: DiscussionLink) => void;
 }) {
-  const [anchor, open] = useState<HTMLElement | null>(null);
+  const feed = useMemo<Feed>(
+    () => ({
+      status: 'ready',
+      getVersion: api.getVersion,
+      subscribe: api.subscribe,
+      retry: () => api.invalidate(),
+      async markRead(id) {
+        checkRead((await api.markRead(Number(id))).success);
+      },
+      async list(unreadOnly, before): Promise<ResearchInboxPage> {
+        const page = await api.list({ unreadOnly, beforeId: before ? Number(before) : undefined });
+        return {
+          items: page.notifications.map((item) => ({ ...item, id: String(item.id), docId: page.docId })),
+          next: page.more ? String(page.notifications.at(-1)!.id) : undefined,
+        };
+      },
+    }),
+    [api]
+  );
+  return (
+    <Center
+      api={feed}
+      labels={labels}
+      go={(link) => {
+        if (link.kind !== 'workflow') go(link);
+      }}
+    />
+  );
+}
+function checkRead(ok: boolean) {
+  if (!ok) throw Error('No receipt for notification');
+}
+function Center({
+  api,
+  labels: l,
+  go,
+  canOpen,
+}: {
+  api: Feed;
+  labels: Labels;
+  go: (link: ResearchNotificationLink) => void;
+  canOpen?: (link: ResearchNotificationLink) => boolean;
+}) {
+  const [open, setOpen] = useState(false);
   const [query, navigate] = useState<Query>(unread);
   const [error, setError] = useState(false);
-  const [marking, setMarking] = useState<number>();
-  const id = useId();
-  const first = useReviewPage(api, unread, 'inbox', load);
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const online = api.status === 'ready';
+  const first = useReviewPage(api, unread, online ? 'unread' : undefined, load);
   const primary = query.unreadOnly && !query.pages.length;
-  const next = useReviewPage(api, query, anchor && !primary ? 'page' : undefined, load);
+  const next = useReviewPage(api, query, online && open && !primary ? 'page' : undefined, load);
   const { page, failed, loading } = primary ? first : next;
-  const count = first.page?.notifications.length ?? 0;
-  const badge = count ? String(count) + (first.page?.more ? '+' : '') : '';
-  function close() {
-    open(null);
-    navigate(unread);
+  const count = first.page?.items.length ?? 0;
+  const rows = page?.items ?? [];
+  const title = (item: ResearchInboxItem) => {
+    if (item.kind === 'workflow')
+      return {
+        submit: l.submittedNotice,
+        withdraw: l.withdrawNotice,
+        approve: l.approvedNotice,
+        requestChanges: l.changesNotice,
+        publish: l.publishedNotice,
+      }[item.action](item.author);
+    return (item.kind === 'mention' ? l.mentionedYou : l.discussionReply)(item.author);
+  };
+  function toggle(value: boolean) {
+    setOpen(value);
     setError(false);
+    navigate(value && !count ? { unreadOnly: false, pages: [] } : unread);
   }
-  async function read(item: ResearchNotification, follow: boolean) {
-    setMarking(item.id);
+  async function read(id?: string, follow = false) {
+    if (busy || loading || !online) return;
+    const item = rows.find((entry) => entry.id === id);
+    if (id !== undefined && !item) return;
+    setBusy(true);
     setError(false);
     try {
-      if (!item.read && !(await api.markRead(item.id)).success) throw new Error();
-      if (follow) {
-        close();
-        go({ threadId: item.threadId, version: item.version });
+      if (item) {
+        const link = linkFor(item);
+        if (follow && canOpen && !canOpen(link)) return;
+        if (!item.read) await api.markRead(item.id);
+        if (follow && mounted.current && api.status === 'ready') {
+          toggle(false);
+          go(link);
+        }
+      } else if (api.markAllRead && page?.boundary) {
+        await api.markAllRead(page.boundary);
+        if (mounted.current) navigate(unread);
       }
     } catch {
       setError(true);
     } finally {
-      setMarking(undefined);
+      setBusy(false);
     }
   }
+  const offline = api.status === 'disconnected';
   return (
-    <>
-      <Badge
-        color="primary"
-        badgeContent={badge || undefined}
-        invisible={!count}
-        sx={{ '& .MuiBadge-badge': { pointerEvents: 'none' } }}
-      >
-        <Button
-          size="small"
-          aria-label={l.notifications}
-          aria-describedby={id + '-unread'}
-          aria-haspopup="dialog"
-          aria-expanded={!!anchor}
-          aria-controls={anchor ? id : undefined}
-          onClick={(e) => {
-            navigate(count ? unread : { unreadOnly: false, pages: [] });
-            open(e.currentTarget);
-          }}
-        >
-          {l.notifications}
-        </Button>
-        <Box
-          component="span"
-          id={id + '-unread'}
-          role="status"
-          sx={{ position: 'absolute', width: 1, height: 1, clipPath: 'inset(50%)', overflow: 'hidden' }}
-        >
-          {badge ? l.newNotifications(badge) : ''}
-        </Box>
-      </Badge>
-      <Popover
-        open={!!anchor}
-        anchorEl={anchor}
-        onClose={close}
-        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
-        transformOrigin={{ vertical: 'top', horizontal: 'right' }}
-      >
-        <Stack
-          id={id}
-          role="dialog"
-          aria-label={l.notifications}
-          spacing={1}
-          sx={{
-            p: 2,
-            width: 'min(22rem, 88vw)',
-            boxSizing: 'border-box',
-            maxHeight: '70dvh',
-            overflowY: 'auto',
-            overflowWrap: 'anywhere',
-            '& .MuiButton-root': { textTransform: 'none' },
-          }}
-        >
-          <Stack direction="row" useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-            <Typography variant="subtitle1" component="h3" sx={{ flexGrow: 1 }}>
-              {l.notifications}
-            </Typography>
-            <IconButton aria-label={l.closeInbox} onClick={close}>
-              <CloseIcon />
-            </IconButton>
-          </Stack>
-          <Stack direction="row" useFlexGap sx={{ flexWrap: 'wrap' }}>
-            {[true, false].map((flag) => (
-              <Button
-                key={String(flag)}
-                size="small"
-                aria-pressed={query.unreadOnly === flag}
-                variant={query.unreadOnly === flag ? 'outlined' : 'text'}
-                onClick={() => navigate({ unreadOnly: flag, pages: [] })}
-              >
-                {flag ? l.unreadNotifications : l.allNotifications}
-              </Button>
-            ))}
-          </Stack>
-          {error && (
-            <Typography role="alert" variant="body2">
-              {l.readError}
-            </Typography>
-          )}
-          {failed && (
-            <div role="alert">
-              {l.inboxError}
-              <Button onClick={() => api.invalidate()}>{l.retryDiscussion}</Button>
-            </div>
-          )}
-          {!failed && !page?.notifications.length && (
-            <Typography variant="body2" color="text.secondary">
-              {loading ? l.loadingInbox : l.emptyInbox}
-            </Typography>
-          )}
-          {page?.notifications.map((item) => (
-            <Box key={item.id} component="article" sx={{ borderTop: 1, borderColor: 'divider', pt: 1 }}>
-              <Typography variant="subtitle2" sx={{ fontWeight: item.read ? 400 : 650 }}>
-                {(item.kind === 'mention' ? l.mentionedYou : l.discussionReply)(item.author)}
-              </Typography>
-              <Typography
-                variant="caption"
-                component="time"
-                dateTime={new Date(item.createdAt).toISOString()}
-                color="text.secondary"
-              >
-                {new Date(item.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
-              </Typography>
-              <Typography
-                dir="auto"
-                variant="body2"
-                sx={{
-                  whiteSpace: 'pre-wrap',
-                  display: '-webkit-box',
-                  WebkitLineClamp: 3,
-                  WebkitBoxOrient: 'vertical',
-                  overflow: 'hidden',
-                }}
-              >
-                {item.body}
-              </Typography>
-              <Button size="small" disabled={marking !== undefined} onClick={() => void read(item, true)}>
-                {l.openDiscussion}
-              </Button>
-              {!item.read && (
-                <Button size="small" disabled={marking !== undefined} onClick={() => void read(item, false)}>
-                  {l.markRead}
-                </Button>
-              )}
-            </Box>
-          ))}
-          {!!query.pages.length && (
-            <Button disabled={loading} onClick={() => navigate({ ...query, pages: query.pages.slice(0, -1) })}>
-              {l.newerNotifications}
-            </Button>
-          )}
-          {page?.more && (
-            <Button
-              disabled={loading}
-              onClick={() => navigate({ ...query, pages: [...query.pages, page.notifications.at(-1)!.id] })}
-            >
-              {l.olderNotifications}
-            </Button>
-          )}
-        </Stack>
-      </Popover>
-    </>
+    <NotificationCenter
+      open={open}
+      onOpenChange={toggle}
+      unreadCount={count}
+      moreUnread={!!first.page?.next}
+      unreadOnly={query.unreadOnly}
+      onUnreadOnlyChange={(flag) => navigate({ unreadOnly: flag, pages: [] })}
+      labels={{
+        title: l.notifications,
+        close: l.closeInbox,
+        all: l.allNotifications,
+        unread: l.unreadNotifications,
+        markRead: l.markRead,
+        markAllRead: l.markAllNotifications,
+        openItem: l.openDiscussion,
+        loading: l.loadingInbox,
+        empty: l.emptyInbox,
+        emptyUnread: l.emptyInbox,
+        retry: l.retryDiscussion,
+        next: l.olderNotifications,
+        previous: l.newerNotifications,
+        unreadCount: (n, more) => l.newNotifications(String(n) + (more ? '+' : '')),
+      }}
+      items={rows.map((item) => ({
+        id: item.id,
+        title: title(item),
+        detail: item.kind === 'workflow' ? item.docId + ' · ' + l.inboxRevision(item.revision) : item.docId,
+        body: item.kind === 'workflow' ? undefined : item.body,
+        read: item.read,
+        createdAt: item.createdAt,
+        openable: canOpen?.(linkFor(item)),
+        openLabel: item.kind === 'workflow' ? l.openDecision : l.openDiscussion,
+      }))}
+      onOpenItem={(id) => void read(id, true)}
+      onMarkRead={(id) => void read(id)}
+      onMarkAllRead={api.markAllRead && page?.boundary ? () => void read() : undefined}
+      loading={!offline && loading}
+      busy={busy}
+      error={offline ? l.inboxOffline : error ? l.readError : failed || first.failed ? l.inboxError : undefined}
+      onRetry={() => {
+        setError(false);
+        api.retry();
+      }}
+      onNext={page?.next ? () => navigate({ ...query, pages: [...query.pages, page.next!] }) : undefined}
+      onPrevious={query.pages.length ? () => navigate({ ...query, pages: query.pages.slice(0, -1) }) : undefined}
+    />
   );
 }

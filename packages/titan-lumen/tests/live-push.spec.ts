@@ -30,18 +30,27 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string } }) {
+async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string }; workflow?: boolean }) {
   const corpusId = 'test-corpus';
   const bus = cluster && process.env.LUMEN_REDIS_SOCKET
     ? await redisEndpoint(corpusId, cleanup)
     : cluster?.peer?.bus ?? new EventBusService(new EnhancedEventEmitter());
   const { manager, filename } = await openAuthoringDatabase(cluster?.peer?.filename, !cluster?.peer);
+  const actor = (userId: string) => ({ userId, roles: ['staff', ...(cluster?.workflow
+    ? userId === 'alice' ? ['author', 'reviewer'] : userId === 'bob' ? ['reviewer'] : ['publisher']
+    : [])] });
   const resolveMentionTargets: LiveMentionResolver = ({author, userIds, query, limit}) =>
     ['alice', 'bob'].filter(name => name !== author && (userIds ? userIds.includes(name) : name.includes(query)))
-      .slice(0, limit).map(userId => ({userId, roles: ['staff']}));
-  const options = { corpusId, bus, shareSelections: !!cluster, resolveMentionTargets };
+      .slice(0, limit).map(actor);
+  const options = { corpusId, bus, shareSelections: !!cluster, resolveMentionTargets,
+    ...(cluster?.workflow && { workflow: {
+      authorRoles: ['author'], reviewerRoles: ['reviewer'], publisherRoles: ['publisher'], publicRead: true,
+      resolveRecipients: ({ action }: {action: string}) =>
+        [actor(action === 'submit' ? 'bob' : action === 'approve' ? 'pat' : 'alice')],
+    } }) };
   const live = new LiveEditService(options, manager);
-  if (!cluster?.peer) await live.applyEdit({ docId, patch: seed, baseRevision: 0, baseHash: hash('') }, admin);
+  if (!cluster?.peer) await live.applyEdit({ docId, patch: seed, baseRevision: 0, baseHash: hash('') },
+    cluster?.workflow ? actor('alice') : admin);
   const revoked = new Set<string>();
   const expires = new Map<string, Date>();
   const logger = createNullLogger();
@@ -51,7 +60,7 @@ async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string } })
     authenticate: () => { throw new Error('Login required'); },
     validateToken: token => {
       if (revoked.has(token)) throw new Error('Session ended');
-      return { userId: token, roles: ['staff'], permissions: token === 'reader' ? [] : ['lumen.documents.write'],
+      return { ...actor(token), permissions: token === 'reader' ? [] : ['lumen.documents.write'],
         token: { type: 'bearer' as const, expiresAt: expires.get(token) } };
     },
     tokenCache: { enabled: false },
@@ -96,7 +105,7 @@ async function reviewTabs(primary: number, peer: number, corpusId: string) {
       const page = await context.newPage();
       page.on('pageerror', e => errors.push(e.message));
       await page.goto('http://127.0.0.1:' + primary + '/');
-      await mount(page, { docId, userId, port, corpusId });
+      await mount(page, { docId, userId, port, corpusId, routeNotifications:true });
       await page.getByText('Live · Revision 1 · Saved').waitFor();
       return page;
     };
@@ -104,7 +113,7 @@ async function reviewTabs(primary: number, peer: number, corpusId: string) {
     await bob.setViewportSize({ width: 360, height: 720 });
     const button = (page: typeof alice, name: string) => page.getByRole('button', { name, exact: true });
     const click = (page: typeof alice, name: string) => button(page, name).click();
-    return { alice, bob, button, click, browser, errors };
+    return { alice, bob, button, click, browser, errors, tab };
   } catch (error) {
     await browser.close();
     throw error;
@@ -112,6 +121,88 @@ async function reviewTabs(primary: number, peer: number, corpusId: string) {
 }
 
 describe('Lumen push over native Netron WebSocket', () => {
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('publishes only an independently approved draft across three visual editors', async () => {
+    const { field, insert } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+    const a = await room({workflow:true}), b = await room({peer:a, workflow:true});
+    const { alice, bob, button, click, browser, errors, tab } = await reviewTabs(a.port, b.port, a.options.corpusId);
+    try {
+      const pat = await tab('pat', a.port);
+      const published = (await a.connect('reader')).invoke;
+      const open = (page: typeof alice) => click(page, 'Review & publication');
+      const close = (page: typeof alice) => click(page, 'Close review & publication');
+      const finish = async (page: typeof alice) => {
+        await click(page, 'Confirm');
+        await page.getByText('Decision recorded.').waitFor();
+        await close(page);
+      };
+      const editable = (page: typeof alice, value: boolean) =>
+        expect.poll(() => field(page).getAttribute('contenteditable')).toBe(String(value));
+      await editable(alice, true);
+      await editable(bob, false);
+      await editable(pat, false);
+      await open(alice);
+      await click(alice, 'Submit for review');
+      await finish(alice);
+      await editable(alice, false);
+      await open(alice);
+      await button(alice, 'Withdraw submission').waitFor();
+      expect(await button(alice, 'Approve revision').count()).toBe(0);
+      await close(alice);
+      await bob.getByText('1 unread notification',{exact:true}).waitFor({state:'attached'});
+      await click(bob, 'Notifications');
+      await click(bob, 'View approval history');
+      await click(bob, 'Request changes');
+      expect(await button(bob, 'Confirm').isDisabled()).toBe(true);
+      await bob.getByRole('textbox', {name:'Changes required'}).fill('Clarify the result');
+      expect(await bob.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+      await finish(bob);
+      await editable(alice, true);
+      await insert(alice, 'end', ' revised');
+      await alice.getByText('Live · Revision 2 · Saved').waitFor();
+      await open(alice);
+      await alice.getByText('Clarify the result').waitFor();
+      await click(alice, 'Submit for review');
+      await finish(alice);
+      await open(bob);
+      await click(bob, 'Approve revision');
+      await finish(bob);
+      expect(await published('getPublishedDocument', docId)).toBeNull();
+      await open(pat);
+      await click(pat, 'Publish revision');
+      await finish(pat);
+      await editable(alice, true);
+      await insert(alice, 'end', ' hidden');
+      await alice.getByText('Live · Revision 3 · Saved').waitFor();
+      await expect.poll(()=>field(bob).textContent()).toBe(seed + ' revised hidden');
+      expect(await published('getPublishedDocument', docId)).toMatchObject({revision:2,content:seed + ' revised'});
+      await open(alice);
+      await click(alice,'View published copy');
+      await alice.getByRole('dialog').getByText(seed + ' revised',{exact:true}).waitFor();
+      await close(alice);
+      await click(alice, 'Notifications');
+      await click(alice, 'Mark all as read');
+      await alice.getByText('0 unread notifications',{exact:true}).waitFor({state:'attached'});
+      await click(alice, 'Close notifications');
+      const chapter = 'chapter.md';
+      const author = (await a.connect('alice')).invoke;
+      const source = 'A second chapter';
+      expect(await a.live.applyEdit({docId:chapter,baseHash:hash(''),baseRevision:0,patch:source},
+        {userId:'alice',roles:['staff','author','reviewer']}))
+        .toMatchObject({success:true});
+      expect(await author('writeLiveWorkflow', {docId:chapter,baseRevision:1,baseHash:hash(source),
+        action:'submit',version:0,operationId:'submit-chapter',note:'Review the new chapter'}))
+        .toMatchObject({success:true});
+      await click(bob,'Notifications');
+      const notice=bob.getByText(chapter+' · Revision 1',{exact:true});
+      await notice.waitFor();
+      await bob.getByRole('listitem').filter({has:notice}).getByRole('button',{name:'View approval history'}).click();
+      await bob.getByRole('dialog').getByText('Review the new chapter').waitFor();
+      await close(bob);
+      await expect.poll(()=>field(bob).textContent()).toBe(source);
+    } finally { await browser.close(); }
+    expect(errors).toEqual([]);
+  }, 60000);
+
   it.runIf(process.env.PRISM_CHROMIUM_PATH)('reviews changes and opens addressed replies between two visual editors on independent instances', async () => {
     const { field } = await import('../../prism/tests/fixtures/research-editor-browser.js');
     const a = await room({}), b = await room({ peer: a });

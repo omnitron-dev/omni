@@ -62,6 +62,19 @@ Public component subpaths provide lazy-loading boundaries. Import the documented
 
 ## Shared application controls
 
+Use `ReviewDialog` from `@omnitron-dev/prism/components/confirm-dialog`
+when a decision depends on a long report or a document history. Put the
+report in `children` and the final buttons in `actions`. The heading and
+buttons stay in view while the report scrolls. For a form inside the
+report, associate the submit button with the form's `id` through its
+`form` attribute. Omit `onClose` while dismissal is unsafe and disable
+any close button in the same state. Keep long identifiers in the body.
+
+`NotificationCenter` from `@omnitron-dev/prism/components/alert` presents
+a bell, unread count, filterable list and navigation. The host supplies
+authorized items and handles read receipts separately from domain actions.
+For a document workspace, [use the Netron adapter](src/components/research-editor/WORKFLOW.md#one-inbox-for-many-documents).
+
 Use `ThemeModeIcon` from `@omnitron-dev/prism/icons` for the selected `light`, `dark` or `system` preference. The semantic `themeLight`, `themeDark` and `themeSystem` slots can be customized through `PrismIconProvider`. Give the surrounding button an accessible action label and use Prism settings to persist the preference.
 
 `LoadingScreen` accepts a branded progress indicator through `slots.progress`. Its existing layout and motion behavior allow applications to share the loading component while supplying their own identity. Use `EmptyContent` for an empty result with a title, description and optional action.
@@ -369,14 +382,16 @@ Each discussion follows the selected occurrence across revisions, including
 when identical passages appear on other pages.
 Choose **Review** to [propose edits, accept or reject changes](src/components/research-editor/REVIEWS.md).
 Use **@** in a discussion to select a coauthor. **Notifications** opens
-your private inbox for this document and links to the specific reply.
+your private inbox across documents. With editorial roles enabled, open
+the status button to [submit, review or publish a revision](src/components/research-editor/WORKFLOW.md).
 Open **History** to view, compare or restore saved revisions. The
 [revision and conflict guide](src/components/research-editor/HISTORY.md)
 covers individual overlap decisions, partial reviews and recovery.
 
 Enable Titan Lumen authoring and run `lumenAuthoringMigration`,
 `lumenCollaborationMigration`, `lumenRevisionHistoryMigration`, `lumenDiscussionMigration`,
-`lumenSuggestionMigration` and `lumenNotificationMigration` in that
+`lumenSuggestionMigration`, `lumenNotificationMigration`,
+`lumenWorkflowMigration` and `lumenInboxMigration` in that
 order through the application's normal migration
 workflow. Follow [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing)
 to expose the service and configure revocation and delivery across hosts.
@@ -411,14 +426,15 @@ Create the transport once per authenticated socket in the host. Call
 authentication flow in `authorize` and reject on refusal. Netron reopens the
 connection. The transport reauthorizes and renews subscriptions before
 catching up from the durable cursor. The host owns closing the socket.
-Keep the task name `lumen:live-edit` available for Netron's shared task
-listener. The service sends a wake-up without text or document paths.
+Keep `lumen:live-edit` and `lumen:live-inbox` available for Netron's shared
+task listener. The service sends a wake-up without text or document paths.
 
 - Idle views issue no recurring reads. A document notification triggers a
   cursor read. A discussion notification refreshes the open comment panel.
   Suggestions and inbox notifications refresh independently. Use
-  `createNetronResearchTransport(socket, { review: false })` during a
-  rolling upgrade until every server supports both new migrations.
+  `createNetronResearchTransport(socket, { workflow: false, inbox: false })`
+  against a server at migration 006. Set `review: false` for a server at 004.
+  Complete the server upgrade before enabling editorial roles.
   A local edit schedules delivery within a 120 ms batching
   window while connected. Pass `autoSave={false}` for manual submission.
   A headless view can attach with `const detach = session.connect()`, call

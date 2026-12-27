@@ -5,6 +5,7 @@ import { Box, Button, Stack, Typography } from '@mui/material';
 import { ReviewPanel, DeliveryError, type ReviewActionLabels } from './review-panel.js';
 import { fieldEdit, fieldValue } from './source-input.js';
 import type { ResearchCollaborationState } from './collaboration.js';
+import { may } from './workflow.js';
 import { available, type ResearchAnchor } from './review-channel.js';
 import {
   validPatch,
@@ -96,6 +97,8 @@ export function useSuggestionPanel({
   const ready = available(state);
   const { page, failed, loading } = useReviewPage(api, query, ready && open ? state.revisionId : undefined, list);
   const items = page?.suggestions ?? empty;
+  const canSuggest = may(state, 'suggest');
+  const canDecide = may(state, 'decide');
   const locked = !!failedWrite || sending;
   const blocked = locked || loading || !ready || failed;
   const stale = draft && (draft.anchor.baseRevision !== state.revision || draft.anchor.baseHash !== state.hash);
@@ -106,7 +109,7 @@ export function useSuggestionPanel({
   const showSuggestion = useCallback((n: number) => focus(document.getElementById(card(id, n))), [id]);
   const start = useCallback(
     (anchor: ResearchAnchor, patch = anchor.quote) => {
-      if (!api || !open || blocked || busy.current) return;
+      if (!api || !canSuggest || !open || blocked || busy.current) return;
       if (draft) {
         focus(input.current);
         return;
@@ -114,7 +117,7 @@ export function useSuggestionPanel({
       setNotice(undefined);
       compose({ anchor, patch });
     },
-    [api, open, blocked, draft]
+    [api, open, blocked, draft, canSuggest]
   );
   const editing = !!draft;
   useEffect(() => {
@@ -158,7 +161,7 @@ export function useSuggestionPanel({
     }
   }
   function decide(action: 'accept' | 'reject', suggestionId: number) {
-    if (blocked || state.revision === undefined || !state.hash) return;
+    if (!canDecide || blocked || state.revision === undefined || !state.hash) return;
     void submit({
       operationId: crypto.randomUUID(),
       action,
@@ -208,7 +211,7 @@ export function useSuggestionPanel({
               component="form"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!blocked && !stale && draft.patch !== draft.anchor.quote && validPatch(draft.patch))
+                if (canSuggest && !blocked && !stale && draft.patch !== draft.anchor.quote && validPatch(draft.patch))
                   void submit({
                     action: 'propose',
                     operationId: crypto.randomUUID(),
@@ -229,7 +232,7 @@ export function useSuggestionPanel({
                 aria-label={l.replacement}
                 placeholder={l.replacement}
                 value={fieldValue(draft.patch)}
-                readOnly={locked}
+                readOnly={locked || !canSuggest}
                 onChange={(e) => {
                   const { from, to, patch } = fieldEdit(
                     draft.patch,
@@ -271,7 +274,9 @@ export function useSuggestionPanel({
                   size="small"
                   type="submit"
                   variant="contained"
-                  disabled={blocked || !!stale || !validPatch(draft.patch) || draft.patch === draft.anchor.quote}
+                  disabled={
+                    !canSuggest || blocked || !!stale || !validPatch(draft.patch) || draft.patch === draft.anchor.quote
+                  }
                 >
                   {draft.patch ? l.propose : draft.anchor.quote ? l.removeText : l.propose}
                 </Button>
@@ -281,24 +286,26 @@ export function useSuggestionPanel({
               </Stack>
             </Stack>
           ) : (
-            <>
-              <Typography variant="body2" color="text.secondary">
-                {l.reviewHint}
-              </Typography>
-              {selection && (
-                <blockquote className="prism-discussion-quote" dir="auto">
-                  {selection.quote || l.insertHere}
-                </blockquote>
-              )}
-              <Button
-                variant="outlined"
-                size="small"
-                disabled={blocked || !selection}
-                onClick={() => selection && start(selection)}
-              >
-                {l.suggestEdit}
-              </Button>
-            </>
+            canSuggest && (
+              <>
+                <Typography variant="body2" color="text.secondary">
+                  {l.reviewHint}
+                </Typography>
+                {selection && (
+                  <blockquote className="prism-discussion-quote" dir="auto">
+                    {selection.quote || l.insertHere}
+                  </blockquote>
+                )}
+                <Button
+                  variant="outlined"
+                  size="small"
+                  disabled={blocked || !selection}
+                  onClick={() => selection && start(selection)}
+                >
+                  {l.suggestEdit}
+                </Button>
+              </>
+            )
           )}
           <Stack sx={row} role="group" aria-label={l.reviewFilter}>
             {(
@@ -389,19 +396,23 @@ export function useSuggestionPanel({
                       >
                         {l.revealQuote}
                       </Button>
-                      <Button
-                        size="small"
-                        variant="contained"
-                        disabled={blocked}
-                        onClick={() => decide('accept', item.id)}
-                      >
-                        {l.acceptSuggestion}
-                      </Button>
+                      {canDecide && (
+                        <Button
+                          size="small"
+                          variant="contained"
+                          disabled={blocked}
+                          onClick={() => decide('accept', item.id)}
+                        >
+                          {l.acceptSuggestion}
+                        </Button>
+                      )}
                     </>
                   )}
-                  <Button size="small" disabled={blocked} onClick={() => decide('reject', item.id)}>
-                    {l.rejectSuggestion}
-                  </Button>
+                  {canDecide && (
+                    <Button size="small" disabled={blocked} onClick={() => decide('reject', item.id)}>
+                      {l.rejectSuggestion}
+                    </Button>
+                  )}
                 </Stack>
               )}
             </Stack>

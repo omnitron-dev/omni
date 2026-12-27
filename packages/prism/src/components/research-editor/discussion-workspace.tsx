@@ -16,6 +16,7 @@ import type {
   ResearchThread,
 } from './discussions.js';
 import { ReviewPanel, DeliveryError } from './review-panel.js';
+import { may } from './workflow.js';
 import { available } from './review-channel.js';
 import { useReviewPage } from './use-review-page.js';
 import { MentionInput, MentionText, mentionLabels, type CommentText } from './mention-input.js';
@@ -198,11 +199,12 @@ function Pane({
       requestJump(range);
     },
   });
+  const canSuggest = suggesting && may(state, 'suggest');
   const context = useMemo(
     () => ({
       pick,
       threads,
-      reviewing: suggesting,
+      reviewing: canSuggest,
       suggestions,
       start: reviewing ? start : undefined,
       showSuggestion,
@@ -214,7 +216,7 @@ function Pane({
     }),
     [
       threads,
-      suggesting,
+      canSuggest,
       suggestions,
       start,
       showSuggestion,
@@ -229,8 +231,9 @@ function Pane({
   const response = query.id !== undefined;
   const value = response ? (responses[query.id!] ?? { body: '' }) : draft;
   const text = value.body;
-  const blocked = !!unconfirmed || sending || loading || !ready || failed;
-  const composing = !response || (active && !active.resolved);
+  const canComment = may(state, 'comment');
+  const blocked = !canComment || !!unconfirmed || sending || loading || !ready || failed;
+  const composing = (canComment || !!text) && (!response || (active && !active.resolved));
   const canPost = validComment(text) && !blocked && (response ? !!active && !active.resolved : !!anchor);
   useEffect(() => {
     if (!open || !panel.current) return;
@@ -482,7 +485,7 @@ function Pane({
                             label={response ? l.replyBody : l.commentBody}
                             labels={l}
                             revisionId={ready ? state.revisionId : undefined}
-                            readOnly={sending || !!unconfirmed}
+                            readOnly={!canComment || sending || !!unconfirmed}
                             post={post}
                             onChange={(next) => {
                               if (response) setResponses((old) => ({ ...old, [query.id!]: next }));

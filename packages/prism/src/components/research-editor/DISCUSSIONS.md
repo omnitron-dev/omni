@@ -51,8 +51,11 @@ does not receive a copy.
 
 ## Read replies
 
-**Notifications** shows messages for the current document. The badge counts
-the first unread page. A trailing plus means more are available. Choose
+**Notifications** shows messages from the documents you can access in this
+corpus. [Connect document navigation](WORKFLOW.md#one-inbox-for-many-documents)
+to open other documents directly. Older document-only transports show only
+the current document. The badge counts the first unread page. A trailing
+plus means there are more pages to check. Choose
 **Open discussion** to mark the notification as read and jump to its message,
 or **Mark as read** to stay in the inbox. **All** includes read items.
 The server saves read state across tabs and reconnects.

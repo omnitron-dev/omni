@@ -100,6 +100,29 @@ describe('corpus notification center', () => {
     expect((await live.listLiveInbox({}, permitted)).items).toMatchObject([{ read: false }, { read: true }]);
   });
 
+  it('checks the actual read receipt even when a newer reply on the same document is hidden', async () => {
+    const { live } = await createAuthoringFixture({ resolveMentionTargets: directory });
+    await live.writeLiveDiscussion(post(), admin, source);
+    await live.writeLiveDiscussion({ ...post(first, 'question'), body: 'Question', mentions: [] }, editor, source);
+    const confidential = '---\naccess: confidential\n---\n' + source;
+    await live.applyEdit({ docId: first, mode: 'replace', baseRevision: 0, baseHash: hash(source), patch: confidential }, admin);
+    await live.writeLiveDiscussion({ docId: first, action: 'reply', id: 2, version: 1, operationId: 'a', body: 'Secret' }, admin);
+    await live.applyEdit({ docId: first, mode: 'replace', baseRevision: 1, baseHash: hash(confidential), patch: source }, admin);
+    const page = await live.listLiveInbox({}, editor);
+    expect(page.items).toMatchObject([{ kind: 'mention', threadId: 1 }]);
+    const notify = vi.fn();
+    const stop = live.observeLiveEdits(notify);
+    expect(await live.markLiveInboxRead({ id: page.items[0]!.id }, editor)).toEqual({ success: true });
+    const elevated = { ...editor, roles: ['admin'] };
+    const all = await live.listLiveInbox({ unreadOnly: true }, elevated);
+    expect(await live.markLiveInboxRead({ id: all.items[0]!.id }, elevated)).toEqual({ success: true });
+    stop();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(await live.canReceiveInboxRead(notify.mock.calls[0]![0].items, editor)).toBe(true);
+    expect(await live.canReceiveInboxRead(notify.mock.calls[1]![0].items, editor)).toBe(false);
+    expect(await live.canReceiveInboxRead(notify.mock.calls[1]![0].items, elevated)).toBe(true);
+  });
+
   it('preserves existing deliveries, cursor order and read flags when upgrading a populated 006 store', async () => {
     const { live, manager } = await createAuthoringFixture({ resolveMentionTargets: directory });
     const db = await manager.getConnection<LumenAuthoringDatabase>();

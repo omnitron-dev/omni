@@ -53,6 +53,8 @@ import type {
   LiveSuggestionResult,
   LiveSuggestionWrite,
   LiveWorkflow,
+  LiveReviewerPage,
+  LiveReviewerQuery,
   LiveWorkflowCursor,
   LiveWorkflowKey,
   LiveWorkflowPage,
@@ -882,6 +884,12 @@ export class LumenService implements LumenServiceContract {
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async listLiveReviewers(input: LiveReviewerQuery): Promise<LiveReviewerPage> {
+    const actor = this.requireAuthor('listLiveReviewers');
+    return this.withCorpusRead(() => this.liveEdit.listLiveReviewers(input, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
   async listLiveWorkflow(input: LiveWorkflowCursor): Promise<LiveWorkflowPage> {
     const actor = this.requireAuthor('listLiveWorkflow');
     return this.withCorpusRead(() => this.liveEdit.listLiveWorkflow(input, actor, path => this.readDiskSource(path)));
@@ -945,9 +953,14 @@ export class LumenService implements LumenServiceContract {
   async listLiveInbox(input: LiveInboxCursor): Promise<LiveInboxPage> {
     const actor = this.requireAuthor('listLiveInbox');
     const peer = getCurrentInvocationContext()?.peerId;
-    const page = await this.withCorpusRead(() => this.liveEdit.listLiveInbox(input, actor));
-    if (peer) this.subscriptions?.observeInbox(peer, actor.userId, page.items.map(item => item.docId));
-    return page;
+    const list = () => this.withCorpusRead(() => this.liveEdit.listLiveInbox(input, actor));
+    if (!peer || !this.subscriptions) return list();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const observe = this.subscriptions.observeInbox(peer, actor.userId);
+      const page = await list();
+      if (observe(page.items)) return page;
+    }
+    throw Errors.conflict('Inbox access changed while reading the page');
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })

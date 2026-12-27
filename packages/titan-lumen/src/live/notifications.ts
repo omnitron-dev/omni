@@ -5,6 +5,7 @@ import type {
 } from '../types.js';
 import { candidates, readableBy } from './mentions.js';
 import { indexDiscussionNotifications } from './notification-center.js';
+import { readReceipt } from './inbox-receipts.js';
 import { ReviewContext, type ReviewSession } from './review-context.js';
 import type { LumenAuthoringDatabase } from './schema.js';
 
@@ -125,13 +126,13 @@ export class Notifications extends ReviewContext {
     return withTransactionRetry(this.db, async tx => {
       const source = await this.source(tx, true);
       const row = await this.inbox(tx).where('n.id', '=', id).executeTakeFirst();
-      if (!row) return { success: false, changed: false };
+      if (!row) return { success: false };
       await this.authorizePage(tx, source, [row.created_revision, row.anchor_revision, row.original_anchor, row.revision]);
-      if (row.seen) return { success: true, changed: false };
+      if (row.seen) return { success: true };
       const changed = await tx.updateTable('lumen_notifications').set({ seen: 1 })
         .where('corpus', '=', corpus).where('path', '=', path).where('recipient', '=', author)
         .where('id', '=', id).where('seen', '=', 0).returning('id').executeTakeFirst();
-      return { success: true, changed: !!changed };
+      return { success: true, changed: changed ? readReceipt(path, row.thread_id, row.version) : undefined };
     }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 });
   }
 }

@@ -69,7 +69,11 @@ describe('private live discussion notifications', () => {
     expect(await peer.listLiveNotifications(unread)).toMatchObject({ notifications: [] });
     expect(await peer.listLiveNotifications({ docId })).toMatchObject({ notifications: [{ ...entry, read: true }] });
     const event = { origin: expect.any(String), type: 'notifications', document: hash(docId), author: hash(editor.userId) };
-    expect(notify.mock.calls.filter(([e]) => e.type === 'notifications')).toEqual([[event], [event]]);
+    expect(notify.mock.calls.filter(([e]) => e.type === 'notifications')).toEqual([[event]]);
+    expect(notify.mock.calls.filter(([e]) => e.type === 'inbox-read')).toEqual([[{
+      type: 'inbox-read', origin: event.origin, author: event.author,
+      items: [{ discussion: true, document: hash(docId), receipt: hash(JSON.stringify([docId, 1, 1])) }],
+    }]]);
   });
 
   it('keeps one receipt and one private entry across racing connections, lost ACK and a directory outage', async () => {

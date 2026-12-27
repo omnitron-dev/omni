@@ -1,4 +1,5 @@
 import { DIGEST, liveEditChannels, UUID } from './channels.js';
+import { validRead } from './inbox-receipts.js';
 import type { LiveEditBus, LiveEditSignal, LiveSelectionSignal } from '../types.js';
 
 // Structural slices of Titan Redis and Titan Events. File-only and single-host
@@ -38,6 +39,7 @@ function belongsTo(channel: string, names: ReturnType<typeof liveEditChannels>, 
   if (data.document !== undefined && (typeof data.document !== 'string' || !DIGEST.test(data.document))) return false;
   if (data.type === 'denied')
     return channel === names.edits && typeof data.author === 'string' && DIGEST.test(data.author);
+  if (data.type === 'inbox-read') return channel === names.edits && validRead(data);
   if (!data.document) return false;
   if (data.type === 'notifications')
     return channel === names.edits && typeof data.author === 'string' && DIGEST.test(data.author);

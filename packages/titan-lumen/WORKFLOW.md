@@ -2,17 +2,20 @@
 
 Enable editorial workflow when readers should see a stable copy while authors
 continue editing. The first publication requires an explicit submission,
-independent approval and a publication decision. All three refer to exactly
+independent approval at every configured stage and a publication decision. All refer to exactly
 the same saved Markdown, revision and SHA-256 hash.
 
 ## Enable the workflow
 
 Run the [authoring migrations](README.md#authorization-and-editing) in order.
 Append `lumenWorkflowMigration` (`lumen_007_workflow`) after 006 and
-`lumenInboxMigration` (`lumen_008_inbox`) after 007. PostgreSQL and file-backed
+`lumenInboxMigration` (`lumen_008_inbox`) after 007. Follow those with
+`lumenStageMigration` (`lumen_009_stages`). PostgreSQL and file-backed
 SQLite use the same contract. Existing files and database revisions begin
 as drafts. No content is implicitly published. Migration 007 refuses to
-discard a nonempty decision log on downgrade.
+discard a nonempty decision log on downgrade. Migration 009 adds a nullable
+snapshot to the log. Previous decision hashes and published copies remain
+valid. You can roll back 009 until the first assigned round is recorded.
 
 ```ts
 import { LumenModule } from '@omnitron-dev/titan-lumen';
@@ -53,10 +56,11 @@ stateDiagram-v2
     [*] --> draft
     draft --> submitted: submit
     submitted --> draft: withdraw
+    submitted --> submitted: approve intermediate stage or reassign
     submitted --> changesRequested: requestChanges
     changesRequested --> draft: save
     changesRequested --> submitted: submit
-    submitted --> approved: approve
+    submitted --> approved: approve final stage
     approved --> draft: withdraw
     approved --> published: publish
     published --> draft: save a new revision
@@ -64,7 +68,7 @@ stateDiagram-v2
 
 | Participant | Available actions |
 | --- | --- |
-| Author | Edit and restore, discuss, suggest, decide on suggestions, submit and withdraw |
+| Author | Edit and restore, discuss, suggest, decide on suggestions, submit, assign reviewers and withdraw |
 | Reviewer | Discuss and suggest, approve or request changes on an independent submission |
 | Publisher | Read the draft and decision history, publish an approved revision |
 
@@ -129,6 +133,115 @@ restore returns `workflowBlocked: true`, retain unsent edits and refresh
 capabilities before offering to retry. A loss of draft read access is a
 separate authorization failure.
 
+## Assign independent reviewers
+
+Omitting `stages` keeps the single independent decision shown above. To
+require a sequence, add ordered stages and a directory adapter to
+`liveEdit.workflow`. Every assigned person needs a configured reviewer role
+and one of the roles for their stage. The application directory must return
+only eligible participants with a current grant to this corpus and document,
+including `lumen.documents.write`. Use the verified IDs and roles from
+Netron. Keep lookup and authorization on the server.
+
+```ts
+import type { LiveWorkflowOptions } from '@omnitron-dev/titan-lumen';
+
+const workflow = {
+  authorRoles: ['author'],
+  reviewerRoles: ['reviewer'],
+  publisherRoles: ['publisher'],
+  stages: [
+    { id: 'proof', label: 'Scientific review', roles: ['scientist'] },
+    { id: 'copy', label: 'Copy editing', roles: ['copy-editor'] },
+  ],
+  async resolveReviewers({ corpusId, docId, stageId, author, query, limit, userIds }) {
+    return directory.eligibleReviewers({ corpusId, docId, stageId, requester: author,
+      query, limit, userIds });
+  },
+} satisfies LiveWorkflowOptions;
+```
+
+Here `directory.eligibleReviewers` is your application adapter. Return an
+array of `{ userId, roles }` up to the requested limit. During search the
+server supplies a query. During an exact authorization check it supplies
+`userIds: [requiredId]`, `query: ''` and `limit: 1`. The requester may be the
+reviewer confirming their own assignment. Return an empty array if that
+person is no longer eligible. Do not substitute another reviewer.
+
+The list contains one to eight stages with unique IDs. Stage IDs follow
+operation ID syntax, beginning with an ASCII letter or digit, followed by
+letters, digits or `._:-`, up to 128 characters. Stage labels use 1–128 UTF-16
+code units and reviewer IDs use 1–256. Both must be well formed and free of
+surrounding whitespace, control characters and formatting characters.
+Search accepts a query up to 256 UTF-16 units, omitting control and
+formatting characters, and a limit of 1–50, default 20.
+
+```ts
+const state = await lumen.getLiveWorkflow({ docId });
+if (!state?.capabilities.submit || !state.stages || !state.reviewPolicy) throw Error('Assignment unavailable');
+const reviewerIds: string[] = [];
+for (const stage of state.stages) {
+  const page = await lumen.listLiveReviewers({ docId, stageId: stage.id, limit: 20 });
+  if (page.version !== state.version || page.headHash !== state.headHash ||
+      page.headRevision !== state.headRevision ||
+      page.reviewPolicy !== state.reviewPolicy) throw Error('Reload the assignment form');
+  reviewerIds.push(await chooseReviewer(stage.label, page.targets, reviewerIds));
+}
+const submit = {
+  docId, action: 'submit' as const, reviewerIds, operationId: crypto.randomUUID(),
+  reviewPolicy: state.reviewPolicy,
+  version: state.version, baseRevision: state.headRevision, baseHash: state.headHash,
+};
+const result = await lumen.writeLiveWorkflow(submit);
+```
+
+`chooseReviewer` represents the host's selection UI. Submit one distinct
+ID for each stage in order. The directory hides ineligible candidates,
+including the submitter and text contributors. Sending an arbitrary ID or
+an out-of-date selection still requires independent server verification.
+
+Treat `reviewPolicy` as an opaque SHA-256 digest. It covers the ordered
+stage IDs, labels and roles, plus author, reviewer and publisher role sets.
+Send it together with `reviewerIds` only for a staged submission. Missing
+either field or sending a digest with other actions is a malformed request.
+A changed policy returns a conflict even when the text and workflow
+versions are unchanged and both reviewers qualify for either stage. Reload
+the form and choose reviewers again. A retry after a lost response must
+use the original operation ID and the original digest. The server compares
+both against the recorded assignment, even after a policy change.
+
+Each `stages` entry exposes its `id`, `label`, `reviewerId`, `status` and
+decision `version`. Unassigned IDs and undecided versions are null. On
+submission the first stage becomes `current`, later stages stay `pending`.
+Only the current reviewer may decide. An intermediate approval marks the
+stage `approved`, activates the next stage and returns overall status
+`submitted`. The last approval returns `approved`. A request for changes
+ends the round with `changesRequested`. A fresh submission starts from
+the first stage. The history includes the assignment snapshot at each
+decision, including a withdrawal or transfer.
+
+An author with `capabilities.reassign` may change a current or upcoming
+stage. Send `action: 'reassign'`, `stageId` and the new `reviewerId` with the
+same decision fields. Reassignment advances the workflow version, retains
+completed approvals and invalidates a previous reviewer's stale command.
+Each submission allows at most 16 transfers. At that limit the author can
+still withdraw and submit a new round. This bounds verification of a
+published copy to at most 26 events.
+
+The server rechecks all assigned reviewers before publication. If a
+completed reviewer loses eligibility, restore the grant or withdraw and
+resubmit. After a policy change, old frozen decisions remain readable and
+withdrawable. Their `reviewPolicy` still describes the recorded stages.
+After withdrawal the draft exposes the current policy. New approvals and publication require a fresh submission
+under the new policy. Already published copies keep their original review
+history. Keep synchronized policies on every server.
+
+The current reviewer receives a personal [inbox task](INBOX.md) even
+without a separate recipient resolver. `stageLabel` indicates the active
+assignment. A transfer also refreshes the active task when a future stage
+changes. The inbox never grants permission to decide. Always reload the
+workflow and check current capabilities before offering the action.
+
 ## Read and verify
 
 ```ts
@@ -173,6 +286,7 @@ The authoritative decisions are in the database. The signal carries no
 review note or document text. Configure
 [`workflow.resolveRecipients`](INBOX.md) to direct private inbox alerts.
 The host receives the corpus ID, document ID, action, actor, revision, hash,
-new version and a limit of 64. Return only participants eligible to receive
+new version and a limit of up to 64. One slot is reserved when a reviewer
+must receive a personal task. Return only participants eligible to receive
 the decision. The server filters their roles and source access again before
 committing the inbox entries.

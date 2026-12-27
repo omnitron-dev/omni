@@ -353,6 +353,66 @@ describe('Redis transport between independent Titan Events buses', () => {
     expect(observer.tasks).toEqual([]);
   });
 
+  it('coalesces a multi-document inbox read, ignores replays and resumes after a subscriber gap', async () => {
+    const { redis, clients, attach } = redisFixture();
+    const a = await endpoint(await attach());
+    const replica = await attach();
+    const b = await endpoint(replica, a.filename);
+    const owner = { userId: 'alice', roles: ['staff'] };
+    const answer = (path: string, version: number) => a.live.writeLiveDiscussion({
+      docId: path, action: 'reply', operationId: 'answer' + version, id: 1, version, body: 'Private',
+    }, admin);
+    for (const path of [docId, 'extra.md']) {
+      await a.create(path);
+      await a.live.writeLiveDiscussion({ docId: path, action: 'create', operationId: 'root',
+        baseHash: hash(seed), baseRevision: 1, from: 0, to: 7, quote: 'Private', body: 'First' }, owner);
+      await answer(path, 1);
+      await answer(path, 2);
+    }
+    const tab = await b.connect('alice');
+    await tab.leave();
+    const events: unknown[] = [];
+    tab.socket.on('task', (name, message) => { if (name === LIVE_INBOX_TASK) events.push(message); });
+    const rpc = (method: string, input: unknown) => tab.socket.invoke('Lumen', method, [input]);
+    const subscriptionId = crypto.randomUUID();
+    await rpc('subscribeLiveInbox', { subscriptionId });
+    const snapshot = await rpc('listLiveInbox', { unreadOnly: true }) as { boundary: string; items: unknown[] };
+    expect(snapshot.items).toHaveLength(4);
+    const furtherChecks = vi.spyOn(b.live, 'canReceiveInboxRead');
+    const read = () => a.live.markLiveInboxReadThrough({ boundary: snapshot.boundary }, owner);
+    expect(await read()).toEqual({ updated: 4 });
+    expect(await read()).toEqual({ updated: 0 });
+    const wake = { subscriptionId, type: 'notifications' };
+    await vi.waitFor(() => expect(events).toEqual([wake]));
+    expect(await rpc('listLiveInbox', { unreadOnly: true })).toEqual({ items: [] });
+    const frames = redis.publish.mock.calls.filter(([, message]) => (message as { type: string }).type === 'inbox-read');
+    expect(frames).toHaveLength(1);
+    const [channel, encoded] = frames[0]!;
+    const frame = encoded as { items: unknown[] };
+    expect(frame.items).toHaveLength(4);
+    expect(JSON.stringify(frame)).not.toMatch(/extra.md|chapter.md|Private|alice/);
+    const upstream = clients[1]!;
+    for (const item of [frame, { ...frame, userId: 'alice' }, { ...frame, items: [frame.items[0], frame.items[0]] },
+      { ...frame, items: [{ document: docId }] }]) upstream.emit('message', channel, JSON.stringify(item));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(furtherChecks).not.toHaveBeenCalled();
+    upstream.status = 'reconnecting';
+    upstream.emit('close');
+    await vi.waitFor(() => expect(events).toEqual([wake, { subscriptionId, type: 'closed' }]));
+    await answer(docId, 3);
+    upstream.status = 'ready';
+    upstream.emit('ready');
+    await vi.waitFor(() => expect(replica.available).toBe(true));
+    const next = { subscriptionId: crypto.randomUUID() };
+    await rpc('subscribeLiveInbox', next);
+    expect(await rpc('listLiveInbox', { unreadOnly: true })).toMatchObject({ items: [{ version: 4 }] });
+    await a.live.markLiveNotificationRead({ docId, id: 3 }, owner);
+    await vi.waitFor(() => expect(events.at(-1)).toEqual({ ...next, type: 'notifications' }));
+    expect(await rpc('listLiveInbox', { unreadOnly: true })).toEqual({ items: [] });
+    expect(furtherChecks).not.toHaveBeenCalled();
+    expect(events).toHaveLength(3);
+  });
+
   it('wakes only authorized recipient tabs across instances and refuses late private invalidations after revocation', async () => {
     const { redis, attach } = redisFixture();
     const a = await endpoint(await attach()), b = await endpoint(await attach(), a.filename);
@@ -390,7 +450,13 @@ describe('Redis transport between independent Titan Events buses', () => {
       (message as { type: string }).type === 'notifications');
     const wake = { type: 'notifications', origin: expect.any(String), document: hash(docId), author: hash('alice') };
     const publication = [liveEditChannels(corpusId).edits, wake, 'editor-redis'];
-    expect(publications).toEqual([publication, publication]);
+    expect(publications).toEqual([publication]);
+    expect(redis.publish.mock.calls.filter(([, message]) => (message as { type: string }).type === 'inbox-read')).toEqual([
+      [liveEditChannels(corpusId).edits, {
+        type: 'inbox-read', origin: expect.any(String), author: hash('alice'),
+        items: [{ document: hash(docId), discussion: true, receipt: hash(JSON.stringify([docId, 1, 2])) }],
+      }, 'editor-redis'],
+    ]);
   });
 
   it('forwards only an opaque discussion notice while preserving the remote author selection', async () => {

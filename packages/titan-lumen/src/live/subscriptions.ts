@@ -67,6 +67,7 @@ function validId(id: unknown): id is string {
  * may relay positions separately from edit and revocation signals. */
 export class LiveEditSubscriptions {
   private readonly inbox: InboxSubscriptions;
+  private readonly readBatches = new Set<string>();
   private readonly peers = new Map<RemotePeer, Map<string, Subscription>>();
   private readonly rooms = new Map<string, Room>();
   private count = 0;
@@ -151,8 +152,8 @@ export class LiveEditSubscriptions {
     this.inbox.unsubscribe(this.connection(peerId), userId, this.inboxId(input));
   }
 
-  observeInbox(peerId: string, userId: string, documents: readonly string[]) {
-    this.inbox.observe(peerId, userId, documents);
+  observeInbox(peerId: string, userId: string) {
+    return this.inbox.observe(peerId, userId);
   }
 
   async subscribe(
@@ -342,18 +343,25 @@ export class LiveEditSubscriptions {
   }
 
   private signal(signal: LiveEditSignal): void {
+    if (signal.type === 'inbox-read') {
+      // A subscriber/bridge can replay the same committed batch. Receipts
+      // are monotonic and scoped to this principal for the entire corpus.
+      const key = sha256(signal.author + signal.items.map(item => item.receipt).sort().join(''));
+      if (this.readBatches.has(key)) return;
+      this.readBatches.add(key);
+      if (this.readBatches.size > 1024) this.readBatches.delete(this.readBatches.values().next().value!);
+      this.inbox.signal(signal);
+      const rooms = new Set(signal.items.filter(item => item.discussion).map(item => item.document));
+      for (const room of rooms) this.review(room, 'notifications', signal.author);
+      return;
+    }
     this.inbox.signal(signal);
     if (signal.type === 'changed') {
       this.invalidate(signal.document);
       return;
     }
     if (signal.type === 'discussions' || signal.type === 'suggestions' || signal.type === 'notifications' || signal.type === 'workflow') {
-      const projections: Projections = new Map();
-      for (const sub of this.rooms.get(signal.document)?.members ?? []) {
-        if (signal.type === 'notifications' && signal.author !== sub.author) continue;
-        sub.reviews.set(signal.type, projections);
-        if (!sub.busy) void this.drain(sub);
-      }
+      this.review(signal.document, signal.type, signal.type === 'notifications' ? signal.author : undefined);
       return;
     }
     if (signal.type !== 'denied') return;
@@ -361,6 +369,15 @@ export class LiveEditSubscriptions {
     for (const entries of this.peers.values()) for (const sub of entries.values()) {
       if (sub.author === signal.author && (signal.document === undefined || signal.document === sub.document))
         this.remove(sub, 'denied');
+    }
+  }
+
+  private review(document: string, type: ReviewSignal, recipient?: string): void {
+    const projections: Projections = new Map();
+    for (const sub of this.rooms.get(document)?.members ?? []) {
+      if (recipient !== undefined && recipient !== sub.author) continue;
+      sub.reviews.set(type, projections);
+      if (!sub.busy) void this.drain(sub);
     }
   }
 

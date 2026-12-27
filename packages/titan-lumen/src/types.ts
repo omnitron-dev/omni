@@ -140,9 +140,42 @@ export interface LiveRevisionRestore extends LiveRevisionKey {
   operationId: string;
 }
 
-export type LiveWorkflowAction = 'submit' | 'approve' | 'requestChanges' | 'withdraw' | 'publish';
+export type LiveWorkflowAction = 'submit' | 'approve' | 'requestChanges' | 'withdraw' | 'publish' | 'reassign';
 export type LiveWorkflowStatus = 'draft' | 'submitted' | 'approved' | 'changesRequested' | 'published';
+export interface LiveReviewStage {
+  id: string;
+  label: string;
+  roles: readonly string[];
+}
+export interface LiveWorkflowStage {
+  id: string;
+  label: string;
+  reviewerId: string | null;
+  status: 'pending' | 'current' | 'approved' | 'changesRequested';
+  version: number | null;
+}
+export interface LiveReviewerQuery {
+  docId: string;
+  stageId: string;
+  query?: string;
+  limit?: number;
+}
+export interface LiveReviewerPage {
+  docId: string;
+  stageId: string;
+  reviewPolicy?: string;
+  headRevision: number;
+  headHash: string;
+  version: number;
+  targets: { userId: string }[];
+}
+export type LiveReviewerResolver = (input: {
+  corpusId: string; docId: string; stageId: string; author: string;
+  query: string; limit: number; userIds?: readonly string[];
+}) => readonly LiveEditActor[] | Promise<readonly LiveEditActor[]>;
 export interface LiveWorkflowOptions {
+  stages?: readonly LiveReviewStage[];
+  resolveReviewers?: LiveReviewerResolver;
   authorRoles: readonly string[];
   reviewerRoles: readonly string[];
   publisherRoles: readonly string[];
@@ -154,6 +187,9 @@ export interface LiveWorkflowOptions {
 }
 export interface LiveWorkflowKey { docId: string }
 export interface LiveWorkflow extends LiveWorkflowKey {
+  stages?: readonly LiveWorkflowStage[];
+  /** Opaque digest of the ordered stages and role policy represented by this snapshot. */
+  reviewPolicy?: string;
   headRevision: number;
   headHash: string;
   version: number;
@@ -161,10 +197,11 @@ export interface LiveWorkflow extends LiveWorkflowKey {
   submittedBy: string | null;
   reviewedBy: string | null;
   publishedRevision: number | null;
-  capabilities: Record<LiveWorkflowAction | 'edit' | 'suggest' | 'decide' | 'comment', boolean>;
+  capabilities: Record<Exclude<LiveWorkflowAction, 'reassign'> | 'edit' | 'suggest' | 'decide' | 'comment', boolean> & { reassign?: boolean };
 }
 export interface LiveWorkflowCursor extends LiveWorkflowKey { beforeVersion?: number; limit?: number }
 export interface LiveWorkflowEvent {
+  stages?: readonly LiveWorkflowStage[];
   version: number;
   action: LiveWorkflowAction;
   revision: number;
@@ -175,6 +212,11 @@ export interface LiveWorkflowEvent {
 }
 export interface LiveWorkflowPage extends LiveWorkflowKey { events: LiveWorkflowEvent[]; more: boolean }
 export interface LiveWorkflowWrite extends LiveWorkflowKey {
+  reviewerIds?: readonly string[];
+  /** Required alongside reviewerIds on submission only. */
+  reviewPolicy?: string;
+  stageId?: string;
+  reviewerId?: string;
   baseRevision: number;
   baseHash: string;
   version: number;
@@ -328,7 +370,7 @@ export type LiveInboxItem = LiveInboxKey & {
   docId: string; author: string; createdAt: number; version: number; read: boolean;
 } & (
   | { kind: 'mention' | 'reply'; threadId: number; body: string }
-  | { kind: 'workflow'; action: LiveWorkflowAction; revision: number }
+  | { kind: 'workflow'; action: LiveWorkflowAction; revision: number; stageLabel?: string }
 );
 export interface LiveInboxPage { items: LiveInboxItem[]; next?: string; boundary?: string }
 export type LiveInboxNotice = LiveEditSubscription & { type: 'notifications' | 'denied' | 'closed' };
@@ -369,8 +411,12 @@ export type LiveEditNotice = LiveEditSubscription & (
 export type LiveEditSignal = { origin: string } & (
   | { type: 'changed' | 'discussions' | 'suggestions' | 'workflow'; document: string }
   | { type: 'notifications'; document: string; author: string }
+  | { type: 'inbox-read'; author: string; document?: never; items: readonly LiveReadReceipt[] }
   | { type: 'denied'; author: string; document?: string }
 );
+
+/** Server-only digests. Never sent to a Netron client. */
+export type LiveReadReceipt = { document: string; receipt: string; discussion: boolean };
 
 /** Private server channel. An origin replaces only its own document snapshot. */
 export type LiveSelectionSignal = {
@@ -480,6 +526,7 @@ export interface LumenServiceContract {
   getLiveRevision(key: LiveRevisionKey): Promise<LiveRevision | null>;
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
   getLiveWorkflow(input: LiveWorkflowKey): Promise<LiveWorkflow | null>;
+  listLiveReviewers(input: LiveReviewerQuery): Promise<LiveReviewerPage>;
   listLiveWorkflow(input: LiveWorkflowCursor): Promise<LiveWorkflowPage>;
   writeLiveWorkflow(input: LiveWorkflowWrite): Promise<LiveWorkflowResult>;
   getPublishedDocument(docId: string): Promise<PublishedDocument | null>;

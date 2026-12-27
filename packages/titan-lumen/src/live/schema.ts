@@ -1,6 +1,7 @@
 import type { LiveWorkflowAction } from '../types.js';
 
 export interface WorkflowRow {
+  stage_record?: string | null;
   corpus: string;
   path: string;
   version: number;

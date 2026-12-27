@@ -13,6 +13,7 @@ import type {
   LiveRevision, LiveRevisionKey, LiveRevisionCursor, LiveRevisionPage, LiveRevisionRestore,
   LiveSuggestionCursor, LiveSuggestionPage, LiveSuggestionResult, LiveSuggestionWrite,
   LiveWorkflow, LiveWorkflowCursor, LiveWorkflowKey, LiveWorkflowPage, LiveWorkflowResult, LiveWorkflowWrite, PublishedDocument,
+  LiveReviewerQuery, LiveReviewerPage,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { advanceDiscussionAnchors, Discussions, validateDiscussionPage, validateDiscussionWrite } from './discussions.js';
@@ -20,8 +21,10 @@ import { copyMentions, validateInbox } from './mentions.js';
 import { Notifications } from './notifications.js';
 import { editable, privileges, workflowPolicy } from './workflow-policy.js';
 import { validateWorkflow, Workflow } from './workflow.js';
+import { validateReviewers } from './reviewers.js';
 import { publications } from './publications.js';
 import { Inbox, validateCenter } from './inbox.js';
+import { itemReceipt, validRead, type ReadSignal } from './inbox-receipts.js';
 import type { ReviewContext, ReviewSession } from './review-context.js';
 import { advanceSuggestions, Suggestions, validateSuggestionCursor, validateSuggestionWrite } from './suggestions.js';
 import { applyRange, rangeRecord, recordedChange, resetPage, validCursor, validRange } from './range.js';
@@ -104,7 +107,8 @@ export class LiveEditService extends EventEmitter {
     const bridge = this.options?.bus?.subscribeToChannel(this.channels!.edits, ({ data }) => {
       if (data && data.origin !== this.origin &&
         (data.type === 'changed' || data.type === 'discussions' || data.type === 'suggestions' ||
-          data.type === 'workflow' || data.type === 'notifications' || data.type === 'denied')) notify(data);
+          data.type === 'workflow' || data.type === 'notifications' || data.type === 'denied' ||
+          (data.type === 'inbox-read' && validRead(data)))) notify(data);
     });
     const unwatch = connection && this.options?.bus?.watchConnection?.(connection);
     this.observers.add(notify);
@@ -314,6 +318,13 @@ export class LiveEditService extends EventEmitter {
     return (await this.review(Workflow, input.docId, actor, seed)).get();
   }
 
+  async listLiveReviewers(input: LiveReviewerQuery, actor: LiveEditActor, seed?: Seed): Promise<LiveReviewerPage> {
+    validateReviewers(input);
+    if (!this.options?.workflow?.stages) throw Errors.notFound('Reviewer directory');
+    const request = { ...input };
+    return (await this.review(Workflow, request.docId, actor, seed)).reviewers(request);
+  }
+
   async listLiveWorkflow(input: LiveWorkflowCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveWorkflowPage> {
     validateWorkflow(input, 'list');
     if (!this.options?.workflow) throw Errors.notFound('Workflow');
@@ -325,7 +336,7 @@ export class LiveEditService extends EventEmitter {
     limits: { maxEntries?: number; maxBytes?: number } = {}): Promise<LiveWorkflowResult> {
     validateWorkflow(input, 'write');
     if (!this.options?.workflow) throw Errors.notFound('Workflow');
-    const request = { ...input };
+    const request = { ...input, ...(input.reviewerIds && { reviewerIds: [...input.reviewerIds] }) };
     const store = await this.review(Workflow, request.docId, actor, seed);
     const { result, delivery } = await store.write(request, {
       maxEntries: bounded(limits.maxEntries, MAX_CORPUS_ENTRIES, MAX_CORPUS_ENTRIES, 'maxEntries'),
@@ -410,9 +421,16 @@ export class LiveEditService extends EventEmitter {
   async markLiveNotificationRead(input: LiveNotificationKey, actor: LiveEditActor, seed?: Seed): Promise<{ success: boolean }> {
     validateInbox(input, 'read');
     const request = { ...input };
+    const recipient = actor?.userId;
     const { success, changed } = await (await this.review(Notifications, request.docId, actor, seed)).mark(request);
-    if (changed) await this.notifyAuthor(request.docId, actor.userId);
+    if (changed) await this.notifyRead(recipient, [changed]);
     return { success };
+  }
+
+  private async notifyRead(recipient: string, items: ReadSignal['items']) {
+    if (!items.length) return;
+    await this.signal({ origin: this.origin, type: 'inbox-read', author: sha256(recipient), items })
+      .catch(error => this.database!.logger.error({ error }, 'Could not publish a private Lumen read receipt'));
   }
 
   private async inbox(actor: LiveEditActor): Promise<Inbox> {
@@ -425,7 +443,7 @@ export class LiveEditService extends EventEmitter {
     return new Inbox(db, {
       corpus: this.options!.corpusId, recipient: current.userId,
       postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
-      workflow: !!this.options!.workflow,
+      workflow: this.options!.workflow, roles: current.roles,
       authorize: content => this.authorize(content, current),
     });
   }
@@ -441,10 +459,18 @@ export class LiveEditService extends EventEmitter {
     return (await (await this.inbox(actor)).list({ documentHash, limit: 1 })).items.length > 0;
   }
 
+  /** @internal Unobserved pages require an independently authorized match. */
+  async canReceiveInboxRead(items: ReadSignal['items'], actor: LiveEditActor) {
+    const readDocuments = [...new Set(items.map(item => item.document))];
+    const expected = new Set(items.map(item => item.receipt));
+    const page = await (await this.inbox(actor)).list({ readDocuments, limit: 50 });
+    return page.items.some(item => expected.has(itemReceipt(item).receipt));
+  }
+
   private async markInbox(input: LiveInboxKey | LiveInboxBoundary, actor: LiveEditActor) {
     const recipient = actor?.userId;
     const result = await (await this.inbox(actor)).mark(input);
-    await Promise.all(result.paths.map(path => this.notifyAuthor(path, recipient)));
+    await this.notifyRead(recipient, result.changed);
     return result;
   }
 

@@ -8,7 +8,9 @@ does not have to be open.
 ## Enable delivery
 
 Run the application’s [authoring migrations](README.md) in order through
-`lumenWorkflowMigration` (007), followed by `lumenInboxMigration` (008).
+`lumenWorkflowMigration` (007), `lumenInboxMigration` (008) and
+`lumenStageMigration` (009). The inbox reads the nullable stage record even in
+installations without a staged review policy.
 Coordinate the upgrade across writers. Older writers do not populate the
 cross-document index. Run the migration in the host migration transaction
 before accepting new writes.
@@ -40,7 +42,8 @@ Here `directory.reviewParticipants` is the host’s directory adapter. Return
 `{ userId, roles }` for each candidate, using the same identities as Netron.
 Assign non-recycled account IDs. The server excludes the sender and
 duplicates, and requires access to the underlying document. Leaving out this
-resolver disables delivery of workflow decisions.
+resolver disables additional workflow recipients. When staged review is
+configured the assigned reviewer can still receive their own assignment.
 
 ## Read a page
 
@@ -70,6 +73,10 @@ to the root. For a specific reply use `getLiveDiscussion` with
 `afterId: item.version - 1` and verify the returned reply ID. Workflow entries
 carry the event version and document revision. Fetch authorized event details
 through `listLiveWorkflow` when opening one. Notes stay out of the inbox.
+Only a currently assigned reviewer with matching roles can receive the
+optional `stageLabel` on the latest decision for the current revision.
+Treat it as a prompt to open the review. Refresh after reassignment or
+approval, even if the current user received no new entry.
 
 Read newest first. `limit` defaults to 20 and accepts 1 through 50. The server
 budgets distinct document snapshots before loading Markdown. A page can be
@@ -119,7 +126,9 @@ Match the task `lumen:live-inbox` and the same subscription ID. After the
 acknowledgement read the first page, even after a reconnect.
 
 - `notifications` requests a fresh page. Coalesce bursts and refresh again
-  if a notice arrives while the read is pending.
+  if a notice arrives while the read is pending. Replace the local page
+  even when the new unread page is empty. Otherwise the last read on a
+  different device will leave a stale badge.
 - `denied` ends the session. Clear all private views and discard late reads.
 - `closed` or a transport gap requires a new connection and admission.
   Clear stale content while reconnecting.
@@ -129,5 +138,18 @@ change can trigger a refresh to remove newly restricted content. Use
 `revokeLiveEdits` after revoking an account or document grant, including
 for idle connections. Call `unsubscribeLiveInbox({ subscriptionId })` on
 teardown. Multiple instances must share the same database, corpus ID and
-private Titan Events bridge. Delivery is an invalidation and can coalesce.
-The database remains authoritative through outages.
+private Titan Events bridge. Upgrade all instances together. A read from
+either view publishes one server-only `inbox-read` message per changed
+batch, including the last unread entry. The message contains hashes for
+the recipient, documents and individual receipts along with a flag for
+discussion deliveries. Message text, database cursors and paths stay off
+the bridge. Repeating a read without a state change emits nothing.
+
+The server remembers displayed unread entries per subscription. For these
+entries a receipt needs only a fresh session check to invalidate the view.
+For previously unseen rows, the server checks a bounded page of up to 50
+read entries in the affected documents under the receiving user's current
+permissions. Opening an older page always reads the durable state. An
+in-flight first page racing an access change is retried once and then
+refused on another conflict. Delivery can coalesce. The database remains
+authoritative through outages.

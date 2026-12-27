@@ -174,6 +174,7 @@ export interface EscalationTask {
 }
 
 export interface LumenAuthoringDatabase {
+  lumen_review_rebalance: { corpus: string; path: string; version: number; ready_at: number; lease: string | null };
   lumen_reviewer_load: { corpus: string; reviewer: string; outstanding: number; active: number };
   lumen_review_routes: {
     corpus: string;

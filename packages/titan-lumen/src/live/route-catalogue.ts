@@ -4,7 +4,7 @@ import type { LiveReviewTemplate, LiveRouteCreate, LiveRouteDesigner, LiveRouteR
 import { DIGEST, sha256 } from './channels.js';
 import { ReviewContext } from './review-context.js';
 import { validPath } from './revisions.js';
-import { allStages, configureStages, MAX_TEMPLATES, reviewerId, stageId } from './routes.js';
+import { allStages, configureStages, MAX_TEMPLATES, reviewerId, stageId, stagePaths } from './routes.js';
 import { MAX_DECISIONS } from './stages.js';
 import { currentStatus, events, privileges, verifyDecision, workflowRoles } from './workflow-policy.js';
 import type { LumenAuthoringDatabase } from './schema.js';
@@ -42,8 +42,8 @@ export function designerFor(policy: CataloguePolicy, roles: readonly string[]): 
  * still fail verification rather than silently vanishing from history. */
 function definition(base: LiveWorkflowOptions, input: LiveReviewTemplate) {
   const template = configureStages({ ...base, templates: [input] }, workflowRoles).templates![0]!;
-  for (const path of [template.stages, template.branch?.otherwise]) {
-    if (path && new Set(path.map(s => s.label.toLowerCase())).size !== path.length)
+  for (const path of stagePaths(template)) {
+    if (new Set(path.map(s => s.label.toLowerCase())).size !== path.length)
       throw new TypeError('Duplicate stage label');
   }
   return template;

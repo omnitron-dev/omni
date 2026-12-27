@@ -22,6 +22,7 @@ import { copyMentions, validateInbox } from './mentions.js';
 import { Notifications } from './notifications.js';
 import { editable, privileges, workflowPolicy } from './workflow-policy.js';
 import { validateWorkflow, Workflow } from './workflow.js';
+import { reviewOverview } from './review-overview.js';
 import { validateReviewers } from './reviewers.js';
 import { ReviewerSelection, validateReviewerSelection } from './reviewer-selection.js';
 import { reviewAnalytics } from './review-analytics.js';
@@ -29,6 +30,8 @@ import { designerFor, ReviewCatalogue, routeRequest, withSavedRoutes } from './r
 import { publications } from './publications.js';
 import { Inbox, validateCenter } from './inbox.js';
 import { DEFAULT_REMINDER_INTERVAL, dispatchReminders, hasReminders, type ReminderScheduler } from './reminders.js';
+import { ReviewBalancer } from './rebalance.js';
+import { REBALANCE_INTERVAL, runRebalanceQueue } from './rebalance-queue.js';
 import { itemReceipt, validRead, type ReadSignal } from './inbox-receipts.js';
 import type { ReviewContext, ReviewSession } from './review-context.js';
 import { advanceSuggestions, Suggestions, validateSuggestionCursor, validateSuggestionWrite } from './suggestions.js';
@@ -77,8 +80,9 @@ export class LiveEditService extends EventEmitter {
   private readonly observers = new Set<(signal: LiveEditSignal) => void>();
   private readonly channels?: ReturnType<typeof liveEditChannels>;
   private readonly stopping = new AbortController();
-  private stopReminders?: () => void;
+  private stopReviewJobs?: () => void;
   private reminderRun?: Promise<number>;
+  private balanceRun?: Promise<number>;
 
   constructor(options?: LiveEditServiceOptions, private readonly database?: DatabaseManager, accessFilter?: AccessFilterService,
     private readonly scheduler?: ReminderScheduler) {
@@ -98,31 +102,59 @@ export class LiveEditService extends EventEmitter {
 
   isEnabled(): boolean { return this.options !== undefined; }
 
-  /** A single worker per live provider. Durable jobs are indexed by the
-   * authoring database, so startup also covers reminders due while offline. */
+  /** At most one interval per enabled maintenance task. Startup also
+   * considers durable jobs that became due while offline. */
   async onInit(): Promise<void> {
     const policy = this.options?.workflow;
-    if (!hasReminders(policy) || this.stopReminders || this.stopping.signal.aborted) return;
+    const reminders = hasReminders(policy), balance = policy?.rebalance;
+    if ((!reminders && !balance) || this.stopReviewJobs || this.stopping.signal.aborted) return;
     const scheduler = this.scheduler;
-    if (!scheduler?.isRunning()) throw Errors.unavailable('Scheduled Lumen reminders require a running Titan Scheduler');
-    const every = policy?.reminderIntervalMs ?? DEFAULT_REMINDER_INTERVAL;
-    const name = 'lumen.review.' + this.origin;
-    scheduler.addInterval(name, every, async () => { await this.dispatchReviewReminders(); },
-      { preventOverlap: true, persist: false });
-    this.stopReminders = () => { scheduler.deleteJob(name); };
-    try { await this.dispatchReviewReminders(); }
-    catch (error) {
-      this.stopReminders();
-      this.stopReminders = undefined;
+    if (!scheduler?.isRunning()) throw Errors.unavailable('Lumen review jobs require a running Titan Scheduler');
+    const jobs: string[] = [];
+    const add = (name: string, interval: number, run: () => Promise<number>) => {
+      scheduler.addInterval(name, interval, async () => { await run(); }, { preventOverlap: true, persist: false });
+      jobs.push(name);
+    };
+    this.stopReviewJobs = () => { for (const job of jobs.splice(0)) scheduler.deleteJob(job); };
+    try {
+      if (reminders) add('lumen.review.' + this.origin, policy?.reminderIntervalMs ?? DEFAULT_REMINDER_INTERVAL,
+        () => this.dispatchReviewReminders());
+      if (balance) add('lumen.balance.' + this.origin, balance.intervalMs ?? REBALANCE_INTERVAL,
+        () => this.rebalanceReviews());
+      if (reminders) await this.dispatchReviewReminders();
+      if (balance) await this.rebalanceReviews();
+    } catch (error) {
+      this.stopReviewJobs();
+      this.stopReviewJobs = undefined;
       throw error;
     }
   }
 
   async onDestroy(): Promise<void> {
     this.stopping.abort();
-    this.stopReminders?.();
-    this.stopReminders = undefined;
-    await this.reminderRun;
+    this.stopReviewJobs?.();
+    this.stopReviewJobs = undefined;
+    await Promise.all([this.reminderRun, this.balanceRun]);
+  }
+
+  /** Server-only. The queue and each guarded write are shared across hosts. */
+  async rebalanceReviews(): Promise<number> {
+    const policy = this.options?.workflow;
+    if (!policy?.rebalance || this.stopping.signal.aborted) return 0;
+    if (this.balanceRun) return this.balanceRun;
+    const corpus = this.options!.corpusId;
+    this.balanceRun = this.connection().then(async db => runRebalanceQueue(db, corpus,
+      await withSavedRoutes(db, corpus, policy), this.stopping.signal,
+      async (task, actor, directoryPolicy) => {
+        const worker = await this.review(ReviewBalancer, task.path, actor, undefined, directoryPolicy);
+        const delivery = await worker.run(task);
+        if (!delivery) return false;
+        this.announceWorkflow(task.path, delivery);
+        return true;
+      },
+      () => this.database?.logger.warn('Lumen could not rebalance a review. It will be checked again.')))
+      .finally(() => { this.balanceRun = undefined; });
+    return this.balanceRun;
   }
 
   /** Server-side maintenance entry point. Never exposed by Netron. */
@@ -188,8 +220,14 @@ export class LiveEditService extends EventEmitter {
     await Promise.all([
       this.signal({ origin: this.origin, type: 'denied', author: sha256(userId),
         ...(docId !== undefined && { document: sha256(docId) }) }),
-      hasReminders(this.options?.workflow) && this.connection().then(db => withTransactionRetry(db, async tx => {
+      (hasReminders(this.options?.workflow) || this.options?.workflow?.rebalance) &&
+        this.connection().then(db => withTransactionRetry(db, async tx => {
         const corpus = this.options!.corpusId;
+        if (this.options?.workflow?.rebalance) {
+          const active = tx.updateTable('lumen_review_rebalance').set({ lease: null, ready_at: Date.now() })
+            .where('corpus', '=', corpus).where('lease', 'is not', null);
+          await (docId === undefined ? active : active.where('path', '=', docId)).execute();
+        }
         // The host resolves escalation recipients only at dispatch. Discard
         // grants returned by every in-flight lookup across this revocation.
         await tx.updateTable('lumen_escalation_fences').set({ generation: randomUUID() })
@@ -234,12 +272,23 @@ export class LiveEditService extends EventEmitter {
     return { valid: true };
   }
 
-  private authorize(content: string, actor: LiveEditActor): string {
+  private checkActor(actor: LiveEditActor): void {
     if (!actor || typeof actor.userId !== 'string' || !actor.userId || actor.userId.length > 256 ||
       !Array.isArray(actor.roles) || actor.roles.some(role => typeof role !== 'string'))
       throw Errors.unauthorized('An authenticated author is required');
+  }
+
+  // A host may inject a separately configured authoring service. Check
+  // both grants on each source before including derived report data.
+  private permitsDocument(content: string, roles: readonly string[], access: string, hostFilter?: AccessFilterService) {
+    return this.accessFilter.canReadEntireDocument(content, [...roles], access) &&
+      (!hostFilter || hostFilter === this.accessFilter || hostFilter.canReadEntireDocument(content, [...roles], access));
+  }
+
+  private authorize(content: string, actor: LiveEditActor, hostFilter?: AccessFilterService): string {
+    this.checkActor(actor);
     const access = extractDocumentAccess(content);
-    if (!this.canReadWorkflow(actor.roles) || !this.accessFilter.canReadEntireDocument(content, [...actor.roles], access))
+    if (!this.canReadWorkflow(actor.roles) || !this.permitsDocument(content, actor.roles, access, hostFilter))
       throw Errors.forbidden('The author must have access to every section of both document versions');
     return access;
   }
@@ -358,14 +407,14 @@ export class LiveEditService extends EventEmitter {
 
   private async review<T extends ReviewContext>(
     Store: new (db: Kysely<LumenAuthoringDatabase>, session: ReviewSession) => T,
-    path: string, actor: LiveEditActor, source?: Seed, workflow = this.options?.workflow,
+    path: string, actor: LiveEditActor, source?: Seed, workflow = this.options?.workflow, hostFilter?: AccessFilterService,
   ): Promise<T> {
     const db = await this.connection();
     return new Store(db, {
       corpus: this.options!.corpusId, path, author: actor?.userId, roles: actor?.roles, workflow,
       postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
       ...this.limits, seed: await this.seed(db, path, source),
-      authorize: text => this.authorize(text, actor),
+      authorize: text => this.authorize(text, actor, hostFilter),
       resolveMentionTargets: this.options!.resolveMentionTargets,
       canReadAs: (content, roles) => this.canReadWorkflow(roles) &&
         this.accessFilter.canReadEntireDocument(content, [...roles], extractDocumentAccess(content)),
@@ -405,7 +454,8 @@ export class LiveEditService extends EventEmitter {
     return { ...state, ...(designer && { designer }), reviewTools: {
       analytics: true,
       ...(state.capabilities.submit && state.stages && policy.resolveReviewers && { autoAssign: true as const }),
-      ...(designer && { branching: true as const }),
+      ...(privileges(policy, actor.roles).publisher && { overview: true as const }),
+      ...(designer && { branching: true as const, nestedBranching: true as const }),
     } };
   }
 
@@ -417,13 +467,25 @@ export class LiveEditService extends EventEmitter {
     return selection.suggest(request);
   }
 
-  async getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }, actor: LiveEditActor, seed?: Seed): Promise<LiveReviewAnalytics> {
+  async getLiveReviewOverview(input: Record<string, never>, actor: LiveEditActor, hostFilter?: AccessFilterService) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length)
+      throw Errors.badRequest('Review overview does not accept filters');
+    this.checkActor(actor);
+    if (!this.options?.workflow || !privileges(this.options.workflow, actor.roles).publisher)
+      throw Errors.forbidden('A workflow publisher is required');
+    const roles = [...actor.roles];
+    return reviewOverview(await this.connection(), this.options.corpusId, await this.currentPolicy(), text =>
+      this.permitsDocument(text, roles, extractDocumentAccess(text), hostFilter), this.stopping.signal);
+  }
+
+  async getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }, actor: LiveEditActor, seed?: Seed,
+    hostFilter?: AccessFilterService): Promise<LiveReviewAnalytics> {
     validateWorkflow(input, 'list');
     if ('limit' in input) throw Errors.badRequest('Invalid analytics request');
     const { docId, beforeVersion } = input;
     // Include the boundary submission to reject cursors in the middle of a round.
     if (!this.options?.workflow) throw Errors.notFound('Workflow');
-    const history = await this.review(Workflow, docId, actor, seed);
+    const history = await this.review(Workflow, docId, actor, seed, await this.currentPolicy(), hostFilter);
     const page = await history.list({ docId, limit: 50,
       ...(beforeVersion !== undefined && { beforeVersion: beforeVersion + 1 }) }, 'rounds');
     return reviewAnalytics(page, beforeVersion);
@@ -440,7 +502,7 @@ export class LiveEditService extends EventEmitter {
     validateWorkflow(input, 'list');
     if (!this.options?.workflow) throw Errors.notFound('Workflow');
     const request = { ...input };
-    return (await this.review(Workflow, request.docId, actor, seed)).list(request);
+    return (await this.review(Workflow, request.docId, actor, seed, await this.currentPolicy())).list(request);
   }
 
   async writeLiveWorkflow(input: LiveWorkflowWrite, actor: LiveEditActor, seed?: Seed,
@@ -453,12 +515,14 @@ export class LiveEditService extends EventEmitter {
       maxEntries: bounded(limits.maxEntries, MAX_CORPUS_ENTRIES, MAX_CORPUS_ENTRIES, 'maxEntries'),
       maxBytes: bounded(limits.maxBytes, MAX_CORPUS_BYTES, MAX_CORPUS_BYTES, 'maxBytes'),
     });
-    if (delivery) {
-      void this.signal({ origin: this.origin, type: 'workflow', document: sha256(request.docId) })
-        .catch(error => this.database!.logger.error({ error }, 'A committed Lumen workflow action could not publish its invalidation'));
-      for (const userId of delivery) void this.notifyAuthor(request.docId, userId);
-    }
+    if (delivery) this.announceWorkflow(request.docId, delivery);
     return result;
+  }
+
+  private announceWorkflow(path: string, delivery: readonly string[]) {
+    void this.signal({ origin: this.origin, type: 'workflow', document: sha256(path) })
+      .catch(error => this.database!.logger.error({ error }, 'A committed Lumen workflow action could not publish its invalidation'));
+    for (const userId of delivery) void this.notifyAuthor(path, userId);
   }
 
   async listLiveSuggestions(cursor: LiveSuggestionCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveSuggestionPage> {

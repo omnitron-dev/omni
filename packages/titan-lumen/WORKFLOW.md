@@ -12,8 +12,9 @@ Append `lumenWorkflowMigration` (`lumen_007_workflow`) after 006 and
 `lumenInboxMigration` (`lumen_008_inbox`) after 007. Follow those with
 `lumenStageMigration` (`lumen_009_stages`), `lumenReminderMigration`
 (`lumen_010_reminders`), `lumenEscalationMigration` (`lumen_011_escalations`),
-`lumenRouteMigration` (`lumen_012_review_routes`) and
-`lumenReviewerLoadMigration` (`lumen_013_reviewer_load`) before starting the
+`lumenRouteMigration` (`lumen_012_review_routes`),
+`lumenReviewerLoadMigration` (`lumen_013_reviewer_load`) and
+`lumenRebalanceMigration` (`lumen_014_review_rebalance`) before starting the
 current server. PostgreSQL and file-backed
 SQLite use the same contract. Existing files and database revisions begin
 as drafts. No content is implicitly published. Migration 007 refuses to
@@ -22,7 +23,9 @@ snapshot to the log. Previous decision hashes and published copies remain
 valid. Migration 010 refuses to remove pending or delivered reminders.
 Migration 012 preserves saved routes and refuses to drop a nonempty
 catalogue. Migration 013 rebuilds [active and reserved reviewer load](REVIEWERS.md)
-from recorded rounds. Pause workflow writers during migration and upgrade
+from recorded rounds. Migration 014 prepares the queue for
+[automatic reassignment](REBALANCING.md), which is disabled by default.
+Pause workflow writers during migration and upgrade
 them together. Roll back migrations in reverse order. You can roll back 009
 until the first assigned round is recorded. Upgrade all writers before
 enabling parallel review or delegation.
@@ -370,12 +373,11 @@ preview. If parsing fails or reports an error, the server refuses the
 preview and submission. Fix the source before resubmitting. This prevents
 an invalid document from being treated as an empty one.
 
-Use one condition per template with an integer threshold from 1 through
-2,147,483,647. Both paths require 1–8 stages and at most 16 seats each.
-Stage IDs must be distinct across both paths. Saved templates require
-distinct stage labels within each path. Both paths must satisfy the
-host's role and scheduling rules, even when one is inactive. Stages
-cannot contain nested conditions, expressions or scripts.
+Use integer thresholds from 1 through 2,147,483,647. Each final path
+requires 1–8 stages and at most 16 seats. Stage IDs must be distinct
+across the whole template. Saved templates require distinct stage labels
+within each path. Every path must satisfy the host's role and scheduling
+rules, including paths the current revision does not reach.
 
 `getLiveWorkflow` reports only the selected stages in each available
 template. Its `branch` contains `when`, the measured `actual` and
@@ -385,13 +387,56 @@ Manual search and automatic suggestions both operate on that path.
 Send the normal template submission fields. The server rejects a
 client-supplied branch choice.
 
-The policy digest covers the condition and both paths. An edit during
+### Refine either choice
+
+When `reviewTools.nestedBranching` is true, a template designer can add
+`matchedBranch` to refine a threshold match and `otherwiseBranch` to
+refine a miss. Each child inherits the path its parent just chose. If
+the child meets its own threshold, keep that path. Otherwise replace it
+with the child's complete `otherwise` list. Stop at the first choice
+without a further condition. Only the final list receives assignments.
+
+```ts
+const detailed = {
+  ...article,
+  id: 'paper-by-size',
+  label: 'Research paper by size',
+  branch: {
+    ...article.branch,
+    matchedBranch: {
+      when: { metric: 'sourceLength', atLeast: 20_000 },
+      otherwise: [{ id: 'math-short', label: 'Check calculations', roles: ['mathematician'] }],
+    },
+    otherwiseBranch: {
+      when: { metric: 'tableCount', atLeast: 1 },
+      otherwise: [{ id: 'prose', label: 'Read prose', roles: ['editor'] }],
+    },
+  },
+} satisfies LiveReviewTemplate;
+```
+
+| Saved revision | Decisions in order | Final stages |
+| --- | --- | --- |
+| Formula, 20,000 UTF-16 units or longer | Primary → primary | `math`, `copy-full` |
+| Formula, shorter than 20,000 units | Primary → otherwise | `math-short` |
+| No formulas, at least one table | Otherwise → primary | `copy-short` |
+| No formulas or tables | Otherwise → otherwise | `prose` |
+
+The root counts as level one. A template accepts up to three levels,
+seven conditions and eight final paths. Put conditions on branches only.
+The server rejects unsupported fields, scripts and deeper trees. A preview
+or historical decision uses `branch.next` for the next evaluated condition.
+Follow `next` until it is absent. Every occurrence of the same metric has
+the same measured value. The audit trail omits unvisited alternatives.
+
+The policy digest covers every condition, its position and all paths. An edit during
 reviewer lookup invalidates submission on the earlier revision. Reload
 the preview and choose reviewers for the new text. After submission, each
 decision records the original selection alongside the revision, hash
 and stages. A policy change leaves history and withdrawal available.
 New submissions evaluate the current rules against the saved source.
-Templates without a condition retain their existing digest and response shape.
+Templates with zero or one condition retain their original digest and
+response shape. Existing decisions remain readable without a data migration.
 
 ## Delegate your own review
 
@@ -606,6 +651,42 @@ and stay out of the report. Compare deadlines only for stages closed by
 approval or a request for changes. Use `observedAt` for ongoing work.
 If recorded timestamps run backwards, `clockSkew` marks the round.
 Keep its counts and omit its durations and deadline comparisons.
+
+## Compare reviews across the corpus
+
+Use the authenticated Netron client with `lumen.documents.write` and a
+configured publisher role. The service obtains the corpus and identity
+from the host. The request takes an empty object. A client cannot choose
+another corpus, provide roles or select arbitrary document IDs.
+
+```ts
+const report = await lumen.getLiveReviewOverview({});
+const decisions = report.published + report.awaitingPublication + report.changesRequested;
+const overdueShare = report.active ? report.overdue / report.active : null;
+```
+
+| Field | What it counts |
+| --- | --- |
+| `documents` | Accessible documents in durable authoring storage, including drafts. Files never claimed for editing or review have no workflow record. |
+| `reviewedDocuments` | Distinct documents with at least one visible submission. |
+| `rounds` | Visible submissions across all revisions, including resubmissions. Each contributes one outcome. |
+| `active`, `overdue`, `pendingVotes` | Open reviews, the subset past its deadline, and votes needed to reach the current quorums. An independent review needs one vote. |
+| `awaitingPublication`, `published` | Final approvals still waiting for publication and completed publications. |
+| `stages` | Up to ten stage labels ranked by open reviews, then overdue count and mean decision time. Totals cover every stage. |
+
+Decision and publication averages weight each eligible round equally.
+Withdrawals and open work do not affect decision averages. A missing
+measurement is null. Clock anomalies exclude durations and deadline
+comparisons while preserving vote counts. Delegations and reassignments
+are counted separately. The latter include automatic transfers.
+
+The server reads one consistent database snapshot in bounded batches.
+It checks access to all sections of each current source and each reviewed
+revision against both the host and the authoring store. An inaccessible
+head excludes the document. A restricted past revision contributes no
+rounds to an otherwise accessible document. The response contains no
+paths, reviewer identities, comments or source text. Load it on demand.
+Use `observedAt` to show when the snapshot was taken.
 
 ## Refresh across servers
 

@@ -27,6 +27,7 @@ export { lumenEscalationMigration } from './live/reminder-escalation-migration.j
 export type { ReminderScheduler } from './live/reminders.js';
 export { lumenRouteMigration } from './live/route-migration.js';
 export { lumenReviewerLoadMigration } from './live/reviewer-load-migration.js';
+export { lumenRebalanceMigration } from './live/rebalance-migration.js';
 export { liveEditChannels } from './live/channels.js';
 export { createRedisLiveEditBus, type RedisLiveEditBus, type RedisLiveEditBusOptions } from './live/redis-bus.js';
 export type { LumenAuthoringDatabase } from './live/schema.js';

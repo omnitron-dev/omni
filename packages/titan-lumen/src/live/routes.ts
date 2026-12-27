@@ -10,6 +10,9 @@ export const MAX_STAGES = 8;
 export const MAX_SEATS = 16;
 export const MAX_GROUP = 8;
 export const MAX_TEMPLATES = 16;
+// Each binary decision adds exactly one path. Three levels bound a
+// template to seven conditions, eight final paths and 64 stage definitions.
+const MAX_BRANCH_DEPTH = 3;
 export const stageId = (id: unknown): id is string => typeof id === 'string' && OPERATION_ID.test(id);
 export const cleanText = (text: unknown, max: number): text is string => typeof text === 'string' &&
   text.length > 0 && text.length <= max && text.trim() === text && text.isWellFormed() && !/[\p{Cc}\p{Cf}]/u.test(text);
@@ -31,10 +34,19 @@ function validCondition(when: LiveReviewCondition) {
 }
 
 export function validBranch(branch: LiveWorkflowBranch) {
-  return !!branch && typeof branch === 'object' && !Array.isArray(branch) &&
-    Object.keys(branch).every(k => k === 'when' || k === 'actual' || k === 'selected') &&
-    validCondition(branch.when) && (branch.actual === 0 || positive(branch.actual, MAX_MEASURE)) &&
-    branch.selected === (branch.actual >= branch.when.atLeast ? 'primary' : 'otherwise');
+  const measured = new Map<LiveReviewCondition['metric'], number>();
+  for (let depth = 1; depth <= MAX_BRANCH_DEPTH; depth++) {
+    if (!branch || typeof branch !== 'object' || Array.isArray(branch) ||
+      Object.keys(branch).some(k => !['when', 'actual', 'selected', 'next'].includes(k)) ||
+      !validCondition(branch.when) || (branch.actual !== 0 && !positive(branch.actual, MAX_MEASURE)) ||
+      branch.selected !== (branch.actual >= branch.when.atLeast ? 'primary' : 'otherwise')) return false;
+    const previous = measured.get(branch.when.metric);
+    if (previous !== undefined && previous !== branch.actual) return false;
+    measured.set(branch.when.metric, branch.actual);
+    if (branch.next === undefined) return true;
+    branch = branch.next;
+  }
+  return false;
 }
 
 type ValidateRoles = (list: readonly string[]) => readonly string[];
@@ -55,12 +67,19 @@ function configureRoute(list: readonly LiveReviewStage[], roles: ValidateRoles, 
   }));
 }
 
-function configureBranch(input: LiveReviewBranch, roles: ValidateRoles, used: Set<string>) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) ||
-    Object.keys(input).some(k => k !== 'when' && k !== 'otherwise') || !validCondition(input.when))
+function configureBranch(input: LiveReviewBranch, roles: ValidateRoles, used: Set<string>, depth = 1): LiveReviewBranch {
+  if (depth > MAX_BRANCH_DEPTH || !input || typeof input !== 'object' || Array.isArray(input) ||
+    Object.keys(input).some(k => !['when', 'otherwise', 'matchedBranch', 'otherwiseBranch'].includes(k)) ||
+    !validCondition(input.when))
     throw new TypeError('Invalid review branch');
   const { metric, atLeast } = input.when;
-  return Object.freeze({ when: Object.freeze({ metric, atLeast }), otherwise: configureRoute(input.otherwise, roles, used) });
+  return Object.freeze({
+    when: Object.freeze({ metric, atLeast }), otherwise: configureRoute(input.otherwise, roles, used),
+    ...(input.matchedBranch !== undefined &&
+      { matchedBranch: configureBranch(input.matchedBranch, roles, used, depth + 1) }),
+    ...(input.otherwiseBranch !== undefined &&
+      { otherwiseBranch: configureBranch(input.otherwiseBranch, roles, used, depth + 1) }),
+  });
 }
 
 export function configureStages(input: LiveWorkflowOptions, roles: ValidateRoles) {
@@ -85,9 +104,21 @@ export function configureStages(input: LiveWorkflowOptions, roles: ValidateRoles
   })) };
 }
 
-/** Used for policy checks only. Assignment must use the selected path. */
+/** The top-level stages and every otherwise list each define one leaf.
+ * Use this traversal for policy checks only, never to assign a reviewer. */
+export function stagePaths(template: LiveReviewTemplate) {
+  const paths = [template.stages];
+  function collect(node: LiveReviewBranch) {
+    paths.push(node.otherwise);
+    if (node.matchedBranch) collect(node.matchedBranch);
+    if (node.otherwiseBranch) collect(node.otherwiseBranch);
+  }
+  if (template.branch) collect(template.branch);
+  return paths;
+}
+
 export function allStages(template: LiveReviewTemplate) {
-  return template.branch ? [...template.stages, ...template.branch.otherwise] : template.stages;
+  return template.branch ? stagePaths(template).flat() : template.stages;
 }
 
 export function configuredStage(policy: LiveWorkflowOptions, templateId: string | undefined, id: string) {
@@ -97,12 +128,19 @@ export function configuredStage(policy: LiveWorkflowOptions, templateId: string 
 
 export function route(policy: LiveWorkflowOptions, templateId?: string, branch?: LiveWorkflowBranch) {
   const template = policy.templates?.find(t => t.id === templateId);
-  const primary = templateId === undefined ? policy.stages : template?.stages;
-  if (!template?.branch) return branch === undefined ? primary : undefined;
-  const { when, otherwise } = template.branch;
-  if (!branch || !validBranch(branch) || branch.when.metric !== when.metric ||
-    branch.when.atLeast !== when.atLeast) return undefined;
-  return branch.selected === 'primary' ? primary : otherwise;
+  let path = templateId === undefined ? policy.stages : template?.stages;
+  let node = template?.branch;
+  if (branch !== undefined && !validBranch(branch)) return undefined;
+  while (node) {
+    if (!branch || branch.when.metric !== node.when.metric || branch.when.atLeast !== node.when.atLeast)
+      return undefined;
+    if (branch.selected === 'otherwise') {
+      path = node.otherwise;
+      node = node.otherwiseBranch;
+    } else node = node.matchedBranch;
+    branch = branch.next;
+  }
+  return branch === undefined ? path : undefined;
 }
 
 function stageRules(list: readonly LiveReviewStage[]) {
@@ -112,7 +150,15 @@ function stageRules(list: readonly LiveReviewStage[]) {
     ...(stage.escalateAfterMs !== undefined ? [stage.escalateAfterMs] : [])]);
 }
 
-/** Preserve the exact 009 digest for existing single-assignee routes. */
+/** Bind both child positions, including an absent child. Retain the exact
+ * previous encoding for single-condition and unconditional routes. */
+function branchRules(branch: LiveReviewBranch): unknown[] {
+  const fields = [branch.when.metric, branch.when.atLeast, stageRules(branch.otherwise)];
+  if (!branch.matchedBranch && !branch.otherwiseBranch) return ['branch-v1', ...fields];
+  return ['branch-v2', ...fields, branch.matchedBranch ? branchRules(branch.matchedBranch) : null,
+    branch.otherwiseBranch ? branchRules(branch.otherwiseBranch) : null];
+}
+
 export function policyId(policy: LiveWorkflowOptions, templateId?: string) {
   const template = policy.templates?.find(t => t.id === templateId);
   const list = templateId === undefined ? policy.stages : template?.stages;
@@ -121,7 +167,7 @@ export function policyId(policy: LiveWorkflowOptions, templateId?: string) {
   return sha256(JSON.stringify([[...policy.authorRoles].sort(), [...policy.reviewerRoles].sort(),
     [...policy.publisherRoles].sort(), stageRules(list),
     ...(template ? [template.id, template.label] : []),
-    ...(branch ? ['branch-v1', branch.when.metric, branch.when.atLeast, stageRules(branch.otherwise)] : [])]));
+    ...(branch ? branchRules(branch) : [])]));
 }
 
 export function matchesRoles(policy: LiveWorkflowOptions, id: string, roles: readonly string[], templateId?: string) {
@@ -171,14 +217,20 @@ function countStructures(content: string, path: string) {
  * configured templates and skip the AST entirely for length-only rules. */
 export function templateChoices(policy: LiveWorkflowOptions, content: string, path: string): LiveWorkflowTemplate[] | undefined {
   let counts: ReturnType<typeof countStructures> | undefined;
+  function evaluate(node: LiveReviewBranch): LiveWorkflowBranch {
+    const { when } = node;
+    const actual = when.metric === 'sourceLength' ? content.length :
+      (counts ??= countStructures(content, path))[when.metric];
+    const selected = actual >= when.atLeast ? 'primary' : 'otherwise';
+    const next = selected === 'primary' ? node.matchedBranch : node.otherwiseBranch;
+    return { when, actual, selected, ...(next && { next: evaluate(next) }) };
+  }
   return policy.templates?.map(({ id, label, stages, branch }) => {
     const summary = { id, label, reviewPolicy: policyId(policy, id)! };
     if (!branch) return { ...summary, stages: emptyStages(stages) };
-    const { when, otherwise } = branch;
-    const actual = when.metric === 'sourceLength' ? content.length :
-      (counts ??= countStructures(content, path))[when.metric];
-    const primary = actual >= when.atLeast;
-    return { ...summary, stages: emptyStages(primary ? stages : otherwise),
-      branch: { when, actual, selected: primary ? 'primary' : 'otherwise' } };
+    const decision = evaluate(branch);
+    const selected = route(policy, id, decision);
+    if (!selected) throw Error('Invalid review route decision');
+    return { ...summary, stages: emptyStages(selected), branch: decision };
   });
 }

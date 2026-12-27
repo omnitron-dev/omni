@@ -11,7 +11,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import {
   LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
   lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
-  lumenReviewerLoadMigration,
+  lumenReviewerLoadMigration, lumenRebalanceMigration,
   type LumenAuthoringDatabase,
 } from '@omnitron-dev/titan-lumen';
 
@@ -66,7 +66,7 @@ beforeAll(async () => {
   await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
     lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
     lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
-    lumenReviewerLoadMigration,
+    lumenReviewerLoadMigration, lumenRebalanceMigration,
   ], {
     useTransactions: true, enforceChecksums: true,
   }).up();
@@ -91,7 +91,7 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
     await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
       lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
-      lumenReviewerLoadMigration,
+      lumenReviewerLoadMigration, lumenRebalanceMigration,
     ], {
       useTransactions: true, enforceChecksums: true,
     }).up();
@@ -465,6 +465,36 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(current.templates?.map(t => t.id)).toEqual(['short', request.template.id]);
   });
 
+  it('rebalances a due review exactly once on independent workers and preserves its deadline', async () => {
+    const scheduler = { userId: 'review-scheduler', roles: ['admin'] };
+    const first = { userId: 'initial-expert', roles: ['reviewer'], available: true };
+    const alternate = { userId: 'another-expert', roles: ['reviewer'], maxOpenReviews: 1 };
+    const peers = await Promise.all([0, 1].map(async () =>
+      new LiveEditService({ corpusId: 'reviewer-balance', workflow: {
+        authorRoles: ['admin'], reviewerRoles: ['reviewer'], publisherRoles: ['press'],
+        stages: [{ id: 'proof', label: 'Proof', roles: ['reviewer'], dueInMs: 60_000 }],
+        rebalance: { actorId: scheduler.userId, intervalMs: 1_000, resolveActor: () => scheduler },
+        resolveReviewers: ({ userIds }) => [first, alternate].filter(a => !userIds || userIds.includes(a.userId)),
+      } }, await connect())));
+    const docId = 'balance.md', source = '# Scheduled work';
+    const live = peers[0]!;
+    const { reviewPolicy } = (await live.getLiveWorkflow({ docId }, author, source))!;
+    expect(await live.writeLiveWorkflow({ docId, version: 0, baseRevision: 0, baseHash: hash(source),
+      reviewPolicy, reviewerIds: [first.userId], action: 'submit', operationId: 'assign' }, author, source))
+      .toMatchObject({ success: true });
+    const deadline = (await live.getLiveWorkflow({ docId }, author))!.stages![0]!.dueAt!;
+    first.available = false;
+    await new Promise(resolve => setTimeout(resolve, 1_100));
+    expect((await Promise.all(peers.map(peer => peer.rebalanceReviews()))).sort()).toEqual([0, 1]);
+    expect(await Promise.all(peers.map(peer => peer.rebalanceReviews()))).toEqual([0, 0]);
+    const current = await peers[1]!.getLiveWorkflow({ docId }, author);
+    expect(current).toMatchObject({ version: 2, status: 'submitted',
+      stages: [{ reviewerId: alternate.userId, dueAt: deadline, status: 'current' }] });
+    const history = await live.listLiveWorkflow({ docId }, author);
+    expect(history.events).toMatchObject([{ action: 'reassign', author: scheduler.userId }, { action: 'submit' }]);
+    expect((await peers[1]!.listLiveInbox({}, alternate)).items).toMatchObject([{ version: 2, stageLabel: 'Proof' }]);
+  });
+
   it('reserves the last reviewer slot across documents on independent connections', async () => {
     const actor = { userId: 'shared-expert', roles: ['reviewer'], maxOpenReviews: 1 };
     const peers = await Promise.all([0, 1].map(async () =>
@@ -500,6 +530,8 @@ describe('durable authoring on real PostgreSQL', () => {
       authorRoles: ['admin'], reviewerRoles: ['peer'], publisherRoles: ['admin'],
       templates: [{ id: 'report', label: 'Report', stages: [{ id: 'proof', label: 'Proof', roles: ['proof'] }],
         branch: { when: { metric: 'formulaCount' as const, atLeast: 1 },
+          matchedBranch: { when: { metric: 'sourceLength' as const, atLeast: 7 },
+            otherwise: [{ id: 'index', label: 'Index', roles: ['copy'] }] },
           otherwise: [{ id: 'copy', label: 'Copy', roles: ['copy'] }] } }],
       resolveReviewers: ({ userIds }: { userIds?: readonly string[] }) =>
         [proof, copy].filter(c => !userIds || userIds.includes(c.userId)),
@@ -523,7 +555,8 @@ describe('durable authoring on real PostgreSQL', () => {
     const resumed = new LiveEditService(options, await connect({ coerceBigint: false }));
     expect(await resumed.writeLiveWorkflow(selected, author)).toMatchObject({ success: true, version: 1 });
     expect((await resumed.listLiveWorkflow({ docId }, proof)).events).toMatchObject([{
-      revision: 1, hash: hash(revised), branch: { selected: 'primary', actual: 1 }, stages: [{ id: 'proof' }],
+      revision: 1, hash: hash(revised), branch: { selected: 'primary', actual: 1,
+        next: { selected: 'primary', actual: revised.length } }, stages: [{ id: 'proof' }],
     }]);
   });
 
@@ -629,6 +662,26 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(Number((await sql<{ last_value: number | string }>`select last_value from serialization_attempt`.execute(db)).rows[0]?.last_value)).toBe(2);
     expect((await live.getHistory('retry.pdx', author)).map(version => version.revision)).toEqual([1, 0]);
     await sql.raw('DROP TRIGGER abort_attempt ON lumen_document_revisions').execute(db);
+  });
+
+  it('rolls up current and historical reviews on two PostgreSQL connections without identifying authors', async () => {
+    const options = { corpusId: 'editorial-overview', workflow: {
+      authorRoles: ['admin'], reviewerRoles: ['peer'], publisherRoles: ['admin'],
+    } };
+    const writer = new LiveEditService(options, await connect());
+    const observer = new LiveEditService(options, await connect({ coerceBigint: false }));
+    for (const docId of ['first.md', 'second.md']) {
+      const base = { docId, baseHash: hash(docId), baseRevision: 0 };
+      expect(await writer.writeLiveWorkflow({ ...base, version: 0, operationId: 'start', action: 'submit' },
+        author, docId)).toMatchObject({ success: true });
+      if (docId === 'second.md') continue;
+      expect(await writer.writeLiveWorkflow({ ...base, version: 1, operationId: 'back', action: 'withdraw' },
+        author)).toMatchObject({ success: true });
+      expect(await writer.applyEdit({ ...base, mode: 'replace', patch: 'Updated' }, author)).toMatchObject({ success: true });
+    }
+    const view = await observer.getLiveReviewOverview({}, author);
+    expect(view).toMatchObject({ documents: 2, reviewedDocuments: 2, active: 1, withdrawn: 1, pendingVotes: 1 });
+    expect(JSON.stringify(view)).not.toMatch(/first\.md|second\.md|postgres-qualified-author/);
   });
 
   it('preserves source hash, history and exact Unicode after reopening the PostgreSQL server', async () => {

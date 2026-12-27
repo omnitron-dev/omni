@@ -10,8 +10,9 @@ import { recordWorkflowNotifications } from './notification-center.js';
 import { reservePublication } from './publication-index.js';
 import { OPERATION_ID } from './range.js';
 import { ReviewContext, type ReviewSource } from './review-context.js';
-import { analyticsBoundary } from './review-analytics.js';
+import { analyticsBoundary, workflowEvent } from './review-analytics.js';
 import { scheduleReviewReminder } from './reminders.js';
+import { scheduleRebalance, type RebalanceGuard } from './rebalance-queue.js';
 import { contributors, directory } from './reviewers.js';
 import { acceptsWork, ReviewCapacityConflict, reviewerLoad, updateReviewerLoad } from './reviewer-load.js';
 import { emptyStages, matchesRoles, MAX_GROUP, policyId, templateChoices, validAssignments } from './routes.js';
@@ -71,7 +72,7 @@ export class Workflow extends ReviewContext {
     const publishedRevision = published ? Number(published.revision) : null;
     const submittedBy = status === 'draft' ? null : latest!.submitted_by;
     const reviewedBy = status === 'draft' ? null : latest!.reviewed_by;
-    const round = status === 'draft' ? undefined : stageRecord(latest!.stage_record);
+    const round = status === 'draft' ? undefined : stageRecord(latest!.stage_record, workflow);
     const active = round?.stages.find(stage => stage.status === 'current');
     const aligned = round ? round.policy === policyId(workflow!, round.templateId) : !workflow?.stages && !workflow?.templates;
     const reset = status === 'draft' || (status === 'changesRequested' && !aligned);
@@ -199,6 +200,7 @@ export class Workflow extends ReviewContext {
       let query = events(tx, this.session.corpus, docId);
       if (beforeVersion !== undefined) query = query.where('version', '<', beforeVersion);
       const rows = await query.selectAll().limit(limit + MAX_DECISIONS - 1).execute();
+      if (mode === 'rounds' && beforeVersion === undefined) currentStatus(rows[0], source.revision, source.hash);
       const end = mode === 'rounds' ? analyticsBoundary(rows, limit, beforeVersion !== undefined) : limit;
       const hashes = new Map([[source.revision, source.hash]]);
       const count = await this.authorizePage(tx, source, [], rows.slice(0, end).map(row => [Number(row.revision)]),
@@ -209,18 +211,8 @@ export class Workflow extends ReviewContext {
         verifyDecision(rows, i, verified);
         if (row.hash !== hashes.get(Number(row.revision))) throw new Error('Workflow history snapshot mismatch');
       }
-      return { docId, more: rows.length > count, events: rows.slice(0, count).map(row => {
-        const record = stageRecord(row.stage_record);
-        const delegated = row.action === 'delegate' && record?.stages.find(s => s.id === record.target);
-        return {
-          ...(record && { stages: record.stages }),
-          ...(record?.branch && { branch: record.branch }),
-          ...(delegated && { stageId: delegated.id, reviewerId: seats(delegated)[record!.delegatedSlot!]!.reviewerId! }),
-          ...(record?.templateId && { templateId: record.templateId, templateLabel: record.templateLabel }),
-          version: row.version, action: row.action, author: row.author, revision: Number(row.revision),
-          hash: row.hash, note: row.note, createdAt: Number(row.created_at),
-        };
-      }) };
+      return { docId, more: rows.length > count,
+        events: rows.slice(0, count).map(row => workflowEvent(row, this.session.workflow)) };
     });
   }
 
@@ -298,23 +290,27 @@ export class Workflow extends ReviewContext {
     return [...recipients.values()];
   }
 
-  async write(input: LiveWorkflowWrite, limits: { maxEntries: number; maxBytes: number }): Promise<Outcome> {
+  async write(input: LiveWorkflowWrite, limits: { maxEntries: number; maxBytes: number }, guard?: RebalanceGuard): Promise<Outcome> {
+    const scheduler = this.session.workflow?.rebalance?.actorId;
+    if (guard ? scheduler !== this.session.author || input.action !== 'reassign' : scheduler === this.session.author)
+      return conflict;
     // Only approvals by *other* members of the very same group can make
     // prepare obsolete and still permit this vote. Each retry consumes at
     // least one seat, so this loop is bounded even under sustained writes.
     for (let i = 0; i < MAX_GROUP; i++) {
-      const outcome = await this.writeOnce(input, limits);
+      const outcome = await this.writeOnce(input, limits, guard);
       if (outcome) return outcome;
     }
     return conflict;
   }
 
-  private async writeOnce(input: LiveWorkflowWrite, limits: { maxEntries: number; maxBytes: number }) {
+  private async writeOnce(input: LiveWorkflowWrite, limits: { maxEntries: number; maxBytes: number }, guard?: RebalanceGuard) {
     const { corpus, path, author, workflow, roles } = this.session;
     const { version, operationId, baseRevision, baseHash, action, note = null } = input;
     const command = { corpus, path, author, operation_id: operationId,
       revision: baseRevision, hash: baseHash, action, note };
     const plan = await this.prepare(input);
+    if (guard && (!plan || guard.signal.aborted || !await guard.confirm())) return conflict;
     return withTransactionRetry(this.db, async (tx): Promise<Outcome | undefined> => {
       let source = await this.source(tx, true);
       if (!source.stored) {
@@ -350,6 +346,9 @@ export class Workflow extends ReviewContext {
         .where('path', '=', path).where('revision', '=', baseRevision).executeTakeFirstOrThrow();
       if (asRevision(snapshot).hash !== source.hash) throw new Error('Workflow snapshot differs from the edited document');
       await updateReviewerLoad(tx, corpus, round?.stages, plan.next?.stages, assignments);
+      // Both load rows are now locked. Abort the whole transaction if
+      // another document absorbed the imbalance during directory lookup.
+      if (guard && (guard.signal.aborted || !await guard.verify(tx))) throw new ReviewCapacityConflict();
       // Start a deadline at activation, after any directory or lock wait.
       const now = Date.now(), sequence = state.version + 1;
       const next = !plan.next ? undefined : action === 'submit'
@@ -364,6 +363,7 @@ export class Workflow extends ReviewContext {
         reviewed_by: action === 'approve' || action === 'requestChanges' ? author : action === 'publish' ? state.reviewedBy : null,
       };
       await tx.insertInto('lumen_workflow_events').values(row).execute();
+      if (round || next) await scheduleRebalance(tx, corpus, path, sequence, next, now, workflow);
       await scheduleReviewReminder(tx, { corpus, path, version: sequence, now, stages: next?.stages, first: next?.first });
       if (action === 'publish' && !await reservePublication(tx, { ...limits, corpus, path,
         version: row.version, content: snapshot.content })) throw new PublicationConflict();
@@ -371,6 +371,7 @@ export class Workflow extends ReviewContext {
       recipients.push(...active);
       const delivery = await recordWorkflowNotifications(tx, { corpus, path, author, version: row.version,
         revision: baseRevision, action, createdAt: row.created_at }, recipients);
+      if (guard?.signal.aborted) throw new ReviewCapacityConflict();
       return { result: { success: true, version: row.version, status: currentStatus(row, baseRevision, baseHash) }, delivery };
     }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 }).catch(error => {
       if (error instanceof ReviewCapacityConflict) return conflict;

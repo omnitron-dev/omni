@@ -2,7 +2,7 @@ import type { Transaction } from '@omnitron-dev/titan-database';
 import type { LiveWorkflowAction, LiveWorkflowOptions, LiveWorkflowStatus } from '../types.js';
 import type { LumenAuthoringDatabase, WorkflowRow } from './schema.js';
 import { sha256 } from './channels.js';
-import { allStages, configureStages } from './routes.js';
+import { allStages, configureStages, reviewerId } from './routes.js';
 import { MAX_DECISIONS, stageRecord, verifyRound } from './stages.js';
 
 export const resultingStatus: Readonly<Record<LiveWorkflowAction, LiveWorkflowStatus>> = {
@@ -22,7 +22,7 @@ export function workflowPolicy(input?: LiveWorkflowOptions): LiveWorkflowOptions
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
     Object.keys(input).some(key => !['authorRoles', 'reviewerRoles', 'publisherRoles', 'resolveRecipients',
       'publicRead', 'stages', 'templates', 'reminderIntervalMs', 'resolveReviewers', 'resolveEscalations',
-      'allowDelegation', 'routeDesigner'].includes(key)) ||
+      'allowDelegation', 'routeDesigner', 'rebalance'].includes(key)) ||
     (input.allowDelegation !== undefined && typeof input.allowDelegation !== 'boolean') ||
     (input.allowDelegation && !input.stages && !input.templates) ||
     (input.resolveEscalations !== undefined && typeof input.resolveEscalations !== 'function') ||
@@ -30,6 +30,15 @@ export function workflowPolicy(input?: LiveWorkflowOptions): LiveWorkflowOptions
     (input.resolveRecipients !== undefined && typeof input.resolveRecipients !== 'function'))
     throw new TypeError('Invalid Lumen workflow configuration');
   const configured = configureStages(input, workflowRoles);
+  const balance = input.rebalance;
+  const bounded = (value: number | undefined, minimum: number, maximum: number) =>
+    value === undefined || (Number.isSafeInteger(value) && value >= minimum && value <= maximum);
+  if (balance !== undefined && (!balance || typeof balance !== 'object' || Array.isArray(balance) ||
+    (!configured.stages && !configured.templates) || Object.keys(balance).some(k =>
+      !['actorId', 'resolveActor', 'intervalMs', 'batchSize', 'minLoadGap'].includes(k)) ||
+    !reviewerId(balance.actorId) || typeof balance.resolveActor !== 'function' ||
+    !bounded(balance.intervalMs, 1_000, 3_600_000) || !bounded(balance.batchSize, 1, 16) ||
+    !bounded(balance.minLoadGap, 2, 2_147_483_647))) throw new TypeError('Invalid automatic review rebalancing policy');
   const designer = input.routeDesigner;
   if (designer !== undefined && (!input.templates?.length || !designer || typeof designer !== 'object' ||
     Array.isArray(designer) || Object.keys(designer).some(key => key !== 'roles' && key !== 'scheduling') ||
@@ -39,6 +48,7 @@ export function workflowPolicy(input?: LiveWorkflowOptions): LiveWorkflowOptions
   if (!input.resolveEscalations && stages?.some(stage => stage.escalateAfterMs !== undefined))
     throw new TypeError('Provide a recipient directory for review escalations');
   return Object.freeze({ ...input, ...configured, authorRoles: workflowRoles(input.authorRoles),
+    ...(balance && { rebalance: Object.freeze({ ...balance }) }),
     ...(designer && { routeDesigner: Object.freeze({ ...designer, roles: workflowRoles(designer.roles) }) }),
     reviewerRoles: workflowRoles(input.reviewerRoles), publisherRoles: workflowRoles(input.publisherRoles) });
 }

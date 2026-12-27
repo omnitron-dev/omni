@@ -1,6 +1,21 @@
 import { Errors } from '@omnitron-dev/titan/errors';
 import type { LiveReviewAnalytics, LiveReviewRound, LiveWorkflowEvent, LiveWorkflowPage } from '../types.js';
-import { seats } from './stages.js';
+import { seats, stageRecord } from './stages.js';
+import type { LiveWorkflowOptions } from '../types.js';
+import type { WorkflowRow } from './schema.js';
+
+export function workflowEvent(row: WorkflowRow, policy?: LiveWorkflowOptions): LiveWorkflowEvent {
+  const record = stageRecord(row.stage_record, policy);
+  const delegated = row.action === 'delegate' && record?.stages.find(s => s.id === record.target);
+  return {
+    ...(record && { stages: record.stages }),
+    ...(record?.branch && { branch: record.branch }),
+    ...(delegated && { stageId: delegated.id, reviewerId: seats(delegated)[record!.delegatedSlot!]!.reviewerId! }),
+    ...(record?.templateId && { templateId: record.templateId, templateLabel: record.templateLabel }),
+    version: row.version, action: row.action, author: row.author, revision: Number(row.revision),
+    hash: row.hash, note: row.note, createdAt: Number(row.created_at),
+  };
+}
 
 const PAGE_ROUNDS = 10;
 /** Trim before loading historical sources. An inaccessible earlier revision
@@ -24,7 +39,7 @@ export function analyticsBoundary(
 
 /** The verified history is newest first. Transfers and parallel votes update
  * the same stage. Only a completed stage opens the next one. */
-function summarize(events: LiveWorkflowEvent[]): LiveReviewRound {
+export function summarize(events: LiveWorkflowEvent[]): LiveReviewRound {
   const start = events.at(-1)!;
   const last = events[0]!;
   const decision = last.action === 'publish' ? events[1]! : last;
@@ -95,11 +110,13 @@ export function reviewAnalytics(page: LiveWorkflowPage, before?: number): LiveRe
     if (i && events[i - 1]!.version !== events[i]!.version + 1) throw Error('Incomplete review history');
     if (events[i]!.action !== 'submit') continue;
     const round = summarize(events.slice(first, i + 1));
-    if (round.outcome === 'active' && first !== 0) throw Error('Incomplete review round');
+    if ((round.outcome === 'active' || round.outcome === 'approved') && first !== 0)
+      throw Error('Incomplete review round');
     rounds.push(round);
     first = i + 1;
   }
   const more = page.more || first < events.length;
-  if (more && !rounds.length) throw Error('Incomplete review timeline');
+  if ((more && !rounds.length) || (!more && events.length && events.at(-1)!.version !== 1))
+    throw Error('Incomplete review timeline');
   return { docId, observedAt: Date.now(), rounds, more };
 }

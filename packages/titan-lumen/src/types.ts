@@ -160,11 +160,17 @@ export interface LiveReviewCondition {
 export interface LiveReviewBranch {
   when: LiveReviewCondition;
   otherwise: readonly LiveReviewStage[];
+  /** Refine a match, inheriting this node's primary stages. */
+  matchedBranch?: LiveReviewBranch;
+  /** Refine a miss, inheriting this node's otherwise stages. */
+  otherwiseBranch?: LiveReviewBranch;
 }
 export interface LiveWorkflowBranch {
   when: LiveReviewCondition;
   actual: number;
   selected: 'primary' | 'otherwise';
+  /** Only the condition reached on the selected path. */
+  next?: LiveWorkflowBranch;
 }
 export interface LiveReviewTemplate {
   id: string;
@@ -261,7 +267,17 @@ export type LiveEscalationResolver = (input: {
   corpusId: string; docId: string; stageId: string; templateId?: string;
   submittedBy: string; version: number; revision: number; hash: string; dueAt: number; limit: number;
 }) => readonly LiveEditActor[] | Promise<readonly LiveEditActor[]>;
+/** A dedicated server identity with current document and reassign grants. */
+export interface LiveReviewRebalance {
+  actorId: string;
+  resolveActor: (input: { corpusId: string; docId: string; actorId: string }) =>
+    LiveEditActor | null | Promise<LiveEditActor | null>;
+  intervalMs?: number;
+  batchSize?: number;
+  minLoadGap?: number;
+}
 export interface LiveWorkflowOptions {
+  rebalance?: LiveReviewRebalance;
   allowDelegation?: boolean;
   routeDesigner?: { roles: readonly string[]; scheduling?: boolean };
   stages?: readonly LiveReviewStage[];
@@ -309,8 +325,37 @@ export interface LiveReviewAnalytics extends LiveWorkflowKey {
   rounds: LiveReviewRound[];
   more: boolean;
 }
+/** Counts visible rounds once, independently of the number of votes. */
+export interface LiveReviewOverview {
+  observedAt: number;
+  documents: number;
+  reviewedDocuments: number;
+  rounds: number;
+  active: number;
+  awaitingPublication: number;
+  published: number;
+  changesRequested: number;
+  withdrawn: number;
+  overdue: number;
+  pendingVotes: number;
+  delegations: number;
+  reassignments: number;
+  onTime: number;
+  deadlines: number;
+  clockSkew: number;
+  averageDecisionMs: number | null;
+  averagePublicationDelayMs: number | null;
+  /** Stage labels with the largest open queues, then longest decision time. */
+  stages: {
+    label: string;
+    active: number;
+    overdue: number;
+    decisions: number;
+    averageDecisionMs: number | null;
+  }[];
+}
 export interface LiveWorkflow extends LiveWorkflowKey {
-  reviewTools?: { analytics: true; autoAssign?: true; branching?: true };
+  reviewTools?: { analytics: true; autoAssign?: true; branching?: true; nestedBranching?: true; overview?: true };
   branch?: LiveWorkflowBranch;
   designer?: LiveRouteDesigner;
   stages?: readonly LiveWorkflowStage[];
@@ -667,6 +712,7 @@ export interface LumenServiceContract {
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
   getLiveWorkflow(input: LiveWorkflowKey): Promise<LiveWorkflow | null>;
   getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }): Promise<LiveReviewAnalytics>;
+  getLiveReviewOverview(input: Record<string, never>): Promise<LiveReviewOverview>;
   suggestLiveReviewers(input: LiveReviewerSelection): Promise<LiveReviewerProposal>;
   createLiveReviewTemplate(input: LiveRouteCreate): Promise<LiveRouteReceipt>;
   listLiveReviewers(input: LiveReviewerQuery): Promise<LiveReviewerPage>;

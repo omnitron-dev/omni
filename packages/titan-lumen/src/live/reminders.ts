@@ -7,6 +7,7 @@ import { asRevision } from './revisions.js';
 import { allocateInboxPositions } from './notification-center.js';
 import { directory } from './reviewers.js';
 import { currentReviewers, MAX_DECISIONS, policyId, stageRecord } from './stages.js';
+import { allStages } from './routes.js';
 import { currentStatus, events, verifyDecision } from './workflow-policy.js';
 import { escalationAudience, outstandingVotes } from './reminder-escalations.js';
 
@@ -82,7 +83,7 @@ export function hasReminders(policy: LiveWorkflowOptions | undefined) {
   const timed = (stage: { remindBeforeMs?: number; escalateAfterMs?: number }) =>
     stage.remindBeforeMs !== undefined || stage.escalateAfterMs !== undefined;
   return !!(policy?.routeDesigner?.scheduling || policy?.stages?.some(timed) ||
-    policy?.templates?.some(t => t.stages.some(timed) || t.branch?.otherwise.some(timed)));
+    policy?.templates?.some(t => allStages(t).some(timed)));
 }
 
 type Candidate = (ReminderTask | (EscalationTask & { generation: string })) & {
@@ -113,7 +114,7 @@ async function audience(context: Context, task: Candidate, templateId?: string):
 async function dispatch(db: Store, context: Context, task: Candidate): Promise<string[]> {
   const { corpus, policy, signal } = context;
   const { path, version } = task;
-  const round = stageRecord(task.stage_record);
+  const round = stageRecord(task.stage_record, policy);
   if (!round || round.policy !== policyId(policy, round.templateId)) throw Error('Reminder policy changed');
   const actors = await audience(context, task, round.templateId);
   if (signal.aborted) return [];

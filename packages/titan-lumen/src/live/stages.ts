@@ -72,7 +72,25 @@ export function beginRound(policy: LiveWorkflowOptions, assigned: readonly strin
     ...(branch && { branch }) };
 }
 function invalid(): never { throw new Error('Lumen review stage integrity check failed'); }
-export function stageRecord(raw?: string | null): StageRecord | undefined {
+
+/** Check the exact path when the original configuration remains available.
+ * Older or suspended policies are still readable and can be withdrawn. */
+function verifyPath(record: StageRecord, policy: LiveWorkflowOptions) {
+  if (!record.templateId || record.policy !== policyId(policy, record.templateId)) return;
+  const template = policy.templates!.find(t => t.id === record.templateId)!;
+  const path = route(policy, record.templateId, record.branch);
+  if (!path || template.label !== record.templateLabel || path.length !== record.stages.length) invalid();
+  for (const [i, stage] of record.stages.entries()) {
+    const expected = path[i]!;
+    if (stage.id !== expected.id || stage.label !== expected.label ||
+      seats(stage).length !== (expected.reviewers ?? 1) ||
+      (stage.quorum ?? 1) !== (expected.quorum ?? expected.reviewers ?? 1) ||
+      stage.dueInMs !== expected.dueInMs || stage.remindBeforeMs !== expected.remindBeforeMs ||
+      stage.escalateAfterMs !== expected.escalateAfterMs) invalid();
+  }
+}
+
+export function stageRecord(raw?: string | null, policy?: LiveWorkflowOptions): StageRecord | undefined {
   if (raw == null) return undefined;
   if (typeof raw !== 'string' || raw.length > 32_768) invalid();
   let record: StageRecord;
@@ -90,13 +108,14 @@ export function stageRecord(raw?: string | null): StageRecord | undefined {
     new Set(record.stages.map(s => s.id)).size !== record.stages.length) invalid();
   const ids = allIds(record.stages);
   if (ids.length > MAX_SEATS || new Set(ids).size !== ids.length) invalid();
+  if (policy) verifyPath(record, policy);
   return record;
 }
 
 export function assignedStage(raw: string | null | undefined, recipient: string,
   policy: LiveWorkflowOptions | undefined, roles: readonly string[], eventVersion: number, reminder: boolean,
   latestVersion: number): string | undefined {
-  const record = stageRecord(raw);
+  const record = stageRecord(raw, policy);
   if (!record || !policy || eventVersion < record.first || eventVersion > latestVersion ||
     policyId(policy, record.templateId) !== record.policy) return undefined;
   const current = record.stages.find(s => s.status === 'current' && currentReviewers(s).includes(recipient));

@@ -33,9 +33,15 @@ export async function directory(session: Pick<ReviewSession, 'corpus' | 'path' |
   const found = new Map<string, LiveReviewerCandidate>();
   for (const candidate of raw) {
     if (!candidate || !reviewerId(candidate.userId) || !Array.isArray(candidate.roles) ||
-      candidate.roles.some((role: unknown) => typeof role !== 'string') ||
+      candidate.roles.some((role: unknown) => typeof role !== 'string') || (userId && candidate.userId !== userId)) {
+      // A malformed exact answer must not look like an explicit revocation
+      // to the scheduled author making a reassignment decision.
+      if (userId && workflow.rebalance?.actorId === author) throw Errors.unavailable('Invalid reviewer lookup');
+      continue;
+    }
+    if (candidate.userId === workflow.rebalance?.actorId ||
       !matchesRoles(workflow, stage, candidate.roles, templateId) ||
-      (userId ? candidate.userId !== userId : !candidate.userId.toLowerCase().includes(query.toLowerCase()))) continue;
+      (!userId && !candidate.userId.toLowerCase().includes(query.toLowerCase()))) continue;
     const { available, maxOpenReviews } = candidate;
     if ((available !== undefined && typeof available !== 'boolean') ||
       (maxOpenReviews !== undefined && (!Number.isSafeInteger(maxOpenReviews) || maxOpenReviews < 0 ||

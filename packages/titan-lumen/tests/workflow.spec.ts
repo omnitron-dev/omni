@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { sql } from '@omnitron-dev/titan-database';
-import { LiveEditService, lumenWorkflowMigration, type LiveWorkflowAction, type LumenAuthoringDatabase } from '../src/index.js';
+import { AccessFilterService, LiveEditService, lumenWorkflowMigration, type LiveWorkflowAction, type LumenAuthoringDatabase } from '../src/index.js';
 import { admin, createAuthoringFixture, hash, openAuthoringDatabase } from './authoring-fixture.js';
 import { asUser, createLumenFixture, mcpFor } from './netron-fixture.js';
 
@@ -42,6 +42,34 @@ describe('reviewed document publication', () => {
     expect(await restricted.search('proof')).toMatchObject([{ path: docId }]);
     expect((await (await mcpFor(strict)).readResource('lumen://corpus/staff.md', 'staff')).content).toBeUndefined();
     expect((await staff.search('dossier'))[0]?.path).toBe('staff.md');
+  });
+
+  it('intersects host and authoring access on current and historical report sources', async () => {
+    const { live, manager, options } = await createAuthoringFixture({ workflow: { ...workflow, publisherRoles: ['staff'] } });
+    const accessFilter = { grants: { staff: [] } };
+    const ordinary = await asUser(createLumenFixture({}, {}, live), 'editor');
+    const strictHost = await asUser(createLumenFixture({}, { accessFilter }, live), 'editor');
+    const strictStore = new LiveEditService(options, manager, new AccessFilterService(accessFilter));
+    const strictAuthoring = await asUser(createLumenFixture({}, {}, strictStore), 'editor');
+    const hidden = '---\naccess: internal\n---\n\nInternal report';
+    for (const [file, initial, updated] of [
+      ['historical.md', hidden, seed], ['current.md', seed, hidden], ['visible.md', seed, 'New draft'],
+    ] as const) {
+      for (const [version, action] of (['submit', 'withdraw'] as const).entries()) {
+        const request = { ...change(action, version, 0, initial), docId: file };
+        expect(await live.writeLiveWorkflow(request, author, initial)).toMatchObject({ success: true });
+      }
+      expect(await live.applyEdit({ ...head(0, initial), docId: file, mode: 'replace', patch: updated }, author))
+        .toMatchObject({ success: true });
+    }
+    expect(await ordinary.getLiveReviewOverview({})).toMatchObject({ documents: 3, reviewedDocuments: 3, withdrawn: 3 });
+    for (const restricted of [strictHost, strictAuthoring]) {
+      expect(await restricted.getLiveReviewOverview({})).toMatchObject({ documents: 2, reviewedDocuments: 1, withdrawn: 1 });
+      expect(await restricted.getLiveReviewAnalytics({ docId: 'visible.md' })).toMatchObject({ rounds: [{ outcome: 'withdrawn' }] });
+      await expect(restricted.getLiveReviewAnalytics({ docId: 'current.md' })).rejects.toMatchObject({ code: 403 });
+      await expect(restricted.getLiveReviewAnalytics({ docId: 'historical.md' })).rejects.toMatchObject({ code: 404 });
+    }
+    expect(await ordinary.getLiveReviewAnalytics({ docId: 'historical.md' })).toMatchObject({ rounds: [{ outcome: 'withdrawn' }] });
   });
 
   it('refuses an altered decision, a broken approval chain, and a downgrade that discards the ledger', async () => {

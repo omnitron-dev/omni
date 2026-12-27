@@ -14,7 +14,8 @@ Migration 013 reads the latest recorded round for each document in bounded
 pages. It reconstructs active assignments and future reservations, including
 those that have never generated an inbox item. It preserves decisions and
 notification receipts. Downgrading removes the derived counters. Reapply
-013 before resuming writes with this version.
+013 and [`lumenRebalanceMigration` (014)](REBALANCING.md) before resuming
+writes with this version. The reassignment worker runs only when configured.
 
 ## Supply current eligibility
 

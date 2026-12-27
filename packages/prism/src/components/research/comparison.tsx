@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useMemo, useState } from 'react';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import { Box, Button, Typography } from '@mui/material';
 import { matches, split, type ResearchChange } from './changes.js';
 
@@ -12,6 +12,7 @@ const defaults = {
   next: 'Next change',
   parallel: 'Side by side',
   inline: 'Inline',
+  endOfChange: 'No further changes on this side',
   unchanged: 'No changes',
   invalid: 'The changes do not match these revisions.',
   previousPart: 'Previous part',
@@ -77,6 +78,24 @@ export function ResearchComparison({
     <Box component="ins" aria-label={t.after}>
       {right}
     </Box>
+  );
+  const column = (label: string, content: ReactNode) => (
+    <div>
+      <Typography variant="caption">{label}</Typography>
+      {part > 0 && !content ? (
+        <Typography component="p" variant="body2" color="text.secondary">
+          {t.endOfChange}
+        </Typography>
+      ) : (
+        <pre>
+          <code>
+            {prefix}
+            {content}
+            {suffix}
+          </code>
+        </pre>
+      )}
+    </div>
   );
   const move = (i: number, p = 0) => {
     if (i >= 0 && i < changes.length && p >= 0 && p < pages) setPosition({ index: i, page: p });
@@ -154,39 +173,17 @@ export function ResearchComparison({
       >
         {parallel ? (
           <>
-            <div>
-              <Typography variant="caption">{t.before}</Typography>
-              <pre>
-                <code>
-                  {prefix}
-                  {removed}
-                  {suffix}
-                </code>
-              </pre>
-            </div>
-            <div>
-              <Typography variant="caption">{t.after}</Typography>
-              <pre>
-                <code>
-                  {prefix}
-                  {added}
-                  {suffix}
-                </code>
-              </pre>
-            </div>
+            {column(t.before, removed)}
+            {column(t.after, added)}
           </>
         ) : (
-          <div>
-            <Typography variant="caption">{t.inline}</Typography>
-            <pre>
-              <code>
-                {prefix}
-                {removed}
-                {added}
-                {suffix}
-              </code>
-            </pre>
-          </div>
+          column(
+            t.inline,
+            <>
+              {removed}
+              {added}
+            </>
+          )
         )}
       </Box>
     </Box>

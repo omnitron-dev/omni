@@ -32,6 +32,39 @@ describe('ResearchComparison', () => {
     expect(container.querySelector('pre')?.textContent).toBe('a x🐦 b …');
   });
 
+  it.each([
+    { side: 'Before', short: '', active: 'ins' },
+    { side: 'After', short: '', active: 'del' },
+    { side: 'Before', short: 'X', active: 'ins' },
+    { side: 'After', short: 'X', active: 'del' },
+  ])('keeps the $side anchor for "$short" and marks later parts as exhausted', ({ side, short, active }) => {
+    const long = 'Y'.repeat(4097);
+    const left = side === 'Before' ? short : long;
+    const right = side === 'After' ? short : long;
+    const endOfChange = 'На этой стороне больше нет изменений';
+    const { container } = render(
+      <ResearchComparison
+        before={`p${left}z`}
+        after={`p${right}z`}
+        changes={[{ fromA: 1, toA: left.length + 1, fromB: 1, toB: right.length + 1 }]}
+        labels={{ endOfChange }}
+      />
+    );
+    const column = () => screen.getByText(side).parentElement!;
+    expect(column().querySelector('code')?.textContent).toBe(`p${short}…`);
+    const next = screen.getByRole('button', { name: 'Next part' });
+    fireEvent.click(next);
+    expect(column().querySelector('pre')).toBeNull();
+    expect(column()).toContainElement(screen.getByText(endOfChange));
+    expect(container.querySelector(active)?.textContent).toBe('Y'.repeat(2048));
+    fireEvent.click(next);
+    expect(column()).toContainElement(screen.getByText(endOfChange));
+    expect(container.querySelector('code')?.textContent).toBe('…Yz');
+    fireEvent.click(screen.getByRole('button', { name: 'Side by side' }));
+    expect(screen.queryByText(endOfChange)).toBeNull();
+    expect(container.querySelector('code')?.textContent).toBe('…Yz');
+  });
+
   it('hydrates in dark mode and keeps repeated text distinct without evaluating Markdown', async () => {
     const tree = (
       <ThemeProvider theme={createTheme({ palette: { mode: 'dark' } })}>

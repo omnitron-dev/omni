@@ -4,6 +4,7 @@ import {
   type LiveWorkflowOptions, type LiveWorkflowWrite, type LumenAuthoringDatabase,
 } from '../src/index.js';
 import { policyId } from '../src/live/stages.js';
+import { requestHash } from '../src/live/workflow-policy.js';
 import { admin, createAuthoringFixture, hash, openAuthoringDatabase } from './authoring-fixture.js';
 import { asUser, createLumenFixture } from './netron-fixture.js';
 
@@ -36,6 +37,32 @@ const submit: LiveWorkflowWrite = { ...base, action: 'submit', version: 0, opera
   reviewerIds: [math.userId, editor.userId], reviewPolicy: policyId(policy()) };
 
 describe('assigned review stages', () => {
+  it('accepts 009 assignments and retains the latest task across the first future transfer after upgrade', async () => {
+    const secondEditor = { ...editor, userId: 'replacement' };
+    const { live, manager } = await createAuthoringFixture({ workflow: policy([math, substitute, editor, secondEditor]) });
+    await live.writeLiveWorkflow(submit, author, seed);
+    expect(await live.writeLiveWorkflow(transfer(1), author)).toEqual(submitted(2));
+    // Recreate the pre-upgrade wire shape and its original decision hashes.
+    const db = await manager.getConnection<LumenAuthoringDatabase>();
+    const entries = await db.selectFrom('lumen_workflow_events').selectAll().execute();
+    expect(entries).toHaveLength(2);
+    for (const row of entries) {
+      const original = JSON.parse(row.stage_record!);
+      delete original.activeSince;
+      const stage_record = JSON.stringify(original);
+      await db.updateTable('lumen_workflow_events').where('version', '=', row.version)
+        .set({ stage_record, request_hash: requestHash({ ...row, stage_record }) }).execute();
+    }
+    const before = await live.listLiveInbox({}, substitute);
+    expect(before.items).toMatchObject([{ stageLabel: stages[0]!.label, version: 2 }]);
+    expect(await live.writeLiveWorkflow(transfer(2, secondEditor.userId, 'final'), author)).toEqual(submitted(3));
+    expect((await live.listLiveInbox({}, substitute)).items).toEqual(before.items);
+    expect(await live.writeLiveWorkflow(approve(3), substitute)).toEqual(submitted(4));
+    expect(await live.writeLiveWorkflow(approve(4), secondEditor)).toMatchObject({ status: 'approved' });
+    expect(await live.writeLiveWorkflow(publish(5), publisher)).toMatchObject({ status: 'published' });
+    expect(await live.getPublishedDocument(docId)).toMatchObject({ content: seed });
+  });
+
   it('pins the ordered policy before the first claim and replays the original receipt after rotation', async () => {
     const users = [math, editor].map(user => ({ ...user, roles: ['reviewer', 'math', 'copy'] }));
     const rules = policy(users);

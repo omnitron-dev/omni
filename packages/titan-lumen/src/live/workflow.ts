@@ -10,10 +10,12 @@ import { recordWorkflowNotifications } from './notification-center.js';
 import { reservePublication } from './publication-index.js';
 import { OPERATION_ID } from './range.js';
 import { ReviewContext, type ReviewSource } from './review-context.js';
+import { scheduleReviewReminder } from './reminders.js';
 import { contributors, directory } from './reviewers.js';
+import { emptyStages, matchesRoles, MAX_GROUP, policyId, route, templateChoices, validAssignments } from './routes.js';
 import {
-  advanceRound, beginRound, canReassign, emptyStages, matchesAssignment, matchesRoles, MAX_DECISIONS,
-  policyId, stageRecord, validAssignments, type StageRecord,
+  advanceRound, beginRound, canReassign, currentReviewers, matchesAssignment, MAX_DECISIONS, mayMergeVote,
+  seats, stageRecord, type StageRecord,
 } from './stages.js';
 import { asRevision, validPath } from './revisions.js';
 import type { LumenAuthoringDatabase, WorkflowRow } from './schema.js';
@@ -28,7 +30,8 @@ const RECIPIENT_LIMIT = 64;
 
 export function validateWorkflow(input: LiveWorkflowKey, kind: 'get' | 'list' | 'write') {
   const keys = kind === 'get' ? [] : kind === 'list' ? ['beforeVersion', 'limit'] :
-    ['action', 'note', 'operationId', 'version', 'baseHash', 'baseRevision', 'reviewerIds', 'reviewPolicy', 'stageId', 'reviewerId'];
+    ['action', 'note', 'operationId', 'version', 'baseHash', 'baseRevision', 'reviewerIds', 'reviewPolicy',
+      'templateId', 'stageId', 'reviewerId', 'previousReviewerId'];
   if (!input || typeof input !== 'object' || Array.isArray(input) || !validPath(input.docId) ||
     Object.keys(input).some(key => key !== 'docId' && !keys.includes(key))) throw Errors.badRequest('Invalid workflow request');
   if (kind === 'list') {
@@ -50,7 +53,7 @@ export function validateWorkflow(input: LiveWorkflowKey, kind: 'get' | 'list' | 
 /** The document row is the lock shared by all text and workflow writes.
  * Workflow versions count decisions independently of text revisions. */
 export class Workflow extends ReviewContext {
-  private async state(tx: Tx, source: ReviewSource): Promise<{ state: LiveWorkflow; round?: StageRecord }> {
+  private async state(tx: Tx, source: ReviewSource): Promise<{ state: LiveWorkflow; round?: StageRecord; decisions: WorkflowRow[] }> {
     const { corpus, path, author, roles, workflow } = this.session;
     const rows = events(tx, corpus, path);
     const decisions = await rows.selectAll().limit(MAX_DECISIONS).execute();
@@ -63,22 +66,26 @@ export class Workflow extends ReviewContext {
     const reviewedBy = status === 'draft' ? null : latest!.reviewed_by;
     const round = status === 'draft' ? undefined : stageRecord(latest!.stage_record);
     const active = round?.stages.find(stage => stage.status === 'current');
-    const activePolicy = policyId(workflow!);
-    const aligned = round?.policy === activePolicy;
+    const aligned = round ? round.policy === policyId(workflow!, round.templateId) : !workflow?.stages && !workflow?.templates;
     const reset = status === 'draft' || (status === 'changesRequested' && !aligned);
-    const stages = reset ? workflow?.stages && emptyStages(workflow.stages) : round?.stages;
-    const reviewPolicy = reset ? activePolicy : round?.policy;
+    const templateId = reset ? workflow?.templates?.[0]?.id : round?.templateId;
+    const templateLabel = reset ? workflow?.templates?.[0]?.label : round?.templateLabel;
+    const list = route(workflow!, templateId);
+    const stages = reset ? list && emptyStages(list) : round?.stages;
+    const reviewPolicy = reset ? policyId(workflow!, templateId) : round?.policy;
     const rights = privileges(workflow, roles);
     const edit = rights.author && !frozen(status);
     const review = status === 'submitted' && rights.reviewer && submittedBy !== author && aligned &&
-      (!round || (active?.reviewerId === author && matchesRoles(workflow!, active.id, roles))) &&
+      (!round || (!!active && currentReviewers(active).includes(author) && matchesRoles(workflow!, active.id, roles, templateId))) &&
       !(await contributors(tx, this.session, publishedRevision ?? 0, [author])).has(author);
-    return { round, state: {
+    const submit = rights.author && (status === 'draft' || status === 'changesRequested');
+    return { round, decisions, state: {
       docId: path, headRevision: source.revision, headHash: source.hash, version: latest?.version ?? 0,
+      ...(templateId && { templateId, templateLabel }),
       status, submittedBy, reviewedBy, publishedRevision, ...(stages && { stages, reviewPolicy }),
       capabilities: {
         edit, suggest: rights.comment, decide: edit, comment: rights.comment,
-        submit: rights.author && (status === 'draft' || status === 'changesRequested'),
+        submit,
         approve: review, requestChanges: review, withdraw: rights.author && frozen(status),
         ...(stages && { reassign: !!round && aligned && rights.author && status === 'submitted' && canReassign(round, latest!.version) }),
         publish: aligned && rights.publisher && status === 'approved' && !!reviewedBy && !!submittedBy && reviewedBy !== submittedBy,
@@ -95,27 +102,36 @@ export class Workflow extends ReviewContext {
 
   async get(): Promise<LiveWorkflow> {
     const { state, round } = await this.snapshot();
+    const { workflow } = this.session;
+    let result = state;
     if (round && (state.capabilities.approve || state.capabilities.publish)) {
-      const required = round.stages.filter(stage => state.capabilities.publish || stage.status === 'current');
-      const allowed = await this.resolve(required).catch(() => undefined);
+      const required = round.stages.flatMap(seats).filter(s => state.capabilities.publish
+        ? s.status === 'approved' : s.reviewerId === this.session.author).map(s => s.reviewerId!);
+      const allowed = await this.resolve(round, required).catch(() => undefined);
       // A withdrawal, change of assignment or even a replacement with a
       // private document may have committed during the directory lookup.
       const fresh = await this.snapshot();
-      if (fresh.state.version !== state.version || fresh.state.headRevision !== state.headRevision ||
-        fresh.state.headHash !== state.headHash || !allowed?.every(readableBy(this.session, fresh.source.content))) {
+      const unchangedSeat = state.capabilities.approve && fresh.state.capabilities.approve &&
+        mayMergeVote(fresh.decisions, state.version, this.session.author);
+      if ((fresh.state.version !== state.version && !unchangedSeat) || fresh.state.headRevision !== state.headRevision ||
+        fresh.state.headHash !== state.headHash || allowed?.length !== required.length ||
+        !allowed.every(readableBy(this.session, fresh.source.content))) {
         fresh.state.capabilities.approve = fresh.state.capabilities.requestChanges = fresh.state.capabilities.publish = false;
       }
-      return fresh.state;
+      result = fresh.state;
     }
-    return state;
+    if (result.capabilities.submit && workflow?.templates) result.templates = templateChoices(workflow);
+    return result;
   }
 
-  async reviewers({ docId, stageId, query = '', limit = 20 }: LiveReviewerQuery): Promise<LiveReviewerPage> {
-    const canSelect = (state: LiveWorkflow) => state.stages?.some(s => s.id === stageId &&
-      (state.capabilities.submit || (state.capabilities.reassign && s.version === null)));
+  async reviewers({ docId, stageId, templateId, query = '', limit = 20 }: LiveReviewerQuery): Promise<LiveReviewerPage> {
+    const canSelect = (state: LiveWorkflow) => state.capabilities.submit
+      ? route(this.session.workflow!, templateId)?.some(s => s.id === stageId)
+      : state.capabilities.reassign && templateId === state.templateId &&
+        state.stages?.some(s => s.id === stageId && s.version === null);
     const before = await this.snapshot();
     if (!canSelect(before.state)) throw Errors.notFound('Reviewer directory');
-    const candidates = await directory(this.session, stageId, query, limit);
+    const candidates = await directory(this.session, stageId, query, limit, undefined, templateId);
     return this.db.transaction().setIsolationLevel('serializable').execute(async tx => {
       const source = await this.source(tx);
       const { state } = await this.state(tx, source);
@@ -124,18 +140,21 @@ export class Workflow extends ReviewContext {
       excluded.add(this.session.author);
       if (state.capabilities.reassign) {
         excluded.add(state.submittedBy!);
-        for (const s of state.stages!) excluded.add(s.reviewerId!);
+        for (const s of state.stages!.flatMap(seats)) excluded.add(s.reviewerId!);
       }
       const targets = candidates.filter(c => !excluded.has(c.userId)).filter(readableBy(this.session, source.content))
         .map(({ userId }) => ({ userId }));
-      return { docId, stageId, reviewPolicy: state.reviewPolicy, headRevision: source.revision, headHash: source.hash,
+      return { docId, stageId, ...(templateId && { templateId }), reviewPolicy: policyId(this.session.workflow!, templateId),
+        headRevision: source.revision, headHash: source.hash,
         version: state.version, targets };
     });
   }
 
-  private async resolve(stages: StageRecord['stages']): Promise<LiveEditActor[] | undefined> {
-    const actors = await Promise.all(stages.map(stage => directory(this.session, stage.id, '', 1, stage.reviewerId!)));
-    return actors.every(result => result.length === 1) ? actors.flat() : undefined;
+  private async resolve(round: StageRecord, ids: readonly string[]) {
+    const actors = await Promise.all(round.stages.flatMap(stage => seats(stage)
+      .filter(s => ids.includes(s.reviewerId!))
+      .map(s => directory(this.session, stage.id, '', 1, s.reviewerId!, round.templateId))));
+    return actors.flat();
   }
 
   async list({ docId, beforeVersion, limit = 20 }: LiveWorkflowCursor): Promise<LiveWorkflowPage> {
@@ -153,11 +172,15 @@ export class Workflow extends ReviewContext {
         verifyDecision(rows, i, verified);
         if (row.hash !== hashes.get(Number(row.revision))) throw new Error('Workflow history snapshot mismatch');
       }
-      return { docId, more: rows.length > count, events: rows.slice(0, count).map(row => ({
-        ...(row.stage_record && { stages: stageRecord(row.stage_record)!.stages }),
-        version: row.version, action: row.action, author: row.author, revision: Number(row.revision),
-        hash: row.hash, note: row.note, createdAt: Number(row.created_at),
-      })) };
+      return { docId, more: rows.length > count, events: rows.slice(0, count).map(row => {
+        const record = stageRecord(row.stage_record);
+        return {
+          ...(record && { stages: record.stages }),
+          ...(record?.templateId && { templateId: record.templateId, templateLabel: record.templateLabel }),
+          version: row.version, action: row.action, author: row.author, revision: Number(row.revision),
+          hash: row.hash, note: row.note, createdAt: Number(row.created_at),
+        };
+      }) };
     });
   }
 
@@ -165,28 +188,40 @@ export class Workflow extends ReviewContext {
    * transaction retry. Recheck the exact head and authority after resolving. */
   private async prepare(input: LiveWorkflowWrite) {
     const { author, workflow } = this.session;
-    const { state, round } = await this.snapshot();
-    if (state.version !== input.version || state.headRevision !== input.baseRevision ||
-      state.headHash !== input.baseHash || !state.capabilities[input.action]) return undefined;
-    const { action, version } = input;
+    const { state, round, decisions, source } = await this.snapshot();
+    const { action, templateId } = input;
+    const { version } = state;
+    if (version >= MAX_VERSION || state.headRevision !== input.baseRevision ||
+      state.headHash !== input.baseHash || !state.capabilities[action]) return undefined;
+    if (version !== input.version && ((action !== 'approve' && action !== 'requestChanges') ||
+      !mayMergeVote(decisions, input.version, author))) return undefined;
     let next: StageRecord | undefined;
     if (action === 'submit') {
-      if (input.reviewPolicy !== state.reviewPolicy) return undefined;
-      if (workflow!.stages) {
-        next = beginRound(workflow!, input.reviewerIds ?? [], author, version + 1);
+      if (input.reviewPolicy !== policyId(workflow!, templateId)) return undefined;
+      if (workflow!.stages || workflow!.templates) {
+        next = beginRound(workflow!, input.reviewerIds ?? [], author, version + 1, 0, templateId);
         if (!next) return undefined;
       } else if (input.reviewerIds) return undefined;
     } else if (round) {
-      next = advanceRound(round, action, author, version + 1, input.stageId, input.reviewerId);
-      if (!next || next.stages.some(s => s.reviewerId === state.submittedBy)) return undefined;
+      next = advanceRound(round, input, author, version + 1, 0);
+      if (!next || next.stages.flatMap(seats).some(s => s.reviewerId === state.submittedBy)) return undefined;
     }
-    const current = next?.stages.find(s => s.status === 'current')?.reviewerId;
-    const audience = await this.audience(input, RECIPIENT_LIMIT - (current ? 1 : 0));
-    const required = next?.stages.filter(stage => action !== 'withdraw' && (action === 'submit' || action === 'publish' ||
-      stage.id === input.stageId || stage.reviewerId === current || stage.version === version + 1)) ?? [];
-    const assignments = await this.resolve(required);
-    if (!assignments) return undefined;
-    return { next, current, assignments, audience };
+    // A partial vote advances the document workflow without assigning a
+    // second task to peers who are already reviewing the same text.
+    const current = next?.stages.flatMap(seats).filter(s =>
+      s.status === 'current' && (s.activeSince ?? next.activeSince) === version + 1).map(s => s.reviewerId!) ?? [];
+    const required = next?.stages.flatMap(seats).filter(slot =>
+      action === 'submit' || (action === 'publish' && slot.status === 'approved') ||
+      slot.reviewerId === input.reviewerId || slot.version === version + 1).map(s => s.reviewerId!) ?? [];
+    const assignments = next ? (await this.resolve(next, [...required, ...current]))
+      .filter(readableBy(this.session, source.content)) : [];
+    const admitted = new Set(assignments.map(actor => actor.userId));
+    if (!required.every(id => admitted.has(id))) return undefined;
+    const active = current.filter(id => admitted.has(id));
+    const activated = next?.stages.find(s => s.status === 'current');
+    if (action === 'approve' && activated && current.length && active.length < (activated.quorum ?? 1)) return undefined;
+    const audience = await this.audience({ ...input, version }, RECIPIENT_LIMIT - active.length);
+    return { version, active, assignments, audience, next };
   }
 
   private async audience(input: LiveWorkflowWrite, limit: number): Promise<LiveEditActor[]> {
@@ -212,12 +247,23 @@ export class Workflow extends ReviewContext {
   }
 
   async write(input: LiveWorkflowWrite, limits: { maxEntries: number; maxBytes: number }): Promise<Outcome> {
+    // Only approvals by *other* members of the very same group can make
+    // prepare obsolete and still permit this vote. Each retry consumes at
+    // least one seat, so this loop is bounded even under sustained writes.
+    for (let i = 0; i < MAX_GROUP; i++) {
+      const outcome = await this.writeOnce(input, limits);
+      if (outcome) return outcome;
+    }
+    return conflict;
+  }
+
+  private async writeOnce(input: LiveWorkflowWrite, limits: { maxEntries: number; maxBytes: number }) {
     const { corpus, path, author, workflow, roles } = this.session;
     const { version, operationId, baseRevision, baseHash, action, note = null } = input;
-    const command = { corpus, path, author, operation_id: operationId, version: version + 1,
+    const command = { corpus, path, author, operation_id: operationId,
       revision: baseRevision, hash: baseHash, action, note };
     const plan = await this.prepare(input);
-    return withTransactionRetry(this.db, async (tx): Promise<Outcome> => {
+    return withTransactionRetry(this.db, async (tx): Promise<Outcome | undefined> => {
       let source = await this.source(tx, true);
       if (!source.stored) {
         if (!plan || action !== 'submit' || version !== 0 || baseRevision !== 0 || baseHash !== source.hash ||
@@ -227,35 +273,48 @@ export class Workflow extends ReviewContext {
       const prior = await events(tx, corpus, path).where('author', '=', author).where('operation_id', '=', operationId)
         .selectAll().executeTakeFirst();
       if (prior) {
-        if (prior.request_hash !== requestHash({ ...command, stage_record: prior.stage_record }) ||
-          !matchesAssignment(prior, input)) return conflict;
+        const rows = await events(tx, corpus, path).where('version', '<=', prior.version)
+          .selectAll().limit(MAX_DECISIONS).execute();
+        if (prior.request_hash !== requestHash({ ...command, version: prior.version, stage_record: prior.stage_record }) ||
+          !matchesAssignment(prior, input, rows[1])) return conflict;
         let expected = source.hash;
         await this.authorizePage(tx, source, [baseRevision], [], text => { expected = sha256(text); });
         if (expected !== baseHash) throw new Error('Workflow acknowledgement snapshot mismatch');
-        verifyDecision(await events(tx, corpus, path).where('version', '<=', prior.version)
-          .selectAll().limit(MAX_DECISIONS).execute(), 0);
+        verifyDecision(rows, 0);
         return { result: { success: true, version: prior.version, status: currentStatus(prior, baseRevision, baseHash) } };
       }
       if (!plan || baseRevision !== source.revision || baseHash !== source.hash) return conflict;
-      const { state } = await this.state(tx, source);
-      if (state.version !== version || !state.capabilities[action]) return conflict;
-      const { next, current, assignments, audience } = plan;
+      const { state, decisions, round } = await this.state(tx, source);
+      if (!state.capabilities[action]) return conflict;
+      if (state.version !== plan.version) {
+        if ((action === 'approve' || action === 'requestChanges') && mayMergeVote(decisions, version, author))
+          return undefined;
+        return conflict;
+      }
+      const { active, assignments, audience } = plan;
       if (!assignments.every(readableBy(this.session, source.content)) ||
         (await contributors(tx, this.session, state.publishedRevision ?? 0, assignments.map(s => s.userId))).size) return conflict;
       const snapshot = await tx.selectFrom('lumen_document_revisions').selectAll().where('corpus', '=', corpus)
         .where('path', '=', path).where('revision', '=', baseRevision).executeTakeFirstOrThrow();
       if (asRevision(snapshot).hash !== source.hash) throw new Error('Workflow snapshot differs from the edited document');
-      const receipt = { ...command, ...(next && { stage_record: JSON.stringify(next) }) };
+      // Start a deadline at activation, after any directory or lock wait.
+      const now = Date.now(), sequence = state.version + 1;
+      const next = !plan.next ? undefined : action === 'submit'
+        ? beginRound(workflow!, input.reviewerIds!, author, sequence, now, input.templateId)
+        : advanceRound(round!, input, author, sequence, now);
+      if (plan.next && !next) return conflict;
+      const receipt = { ...command, version: sequence, ...(next && { stage_record: JSON.stringify(next) }) };
       const row: WorkflowRow = {
-        ...receipt, request_hash: requestHash(receipt), created_at: Date.now(),
+        ...receipt, request_hash: requestHash(receipt), created_at: now,
         submitted_by: action === 'submit' ? author : state.submittedBy,
         reviewed_by: action === 'approve' || action === 'requestChanges' ? author : action === 'publish' ? state.reviewedBy : null,
       };
       await tx.insertInto('lumen_workflow_events').values(row).execute();
+      await scheduleReviewReminder(tx, { corpus, path, version: sequence, now, stages: next?.stages, first: next?.first });
       if (action === 'publish' && !await reservePublication(tx, { ...limits, corpus, path,
         version: row.version, content: snapshot.content })) throw new PublicationConflict();
       const recipients = audience.filter(readableBy(this.session, source.content)).map(actor => actor.userId);
-      if (current) recipients.push(current);
+      recipients.push(...active);
       const delivery = await recordWorkflowNotifications(tx, { corpus, path, author, version: row.version,
         revision: baseRevision, action, createdAt: row.created_at }, recipients);
       return { result: { success: true, version: row.version, status: currentStatus(row, baseRevision, baseHash) }, delivery };

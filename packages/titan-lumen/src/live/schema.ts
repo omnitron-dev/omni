@@ -136,6 +136,32 @@ export interface InboxRow {
   workflow_seen: number | null;
 }
 
+export interface ReminderTask {
+  corpus: string;
+  path: string;
+  recipient: string;
+  stage_id: string;
+  round: number;
+  version: number;
+  remind_at: number;
+  ready_at: number;
+  due_at: number;
+}
+
+export interface ReminderDelivery {
+  corpus: string;
+  path: string;
+  recipient: string;
+  stage_id: string;
+  round: number;
+  workflow_version: number;
+  workflow_seen: number;
+  sent_at: number;
+  document_hash: string;
+  position: number;
+  id: string;
+}
+
 export interface LumenAuthoringDatabase {
   lumen_publication_locks: { corpus: string };
   lumen_publications: { corpus: string; path: string; version: number; bytes: number };
@@ -150,5 +176,7 @@ export interface LumenAuthoringDatabase {
   lumen_discussion_actions: DiscussionActionRow;
   lumen_notifications: NotificationRow;
   lumen_inbox: InboxRow;
+  lumen_reminder_tasks: ReminderTask;
+  lumen_reminder_deliveries: ReminderDelivery;
   lumen_inbox_heads: { corpus: string; recipient: string; position: number };
 }

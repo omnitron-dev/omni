@@ -1,11 +1,11 @@
 import { Errors } from '@omnitron-dev/titan/errors';
-import { withTransactionRetry, type Kysely, type Transaction } from '@omnitron-dev/titan-database';
+import { sql, withTransactionRetry, type Kysely, type Transaction } from '@omnitron-dev/titan-database';
 import type {
   LiveInboxBoundary, LiveInboxCursor, LiveInboxItem, LiveInboxKey, LiveInboxPage, LiveReadReceipt, LiveWorkflowOptions,
 } from '../types.js';
 import { UUID } from './channels.js';
 import { readReceipt } from './inbox-receipts.js';
-import { assignedStage } from './stages.js';
+import { assignedStage, stageRecord } from './stages.js';
 import { asRevision, MAX_DOCUMENT_BYTES } from './revisions.js';
 import type { LumenAuthoringDatabase } from './schema.js';
 
@@ -30,8 +30,18 @@ export function validateCenter(input: LiveInboxCursor | LiveInboxKey | LiveInbox
     throw Errors.badRequest('Invalid inbox key, cursor or page size');
 }
 
-function deliveries(tx: Tx, { corpus, recipient }: Principal) {
-  return tx.selectFrom('lumen_inbox as i')
+/** Both streams use the same commit-ordered inbox heads. Keep migration 008
+ * rows and their one-delivery-per-action constraint intact. */
+function pointers(tx: Tx, { corpus, recipient }: Principal) {
+  const columns = ['corpus', 'recipient', 'path', 'position', 'id', 'document_hash'] as const;
+  return tx.selectFrom('lumen_inbox').where('corpus', '=', corpus).where('recipient', '=', recipient)
+    .select(columns).select(['notification_id', 'workflow_version', 'workflow_seen', sql<number | null>`null`.as('sent_at')])
+    .unionAll(tx.selectFrom('lumen_reminder_deliveries').where('corpus', '=', corpus).where('recipient', '=', recipient)
+      .select(columns).select([sql<number | null>`null`.as('notification_id'), 'workflow_version', 'workflow_seen', 'sent_at']));
+}
+
+function deliveries(tx: Tx, principal: Principal) {
+  return tx.selectFrom(pointers(tx, principal).as('i'))
     .innerJoin('lumen_documents as h', join => join
       .onRef('i.corpus', '=', 'h.corpus').onRef('i.path', '=', 'h.path'))
     .leftJoin('lumen_notifications as n', join => join
@@ -44,18 +54,21 @@ function deliveries(tx: Tx, { corpus, recipient }: Principal) {
       .onRef('d.corpus', '=', 'n.corpus').onRef('d.path', '=', 'n.path').onRef('d.id', '=', 'n.thread_id'))
     .leftJoin('lumen_workflow_events as w', join => join
       .onRef('i.corpus', '=', 'w.corpus').onRef('i.path', '=', 'w.path').onRef('i.workflow_version', '=', 'w.version'))
-    .where('i.corpus', '=', corpus).where('i.recipient', '=', recipient)
-    .select(['i.id', 'i.path', 'i.notification_id', 'i.workflow_version', 'i.workflow_seen',
+    // A sibling's vote advances the workflow version but leaves a pending
+    // reviewer's original inbox row and its deadline in force.
+    .leftJoin('lumen_workflow_events as active', join => join
+      .onRef('active.corpus', '=', 'w.corpus').onRef('active.path', '=', 'w.path')
+      .onRef('active.revision', '=', 'h.revision').onRef('active.hash', '=', 'h.hash')
+      .onRef('active.revision', '=', 'w.revision')
+      .on(eb => eb('active.version', '=', eb.selectFrom('lumen_workflow_events as last')
+        .whereRef('last.corpus', '=', 'w.corpus').whereRef('last.path', '=', 'w.path')
+        .select('last.version').orderBy('last.version', 'desc').limit(1))))
+    .select(['i.id', 'i.path', 'i.notification_id', 'i.workflow_version', 'i.workflow_seen', 'i.sent_at',
       'h.bytes', 'h.revision as head', 'h.hash as head_hash',
       'n.kind', 'n.thread_id', 'n.seen', 'n.version', 'a.created_at', 'a.author', 'a.reply',
       'a.revision', 'a.anchor_revision as original_anchor', 'd.anchor_revision', 'd.created_revision', 'd.body',
       'w.action', 'w.created_at as event_time', 'w.revision as event_revision', 'w.author as event_author', 'w.hash as event_hash'])
-    .select(eb => eb.case().when(eb.and([
-      eb('w.revision', '=', eb.ref('h.revision')),
-      eb('w.version', '=', eb.selectFrom('lumen_workflow_events as last')
-        .whereRef('last.corpus', '=', 'w.corpus').whereRef('last.path', '=', 'w.path')
-        .select('last.version').orderBy('last.version', 'desc').limit(1)),
-    ])).then(eb.ref('w.stage_record')).else(null).end().as('active_stage'))
+    .select(['active.stage_record as active_stage', 'active.version as active_version'])
     .orderBy('i.position', 'desc');
 }
 type Delivery = Awaited<ReturnType<ReturnType<typeof deliveries>['execute']>>[number];
@@ -64,10 +77,13 @@ const snapshotKey = (path: string, revision: number) => revision + '/' + path;
 function asItem(row: Delivery, principal: Principal): LiveInboxItem {
   const common = { id: row.id, docId: row.path };
   if (row.workflow_version !== null) {
-    const stageLabel = assignedStage(row.active_stage, principal.recipient, principal.workflow, principal.roles);
+    const stageLabel = assignedStage(row.active_stage, principal.recipient, principal.workflow, principal.roles,
+      row.workflow_version, row.sent_at !== null, row.active_version ?? 0);
+    const dueAt = stageLabel ? stageRecord(row.active_stage)?.stages.find(stage => stage.status === 'current')?.dueAt : undefined;
     return { ...common, version: row.workflow_version, author: row.event_author!, read: row.workflow_seen === 1,
-      kind: 'workflow', createdAt: Number(row.event_time), revision: Number(row.event_revision), action: row.action!,
-      ...(stageLabel && { stageLabel }) };
+      kind: 'workflow', createdAt: Number(row.sent_at ?? row.event_time), revision: Number(row.event_revision), action: row.action!,
+      ...(stageLabel && { stageLabel }), ...(dueAt !== undefined && { dueAt }),
+      ...(row.sent_at !== null && { reminder: true as const }) };
   }
   return { ...common, author: row.author!, version: row.version!, kind: row.kind!, read: row.seen === 1,
     body: row.version === 1 ? row.body! : row.reply!, threadId: row.thread_id!, createdAt: Number(row.created_at) };
@@ -139,7 +155,7 @@ export class Inbox {
   constructor(private readonly db: Kysely<LumenAuthoringDatabase>, private readonly scope: Principal) {}
 
   private async page(tx: Tx, { before, limit = 20, id, unreadOnly, boundary, documentHash, readDocuments }: Query, lock = false) {
-    const { corpus, recipient, workflow, postgres } = this.scope;
+    const { workflow, postgres } = this.scope;
     let query = deliveries(tx, this.scope);
     if (!workflow) query = query.where('i.workflow_version', 'is', null);
     if (documentHash !== undefined) query = query.where('i.document_hash', '=', documentHash);
@@ -147,8 +163,7 @@ export class Inbox {
       .where(eb => eb.or([eb('n.seen', '=', 1), eb('i.workflow_seen', '=', 1)]));
     if (id !== undefined) query = query.where('i.id', '=', id);
     if (unreadOnly) query = query.where(eb => eb.or([eb('n.seen', '=', 0), eb('i.workflow_seen', '=', 0)]));
-    const tokens = tx.selectFrom('lumen_inbox').select('position')
-      .where('corpus', '=', corpus).where('recipient', '=', recipient);
+    const tokens = tx.selectFrom(pointers(tx, this.scope).as('cursors')).select('position');
     if (before !== undefined) query = query.where('i.position', '<', tokens.where('id', '=', before));
     if (boundary !== undefined) query = query.where('i.position', '<=', tokens.where('id', '=', boundary));
     if (lock && postgres) query = query.forUpdate('h');
@@ -172,7 +187,8 @@ export class Inbox {
       const cursor = 'id' in input ? { id: input.id, limit: 1 } : { ...input, unreadOnly: true, limit: 50 };
       const { visible, next } = await this.page(tx, cursor, true);
       const comments = visible.filter(row => row.seen === 0);
-      const events = visible.filter(row => row.workflow_seen === 0);
+      const events = visible.filter(row => row.workflow_seen === 0 && row.sent_at === null);
+      const reminders = visible.filter(row => row.workflow_seen === 0 && row.sent_at !== null);
       const changed: LiveReadReceipt[] = [];
       if (comments.length) {
         const marked = await tx.updateTable('lumen_notifications').set({ seen: 1 })
@@ -186,6 +202,12 @@ export class Inbox {
           .where('corpus', '=', corpus).where('recipient', '=', recipient).where('workflow_seen', '=', 0)
           .where('id', 'in', events.map(row => row.id)).returning(['path', 'workflow_version']).execute();
         changed.push(...marked.map(row => readReceipt(row.path, null, row.workflow_version!)));
+      }
+      if (reminders.length) {
+        const marked = await tx.updateTable('lumen_reminder_deliveries').set({ workflow_seen: 1 })
+          .where('corpus', '=', corpus).where('recipient', '=', recipient).where('workflow_seen', '=', 0)
+          .where('id', 'in', reminders.map(row => row.id)).returning(['path', 'workflow_version']).execute();
+        changed.push(...marked.map(row => readReceipt(row.path, null, row.workflow_version, true)));
       }
       return { success: visible.length > 0, changed, updated: changed.length, ...(next && { next }) };
     }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 });

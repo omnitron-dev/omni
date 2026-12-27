@@ -10,12 +10,15 @@ the same saved Markdown, revision and SHA-256 hash.
 Run the [authoring migrations](README.md#authorization-and-editing) in order.
 Append `lumenWorkflowMigration` (`lumen_007_workflow`) after 006 and
 `lumenInboxMigration` (`lumen_008_inbox`) after 007. Follow those with
-`lumenStageMigration` (`lumen_009_stages`). PostgreSQL and file-backed
+`lumenStageMigration` (`lumen_009_stages`) and `lumenReminderMigration`
+(`lumen_010_reminders`) before starting the current server. PostgreSQL and file-backed
 SQLite use the same contract. Existing files and database revisions begin
 as drafts. No content is implicitly published. Migration 007 refuses to
 discard a nonempty decision log on downgrade. Migration 009 adds a nullable
 snapshot to the log. Previous decision hashes and published copies remain
-valid. You can roll back 009 until the first assigned round is recorded.
+valid. Migration 010 refuses to remove pending or delivered reminders.
+After rolling it back, you can roll back 009 until the first assigned round
+is recorded. Keep older writers offline once you enable parallel review.
 
 ```ts
 import { LumenModule } from '@omnitron-dev/titan-lumen';
@@ -135,7 +138,7 @@ separate authorization failure.
 
 ## Assign independent reviewers
 
-Omitting `stages` keeps the single independent decision shown above. To
+Omitting both `stages` and `templates` keeps the single independent decision shown above. To
 require a sequence, add ordered stages and a directory adapter to
 `liveEdit.workflow`. Every assigned person needs a configured reviewer role
 and one of the roles for their stage. The application directory must return
@@ -226,9 +229,9 @@ same decision fields. Reassignment advances the workflow version, retains
 completed approvals and invalidates a previous reviewer's stale command.
 Each submission allows at most 16 transfers. At that limit the author can
 still withdraw and submit a new round. This bounds verification of a
-published copy to at most 26 events.
+published copy to at most 34 events across a route with 16 votes.
 
-The server rechecks all assigned reviewers before publication. If a
+The server rechecks everyone whose approval counts before publication. If a
 completed reviewer loses eligibility, restore the grant or withdraw and
 resubmit. After a policy change, old frozen decisions remain readable and
 withdrawable. Their `reviewPolicy` still describes the recorded stages.
@@ -236,11 +239,121 @@ After withdrawal the draft exposes the current policy. New approvals and publica
 under the new policy. Already published copies keep their original review
 history. Keep synchronized policies on every server.
 
-The current reviewer receives a personal [inbox task](INBOX.md) even
-without a separate recipient resolver. `stageLabel` indicates the active
-assignment. A transfer also refreshes the active task when a future stage
-changes. The inbox never grants permission to decide. Always reload the
-workflow and check current capabilities before offering the action.
+## Select a template and collect parallel votes
+
+The host can provide up to 16 named routes using `templates` in place of
+`stages`. Each template has a unique ID and a label with the same constraints
+as a stage. Each route accepts up to 8 stages and 16 distinct reviewers in
+total. For example, a journal can require two independent scientific votes
+before sending an article to a copy editor, but route short corrections
+directly to that editor.
+
+```ts
+const copy = { id: 'style', label: 'Copy editing', roles: ['copy-editor'] };
+const journal = {
+  authorRoles: ['author'],
+  reviewerRoles: ['reviewer'],
+  publisherRoles: ['publisher'],
+  templates: [
+    { id: 'brief', label: 'Correction', stages: [copy] },
+    {
+      id: 'article', label: 'Research article',
+      stages: [
+        { id: 'methods', label: 'Peer review', roles: ['scientist'],
+          reviewers: 3, quorum: 2, dueInMs: 604_800_000, remindBeforeMs: 86_400_000 },
+        copy,
+      ],
+    },
+  ],
+  resolveReviewers: input => directory.eligibleReviewers(input),
+} satisfies LiveWorkflowOptions;
+```
+
+The directory receives `templateId` during both search and exact checks.
+Use the same access policy for both. The server returns available templates
+to participants with `capabilities.submit`. The first is the draft default.
+The selected template determines its own `reviewPolicy`, including its ID,
+label, seat counts, thresholds and timing. When switching templates, clear
+selections and ignore outstanding lookups from the previous template.
+
+```ts
+const state = await lumen.getLiveWorkflow({ docId });
+const route = state?.templates?.find(candidate => candidate.id === 'article');
+if (!state?.capabilities.submit || !route) throw Error('Route unavailable');
+const reviewerIds: string[] = [];
+for (const stage of route.stages) {
+  const page = await lumen.listLiveReviewers({ docId, stageId: stage.id, templateId: route.id });
+  if (page.templateId !== route.id || page.reviewPolicy !== route.reviewPolicy ||
+      page.headRevision !== state.headRevision || page.headHash !== state.headHash ||
+      page.version !== state.version) throw Error('Reload the assignment form');
+  for (let i = 0; i < (stage.reviewers?.length ?? 1); i++) {
+    reviewerIds.push(await chooseReviewer(stage.label, page.targets, reviewerIds));
+  }
+}
+const submission = {
+  docId, action: 'submit' as const, operationId: crypto.randomUUID(),
+  templateId: route.id, reviewPolicy: route.reviewPolicy, reviewerIds,
+  version: state.version, baseRevision: state.headRevision, baseHash: state.headHash,
+};
+await lumen.writeLiveWorkflow(submission);
+```
+
+For this route, `reviewerIds` holds three scientists followed by the copy
+editor. Once submitted, the server records `templateId`, `templateLabel` and
+the exact stages on each decision. Include that template ID when looking up
+a replacement. Only `submit` accepts it on a write. A contributor, repeated
+ID, missing seat or stale policy cannot start a round.
+
+Each stage can have 1–8 reviewers. The default is one. The quorum defaults
+to all seats and can range from one to the number of seats. Single-reviewer
+stages retain the original wire shape. For a group, `stage.reviewerId` is
+null and `stage.reviewers` contains one entry per seat, each with
+`reviewerId`, `status` and `version`. An active seat also has `activeSince`,
+the workflow version that first activated this particular assignment.
+
+| Decision | Effect |
+| --- | --- |
+| Vote below quorum | The seat becomes `approved` with its decision version. The stage stays `current` with a null version. |
+| Vote reaching quorum | The stage becomes `approved` with that version. Remaining seats revert to `pending`. The next stage starts immediately, or the document becomes `approved`. |
+| Request changes | One current reviewer can end the round with a note. That seat and stage become `changesRequested`. Other undecided seats return to `pending`. |
+| Transfer | Supply `previousReviewerId` for a group in addition to `stageId` and the new `reviewerId`. Only an undecided seat can move. |
+| Withdraw | The history retains votes already cast. The next submission starts a new round. |
+
+The server accepts simultaneous votes from different members of the same
+active group. An intervening approval can advance the counter while the
+reviewer reads the same text. The returned version can therefore be greater
+than the submitted version plus one. A transfer, even one later reversed,
+a completed quorum or a new round invalidates the old decision. After a
+lost response retry the identical request with its original version and
+operation ID. A successful retry describes the original decision. Reload
+the workflow to display the latest overall status.
+
+## Assignments, deadlines and reminders
+
+Each active reviewer receives a personal [inbox task](INBOX.md) even without
+a separate recipient resolver. A peer's vote or a transfer in a later stage
+keeps the original task, deadline and read status intact. For submissions
+from migration 009 the first transfer preserves the latest active assignment.
+Returning a group seat to its previous reviewer creates
+a new assignment. Earlier entries remain historical. The host can still
+request separate decision notifications via `resolveRecipients`.
+`stageLabel` indicates a current task. Always reload the workflow and
+check capabilities before offering an action.
+
+Use `dueInMs` for a deadline relative to first activation. It must be a
+positive integer up to 365 days. An optional `remindBeforeMs` is a positive
+integer smaller than `dueInMs`. The activated stage exposes `dueAt` and,
+when configured, `remindAt` in Unix milliseconds. Transferring a seat or
+casting a partial vote keeps the original deadline. Missing the deadline
+does not cast a vote or change the approval threshold.
+
+Register and start Titan Scheduler before a Lumen module configured with
+reminders. The server checks due tasks on startup and every
+`reminderIntervalMs` (1,000–3,600,000 ms, default 60,000). Workers share
+the schedule in the authoring database and revalidate the current reviewer,
+policy and revision before delivery. Each reviewer can receive one reminder
+per stage and round. A reminder is a separate inbox entry with
+`reminder: true`. Browser clients use the existing inbox subscription.
 
 ## Read and verify
 

@@ -10,17 +10,22 @@ type Tx = Transaction<LumenAuthoringDatabase>;
  * A writer holding a lower number cannot commit behind a later delivery.
  * Acquire recipient rows in a stable order and retry a lost lock with the
  * enclosing document mutation. Only random keys leave this table. */
-async function append(
-  tx: Tx, corpus: string, path: string, recipients: string[],
-  notificationIds: ReadonlyMap<string, number> | null, workflowVersion: number | null
-) {
-  if (!recipients.length) return;
+export async function allocateInboxPositions(tx: Tx, corpus: string, recipients: string[]) {
   const heads = await tx.insertInto('lumen_inbox_heads')
     .values(recipients.sort().map(recipient => ({ corpus, recipient, position: 1 })))
     .onConflict(c => c.columns(['corpus', 'recipient'])
       .doUpdateSet({ position: sql<number>`lumen_inbox_heads.position + 1` }))
     .returning(['recipient', 'position']).execute();
   if (heads.length !== recipients.length) throw Errors.unavailable('Missing inbox sequence');
+  return heads;
+}
+
+async function append(
+  tx: Tx, corpus: string, path: string, recipients: string[],
+  notificationIds: ReadonlyMap<string, number> | null, workflowVersion: number | null
+) {
+  if (!recipients.length) return;
+  const heads = await allocateInboxPositions(tx, corpus, recipients);
   const document_hash = sha256(path);
   await tx.insertInto('lumen_inbox').values(heads.map(({ recipient, position }) => ({
     corpus, path, recipient, position, id: randomUUID(), document_hash,

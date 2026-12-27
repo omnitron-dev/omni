@@ -24,6 +24,7 @@ import { validateWorkflow, Workflow } from './workflow.js';
 import { validateReviewers } from './reviewers.js';
 import { publications } from './publications.js';
 import { Inbox, validateCenter } from './inbox.js';
+import { DEFAULT_REMINDER_INTERVAL, dispatchReminders, hasReminders, type ReminderScheduler } from './reminders.js';
 import { itemReceipt, validRead, type ReadSignal } from './inbox-receipts.js';
 import type { ReviewContext, ReviewSession } from './review-context.js';
 import { advanceSuggestions, Suggestions, validateSuggestionCursor, validateSuggestionWrite } from './suggestions.js';
@@ -71,8 +72,12 @@ export class LiveEditService extends EventEmitter {
   private readonly origin = randomUUID();
   private readonly observers = new Set<(signal: LiveEditSignal) => void>();
   private readonly channels?: ReturnType<typeof liveEditChannels>;
+  private readonly stopping = new AbortController();
+  private stopReminders?: () => void;
+  private reminderRun?: Promise<number>;
 
-  constructor(options?: LiveEditServiceOptions, private readonly database?: DatabaseManager, accessFilter?: AccessFilterService) {
+  constructor(options?: LiveEditServiceOptions, private readonly database?: DatabaseManager, accessFilter?: AccessFilterService,
+    private readonly scheduler?: ReminderScheduler) {
     super();
     if (options) this.channels = liveEditChannels(options.corpusId);
     this.options = options && Object.freeze({ ...options, workflow: workflowPolicy(options.workflow) });
@@ -88,6 +93,50 @@ export class LiveEditService extends EventEmitter {
   }
 
   isEnabled(): boolean { return this.options !== undefined; }
+
+  /** A single worker per live provider. Durable jobs are indexed by the
+   * authoring database, so startup also covers reminders due while offline. */
+  async onInit(): Promise<void> {
+    const policy = this.options?.workflow;
+    if (!hasReminders(policy) || this.stopReminders || this.stopping.signal.aborted) return;
+    const scheduler = this.scheduler;
+    if (!scheduler?.isRunning()) throw Errors.unavailable('Scheduled Lumen reminders require a running Titan Scheduler');
+    const every = policy?.reminderIntervalMs ?? DEFAULT_REMINDER_INTERVAL;
+    const name = 'lumen.review.' + this.origin;
+    scheduler.addInterval(name, every, async () => { await this.dispatchReviewReminders(); },
+      { preventOverlap: true, persist: false });
+    this.stopReminders = () => { scheduler.deleteJob(name); };
+    try { await this.dispatchReviewReminders(); }
+    catch (error) {
+      this.stopReminders();
+      this.stopReminders = undefined;
+      throw error;
+    }
+  }
+
+  async onDestroy(): Promise<void> {
+    this.stopping.abort();
+    this.stopReminders?.();
+    this.stopReminders = undefined;
+    await this.reminderRun;
+  }
+
+  /** Server-side maintenance entry point. Never exposed by Netron. */
+  async dispatchReviewReminders(): Promise<number> {
+    const policy = this.options?.workflow;
+    if (!policy || !hasReminders(policy) || this.stopping.signal.aborted) return 0;
+    if (this.reminderRun) return this.reminderRun;
+    const signal = this.stopping.signal;
+    this.reminderRun = this.connection().then(db => dispatchReminders(db, {
+      signal, policy, corpus: this.options!.corpusId,
+      postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
+      canRead: (content, roles) => this.canReadWorkflow(roles) &&
+        this.accessFilter.canReadEntireDocument(content, [...roles], extractDocumentAccess(content)),
+      notify: (path, recipient) => this.notifyAuthor(path, recipient),
+      failed: () => this.database?.logger.warn('Could not deliver a due Lumen reminder. It will be checked again.'),
+    })).finally(() => { this.reminderRun = undefined; });
+    return this.reminderRun;
+  }
 
   workflowEnabled(): boolean { return !!this.options?.workflow; }
 
@@ -129,8 +178,18 @@ export class LiveEditService extends EventEmitter {
   async revokeLiveEdits(input: { userId: string; docId?: string }): Promise<void> {
     if (typeof input?.userId !== 'string' || !input.userId || (input.docId !== undefined && !validPath(input.docId)))
       throw Errors.badRequest('Invalid author or document for revocation');
-    await this.signal({ origin: this.origin, type: 'denied', author: sha256(input.userId),
-      ...(input.docId !== undefined && { document: sha256(input.docId) }) });
+    const { userId, docId } = input;
+    // Invalidate peers even if storage is unavailable. Removing the queued
+    // row fences a directory lookup already in progress on another host.
+    await Promise.all([
+      this.signal({ origin: this.origin, type: 'denied', author: sha256(userId),
+        ...(docId !== undefined && { document: sha256(docId) }) }),
+      hasReminders(this.options?.workflow) && this.connection().then(db => {
+        const pending = db.deleteFrom('lumen_reminder_tasks')
+          .where('corpus', '=', this.options!.corpusId).where('recipient', '=', userId);
+        return (docId === undefined ? pending : pending.where('path', '=', docId)).execute();
+      }),
+    ]);
   }
 
   private async connection(): Promise<Kysely<LumenAuthoringDatabase>> {
@@ -320,7 +379,7 @@ export class LiveEditService extends EventEmitter {
 
   async listLiveReviewers(input: LiveReviewerQuery, actor: LiveEditActor, seed?: Seed): Promise<LiveReviewerPage> {
     validateReviewers(input);
-    if (!this.options?.workflow?.stages) throw Errors.notFound('Reviewer directory');
+    if (!this.options?.workflow?.stages && !this.options?.workflow?.templates) throw Errors.notFound('Reviewer directory');
     const request = { ...input };
     return (await this.review(Workflow, request.docId, actor, seed)).reviewers(request);
   }

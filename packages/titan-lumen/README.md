@@ -50,6 +50,7 @@ Without `liveEdit`, the service reads files and refuses edits. Durable authoring
 7. `lumenWorkflowMigration` records decisions and indexes the currently published revisions.
 8. `lumenInboxMigration` indexes existing notifications and stores personal workflow deliveries.
 9. `lumenStageMigration` records the ordered reviewers and their decisions for each submission.
+10. `lumenReminderMigration` stores pending reminders and their delivery receipts.
 
 On an existing database append missing migrations before enabling the new
 methods. The third migration preserves previous receipt hashes and snapshots.
@@ -57,7 +58,7 @@ Its down migration refuses to discard the source of a committed restoration.
 The fourth migration preserves all revisions. Its down migration refuses to
 drop existing discussions.
 
-Apply all nine migrations before serving new writes. Coordinate all writers
+Apply all ten migrations before serving new writes. Coordinate all writers
 when switching policies. Older servers cannot enforce approval or index
 deliveries in the shared inbox. A host that supports mentions provides an
 authorized directory with `liveEdit.resolveMentionTargets`. Ordinary replies
@@ -81,12 +82,15 @@ editing. A failed request must never be interpreted as permission to edit.
 Configure [workflow recipients](INBOX.md#enable-delivery) to notify the right
 participants on submission, withdrawal, review and publication.
 
-For sequential review, configure `liveEdit.workflow.stages` and the
-server-side `resolveReviewers` directory. Authors choose eligible reviewers
-with `listLiveReviewers`. Each stage has a different reviewer and only the
-current reviewer can decide. See [the workflow guide](WORKFLOW.md) for
-reassignment, eligibility checks at publication and migration of existing
-submissions. Without stages the existing independent review flow remains.
+Use `liveEdit.workflow.stages` for one review route or `templates` for a
+choice of routes. Provide the server-side `resolveReviewers` directory.
+Authors choose eligible reviewers with `listLiveReviewers`. Each stage
+can open to several people at once and advance on a quorum. Without
+either setting, the existing independent review flow remains.
+See [the workflow guide](WORKFLOW.md) for reassignment, eligibility checks
+at publication and migration of existing submissions. Set `dueInMs` for a
+deadline. To schedule [personal reminders](INBOX.md#set-deadlines-and-deliver-a-reminder),
+register Titan Scheduler and set `remindBeforeMs` on the stage.
 
 Use [the personal inbox](INBOX.md) on each device. Netron signals a change
 after a read receipt commits, including when the last unread item is cleared.

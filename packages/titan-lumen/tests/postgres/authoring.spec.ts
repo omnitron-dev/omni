@@ -10,7 +10,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 // Exercise the compiled package entry, including migration and public type exports.
 import {
   LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
-  lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration,
+  lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration,
   type LumenAuthoringDatabase,
 } from '@omnitron-dev/titan-lumen';
 
@@ -64,7 +64,7 @@ beforeAll(async () => {
   await expect(new LiveEditService({ corpusId: 'before-migration' }, manager).getDocument('guide.pdx')).rejects.toThrow('lumen_documents');
   await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
     lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
-    lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration,
+    lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration,
   ], {
     useTransactions: true, enforceChecksums: true,
   }).up();
@@ -88,7 +88,7 @@ describe('durable authoring on real PostgreSQL', () => {
     const settings = await sql<{ engine: string; fsync: string; sync: string }>`select version() as engine, current_setting('fsync') as fsync, current_setting('synchronous_commit') as sync`.execute(db);
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
     await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
-      lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration,
+      lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration,
     ], {
       useTransactions: true, enforceChecksums: true,
     }).up();
@@ -318,6 +318,66 @@ describe('durable authoring on real PostgreSQL', () => {
       { reviewerId: transferred.success ? alternate.userId : first.userId, status: 'approved' },
       { reviewerId: second.userId, status: 'approved' },
     ]);
+  });
+
+  it('merges parallel votes from one base, stops at quorum and replays each original receipt', async () => {
+    const reviewers = Array.from({ length: 8 }, (_, i) => ({ userId: 'peer-' + i, roles: ['peer'] }));
+    const peers = await Promise.all(reviewers.map(async (_, i) =>
+      new LiveEditService({ corpusId: 'quorum-race', workflow: {
+        authorRoles: ['admin'], reviewerRoles: ['peer'], publisherRoles: ['admin'], publicRead: true,
+        templates: [{ id: 'journal', label: 'Journal', stages: [
+          { id: 'proof', label: 'Proof', roles: ['peer'], reviewers: 8, quorum: 5 },
+        ] }],
+        resolveReviewers: ({ userIds }) => reviewers.filter(user => userIds?.includes(user.userId)),
+      } }, await connect({ coerceBigint: i % 2 === 0 }))));
+    const docId = 'journal.md', seed = 'Manuscript', base = { docId, baseRevision: 0, baseHash: hash(seed) };
+    const service = peers[0]!;
+    const { reviewPolicy } = (await service.getLiveWorkflow({ docId }, author, seed))!;
+    expect(await service.writeLiveWorkflow({ ...base, operationId: 'submit', version: 0, action: 'submit',
+      reviewerIds: reviewers.map(user => user.userId), templateId: 'journal', reviewPolicy }, author, seed))
+      .toMatchObject({ status: 'submitted' });
+    const vote = { ...base, operationId: 'decision', action: 'approve' as const, version: 1 };
+    const results = await Promise.all(peers.map((peer, i) => peer.writeLiveWorkflow(vote, reviewers[i]!)));
+    const accepted = results.filter(result => result.success);
+    expect(accepted.map(result => result.version).sort()).toEqual([2, 3, 4, 5, 6]);
+    expect(accepted.filter(result => result.status === 'approved')).toHaveLength(1);
+    for (const actor of reviewers) {
+      const inbox = await service.listLiveInbox({}, actor);
+      expect(inbox.items).toMatchObject([{ action: 'submit', version: 1 }]);
+      expect(inbox.items[0]).not.toHaveProperty('stageLabel');
+    }
+    expect(await service.writeLiveWorkflow({ ...base, operationId: 'press', version: 6, action: 'publish' }, author))
+      .toMatchObject({ status: 'published' });
+    const retry = await Promise.all(peers.map((peer, i) => peer.writeLiveWorkflow(vote, reviewers[i]!)));
+    expect(retry).toEqual(results);
+    expect((await service.listLiveWorkflow({ docId }, author)).events).toHaveLength(7);
+    expect((await peers[2]!.getPublishedDocument(docId))?.hash).toBe(base.baseHash);
+  });
+
+  it('delivers a deadline reminder exactly once across PostgreSQL workers', async () => {
+    const reviewer = { userId: 'math', roles: ['math'] };
+    const peers = await Promise.all([true, false].map(async coerceBigint =>
+      new LiveEditService({ corpusId: 'due-race', workflow: {
+        authorRoles: ['admin'], reviewerRoles: ['math'], publisherRoles: ['admin'],
+        stages: [{ id: 'proof', label: 'Check', roles: ['math'], dueInMs: 60_000, remindBeforeMs: 59_999 }],
+        resolveReviewers: () => [reviewer],
+      } }, await connect({ coerceBigint }))));
+    const docId = 'deadline.md', seed = 'Article';
+    const { reviewPolicy } = (await peers[0]!.getLiveWorkflow({ docId }, author, seed))!;
+    expect(await peers[0]!.writeLiveWorkflow({ docId, baseRevision: 0, baseHash: hash(seed), operationId: 'send',
+      version: 0, action: 'submit', reviewerIds: [reviewer.userId], reviewPolicy }, author, seed))
+      .toMatchObject({ status: 'submitted' });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const dispatch = () => Promise.all(peers.map(peer => peer.dispatchReviewReminders()));
+    expect((await dispatch()).sort()).toEqual([0, 1]);
+    expect(await dispatch()).toEqual([0, 0]);
+    const inbox = await peers[1]!.listLiveInbox({}, reviewer);
+    expect(inbox.items).toMatchObject([
+      { reminder: true, stageLabel: 'Check', dueAt: expect.any(Number), version: 1 }, { version: 1 },
+    ]);
+    expect(inbox.items[0]!.id).not.toEqual(inbox.items[1]!.id);
+    expect(await peers[1]!.markLiveInboxReadThrough({ boundary: inbox.items[0]!.id }, reviewer)).toEqual({ updated: 2 });
+    expect((await peers[0]!.listLiveInbox({ unreadOnly: true }, reviewer)).items).toEqual([]);
   });
 
   it('lets one independent connection win first ownership and each subsequent revision CAS', async () => {

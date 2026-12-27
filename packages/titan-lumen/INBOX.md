@@ -9,8 +9,8 @@ does not have to be open.
 
 Run the application’s [authoring migrations](README.md) in order through
 `lumenWorkflowMigration` (007), `lumenInboxMigration` (008) and
-`lumenStageMigration` (009). The inbox reads the nullable stage record even in
-installations without a staged review policy.
+`lumenStageMigration` (009), then `lumenReminderMigration` (010). The inbox
+reads both streams even in installations without a staged review policy.
 Coordinate the upgrade across writers. Older writers do not populate the
 cross-document index. Run the migration in the host migration transaction
 before accepting new writes.
@@ -44,6 +44,73 @@ Assign non-recycled account IDs. The server excludes the sender and
 duplicates, and requires access to the underlying document. Leaving out this
 resolver disables additional workflow recipients. When staged review is
 configured the assigned reviewer can still receive their own assignment.
+
+## Set deadlines and deliver a reminder
+
+Register `SchedulerModule.forRoot({ enabled: true })` from
+`@omnitron-dev/titan-scheduler` in the same Titan application as
+`LumenModule`. Configure the host database first. Pass the following policy
+as `liveEdit.workflow`, replacing `directory.reviewers` with the application's
+current access directory.
+
+```ts
+const workflow = {
+  authorRoles: ['editor'],
+  reviewerRoles: ['reviewer'],
+  publisherRoles: ['publisher'],
+  stages: [{
+    id: 'proof', label: 'Check proof', roles: ['math'],
+    reviewers: 3, quorum: 2,
+    dueInMs: 48 * 60 * 60_000,
+    remindBeforeMs: 4 * 60 * 60_000,
+  }],
+  reminderIntervalMs: 60_000,
+  resolveReviewers: input => directory.reviewers(input),
+} satisfies LiveWorkflowOptions;
+```
+
+The directory must honor exact `userIds` lookups for each document and
+stage. Return only currently authorized users with their current roles.
+Return an empty result for a revoked reviewer and throw for an unavailable
+directory. Only the latter is retried. On explicit revocation, update the
+host directory first and call `live.revokeLiveEdits({ userId, docId })`.
+This clears the corresponding pending task even across an in-flight lookup.
+
+- The server sets `dueAt` in Unix milliseconds when the stage becomes
+  current. A sibling's vote and a transfer keep that deadline. Each new
+  stage or review round starts its own clock. A deadline is advisory and
+  does not close voting.
+- `dueInMs` accepts integer milliseconds from 1 through 365 days. Omit
+  `remindBeforeMs` for a deadline alone. Set it to an integer strictly
+  between zero and `dueInMs` for one personal reminder at or after
+  `dueAt - remindBeforeMs`. The same keys work on template stages.
+- At dispatch the server rechecks the document, workflow version,
+  assignment, current directory roles and access to the full article.
+  Completed voters leave the queue. Quorum, withdrawal or a decision
+  cancels pending work for the closed stage. A transfer back to a reviewer
+  who was already reminded in this round and stage creates no second
+  reminder.
+- A reminder is a separate workflow item with `reminder: true`, its own
+  cursor and read state. Its `createdAt` is the delivery time. The author
+  and version identify the originating action. Only an active assignment
+  shows `stageLabel` and `dueAt`. Historical reminders remain in the
+  authorized user's history after the stage ends.
+
+Titan registers one non-overlapping interval per live provider and runs
+the same due check on startup. The default interval is 60 seconds, with
+an allowed range from 1 second through 1 hour. Each run selects up to 32
+due tasks, so load or downtime can delay delivery past the deadline.
+Outstanding tasks survive a restart. Multiple instances may run against
+the same database. The worker that consumes the pending row appends the
+inbox entry in the same transaction, then emits a private refresh. The
+database remains authoritative if delivery of that refresh is interrupted.
+The migration refuses a downgrade with pending tasks or delivered reminders.
+
+When reminders are configured, a missing or stopped scheduler fails provider
+initialization. Deadline-only policies need no scheduler. A host that builds
+`LiveEditService` directly must pass its running Titan Scheduler as the
+fourth constructor argument, await `live.onInit()`, and await
+`live.onDestroy()` before closing the scheduler or database.
 
 ## Read a page
 

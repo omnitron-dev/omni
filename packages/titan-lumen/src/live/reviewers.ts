@@ -4,11 +4,12 @@ import type { LiveEditActor, LiveReviewerQuery } from '../types.js';
 import type { ReviewSession } from './review-context.js';
 import { validPath } from './revisions.js';
 import type { LumenAuthoringDatabase } from './schema.js';
-import { matchesRoles, reviewerId, stageId } from './stages.js';
+import { matchesRoles, reviewerId, route, stageId } from './routes.js';
 
 export function validateReviewers(input: LiveReviewerQuery) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || !validPath(input.docId) ||
-    !stageId(input.stageId) || Object.keys(input).some(k => !['docId', 'stageId', 'query', 'limit'].includes(k)) ||
+    !stageId(input.stageId) || (input.templateId !== undefined && !stageId(input.templateId)) ||
+    Object.keys(input).some(k => !['docId', 'stageId', 'templateId', 'query', 'limit'].includes(k)) ||
     (input.query !== undefined && (typeof input.query !== 'string' || input.query.length > 256 ||
       !input.query.isWellFormed() || /[\p{Cc}\p{Cf}]/u.test(input.query))) ||
     (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 50)))
@@ -17,20 +18,22 @@ export function validateReviewers(input: LiveReviewerQuery) {
 
 /** Exact checks are server-side lookups, even when the client presented a
  * previously valid directory result. Never accept roles from the wire. */
-export async function directory(session: ReviewSession, stage: string, query: string, limit: number, userId?: string) {
+export async function directory(session: Pick<ReviewSession, 'corpus' | 'path' | 'author' | 'workflow'>,
+  stage: string, query: string, limit: number, userId?: string, templateId?: string) {
   const { corpus, path: docId, author, workflow } = session;
-  if (!workflow?.resolveReviewers || !workflow.stages?.some(s => s.id === stage)) throw Errors.notFound('Reviewer directory');
+  if (!workflow?.resolveReviewers || !route(workflow, templateId)?.some(s => s.id === stage))
+    throw Errors.notFound('Reviewer directory');
   let raw: readonly LiveEditActor[];
   try {
     raw = await workflow.resolveReviewers({ corpusId: corpus, docId, stageId: stage, author, query, limit,
-      ...(userId && { userIds: [userId] }) });
+      ...(templateId && { templateId }), ...(userId && { userIds: [userId] }) });
   } catch { throw Errors.unavailable('Reviewer directory unavailable'); }
   if (!Array.isArray(raw) || raw.length > limit) throw Errors.unavailable('Invalid reviewer directory response');
   const found = new Map<string, LiveEditActor>();
   for (const candidate of raw) {
     if (!candidate || !reviewerId(candidate.userId) || !Array.isArray(candidate.roles) ||
       candidate.roles.some((role: unknown) => typeof role !== 'string') ||
-      !matchesRoles(workflow, stage, candidate.roles) ||
+      !matchesRoles(workflow, stage, candidate.roles, templateId) ||
       (userId ? candidate.userId !== userId : !candidate.userId.toLowerCase().includes(query.toLowerCase()))) continue;
     found.set(candidate.userId, { userId: candidate.userId, roles: [...candidate.roles] });
   }

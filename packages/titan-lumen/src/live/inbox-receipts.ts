@@ -5,15 +5,16 @@ export type ReadSignal = Extract<LiveEditSignal, { type: 'inbox-read' }>;
 
 /** Both views already have these coordinates, including document-local reads
  * before the corpus inbox has been opened. Never send a cursor to the bus. */
-export function readReceipt(docId: string, threadId: number | null, version: number): LiveReadReceipt {
+export function readReceipt(docId: string, threadId: number | null, version: number, reminder?: boolean): LiveReadReceipt {
   return {
     document: sha256(docId), discussion: threadId !== null,
-    receipt: sha256(JSON.stringify([docId, threadId, version])),
+    receipt: sha256(JSON.stringify([docId, threadId, version, ...(reminder ? ['reminder'] : [])])),
   };
 }
 
 export function itemReceipt(item: LiveInboxItem): LiveReadReceipt {
-  return readReceipt(item.docId, item.kind === 'workflow' ? null : item.threadId, item.version);
+  return readReceipt(item.docId, item.kind === 'workflow' ? null : item.threadId, item.version,
+    item.kind === 'workflow' && item.reminder);
 }
 
 const digest = (value: unknown) => typeof value === 'string' && DIGEST.test(value);

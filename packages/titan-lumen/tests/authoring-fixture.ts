@@ -13,10 +13,22 @@ import { lumenNotificationMigration } from '../src/live/notification-migration.j
 import { lumenWorkflowMigration } from '../src/live/workflow-migration.js';
 import { lumenInboxMigration } from '../src/live/inbox-migration.js';
 import { lumenStageMigration } from '../src/live/stage-migration.js';
+import { lumenReminderMigration } from '../src/live/reminder-migration.js';
 import type { LumenAuthoringDatabase } from '../src/live/schema.js';
 import type { LiveEditActor, LiveEditServiceOptions } from '../src/types.js';
 
 const managers: DatabaseManager[] = [];
+/** The production interval runner; import it only for lifecycle tests. */
+export async function startReviewScheduler() {
+  const { SchedulerService } = await import('../../titan-scheduler/src/scheduler.service.js');
+  const { SchedulerExecutor } = await import('../../titan-scheduler/src/scheduler.executor.js');
+  const { SchedulerRegistry } = await import('../../titan-scheduler/src/scheduler.registry.js');
+  const config = { enabled: true };
+  const scheduler = new SchedulerService(new SchedulerRegistry(config), new SchedulerExecutor(config), config);
+  await scheduler.onInit();
+  return scheduler;
+}
+
 const directories: string[] = [];
 export const admin: LiveEditActor = { userId: 'verified-admin', roles: ['admin'] };
 export const writer: LiveEditActor = { userId: 'verified-public-writer', roles: ['anonymous'] };
@@ -37,7 +49,7 @@ export async function openAuthoringDatabase(filename?: string, migrate = true): 
   await manager.init();
   if (migrate) await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
     lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
-    lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration,
+    lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration,
   ], {
     useTransactions: true, advisoryLock: false, enforceChecksums: true,
   }).up();

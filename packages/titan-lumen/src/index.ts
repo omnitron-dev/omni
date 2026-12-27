@@ -22,6 +22,8 @@ export { lumenNotificationMigration } from './live/notification-migration.js';
 export { lumenWorkflowMigration } from './live/workflow-migration.js';
 export { lumenInboxMigration } from './live/inbox-migration.js';
 export { lumenStageMigration } from './live/stage-migration.js';
+export { lumenReminderMigration } from './live/reminder-migration.js';
+export type { ReminderScheduler } from './live/reminders.js';
 export { liveEditChannels } from './live/channels.js';
 export { createRedisLiveEditBus, type RedisLiveEditBus, type RedisLiveEditBusOptions } from './live/redis-bus.js';
 export type { LumenAuthoringDatabase } from './live/schema.js';

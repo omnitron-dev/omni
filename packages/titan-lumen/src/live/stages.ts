@@ -1,78 +1,73 @@
 import type {
-  LiveReviewStage, LiveWorkflowAction, LiveWorkflowOptions, LiveWorkflowStage, LiveWorkflowWrite,
+  LiveWorkflowOptions, LiveWorkflowReviewer, LiveWorkflowStage, LiveWorkflowWrite,
 } from '../types.js';
 import type { WorkflowRow } from './schema.js';
-import { DIGEST, sha256 } from './channels.js';
-import { OPERATION_ID } from './range.js';
+import { DIGEST } from './channels.js';
+import {
+  cleanText, emptyStages, matchesRoles, MAX_GROUP, MAX_SEATS, MAX_STAGES,
+  policyId, reviewerId, route, stageId, validTiming,
+} from './routes.js';
+export { matchesRoles, policyId } from './routes.js';
 
-const MAX_STAGES = 8;
 const MAX_CHANGES = 16;
-/** Submission, up to sixteen transfers, up to eight decisions, then publish or withdraw. */
-export const MAX_DECISIONS = 2 + MAX_STAGES + MAX_CHANGES;
+/** Submission, up to sixteen transfers and sixteen votes, then publish or withdraw. */
+export const MAX_DECISIONS = 2 + MAX_SEATS + MAX_CHANGES;
 
 export interface StageRecord {
   policy: string;
   first: number;
   stages: LiveWorkflowStage[];
+  /** Start of the active assignment. A group can also replace individual seats.
+   * Kept off the public single-reviewer shape and absent in 009 histories. */
+  activeSince?: number;
+  templateId?: string;
+  templateLabel?: string;
   target?: string;
+  previous?: string;
+  /** Original base for a vote merged with intervening votes in the same group. */
+  voteBase?: number;
 }
 
-export const stageId = (id: unknown): id is string => typeof id === 'string' && OPERATION_ID.test(id);
-export const cleanText = (text: unknown, max: number): text is string => typeof text === 'string' &&
-  text.length > 0 && text.length <= max && text.trim() === text && text.isWellFormed() && !/[\p{Cc}\p{Cf}]/u.test(text);
-export const reviewerId = (id: unknown): id is string => cleanText(id, 256);
-
-export function configureStages(input: LiveWorkflowOptions, roles: (list: readonly string[]) => readonly string[]) {
-  if (input.stages === undefined && input.resolveReviewers === undefined) return undefined;
-  if (!Array.isArray(input.stages) || !input.stages.length || input.stages.length > MAX_STAGES ||
-    typeof input.resolveReviewers !== 'function') throw new TypeError('Provide 1–8 review stages and a reviewer directory');
-  const used = new Set<string>();
-  return Object.freeze([...input.stages].map((stage: LiveReviewStage) => {
-    if (!stage || !stageId(stage.id) || used.has(stage.id) || !cleanText(stage.label, 128) ||
-      Object.keys(stage).some(k => !['id', 'label', 'roles'].includes(k))) throw new TypeError('Invalid or duplicate review stage');
-    used.add(stage.id);
-    return Object.freeze({ id: stage.id, label: stage.label, roles: roles(stage.roles) });
-  }));
+export function seats(stage: LiveWorkflowStage): readonly LiveWorkflowReviewer[] {
+  return stage.reviewers ?? [stage];
+}
+export function currentReviewers(stage: LiveWorkflowStage) {
+  return seats(stage).filter(s => s.status === 'current').map(s => s.reviewerId!);
+}
+function allIds(stages: readonly LiveWorkflowStage[]) {
+  return stages.flatMap(stage => seats(stage).map(s => s.reviewerId!));
 }
 
-export function policyId(policy: LiveWorkflowOptions) {
-  if (!policy.stages) return undefined;
-  return sha256(JSON.stringify([[...policy.authorRoles].sort(), [...policy.reviewerRoles].sort(),
-    [...policy.publisherRoles].sort(), policy.stages.map(stage => [stage.id, stage.label, [...stage.roles].sort()])]));
-}
-
-export function matchesRoles(policy: LiveWorkflowOptions, id: string, roles: readonly string[]) {
-  return policy.reviewerRoles.some(role => roles.includes(role)) &&
-    !!policy.stages?.find(s => s.id === id)?.roles.some(role => roles.includes(role));
-}
-
-export function validAssignments(input: LiveWorkflowWrite) {
-  const { reviewerIds, reviewPolicy, stageId: target, reviewerId: assigned } = input;
-  if (reviewerIds === undefined ? reviewPolicy !== undefined : typeof reviewPolicy !== 'string' || !DIGEST.test(reviewPolicy))
-    return false;
-  if (input.action === 'reassign') return stageId(target) && reviewerId(assigned) && reviewerIds === undefined;
-  if (target !== undefined || assigned !== undefined) return false;
-  if (reviewerIds === undefined) return true;
-  return input.action === 'submit' && Array.isArray(reviewerIds) && reviewerIds.length > 0 && reviewerIds.length <= MAX_STAGES &&
-    [...reviewerIds].every(reviewerId) && new Set(reviewerIds).size === reviewerIds.length;
-}
-
-export function emptyStages(stages: readonly LiveReviewStage[]): LiveWorkflowStage[] {
-  return stages.map(({ id, label }) => ({ id, label, reviewerId: null, status: 'pending', version: null }));
-}
-
-export function beginRound(policy: LiveWorkflowOptions, assigned: readonly string[], author: string, version: number) {
-  if (!policy.stages || policy.stages.length !== assigned.length || assigned.includes(author)) return undefined;
-  const stages = emptyStages(policy.stages);
-  for (const [i, stage] of stages.entries()) {
-    stage.reviewerId = assigned[i]!;
-    if (i === 0) stage.status = 'current';
+function activate(stage: LiveWorkflowStage, version: number, now: number) {
+  stage.status = 'current';
+  for (const slot of stage.reviewers ?? []) {
+    slot.status = 'current';
+    slot.activeSince = version;
   }
-  return { policy: policyId(policy)!, first: version, stages };
+  if (stage.dueInMs) {
+    stage.dueAt = now + stage.dueInMs;
+    if (stage.remindBeforeMs) stage.remindAt = stage.dueAt - stage.remindBeforeMs;
+  }
 }
-
+function close(stage: LiveWorkflowStage) {
+  for (const slot of seats(stage)) if (slot.status === 'current') {
+    slot.status = 'pending';
+    delete slot.activeSince;
+  }
+}
+export function beginRound(policy: LiveWorkflowOptions, assigned: readonly string[], author: string,
+  version: number, now: number, templateId?: string): StageRecord | undefined {
+  const list = route(policy, templateId);
+  if (!list || assigned.includes(author)) return undefined;
+  const stages = emptyStages(list);
+  const slots = stages.flatMap(seats);
+  if (slots.length !== assigned.length) return undefined;
+  for (const [i, slot] of slots.entries()) slot.reviewerId = assigned[i]!;
+  activate(stages[0]!, version, now);
+  return { policy: policyId(policy, templateId)!, first: version, stages, activeSince: version,
+    ...(templateId && { templateId, templateLabel: policy.templates!.find(t => t.id === templateId)!.label }) };
+}
 function invalid(): never { throw new Error('Lumen review stage integrity check failed'); }
-
 export function stageRecord(raw?: string | null): StageRecord | undefined {
   if (raw == null) return undefined;
   if (typeof raw !== 'string' || raw.length > 32_768) invalid();
@@ -81,75 +76,149 @@ export function stageRecord(raw?: string | null): StageRecord | undefined {
   if (!record || !Number.isInteger(record.first) || record.first < 1 || typeof record.policy !== 'string' ||
     !DIGEST.test(record.policy) || !Array.isArray(record.stages) || !record.stages.length ||
     record.stages.length > MAX_STAGES || record.stages.some(s =>
-      !s || !stageId(s.id) || !cleanText(s.label, 128) || !reviewerId(s.reviewerId)) ||
-    new Set(record.stages.map(s => s.id)).size !== record.stages.length ||
-    new Set(record.stages.map(s => s.reviewerId)).size !== record.stages.length) invalid();
+      !s || !stageId(s.id) || !cleanText(s.label, 128) || !validTiming(s) ||
+      (s.reviewers === undefined ? s.quorum !== undefined : s.reviewerId !== null || !Array.isArray(s.reviewers) ||
+        s.reviewers.length < 2 || s.reviewers.length > MAX_GROUP || !Number.isInteger(s.quorum) ||
+        s.quorum! < 1 || s.quorum! > s.reviewers.length) || seats(s).some(slot => !slot || !reviewerId(slot.reviewerId))) ||
+    (record.templateId === undefined ? record.templateLabel !== undefined :
+      !stageId(record.templateId) || !cleanText(record.templateLabel, 128)) ||
+    new Set(record.stages.map(s => s.id)).size !== record.stages.length) invalid();
+  const ids = allIds(record.stages);
+  if (ids.length > MAX_SEATS || new Set(ids).size !== ids.length) invalid();
   return record;
 }
 
 export function assignedStage(raw: string | null | undefined, recipient: string,
-  policy?: LiveWorkflowOptions, roles?: readonly string[]): string | undefined {
+  policy: LiveWorkflowOptions | undefined, roles: readonly string[], eventVersion: number, reminder: boolean,
+  latestVersion: number): string | undefined {
   const record = stageRecord(raw);
-  if (!record || !policy || !roles || policyId(policy) !== record.policy) return undefined;
-  const current = record.stages.find(s => s.status === 'current' && s.reviewerId === recipient);
-  return current && matchesRoles(policy, current.id, roles) ? current.label : undefined;
+  if (!record || !policy || eventVersion < record.first || eventVersion > latestVersion ||
+    policyId(policy, record.templateId) !== record.policy) return undefined;
+  const current = record.stages.find(s => s.status === 'current' && currentReviewers(s).includes(recipient));
+  if (!current || !matchesRoles(policy, current.id, roles, record.templateId)) return undefined;
+  const since = current.reviewers?.find(slot => slot.reviewerId === recipient)?.activeSince ??
+    record.activeSince ?? latestVersion;
+  return (reminder ? eventVersion >= since : eventVersion === since) ? current.label : undefined;
 }
 
 export function canReassign(record: StageRecord, version: number): boolean {
-  const completed = record.stages.filter(s => s.status === 'approved').length;
-  return version - record.first - completed < MAX_CHANGES;
+  const votes = record.stages.flatMap(seats).filter(s => s.status === 'approved').length;
+  return version - record.first - votes < MAX_CHANGES;
 }
 
-export function advanceRound(previous: StageRecord, action: LiveWorkflowAction, author: string, version: number,
-  target?: string, replacement?: string): StageRecord | undefined {
-  const stages = previous.stages.map(s => ({ ...s }));
-  const record: StageRecord = { policy: previous.policy, first: previous.first, stages };
+type Transition = Pick<LiveWorkflowWrite, 'action' | 'stageId' | 'reviewerId' | 'previousReviewerId' | 'version'>;
+export function advanceRound(previous: StageRecord, input: Transition, author: string, version: number,
+  now: number): StageRecord | undefined {
+  const { action, stageId: target, reviewerId: replacement, previousReviewerId } = input;
+  const stages = structuredClone(previous.stages);
+  const { policy, first, templateId, templateLabel } = previous;
+  const record: StageRecord = { policy, first, stages, ...(templateId && { templateId, templateLabel }) };
   const index = stages.findIndex(s => s.status === 'current');
   const current = stages[index];
   if (action === 'withdraw') {
-    if (current) current.status = 'pending';
+    if (current) {
+      close(current);
+      current.status = 'pending';
+    }
   } else if (action === 'publish') {
     if (!stages.every(s => s.status === 'approved')) return undefined;
   } else if (action === 'reassign') {
-    const slot = stages.find(s => s.id === target);
-    if (!current || !slot || slot.version !== null || !canReassign(previous, version - 1) || !reviewerId(replacement) ||
-      replacement === author || stages.some(s => s.reviewerId === replacement)) return undefined;
+    const stage = stages.find(s => s.id === target);
+    if (!stage || stage.version !== null || !current || !canReassign(previous, version - 1) ||
+      !reviewerId(replacement) || replacement === author || allIds(stages).includes(replacement)) return undefined;
+    const slot = stage.reviewers ? stage.reviewers.find(s => s.reviewerId === previousReviewerId)
+      : previousReviewerId === undefined ? stage : undefined;
+    if (!slot || slot.version !== null) return undefined;
     slot.reviewerId = replacement;
-    record.target = slot.id;
+    if (stage.reviewers && slot.status === 'current') slot.activeSince = version;
+    record.target = stage.id;
+    if (previousReviewerId) record.previous = previousReviewerId;
   } else {
-    if (!current || current.reviewerId !== author || (action !== 'approve' && action !== 'requestChanges')) return undefined;
-    current.status = action === 'approve' ? 'approved' : 'changesRequested';
-    current.version = version;
-    if (action === 'approve' && stages[index + 1]) stages[index + 1]!.status = 'current';
+    if (!current || (action !== 'approve' && action !== 'requestChanges')) return undefined;
+    const slot = seats(current).find(s => s.reviewerId === author && s.status === 'current');
+    if (!slot) return undefined;
+    if (input.version !== version - 1) record.voteBase = input.version;
+    slot.status = action === 'approve' ? 'approved' : 'changesRequested';
+    slot.version = version;
+    delete slot.activeSince;
+    if (action === 'requestChanges' || seats(current).filter(s => s.status === 'approved').length >= (current.quorum ?? 1)) {
+      close(current);
+      current.status = slot.status;
+      current.version = version;
+      if (action === 'approve' && stages[index + 1]) activate(stages[index + 1]!, version, now);
+    }
   }
+  // Before 010 every decision created a fresh task. On the first write
+  // after upgrade the latest recorded task is still the one to keep.
+  const active = stages.find(s => s.status === 'current');
+  if (active) record.activeSince = active !== current || (target === active.id && !active.reviewers)
+    ? version : (previous.activeSince ?? version - 1);
   return record;
 }
 
-/** Replay the recorded transition without consulting a possibly changed
- * directory. The next write separately checks the live grants and policy. */
-export function verifyRound(row: WorkflowRow, prior: WorkflowRow | undefined, record: StageRecord): void {
-  if (record.stages.some(s => s.reviewerId === row.submitted_by)) invalid();
+/** A concurrent vote may pass other votes only. Pin the exact activated
+ * group at both ends, even when a replacement later restores the same ID. */
+export function mayMergeVote(rows: readonly WorkflowRow[], base: number, author: string) {
+  const gap = (rows[0]?.version ?? 0) - base;
+  if (!Number.isSafeInteger(base) || gap <= 0 || gap >= MAX_GROUP || rows[gap]?.version !== base ||
+    rows.slice(0, gap).some(row => row.action !== 'approve')) return false;
+  const active = (row: WorkflowRow) => stageRecord(row.stage_record)?.stages.find(s =>
+    s.status === 'current' && s.reviewers && currentReviewers(s).includes(author));
+  const start = active(rows[gap]!);
+  return !!start && active(rows[0]!)?.id === start.id;
+}
+
+/** Reconstruct the exact recorded decision independently of the current directory. */
+export function verifyRound(row: WorkflowRow, older: readonly WorkflowRow[], record: StageRecord): void {
+  if (allIds(record.stages).some(id => id === row.submitted_by)) invalid();
   if (row.action === 'submit') {
     if (row.author !== row.submitted_by || row.reviewed_by !== null || record.first !== row.version ||
-      record.target !== undefined || record.stages.some((s, i) => s.version !== null || s.status !== (i ? 'pending' : 'current'))) invalid();
+      (record.activeSince === undefined ? record.templateId || record.stages.some(s => s.reviewers || s.dueInMs)
+        : record.activeSince !== row.version) ||
+      record.target !== undefined || record.previous !== undefined || record.voteBase !== undefined) invalid();
+    for (const [i, stage] of record.stages.entries()) {
+      const initial = i ? 'pending' : 'current';
+      const due = !i && stage.dueInMs ? Number(row.created_at) + stage.dueInMs : undefined;
+      if (stage.version !== null || stage.status !== initial || stage.dueAt !== due ||
+        stage.remindAt !== (due && stage.remindBeforeMs ? due - stage.remindBeforeMs : undefined) ||
+        seats(stage).some(s => s.version !== null || s.status !== initial ||
+          s.activeSince !== (!i && stage.reviewers ? row.version : undefined))) invalid();
+    }
     return;
   }
+  const prior = older[0];
   const before = stageRecord(prior?.stage_record);
   if (!prior || !before || record.first >= row.version || row.version - record.first >= MAX_DECISIONS ||
     !['submit', 'approve', 'reassign'].includes(prior.action)) invalid();
-  const expected = advanceRound(before, row.action, row.author, row.version,
-    record.target, record.stages.find(stage => stage.id === record.target)?.reviewerId ?? undefined);
+  if (record.voteBase !== undefined && !mayMergeVote(older, record.voteBase, row.author)) invalid();
+  const expected = advanceRound(before, { action: row.action, version: record.voteBase ?? prior.version,
+    stageId: record.target, previousReviewerId: record.previous, reviewerId: replacementId(record, before) },
+  row.author, row.version, Number(row.created_at));
+  // A pair of pre-010 receipts has no activeSince field. Reproduce the
+  // original serialisation only here. New writes always track the task.
+  if (expected && before.activeSince === undefined && record.activeSince === undefined)
+    delete expected.activeSince;
   const reviewed = row.action === 'publish' ? prior.author :
     row.action === 'approve' || row.action === 'requestChanges' ? row.author : null;
   if (!expected || row.reviewed_by !== reviewed || JSON.stringify(expected) !== row.stage_record) invalid();
 }
 
-export function matchesAssignment(row: WorkflowRow, input: LiveWorkflowWrite) {
+function replacementId(record: StageRecord, before?: StageRecord) {
+  const target = record.stages.find(s => s.id === record.target);
+  if (!target?.reviewers) return target?.reviewerId ?? undefined;
+  const previous = before?.stages.find(s => s.id === record.target);
+  const index = previous?.reviewers?.findIndex(s => s.reviewerId === record.previous) ?? -1;
+  return target.reviewers[index]?.reviewerId ?? undefined;
+}
+
+export function matchesAssignment(row: WorkflowRow, input: LiveWorkflowWrite, before?: WorkflowRow) {
   const record = stageRecord(row.stage_record);
+  if ((record?.voteBase ?? row.version - 1) !== input.version) return false;
   if (input.action === 'submit')
-    return record?.policy === input.reviewPolicy &&
-      JSON.stringify(record?.stages.map(s => s.reviewerId)) === JSON.stringify(input.reviewerIds);
+    return record?.policy === input.reviewPolicy && record?.templateId === input.templateId &&
+      JSON.stringify(record && allIds(record.stages)) === JSON.stringify(input.reviewerIds);
   if (input.action === 'reassign')
-    return record?.target === input.stageId && record?.stages.find(s => s.id === input.stageId)?.reviewerId === input.reviewerId;
+    return !!record && record.target === input.stageId && record.previous === input.previousReviewerId &&
+      replacementId(record, stageRecord(before?.stage_record)) === input.reviewerId;
   return true;
 }

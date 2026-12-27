@@ -40,6 +40,7 @@ interface Subscription extends LiveEditSubscription {
   document: string;
   busy: boolean;
   pending?: Projections;
+  discussions?: Projections;
   expiry?: NodeJS.Timeout;
   expiresAt?: number;
   id: string;
@@ -153,7 +154,7 @@ export class LiveEditSubscriptions {
       await this.check(sub);
       if (!this.active(sub)) throw Errors.forbidden('Live edit subscription ended during admission');
       sub.busy = false;
-      if (sub.pending) this.detached(() => void this.drain(sub));
+      if (sub.pending || sub.discussions) this.detached(() => void this.drain(sub, true));
       else this.newView(sub);
       return { subscriptionId };
     } catch (error) {
@@ -256,7 +257,7 @@ export class LiveEditSubscriptions {
       void this.send(sub, type).catch(() => undefined);
   }
 
-  private send(sub: Subscription, type: 'changed' | 'closed' | 'denied'): Promise<unknown> {
+  private send(sub: Subscription, type: 'changed' | 'discussions' | 'closed' | 'denied'): Promise<unknown> {
     return sub.peer.runTask(LIVE_EDIT_TASK, { subscriptionId: sub.subscriptionId, type } satisfies LiveEditNotice);
   }
 
@@ -279,7 +280,7 @@ export class LiveEditSubscriptions {
     return sub.room.index && sameVersion(doc, sub.room.index) ? sub.room.index : new SelectionIndex(doc);
   }
 
-  private async check(sub: Subscription, projections?: Projections, presence = false): Promise<void> {
+  private async check(sub: Subscription, projections?: Projections, presence = false): Promise<AuthContext | undefined> {
     const manager = this.netron.authenticationManager;
     if (!manager || !this.connected(sub)) throw Errors.unauthorized('No current subscription authority');
     const auth = await manager.revalidateContext(sub.authority);
@@ -292,27 +293,36 @@ export class LiveEditSubscriptions {
     if (!this.active(sub) || !this.connected(sub)) throw Errors.unauthorized('Live edit subscription changed');
     if (sub.room.selections.has(sub) && acl && !acl.canAccessMethod('Lumen', 'updateLiveSelection', auth)) this.clear(sub);
     const key = JSON.stringify(auth.roles);
-    if (presence && sub.admitted?.roles === key && sub.admitted.index === sub.room.index) return;
+    if (presence && sub.admitted?.roles === key && sub.admitted.index === sub.room.index) return auth;
     const allowed = projections?.get(key) ?? this.index(sub, auth.roles);
     projections?.set(key, allowed);
     const index = await allowed;
     if (!index) throw Errors.notFound('Document');
     if (!this.active(sub) || !this.connected(sub) || expires <= Date.now())
       throw Errors.unauthorized('Live edit subscription changed');
-    if (sub.pending) return;
+    if (sub.pending) return undefined;
     if (sub.room.index && !sameVersion(sub.room.index, index)) {
       this.invalidate(sub.document);
-      return;
+      return undefined;
     }
     sub.admitted = { index: sub.room.index ??= index, roles: key };
     this.bridge?.join(sub.document, sub.admitted.index);
     sub.admission?.resolve();
     sub.admission = undefined;
+    return auth;
   }
 
   private signal(signal: LiveEditSignal): void {
     if (signal.type === 'changed') {
       this.invalidate(signal.document);
+      return;
+    }
+    if (signal.type === 'discussions') {
+      const projections: Projections = new Map();
+      for (const sub of this.rooms.get(signal.document)?.members ?? []) {
+        sub.discussions = projections;
+        if (!sub.busy) void this.drain(sub);
+      }
       return;
     }
     if (signal.type !== 'denied') return;
@@ -336,6 +346,7 @@ export class LiveEditSubscriptions {
       sub.admitted = undefined;
       sub.sequence++;
       sub.pending = projections;
+      if (sub.discussions) sub.discussions = projections;
       if (!sub.busy) void this.drain(sub);
     }
   }
@@ -345,22 +356,32 @@ export class LiveEditSubscriptions {
     this.remove(sub, code === 401 || code === 403 ? 'denied' : 'closed');
   }
 
-  /** At most one outstanding task and one pending wake-up per subscriber. */
-  private async drain(sub: Subscription): Promise<void> {
+  /** One outstanding task. Coalesce discussion wake-ups separately so that
+   * posting a reply never clears the room's text selections. */
+  private async drain(sub: Subscription, initial = false): Promise<void> {
     sub.busy = true;
+    let refreshSelections = initial;
     try {
-      while (this.active(sub) && sub.pending) {
-        const projections = sub.pending;
-        sub.pending = undefined;
-        await this.check(sub, projections);
+      while (this.active(sub) && (sub.pending || sub.discussions)) {
+        const type = sub.pending ? 'changed' : 'discussions';
+        const projections = sub.pending ?? sub.discussions;
+        if (type === 'changed') { sub.pending = undefined; refreshSelections = true; }
+        else sub.discussions = undefined;
+        const auth = await this.check(sub, projections);
+        if (type === 'discussions' && sub.pending) sub.discussions ??= sub.pending;
         if (sub.pending) continue; // Recheck a newer head before signaling.
-        if (this.active(sub) && this.connected(sub)) await this.send(sub, 'changed');
+        const acl = this.netron.authorizationManager;
+        if (type === 'discussions' && (!auth || (acl && !acl.canAccessMethod('Lumen', 'listLiveDiscussions', auth)))) continue;
+        if (this.active(sub) && this.connected(sub)) await this.send(sub, type);
         else this.remove(sub);
       }
     } catch (error) { this.fail(sub, error); }
     finally {
       sub.busy = false;
-      if (this.active(sub)) this.newView(sub);
+      if (this.active(sub)) {
+        if (refreshSelections) this.newView(sub);
+        else if (sub.needed) this.schedule(sub.room);
+      }
     }
   }
 

@@ -82,3 +82,72 @@ export const lumenRevisionHistoryMigration: Migration<LumenAuthoringDatabase> = 
     await db.schema.alterTable('lumen_document_ranges').dropColumn('restored_from').execute();
   },
 };
+
+const discussions = [
+  'lumen-authoring-v4:documents+discussion_revision:bigint:null',
+  'discussions(corpus:varchar128,path:varchar1024,id:int,version:int,author:varchar256,created_at:bigint,updated_at:bigint,body:text,resolved:int,reply_count:int,created_revision:bigint,anchor_revision:bigint,quote:text,start_offset:int?,end_offset:int?)',
+  'pk(corpus,path,id);index(corpus,path,resolved,id);fk(created_revision,anchor_revision)->revisions(restrict)',
+  'index(corpus,path,start_offset)where start_offset is not null',
+  'discussion_actions(corpus:varchar128,path:varchar1024,thread_id:int,version:int,author:varchar256,operation_id:varchar128,request_hash:varchar64,revision:bigint,anchor_revision:bigint,created_at:bigint,reply:text?)',
+  'pk(corpus,path,thread_id,version);unique(corpus,path,author,operation_id);fk(thread_id)->discussions(restrict);fk(revision,anchor_revision)->revisions(restrict)',
+].join(';');
+
+export const lumenDiscussionMigration: Migration<LumenAuthoringDatabase> = {
+  name: 'lumen_004_discussions',
+  checksum: createHash('sha256').update(discussions).digest('hex'),
+  async up(db) {
+    await db.schema.alterTable('lumen_documents').addColumn('discussion_revision', 'bigint').execute();
+    await db.schema.createTable('lumen_discussions')
+      .addColumn('corpus', 'varchar(128)', c => c.notNull())
+      .addColumn('path', 'varchar(1024)', c => c.notNull())
+      .addColumn('id', 'integer', c => c.notNull())
+      .addColumn('version', 'integer', c => c.notNull())
+      .addColumn('author', 'varchar(256)', c => c.notNull())
+      .addColumn('created_at', 'bigint', c => c.notNull())
+      .addColumn('updated_at', 'bigint', c => c.notNull())
+      .addColumn('body', 'text', c => c.notNull())
+      .addColumn('resolved', 'integer', c => c.notNull())
+      .addColumn('reply_count', 'integer', c => c.notNull())
+      .addColumn('created_revision', 'bigint', c => c.notNull())
+      .addColumn('anchor_revision', 'bigint', c => c.notNull())
+      .addColumn('quote', 'text', c => c.notNull())
+      .addColumn('start_offset', 'integer')
+      .addColumn('end_offset', 'integer')
+      .addPrimaryKeyConstraint('lumen_discussions_pk', ['corpus', 'path', 'id'])
+      .addForeignKeyConstraint('lumen_discussions_created_fk', ['corpus', 'path', 'created_revision'],
+        'lumen_document_revisions', ['corpus', 'path', 'revision'], c => c.onDelete('restrict'))
+      .addForeignKeyConstraint('lumen_discussions_anchor_fk', ['corpus', 'path', 'anchor_revision'],
+        'lumen_document_revisions', ['corpus', 'path', 'revision'], c => c.onDelete('restrict')).execute();
+    await db.schema.createIndex('lumen_discussions_status').on('lumen_discussions')
+      .columns(['corpus', 'path', 'resolved', 'id']).execute();
+    await db.schema.createIndex('lumen_discussions_anchor').on('lumen_discussions')
+      .columns(['corpus', 'path', 'start_offset']).where('start_offset', 'is not', null).execute();
+    await db.schema.createTable('lumen_discussion_actions')
+      .addColumn('corpus', 'varchar(128)', c => c.notNull())
+      .addColumn('path', 'varchar(1024)', c => c.notNull())
+      .addColumn('thread_id', 'integer', c => c.notNull())
+      .addColumn('version', 'integer', c => c.notNull())
+      .addColumn('author', 'varchar(256)', c => c.notNull())
+      .addColumn('operation_id', 'varchar(128)', c => c.notNull())
+      .addColumn('request_hash', 'varchar(64)', c => c.notNull())
+      .addColumn('revision', 'bigint', c => c.notNull())
+      .addColumn('anchor_revision', 'bigint', c => c.notNull())
+      .addColumn('created_at', 'bigint', c => c.notNull())
+      .addColumn('reply', 'text')
+      .addPrimaryKeyConstraint('lumen_discussion_actions_pk', ['corpus', 'path', 'thread_id', 'version'])
+      .addUniqueConstraint('lumen_discussion_actions_op', ['corpus', 'path', 'author', 'operation_id'])
+      .addForeignKeyConstraint('lumen_discussion_actions_thread_fk', ['corpus', 'path', 'thread_id'],
+        'lumen_discussions', ['corpus', 'path', 'id'], c => c.onDelete('restrict'))
+      .addForeignKeyConstraint('lumen_discussion_actions_revision_fk', ['corpus', 'path', 'revision'],
+        'lumen_document_revisions', ['corpus', 'path', 'revision'], c => c.onDelete('restrict'))
+      .addForeignKeyConstraint('lumen_discussion_actions_anchor_fk', ['corpus', 'path', 'anchor_revision'],
+        'lumen_document_revisions', ['corpus', 'path', 'revision'], c => c.onDelete('restrict')).execute();
+  },
+  async down(db) {
+    const used = await db.selectFrom('lumen_discussions').select('id').executeTakeFirst();
+    if (used) throw new Error('Cannot remove Lumen discussions with committed messages');
+    await db.schema.dropTable('lumen_discussion_actions').execute();
+    await db.schema.dropTable('lumen_discussions').execute();
+    await db.schema.alterTable('lumen_documents').dropColumn('discussion_revision').execute();
+  },
+};

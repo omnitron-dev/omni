@@ -21,6 +21,12 @@ import { LiveEditSubscriptions } from './live/subscriptions.js';
 import type {
   LumenModuleOptions,
   LumenServiceContract,
+  LiveDiscussion,
+  LiveDiscussionCursor,
+  LiveDiscussionKey,
+  LiveDiscussionPage,
+  LiveDiscussionResult,
+  LiveDiscussionWrite,
   LiveEditCursor,
   LiveEditPage,
   LiveEditPayload,
@@ -816,6 +822,24 @@ export class LumenService implements LumenServiceContract {
   async restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult> {
     const actor = this.requireAuthor('restoreLiveRevision');
     return this.liveEdit.restoreLiveRevision(input, actor);
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async listLiveDiscussions(cursor: LiveDiscussionCursor): Promise<LiveDiscussionPage> {
+    const actor = this.requireAuthor('listLiveDiscussions');
+    return this.withCorpusRead(() => this.liveEdit.listLiveDiscussions(cursor, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async getLiveDiscussion(key: LiveDiscussionKey): Promise<LiveDiscussion | null> {
+    const actor = this.requireAuthor('getLiveDiscussion');
+    return this.withCorpusRead(() => this.liveEdit.getLiveDiscussion(key, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async writeLiveDiscussion(input: LiveDiscussionWrite): Promise<LiveDiscussionResult> {
+    const actor = this.requireAuthor('writeLiveDiscussion');
+    return this.liveEdit.writeLiveDiscussion(input, actor, path => this.readDiskSource(path));
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })

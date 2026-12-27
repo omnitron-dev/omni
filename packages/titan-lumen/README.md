@@ -9,6 +9,7 @@ Lumen document services for Titan applications. The module exposes authorized re
 - Explicitly authorized playground execution.
 - Revision-checked editing backed by the application's database.
 - Paginated history, attributed revisions and conflict-checked restoration.
+- Threaded discussions tied to exact source passages.
 - Authenticated WebSocket notifications with cursor recovery after reconnect.
 
 ## Quick start
@@ -39,13 +40,76 @@ Without `liveEdit`, the service reads files and refuses edits. Durable authoring
 1. `lumenAuthoringMigration` creates documents and immutable snapshots.
 2. `lumenCollaborationMigration` records exact edits and operation receipts.
 3. `lumenRevisionHistoryMigration` adds the nullable restoration source to receipts.
+4. `lumenDiscussionMigration` adds a document anchor index, threads and action receipts.
 
 On an existing database append missing migrations before enabling the new
 methods. The third migration preserves previous receipt hashes and snapshots.
 Its down migration refuses to discard the source of a committed restoration.
+The fourth migration preserves all revisions. Its down migration refuses to
+drop existing discussions.
 An unavailable store or missing schema is an error.
 
 `getEditableDocument` returns the original source, revision and hash only when the caller can edit the whole document. Pass that source to Prism's `ResearchEditor.initialSource`, then save snapshot `getSource()` with `baseRevision` and `baseHash`. `saveLiveEdit` reports a conflict when those no longer match. Projected Markdown is for reading or export, not overwriting the original.
+
+## Discuss a passage
+
+Select text on a **saved** source revision. A visual editor must map its
+selection back to the original Markdown. Send the exact text and half-open
+UTF-16 offsets, including original line endings. Pick a nonblank quote of at
+most 4,096 UTF-16 units, with neither endpoint inside a surrogate pair or CRLF.
+
+```ts
+const doc = await lumen.getEditableDocument(docId);
+if (!doc) throw Error('Missing source');
+const request = {
+  action: 'create' as const, docId, operationId: crypto.randomUUID(),
+  baseRevision: doc.revision, baseHash: doc.hash,
+  from, to, quote: doc.content.slice(from, to),
+  body: 'Which assumption does this step use?',
+};
+const posted = await lumen.writeLiveDiscussion(request);
+if (posted.success) {
+  const detail = await lumen.getLiveDiscussion({ docId, id: posted.id });
+  const page = await lumen.listLiveDiscussions({ docId, status: 'open', limit: 20 });
+}
+```
+
+Each write uses a fresh `operationId` following the same syntax as a range
+edit. Keep the full request until acknowledgement. Replaying the identical
+request as that author returns its original `{ success: true, id, version }`
+even after restart. A stale version, mismatched quote, reused ID with changed
+fields or incompatible action returns `{ success: false, conflict: true }`.
+Refresh the thread and review it before submitting a new action.
+
+| Action | Fields in addition to `action`, `docId`, `operationId` |
+| --- | --- |
+| `create` | `baseRevision`, `baseHash`, `from`, `to`, `quote`, `body` |
+| `reply` | `id`, `version`, `body` on an open thread |
+| `resolve` or `reopen` | `id`, `version` of the thread |
+| `reattach` | `id`, `version`, `baseRevision`, `baseHash`, `from`, `to`, `quote` for a detached thread |
+
+- Render `body` as plain text, up to 4,000 UTF-16 units. Netron supplies
+  `author` from the authenticated user ID. Times are Unix milliseconds.
+  Every collaborator needs `lumen.documents.write` and access to the full
+  current document. Each returned message and quote also requires access
+  to its historical source. If that old context is hidden, the request
+  fails with 404 and no page data. Keep the current authorized draft.
+- List threads newest first, optionally filtered by `status` (`open` or
+  `resolved`). Continue with the last thread's `beforeId`. Get replies
+  oldest first using the last reply ID as `afterId`. Both cursors exclude
+  the boundary. Check `more` after each page. The default limit is 20,
+  the maximum is 50 and historical authorization can shorten a page.
+- Match `headRevision` and `headHash` against your saved source before
+  highlighting. Inserting at the start shifts a passage. Inserting at its
+  end leaves it unchanged. A splice inside the quote, an overlapping change,
+  a restore, a non-range save or a missing projection detaches the thread.
+  `detached: true` preserves the quote and its last manual `anchorRevision`
+  with null offsets. Only a reviewed reattachment creates a new anchor.
+  Attached offsets always refer to `headRevision`.
+- The first discussion on a file records its unchanged source as revision
+  zero. Discussion actions increment the thread version independently of
+  the document's edit history. Moving a quote during a save preserves the
+  thread version. Both updates share the document transaction.
 
 ## Review and restore a revision
 
@@ -185,7 +249,10 @@ For a custom client, follow the same order on every connection.
    the subscription was acknowledged.
 3. Wake-up and termination tasks carry only `{ subscriptionId, type }`. On `changed`,
    drain `readLiveEdits` until `more` is false. A wake-up during a read requires
-   another pass. Multiple commits may share one wake-up. On `denied`, revoke
+   another pass. Multiple commits may share one wake-up. On `discussions`,
+   reload the open discussion page and selected thread. Also refresh them
+   after document changes and reconnect. The notice carries no message,
+   author, thread ID or quote. On `denied`, revoke
    the session and discard all private state. On `closed` or disconnect,
    establish a fresh subscription before resuming.
 4. Invoke `Lumen.unsubscribeLiveEdits({ subscriptionId })` to release the

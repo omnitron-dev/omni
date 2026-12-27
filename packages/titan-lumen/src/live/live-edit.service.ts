@@ -5,11 +5,13 @@ import { Errors } from '@omnitron-dev/titan/errors';
 import { withTransactionRetry, type DatabaseManager, type Kysely, type Transaction } from '@omnitron-dev/titan-database';
 import { AccessFilterService, extractDocumentAccess } from '../access/access-filter.service.js';
 import type {
+  LiveDiscussion, LiveDiscussionCursor, LiveDiscussionKey, LiveDiscussionPage, LiveDiscussionResult, LiveDiscussionWrite,
   LiveEditActor, LiveEditCursor, LiveEditEvent, LiveEditLimits, LiveEditMode, LiveEditPage,
   LiveEditPayload, LiveEditResult, LiveEditServiceOptions, LiveEditSignal, LiveRangeEdit,
   LiveRevision, LiveRevisionKey, LiveRevisionCursor, LiveRevisionPage, LiveRevisionRestore,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
+import { advanceDiscussionAnchors, Discussions, validateDiscussionPage, validateDiscussionWrite } from './discussions.js';
 import { applyRange, rangeRecord, recordedChange, resetPage, validCursor, validRange } from './range.js';
 import { SelectionBridge, type SelectionCallbacks } from './selection-bridge.js';
 import { liveEditChannels, sha256 } from './channels.js';
@@ -41,7 +43,7 @@ function bounded(value: number | undefined, fallback: number, maximum: number, l
 }
 function asDocument(row: DocumentRow): DocumentState { return { ...asRevision(row), origin: row.origin, seedHash: row.seed }; }
 function historyRow(row: DocumentRow): RevisionRow {
-  const { origin: _origin, seed: _seed, ...revision } = row;
+  const { origin: _origin, seed: _seed, discussion_revision: _projected, ...revision } = row;
   return revision;
 }
 
@@ -82,7 +84,8 @@ export class LiveEditService extends EventEmitter {
   /** Separate from the process-local full edit event. Only hashes leave this instance. */
   observeLiveEdits(notify: (signal: LiveEditSignal) => void, connection?: (available: boolean) => void): () => void {
     const bridge = this.options?.bus?.subscribeToChannel(this.channels!.edits, ({ data }) => {
-      if (data && data.origin !== this.origin && (data.type === 'changed' || data.type === 'denied')) notify(data);
+      if (data && data.origin !== this.origin &&
+        (data.type === 'changed' || data.type === 'discussions' || data.type === 'denied')) notify(data);
     });
     const unwatch = connection && this.options?.bus?.watchConnection?.(connection);
     this.observers.add(notify);
@@ -261,6 +264,38 @@ export class LiveEditService extends EventEmitter {
     return (await this.versions({ ...key }, actor, seed))?.revisions[0] ?? null;
   }
 
+  private async discussions(path: string, actor: LiveEditActor, source?: Seed): Promise<Discussions> {
+    const db = await this.connection();
+    return new Discussions(db, {
+      corpus: this.options!.corpusId, path, author: actor?.userId,
+      postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
+      maxDocumentBytes: this.limits.maxDocumentBytes, seed: await this.seed(db, path, source),
+      authorize: text => this.authorize(text, actor),
+    });
+  }
+
+  async listLiveDiscussions(cursor: LiveDiscussionCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveDiscussionPage> {
+    validateDiscussionPage(cursor, false);
+    const request = { ...cursor };
+    return (await this.discussions(request.docId, actor, seed)).list(request);
+  }
+
+  async getLiveDiscussion(key: LiveDiscussionKey, actor: LiveEditActor, seed?: Seed): Promise<LiveDiscussion | null> {
+    validateDiscussionPage(key, true);
+    const request = { ...key };
+    return (await this.discussions(request.docId, actor, seed)).get(request);
+  }
+
+  async writeLiveDiscussion(input: LiveDiscussionWrite, actor: LiveEditActor, seed?: Seed): Promise<LiveDiscussionResult> {
+    validateDiscussionWrite(input);
+    const request = { ...input };
+    const store = await this.discussions(request.docId, actor, seed);
+    const { result, changed } = await store.write(request);
+    if (changed) void this.signal({ origin: this.origin, type: 'discussions', document: sha256(request.docId) })
+      .catch(error => this.database!.logger.error({ error }, 'A committed Lumen discussion could not publish its invalidation'));
+    return result;
+  }
+
   /** A page observes one snapshot. A missing DB document is handled by the
    * published service, which alone can verify the current revision-zero file. */
   async readLiveEdits(cursor: LiveEditCursor, actor: LiveEditActor): Promise<LiveEditPage | undefined> {
@@ -377,7 +412,7 @@ export class LiveEditService extends EventEmitter {
     const { event, ...result } = await withTransactionRetry(db, async (transaction): Promise<LiveEditResult & { event?: LiveEditEvent }> => {
       const head = transaction.selectFrom('lumen_documents').selectAll().where('corpus', '=', this.options!.corpusId)
         .where('path', '=', request.docId);
-      const lock = (request.mode === 'range' || request.mode === 'restore') && this.database!.getDialect(this.options!.connectionName) === 'postgres';
+      const lock = this.database!.getDialect(this.options!.connectionName) === 'postgres';
       const existing = await (lock ? head.forUpdate() : head).executeTakeFirst();
       const current = existing && asDocument(existing);
       const content = current?.content ?? initialContent ?? '';
@@ -437,10 +472,12 @@ export class LiveEditService extends EventEmitter {
         origin: existing?.origin ?? (initialContent === undefined ? 'created' : 'disk'), seed: existing?.seed ?? sha256(content),
       };
       if (existing) {
+        if (existing.discussion_revision != null) row.discussion_revision = row.revision;
         const updated = await transaction.updateTable('lumen_documents').set(row).where('corpus', '=', row.corpus)
           .where('path', '=', row.path).where('revision', '=', payload.baseRevision).where('hash', '=', payload.baseHash)
           .returning('revision').executeTakeFirst();
         if (!updated) return this.conflict(transaction, payload, actor, restoredFrom);
+        await advanceDiscussionAnchors(transaction, existing, payload.mode === 'range' && restoredFrom === undefined ? payload : undefined);
       } else {
         const inserted = await transaction.insertInto('lumen_documents').values(row)
           .onConflict(conflict => conflict.columns(['corpus', 'path']).doNothing()).returning('revision').executeTakeFirst();

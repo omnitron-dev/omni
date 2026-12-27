@@ -310,6 +310,36 @@ function redisFixture() {
 }
 
 describe('Redis transport between independent Titan Events buses', () => {
+  it('forwards only an opaque discussion notice while preserving the remote author selection', async () => {
+    const { redis, attach } = redisFixture();
+    const a = await endpoint(await attach()), b = await endpoint(await attach(), a.filename);
+    await a.create();
+    const alice = await a.connect('alice'), bob = await b.connect('bob');
+    await alice.move(position);
+    await vi.waitFor(() => expect(bob.peers()).toMatchObject([position]));
+    const author = bob.peers()![0]!;
+    const request = {
+      docId, action: 'create' as const, operationId: 'comment-redis-1',
+      baseHash: position.hash, baseRevision: 1, from: 0, to: 7, quote: 'Private', body: 'Discuss the method',
+    };
+    const post = () => alice.socket.invoke('Lumen', 'writeLiveDiscussion', [request]);
+    const saved = await post();
+    expect(saved).toMatchObject({ success: true, version: 1 });
+    await vi.waitFor(() => expect(bob.notices.filter(n => n.type === 'discussions')).toEqual([
+      { type: 'discussions', subscriptionId: bob.subscriptionId },
+    ]));
+    expect(await post()).toEqual(saved);
+    const publications = redis.publish.mock.calls.filter(([, message]) =>
+      (message as { type: string }).type === 'discussions');
+    expect(publications).toEqual([
+      [liveEditChannels(corpusId).edits, { type: 'discussions', origin: expect.any(String), document: hash(docId) }, 'editor-redis'],
+    ]);
+    expect(bob.peers()).toEqual([author]);
+    expect(await bob.socket.invoke('Lumen', 'listLiveDiscussions', [{ docId }])).toMatchObject({
+      headRevision: 1, threads: [{ author: 'alice', body: request.body, quote: 'Private' }],
+    });
+  });
+
   it('closes views during a gap and waits for confirmed subscription before a new authenticated session', async () => {
     const { redis, clients, attach } = redisFixture();
     const first = await attach(), second = await attach();

@@ -140,6 +140,75 @@ export interface LiveRevisionRestore extends LiveRevisionKey {
   operationId: string;
 }
 
+export interface LiveDiscussionCursor {
+  docId: string;
+  status?: 'open' | 'resolved';
+  beforeId?: number;
+  limit?: number;
+}
+
+export interface LiveDiscussionKey {
+  docId: string;
+  id: number;
+  afterId?: number;
+  limit?: number;
+}
+
+export interface LiveReply {
+  id: number;
+  author: string;
+  createdAt: number;
+  body: string;
+}
+
+export interface LiveThread extends LiveReply {
+  version: number;
+  updatedAt: number;
+  resolved: boolean;
+  replyCount: number;
+  quote: string;
+  /** Offsets on the returned head, or null after the original selection is lost. */
+  from: number | null;
+  to: number | null;
+  anchorRevision: number;
+  detached: boolean;
+}
+
+interface DiscussionHead {
+  docId: string;
+  headRevision: number;
+  headHash: string;
+  more: boolean;
+}
+
+export interface LiveDiscussionPage extends DiscussionHead {
+  threads: LiveThread[];
+}
+
+export interface LiveDiscussion extends DiscussionHead {
+  thread: LiveThread;
+  replies: LiveReply[];
+}
+
+interface LiveQuote {
+  baseRevision: number;
+  baseHash: string;
+  from: number;
+  to: number;
+  quote: string;
+}
+
+export type LiveDiscussionWrite = { docId: string; operationId: string } & (
+  | LiveQuote & { action: 'create'; body: string }
+  | { id: number; version: number } & (
+    | { action: 'reply'; body: string }
+    | { action: 'resolve' | 'reopen' }
+    | LiveQuote & { action: 'reattach' }
+  )
+);
+
+export type LiveDiscussionResult = { success: true; id: number; version: number } | { success: false; conflict: true };
+
 export interface LiveEditSubscription {
   /** One fresh ID per subscription, scoped to its authenticated WebSocket peer. */
   subscriptionId: string;
@@ -160,13 +229,13 @@ export interface LiveSelectionUpdate extends LiveEditSubscription {
 export type LiveSelectionResult = { success: true } | { success: false; conflict: true };
 export type LiveSelectionPeer = LiveSelection & { id: string };
 export type LiveEditNotice = LiveEditSubscription & (
-  | { type: 'changed' | 'denied' | 'closed' }
+  | { type: 'changed' | 'discussions' | 'denied' | 'closed' }
   | { type: 'presence'; peers: readonly LiveSelectionPeer[] }
 );
 
 /** Cross-instance invalidations contain only opaque identifiers. */
 export type LiveEditSignal = { origin: string } & (
-  | { type: 'changed'; document: string }
+  | { type: 'changed' | 'discussions'; document: string }
   | { type: 'denied'; author: string; document?: string }
 );
 
@@ -273,6 +342,9 @@ export interface LumenServiceContract {
   listLiveRevisions(cursor: LiveRevisionCursor): Promise<LiveRevisionPage>;
   getLiveRevision(key: LiveRevisionKey): Promise<LiveRevision | null>;
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
+  listLiveDiscussions(cursor: LiveDiscussionCursor): Promise<LiveDiscussionPage>;
+  getLiveDiscussion(key: LiveDiscussionKey): Promise<LiveDiscussion | null>;
+  writeLiveDiscussion(input: LiveDiscussionWrite): Promise<LiveDiscussionResult>;
   subscribeLiveEdits(input: LiveEditSubscription & { docId: string }): Promise<LiveEditSubscription>;
   updateLiveSelection(input: LiveSelectionUpdate): Promise<LiveSelectionResult>;
   unsubscribeLiveEdits(input: LiveEditSubscription): Promise<{ success: true }>;

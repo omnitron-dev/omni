@@ -7,7 +7,7 @@ import { DatabaseManager } from '@omnitron-dev/titan-database';
 import { MigrationRunner } from '@omnitron-dev/titan-database/migration';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { LiveEditService } from '../src/live/live-edit.service.js';
-import { lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration } from '../src/live/migration.js';
+import { lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration } from '../src/live/migration.js';
 import type { LumenAuthoringDatabase } from '../src/live/schema.js';
 import type { LiveEditActor, LiveEditServiceOptions } from '../src/types.js';
 
@@ -31,7 +31,7 @@ export async function openAuthoringDatabase(filename?: string, migrate = true): 
   managers.push(manager);
   await manager.init();
   if (migrate) await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
-    lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration,
+    lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration,
   ], {
     useTransactions: true, advisoryLock: false, enforceChecksums: true,
   }).up();

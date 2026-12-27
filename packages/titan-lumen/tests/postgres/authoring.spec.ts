@@ -9,7 +9,7 @@ import { MigrationRunner } from '@omnitron-dev/titan-database/migration';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 // Exercise the compiled package entry, including migration and public type exports.
 import {
-  LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration,
+  LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration,
   type LumenAuthoringDatabase,
 } from '@omnitron-dev/titan-lumen';
 
@@ -62,7 +62,7 @@ beforeAll(async () => {
   const manager = await connect();
   await expect(new LiveEditService({ corpusId: 'before-migration' }, manager).getDocument('guide.pdx')).rejects.toThrow('lumen_documents');
   await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
-    lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration,
+    lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration,
   ], {
     useTransactions: true, enforceChecksums: true,
   }).up();
@@ -85,7 +85,7 @@ describe('durable authoring on real PostgreSQL', () => {
     const db = await manager.getConnection<LumenAuthoringDatabase>();
     const settings = await sql<{ engine: string; fsync: string; sync: string }>`select version() as engine, current_setting('fsync') as fsync, current_setting('synchronous_commit') as sync`.execute(db);
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
-    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration], {
+    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration], {
       useTransactions: true, enforceChecksums: true,
     }).up();
     expect(await db.selectFrom('lumen_documents').selectAll().execute()).toEqual([]);
@@ -96,6 +96,39 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(inspected.Mounts).toMatchObject([{ Type: 'bind', Source: dataDirectory, Destination: '/var/lib/postgresql/data' }]);
     for (const resources of [{ cpus: 0 }, { cpus: Number.NaN }, { memoryBytes: 1 }, { pidsLimit: -1 }])
       await expect(docker.createContainer({ image: 'postgres:16-alpine', resources })).rejects.toThrow(RangeError);
+  });
+
+  it('serializes concurrent first discussions, competing replies and document edits under the same head lock', async () => {
+    const services = await Promise.all(Array.from({ length: 4 }, async (_, i) =>
+      new LiveEditService({ corpusId: 'discussion-race' }, await connect({ coerceBigint: i % 2 === 0 }))));
+    const notice = vi.fn();
+    for (const live of services) live.observeLiveEdits(notice);
+    const docId = 'research.md', source = 'Private draft', patch = 'Private 😀 ';
+    const base = { docId, baseRevision: 0, baseHash: hash(source) };
+    const create = { ...base, action: 'create' as const, from: 0, to: 7, quote: 'Private',
+      operationId: 'first', body: 'Review this passage' };
+    const submitted = await Promise.all(services.map(api => api.writeLiveDiscussion(create, author, source)));
+    expect(submitted).toEqual(Array(4).fill({ success: true, id: 1, version: 1 }));
+    const replies = services.map((_, i) => ({ docId, action: 'reply' as const, id: 1, version: 1,
+      operationId: 'answer-' + i, body: 'Answer ' + i }));
+    const attempts = await Promise.all(services.map((api, i) => api.writeLiveDiscussion(replies[i]!, author)));
+    const winner = attempts.findIndex(result => result.success);
+    expect(attempts.filter(result => !result.success)).toHaveLength(3);
+    expect(await services[0]!.writeLiveDiscussion(replies[winner]!, author)).toEqual({ success: true, id: 1, version: 2 });
+    expect(notice).toHaveBeenCalledTimes(2);
+    const moved = await services[0]!.applyEdit({ ...base, patch, mode: 'range', from: 0, to: 0, operationId: 'prefix' }, author);
+    expect(await services[1]!.getLiveDiscussion({ docId, id: 1 }, author)).toMatchObject({
+      thread: { from: patch.length, to: patch.length + 7, anchorRevision: 1, replyCount: 1, createdAt: expect.any(Number) },
+      replies: [{ body: replies[winner]!.body, createdAt: expect.any(Number) }],
+    });
+    const [opened, reset] = await Promise.all([
+      services[2]!.writeLiveDiscussion({ ...create, operationId: 'overlap', baseHash: moved.hash!, baseRevision: 1 }, author),
+      services[3]!.applyEdit({ docId, mode: 'replace', patch: source, baseHash: moved.hash!, baseRevision: 1 }, author),
+    ]);
+    expect(reset.success).toBe(true);
+    const { threads } = await services[1]!.listLiveDiscussions({ docId }, author);
+    expect(threads).toHaveLength(opened.success ? 2 : 1);
+    for (const thread of threads) expect(thread).toMatchObject({ detached: true, from: null, to: null });
   });
 
   it('lets one independent connection win first ownership and each subsequent revision CAS', async () => {

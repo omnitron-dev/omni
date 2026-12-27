@@ -229,15 +229,23 @@ export interface StackRevalidation {
 export interface CheckoutGatewayRequest extends RuntimeStackScope {
   sourceCommit: string;
   targetCommit: string;
+  /** Explicitly include new native start times in this review. */
+  revalidate?: true;
   review?: string;
+}
+
+function hasGatewayFields(value: unknown, fields: string[]): boolean {
+  return !!value && typeof value === 'object' && !Array.isArray(value) &&
+    Reflect.ownKeys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
 }
 
 export function isCheckoutGatewayRequest(value: unknown): value is CheckoutGatewayRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const fields = ['project', 'stack', 'sourceCommit', 'targetCommit'];
   if ('review' in value) fields.push('review');
+  if ('revalidate' in value) fields.push('revalidate');
   const input = value as Partial<CheckoutGatewayRequest>;
-  return Reflect.ownKeys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key)) &&
+  return hasGatewayFields(value, fields) && (!('revalidate' in input) || input.revalidate === true) &&
     typeof input.project === 'string' && !!input.project.trim() && typeof input.stack === 'string' && !!input.stack.trim() &&
     typeof input.sourceCommit === 'string' && /^[0-9a-f]{40}$/.test(input.sourceCommit) &&
     typeof input.targetCommit === 'string' && /^[0-9a-f]{40}$/.test(input.targetCommit) && input.sourceCommit !== input.targetCommit &&
@@ -251,6 +259,53 @@ export interface CheckoutGatewayReport extends StackRevalidation {
   container: string;
   generation: string;
   operation: 'reload' | 'adopt';
+  revalidation?: Array<{ name: string; id: string; startedAt: string }>;
+}
+
+/** Docker emits UTC timestamps with up to nine fractional digits. Validate
+ * the calendar without rounding the evidence to JavaScript milliseconds. */
+export function isCheckoutGatewayStartedAt(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?Z$/.test(value)) return false;
+  const time = Date.parse(value);
+  return time > 0 && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+/** The backend binds the private execution snapshot to the digest. On both
+ * sides of RPC, require the public receipt to match this exact request. */
+export function matchesCheckoutGatewayReport(request: CheckoutGatewayRequest, report: CheckoutGatewayReport): boolean {
+  const fields = ['protocol', 'scope', 'runtime', 'previous', 'current', 'savedStart', 'currentStart', 'launch', 'containers',
+    'digest', 'applied', 'sourceCommit', 'targetCommit', 'file', 'container', 'generation', 'operation'];
+  if (request.revalidate) fields.push('revalidation');
+  const sha256 = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  if (!hasGatewayFields(report, fields) || report.protocol !== 1 ||
+      !hasGatewayFields(report.scope, ['project', 'stack']) || report.scope.project !== request.project || report.scope.stack !== request.stack ||
+      !hasGatewayFields(report.runtime, ['project', 'stack']) || typeof report.runtime.project !== 'string' || !report.runtime.project.trim() ||
+      typeof report.runtime.stack !== 'string' || !report.runtime.stack.trim() ||
+      report.sourceCommit !== request.sourceCommit || report.targetCommit !== request.targetCommit ||
+      (report.operation !== 'reload' && report.operation !== 'adopt') || typeof report.file !== 'string' ||
+      ![report.digest, report.container, report.generation, report.previous, report.current, report.savedStart, report.currentStart].every(sha256) ||
+      report.previous === report.current || !['unchanged', 'renew', 'separate-review-required'].includes(report.launch) ||
+      (report.launch === 'unchanged') !== (report.savedStart === report.currentStart) ||
+      report.applied !== (request.review !== undefined) || (request.review !== undefined && report.digest !== request.review) ||
+      !Array.isArray(report.containers)) return false;
+
+  const ids = new Set<string>(), names = new Set<string>(), changed = new Map<string, string>();
+  for (const item of report.containers) {
+    if (!hasGatewayFields(item, ['name', 'id', 'changed']) || typeof item.name !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(item.name) ||
+        !sha256(item.id) || typeof item.changed !== 'boolean' || ids.has(item.id) || names.has(item.name)) return false;
+    ids.add(item.id);
+    names.add(item.name);
+    if (item.changed) changed.set(item.id, item.name);
+  }
+  if (!changed.has(report.container)) return false;
+  if (!request.revalidate) return !('revalidation' in report) && changed.size === 1;
+  if (!Array.isArray(report.revalidation) || report.revalidation.length !== changed.size) return false;
+  for (const item of report.revalidation) {
+    if (!hasGatewayFields(item, ['name', 'id', 'startedAt']) || !changed.has(item.id) || changed.get(item.id) !== item.name ||
+        !isCheckoutGatewayStartedAt(item.startedAt)) return false;
+    changed.delete(item.id);
+  }
+  return changed.size === 0;
 }
 
 export interface PlacementProvisionIntent {

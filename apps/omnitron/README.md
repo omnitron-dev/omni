@@ -608,6 +608,42 @@ For rollback, first restore the approved A content through the project's
 normal Git workflow. Use B as the source and the resulting HEAD as the target.
 Preview and review the return independently, then repeat the preserve dry run.
 
+### When Docker restarted while the checkout changed
+
+If the gateway and its peers have the same container IDs but new native
+observations, request one joint review. Both the running backend and the CLI
+must support `--revalidate`. Use the same flag for preview and confirmation.
+
+```sh
+omnitron stack reload-gateway acme dev --from "$A" --to "$B" --revalidate
+omnitron stack reload-gateway acme dev --from "$A" --to "$B" --revalidate --review "$DIGEST"
+```
+
+Compare every changed ID and exact UTC start time with the expected restart.
+Check both infrastructure digests and the launch decision. A legacy receipt
+stores a fingerprint covering several Docker fields. It cannot establish that
+only the start time changed. This mode reviews the entire current inventory
+against the retained declaration, creation label, ownership, ingress, mounts
+and health. It rejects replacement containers and requires a changed gateway
+observation. When an earlier checkout reload exists, the gateway must have
+a later start and the same rendered OpenResty configuration.
+
+The review binds the original inventory, current observations, commits and
+worker group. An updated module may already serve traffic after a restart.
+The response alone cannot confirm the reload. The gateway must pass the same
+worker checks as a normal transition. The journal retains previous receipts.
+An interrupted confirmation requires a new preview with the same flag.
+Adoption requires the exact confirmed inventory and workers. A return to A
+keeps the current native lifetime. Omit the flag on the return unless another
+restart requires a new joint review.
+
+An older running controller can refuse a backend handoff before the replacement
+can run this command. Version 0.4.39 cannot revalidate a changed checkout and
+version 0.4.40 requires an unchanged native inventory for checkout reloads.
+If either blocks the handoff, preserve the running installation and receipts.
+Changing a label, editing a receipt or manually signalling the gateway cannot
+establish a reviewed transition.
+
 ## Starting with existing infrastructure
 
 For a newly built or previously published release on an independently owned local

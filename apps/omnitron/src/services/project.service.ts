@@ -2435,7 +2435,8 @@ export class ProjectService extends EventEmitter {
             this.infrastructurePolicy(project, stack, declaration)?.review !== savedStart)
           throw Error('Stack registration or authority changed during checkout reload');
       };
-      const prior: { digest: string; start?: string } = { digest: owner.reviewRevalidation(runtime).digest };
+      const original = owner.reviewRevalidation(runtime);
+      const prior: { digest: string; start?: string } = { digest: original.digest };
       const applications = this.resolveStackApps(declaration, config).map(app => app.name);
       const execution = await gatewayExecution(this.orchestrator, runtime, applications);
       const { reviewCheckoutGateway } = await import('../infrastructure/gateway-checkout.js');
@@ -2443,7 +2444,8 @@ export class ProjectService extends EventEmitter {
       const projection: { change?: CheckoutChange; plan?: CheckoutPlan } = {};
       const start = await this.reviewStackStartIntent(project, stack, { workingTree: true, infrastructure: 'preserve' }, {
         prior, checkout: async planned => {
-          const change = { commits, root, planned, retained: owner.getDesiredContainers(), baseline: owner.gatewayBaseline(runtime) };
+          const change = { commits, root, planned, retained: owner.getDesiredContainers(), baseline: owner.gatewayBaseline(runtime),
+            ...(input.revalidate && { revalidate: original }) };
           const plan = await reviewCheckoutGateway(change);
           Object.assign(projection, { change, plan });
           return plan.observed;
@@ -2456,6 +2458,7 @@ export class ProjectService extends EventEmitter {
       const { generation, operation, binding, group } = plan;
       const launch = savedStart === start.digest ? 'unchanged' : savedStart === prior.start ? 'renew' : 'separate-review-required';
       const evidence = { scope, runtime, ...commits, file: binding.file, container: group.id, generation, operation,
+        ...(binding.renewal && { revalidation: binding.renewal.changed }),
         previous: prior.digest, current: plan.observed.digest, savedStart, currentStart: start.digest, launch } as const;
       const digest = stackDefinitionFingerprint(['omnitron/checkout-gateway/v1', registeredAt, execution, evidence]);
       const verify = async () => {
@@ -2474,7 +2477,8 @@ export class ProjectService extends EventEmitter {
           }, { change, plan, review, verify });
         });
       }
-      const containers = plan.observed.containers.map(({ name, id }) => ({ name, id, changed: id === group.id }));
+      const changed = new Set(binding.renewal?.changed.map(c => c.id) ?? [group.id]);
+      const containers = plan.observed.containers.map(({ name, id }) => ({ name, id, changed: changed.has(id) }));
       return { protocol: 1, ...evidence, containers, digest, applied: review !== undefined };
     });
   }
@@ -2617,6 +2621,8 @@ export class ProjectService extends EventEmitter {
       }
     } catch (error) {
       // Source errors may contain credential values. Evidence contains only reviewed fingerprints and controlled diagnostics.
+      if (context.checkout && error instanceof (await import('../infrastructure/existing-containers.js')).GatewayReviewRefused)
+        throw error;
       if (error instanceof DeclarationRefreshRequired) {
         report.targets.push({ node: 'preflight', reason: error.message, refreshDeclarations: candidate ? { release: candidate } : {} });
       } else {

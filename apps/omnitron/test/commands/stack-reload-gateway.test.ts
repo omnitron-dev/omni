@@ -22,6 +22,13 @@ const preview: CheckoutGatewayReport = {
   containers: [{ name: 'gateway', id: '5'.repeat(64), changed: true }], container: '5'.repeat(64), generation: '6'.repeat(64),
   sourceCommit: options.from, targetCommit: options.to, file: 'lua/check.lua', operation: 'reload',
 };
+const gateway = { name: 'gateway', id: preview.container, startedAt: '2026-11-01T01:02:03.012345678Z' };
+const cache = { name: 'cache', id: '7'.repeat(64), startedAt: '2026-11-01T01:02:04Z' };
+const database = { name: 'database', id: '8'.repeat(64), changed: false };
+const renewed = {
+  ...preview, revalidation: [cache, gateway],
+  containers: [...preview.containers, { name: cache.name, id: cache.id, changed: true }, database],
+};
 const project = { reloadCheckoutGateway: vi.fn(), revalidateStack: vi.fn(), startStack: vi.fn() };
 const audit = { record: vi.fn() };
 const rpc = new ProjectRpcService(project as never, audit as never);
@@ -72,12 +79,39 @@ it('shows the exact digest and separate launch requirement in a human preview', 
   expect(output.emitSuccess).not.toHaveBeenCalled();
 });
 
+it.each(['reload', 'adopt'] as const)('binds %s and every changed native start to one explicit review and audit', async operation => {
+  const report = { ...renewed, operation };
+  const result = { ...report, revalidation: report.revalidation.map(item => ({ ...item, native: 'private', workers: [123] })) };
+  project.reloadCheckoutGateway.mockResolvedValueOnce(result).mockResolvedValueOnce({ ...result, applied: true });
+  output.emitJson.mockReturnValueOnce(false);
+  await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, revalidate: true });
+  expect(project.reloadCheckoutGateway).toHaveBeenCalledExactlyOnceWith({ ...request, revalidate: true });
+  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(report);
+  for (const item of report.revalidation)
+    expect(output.emitInfo).toHaveBeenCalledWith(expect.stringContaining(`${item.name} · ${item.id} · started ${item.startedAt}`));
+  expect(output.emitInfo).toHaveBeenCalledWith(expect.stringContaining('--revalidate --review ' + digest));
+  expect(audit.record).not.toHaveBeenCalled();
+
+  await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, revalidate: true, review: digest });
+  expect(project.reloadCheckoutGateway).toHaveBeenNthCalledWith(2, { ...request, revalidate: true, review: digest });
+  expect(output.emitJson).toHaveBeenLastCalledWith({ ...report, applied: true });
+  expect(audit.record).toHaveBeenCalledExactlyOnceWith({
+    action: 'project.infrastructure.reload-gateway', resourceType: 'project', resourceId: report.runtime.project,
+    details: { stack: report.runtime.stack, review: digest, operation, sourceCommit: report.sourceCommit, targetCommit: report.targetCommit,
+      file: report.file, container: report.container, generation: report.generation, previous: report.previous, current: report.current,
+      launch: report.launch, revalidation: [cache, gateway] },
+  });
+  expect(project.reloadCheckoutGateway).toHaveBeenCalledTimes(2);
+});
+
 it('rejects extra inputs, absent fields, ambiguous commits and malformed reviews at the RPC boundary', async () => {
   for (const change of [
     { project: ' ' }, { stack: 1 }, { file: 'lua/check.lua' }, { operation: 'adopt' }, { force: true }, { target: [] },
     { sourceCommit: 'HEAD' }, { sourceCommit: options.from.toUpperCase() }, { targetCommit: options.from },
     { targetCommit: [options.to] }, { targetCommit: options.to + '1' }, { review: null }, { review: '' },
     { review: digest.toUpperCase() }, { review: [digest] },
+    { revalidate: undefined }, { revalidate: false }, { revalidate: null }, { revalidate: 1 }, { revalidate: 'true' },
+    { revalidate: true, revalidation: [gateway] }, { revalidate: true, review: digest, startedAt: gateway.startedAt },
   ]) await expect(rpc.reloadCheckoutGateway({ ...request, ...change } as never)).rejects.toThrow(/exact gateway review/);
   await expect(rpc.reloadCheckoutGateway(scope as never)).rejects.toThrow(/exact gateway review/);
   expect(project.reloadCheckoutGateway).not.toHaveBeenCalled();
@@ -87,17 +121,59 @@ it('rejects extra inputs, absent fields, ambiguous commits and malformed reviews
 it('rejects malformed input before contacting the daemon', async () => {
   for (const change of [{ from: 'main' }, { to: options.from }, { review: '' }])
     await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, ...change });
+  for (const revalidate of [false, undefined, 'true', 1])
+    await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, revalidate } as never);
   expect(client.service).not.toHaveBeenCalled();
   expect(process.exitCode).toBe(1);
 });
 
-it('never falls back on an older backend and never resends a lost confirmation', async () => {
+it('refuses a mismatched renewal before recording success or disclosing internal observations', async () => {
+  project.reloadCheckoutGateway.mockResolvedValueOnce({ ...preview, applied: true })
+    .mockResolvedValueOnce({ ...renewed, applied: true })
+    .mockResolvedValueOnce({ ...renewed, applied: true, revalidation: [gateway, gateway] });
+  await expect(rpc.reloadCheckoutGateway({ ...request, revalidate: true, review: digest })).rejects.toThrow(/gateway receipt/);
+  await expect(rpc.reloadCheckoutGateway({ ...request, review: digest })).rejects.toThrow(/gateway receipt/);
+  await expect(rpc.reloadCheckoutGateway({ ...request, revalidate: true, review: digest })).rejects.toThrow(/gateway receipt/);
+  expect(audit.record).not.toHaveBeenCalled();
+});
+
+it('rejects incomplete, extra or unbound restart evidence on the wire without retrying', async () => {
+  const reloadCheckoutGateway = vi.fn();
+  client.service.mockResolvedValue({ reloadCheckoutGateway });
+  const invalid = [
+    { revalidation: [] }, { revalidation: [gateway] }, { revalidation: [cache, cache] },
+    { revalidation: [gateway, { ...cache, id: database.id }] }, { revalidation: [gateway, { ...cache, name: gateway.name }] },
+    { revalidation: [gateway, cache, { ...database, startedAt: cache.startedAt }] },
+    { revalidation: [gateway, { ...cache, native: 'private' }] }, { revalidation: [null, cache] },
+    { containers: renewed.containers.slice(1), revalidation: [cache] }, { containers: [...renewed.containers, database] },
+    { containers: [...renewed.containers, { ...database, id: 'f'.repeat(64) }] },
+    { container: database.id }, { digest: 'e'.repeat(64) }, { current: preview.previous }, { extra: 'private' },
+    ...['', '2026-02-30T01:02:03Z', '2026-02-01T24:00:00Z', '2026-02-01T00:00:00.1234567890Z',
+      '2026-02-01T01:02:03', [gateway.startedAt]].map(startedAt => ({ revalidation: [{ ...gateway, startedAt }, cache] })),
+  ];
+  for (const change of invalid) {
+    reloadCheckoutGateway.mockResolvedValueOnce({ ...renewed, ...change, applied: true });
+    await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, revalidate: true, review: digest });
+  }
+  reloadCheckoutGateway.mockResolvedValueOnce(preview).mockResolvedValueOnce(renewed);
+  await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, revalidate: true });
+  await stackReloadGatewayCommand(scope.project, scope.stack, options);
+  expect(reloadCheckoutGateway).toHaveBeenCalledTimes(invalid.length + 2);
+  expect(output.emitError).toHaveBeenCalledTimes(invalid.length + 2);
+  expect(output.emitError).toHaveBeenLastCalledWith(expect.stringContaining('did not confirm'), { outcome: 'unknown' });
+  expect(output.emitJson).not.toHaveBeenCalled();
+  expect(output.emitSuccess).not.toHaveBeenCalled();
+  expect(process.exitCode).toBe(1);
+});
+
+it.each([{}, { revalidate: true }] as const)('never falls back on an older backend or resends a lost confirmation with %j', async mode => {
   project.reloadCheckoutGateway.mockRejectedValueOnce(Error("Unknown member: 'reloadCheckoutGateway'"))
     .mockRejectedValueOnce(Object.assign(Error('Socket closed'), { code: 'ECONNRESET', details: { contents: 'private' } }));
-  await stackReloadGatewayCommand(scope.project, scope.stack, options);
+  await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, ...mode });
   expect(output.emitError).toHaveBeenCalledWith(expect.stringContaining('does not support'));
-  await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, review: digest });
-  expect(output.emitError).toHaveBeenLastCalledWith(expect.stringContaining('without --review'), { outcome: 'unknown' });
+  await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, ...mode, review: digest });
+  const advice = 'revalidate' in mode ? 'with --revalidate and without --review' : 'without --review';
+  expect(output.emitError).toHaveBeenLastCalledWith(expect.stringContaining(advice), { outcome: 'unknown' });
   expect(project.reloadCheckoutGateway).toHaveBeenCalledTimes(2);
   expect(client.disconnect).toHaveBeenCalledTimes(2);
   expect(audit.record).not.toHaveBeenCalled();

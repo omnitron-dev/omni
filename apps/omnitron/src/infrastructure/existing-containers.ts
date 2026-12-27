@@ -318,18 +318,30 @@ export function reviewPreservedInventory(scope: { project: string; stack: string
   return { digest: previous.digest, containers: structuredClone(previous.containers) };
 }
 
+/** Only controlled, path-free diagnostics may cross the start review boundary. */
+export class GatewayReviewRefused extends Error {}
+
 /** A checkout already exposes the next bytes. Verify only identity, health and
  * the immutable creation labels against the incumbent inventory here. This
  * observation cannot issue a preservation receipt for the new declaration. */
 export async function verifyGatewayCreation(desired: readonly ResolvedContainer[], baseline: ExistingInfrastructureReview,
-  created: string): Promise<void> {
+  created: string, revalidate = false) {
   if (!baseline.scope || !baseline.digest || baseline.digest !== preservationDigest(desired, baseline) ||
       !/^[0-9a-f]{16}$/.test(created) || desired.filter(c => c.labels['omnitron.service'] === 'gateway').length !== 1)
     throw Error('Missing retained gateway declaration');
   const original = desired.map(c => c.labels['omnitron.service'] === 'gateway' ? { ...c, configDigest: created } : c);
-  const { review } = await inspectInventory(original, existingContainerProbes, baseline.scope, undefined, true);
-  if (!review.digest || preservationDigest(desired, review) !== baseline.digest)
-    throw Error('Gateway creation label, native inventory or health changed');
+  const { review, state } = await inspectInventory(original, existingContainerProbes, baseline.scope, undefined, true);
+  if (!state.ready || !review.digest || (!revalidate && preservationDigest(desired, review) !== baseline.digest))
+    throw new GatewayReviewRefused('Gateway creation label, native inventory or health changed');
+  // Revalidation uses exactly the same complete inventory and identity tests
+  // as stack revalidate, with only the immutable creation label projected back.
+  try {
+    reviewPreservedInventory(baseline.scope, desired, baseline, { ...review, digest: preservationDigest(desired, review) });
+  } catch {
+    throw new GatewayReviewRefused('Preserved container identities, ownership or ingress could not be verified');
+  }
+  const startedAt = new Map(review.containers.map(({ name, id }) => [id, state.services[name]?.startedAt]));
+  return { containers: review.containers, startedAt };
 }
 
 /** Project the receipt and service states from a single complete Docker observation. */

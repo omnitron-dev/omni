@@ -4,9 +4,9 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { readPrivateRecord, writePrivateRecord } from '../daemon/execution-journal.js';
-import type { ExistingInfrastructureReview, RuntimeStackScope as Scope } from '../shared/dto/project.js';
+import { isCheckoutGatewayStartedAt, type ExistingInfrastructureReview, type RuntimeStackScope as Scope } from '../shared/dto/project.js';
 import { containerSpecHash } from './container-runtime.js';
-import { preservationDigest, verifyGatewayCreation } from './existing-containers.js';
+import { GatewayReviewRefused, preservationDigest, verifyGatewayCreation } from './existing-containers.js';
 import { readGatewayCheckout } from './gateway-checkout-source.js';
 import { gatewayDelta, gatewayMount, luaFingerprint } from './gateway-lua.js';
 import { gatewayLuaModule } from './gateway-lua-pair.js';
@@ -15,11 +15,20 @@ import { observeGateway, reloadMountedGateway, type GatewayWorkers } from './gat
 import type { ResolvedContainer } from './types.js';
 
 type Commits = { sourceCommit: string; targetCommit: string };
+type Inventory = { digest: string; containers: ExistingInfrastructureReview['containers'] };
+type Renewal = {
+  original: Inventory;
+  baseline: string;
+  current: string;
+  changed: Array<{ name: string; id: string; startedAt: string }>;
+};
 type Binding = Commits & {
   scope: Scope; directory: string; native: string; created: string; from: string; to: string; file: string;
+  renewal?: Renewal;
 };
 type Receipt = Binding & {
   protocol: 1; phase: 'requested' | 'confirmed'; operation: string; group: GatewayWorkers;
+  history?: { first: string; previous: string };
 };
 
 function mountDirectory(declaration: ResolvedContainer) {
@@ -37,17 +46,25 @@ function mountDirectory(declaration: ResolvedContainer) {
   return root;
 }
 
-async function receipt(scope: Scope, id: string, native: string, directory: string) {
+async function receipt(scope: Scope, id: string, directory: string) {
   const { checkout, record, state } = gatewayLocation(scope, id);
   await checkJournalParent(state);
   if (await readGatewayReceipt(record)) throw Error('Checkout reload cannot replace a managed release receipt');
   const prior = await readGatewayReceipt<Receipt>(checkout);
   if (prior && (prior.protocol !== 1 || prior.phase !== 'confirmed' || !isDeepStrictEqual(prior.scope, scope) ||
-      prior.native !== native || prior.directory !== directory || prior.group.id !== id || prior.file !== prior.group.file ||
+      prior.directory !== directory || prior.group.id !== id || prior.file !== prior.group.file ||
       !gatewayLuaModule.test(prior.file) || !/^[a-f0-9]{16}$/.test(prior.created) || prior.from === prior.to ||
-      ![prior.operation, prior.from, prior.to, prior.group.sha256].every(value => /^[a-f0-9]{64}$/.test(value)) ||
+      ![prior.operation, prior.native, prior.from, prior.to, prior.group.sha256].every(value => /^[a-f0-9]{64}$/.test(value)) ||
       prior.sourceCommit === prior.targetCommit || ![prior.sourceCommit, prior.targetCommit].every(sha => /^[a-f0-9]{40}$/.test(sha))))
-    throw Error('Gateway checkout reload requires reconciliation');
+    throw new GatewayReviewRefused('Gateway checkout reload requires reconciliation');
+  if (prior && 'history' in prior) {
+    // Bounded work on the monitor path, regardless of the number of reloads.
+    for (const digest of new Set([prior.history?.first, prior.history?.previous])) {
+      if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest) ||
+          luaFingerprint(await readGatewayReceipt(join(state, 'checkout-' + digest + '.json'))) !== digest)
+        throw new GatewayReviewRefused('Previous gateway receipt is missing or changed');
+    }
+  }
   return prior;
 }
 
@@ -62,9 +79,9 @@ function moduleHash(files: { path: string; content: string }[], file: string) {
 export async function attestCheckoutGateway(scope: Scope, declaration: ResolvedContainer, id: string, native: string,
   label: string | undefined) {
   const directory = await fs.realpath(mountDirectory(declaration));
-  const prior = await receipt(scope, id, native, directory);
+  const prior = await receipt(scope, id, directory);
   const files = await readGatewayTree(directory);
-  if (!prior || luaFingerprint(files) !== prior.to || moduleHash(files, prior.file) !== prior.group.sha256 ||
+  if (!prior || prior.native !== native || luaFingerprint(files) !== prior.to || moduleHash(files, prior.file) !== prior.group.sha256 ||
       gatewayMount(files) !== declaration.configDigest || containerSpecHash({ ...declaration, configDigest: prior.created }) !== label ||
       !isDeepStrictEqual(prior.group, await observeGateway(id, prior.file, prior.group.sha256)))
     throw Error('Gateway checkout does not match the confirmed workers and creation receipt');
@@ -73,6 +90,8 @@ export async function attestCheckoutGateway(scope: Scope, declaration: ResolvedC
 
 export type CheckoutChange = {
   root: string; commits: Commits; retained: ResolvedContainer[]; planned: ResolvedContainer[]; baseline: ExistingInfrastructureReview;
+  /** Only supplied by the monitor on an explicit joint revalidation. */
+  revalidate?: Inventory;
 };
 export type CheckoutPlan = Awaited<ReturnType<typeof reviewCheckoutGateway>>;
 export type CheckoutTransition = {
@@ -101,26 +120,58 @@ async function inspectChange(change: CheckoutChange) {
   // JSON, which drops own undefined options on freshly resolved declarations.
   if (gateway.configDigest !== before || before === after || JSON.stringify(planned) !== JSON.stringify(projected))
     throw Error('Only the reviewed mounted gateway digest may change');
-  const { id, fingerprint: native } = member;
-  const prior = await receipt(scope, id, native, directory);
+  const { id } = member;
+  const prior = await receipt(scope, id, directory);
   const created = prior?.created ?? before;
-  await verifyGatewayCreation(retained, baseline, created);
+  const { containers, startedAt } = await verifyGatewayCreation(retained, baseline, created, !!change.revalidate);
+  const native = containers.find(c => c.id === id)!.fingerprint;
+  const observed = { ...baseline, containers };
+  observed.digest = preservationDigest(planned, observed);
   const binding: Binding = { scope, directory, native, created, from, to, file, ...commits };
-  return { id, binding, prior, sha256: moduleHash(target, file) };
+  if (change.revalidate) {
+    const original = change.revalidate;
+    if (original.digest !== preservationDigest(retained, { ...baseline, containers: original.containers }) ||
+        !isDeepStrictEqual(original.containers.map(c => c.id), baseline.containers.map(c => c.id)))
+      throw Error('Gateway revalidation requires the original preserved inventory');
+    const fingerprints = new Map(baseline.containers.map(c => [c.id, c.fingerprint]));
+    const changed = containers.flatMap(({ name, id: containerId, fingerprint }) => {
+      if (fingerprint === fingerprints.get(containerId)) return [];
+      const time = startedAt.get(containerId);
+      if (!isCheckoutGatewayStartedAt(time)) throw Error('Invalid native start generation');
+      return [{ name, id: containerId, startedAt: time }];
+    });
+    if (!changed.some(c => c.id === id)) throw new GatewayReviewRefused('Joint revalidation requires a changed gateway observation');
+    binding.renewal = { original, baseline: baseline.digest, current: observed.digest, changed };
+  }
+  return { id, binding, prior, observed, startedAt: startedAt.get(id), sha256: moduleHash(target, file) };
+}
+
+function laterStart(current: string, previous: string) {
+  // Docker emits variable-width UTC fractions. Date.parse alone drops nanoseconds.
+  const instant = (s: string) => s.slice(0, 19) + s.slice(20, -1).padEnd(9, '0');
+  return isCheckoutGatewayStartedAt(current) && isCheckoutGatewayStartedAt(previous) && instant(current) > instant(previous);
 }
 
 export async function reviewCheckoutGateway(change: CheckoutChange) {
-  const { id, binding, prior, sha256 } = await inspectChange(change);
+  const { id, binding, prior, observed, startedAt, sha256 } = await inspectChange(change);
   const group = await observeGateway(id, binding.file, sha256);
+  if (group.id !== id || group.startedAt !== startedAt) throw Error('Gateway changed after inventory inspection');
   const adopt = prior?.to === binding.to;
-  if (prior && (prior.file !== binding.file || (adopt
-    ? prior.from !== binding.from || prior.sourceCommit !== binding.sourceCommit || prior.targetCommit !== binding.targetCommit
-    : prior.to !== binding.from) || !isDeepStrictEqual({ ...prior.group, sha256 }, group)))
-    throw Error('Gateway source or previously confirmed workers changed');
-  const generation = luaFingerprint([binding, group, prior?.operation ?? null]);
-  const observed = { ...change.baseline, digest: preservationDigest(change.planned, change.baseline) };
+  if (prior) {
+    const previous = change.baseline.containers.find(c => c.id === id)!;
+    const renewed = binding.renewal && !adopt;
+    const validWorkers = renewed
+      ? laterStart(group.startedAt, prior.group.startedAt) && prior.group.configSha256 === group.configSha256
+      : isDeepStrictEqual({ ...prior.group, sha256 }, group);
+    if (!validWorkers || prior.file !== binding.file || (adopt
+      ? prior.native !== binding.native || prior.from !== binding.from || prior.sourceCommit !== binding.sourceCommit ||
+        prior.targetCommit !== binding.targetCommit || !isDeepStrictEqual(prior.renewal, binding.renewal)
+      : prior.native !== previous.fingerprint || prior.to !== binding.from))
+      throw new GatewayReviewRefused('Gateway source or previously confirmed workers changed');
+  }
+  const generation = luaFingerprint([binding, group, prior]);
   const operation = adopt ? 'adopt' as const : 'reload' as const;
-  return { binding, group, generation, operation, observed };
+  return { binding, group, generation, operation, observed, prior };
 }
 
 /** The caller holds the project, stack and monitor mutation fences. There is
@@ -139,9 +190,22 @@ export async function applyCheckoutGateway(change: CheckoutChange, plan: Checkou
       await verify();
       const { binding, prior, sha256 } = await inspectChange(change);
       if (sha256 !== plan.group.sha256 || !isDeepStrictEqual(binding, plan.binding) ||
-          plan.generation !== luaFingerprint([binding, plan.group, prior?.operation ?? null]))
+          plan.generation !== luaFingerprint([binding, plan.group, prior]))
         throw Error('Gateway changed during checkout validation');
-    }, () => writePrivateRecord(checkout, intent));
+    }, async () => {
+      // Preserve the original evidence across a second reviewed reload, including a return to A.
+      if (plan.prior) {
+        const previous = luaFingerprint(plan.prior);
+        intent.history = { first: plan.prior.history?.first ?? previous, previous };
+        const archive = join(state, 'checkout-' + previous + '.json');
+        if (!await readGatewayReceipt(archive)) await writePrivateRecord(archive, plan.prior);
+        if (!isDeepStrictEqual(await readGatewayReceipt(archive), plan.prior))
+          throw Error('Cannot preserve the previous gateway receipt');
+      }
+      if (!isDeepStrictEqual(await readGatewayReceipt(checkout), plan.prior))
+        throw Error('Gateway receipt changed before dispatch');
+      await writePrivateRecord(checkout, intent);
+    });
     if (!isDeepStrictEqual(await readPrivateRecord(checkout), intent))
       throw Error('Gateway checkout dispatch receipt changed');
     // A durable confirmation makes a lost policy update resumable by a

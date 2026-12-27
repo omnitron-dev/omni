@@ -122,7 +122,7 @@ async function checkoutFixture(engine: ExecutionEngine, repository: string, dire
 }
 
 describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux OpenResty', () => {
-  async function exercise(origin: 'managed' | 'checkout') {
+  async function exercise(origin: 'managed' | 'checkout' | 'restarted-checkout') {
     const scope = { project: 'lua-' + randomUUID(), stack: 'qa' };
     const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gateway-linux-')));
     const repository = path.join(home, 'project');
@@ -158,7 +158,7 @@ describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux Open
         await fs.writeFile(location, entry.content);
         await fs.chmod(location, Number.parseInt(entry.mode, 8));
       }
-      const checkout = origin === 'checkout' ? await checkoutFixture(engine, repository, root) : undefined;
+      const checkout = origin !== 'managed' ? await checkoutFixture(engine, repository, root) : undefined;
       if (checkout) await fs.mkdir(path.join(home, '.omnitron'), { recursive: true, mode: 0o700 });
       const bind = path.join(root, 'lua');
       const inode = (await fs.stat(bind)).ino;
@@ -178,23 +178,40 @@ describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux Open
       const label = containerSpecHash(created);
       id = await createContainer(created, { fullId: true });
       expect(id).toMatch(/^[a-f0-9]{64}$/);
-      await expect.poll(() => docker('inspect', '--format', '{{.State.Health.Status}}', id),
+      const healthy = () => expect.poll(() => docker('inspect', '--format', '{{.State.Health.Status}}', id),
         { timeout: 30_000, interval: 250 }).toBe('healthy');
+      await healthy();
       const review = await reviewExistingContainers([created], undefined, scope);
       expect(review.checks.filter(check => check.state !== 'pass')).toEqual([]);
       const member = review.containers[0];
       if (!review.digest || !member || member.id !== id) throw Error('Missing preserved gateway identity');
+      const restarted = origin === 'restarted-checkout';
+      let activeFingerprint = member.fingerprint;
+      if (checkout && restarted) {
+        // Restart only this isolated fixture. B will already serve traffic.
+        // Its response cannot stand in for the reviewed worker transition.
+        const original = await observeGateway(id, file, hash(rule(200)));
+        await checkout.switchTo(checkout.b);
+        expect(await docker('restart', '--time', '2', id)).toBe(id);
+        await healthy();
+        const [native] = await existingContainerProbes.inspect([id]);
+        if (!native || native['Id'] !== id) throw Error('Restart replaced the fixture');
+        expect(native['State'].StartedAt).not.toEqual(original.startedAt);
+        activeFingerprint = nativeFingerprint(native);
+        expect(activeFingerprint).not.toBe(member.fingerprint);
+      }
       const verify = async () => {
         const [native] = await existingContainerProbes.inspect([id]);
         if (!native || native['Id'] !== id) throw Error('Gateway container changed');
         if (native['State']?.Health?.Status !== 'healthy') throw Error('Gateway is not healthy');
-        expect(nativeFingerprint(native), 'Gateway resource fingerprint').toBe(member.fingerprint);
+        expect(nativeFingerprint(native), 'Gateway resource fingerprint').toBe(activeFingerprint);
       };
       const receipt = () => readPrivateRecord<{ phase: string; operation: string; group: GatewayWorkers }>(
         path.join(home, '.omnitron', 'gateway-reloads', id, 'selection.json'));
       const http = (route: string) => docker('exec', id, '/bin/busybox', 'wget', '-q', '-O', '-', 'http://127.0.0.1/' + route);
       const observe = (code: number) => observeGateway(id, file, hash(rule(code)));
-      const first = await observe(200);
+      const initialCode = restarted ? 201 : 200;
+      const first = await observe(initialCode);
       const check = async (code: number, text: string, signals: number, before?: GatewayWorkers) => {
         await verify();
         const group = await observe(code);
@@ -213,7 +230,7 @@ describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux Open
         return group;
       };
 
-      await check(200, 'static-A', 0);
+      await check(initialCode, 'static-A', 0);
       if (checkout) {
         const journal = path.join(home, '.omnitron', 'gateway-reloads', id, 'checkout.json');
         const changeCheckout = async (sourceCommit: string, targetCommit: string, retained: typeof created,
@@ -221,14 +238,17 @@ describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux Open
           await checkout.switchTo(targetCommit);
           const planned = declaration(), modulePath = path.join(root, file);
           const materialized = await fs.stat(modulePath);
-          const change = { root: repository, commits: { sourceCommit, targetCommit }, retained: [retained], planned: [planned], baseline };
-          // The mount already exposes the target. Old workers still serve the
-          // source, even on return to the immutable Docker creation label.
+          const strict = { root: repository, commits: { sourceCommit, targetCommit }, retained: [retained], planned: [planned], baseline };
+          const renew = restarted && signals === 1;
+          if (renew) await expect(reviewCheckoutGateway(strict)).rejects.toThrow(/native inventory/);
+          const change = { ...strict, ...(renew && { revalidate: { digest: baseline.digest!, containers: baseline.containers } }) };
+          // A restarted master may have read B. Both cases require the same
+          // receipt, one reviewed signal and the complete worker transition.
           expect((await reviewExistingContainers([planned], undefined, scope)).digest).toBeNull();
           const plan = await reviewCheckoutGateway(change);
           expect(plan.operation).toBe('reload');
           expect(plan.group).toEqual({ ...before, sha256: hash(rule(to)) });
-          expect(await http('lua')).toBe(String(from));
+          expect(await http('lua')).toBe(String(renew ? to : from));
           const operation = luaFingerprint([change.commits, plan.generation, plan.observed.digest]);
           await applyCheckoutGateway(change, plan, operation, verify);
           await confirmCheckoutGateway({ change, plan, review: operation, verify });
@@ -248,7 +268,7 @@ describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux Open
           expect(await receipt()).toBeNull();
           expect(await fs.stat(modulePath)).toMatchObject({ ino: materialized.ino, ctimeMs: materialized.ctimeMs });
           expect(await fs.readFile(modulePath, 'utf8')).toBe(rule(to));
-          expect(await attestGatewayModule(scope, planned, id, member.fingerprint, label)).toBe(true);
+          expect(await attestGatewayModule(scope, planned, id, activeFingerprint, label)).toBe(true);
           const accepted = await reviewExistingContainers([planned], undefined, scope);
           expect(accepted.digest).toBeTruthy();
           expect(accepted).toEqual(plan.observed);
@@ -256,7 +276,8 @@ describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux Open
         };
         const forward = await changeCheckout(checkout.a, checkout.b, created, review, first, 200, 201, 1);
         const back = await changeCheckout(checkout.b, checkout.a, forward.planned, forward.accepted, forward.group, 201, 200, 2);
-        expect(back.accepted).toEqual(review);
+        const latest = { ...review, containers: [{ ...member, fingerprint: activeFingerprint }] };
+        expect(back.accepted).toEqual({ ...latest, digest: preservationDigest([created], latest) });
         return;
       }
 
@@ -345,6 +366,7 @@ describe.skipIf(process.env['OMNITRON_TEST_GATEWAY_LUA'] !== 'true')('Linux Open
     // managed receiver's unacknowledged dispatch intact through teardown.
     await exercise('managed');
     await exercise('checkout');
+    await exercise('restarted-checkout');
     // A skipped or undiscovered test must not qualify the application job.
     const evidence = process.env['OMNITRON_TEST_EVIDENCE_DIR'];
     if (evidence) {

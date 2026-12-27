@@ -12,7 +12,7 @@ import { createDaemonClient, LONG_REQUEST_TIMEOUT, isRequestTimeout } from '../d
 import { MAX_STARTUP_MS } from '../infrastructure/container-lifecycle.js';
 import { gatewayLuaModule } from '../infrastructure/gateway-lua-pair.js';
 import { FIRST_WRITE_PHYSICAL_TIMEOUT_MS, isLostRpcAcknowledgement, type IProjectRpcService, type IOmnitronNodesService } from '../shared/dto/services.js';
-import { isCheckoutGatewayRequest, stackStartRefusals, type DeploymentRecoveryInput, type ReleaseAdmission } from '../shared/dto/project.js';
+import { isCheckoutGatewayRequest, matchesCheckoutGatewayReport, stackStartRefusals, type DeploymentRecoveryInput, type ReleaseAdmission } from '../shared/dto/project.js';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { emitJson, emitError, emitStep, emitSuccess, emitInfo, isJsonMode } from './output.js';
 import { shellEscape } from '../shared/shell-escape.js';
@@ -231,12 +231,12 @@ export async function stackRevalidateCommand(project: string, stack: string, opt
 }
 
 export async function stackReloadGatewayCommand(project: string, stack: string, options: {
-  from: string; to: string; review?: string;
+  from: string; to: string; review?: string; revalidate?: true;
 }): Promise<void> {
-  const { from: sourceCommit, to: targetCommit, review } = options;
-  const request = { project, stack, sourceCommit, targetCommit, ...(review !== undefined && { review }) };
+  const { from: sourceCommit, to: targetCommit, review, revalidate } = options;
+  const request = { project, stack, sourceCommit, targetCommit, ...('revalidate' in options && { revalidate }), ...(review !== undefined && { review }) };
   if (!isCheckoutGatewayRequest(request)) {
-    emitError('Supply a project, stack, distinct full lowercase commit IDs for --from and --to, and a lowercase SHA-256 for --review if provided.');
+    emitError('Supply a project, stack and distinct full lowercase commit IDs for --from and --to. Use --revalidate without a value and --review with a lowercase SHA-256.');
     process.exitCode = 1;
     return;
   }
@@ -244,11 +244,7 @@ export async function stackReloadGatewayCommand(project: string, stack: string, 
   try {
     const service = await client.service<IProjectRpcService>('OmnitronProject');
     const report = await service.reloadCheckoutGateway(request);
-    if (report?.protocol !== 1 || report.scope?.project !== project || report.scope.stack !== stack ||
-        report.sourceCommit !== sourceCommit || report.targetCommit !== targetCommit ||
-        (report.operation !== 'reload' && report.operation !== 'adopt') || typeof report.file !== 'string' || !gatewayLuaModule.test(report.file) ||
-        ![report.digest, report.container, report.generation].every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)) ||
-        report.applied !== (review !== undefined) || (review !== undefined && report.digest !== review)) {
+    if (!matchesCheckoutGatewayReport(request, report) || !gatewayLuaModule.test(report.file)) {
       emitError('The backend did not confirm the requested gateway operation. Inspect the gateway before continuing.', { outcome: 'unknown' });
       process.exitCode = 1;
       return;
@@ -256,15 +252,20 @@ export async function stackReloadGatewayCommand(project: string, stack: string, 
     if (emitJson(report)) return;
     emitInfo(`Gateway ${report.operation} · ${report.file} · container ${report.container}`);
     emitInfo(`${sourceCommit} → ${targetCommit} · generation ${report.generation}`);
+    if (report.revalidation) emitInfo(`Infrastructure ${report.previous} → ${report.current} · launch ${report.launch}`);
+    for (const item of report.revalidation ?? [])
+      emitInfo(`Container ${item.name} · ${item.id} · started ${item.startedAt}`);
     if (report.launch === 'separate-review-required') emitInfo('Application startup needs a separate review.');
     if (report.applied) emitSuccess('Gateway operation confirmed · ' + report.digest);
+    else if (revalidate) emitInfo('Preview only. Keep the same commits and confirm with --revalidate --review ' + report.digest + '.');
     else emitInfo('Preview only. Run the same command with --review ' + report.digest + ' to confirm.');
   } catch (error) {
     const message = (error as Error)?.message;
     if (/Unknown member: ['"]reloadCheckoutGateway['"]/.test(message ?? ''))
       emitError('The connected backend does not support checkout gateway reloads.');
     else if (review !== undefined && (isRequestTimeout(error) || isLostRpcAcknowledgement(error)))
-      emitError('Gateway confirmation was lost. Inspect the gateway and request a fresh preview without --review.', { outcome: 'unknown' });
+      emitError('Gateway confirmation was lost. Inspect the gateway and request a fresh preview ' +
+        (revalidate ? 'with --revalidate and ' : '') + 'without --review.', { outcome: 'unknown' });
     else emitError(message || 'Gateway operation unavailable.');
     process.exitCode = 1;
   } finally { await client.disconnect(); }

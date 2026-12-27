@@ -83,16 +83,26 @@ async function fixture() {
     NetworkSettings: { Ports: {}, Networks: { [original.network!]: { NetworkID: 'd'.repeat(64) } } },
     Mounts: volumes.map(v => ({ Type: 'bind', Source: v.source, Destination: v.target, RW: false })),
   };
-  vi.spyOn(existingContainerProbes, 'inventory').mockResolvedValue({ containers: [{ name, id }] });
+  const database: ResolvedContainer = { ...original, name: 'sample-dev-db', volumes: [],
+    labels: { ...original.labels, 'omnitron.service': 'db' } };
+  delete database.configDigest;
+  const db = structuredClone(native);
+  db.Id = 'f'.repeat(64);
+  db.Name = '/' + database.name;
+  db.Config.Labels = { ...database.labels, 'omnitron.spec-hash': containerSpecHash(database) };
+  db.Mounts = [];
+  vi.spyOn(existingContainerProbes, 'inventory').mockImplementation(async () => ({
+    containers: [{ name, id: native.Id }, { name: database.name, id: db.Id }],
+  }));
   vi.spyOn(existingContainerProbes, 'image').mockResolvedValue(image);
-  vi.spyOn(existingContainerProbes, 'inspect').mockResolvedValue([native]);
+  vi.spyOn(existingContainerProbes, 'inspect').mockResolvedValue([native, db]);
   const logger: any = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const manager = new StackInfrastructureManager(logger);
-  const owner = new InfrastructureService(logger, { config: {}, normalizedServices: {}, containers: [original] });
+  const owner = new InfrastructureService(logger, { config: {}, normalizedServices: {}, containers: [original, database] });
   cleanup.push(() => { owner.dispose(); manager.dispose(); });
   vi.spyOn(manager, 'getInstance').mockReturnValue(owner);
   vi.spyOn(manager, 'getPortAllocation').mockReturnValue({} as never);
-  vi.spyOn(manager, 'planStack').mockImplementation(async () => [Object.assign(desired(), { resources: undefined })]);
+  vi.spyOn(manager, 'planStack').mockImplementation(async () => [Object.assign(desired(), { resources: undefined }), database]);
   const script = join(repo, 'app.js');
   fs.writeFileSync(script, 'throw Error("must not start")');
   const config = { apps: [{ name: 'api', script }], stacks: { dev: { type: 'local', infrastructure: { redis: {} } } } };
@@ -120,18 +130,21 @@ async function fixture() {
   const forward = { ...scope, sourceCommit, targetCommit };
   const reverse = { ...scope, sourceCommit: targetCommit, targetCommit: sourceCommit };
   const journal = gatewayLocation(scope, id).checkout;
-  const state = { worker: 10, lost: false, drift: false, moveHead: false };
+  const state = { worker: 10, lost: false, drift: false, moveHead: false, config: 'c'.repeat(64),
+    beforeVerify: () => {}, afterSignal: () => {} };
   const observe = async () => ({ id, startedAt: native.State.StartedAt, masterPid: 6, masterStart: '50', file,
-    workers: [{ pid: state.worker, start: String(100 + state.worker) }], configSha256: 'c'.repeat(64),
+    workers: [{ pid: state.worker, start: String(100 + state.worker) }], configSha256: state.config,
     sha256: createHash('sha256').update(fs.readFileSync(join(directory, file))).digest('hex') });
   vi.mocked(observeGateway).mockImplementation(observe);
   vi.mocked(reloadMountedGateway).mockImplementation(async (before, verify, record) => {
     expect(before).toEqual(await observe());
     expect(() => service.nodeStackStop.assertMutable(scope)).toThrow(/gateway transition/);
+    state.beforeVerify();
     await verify();
     await record();
     expect(JSON.parse(fs.readFileSync(journal, 'utf8')).phase).toBe('requested');
     state.worker++;
+    state.afterSignal();
     if (state.lost) throw Error('lost acknowledgement');
     if (state.moveHead) git('commit', '--allow-empty', '-qm', 'Changed project revision');
     if (state.drift) vi.mocked(gatewayExecution).mockResolvedValue('c'.repeat(64));
@@ -141,7 +154,7 @@ async function fixture() {
     git('checkout', '-q', commit);
     fs.chmodSync(join(directory, file), 0o644);
   };
-  return { rpc, owner, service, start, policy, saved, forward, reverse, native, state, script, journal, checkout, write };
+  return { rpc, owner, service, start, policy, saved, forward, reverse, native, db, state, script, journal, checkout, write, logger };
 }
 
 it('requires explicit review in each direction, preserves the label and does not grant ordinary starts early', async () => {
@@ -240,4 +253,142 @@ it('rejects stale workers, changed native lifetime, an edited tree and an active
   f.service.localSelection = () => ({ read: () => ({ release: { id: 'immutable' } }) });
   await expect(apply()).rejects.toThrow(/local working tree/);
   expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+const newStart = '2026-11-13T00:00:00.123456789Z';
+const nextStart = '2026-11-13T00:00:00.123456790Z';
+
+it('jointly reviews the entire restarted stack, preserves the original receipt and returns on the new lifetime', async () => {
+  const f = await fixture();
+  const request = { ...f.forward, revalidate: true as const };
+  const original = f.owner.reviewRevalidation(scope);
+  await expect(f.rpc.reloadCheckoutGateway(request)).rejects.toThrow(/changed gateway/);
+  f.native.State.StartedAt = newStart;
+  f.db.State.StartedAt = nextStart;
+  await expect(f.owner.prepareHandoff()).rejects.toThrow(/infrastructure changed during handoff/);
+  await expect(f.rpc.reloadCheckoutGateway(f.forward)).rejects.toThrow(/inventory/);
+  const forward = await f.rpc.reloadCheckoutGateway(request);
+  expect(forward.revalidation).toEqual([
+    { name: 'sample-dev-db', id: f.db.Id, startedAt: nextStart },
+    { name: 'sample-dev-gateway', id, startedAt: newStart },
+  ]);
+  expect(forward.containers.every(c => c.changed)).toBe(true);
+  expect(forward.launch).toBe('renew');
+  expect(forward.previous).toBe(original.digest);
+  expect(f.owner.reviewRevalidation(scope)).toEqual(original);
+  expect(fs.existsSync(f.journal)).toBe(false);
+  await expect(f.rpc.reloadCheckoutGateway({ ...f.forward, review: forward.digest })).rejects.toThrow();
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+  await f.rpc.reloadCheckoutGateway({ ...request, review: forward.digest });
+  const first = JSON.parse(fs.readFileSync(f.journal, 'utf8'));
+  expect(first).toMatchObject({ phase: 'confirmed', renewal: { original, current: forward.current } });
+  expect(f.owner.reviewRevalidation(scope).digest).toBe(forward.current);
+  expect(f.policy()).toBe((await f.start()).digest);
+  const snapshot = await f.owner.prepareHandoff();
+  const recipient = await InfrastructureService.adoptHandoff(f.logger, JSON.parse(JSON.stringify(snapshot)));
+  expect(recipient.reviewRevalidation(scope).digest).toBe(forward.current);
+  recipient.dispose();
+  f.owner.resumeAfterHandoff();
+  f.checkout(f.reverse.targetCommit);
+  const reverse = await f.rpc.reloadCheckoutGateway(f.reverse);
+  expect(reverse.current).not.toBe(original.digest);
+  expect(reverse.revalidation).toBeUndefined();
+  await f.rpc.reloadCheckoutGateway({ ...f.reverse, review: reverse.digest });
+  const last = JSON.parse(fs.readFileSync(f.journal, 'utf8'));
+  expect(last.created).toBe(first.created);
+  const archive = join(f.journal, '..', 'checkout-' + last.history.previous + '.json');
+  expect(JSON.parse(fs.readFileSync(archive, 'utf8'))).toEqual(first);
+  expect(f.policy()).toBe(reverse.currentStart);
+  expect(f.policy()).toBe((await f.start()).digest);
+  expect(reloadMountedGateway).toHaveBeenCalledTimes(2);
+  f.checkout(f.forward.targetCommit);
+  const again = await f.rpc.reloadCheckoutGateway(f.forward);
+  await f.rpc.reloadCheckoutGateway({ ...f.forward, review: again.digest });
+  expect(f.policy()).toBe((await f.start()).digest);
+  fs.writeFileSync(archive, '{}');
+  expect((await f.start()).digest).toBeNull();
+});
+
+it('refuses replacement, unhealthy peers, a changed mount or creation label before any joint dispatch', async () => {
+  const f = await fixture();
+  f.native.State.StartedAt = newStart;
+  const preview = () => f.rpc.reloadCheckoutGateway({ ...f.forward, revalidate: true });
+  const dbId = f.db.Id;
+  f.db.Id = '9'.repeat(64);
+  await expect(preview()).rejects.toThrow(/identities/);
+  f.db.Id = dbId;
+  f.db.State.Health.Status = 'unhealthy';
+  await expect(preview()).rejects.toThrow(/health/);
+  f.db.State.Health.Status = 'healthy';
+  f.native.Mounts[0]!.RW = true;
+  await expect(preview()).rejects.toThrow(/creation label/);
+  f.native.Mounts[0]!.RW = false;
+  f.native.Config.Labels['omnitron.spec-hash'] = '0'.repeat(16);
+  await expect(preview()).rejects.toThrow(/creation label/);
+  expect(fs.existsSync(f.journal)).toBe(false);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('invalidates a joint review on peer drift even during the final check before dispatch', async () => {
+  const f = await fixture();
+  const request = { ...f.forward, revalidate: true as const };
+  f.native.State.StartedAt = newStart;
+  const { digest, revalidation } = await f.rpc.reloadCheckoutGateway(request);
+  expect(revalidation).toHaveLength(1);
+  f.db.State.StartedAt = newStart;
+  await expect(f.rpc.reloadCheckoutGateway({ ...request, review: digest })).rejects.toThrow(/review changed/);
+  const second = await f.rpc.reloadCheckoutGateway(request);
+  f.state.beforeVerify = () => { f.db.State.StartedAt = nextStart; };
+  await expect(f.rpc.reloadCheckoutGateway({ ...request, review: second.digest })).rejects.toThrow(/during checkout/);
+  expect(fs.existsSync(f.journal)).toBe(false);
+  expect(f.policy()).toBe(f.saved.digest);
+  expect(f.state.worker).toBe(10);
+});
+
+it('does not adopt a different peer generation after dispatch', async () => {
+  const f = await fixture();
+  const request = { ...f.forward, revalidate: true as const };
+  f.native.State.StartedAt = newStart;
+  f.db.State.StartedAt = newStart;
+  const { digest } = await f.rpc.reloadCheckoutGateway(request);
+  f.state.afterSignal = () => { f.db.State.StartedAt = nextStart; };
+  await expect(f.rpc.reloadCheckoutGateway({ ...request, review: digest })).rejects.toThrow(/changed during revalidation/);
+  expect(f.policy()).toBe(f.saved.digest);
+  await expect(f.rpc.reloadCheckoutGateway(request)).rejects.toThrow(/previously confirmed/);
+  expect(reloadMountedGateway).toHaveBeenCalledTimes(1);
+});
+
+it('adopts a confirmed renewal after an owner check failed without dispatching again', async () => {
+  const f = await fixture();
+  const request = { ...f.forward, revalidate: true as const };
+  f.native.State.StartedAt = newStart;
+  f.db.State.StartedAt = nextStart;
+  const { digest } = await f.rpc.reloadCheckoutGateway(request);
+  f.state.drift = true;
+  await expect(f.rpc.reloadCheckoutGateway({ ...request, review: digest })).rejects.toThrow(/generation changed/);
+  expect(f.policy()).toBe(f.saved.digest);
+  const adoption = await f.rpc.reloadCheckoutGateway(request);
+  expect(adoption.operation).toBe('adopt');
+  await f.rpc.reloadCheckoutGateway({ ...request, review: adoption.digest });
+  expect(reloadMountedGateway).toHaveBeenCalledTimes(1);
+  expect(f.policy()).toBe((await f.start()).digest);
+});
+
+it('requires a later gateway start and the same rendered config if returning after another restart', async () => {
+  const f = await fixture();
+  const first = await f.rpc.reloadCheckoutGateway(f.forward);
+  await f.rpc.reloadCheckoutGateway({ ...f.forward, review: first.digest });
+  f.checkout(f.reverse.targetCommit);
+  const request = { ...f.reverse, revalidate: true as const };
+  f.native.State.StartedAt = '2026-10-10T01:00:00Z';
+  await expect(f.rpc.reloadCheckoutGateway(request)).rejects.toThrow(/previously confirmed/);
+  f.native.State.StartedAt = newStart;
+  f.state.config = '7'.repeat(64);
+  await expect(f.rpc.reloadCheckoutGateway(request)).rejects.toThrow(/previously confirmed/);
+  f.state.config = 'c'.repeat(64);
+  const preview = await f.rpc.reloadCheckoutGateway(request);
+  f.state.lost = true;
+  await expect(f.rpc.reloadCheckoutGateway({ ...request, review: preview.digest })).rejects.toThrow(/lost acknowledgement/);
+  await expect(f.rpc.reloadCheckoutGateway(request)).rejects.toThrow(/reconciliation/);
+  expect(reloadMountedGateway).toHaveBeenCalledTimes(2);
 });

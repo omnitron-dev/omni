@@ -16,7 +16,8 @@ import { publicStackName, type ConfigurationImport } from '../project/configurat
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { VIEWER_ROLES, OPERATOR_ROLES, ADMIN_ROLES } from '../shared/roles.js';
-import { isCheckoutGatewayRequest, isDeploymentRecoveryInput } from '../shared/dto/project.js';
+import { isCheckoutGatewayRequest, isDeploymentRecoveryInput, matchesCheckoutGatewayReport } from '../shared/dto/project.js';
+import { gatewayLuaModule } from '../infrastructure/gateway-lua-pair.js';
 import type { ProjectService } from './project.service.js';
 import type { IProjectRpcService } from '../shared/dto/services.js';
 import type { DeployProgressRecord } from './remote-deployer.service.js';
@@ -278,20 +279,24 @@ export class ProjectRpcService {
   @Public({ auth: { roles: ADMIN_ROLES } })
   async reloadCheckoutGateway(data: CheckoutGatewayRequest): Promise<CheckoutGatewayReport> {
     if (!isCheckoutGatewayRequest(data))
-      throw Errors.badRequest('Supply a project, stack, two distinct full commit IDs and optionally the exact gateway review digest');
+      throw Errors.badRequest('Supply a project, stack, two distinct full commit IDs and optionally revalidate=true and the exact gateway review digest');
     const { protocol, scope, runtime, applied, digest, operation, sourceCommit, targetCommit, file, container, generation,
-      previous, current, launch, savedStart, currentStart, containers } = await this.projectService.reloadCheckoutGateway(data);
+      previous, current, launch, savedStart, currentStart, containers, revalidation } = await this.projectService.reloadCheckoutGateway(data);
     // Keep local Git paths, file contents and worker observations off the wire and out of the audit trail.
-    const evidence = { operation, sourceCommit, targetCommit, file, container, generation, previous, current, launch };
-    if (applied) await this.audit?.record({
-      action: 'project.infrastructure.reload-gateway', resourceType: 'project', resourceId: runtime.project,
-      details: { stack: runtime.stack, review: digest, ...evidence },
-    });
-    return {
+    const evidence = { operation, sourceCommit, targetCommit, file, container, generation, previous, current, launch,
+      ...(revalidation !== undefined && { revalidation: revalidation.map(({ name, id, startedAt }) => ({ name, id, startedAt })) }) };
+    const report = {
       protocol, applied, digest, ...evidence, savedStart, currentStart,
       scope: { project: scope.project, stack: scope.stack }, runtime: { project: runtime.project, stack: runtime.stack },
       containers: containers.map(({ name, id, changed }) => ({ name, id, changed })),
     };
+    if (!matchesCheckoutGatewayReport(data, report) || !gatewayLuaModule.test(file))
+      throw Error('The gateway receipt does not match the requested operation. Inspect the gateway before continuing.');
+    if (applied) await this.audit?.record({
+      action: 'project.infrastructure.reload-gateway', resourceType: 'project', resourceId: runtime.project,
+      details: { stack: runtime.stack, review: digest, ...evidence },
+    });
+    return report;
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

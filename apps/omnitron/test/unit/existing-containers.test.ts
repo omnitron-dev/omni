@@ -294,7 +294,9 @@ describe('preservation from actual Docker resources', () => {
     it('proves the immutable creation label without granting a new preservation receipt', async () => {
       const { verify, attest, inspect, desired, baseline } = await retainedGateway();
       const retained = structuredClone({ desired, baseline });
-      await expect(verify()).resolves.toBeUndefined();
+      const observation = await verify();
+      expect(observation.containers).toEqual(baseline.containers);
+      expect(observation).not.toHaveProperty('digest');
       expect(inspect).toHaveBeenCalledExactlyOnceWith(desired.map(container => container.name));
       expect(attest).not.toHaveBeenCalled();
       expect({ desired, baseline }).toEqual(retained);

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import { useParams, Link as RouterLink, Navigate, useSearchParams } from 'react-router-dom';
+import { useParams, Link as RouterLink, Navigate, useLocation, useSearchParams } from 'react-router-dom';
 import { Box, Button, Chip, Grid, IconButton, LinearProgress, Stack, Typography } from '@omnitron-dev/prism/ui';
+import { ArrowLeftIcon } from '@omnitron-dev/prism/icons';
 import { DashboardBlock } from '@omnitron-dev/prism/blocks';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
@@ -8,6 +9,7 @@ import { Tabs, TabPanel } from '@omnitron-dev/prism/components/tabs';
 import type { ProcessInfoDto, AppDiagnosticsDto } from '@omnitron-dev/omnitron/dto/services';
 import { RefreshIcon } from 'src/assets/icons';
 import { Can, useAccess } from 'src/auth/access';
+import { useApplicationTrail } from 'src/components/application-trail';
 import { AppHealth } from 'src/components/app-health';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
@@ -121,12 +123,16 @@ export default function AppDetailPage() {
 function AppDetail({ name, project, stack }: { name: string; project: string | null; stack: string | null }) {
   const { can } = useAccess();
   const [params, setParams] = useSearchParams();
+  const { visit } = useApplicationTrail();
+  const location = useLocation();
+  const source = visit && location.state?.inventory === visit.entry && visit.target === location.pathname ? visit : null;
+  const selectedHandle = source && qualifiedAppHandle(source.handle) ? source.handle : null;
   const selectedTab = params.get('tab');
   const setTab = (value: string) => {
     const next = new URLSearchParams(params);
     if (value === 'overview') next.delete('tab');
     else next.set('tab', value);
-    setParams(next);
+    setParams(next, { state: source && { inventory: source.entry } });
   };
   const root = useRef<HTMLDivElement>(null);
   const focusLogs = useRef(false);
@@ -138,8 +144,11 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
   const process = usePolledResource(async () => {
     if (project && stack) {
       if (inventory && !exact) throw new Error('This application is absent from the local stack inventory.');
+      const changed = 'The deployment changed since you opened it. Return to the inventory to select it again.';
+      if (exact && selectedHandle && exact !== selectedHandle) throw new Error(changed);
       // The inventory also addresses older controllers by the qualified handle they supplied.
       const info = exact ? await daemon.getApp({ name: exact, exact: true }) : await daemon.getApp({ project, stack, app: name });
+      if (selectedHandle && info.name !== selectedHandle) throw new Error(changed);
       const ownerMatches = info.workspace?.project === project && info.workspace.stack === stack;
       const handleMatches = qualifiedAppHandle(info.name) && (exact ? info.name === exact : info.name.split('/')[2] === name);
       if (!handleMatches || (!exact || info.workspace !== undefined) && !ownerMatches)
@@ -149,7 +158,7 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
     const info = await daemon.getApp({ name, exact: true });
     if (info.name !== name) throw new Error('The controller did not return this exact process handle.');
     return info;
-  }, { intervalMs: 5_000, resourceKey: JSON.stringify([project, stack, name, Boolean(inventory), exact]) });
+  }, { intervalMs: 5_000, resourceKey: JSON.stringify([project, stack, name, Boolean(inventory), exact, selectedHandle]) });
   const app = process.error !== null ? null : process.data;
   const lifecycle = useApplicationCommands(project, process.refresh, !app);
   const target = app && { key: app.name, status: app.status, remote: false, stack };
@@ -208,6 +217,15 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
           </Stack>
         )}
       />
+      {(source || (app && tab !== 'overview')) && <Stack direction="row" useFlexGap
+        sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+        {source && <Button component={RouterLink} to={source.origin} state={{ inventory: source.entry }}
+          size="small" startIcon={<ArrowLeftIcon />} sx={{ minHeight: 36 }}>
+          Back to {source.deployments ? 'Applications' : 'Overview'}
+        </Button>}
+        {app && tab !== 'overview' && <Typography variant="caption" color="text.secondary"
+          sx={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }}>{app.name}</Typography>}
+      </Stack>}
       {app && !project && <Alert severity="info" variant="outlined">
         {app.workspace === null ? 'This controller process has no registered local stack.' : 'This controller does not report a project for this handle.'}
       </Alert>}

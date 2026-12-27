@@ -1,17 +1,21 @@
-import { useRef, useState, type ReactNode } from 'react';
-import { Link as RouterLink, useNavigate } from 'react-router-dom';
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Link as RouterLink, useLocation, useNavigate } from 'react-router-dom';
 import { Box, Button, Chip, Link, Select, Stack, Typography, useMediaQuery } from '@omnitron-dev/prism/ui';
 import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { CursorPagination, Table, type TableColumn } from '@omnitron-dev/prism/components/table';
+import { LogsIcon } from 'src/assets/icons';
 import { useAccess } from 'src/auth/access';
-import { stackHref } from 'src/routes/workspace';
+import { stackHref, workspaceHref } from 'src/routes/workspace';
 import { qualifiedAppHandle, type ShownApp } from 'src/utils/app-address';
 import { statusColor } from 'src/utils/constants';
 import { cpu, memory, restarts, running, uptime } from 'src/utils/process-readings';
 import { ApplicationHealthStatus } from './stack-health-status';
 import { ApplicationLink, applicationDestination } from './application-link';
+import { useApplicationTrail } from './application-trail';
 
 const pageSize = 30;
+const rowId = (app: ShownApp) => JSON.stringify([app.stack, app.name, app.key, app.remote,
+  app.workspace?.project, app.workspace?.stack]);
 
 function attention(app: ShownApp) {
   return statusColor(app.status) === 'error' || app.status === 'degraded' ||
@@ -35,20 +39,26 @@ function Note({ children }: { children: ReactNode }) {
 
 /** The same observations drive Overview and Applications. The latter adds
  * deployment commands but never infers a local runtime from a public name. */
-export function ApplicationInventory({ apps, project, stack, deployments = false, actions }: {
+export function ApplicationInventory({ apps, project, stack, deployments = false, actions, onInterrupted }: {
   apps: ShownApp[];
   project: string | null;
   stack: string | null;
   deployments?: boolean;
   actions?: (app: ShownApp) => ReactNode;
+  onInterrupted: () => void;
 }) {
   const { can } = useAccess();
   const navigate = useNavigate();
   const compact = useMediaQuery('(max-width: 799px)');
-  const [query, setQuery] = useState('');
-  const [status, setStatus] = useState('');
-  const [onlyAttention, setOnlyAttention] = useState(false);
-  const [offset, setOffset] = useState(0);
+  const { visit, remember } = useApplicationTrail();
+  const location = useLocation();
+  const origin = workspaceHref({ project, stack }, deployments ? '/apps' : '/');
+  const [previous] = useState(() => visit && visit.origin === origin &&
+    (location.key === visit.entry || location.state?.inventory === visit.entry) ? visit : null);
+  const [query, setQuery] = useState(previous?.query ?? '');
+  const [status, setStatus] = useState(previous?.status ?? '');
+  const [onlyAttention, setOnlyAttention] = useState(previous?.onlyAttention ?? false);
+  const anchor = useRef<HTMLAnchorElement>(null);
   const search = useRef<HTMLInputElement>(null);
 
   const filter = query.trim().toLowerCase();
@@ -59,12 +69,55 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
   // Keep command targets stationary during polling. Overview prioritizes incidents.
   if (!deployments) rows.sort((a, b) =>
     Number(attention(b)) - Number(attention(a)) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+  // A fresh observation may have reordered or removed the row. Return to
+  // the handle, never to a former index occupied by a different deployment.
+  const [offset, setOffset] = useState(() => {
+    if (!previous) return 0;
+    const position = rows.findIndex(app => rowId(app) === previous.row);
+    return position < 0 ? previous.offset : Math.floor(position / pageSize) * pageSize;
+  });
+  const [missing, setMissing] = useState(() => !!previous && !rows.some(app => rowId(app) === previous.row));
+  useEffect(() => {
+    if (!previous) return undefined;
+    // The workspace resets its scroll position after every navigation.
+    const frame = requestAnimationFrame(() => {
+      const target = anchor.current?.closest('tr') ?? search.current;
+      if (document.activeElement && document.activeElement !== document.body && document.activeElement.id !== 'main-content') return;
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [previous]);
   const start = Math.min(offset, Math.max(0, Math.floor((rows.length - 1) / pageSize) * pageSize));
   if (start !== offset) setOffset(start);
-  const changeSearch = (value: string) => { setQuery(value); setOffset(0); };
+  const changeSearch = (value: string) => { setMissing(false); setQuery(value); setOffset(0); };
   const clear = () => { changeSearch(''); setStatus(''); setOnlyAttention(false); search.current?.focus(); };
   const destination = (app: ShownApp) => applicationDestination(app.name, app.key,
     project && app.stack ? { project, stack: app.stack } : app.workspace, app.remote, can);
+  const state = { inventory: location.key };
+  // Browser Back can cancel a pending lazy route before this table unmounts.
+  // In that case no new reader mounts to refresh it. Watch only the interval
+  // between activation and commit, never Back from an already opened page.
+  const transition = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => transition.current?.abort(), [location.key]);
+  const bookmark = (app: ShownApp, target: string, event?: MouseEvent<HTMLAnchorElement>) => {
+    if (event && (event.defaultPrevented || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey)) return;
+    transition.current?.abort();
+    transition.current = new AbortController();
+    const source = window.location.href;
+    window.addEventListener('popstate', () => {
+      if (window.location.href === source) onInterrupted();
+    }, { once: true, signal: transition.current.signal });
+    remember({ entry: location.key, project, origin, deployments, target, row: rowId(app),
+      handle: app.key, remote: app.remote, query, status, onlyAttention, offset: start });
+  };
+  const open = (app: ShownApp) => {
+    const target = destination(app);
+    if (!target) return;
+    bookmark(app, target.href);
+    void navigate(target.href, { state: app.remote ? undefined : state });
+  };
+  const onlyTarget = filter && rows.length === 1 && destination(rows[0]!) ? rows[0] : null;
   const scopeCell = (app: ShownApp) => {
     if (!project || !app.stack || stack) return null;
     if (app.remote) return `${app.stack} · ${app.stackType}`;
@@ -75,18 +128,29 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
   const columns: TableColumn<ShownApp>[] = [{
     id: 'name', label: 'Application', rowHeader: true,
     render: app => {
+      const target = destination(app);
       const replicas = app.processes?.length
         ? `${app.processes.filter(proc => proc.status === 'online').length}/${app.processes.length} processes online`
         : app.instances && app.instances > 1 ? `${app.instances} instances` : '';
       const context = [!stack && scope(app), app.remote && 'Remote', replicas].filter(Boolean).join(' · ');
-      const alias = deployments && !app.remote && qualifiedAppHandle(app.key) && app.key !== [project, app.stack, app.name].join('/');
+      const owner = project && app.stack ? { project, stack: app.stack } : app.workspace;
+      const alias = owner && !app.remote && qualifiedAppHandle(app.key) &&
+        app.key !== [owner.project, owner.stack, app.name].join('/');
       return <>
-        <ApplicationLink name={app.name} destination={destination(app)} />
+        <ApplicationLink name={app.name} destination={target} state={state}
+          anchor={previous?.row === rowId(app) ? anchor : undefined}
+          onClick={target ? event => bookmark(app, target.href, event) : undefined} />
         {!deployments && context && <Note>{context}</Note>}
         {deployments && compact && !stack && <Note>{scopeCell(app)}</Note>}
         {alias && <Note>{app.key}</Note>}
+        {target && !app.remote && attention(app) && can('OmnitronLogs.streamLogs') &&
+          (!project || qualifiedAppHandle(app.key)) &&
+          <Button size="small" component={RouterLink} to={target.href + '?tab=logs'} state={state}
+            aria-description={app.key} title={'Open logs for ' + app.key} onClick={event => bookmark(app, target.href, event)}
+            startIcon={<LogsIcon />} sx={{ display: 'flex', width: 'fit-content', minHeight: 36 }}>
+            Open logs
+          </Button>}
         {compact && <>
-          {deployments && <Note>{identity(app)}</Note>}
           {running(app) && <Note>CPU {cpu(app)} · {memory(app)}<br />Up {uptime(app)}</Note>}
           {restarts(app) !== '—' && <Note>Restarts {app.restarts}</Note>}
         </>}
@@ -99,6 +163,7 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
     render: app => <Stack spacing={0.5} sx={{ alignItems: 'flex-start' }}>
       <Chip size="small" variant="outlined" label={app.status} color={statusColor(app.status)} />
       <ApplicationHealthStatus status={app.health} />
+      {compact && deployments && <Note>{identity(app)}</Note>}
       {compact && actions?.(app)}
     </Stack>,
   });
@@ -119,9 +184,15 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
       {!deployments && <Typography component="h2" id="overview-applications" variant="h6" sx={{ marginInlineEnd: 'auto' }}>Applications</Typography>}
       <Box sx={{ minWidth: 0, width: { xs: '100%', sm: 260 } }}>
         <SearchInput ref={search} value={query} aria-label={deployments ? 'Search applications' : 'Filter applications'}
-          placeholder="Application, stack, handle or PID" clearTooltip="Clear application filter"
+          placeholder="App, stack, handle or PID" clearTooltip="Clear application filter"
           onChange={changeSearch} onKeyDown={event => {
-            if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return;
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === 'Enter' && onlyTarget && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+              event.preventDefault();
+              open(onlyTarget);
+              return;
+            }
+            if (event.key !== 'Escape' || !query) return;
             event.preventDefault();
             event.stopPropagation();
             changeSearch('');
@@ -131,25 +202,29 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
         />
       </Box>
       {deployments && <Select native size="small" value={status} inputProps={{ 'aria-label': 'Process status' }}
-        onChange={event => { setStatus(event.target.value); setOffset(0); }}>
+        onChange={event => { setMissing(false); setStatus(event.target.value); setOffset(0); }}>
         <option value="">All statuses</option>
         {[...new Set([...apps.map(app => app.status), status])].filter(Boolean).sort().map(value =>
           <option key={value} value={value}>{value}</option>)}
       </Select>}
       {(onlyAttention || apps.some(attention)) && <Button size="small"
         variant={onlyAttention ? 'contained' : 'outlined'} aria-pressed={onlyAttention}
-        onClick={() => { setOnlyAttention(value => !value); setOffset(0); }}>
+        onClick={() => { setMissing(false); setOnlyAttention(value => !value); setOffset(0); }}>
         Needs attention ({issues.length})
       </Button>}
       {(deployments || filter || onlyAttention) && <Typography variant="caption" color="text.secondary" role="status">
         Showing {rows.length} of {apps.length} applications
+        {onlyTarget && <span>{onlyTarget.remote ? ' · Enter opens stack' : ' · Enter opens application'}</span>}
       </Typography>}
     </Stack>
+    {missing && <Typography role="status" variant="body2" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
+      The selected application is no longer in these results.
+    </Typography>}
     <Table aria-label="Applications" scrollLabel={deployments ? 'Applications' : 'Application inventory'}
-      rowKey={app => JSON.stringify([app.stack, app.name, app.key])}
+      rowKey={rowId}
       columns={columns} dense data={rows.slice(start, start + pageSize)}
       isRowClickable={app => !!destination(app)}
-      onRowClick={app => { const target = destination(app); if (target) void navigate(target.href); }}
+      onRowClick={open}
       emptyContent={<Stack spacing={1} sx={{ alignItems: 'center' }}>
         <Typography variant="body2">{matching.length ? 'No matching applications need attention.' : 'No applications match this filter.'}</Typography>
         <Button size="small" onClick={clear}>Clear filters</Button>

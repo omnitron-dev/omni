@@ -170,7 +170,7 @@ function DashboardReader({
           {viewStacks}
         </Stack>
       )}
-      {!!readings?.length && <ApplicationInventory apps={readings} stack={stack} project={project} />}
+      {!!readings?.length && <ApplicationInventory apps={readings} stack={stack} project={project} onInterrupted={retry} />}
       {online.length > 0 && <ResourceBreakdown apps={online} />}
     </Stack>
   );

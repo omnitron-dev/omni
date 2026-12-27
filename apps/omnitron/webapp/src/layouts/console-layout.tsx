@@ -19,6 +19,7 @@ import { usePrismContext } from '@omnitron-dev/prism/core';
 import { usePopover } from '@omnitron-dev/prism/components/popover';
 import { CheckIcon, KeyboardIcon, ThemeModeIcon } from '@omnitron-dev/prism/icons';
 import { consoleNavigation } from 'src/routes/navigation';
+import { ApplicationTrailProvider } from 'src/components/application-trail';
 import { StatusBar } from 'src/components/status-bar';
 import { DaemonOfflineBanner } from 'src/components/daemon-offline-banner';
 import { ConsoleUpdateBanner } from 'src/components/console-update-banner';
@@ -247,7 +248,9 @@ export function ConsoleLayout() {
           <Suspense fallback={<OmnitronSplash message="Loading…" />}>
             {!terminalVisible && !filesVisible && (
               <PageAccess>
-                <Outlet />
+                <ApplicationTrailProvider>
+                  <Outlet />
+                </ApplicationTrailProvider>
               </PageAccess>
             )}
           </Suspense>

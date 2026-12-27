@@ -49,13 +49,26 @@ Combine terms to distinguish deployments with the same name. For example,
 `research 4521` finds a process in the research stack. Choose a process
 status and **Needs attention** together to find running applications with
 failing checks. The count follows the current search and process status.
-Press Escape in the search field to clear the text and keep the filters.
+If your search leaves one accessible result, Enter opens it directly.
+Escape clears the search text and keeps the other filters. In the table,
+use the arrow keys, Home or End to select a row. Enter opens the application
+or its remote stack when you have access.
 
-Focus the table and use the arrow keys, Home or End to select a row.
-Enter opens the application or its remote stack when you have access.
-On narrow screens, process readings appear under the name and actions
-appear under health. An imported application's public address can differ
-from its runtime handle. Check the displayed handle before restarting.
+**Overview** and **Applications** offer **Open logs** for local applications
+that need attention if you can read the application and its logs. On a phone,
+look for the link under the name. In **Applications**, the status column
+also shows the instance count, PID and commands. Check the runtime handle before
+restarting. An imported application's public address can differ from that
+handle. If the controller reports a different handle while you open the
+application, return to the list and select it again.
+
+Use **Back to Applications** or **Back to Overview** from any application tab
+to pick up where you left off. The list restores the most recent search and
+filters, then focuses the matching deployment even if it moved onto another
+page. If the row left a populated inventory, focus returns to search.
+The search stays in memory for this browser tab. Reloading, signing out
+or losing inventory access clears the saved visit.
+
 Use **Retry** if a refresh fails. The last readings stay visible with
 commands disabled until a successful read. Loss of read access clears them.
 

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useReducer } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import { Button, IconButton, Stack, Tooltip, Typography } from '@omnitron-dev/prism/ui';
 import { Alert } from '@omnitron-dev/prism/components/alert';
@@ -27,10 +27,11 @@ export default function AppsListPage() {
 
 function ProjectApplications({ project, stack }: { project: string; stack: string | null }) {
   const { can } = useAccess();
+  const [revisit, reload] = useReducer(value => value + 1, 0);
   const wsConnected = useRealtimeStore(state => state.connected);
   const { data, loading, error, refresh } = usePolledResource(
     () => projectRpc.getProjectApps({ project }),
-    { resourceKey: project, intervalMs: wsConnected ? 15_000 : 5_000 },
+    { resourceKey: JSON.stringify([project, revisit]), intervalMs: wsConnected ? 15_000 : 5_000 },
   );
   const apps = shownApps(project, stack, data, []);
   const failed = error !== null;
@@ -84,7 +85,7 @@ function ProjectApplications({ project, stack }: { project: string; stack: strin
         onClose={() => lifecycle.dismiss(app)}>{message}</Alert> : null;
     })}
     {apps && apps.length > 0 && <ApplicationInventory key={JSON.stringify([project, stack])} deployments
-      apps={apps} project={project} stack={stack} actions={hasCommands ? controls : undefined} />}
+      apps={apps} project={project} stack={stack} actions={hasCommands ? controls : undefined} onInterrupted={reload} />}
     {!failed && apps?.length === 0 && <EmptyContent compact
       title={stack ? 'No applications reported for this stack' : 'No applications reported'}
       action={stack ? <Button component={RouterLink} to={workspaceHref({ project, stack: null }, '/apps')}>View all applications</Button>

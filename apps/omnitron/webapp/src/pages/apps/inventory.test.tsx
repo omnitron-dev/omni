@@ -4,7 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { createTheme, ThemeProvider } from '@mui/material/styles';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { ApplicationTrailProvider, useApplicationTrail } from 'src/components/application-trail';
 import { useRealtimeStore } from 'src/stores/realtime.store';
 import AppsListPage from './index';
 
@@ -85,6 +86,61 @@ it('does not retain inventory across identities, and never fetches without a rea
   await screen.findByText('No applications reported');
   expect(screen.getByRole('link', { name: 'Inspect stacks' })).toHaveAttribute('href', '/projects/sample/stacks');
 });
+
+it('only links directly to the logs of an unhealthy local deployment with both read grants', async () => {
+  api.list.mockResolvedValueOnce([local, { ...remote, health: 'unhealthy' },
+    { ...local, name: 'unresolved', handleKey: 'unresolved' }, { ...local, name: 'ok', handleKey: 'archive/local/ok', health: 'healthy' }]);
+  const view = render(page());
+  const logs = await screen.findByRole('link', { name: 'Open logs' });
+  expect(logs).toHaveAttribute('href', '/projects/sample/apps/research/api?tab=logs');
+  expect(logs).toHaveAttribute('aria-description', local.handleKey);
+  for (const permission of ['OmnitronDaemon.getApp', 'OmnitronLogs.streamLogs']) {
+    api.denied.add(permission);
+    view.rerender(page());
+    expect(screen.queryByRole('link', { name: 'Open logs' })).toBeNull();
+    api.denied.clear();
+  }
+});
+
+function Destination() {
+  const { visit } = useApplicationTrail();
+  const navigate = useNavigate();
+  return <button onClick={() => navigate(-1)}>{visit ? 'Return to list' : 'No saved visit'}</button>;
+}
+
+function directory() {
+  return <ThemeProvider theme={theme}>
+    <MemoryRouter initialEntries={['/projects/sample/apps']}>
+      <ApplicationTrailProvider>
+        <Routes>
+          <Route path="/projects/sample/apps" element={<AppsListPage />} />
+          <Route path="/projects/sample/apps/:stack/:name" element={<Destination />} />
+        </Routes>
+      </ApplicationTrailProvider>
+    </MemoryRouter>
+  </ThemeProvider>;
+}
+
+it.each(['identity', 'OmnitronProject.getProjectApps', 'OmnitronDaemon.getApp'])(
+  'discards the previous search when %s changes, even after access returns', async permission => {
+    const view = render(directory());
+    const input = await screen.findByLabelText('Search applications');
+    fireEvent.change(input, { target: { value: 'archive' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    expect(input).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByRole('button', { name: 'Return to list' });
+    if (permission === 'identity') api.userId = 'observer';
+    else api.denied.add(permission);
+    view.rerender(directory());
+    expect(button('No saved visit')).toBeVisible();
+    api.userId = 'operator';
+    api.denied.clear();
+    view.rerender(directory());
+    fireEvent.click(button('No saved visit'));
+    expect(await screen.findByLabelText('Search applications')).toHaveValue('');
+  }
+);
 
 it('offers a route back from a stack with no observations', async () => {
   render(page('?stack=empty'));

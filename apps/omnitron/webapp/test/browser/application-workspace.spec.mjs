@@ -158,6 +158,158 @@ test('application rows expose only available actions in a mixed local and remote
   await expect(page).toHaveURL(url + resource);
 });
 
+test('a phone can investigate a failing deployment and return from another tab to its original filters', async ({ page, context, url }) => {
+  const research = { ...processes[2], name: 'api', stack: 'research', stackType: 'local', handleKey: processes[2].name,
+    health: 'unhealthy' };
+  const remote = { ...research, stack: 'edge', stackType: 'remote' };
+  const calls = await setup(context, undefined, {
+    'OmnitronProject.getProjectApps': [research, remote],
+    'OmnitronLogs.streamLogs': [{ id: 'notice', app: research.handleKey, message: 'Worker not ready',
+      timestamp: '2026-01-11T12:00:00.000Z', level: 'warn' }],
+  });
+  await page.setViewportSize({ width: 320, height: 720 });
+  const list = url + '/projects/alpha/apps';
+  await page.goto(list);
+  const search = page.getByLabel('Search applications');
+  const attention = page.getByRole('button', { name: /Needs attention/ });
+  const status = page.getByLabel('Process status');
+  const logs = page.getByRole('link', { name: 'Open logs' });
+  await expect(logs).toHaveCount(1);
+  await expect(logs).toHaveAttribute('href', resource + '?tab=logs');
+  await search.fill('Research 303');
+  await status.selectOption('online');
+  await attention.press('Enter');
+  await expect(attention).toHaveAttribute('aria-pressed', 'true');
+  await logs.press('Enter');
+  await expect(page).toHaveURL(url + resource + '?tab=logs');
+  await expect(page.getByText('Worker not ready')).toBeVisible();
+  expect(calls.filter(call => call.method === 'OmnitronLogs.streamLogs').map(call => call.arg.app))
+    .toEqual(expect.arrayContaining([research.handleKey]));
+  expect(calls.some(call => call.method === 'OmnitronLogs.streamLogs' && call.arg.app !== research.handleKey)).toBe(false);
+  expect(await page.evaluate(() => JSON.stringify([history.state, sessionStorage, localStorage]))).not.toContain('Research 303');
+  await page.getByRole('tab', { name: 'Overview' }).click();
+  const back = page.getByRole('link', { name: 'Back to Applications' });
+  await expect(back).toHaveAttribute('href', '/projects/alpha/apps');
+  await back.press('Enter');
+  await expect(page).toHaveURL(list);
+  await expect(search).toHaveValue('Research 303');
+  await expect(status).toHaveValue('online');
+  await expect(attention).toHaveAttribute('aria-pressed', 'true');
+  const row = page.getByRole('row').filter({ has: logs });
+  await expect(row).toBeFocused();
+  await expect(row).toBeInViewport();
+  expect(await page.getByRole('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  await page.reload();
+  await expect(search).toHaveValue('');
+  await expect(status).toHaveValue('');
+});
+
+test('keyboard search returns to the exact deployment as pages and positions change', async ({ page, context, url }) => {
+  const target = { ...processes[2], name: 'api', stack: 'research', stackType: 'local', handleKey: processes[2].name };
+  const others = Array.from({ length: 31 }, (_, i) => ({
+    ...target, stack: 'mirror-' + i, handleKey: 'alpha/mirror-' + i + '/api',
+  }));
+  let apps = [...others, target];
+  await setup(context, undefined, { 'OmnitronProject.getProjectApps': () => apps });
+  const list = url + '/projects/alpha/apps';
+  await page.goto(list);
+  const search = page.getByLabel('Search applications');
+  await search.fill('api');
+  await search.press('Enter');
+  await expect(page).toHaveURL(list);
+  await page.getByRole('button', { name: 'Next page' }).click();
+  const row = page.getByRole('row').filter({ hasText: target.handleKey });
+  await row.getByRole('link', { name: 'api', exact: true }).press('Enter');
+  await expect(page.getByRole('link', { name: 'Back to Applications' })).toBeVisible();
+  apps = [target, ...others];
+  await page.goBack();
+  await expect(row).toBeFocused();
+  await expect(search).toHaveValue('api');
+  await search.fill('archive');
+  await search.press('Enter');
+  await expect(page).toHaveURL(url + resource);
+  // BrowserRouter updates history before React commits the route. Going back
+  // on the URL alone can cancel the navigation and leave the old list mounted.
+  await expect(page.getByRole('link', { name: 'Back to Applications' })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Overview' })).toBeVisible();
+  let release;
+  apps = new Promise(resolve => { release = resolve; });
+  try {
+    await page.goBack();
+    await expect(page.getByText('Loading application inventory…')).toBeVisible();
+    await expect(row).toHaveCount(0);
+  } finally {
+    release(others);
+  }
+  await expect(page.getByRole('status').filter({ hasText: 'no longer in these results' })).toBeVisible();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('archive');
+  await search.press('Escape');
+  await expect(search).toHaveValue('');
+  await expect(page.getByText('Showing 31 of 31 applications')).toBeVisible();
+});
+
+test('Back while the application screen is loading refreshes the filtered inventory immediately', async ({ page, context, url }) => {
+  const selected = { ...processes[2], name: 'api', stack: 'research', stackType: 'local', handleKey: processes[2].name };
+  const other = { ...selected, stack: 'mirror', handleKey: 'alpha/mirror/api' };
+  let apps = [selected, other];
+  await page.clock.install({ time: new Date('2026-01-11T12:00:00Z') });
+  const calls = await setup(context, undefined, { 'OmnitronProject.getProjectApps': () => apps });
+  const list = url + '/projects/alpha/apps';
+  await page.goto(list);
+  const search = page.getByLabel('Search applications');
+  await search.fill('archive');
+  const row = page.getByRole('row').filter({ hasText: selected.handleKey });
+  await expect(row).toBeVisible();
+  // Keep periodic refreshes from satisfying a check for navigation-triggered reads.
+  await page.clock.pauseAt(new Date('2026-01-11T12:01:00Z'));
+  // Hold the lazy page itself rather than delaying getApp after the route mounts.
+  let unblock;
+  let started = false;
+  const loading = new Promise(resolve => { unblock = resolve; });
+  await page.route('**/*.js', async route => {
+    started = true;
+    await loading;
+    await route.continue();
+  });
+  try {
+    await search.press('Enter');
+    await expect(page).toHaveURL(url + resource);
+    await expect.poll(() => started).toBe(true);
+    apps = [other];
+    await page.goBack();
+    await expect(page).toHaveURL(list);
+    await expect(search).toHaveValue('archive');
+    await expect(page.getByRole('status').filter({ hasText: 'Showing 0 of 1 applications' })).toBeVisible();
+    await expect(row).toHaveCount(0);
+    await page.clock.runFor(50);
+    await expect(search).toBeFocused();
+    expect(calls.some(call => call.method === 'OmnitronDaemon.getApp')).toBe(false);
+  } finally {
+    unblock();
+  }
+});
+
+test('controller overview never follows a remapped application handle to its logs or commands', async ({ page, context, url }) => {
+  const calls = await setup(context, undefined, {
+    'OmnitronDaemon.list': [{ ...processes[2], status: 'errored' }],
+    'OmnitronDaemon.getApp': () => ({ ...processes[2], name: 'new/local/api' }),
+    'OmnitronLogs.streamLogs': [],
+  });
+  await page.goto(url);
+  const search = page.getByLabel('Filter applications');
+  await search.fill('research');
+  await page.getByRole('link', { name: 'Open logs' }).press('Enter');
+  await expect(page.getByText(/The deployment changed/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Restart' })).toHaveCount(0);
+  expect(calls.some(call => call.method === 'OmnitronLogs.streamLogs')).toBe(false);
+  const back = page.getByRole('link', { name: 'Back to Overview' });
+  await expect(back).toHaveAttribute('href', '/');
+  await back.press('Enter');
+  await expect(search).toHaveValue('research');
+  await expect(page.getByRole('row').filter({ hasText: 'alpha/research' })).toBeFocused();
+});
+
 test('mobile log reader follows a trace from a paused tail and restores the exact filters by keyboard', async ({ page, context, url }) => {
   const app = 'archive/local/api';
   const event = { id: 'last', app, timestamp: '2026-01-11T09:12:34.000Z', level: 'error', traceId: 'trace-'.repeat(16),

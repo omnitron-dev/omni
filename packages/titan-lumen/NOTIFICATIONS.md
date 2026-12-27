@@ -8,8 +8,9 @@ Someone who was only mentioned receives later replies once they participate.
 
 Apply `lumenNotificationMigration` (006), `lumenWorkflowMigration` (007),
 `lumenInboxMigration` (008), `lumenStageMigration` (009),
-`lumenReminderMigration` (010), `lumenEscalationMigration` (011) and
-`lumenRouteMigration` (012) after the [authoring migrations](README.md)
+`lumenReminderMigration` (010), `lumenEscalationMigration` (011),
+`lumenRouteMigration` (012) and `lumenReviewerLoadMigration` (013)
+after the [authoring migrations](README.md)
 through `lumenSuggestionMigration` (005) before enabling these methods on any
 writer. See the [corpus inbox](INBOX.md) for cross-document delivery and read
 boundaries. Existing posts retain their text and operation receipts. Migration does

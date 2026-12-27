@@ -54,6 +54,9 @@ import type {
   LiveSuggestionWrite,
   LiveWorkflow,
   LiveReviewerPage,
+  LiveReviewerSelection,
+  LiveReviewerProposal,
+  LiveReviewAnalytics,
   LiveRouteCreate,
   LiveRouteReceipt,
   LiveReviewerQuery,
@@ -889,6 +892,18 @@ export class LumenService implements LumenServiceContract {
   async createLiveReviewTemplate(input: LiveRouteCreate): Promise<LiveRouteReceipt> {
     const actor = this.requireAuthor('createLiveReviewTemplate');
     return this.withCorpusRead(() => this.liveEdit.createLiveReviewTemplate(input, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async suggestLiveReviewers(input: LiveReviewerSelection): Promise<LiveReviewerProposal> {
+    const actor = this.requireAuthor('suggestLiveReviewers');
+    return this.withCorpusRead(() => this.liveEdit.suggestLiveReviewers(input, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }): Promise<LiveReviewAnalytics> {
+    const actor = this.requireAuthor('getLiveReviewAnalytics');
+    return this.withCorpusRead(() => this.liveEdit.getLiveReviewAnalytics(input, actor, path => this.readDiskSource(path)));
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })

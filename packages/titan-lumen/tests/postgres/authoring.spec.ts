@@ -11,6 +11,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import {
   LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
   lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
+  lumenReviewerLoadMigration,
   type LumenAuthoringDatabase,
 } from '@omnitron-dev/titan-lumen';
 
@@ -65,6 +66,7 @@ beforeAll(async () => {
   await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
     lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
     lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
+    lumenReviewerLoadMigration,
   ], {
     useTransactions: true, enforceChecksums: true,
   }).up();
@@ -89,6 +91,7 @@ describe('durable authoring on real PostgreSQL', () => {
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
     await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
       lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
+      lumenReviewerLoadMigration,
     ], {
       useTransactions: true, enforceChecksums: true,
     }).up();
@@ -460,6 +463,68 @@ describe('durable authoring on real PostgreSQL', () => {
     const current = (await fresh.getLiveWorkflow({ docId: 'another.md' }, author, seed))!;
     expect(current.designer!.version).not.toBe(request.expectedVersion);
     expect(current.templates?.map(t => t.id)).toEqual(['short', request.template.id]);
+  });
+
+  it('reserves the last reviewer slot across documents on independent connections', async () => {
+    const actor = { userId: 'shared-expert', roles: ['reviewer'], maxOpenReviews: 1 };
+    const peers = await Promise.all([0, 1].map(async () =>
+      new LiveEditService({ corpusId: 'reviewer-capacity', workflow: {
+        authorRoles: ['admin'], reviewerRoles: ['reviewer'], publisherRoles: ['press'],
+        stages: [{ id: 'proof', label: 'Proof', roles: ['reviewer'] }], resolveReviewers: () => [actor],
+      } }, await connect())));
+    const source = '# Concurrent reviews';
+    const commands = await Promise.all(peers.map(async (live, index) => {
+      const docId = 'review-cap-' + index + '.md';
+      const state = (await live.getLiveWorkflow({ docId }, author, source))!;
+      const selection = { docId, version: 0, baseRevision: 0, baseHash: hash(source), reviewPolicy: state.reviewPolicy! };
+      expect(await live.suggestLiveReviewers(selection, author, source)).toEqual({ success: true, reviewerIds: [actor.userId] });
+      return { ...selection, action: 'submit' as const, operationId: 'submit-' + index, reviewerIds: [actor.userId] };
+    }));
+    const results = await Promise.all(peers.map((live, index) => live.writeLiveWorkflow(commands[index]!, author, source)));
+    expect(results.filter(result => result.success)).toHaveLength(1);
+    const winner = results.findIndex(result => result.success), loser = 1 - winner;
+    expect(results[loser]).toEqual({ success: false, conflict: true });
+    expect((await peers[loser]!.listLiveInbox({}, actor)).items).toHaveLength(1);
+    expect(await peers[winner]!.writeLiveWorkflow({ docId: commands[winner]!.docId, version: 1, baseRevision: 0,
+      baseHash: hash(source), action: 'withdraw', operationId: 'drop' }, author)).toMatchObject({ success: true });
+    expect(await peers[loser]!.writeLiveWorkflow(commands[loser]!, author, source)).toMatchObject({ success: true });
+  });
+
+  it('rechecks the saved source when an edit changes the selected branch during directory lookup', async () => {
+    const seed = 'A note', revised = 'Check $x$';
+    const proof = { userId: 'proof', roles: ['peer', 'proof'] };
+    const copy = { userId: 'copy', roles: ['peer', 'copy'] };
+    const docId = 'conditional.md';
+    const base = { docId, baseRevision: 0, baseHash: hash(seed) };
+    const options = { corpusId: 'conditional-workflow', workflow: {
+      authorRoles: ['admin'], reviewerRoles: ['peer'], publisherRoles: ['admin'],
+      templates: [{ id: 'report', label: 'Report', stages: [{ id: 'proof', label: 'Proof', roles: ['proof'] }],
+        branch: { when: { metric: 'formulaCount' as const, atLeast: 1 },
+          otherwise: [{ id: 'copy', label: 'Copy', roles: ['copy'] }] } }],
+      resolveReviewers: ({ userIds }: { userIds?: readonly string[] }) =>
+        [proof, copy].filter(c => !userIds || userIds.includes(c.userId)),
+    } };
+    const writer = new LiveEditService(options, await connect());
+    const delayed = new LiveEditService({ ...options, workflow: { ...options.workflow, resolveReviewers: async input => {
+      expect(await writer.applyEdit({ ...base, mode: 'replace', patch: revised }, author, seed)).toMatchObject({ revision: 1 });
+      return options.workflow.resolveReviewers(input);
+    } } }, await connect());
+    const snapshot = (await delayed.getLiveWorkflow({ docId }, author, seed))!;
+    expect(snapshot.branch?.selected).toBe('otherwise');
+    const request = { ...base, action: 'submit' as const, operationId: 'send', version: 0, templateId: 'report',
+      reviewPolicy: snapshot.reviewPolicy, reviewerIds: [copy.userId] };
+    expect(await delayed.writeLiveWorkflow(request, author, seed)).toEqual({ success: false, conflict: true });
+    expect((await writer.listLiveWorkflow({ docId }, author)).events).toEqual([]);
+    expect((await writer.listLiveInbox({}, copy)).items).toEqual([]);
+    const fresh = { ...request, baseRevision: 1, baseHash: hash(revised) };
+    expect(await writer.writeLiveWorkflow(fresh, author)).toEqual({ success: false, conflict: true });
+    const selected = { ...fresh, reviewerIds: [proof.userId] };
+    expect(await writer.writeLiveWorkflow(selected, author)).toMatchObject({ success: true, version: 1 });
+    const resumed = new LiveEditService(options, await connect({ coerceBigint: false }));
+    expect(await resumed.writeLiveWorkflow(selected, author)).toMatchObject({ success: true, version: 1 });
+    expect((await resumed.listLiveWorkflow({ docId }, proof)).events).toMatchObject([{
+      revision: 1, hash: hash(revised), branch: { selected: 'primary', actual: 1 }, stages: [{ id: 'proof' }],
+    }]);
   });
 
   it('lets one independent connection win first ownership and each subsequent revision CAS', async () => {

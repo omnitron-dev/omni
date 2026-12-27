@@ -14,6 +14,7 @@ import type {
   LiveSuggestionCursor, LiveSuggestionPage, LiveSuggestionResult, LiveSuggestionWrite,
   LiveWorkflow, LiveWorkflowCursor, LiveWorkflowKey, LiveWorkflowPage, LiveWorkflowResult, LiveWorkflowWrite, PublishedDocument,
   LiveReviewerQuery, LiveReviewerPage, LiveRouteCreate, LiveRouteReceipt, LiveWorkflowOptions,
+  LiveReviewerSelection, LiveReviewerProposal, LiveReviewAnalytics,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { advanceDiscussionAnchors, Discussions, validateDiscussionPage, validateDiscussionWrite } from './discussions.js';
@@ -22,6 +23,8 @@ import { Notifications } from './notifications.js';
 import { editable, privileges, workflowPolicy } from './workflow-policy.js';
 import { validateWorkflow, Workflow } from './workflow.js';
 import { validateReviewers } from './reviewers.js';
+import { ReviewerSelection, validateReviewerSelection } from './reviewer-selection.js';
+import { reviewAnalytics } from './review-analytics.js';
 import { designerFor, ReviewCatalogue, routeRequest, withSavedRoutes } from './route-catalogue.js';
 import { publications } from './publications.js';
 import { Inbox, validateCenter } from './inbox.js';
@@ -399,7 +402,31 @@ export class LiveEditService extends EventEmitter {
     const policy = await this.currentPolicy();
     const state = await (await this.review(Workflow, path, actor, seed, policy)).get();
     const designer = state.capabilities.submit && designerFor(policy, actor.roles);
-    return designer ? { ...state, designer } : state;
+    return { ...state, ...(designer && { designer }), reviewTools: {
+      analytics: true,
+      ...(state.capabilities.submit && state.stages && policy.resolveReviewers && { autoAssign: true as const }),
+      ...(designer && { branching: true as const }),
+    } };
+  }
+
+  async suggestLiveReviewers(input: LiveReviewerSelection, actor: LiveEditActor, seed?: Seed): Promise<LiveReviewerProposal> {
+    validateReviewerSelection(input);
+    if (!this.options?.workflow?.resolveReviewers) throw Errors.notFound('Reviewer directory');
+    const request = { ...input };
+    const selection = await this.review(ReviewerSelection, request.docId, actor, seed, await this.currentPolicy());
+    return selection.suggest(request);
+  }
+
+  async getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }, actor: LiveEditActor, seed?: Seed): Promise<LiveReviewAnalytics> {
+    validateWorkflow(input, 'list');
+    if ('limit' in input) throw Errors.badRequest('Invalid analytics request');
+    const { docId, beforeVersion } = input;
+    // Include the boundary submission to reject cursors in the middle of a round.
+    if (!this.options?.workflow) throw Errors.notFound('Workflow');
+    const history = await this.review(Workflow, docId, actor, seed);
+    const page = await history.list({ docId, limit: 50,
+      ...(beforeVersion !== undefined && { beforeVersion: beforeVersion + 1 }) }, 'rounds');
+    return reviewAnalytics(page, beforeVersion);
   }
 
   async listLiveReviewers(input: LiveReviewerQuery, actor: LiveEditActor, seed?: Seed): Promise<LiveReviewerPage> {

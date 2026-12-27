@@ -1,11 +1,11 @@
 import type {
-  LiveWorkflowOptions, LiveWorkflowReviewer, LiveWorkflowStage, LiveWorkflowWrite,
+  LiveWorkflowBranch, LiveWorkflowOptions, LiveWorkflowReviewer, LiveWorkflowStage, LiveWorkflowWrite,
 } from '../types.js';
 import type { WorkflowRow } from './schema.js';
 import { DIGEST } from './channels.js';
 import {
   cleanText, emptyStages, matchesRoles, MAX_GROUP, MAX_SEATS, MAX_STAGES,
-  policyId, reviewerId, route, stageId, validTiming,
+  policyId, reviewerId, route, stageId, validBranch, validTiming,
 } from './routes.js';
 export { matchesRoles, policyId } from './routes.js';
 
@@ -22,6 +22,7 @@ export interface StageRecord {
   activeSince?: number;
   templateId?: string;
   templateLabel?: string;
+  branch?: LiveWorkflowBranch;
   target?: string;
   previous?: string;
   delegatedSlot?: number;
@@ -58,8 +59,8 @@ function close(stage: LiveWorkflowStage) {
   }
 }
 export function beginRound(policy: LiveWorkflowOptions, assigned: readonly string[], author: string,
-  version: number, now: number, templateId?: string): StageRecord | undefined {
-  const list = route(policy, templateId);
+  version: number, now: number, templateId?: string, branch?: LiveWorkflowBranch): StageRecord | undefined {
+  const list = route(policy, templateId, branch);
   if (!list || assigned.includes(author)) return undefined;
   const stages = emptyStages(list);
   const slots = stages.flatMap(seats);
@@ -67,7 +68,8 @@ export function beginRound(policy: LiveWorkflowOptions, assigned: readonly strin
   for (const [i, slot] of slots.entries()) slot.reviewerId = assigned[i]!;
   activate(stages[0]!, version, now);
   return { policy: policyId(policy, templateId)!, first: version, stages, activeSince: version,
-    ...(templateId && { templateId, templateLabel: policy.templates!.find(t => t.id === templateId)!.label }) };
+    ...(templateId && { templateId, templateLabel: policy.templates!.find(t => t.id === templateId)!.label }),
+    ...(branch && { branch }) };
 }
 function invalid(): never { throw new Error('Lumen review stage integrity check failed'); }
 export function stageRecord(raw?: string | null): StageRecord | undefined {
@@ -82,6 +84,7 @@ export function stageRecord(raw?: string | null): StageRecord | undefined {
       (s.reviewers === undefined ? s.quorum !== undefined : s.reviewerId !== null || !Array.isArray(s.reviewers) ||
         s.reviewers.length < 2 || s.reviewers.length > MAX_GROUP || !Number.isInteger(s.quorum) ||
         s.quorum! < 1 || s.quorum! > s.reviewers.length) || seats(s).some(slot => !slot || !reviewerId(slot.reviewerId))) ||
+    (record.branch !== undefined && (!record.templateId || !validBranch(record.branch))) ||
     (record.templateId === undefined ? record.templateLabel !== undefined :
       !stageId(record.templateId) || !cleanText(record.templateLabel, 128)) ||
     new Set(record.stages.map(s => s.id)).size !== record.stages.length) invalid();
@@ -141,8 +144,8 @@ export function advanceRound(previous: StageRecord, input: Transition, author: s
   now: number): StageRecord | undefined {
   const { action, stageId: target, reviewerId: replacement, previousReviewerId } = input;
   const stages = structuredClone(previous.stages);
-  const { policy, first, templateId, templateLabel } = previous;
-  const record: StageRecord = { policy, first, stages, ...(templateId && { templateId, templateLabel }) };
+  const { policy, first, templateId, templateLabel, branch } = previous;
+  const record: StageRecord = { policy, first, stages, ...(templateId && { templateId, templateLabel }), ...(branch && { branch }) };
   const index = stages.findIndex(s => s.status === 'current');
   const current = stages[index];
   if (action === 'withdraw') {

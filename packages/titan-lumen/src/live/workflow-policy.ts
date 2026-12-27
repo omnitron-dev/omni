@@ -2,7 +2,7 @@ import type { Transaction } from '@omnitron-dev/titan-database';
 import type { LiveWorkflowAction, LiveWorkflowOptions, LiveWorkflowStatus } from '../types.js';
 import type { LumenAuthoringDatabase, WorkflowRow } from './schema.js';
 import { sha256 } from './channels.js';
-import { configureStages } from './routes.js';
+import { allStages, configureStages } from './routes.js';
 import { MAX_DECISIONS, stageRecord, verifyRound } from './stages.js';
 
 export const resultingStatus: Readonly<Record<LiveWorkflowAction, LiveWorkflowStatus>> = {
@@ -35,7 +35,7 @@ export function workflowPolicy(input?: LiveWorkflowOptions): LiveWorkflowOptions
     Array.isArray(designer) || Object.keys(designer).some(key => key !== 'roles' && key !== 'scheduling') ||
     (designer.scheduling !== undefined && typeof designer.scheduling !== 'boolean')))
     throw new TypeError('The route designer requires named templates, roles and an optional scheduling flag');
-  const stages = configured.stages ?? configured.templates?.flatMap(template => template.stages);
+  const stages = configured.stages ?? configured.templates?.flatMap(allStages);
   if (!input.resolveEscalations && stages?.some(stage => stage.escalateAfterMs !== undefined))
     throw new TypeError('Provide a recipient directory for review escalations');
   return Object.freeze({ ...input, ...configured, authorRoles: workflowRoles(input.authorRoles),

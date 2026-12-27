@@ -16,6 +16,7 @@ import { lumenStageMigration } from '../src/live/stage-migration.js';
 import { lumenReminderMigration } from '../src/live/reminder-migration.js';
 import { lumenEscalationMigration } from '../src/live/reminder-escalation-migration.js';
 import { lumenRouteMigration } from '../src/live/route-migration.js';
+import { lumenReviewerLoadMigration } from '../src/live/reviewer-load-migration.js';
 import type { LumenAuthoringDatabase } from '../src/live/schema.js';
 import type { LiveEditActor, LiveEditServiceOptions } from '../src/types.js';
 
@@ -52,6 +53,7 @@ export async function openAuthoringDatabase(filename?: string, migrate = true): 
   if (migrate) await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
     lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
     lumenWorkflowMigration, lumenInboxMigration, lumenStageMigration, lumenReminderMigration, lumenEscalationMigration, lumenRouteMigration,
+    lumenReviewerLoadMigration,
   ], {
     useTransactions: true, advisoryLock: false, enforceChecksums: true,
   }).up();

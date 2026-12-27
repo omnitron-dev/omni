@@ -152,10 +152,26 @@ export interface LiveReviewStage {
   remindBeforeMs?: number;
   escalateAfterMs?: number;
 }
+/** Compare an exact, server-measured property of the submitted source. */
+export interface LiveReviewCondition {
+  metric: 'sourceLength' | 'tableCount' | 'formulaCount';
+  atLeast: number;
+}
+export interface LiveReviewBranch {
+  when: LiveReviewCondition;
+  otherwise: readonly LiveReviewStage[];
+}
+export interface LiveWorkflowBranch {
+  when: LiveReviewCondition;
+  actual: number;
+  selected: 'primary' | 'otherwise';
+}
 export interface LiveReviewTemplate {
   id: string;
   label: string;
   stages: readonly LiveReviewStage[];
+  /** Use stages when the threshold is met. Otherwise use the alternate route. */
+  branch?: LiveReviewBranch;
 }
 /** Returned only to authors with corpus-wide template design rights. */
 export interface LiveRouteDesigner {
@@ -196,6 +212,7 @@ export interface LiveWorkflowTemplate {
   label: string;
   reviewPolicy: string;
   stages: readonly LiveWorkflowStage[];
+  branch?: LiveWorkflowBranch;
 }
 export interface LiveReviewerQuery {
   docId: string;
@@ -216,11 +233,29 @@ export interface LiveReviewerPage {
   version: number;
   targets: { userId: string }[];
 }
+/** A proposal never reserves seats. Submit the reviewed IDs against this same snapshot. */
+export interface LiveReviewerSelection {
+  docId: string;
+  templateId?: string;
+  baseRevision: number;
+  baseHash: string;
+  version: number;
+  reviewPolicy: string;
+}
+export type LiveReviewerProposal =
+  | { success: true; reviewerIds: string[] }
+  | { success: false; conflict: true }
+  | { success: false; unavailable: true };
+/** Server-only admission data. Supply limits on both searches and exact userIds lookups. */
+export interface LiveReviewerCandidate extends LiveEditActor {
+  available?: boolean;
+  maxOpenReviews?: number;
+}
 export type LiveReviewerResolver = (input: {
   corpusId: string; docId: string; stageId: string; author: string; templateId?: string;
-  purpose?: 'delegate';
+  purpose?: 'delegate' | 'auto';
   query: string; limit: number; userIds?: readonly string[];
-}) => readonly LiveEditActor[] | Promise<readonly LiveEditActor[]>;
+}) => readonly LiveReviewerCandidate[] | Promise<readonly LiveReviewerCandidate[]>;
 /** A server directory must supply current roles even for the submitter. */
 export type LiveEscalationResolver = (input: {
   corpusId: string; docId: string; stageId: string; templateId?: string;
@@ -244,7 +279,39 @@ export interface LiveWorkflowOptions {
   }) => readonly LiveEditActor[] | Promise<readonly LiveEditActor[]>;
 }
 export interface LiveWorkflowKey { docId: string }
+export interface LiveReviewStageTiming {
+  id: string;
+  label: string;
+  openedAt: number;
+  dueAt?: number;
+  closedAt?: number;
+  approvals: number;
+  quorum: number;
+  outcome: 'active' | 'approved' | 'changesRequested' | 'withdrawn';
+}
+export interface LiveReviewRound {
+  clockSkew?: true;
+  first: number;
+  last: number;
+  revision: number;
+  templateLabel?: string;
+  branch?: LiveWorkflowBranch;
+  startedAt: number;
+  decisionAt?: number;
+  publishedAt?: number;
+  outcome: 'active' | 'approved' | 'changesRequested' | 'withdrawn' | 'published';
+  reassignments: number;
+  delegations: number;
+  stages: LiveReviewStageTiming[];
+}
+export interface LiveReviewAnalytics extends LiveWorkflowKey {
+  observedAt: number;
+  rounds: LiveReviewRound[];
+  more: boolean;
+}
 export interface LiveWorkflow extends LiveWorkflowKey {
+  reviewTools?: { analytics: true; autoAssign?: true; branching?: true };
+  branch?: LiveWorkflowBranch;
   designer?: LiveRouteDesigner;
   stages?: readonly LiveWorkflowStage[];
   templates?: readonly LiveWorkflowTemplate[];
@@ -264,6 +331,7 @@ export interface LiveWorkflow extends LiveWorkflowKey {
 }
 export interface LiveWorkflowCursor extends LiveWorkflowKey { beforeVersion?: number; limit?: number }
 export interface LiveWorkflowEvent {
+  branch?: LiveWorkflowBranch;
   stages?: readonly LiveWorkflowStage[];
   /** For a delegation the event author held this seat, reviewerId takes over. */
   stageId?: string;
@@ -598,6 +666,8 @@ export interface LumenServiceContract {
   getLiveRevision(key: LiveRevisionKey): Promise<LiveRevision | null>;
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
   getLiveWorkflow(input: LiveWorkflowKey): Promise<LiveWorkflow | null>;
+  getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }): Promise<LiveReviewAnalytics>;
+  suggestLiveReviewers(input: LiveReviewerSelection): Promise<LiveReviewerProposal>;
   createLiveReviewTemplate(input: LiveRouteCreate): Promise<LiveRouteReceipt>;
   listLiveReviewers(input: LiveReviewerQuery): Promise<LiveReviewerPage>;
   listLiveWorkflow(input: LiveWorkflowCursor): Promise<LiveWorkflowPage>;

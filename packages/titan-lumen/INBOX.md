@@ -10,7 +10,8 @@ does not have to be open.
 Run the application’s [authoring migrations](README.md) in order through
 `lumenWorkflowMigration` (007), `lumenInboxMigration` (008),
 `lumenStageMigration` (009), `lumenReminderMigration` (010),
-`lumenEscalationMigration` (011) and `lumenRouteMigration` (012). The inbox
+`lumenEscalationMigration` (011), `lumenRouteMigration` (012) and
+`lumenReviewerLoadMigration` (013). The inbox
 reads all delivery streams even in installations without a staged review policy.
 Coordinate the upgrade across writers. Older writers do not populate the
 cross-document index. Run the migration in the host migration transaction

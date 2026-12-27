@@ -2,7 +2,7 @@ import { Errors } from '@omnitron-dev/titan/errors';
 import { withTransactionRetry, type Transaction } from '@omnitron-dev/titan-database';
 import type {
   LiveEditActor, LiveReviewerPage, LiveReviewerQuery, LiveWorkflow, LiveWorkflowCursor, LiveWorkflowKey,
-  LiveWorkflowPage, LiveWorkflowResult, LiveWorkflowWrite,
+  LiveWorkflowPage, LiveWorkflowResult, LiveWorkflowTemplate, LiveWorkflowWrite,
 } from '../types.js';
 import { DIGEST, sha256 } from './channels.js';
 import { readableBy } from './mentions.js';
@@ -10,9 +10,11 @@ import { recordWorkflowNotifications } from './notification-center.js';
 import { reservePublication } from './publication-index.js';
 import { OPERATION_ID } from './range.js';
 import { ReviewContext, type ReviewSource } from './review-context.js';
+import { analyticsBoundary } from './review-analytics.js';
 import { scheduleReviewReminder } from './reminders.js';
 import { contributors, directory } from './reviewers.js';
-import { emptyStages, matchesRoles, MAX_GROUP, policyId, route, templateChoices, validAssignments } from './routes.js';
+import { acceptsWork, ReviewCapacityConflict, reviewerLoad, updateReviewerLoad } from './reviewer-load.js';
+import { emptyStages, matchesRoles, MAX_GROUP, policyId, templateChoices, validAssignments } from './routes.js';
 import {
   advanceRound, beginRound, canDelegate, canReassign, currentReviewers, matchesAssignment, MAX_DECISIONS, mayMergeVote,
   roundMembers, seats, stageRecord, type StageRecord,
@@ -54,7 +56,11 @@ export function validateWorkflow(input: LiveWorkflowKey, kind: 'get' | 'list' | 
 /** The document row is the lock shared by all text and workflow writes.
  * Workflow versions count decisions independently of text revisions. */
 export class Workflow extends ReviewContext {
-  private async state(tx: Tx, source: ReviewSource): Promise<{ state: LiveWorkflow; round?: StageRecord; decisions: WorkflowRow[] }> {
+  // One RPC owns this context. A directory lookup can cross a commit, so
+  // reuse measurements only for the exact, reverified source hash.
+  private preview?: { hash: string; choices: LiveWorkflowTemplate[] };
+
+  protected async state(tx: Tx, source: ReviewSource): Promise<{ state: LiveWorkflow; round?: StageRecord; decisions: WorkflowRow[] }> {
     const { corpus, path, author, roles, workflow } = this.session;
     const rows = events(tx, corpus, path);
     const decisions = await rows.selectAll().limit(MAX_DECISIONS).execute();
@@ -69,20 +75,28 @@ export class Workflow extends ReviewContext {
     const active = round?.stages.find(stage => stage.status === 'current');
     const aligned = round ? round.policy === policyId(workflow!, round.templateId) : !workflow?.stages && !workflow?.templates;
     const reset = status === 'draft' || (status === 'changesRequested' && !aligned);
-    const templateId = reset ? workflow?.templates?.[0]?.id : round?.templateId;
-    const templateLabel = reset ? workflow?.templates?.[0]?.label : round?.templateLabel;
-    const list = route(workflow!, templateId);
-    const stages = reset ? list && emptyStages(list) : round?.stages;
-    const reviewPolicy = reset ? policyId(workflow!, templateId) : round?.policy;
     const rights = privileges(workflow, roles);
+    const submit = rights.author && workflow?.templates?.length !== 0 && (status === 'draft' || status === 'changesRequested');
+    let templates: LiveWorkflowTemplate[] | undefined;
+    if ((reset || submit) && workflow?.templates?.length) {
+      if (this.preview?.hash !== source.hash)
+        this.preview = { hash: source.hash, choices: templateChoices(workflow, source.content, path)! };
+      templates = this.preview.choices;
+    }
+    const first = templates?.[0];
+    const templateId = reset ? first?.id : round?.templateId;
+    const templateLabel = reset ? first?.label : round?.templateLabel;
+    const branch = reset ? first?.branch : round?.branch;
+    const stages = reset ? first?.stages ?? (workflow?.stages && emptyStages(workflow.stages)) : round?.stages;
+    const reviewPolicy = reset ? first?.reviewPolicy ?? policyId(workflow!) : round?.policy;
     const edit = rights.author && !frozen(status);
     const review = status === 'submitted' && rights.reviewer && submittedBy !== author && aligned &&
       (!round || (!!active && currentReviewers(active).includes(author) && matchesRoles(workflow!, active.id, roles, templateId))) &&
       !(await contributors(tx, this.session, publishedRevision ?? 0, [author])).has(author);
-    const submit = rights.author && workflow?.templates?.length !== 0 && (status === 'draft' || status === 'changesRequested');
     return { round, decisions, state: {
       docId: path, headRevision: source.revision, headHash: source.hash, version: latest?.version ?? 0,
       ...(templateId && { templateId, templateLabel }),
+      ...(branch && { branch }), ...(submit && templates && { templates }),
       status, submittedBy, reviewedBy, publishedRevision, ...(stages && { stages, reviewPolicy }),
       capabilities: {
         edit, suggest: rights.comment, decide: edit, comment: rights.comment,
@@ -95,7 +109,7 @@ export class Workflow extends ReviewContext {
     } };
   }
 
-  private async snapshot() {
+  protected async snapshot() {
     return this.db.transaction().setIsolationLevel('serializable').execute(async tx => {
       const source = await this.source(tx);
       return { ...await this.state(tx, source), source };
@@ -104,7 +118,6 @@ export class Workflow extends ReviewContext {
 
   async get(): Promise<LiveWorkflow> {
     const { state, round } = await this.snapshot();
-    const { workflow } = this.session;
     let result = state;
     if (round && (state.capabilities.approve || state.capabilities.publish)) {
       const required = round.stages.flatMap(seats).filter(s => state.capabilities.publish
@@ -123,7 +136,6 @@ export class Workflow extends ReviewContext {
       }
       result = fresh.state;
     }
-    if (result.capabilities.submit && workflow?.templates) result.templates = templateChoices(workflow);
     return result;
   }
 
@@ -132,7 +144,8 @@ export class Workflow extends ReviewContext {
       if (purpose === 'delegate') return state.capabilities.delegate && templateId === state.templateId &&
         state.stages?.some(s => s.status === 'current' && s.id === stageId);
       return state.capabilities.submit
-        ? route(this.session.workflow!, templateId)?.some(s => s.id === stageId)
+        ? (state.templates ? state.templates.find(t => t.id === templateId)?.stages
+          : templateId === undefined ? state.stages : undefined)?.some(s => s.id === stageId)
         : state.capabilities.reassign && templateId === state.templateId &&
           state.stages?.some(s => s.id === stageId && s.version === null);
     };
@@ -161,7 +174,10 @@ export class Workflow extends ReviewContext {
         excluded.add(state.submittedBy!);
         for (const s of state.stages!.flatMap(seats)) excluded.add(s.reviewerId!);
       }
-      const targets = candidates.filter(c => !excluded.has(c.userId)).filter(readableBy(this.session, source.content))
+      const limits = candidates.filter(c => c.maxOpenReviews !== undefined).map(c => c.userId);
+      const load = await reviewerLoad(tx, this.session.corpus, limits);
+      const targets = candidates.filter(c => !excluded.has(c.userId) && acceptsWork(c, load.get(c.userId)))
+        .filter(readableBy(this.session, source.content))
         .map(({ userId }) => ({ userId }));
       return { docId, stageId, ...(templateId && { templateId }), ...(purpose && { purpose }),
         reviewPolicy: policyId(this.session.workflow!, templateId),
@@ -177,14 +193,15 @@ export class Workflow extends ReviewContext {
     return actors.flat();
   }
 
-  async list({ docId, beforeVersion, limit = 20 }: LiveWorkflowCursor): Promise<LiveWorkflowPage> {
+  async list({ docId, beforeVersion, limit = 20 }: LiveWorkflowCursor, mode: 'events' | 'rounds' = 'events'): Promise<LiveWorkflowPage> {
     return this.db.transaction().setIsolationLevel('serializable').execute(async tx => {
       const source = await this.source(tx);
       let query = events(tx, this.session.corpus, docId);
       if (beforeVersion !== undefined) query = query.where('version', '<', beforeVersion);
       const rows = await query.selectAll().limit(limit + MAX_DECISIONS - 1).execute();
+      const end = mode === 'rounds' ? analyticsBoundary(rows, limit, beforeVersion !== undefined) : limit;
       const hashes = new Map([[source.revision, source.hash]]);
-      const count = await this.authorizePage(tx, source, [], rows.slice(0, limit).map(row => [Number(row.revision)]),
+      const count = await this.authorizePage(tx, source, [], rows.slice(0, end).map(row => [Number(row.revision)]),
         (text, revision) => hashes.set(revision, sha256(text)));
       const verified = new Set<number>();
       for (let i = 0; i < count; i++) {
@@ -197,6 +214,7 @@ export class Workflow extends ReviewContext {
         const delegated = row.action === 'delegate' && record?.stages.find(s => s.id === record.target);
         return {
           ...(record && { stages: record.stages }),
+          ...(record?.branch && { branch: record.branch }),
           ...(delegated && { stageId: delegated.id, reviewerId: seats(delegated)[record!.delegatedSlot!]!.reviewerId! }),
           ...(record?.templateId && { templateId: record.templateId, templateLabel: record.templateLabel }),
           version: row.version, action: row.action, author: row.author, revision: Number(row.revision),
@@ -221,7 +239,8 @@ export class Workflow extends ReviewContext {
     if (action === 'submit') {
       if (input.reviewPolicy !== policyId(workflow!, templateId)) return undefined;
       if (workflow!.stages || workflow!.templates) {
-        next = beginRound(workflow!, input.reviewerIds ?? [], author, version + 1, 0, templateId);
+        const branch = state.templates?.find(t => t.id === templateId)?.branch;
+        next = beginRound(workflow!, input.reviewerIds ?? [], author, version + 1, 0, templateId, branch);
         if (!next) return undefined;
       } else if (input.reviewerIds) return undefined;
     } else if (round) {
@@ -330,12 +349,14 @@ export class Workflow extends ReviewContext {
       const snapshot = await tx.selectFrom('lumen_document_revisions').selectAll().where('corpus', '=', corpus)
         .where('path', '=', path).where('revision', '=', baseRevision).executeTakeFirstOrThrow();
       if (asRevision(snapshot).hash !== source.hash) throw new Error('Workflow snapshot differs from the edited document');
+      await updateReviewerLoad(tx, corpus, round?.stages, plan.next?.stages, assignments);
       // Start a deadline at activation, after any directory or lock wait.
       const now = Date.now(), sequence = state.version + 1;
       const next = !plan.next ? undefined : action === 'submit'
-        ? beginRound(workflow!, input.reviewerIds!, author, sequence, now, input.templateId)
+        ? beginRound(workflow!, input.reviewerIds!, author, sequence, now, input.templateId,
+          state.templates?.find(t => t.id === input.templateId)?.branch)
         : advanceRound(round!, input, author, sequence, now);
-      if (plan.next && !next) return conflict;
+      if (plan.next && !next) throw new ReviewCapacityConflict();
       const receipt = { ...command, version: sequence, ...(next && { stage_record: JSON.stringify(next) }) };
       const row: WorkflowRow = {
         ...receipt, request_hash: requestHash(receipt), created_at: now,
@@ -352,6 +373,7 @@ export class Workflow extends ReviewContext {
         revision: baseRevision, action, createdAt: row.created_at }, recipients);
       return { result: { success: true, version: row.version, status: currentStatus(row, baseRevision, baseHash) }, delivery };
     }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 }).catch(error => {
+      if (error instanceof ReviewCapacityConflict) return conflict;
       if (error instanceof PublicationConflict) return { result: { success: false, conflict: true, publicationBlocked: true } } as const;
       throw error;
     });

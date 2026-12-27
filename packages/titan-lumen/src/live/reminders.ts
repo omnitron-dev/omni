@@ -82,7 +82,7 @@ export function hasReminders(policy: LiveWorkflowOptions | undefined) {
   const timed = (stage: { remindBeforeMs?: number; escalateAfterMs?: number }) =>
     stage.remindBeforeMs !== undefined || stage.escalateAfterMs !== undefined;
   return !!(policy?.routeDesigner?.scheduling || policy?.stages?.some(timed) ||
-    policy?.templates?.some(t => t.stages.some(timed)));
+    policy?.templates?.some(t => t.stages.some(timed) || t.branch?.otherwise.some(timed)));
 }
 
 type Candidate = (ReminderTask | (EscalationTask & { generation: string })) & {

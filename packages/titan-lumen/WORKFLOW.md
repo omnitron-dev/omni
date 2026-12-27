@@ -11,8 +11,9 @@ Run the [authoring migrations](README.md#authorization-and-editing) in order.
 Append `lumenWorkflowMigration` (`lumen_007_workflow`) after 006 and
 `lumenInboxMigration` (`lumen_008_inbox`) after 007. Follow those with
 `lumenStageMigration` (`lumen_009_stages`), `lumenReminderMigration`
-(`lumen_010_reminders`), `lumenEscalationMigration` (`lumen_011_escalations`)
-and `lumenRouteMigration` (`lumen_012_review_routes`) before starting the
+(`lumen_010_reminders`), `lumenEscalationMigration` (`lumen_011_escalations`),
+`lumenRouteMigration` (`lumen_012_review_routes`) and
+`lumenReviewerLoadMigration` (`lumen_013_reviewer_load`) before starting the
 current server. PostgreSQL and file-backed
 SQLite use the same contract. Existing files and database revisions begin
 as drafts. No content is implicitly published. Migration 007 refuses to
@@ -20,7 +21,9 @@ discard a nonempty decision log on downgrade. Migration 009 adds a nullable
 snapshot to the log. Previous decision hashes and published copies remain
 valid. Migration 010 refuses to remove pending or delivered reminders.
 Migration 012 preserves saved routes and refuses to drop a nonempty
-catalogue. Roll back migrations in reverse order. You can roll back 009
+catalogue. Migration 013 rebuilds [active and reserved reviewer load](REVIEWERS.md)
+from recorded rounds. Pause workflow writers during migration and upgrade
+them together. Roll back migrations in reverse order. You can roll back 009
 until the first assigned round is recorded. Upgrade all writers before
 enabling parallel review or delegation.
 
@@ -332,6 +335,64 @@ lost response retry the identical request with its original version and
 operation ID. A successful retry describes the original decision. Reload
 the workflow to display the latest overall status.
 
+## Choose a review path from the saved revision
+
+A named template can route a paper containing formulas to a mathematical
+reviewer and a paper without formulas directly to a copy editor. Put the
+complete first path in `stages` and the complete alternative in
+`branch.otherwise`. The server chooses the first path when the measured
+value meets or exceeds `atLeast`.
+
+```ts
+const article = {
+  id: 'paper',
+  label: 'Research paper',
+  stages: [
+    { id: 'math', label: 'Verify calculations', roles: ['mathematician'] },
+    { id: 'copy-full', label: 'Copy editing', roles: ['copy-editor'] },
+  ],
+  branch: {
+    when: { metric: 'formulaCount', atLeast: 1 },
+    otherwise: [{ id: 'copy-short', label: 'Copy editing', roles: ['copy-editor'] }],
+  },
+} satisfies LiveReviewTemplate;
+```
+
+| Metric | Measurement on the saved Markdown |
+| --- | --- |
+| `sourceLength` | UTF-16 code units, including frontmatter and original line endings. A CRLF counts as two. |
+| `tableCount` | Lumen AST `table` nodes, one per table regardless of row count. |
+| `formulaCount` | The sum of `mathInline` and `mathBlock` nodes. A theorem container itself adds no formula. |
+
+The two structural metrics ignore literal examples in code spans and
+fenced code. The parser runs once for all structural conditions in a
+preview. If parsing fails or reports an error, the server refuses the
+preview and submission. Fix the source before resubmitting. This prevents
+an invalid document from being treated as an empty one.
+
+Use one condition per template with an integer threshold from 1 through
+2,147,483,647. Both paths require 1–8 stages and at most 16 seats each.
+Stage IDs must be distinct across both paths. Saved templates require
+distinct stage labels within each path. Both paths must satisfy the
+host's role and scheduling rules, even when one is inactive. Stages
+cannot contain nested conditions, expressions or scripts.
+
+`getLiveWorkflow` reports only the selected stages in each available
+template. Its `branch` contains `when`, the measured `actual` and
+`selected` (`primary` or `otherwise`). A document with two formulas in
+the example requires two reviewers. Use their IDs in the returned order.
+Manual search and automatic suggestions both operate on that path.
+Send the normal template submission fields. The server rejects a
+client-supplied branch choice.
+
+The policy digest covers the condition and both paths. An edit during
+reviewer lookup invalidates submission on the earlier revision. Reload
+the preview and choose reviewers for the new text. After submission, each
+decision records the original selection alongside the revision, hash
+and stages. A policy change leaves history and withdrawal available.
+New submissions evaluate the current rules against the saved source.
+Templates without a condition retain their existing digest and response shape.
+
 ## Delegate your own review
 
 Set `liveEdit.workflow.allowDelegation: true` on the host to let an assigned
@@ -401,7 +462,7 @@ const editorialPolicy = {
 On an eligible draft, `getLiveWorkflow` exposes the catalogue version and
 approved role names in `designer`. Templates can reuse the reviewer pools
 from static templates. They cannot introduce new roles. Each stage must have
-a distinct label. Use a unique template ID and label. The catalogue holds
+a distinct label within its path. Use a unique template ID and label. The catalogue holds
 up to 16 static and saved templates combined. Hide the create action when
 `designer.full` is true. To schedule reminders for
 saved routes enable `routeDesigner.scheduling` and start Titan Scheduler.
@@ -513,6 +574,38 @@ Each event has a version, action, revision, hash, author, timestamp and
 nullable note. Timestamps use Unix milliseconds. Historical access is
 rechecked. A hidden historical context yields 404 without revoking a
 participant's access to the current draft.
+
+## Measure review time
+
+Call `getLiveReviewAnalytics` for one document. The service applies the
+same access checks and verifies the same revision hashes and decisions as
+the workflow history. The report omits reviewer identities, notes and
+document text. Each round includes the saved revision, selected branch
+when present, stage times, votes towards quorum and transfer counts.
+
+```ts
+const page = await lumen.getLiveReviewAnalytics({ docId });
+const beforeVersion = page.rounds.at(-1)?.first;
+if (page.more && beforeVersion !== undefined) {
+  const older = await lumen.getLiveReviewAnalytics({ docId, beforeVersion });
+  showEarlierRounds(older);
+}
+```
+
+Read newest first. Each page covers up to ten rounds within a budget
+of 50 verified events and the history reader's source size limit. A page
+never splits a round. Use the oldest submission version as the exclusive
+cursor. A vote or transfer version is invalid. A decision in an older,
+restricted revision stays subject to its own access check.
+
+Measure a decision from `startedAt` to `decisionAt` and publication delay
+from approval to `publishedAt`. Exclude withdrawals and ongoing rounds
+from decision averages. A stage opens once, even if a reviewer delegates
+or someone casts a vote below quorum. Future stages have no elapsed time
+and stay out of the report. Compare deadlines only for stages closed by
+approval or a request for changes. Use `observedAt` for ongoing work.
+If recorded timestamps run backwards, `clockSkew` marks the round.
+Keep its counts and omit its durations and deadline comparisons.
 
 ## Refresh across servers
 

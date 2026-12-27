@@ -53,6 +53,7 @@ Without `liveEdit`, the service reads files and refuses edits. Durable authoring
 10. `lumenReminderMigration` stores pending reminders and their delivery receipts.
 11. `lumenEscalationMigration` tracks overdue stages and delivery to the responsible people.
 12. `lumenRouteMigration` stores reusable review templates in the corpus.
+13. [`lumenReviewerLoadMigration`](REVIEWERS.md#install-the-workload-projection) rebuilds current and future assignments from existing reviews.
 
 On an existing database append missing migrations before enabling the new
 methods. The third migration preserves previous receipt hashes and snapshots.
@@ -60,8 +61,9 @@ Its down migration refuses to discard the source of a committed restoration.
 The fourth migration preserves all revisions. Its down migration refuses to
 drop existing discussions.
 
-Apply all twelve migrations before serving new writes. Coordinate all writers
-when switching policies. Older servers cannot enforce approval or index
+Pause workflow writes during the upgrade. Apply all thirteen migrations
+and upgrade all writers together before resuming. Older servers cannot
+maintain reviewer load, enforce approval or index
 deliveries in the shared inbox. A host that supports mentions provides an
 authorized directory with `liveEdit.resolveMentionTargets`. Ordinary replies
 notify participants even when the directory is disabled.
@@ -89,6 +91,12 @@ choice of routes. Provide the server-side `resolveReviewers` directory.
 Authors choose eligible reviewers with `listLiveReviewers`. Each stage
 can open to several people at once and advance on a quorum. Without
 either setting, the existing independent review flow remains.
+
+A named template can [select a path from the saved article](WORKFLOW.md#choose-a-review-path-from-the-saved-revision).
+An author can [request a team by workload](REVIEWERS.md) and adjust it
+before submitting. Use [review analytics](WORKFLOW.md#measure-review-time)
+to see which stages took longest and how long publication took after approval.
+
 See [the workflow guide](WORKFLOW.md) for reassignment, eligibility checks
 at publication and migration of existing submissions. Set `dueInMs` for a
 deadline. To schedule [personal reminders](INBOX.md#set-deadlines-and-deliver-a-reminder),

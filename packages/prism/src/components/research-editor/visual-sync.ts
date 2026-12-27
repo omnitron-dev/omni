@@ -1,14 +1,17 @@
 import { Fragment, type Node as ProseNode } from '@tiptap/pm/model';
 import { Transform } from '@tiptap/pm/transform';
-import { closeHistory } from '@tiptap/pm/history';
+import { closeHistory, isHistoryTransaction } from '@tiptap/pm/history';
 import type { EditorState, Transaction } from '@tiptap/pm/state';
-import { editorSource, hydrateSource } from './source.js';
+import { editorSource, forEachEditorBlock, hydrateSource } from './source.js';
 import type { ResearchEdit } from './collaboration.js';
 import { compareVersions } from './source-input.js';
 import { matches } from '../research/changes.js';
+import { toMarkdownOffset } from './visual-positions.js';
 
 const REMOTE = 'prism:remote';
 export const isRemote = (tr: Transaction) => tr.getMeta(REMOTE) === true;
+export const markRemote = (tr: Transaction) =>
+  tr.setMeta(REMOTE, true).setMeta('addToHistory', false).setMeta('preventUpdate', true);
 
 // Use the editor's own serializer as the coordinate map. A marker lives only in
 // a detached document, never in the view, history, transport, or stored source.
@@ -23,17 +26,88 @@ function sourcePosition(doc: ProseNode, from: number, to: number) {
 }
 
 const mapped = new WeakMap<Transaction, ResearchEdit>();
+// History recreates the transaction, but retains the original block nodes.
+// Keep only relative ranges for exact pairs still owned by the editor.
+const changes = new WeakMap<ProseNode, WeakMap<ProseNode, ResearchEdit>>();
+function blockChange(tr: Transaction) {
+  if (tr.steps.length !== 1) return undefined;
+  let change: { before: ProseNode; after: ProseNode; offset: number } | undefined;
+  tr.mapping.maps[0]!.forEach((from, to, start, end) => {
+    const before = tr.before.nodeAt(from),
+      after = tr.doc.nodeAt(start);
+    if (
+      before?.type.name !== 'researchBlock' ||
+      after?.type.name !== 'researchBlock' ||
+      before.nodeSize !== to - from ||
+      after.nodeSize !== end - start
+    )
+      return;
+    let offset = 0;
+    forEachEditorBlock(tr.before, (node, pos, prefix, raw) => {
+      if (pos < from) offset += prefix.length + raw.length;
+      else if (pos === from && node === before) change = { before, after, offset: offset + prefix.length };
+    });
+  });
+  return change;
+}
+function remember(from: ProseNode, to: ProseNode, edit: ResearchEdit) {
+  let entries = changes.get(from);
+  if (!entries) changes.set(from, (entries = new WeakMap()));
+  entries.set(to, edit);
+}
+/** Preserve an explicitly selected range, even when equal rows or words
+ * would otherwise let a minimal diff slide to an earlier occurrence. */
+export function markVisualEdit(tr: Transaction, edit: ResearchEdit) {
+  const before = editorSource(tr.before),
+    after = editorSource(tr.doc);
+  const { from, to, patch } = edit;
+  if (
+    !matches(before, after, [{ fromA: from, toA: to, fromB: from, toB: from + patch.length }]) ||
+    after.slice(from, from + patch.length) !== patch
+  )
+    throw Error('invalid_visual_edit');
+  mapped.set(tr, { from, to, patch });
+  const pair = blockChange(tr);
+  if (pair) {
+    const at = from - pair.offset;
+    remember(pair.before, pair.after, { from: at, to: to - pair.offset, patch });
+    remember(pair.after, pair.before, { from: at, to: at + patch.length, patch: before.slice(from, to) });
+  }
+}
+
 export function visualEdit(tr: Transaction): ResearchEdit | undefined {
   if (!tr.docChanged || isRemote(tr)) return undefined;
   if (mapped.has(tr)) return mapped.get(tr);
   const before = editorSource(tr.before),
     after = editorSource(tr.doc);
+  if (isHistoryTransaction(tr)) {
+    const pair = blockChange(tr);
+    const known = pair && changes.get(pair.before)?.get(pair.after);
+    if (pair && known) {
+      const restored = { from: known.from + pair.offset, to: known.to + pair.offset, patch: known.patch };
+      markVisualEdit(tr, restored);
+      return restored;
+    }
+  }
   const [diff] = compareVersions(before, after);
   let edit = diff && { from: diff.fromA, to: diff.toA, patch: after.slice(diff.fromB, diff.toB) };
   if (tr.steps.length === 1) {
     // Anchor a text replacement to its actual StepMap, even in repeated
     // passages where a minimal Markdown diff would move someone else's quote.
     tr.mapping.maps[0]!.forEach((from, to, start, end) => {
+      if (from < to && diff && !tr.before.resolve(from).sameParent(tr.before.resolve(to))) {
+        // A visual range may span multiple root blocks. A Markdown separator
+        // has a different width from the corresponding pair of PM wrappers.
+        const a = toMarkdownOffset(tr.before, from, true);
+        const b = toMarkdownOffset(tr.before, to);
+        if (a !== undefined && b !== undefined && b > a) {
+          const endB = after.length - (before.length - b);
+          if (matches(before, after, [{ fromA: a, toA: b, fromB: a, toB: endB }])) {
+            edit = { from: a, to: b, patch: after.slice(a, endB) };
+            return;
+          }
+        }
+      }
       const width = to - from,
         inserted = end - start;
       if (after.length - before.length !== inserted - width || (!width && !inserted)) return;
@@ -67,7 +141,7 @@ export function remoteTransaction(state: EditorState, source: string, edit?: Res
   const before = state.doc;
   if (editorSource(before) === source) return undefined;
   const next = state.schema.nodeFromJSON(hydrateSource(source, state.schema));
-  const tr = closeHistory(state.tr).setMeta(REMOTE, true).setMeta('addToHistory', false).setMeta('preventUpdate', true);
+  const tr = markRemote(closeHistory(state.tr));
   let left = 0,
     right = 0;
   const count = Math.min(before.childCount, next.childCount);

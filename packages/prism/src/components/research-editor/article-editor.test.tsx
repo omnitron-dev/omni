@@ -44,6 +44,94 @@ async function editor() {
   return (field as HTMLElement & { editor: Editor }).editor;
 }
 
+it.each(['Backspace', 'Delete'])(
+  'joins the actual adjacent paragraphs with %s and undoes the change in place',
+  async (key) => {
+    const { session, rpc } = open(filler);
+    await editor();
+    const boundary = Number(screen.getByRole('region', { name: /Page 1 of/ }).dataset.sourceTo);
+    const previous = key === 'Backspace';
+    if (previous) fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    const e = await editor();
+    act(() => {
+      e.commands.setTextSelection(previous ? 2 : e.state.doc.content.size - 2);
+    });
+    fireEvent.keyDown(e.view.dom, { key });
+    expect(await editor()).toBe(e);
+    expect(screen.getByRole('region', { name: /Pages 1–2 of/ })).toBeVisible();
+    expect(session.getSnapshot().source === filler.slice(0, boundary - 4) + filler.slice(boundary)).toBe(true);
+    await act(() => session.synchronize());
+    expect(rpc.saveLiveEdit).toHaveBeenCalledTimes(1);
+    expect(rpc.saveLiveEdit).toHaveBeenCalledWith(
+      expect.objectContaining({ from: boundary - 4, to: boundary, patch: '' })
+    );
+    act(() => {
+      e.commands.undo();
+    });
+    expect(session.getSnapshot().source === filler).toBe(true);
+    act(() => {
+      e.commands.redo();
+    });
+    expect(session.getSnapshot().source === filler.slice(0, boundary - 4) + filler.slice(boundary)).toBe(true);
+  },
+  12000
+);
+
+it('extends a selection across the page break and replaces one exact range after another author types earlier', async () => {
+  const { session, change, rpc } = open(filler);
+  await editor();
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  const e = await editor();
+  const boundary = Number(screen.getByRole('region', { name: /Page 2 of/ }).dataset.sourceTo);
+  const end = e.state.doc.content.size - 2;
+  act(() => {
+    e.commands.setTextSelection({ from: end - 3, to: end });
+  });
+  fireEvent.keyDown(e.view.dom, { key: 'ArrowRight', shiftKey: true });
+  expect(await editor()).toBe(e);
+  expect(e.state.selection.anchor).toBe(end - 3);
+  expect(e.state.selection.head).toBe(end + 4);
+  const prefix = '😀 ';
+  change(0, 0, prefix);
+  await act(() => session.synchronize());
+  expect(await editor()).toBe(e);
+  expect(e.state.selection.anchor).toBe(end - 3);
+  act(() => e.view.dispatch(e.state.tr.insertText('xy', e.state.selection.from, e.state.selection.to + 2)));
+  await act(() => session.synchronize());
+  expect(rpc.saveLiveEdit).toHaveBeenCalledWith(
+    expect.objectContaining({
+      from: prefix.length + boundary - 7,
+      to: prefix.length + boundary + 2,
+      patch: 'xy',
+    })
+  );
+  expect(
+    session.getSnapshot().source === prefix + filler.slice(0, boundary - 7) + 'xy' + filler.slice(boundary + 2)
+  ).toBe(true);
+}, 12000);
+
+it('opens neighboring pages explicitly without queuing any edit and can return to indexed pages', async () => {
+  const { session } = open(filler);
+  const e = await editor();
+  fireEvent.click(screen.getByRole('button', { name: 'Include next page' }));
+  expect(await editor()).toBe(e);
+  expect(screen.getByRole('region', { name: /Pages 1–2 of/ })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  await editor();
+  expect(screen.getByRole('region', { name: /Page 3 of/ })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Include previous page' }));
+  expect(screen.getByRole('region', { name: /Pages 1–3 of/ })).toBeVisible();
+  const expanded = await editor();
+  act(() => {
+    expanded.commands.setTextSelection(expanded.state.doc.content.size - 8);
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Return to single pages' }));
+  const restored = await editor();
+  expect(screen.getByRole('region', { name: /Page 3 of/ })).toBeVisible();
+  expect(restored.state.selection.head).toBe(restored.state.doc.content.size - 8);
+  expect(session.getSnapshot().pending).toBe(0);
+}, 12000);
+
 it('retains an active TipTap page through remote edits before the window and saves original offsets', async () => {
   const source = '\uFEFF# Intro 😀\r\n\r\n' + filler + '## Last\r\n\r\nEnd $x$.';
   const { session, change, rpc } = open(source);

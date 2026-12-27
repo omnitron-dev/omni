@@ -1,34 +1,40 @@
 'use client';
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { Box, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from '@mui/material';
+import { Box, Button, Typography } from '@mui/material';
 import { ErrorBoundary } from '../error-boundary/error-boundary.js';
 import { CursorPagination } from '../table/cursor-pagination.js';
 import { ArticleContents, defaultResearchArticleLabels } from '../research/article-view.js';
 import { createResearchArticleAsync } from '../research/article.js';
 import {
   articleBook,
+  hasNeighbor,
+  joinPages,
+  pageNumbers,
   pageText,
   tablePage,
-  tableRows,
   updateBook,
   windowCheck,
   withinBudget,
   type ArticleBook,
   type ArticleProfile,
+  type Direction,
 } from './article-window.js';
 import type { ResearchCollaboration, ResearchEdit } from './collaboration.js';
 import type { CollaborativeResearchEditorProps } from './collaborative-editor.js';
-import { ResearchEditor } from './editor.js';
-import { fieldEdit } from './source-input.js';
+import { ResearchEditor, type ResearchEditorHandle } from './editor.js';
+import { Rows, TableUndo, defaultTableLabels, type TableHistory } from './table-editor.js';
 
 export const defaultWindowLabels = {
   pageSource: 'Page source',
-  boundary: 'This change would affect another block or page. Use Edit source to change the full article.',
-  table: 'Table rows on this page. Edit cell Markdown here. Use Edit source to change the header or structure.',
-  cell: (row: number, column: number) => 'Row ' + row + ', column ' + column,
-  earlierRows: 'Earlier rows',
-  laterRows: 'Later rows',
+  boundary:
+    'This change affects a surrounding block or a reference. Include the adjacent page or edit a smaller range.',
+  extendBack: 'Include previous page',
+  extendForward: 'Include next page',
+  together: (start: number, end: number, count: number) => `Pages ${start}–${end} of ${count}`,
+  resetPages: 'Return to single pages',
+  cannotExtend: 'These pages cannot be edited together within the document limits. Your changes are safe.',
+  ...defaultTableLabels,
 };
 type Labels = typeof defaultWindowLabels & { loading: string; visualError: string };
 
@@ -45,124 +51,17 @@ interface Props {
 
 type Approval = { next: string; headings: ArticleBook['headings'] };
 
-function Rows({
-  book,
-  session,
-  labels,
-  readOnly,
-  approve,
-}: Pick<Props, 'session' | 'labels' | 'readOnly'> & {
-  book: ArticleBook;
-  approve: (value?: Approval) => void;
-}) {
-  const [start, setStart] = useState(0);
-  // GFM strips trailing padding. Keep it visible while a new word is
-  // being typed, but discard the local span on any different source.
-  const [editing, setEditing] = useState<{ raw: string; row: number; column: number; from: number; value: string }>();
-  const page = book.pages[book.page]!;
-  const raw = book.source.slice(page.from, page.to);
-  const rows = useMemo(() => tableRows(book, book.page, raw), [book, raw]);
-  const columns = Math.max(...rows.map((row) => row.length));
-  if (!columns || columns > 128 || rows.length < 2) return <p role="alert">{labels.visualError}</p>;
-  const count = Math.max(1, Math.min(20, Math.floor(128 / columns)));
-  const last = Math.min(rows.length - 1, start + count);
-
-  function activeCell(row: number, column: number) {
-    return editing?.raw === raw && editing.row === row && editing.column === column ? editing : rows[row]![column]!;
-  }
-  function replace(row: number, column: number, input: HTMLInputElement) {
-    const cell = activeCell(row, column);
-    const value = input.value;
-    const edit = fieldEdit(cell.value, input.value, input.selectionEnd ?? input.value.length);
-    const next = raw.slice(0, cell.from + edit.from) + edit.patch + raw.slice(cell.from + edit.to);
-    try {
-      // Keep the exact number and position of cells. An unescaped pipe
-      // would split a cell and shift the rest of a potentially ragged row.
-      const updated = tableRows(book, book.page, next);
-      if (
-        updated.length !== rows.length ||
-        updated[row]?.length !== rows[row]?.length ||
-        updated[row]?.[column]?.value !== value.trim() ||
-        !withinBudget(book, book.page, next, [])
-      ) {
-        approve();
-        return;
-      }
-    } catch {
-      approve();
-      return;
-    }
-    approve({ next, headings: [] });
-    if (
-      session.edit(
-        { ...edit, from: page.from + cell.from + edit.from, to: page.from + cell.from + edit.to },
-        book.source
-      )
-    )
-      setEditing({ raw: next, row, column, from: cell.from, value });
-  }
-  return (
-    <Box sx={{ minWidth: 0 }}>
-      <Typography variant="body2">{labels.table}</Typography>
-      <CursorPagination
-        previous={start ? () => setStart(start - count) : null}
-        next={last < rows.length - 1 ? () => setStart(last) : null}
-        status={`${start + 1}–${last} / ${rows.length - 1}`}
-        labels={{ navigation: labels.table, previous: labels.earlierRows, next: labels.laterRows }}
-      />
-      <TableContainer>
-        <Table size="small" aria-label={labels.table}>
-          <TableHead>
-            <TableRow>
-              {Array.from({ length: columns }, (_, i) => (
-                <TableCell key={i} scope="col">
-                  {rows[0]?.[i]?.value}
-                </TableCell>
-              ))}
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {rows.slice(start + 1, last + 1).map((row, i) => (
-              <TableRow key={start + i}>
-                {row.map((_, j) => (
-                  <TableCell key={j} sx={{ p: 0.5 }}>
-                    <Box
-                      component="input"
-                      value={activeCell(start + i + 1, j).value}
-                      aria-label={labels.cell(start + i + 1, j + 1)}
-                      readOnly={readOnly}
-                      onChange={(event) => replace(start + i + 1, j, event.currentTarget as HTMLInputElement)}
-                      sx={{
-                        boxSizing: 'border-box',
-                        width: '100%',
-                        minWidth: 120,
-                        px: 1,
-                        py: 0.75,
-                        font: 'inherit',
-                        color: 'text.primary',
-                        bgcolor: 'background.paper',
-                        border: '1px solid',
-                        borderColor: 'divider',
-                        borderRadius: 1,
-                      }}
-                    />
-                  </TableCell>
-                ))}
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </TableContainer>
-    </Box>
-  );
-}
-
 export function ArticleEditor({ source, session, readOnly, labels, editor, position, profile, articleLabels }: Props) {
   const id = 'editor-' + useId().replace(/[^\w-]/g, '');
   const [book, setBook] = useState<ArticleBook>();
   const [error, setError] = useState(false);
   const [blocked, setBlocked] = useState(false);
-  const [visit, setVisit] = useState<{ anchor?: string; focus?: { offset: number } }>();
+  const [extensionFailed, setExtensionFailed] = useState(false);
+  const history = useRef<TableHistory>({});
+  const [mount, setMount] = useState(0);
+  const [visit, setVisit] = useState<{ anchor?: string; focus?: { offset: number; exact?: boolean } }>();
+  const visual = useRef<ResearchEditorHandle>(null);
+  const restoreCaret = useRef(false);
   const region = useRef<HTMLDivElement>(null);
   const outline = useRef<HTMLDivElement>(null);
   const approved = useRef<Approval | undefined>(undefined);
@@ -186,10 +85,16 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
     setError(false);
     setVisit(undefined);
     setBlocked(false);
+    setExtensionFailed(false);
     void createResearchArticleAsync(source, { documentId: id, sourceProfile: profile, signal }).then(
       (article) => {
         if (!signal.aborted && session.getSnapshot().source === source) {
-          setBook(articleBook(article, profile, position.current));
+          const indexed = articleBook(article, profile, position.current);
+          setBook(indexed);
+          if (restoreCaret.current) {
+            restoreCaret.current = false;
+            setVisit({ focus: { offset: position.current - indexed.pages[indexed.page]!.from, exact: true } });
+          }
         }
       },
       () => {
@@ -248,8 +153,10 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
   if (!book || !current) return <p role="status">{labels.loading}</p>;
   const fragment = book.source.slice(current.from, current.to);
   const go = (target: number, anchor?: string) => {
+    if (target !== book.page) setMount((n) => n + 1);
     setBook((previous) => previous && { ...previous, page: target });
     setBlocked(false);
+    setExtensionFailed(false);
     const heading = anchor && book.headings.find((h) => h.page === target && h.id === anchor);
     setVisit({ anchor, focus: heading ? { offset: heading.from - book.pages[target]!.from } : undefined });
   };
@@ -267,8 +174,32 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
       return approve();
     }
   }
-  const status = navigation.page(book.page + 1, book.pages.length);
+  const { first, last, total } = pageNumbers(book);
+  const status = first === last ? navigation.page(first, total) : labels.together(first, last, total);
   const locked = readOnly || source !== book.source;
+  const edges = {
+    previous: hasNeighbor(book, -1) ? labels.extendBack : undefined,
+    next: hasNeighbor(book, 1) ? labels.extendForward : undefined,
+    open(direction: Direction, prepare: (combined: string) => () => boolean) {
+      if (locked || session.getSnapshot().source !== book.source) return;
+      let joined: ArticleBook | undefined;
+      let commit: (() => boolean) | undefined;
+      try {
+        joined = joinPages(book, direction);
+        if (joined) commit = prepare(pageText(joined, joined.page));
+      } catch {
+        // The expanded range may exceed a grammar or structure budget.
+      }
+      if (!joined || !commit?.()) {
+        setExtensionFailed(true);
+        return;
+      }
+      setVisit(undefined);
+      setExtensionFailed(false);
+      setBlocked(false);
+      setBook(joined);
+    },
+  };
   return (
     <Box sx={{ minWidth: 0 }}>
       {book.headings.length > 0 && (
@@ -283,7 +214,32 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
         status={status}
         sx={{ mb: 1 }}
       />
+      {first !== last && (
+        <Button
+          size="small"
+          type="button"
+          onClick={() => {
+            const caret = visual.current?.getCaretOffset();
+            if (caret !== undefined) {
+              position.current = current.from + caret;
+              restoreCaret.current = true;
+            }
+            setBook(undefined);
+          }}
+        >
+          {labels.resetPages}
+        </Button>
+      )}
+      <TableUndo
+        history={history}
+        book={book}
+        session={session}
+        position={position}
+        readOnly={locked}
+        labels={labels}
+      />
       {blocked && <Typography role="alert">{labels.boundary}</Typography>}
+      {extensionFailed && <Typography role="alert">{labels.cannotExtend}</Typography>}
       <div
         data-article-window=""
         data-source-from={current.from}
@@ -305,12 +261,21 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
           focus?.scrollIntoView?.({ block: 'nearest' });
         }}
       >
-        <ErrorBoundary key={book.page} fallback={<Typography role="alert">{labels.visualError}</Typography>}>
+        <ErrorBoundary key={mount} fallback={<Typography role="alert">{labels.visualError}</Typography>}>
           {tablePage(book, book.page) ? (
-            <Rows book={book} session={session} labels={labels} approve={approve} readOnly={locked} />
+            <Rows
+              book={book}
+              session={session}
+              labels={labels}
+              approve={approve}
+              readOnly={locked}
+              history={history}
+              position={position}
+            />
           ) : (
             <ResearchEditor
               {...editor}
+              ref={visual}
               labels={{ source: labels.pageSource, ...editor?.labels }}
               initialSource={fragment}
               collaboration={session}
@@ -318,6 +283,7 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
               sourceOffset={current.from}
               focusRequest={visit?.focus}
               acceptWindowEdit={accept}
+              pageEdges={edges}
             />
           )}
         </ErrorBoundary>

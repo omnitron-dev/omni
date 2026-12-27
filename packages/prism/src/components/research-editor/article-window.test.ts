@@ -1,6 +1,6 @@
 import { it, expect } from 'vitest';
 import { createResearchArticle } from '../research/article.js';
-import { articleBook, windowCheck, pageText, tableRows, updateBook } from './article-window.js';
+import { articleBook, windowCheck, pageText, updateBook } from './article-window.js';
 
 function make(text: string, size = 14) {
   return articleBook(createResearchArticle(text, { documentId: 'paper', pageSize: size }), 'research', 0);
@@ -46,19 +46,4 @@ it('protects a reference in one chapter whose definition is in another chapter',
       patch: '[changed]',
     })
   ).toBeUndefined();
-});
-
-it('projects a repeated header but maps each body cell to its exact original UTF-16 offsets', () => {
-  const source = '| header | b |\r\n| --- | ---- |\r\n' + '| 😀 | **b** |\r\n'.repeat(16) + '\r\n# Next\r\n';
-  const book = make(source, 60);
-  const page = book.pages[1]!;
-  const rows = tableRows(book, 1, source.slice(page.from, page.to));
-  expect(rows[0]![0]!.from).toBeLessThan(0);
-  expect(rows[1]![0]!.value).toBe('😀');
-  expect(() => tableRows(book, 1, '## Not a row\r\n')).toThrow('article_table_boundary');
-  for (const row of rows.slice(1))
-    for (const cell of row) {
-      expect(source.slice(page.from + cell.from, page.from + cell.to)).toBe(cell.value);
-    }
-  expect(book.pages.at(-1)!.tableHeader).toBeUndefined();
 });

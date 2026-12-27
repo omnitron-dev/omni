@@ -5,7 +5,7 @@ import {
   type ResearchArticlePage,
 } from '../research/article.js';
 import { frontmatterOpening } from '../research/frontmatter.js';
-import { prepareResearchSource, type Position } from '../research/parse.js';
+import { prepareResearchSource, researchLimits, type Position } from '../research/parse.js';
 import type { ResearchEdit } from './collaboration.js';
 
 export type ArticleProfile = 'research' | 'docusaurus';
@@ -14,7 +14,7 @@ export interface ArticleBook {
   source: string;
   profile: ArticleProfile;
   page: number;
-  pages: readonly ResearchArticlePage[];
+  pages: readonly (ResearchArticlePage & { readonly span?: number })[];
   headings: readonly Heading[];
   definitions: ResearchArticleIndex['definitions'];
 }
@@ -36,6 +36,52 @@ export function tablePage({ pages }: ArticleBook, page: number) {
     current.tableHeader ??
     (pages[page + 1]?.tableHeader?.from === current.from ? pages[page + 1]?.tableHeader : undefined)
   );
+}
+
+export type Direction = -1 | 1;
+
+export function hasNeighbor(book: ArticleBook, direction: Direction) {
+  const adjacent = book.page + direction;
+  return !!book.pages[adjacent] && !tablePage(book, book.page) && !tablePage(book, adjacent);
+}
+
+/** Page breaks are a property of this view. Coalescing two neighboring ranges
+ * does not write to the session or make an entry in the user's undo history. */
+export function joinPages(book: ArticleBook, direction: Direction): ArticleBook | undefined {
+  if (!hasNeighbor(book, direction)) return undefined;
+  const page = Math.min(book.page, book.page + direction);
+  const left = book.pages[page]!;
+  const right = book.pages[page + 1]!;
+  if (left.to !== right.from || right.to - left.from > researchLimits.source) return undefined;
+  const pages = book.pages.slice();
+  pages.splice(page, 2, { ...left, to: right.to, span: (left.span ?? 1) + (right.span ?? 1) });
+  const shift = <T extends { page: number }>(item: T): T =>
+    item.page <= page ? item : { ...item, page: item.page - 1 };
+  const next = { ...book, page, pages, headings: book.headings.map(shift), definitions: book.definitions.map(shift) };
+  const raw = pageText(next, page);
+  const check = windowCheck(
+    book.profile,
+    page,
+    pageText(next, page - 1),
+    pageText(next, page + 1),
+    next.definitions,
+    left.from
+  );
+  // Verify the combined parser budgets and adjacent roots now, before
+  // changing either the mounted editor or the active range.
+  if (!check(raw, raw)) return undefined;
+  return next;
+}
+
+export function pageNumbers(book: ArticleBook) {
+  let first = 1,
+    total = 0;
+  for (const [i, entry] of book.pages.entries()) {
+    const size = entry.span ?? 1;
+    if (i < book.page) first += size;
+    total += size;
+  }
+  return { first, last: first + (book.pages[book.page]!.span ?? 1) - 1, total };
 }
 
 function parse(raw: string, profile: ArticleProfile, continuation: boolean) {
@@ -158,31 +204,6 @@ export function withinBudget(book: ArticleBook, page: number, next: string, head
   return count <= researchArticleLimits.headings && size <= researchArticleLimits.headingCharacters;
 }
 
-export interface Cell {
-  from: number;
-  to: number;
-  value: string;
-}
-
-export function tableRows(book: ArticleBook, page: number, next: string) {
-  const header = book.pages[page]!.tableHeader;
-  const prefix = header ? book.source.slice(header.from, header.to) : '';
-  const raw = prefix + next;
-  const { tree } = parse(raw, book.profile, page > 0);
-  const table = tree.children?.[0];
-  if (tree.children?.length !== 1 || table?.type !== 'table' || !table.children) throw Error('article_table_boundary');
-  return table.children.map((row) =>
-    (row.children ?? []).map((cell) => {
-      const start = cell.position?.start.offset;
-      const stop = cell.position?.end.offset;
-      if (start === undefined || stop === undefined) throw Error('article_table_boundary');
-      const from = cell.children?.[0]?.position?.start.offset ?? start + Number(raw[start] === '|');
-      const to = cell.children?.at(-1)?.position?.end.offset ?? from;
-      return { from: from - prefix.length, to: to - prefix.length, value: raw.slice(from, to) };
-    })
-  );
-}
-
 // A change entirely in one page preserves all other page boundaries. A
 // cross-page edit invalidates the partition and requires a fresh bounded scan.
 export function updateBook(
@@ -230,6 +251,7 @@ export function updateBook(
     const { tableHeader } = entry;
     const shift = tableHeader && tableHeader.from >= bounds.to;
     return {
+      ...entry,
       from: entry.from + delta,
       to: entry.to + delta,
       line: entry.line + lineDelta,

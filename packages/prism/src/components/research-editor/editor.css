@@ -42,10 +42,23 @@
 }
 /* Button, IconButton and dialogs inherit the host MUI theme. */
 .prism-science__toolbar .MuiButton-root,
+.prism-science__page-edge .MuiButton-root,
 .prism-science__block-tools .MuiButton-root {
   min-height: 36px;
   /* A newly available command needs readable text from its first enabled frame. */
   transition-property: box-shadow, border-color;
+}
+.prism-science__page-edge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+}
+.prism-science__page-edge::before,
+.prism-science__page-edge::after {
+  content: '';
+  flex: 1;
+  border-block-start: 1px solid var(--prism-editor-border);
 }
 .prism-science__hint {
   font-size: var(--prism-type-caption, 0.8125rem);

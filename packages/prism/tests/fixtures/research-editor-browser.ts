@@ -111,7 +111,7 @@ type EditorOptions = { docId: string; userId: string } & (
   { port: number; corpusId: string; offline?: never } | { port?: never; corpusId?: never; offline?: boolean }
 );
 
-export async function mount(page: Page, editor: EditorOptions) {
+export async function mount(page: Page, editor: EditorOptions, surface = field(page)) {
   if (page.url() === 'about:blank') await page.goto(editorOrigin(editor.port));
   await page.evaluate(async ({ docId, userId, corpusId = 'library', port, offline }) => {
     const draftStore = await ui.openResearchDraft({ userId, corpusId, docId, slotId: 'editor' });
@@ -151,7 +151,7 @@ export async function mount(page: Page, editor: EditorOptions) {
     const children = ui.createElement(ui.CollaborativeResearchEditor, { session });
     ui.createRoot(document.querySelector('main')!).render(ui.createElement(ui.TestWrapper, { mode, children }));
   }, editor);
-  await field(page).waitFor();
+  await surface.waitFor();
 }
 
 export const field = (page: Page) => page.getByRole('textbox', { name: 'Research document' });

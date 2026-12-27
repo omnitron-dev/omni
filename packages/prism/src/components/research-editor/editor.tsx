@@ -30,12 +30,19 @@ import {
 import type { ResearchCollaboration, ResearchEdit } from './collaboration.js';
 import { isRemote, remoteTransaction, visualEdit } from './visual-sync.js';
 import { PeerCursors } from './peer-cursors.js';
+import { toEditorPosition, toMarkdownOffset } from './visual-positions.js';
+import { edgeKey, expandPage, joinAtSeam, replaceAcrossBlocks, type PageEdges } from './page-edge.js';
+import type { Direction } from './article-window.js';
+import type { EditorView } from '@tiptap/pm/view';
 import { currentBlock, findBlock, runBlockAction } from './block-commands.js';
 import { BlockControls } from './block-controls.js';
+import { EditorTableTools } from './table-tools.js';
+import { tableLabels } from './table-grid.js';
 import { ResearchMathContext, type ResearchMathOptions } from './math-node.js';
 import './editor.css';
 
 export const defaultResearchEditorLabels = {
+  ...tableLabels,
   authors: 'Coauthors in this section',
   author: (number: number) => 'Author ' + number,
   editor: 'Research document',
@@ -83,6 +90,8 @@ export interface ResearchInsertion {
 }
 export interface ResearchEditorHandle {
   getSnapshot(): ResearchSnapshot;
+  /** Moving selection endpoint in this fragment's literal Markdown, if representable. */
+  getCaretOffset(): number | undefined;
   focus(): void;
 }
 export interface ResearchEditorProps {
@@ -93,8 +102,9 @@ export interface ResearchEditorProps {
   /** Window coordinates in the exact session source. Omit to edit the entire document. */
   sourceOffset?: number;
   /** A new request focuses the block containing this fragment-local Markdown offset. */
-  focusRequest?: { readonly offset: number };
+  focusRequest?: { readonly offset: number; readonly exact?: boolean };
   acceptWindowEdit?: (next: string, source: string, from: number) => boolean;
+  pageEdges?: PageEdges;
   onChange?: (snapshot: ResearchSnapshot) => void;
   ref?: Ref<ResearchEditorHandle>;
   readOnly?: boolean;
@@ -135,6 +145,7 @@ export function ResearchEditor({
   sourceOffset,
   focusRequest,
   acceptWindowEdit,
+  pageEdges,
   onChange,
   ref,
   readOnly = false,
@@ -152,8 +163,31 @@ export function ResearchEditor({
   const labels = useMemo(() => ({ ...defaultResearchEditorLabels, ...overrides }), [overrides]);
   const workspace = useRef<HTMLDivElement>(null);
   const notify = useRef(onChange);
-  const windowRef = useRef({ sourceOffset, acceptWindowEdit, initialSource });
-  windowRef.current = { sourceOffset, acceptWindowEdit, initialSource };
+  const windowRef = useRef({ sourceOffset, acceptWindowEdit, initialSource, pageEdges });
+  windowRef.current = { sourceOffset, acceptWindowEdit, initialSource, pageEdges };
+  const joining = useRef<{ source: string; seam: number } | undefined>(undefined);
+  function extend(view: EditorView, direction: Direction, action: Parameters<typeof expandPage>[3] = 'show') {
+    const { pageEdges: edges, initialSource: current } = windowRef.current;
+    if (
+      !edges ||
+      !(direction === -1 ? edges.previous : edges.next) ||
+      view.composing ||
+      !view.editable ||
+      editorSource(view.state.doc) !== current
+    )
+      return false;
+    edges.open(direction, (source) => {
+      const { tr, seam } = expandPage(view.state, source, direction, action);
+      return () => {
+        view.dispatch(tr);
+        if (editorSource(view.state.doc) !== source) return false;
+        if (action === 'join') joining.current = { seam, source };
+        view.focus();
+        return true;
+      };
+    });
+    return true;
+  }
   const remote = useRef<ResearchEdit | undefined>(undefined);
   const staleDialog = useRef(false);
   notify.current = onChange;
@@ -194,7 +228,12 @@ export function ResearchEditor({
     shouldRerenderOnTransaction: false,
     editorProps: {
       attributes: { role: 'textbox', 'aria-multiline': 'true', 'aria-label': labels.editor },
+      handleDOMEvents: { beforeinput: replaceAcrossBlocks },
       handleKeyDown: (view, event) => {
+        if (windowRef.current.pageEdges) {
+          const key = edgeKey(view, event);
+          if (key && extend(view, key.direction, key.action)) return true;
+        }
         if (
           !readOnly &&
           !event.isComposing &&
@@ -265,18 +304,33 @@ export function ResearchEditor({
     editor.view.dispatch(change);
     if (editorSource(editor.state.doc) !== initialSource) throw Error('Visual update was refused');
   }, [collaboration, editor, initialSource, sourceOffset, dialog, labels.stale]);
+  // Only the expanded page's validator may authorize a cross-page join.
+  useLayoutEffect(() => {
+    const pending = joining.current;
+    joining.current = undefined;
+    if (
+      pending &&
+      editor &&
+      !editor.isDestroyed &&
+      !readOnly &&
+      initialSource === pending.source &&
+      editorSource(editor.state.doc) === initialSource
+    )
+      joinAtSeam(editor.view, pending.seam);
+  }, [editor, initialSource, readOnly]);
   useLayoutEffect(() => {
     if (!editor || editor.isDestroyed || !focusRequest) return;
     const { state, view } = editor;
     const { offset } = focusRequest;
     if (!Number.isSafeInteger(offset) || offset < 0) return;
     let end = 0;
-    let target: number | undefined;
-    forEachEditorBlock(state.doc, (_node, pos, prefix, raw) => {
-      const start = end + prefix.length;
-      end = start + raw.length;
-      if (offset >= start && offset < end) target = pos + 1;
-    });
+    let target = focusRequest.exact ? toEditorPosition(state.doc, offset) : undefined;
+    if (target === undefined)
+      forEachEditorBlock(state.doc, (_node, pos, prefix, raw) => {
+        const start = end + prefix.length;
+        end = start + raw.length;
+        if (offset >= start && offset < end) target = pos + 1;
+      });
     if (target === undefined) return;
     const selection = TextSelection.near(state.doc.resolve(target), 1);
     view.dispatch(state.tr.setSelection(selection).setMeta('addToHistory', false).scrollIntoView());
@@ -285,6 +339,8 @@ export function ResearchEditor({
   useImperativeHandle(
     ref,
     () => ({
+      getCaretOffset: () =>
+        editor && !editor.isDestroyed ? toMarkdownOffset(editor.state.doc, editor.state.selection.head) : undefined,
       getSnapshot: () =>
         editor
           ? snapshot(editor.state.doc)
@@ -502,6 +558,21 @@ export function ResearchEditor({
         })}
       </div>
       <p className="prism-science__hint">{labels.hint}</p>
+      {editor && (
+        <EditorTableTools
+          editor={editor}
+          readOnly={readOnly}
+          labels={labels}
+          limits={collaboration?.getSnapshot().limits}
+        />
+      )}
+      {pageEdges?.previous && !readOnly && (
+        <div className="prism-science__page-edge">
+          {button(pageEdges.previous, () => {
+            if (editor) extend(editor.view, -1);
+          })}
+        </div>
+      )}
       {collaboration && editor && (
         <PeerCursors
           editor={editor}
@@ -540,6 +611,13 @@ export function ResearchEditor({
           />
         )}
       </div>
+      {pageEdges?.next && !readOnly && (
+        <div className="prism-science__page-edge">
+          {button(pageEdges.next, () => {
+            if (editor) extend(editor.view, 1);
+          })}
+        </div>
+      )}
       <div className="prism-science__block-tools" role="group" aria-label={labels.editBlock}>
         <span aria-live="polite" aria-atomic="true">
           {blockIndex + 1} / {blockCount} {labels.blocks}

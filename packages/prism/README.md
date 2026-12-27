@@ -345,9 +345,12 @@ For authors, `CollaborativeResearchEditor` automatically opens a bounded
 TipTap window above the single-document limit. Choose a section from the
 outline or move one page at a time. A section jump targets its source
 position, including when two headings have the same title. Edits use the
-original document's UTF-16 offsets. Tables spanning pages expose individual
-Markdown cells under a shared read-only header. Use **Edit source** to
-change table structure, reference definitions or several pages at once.
+original document's UTF-16 offsets. Use **Include next page** or **Include
+previous page** to select across a break. Shift and the horizontal arrow
+keys also extend a selection into the adjacent page. **Edit table** opens
+the [table grid](src/components/research-editor/TABLES.md) for changing
+headings, alignment, columns and rows. A continued table opens the grid
+automatically. Use **Edit source** for cross-document link definitions.
 See [visual editing windows](src/components/research-editor/WINDOWS.md)
 for validation, navigation and delivery guarantees.
 
@@ -437,6 +440,11 @@ end of the selection. The highlight preserves selection direction. Override
 `editor.labels.authors` and `editor.labels.author` to localize the legend.
 Labels identify a subscription in this view and are independent of account
 names. Another tab of the same account is excluded.
+
+The client uses the same WebSocket subscription when authors connect to
+different Netron servers. On the server, enable `liveEdit.shareSelections`
+and configure a common Titan Events bus or the Redis adapter for separate
+processes. See [sharing selections in Titan Lumen](../titan-lumen/README.md#show-other-editors-selections).
 
 The default Netron transport coalesces pointer movement over 50 ms and
 keeps one request in flight. Losing focus, leaving visual mode or going

@@ -74,7 +74,7 @@ const rpc = vi.hoisted(() => ({
 }));
 vi.mock('src/netron/client', () => rpc);
 vi.mock('src/stores/realtime.store', () => ({
-  useRealtimeStore: (select: (state: object) => unknown) => select({ initialize: subscribe }),
+  useRealtimeStore: (select: (state: object) => unknown) => select({ initialize: subscribe, appEvents: [] }),
 }));
 function subscribe() { return () => {}; }
 vi.mock('@omnitron-dev/prism/layouts', () => ({

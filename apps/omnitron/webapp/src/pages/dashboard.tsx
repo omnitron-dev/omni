@@ -1,181 +1,21 @@
 import { workspaceHref } from 'src/routes/workspace';
 import { processWorkspace } from 'src/utils/project-scope';
-import { useEffect, useRef, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
-import { Box, Button, Chip, Stack, Typography, useMediaQuery } from '@omnitron-dev/prism/ui';
+import { Box, Button, Stack, Typography } from '@omnitron-dev/prism/ui';
 import { Alert } from '@omnitron-dev/prism/components/alert';
-import { SearchInput } from '@omnitron-dev/prism/components/search-input';
-import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
-import { ApplicationHealthStatus } from 'src/components/stack-health-status';
 import { useAccess } from 'src/auth/access';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
-import { ApplicationLink, applicationDestination } from 'src/components/application-link';
+import { ApplicationInventory } from 'src/components/application-inventory';
 import { ResourceBreakdown } from 'src/components/resource-breakdown';
+import { useAppEventRefresh } from 'src/hooks/use-app-event-refresh';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { useStackContext } from 'src/hooks/use-stack-context';
 import { daemon, metrics } from 'src/netron/client';
 import { useProjectStore } from 'src/stores/project.store';
 import { useRealtimeStore } from 'src/stores/realtime.store';
-import { shownApps, type ShownApp } from 'src/utils/app-address';
-import { statusColor } from 'src/utils/constants';
-import { formatUptime } from 'src/utils/formatters';
+import { shownApps } from 'src/utils/app-address';
 import { formatBytes, formatCpu, resourceTotal } from 'src/utils/metric-series';
 import { stackApps, stackCounts, stacksInScope } from 'src/utils/stack-inventory';
-
-function attention(app: ShownApp) {
-  return (
-    statusColor(app.status) === 'error' ||
-    app.status === 'degraded' ||
-    app.health === 'unhealthy' ||
-    app.health === 'degraded'
-  );
-}
-
-function ApplicationInventory({
-  apps,
-  project,
-  stack,
-}: {
-  apps: ShownApp[];
-  project: string | null;
-  stack: string | null;
-}) {
-  const [onlyAttention, setOnlyAttention] = useState(false);
-  const [query, setQuery] = useState('');
-  const search = useRef<HTMLDivElement>(null);
-  const { can } = useAccess();
-  const compact = useMediaQuery('(max-width: 699px)');
-  const scope = (app: ShownApp) => project ? app.stack ?? '' : app.workspace
-    ? app.workspace.project + '/' + app.workspace.stack
-    : app.key.split('/').slice(0, -1).join('/');
-  const filter = query.trim().toLowerCase();
-  const matching = filter
-    ? apps.filter(app => app.name.toLowerCase().includes(filter) || scope(app).toLowerCase().includes(filter))
-    : apps;
-  const issues = matching.filter(attention);
-  // A stopped deployment can carry placeholder zeros even when no process exists.
-  const hasProcess = (app: ShownApp) => app.status === 'online' || (app.status === 'degraded' && !!app.instances);
-  const cpu = (app: ShownApp) => formatCpu(hasProcess(app) ? app.cpu : null);
-  const memory = (app: ShownApp) => formatBytes(hasProcess(app) ? app.memory : null);
-  const uptime = (app: ShownApp) => hasProcess(app) ? formatUptime(app.uptime) : '—';
-  const restarts = (app: ShownApp) =>
-    Number.isFinite(app.restarts) && (app.restarts > 0 || (hasProcess(app) && app.restarts === 0)) ? app.restarts : '—';
-  const columns: TableColumn<ShownApp>[] = [
-    {
-      id: 'name',
-      label: 'Application',
-      rowHeader: true,
-      render: (app) => {
-        const owner = project && app.stack ? { project, stack: app.stack } : app.workspace;
-        const destination = applicationDestination(app.name, app.key, owner, app.remote, can);
-        const processes = app.processes?.length
-          ? `${app.processes.filter((process) => process.status === 'online').length}/${app.processes.length} processes online`
-          : app.instances && app.instances > 1
-            ? `${app.instances} instances`
-            : '';
-        const detail = [!stack && scope(app), app.remote && 'Remote', processes].filter(Boolean).join(' · ');
-        return (
-          <>
-            <ApplicationLink name={app.name} destination={destination} />
-            {detail && (
-              <Typography component="span" variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                {detail}
-              </Typography>
-            )}
-            {compact && (hasProcess(app) || app.restarts > 0) && <Typography component="span" variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-              {hasProcess(app) && <>CPU {cpu(app)} · {memory(app)}<br />Up {uptime(app)} · </>}Restarts {restarts(app)}
-            </Typography>}
-          </>
-        );
-      },
-    },
-    {
-      id: 'status',
-      label: compact ? 'Process / health' : 'Process',
-      render: (app) => (
-        <Stack spacing={0.5} sx={{ alignItems: 'flex-start' }}>
-          <Chip size="small" variant="outlined" label={app.status} color={statusColor(app.status)} />
-          {compact && <ApplicationHealthStatus status={app.health} />}
-        </Stack>
-      ),
-    },
-  ];
-  if (!compact) columns.push(
-    { id: 'health', label: 'Health', render: app => <ApplicationHealthStatus status={app.health} /> },
-    { id: 'cpu', label: 'CPU', align: 'right', render: cpu },
-    { id: 'memory', label: 'Memory', align: 'right', render: memory },
-    { id: 'uptime', label: 'Uptime', align: 'right', render: uptime },
-    {
-      id: 'restarts',
-      label: 'Restarts',
-      align: 'right',
-      render: restarts,
-    },
-  );
-
-  const rows = (onlyAttention ? issues : [...matching]).sort(
-    (a, b) => Number(attention(b)) - Number(attention(a)) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
-  );
-  return (
-    <Stack component="section" aria-labelledby="overview-applications" spacing={1}>
-      <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-        <Typography component="h2" variant="h6" id="overview-applications" sx={{ marginInlineEnd: 'auto' }}>
-          Applications
-        </Typography>
-        {(onlyAttention || apps.some(attention)) && (
-          <Button
-            size="small"
-            variant={onlyAttention ? 'contained' : 'outlined'}
-            aria-pressed={onlyAttention}
-            onClick={() => setOnlyAttention((value) => !value)}
-          >
-            Needs attention ({issues.length})
-          </Button>
-        )}
-        <Box ref={search} sx={{ minWidth: 0, width: { xs: '100%', sm: 260 } }}>
-          <SearchInput
-            value={query}
-            aria-label="Filter applications"
-            placeholder="Application or stack"
-            clearTooltip="Clear application filter"
-            onChange={value => {
-              setQuery(value);
-              if (!value) search.current?.querySelector('input')?.focus();
-            }}
-            onKeyDown={event => {
-              if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return;
-              event.preventDefault();
-              event.stopPropagation();
-              setQuery('');
-              search.current?.querySelector('input')?.focus();
-            }}
-            sx={{ '&.Mui-focused': { outline: '2px solid', outlineColor: 'primary.main' } }}
-          />
-        </Box>
-      </Stack>
-      {(filter || onlyAttention) && (
-        <Typography variant="caption" color="text.secondary" role="status">
-          Showing {rows.length} of {apps.length} applications
-        </Typography>
-      )}
-      <Table
-        aria-label="Applications"
-        scrollLabel="Application inventory"
-        rowKey="key"
-        columns={columns}
-        data={rows}
-        dense
-        emptyContent={
-          matching.length ? 'No matching applications need attention.' : 'No applications match this filter.'
-        }
-        sx={{ '& td, & th': { whiteSpace: compact ? 'normal' : 'nowrap', fontVariantNumeric: 'tabular-nums' },
-          '& tbody th': { whiteSpace: 'normal', overflowWrap: 'anywhere', minWidth: compact ? 0 : 120 },
-          ...(compact && { '& td, & th.MuiTableCell-head:last-child': { width: 128, px: 1 } }),
-        }}
-      />
-    </Stack>
-  );
-}
 
 export default function DashboardPage() {
   const { activeProject, activeStack } = useStackContext();
@@ -214,13 +54,9 @@ function DashboardReader({
   const inventoryError = useProjectStore((s) => (readStacks && project ? s.stackReadErrors[project] : null));
   const projects = useProjectStore((s) => s.projects);
   const connected = useRealtimeStore((s) => s.connected);
-  const lastAppEvent = useRealtimeStore((s) => s.appEvents[0]);
   const intervalMs = connected ? 15_000 : 5_000;
   const processes = usePolledResource(() => daemon.list({ workspaces: true }), { intervalMs, enabled: readProcesses });
-  const refreshProcesses = processes.refresh;
-  useEffect(() => {
-    if (readProcesses && lastAppEvent && document.visibilityState === 'visible') void refreshProcesses();
-  }, [readProcesses, lastAppEvent, refreshProcesses]);
+  useAppEventRefresh(readProcesses ? processes.refresh : null);
 
   const selected = inventory && stacksInScope(inventory, stack);
   const missingStack = !!stack && selected?.length === 0;

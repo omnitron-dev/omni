@@ -62,6 +62,7 @@ export interface ShownApp {
   stack: string | null;
   /** Run by a node rather than by this daemon. */
   remote: boolean;
+  stackType?: IProjectAppStatus['stackType'];
   workspace?: ProcessInfoDto['workspace'];
   status: IProjectAppStatus['status'];
   health?: IProjectAppStatus['health'];
@@ -125,6 +126,7 @@ export function shownApps(
       key: isLocal(app) ? app.handleKey : `${app.stack}/${app.name}`,
       name: app.name,
       stack: app.stack,
+      stackType: app.stackType,
       remote: !isLocal(app),
       ...(own?.processes ? { processes: own.processes } : {}),
     };

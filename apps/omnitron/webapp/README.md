@@ -17,6 +17,23 @@ Choose **Omnitron** in the header for the controller, or choose a project and op
 
 Viewer, operator and administrator describe the usual progression from observation through application operations to account and host administration. Console uses the signed-in account's allowed methods from `OmnitronAccess.describe`. Netron checks each invocation. A detail link can work without list access. A refresh that cannot verify access withdraws the grants. An operation already submitted may still complete.
 
+### Find a deployment
+
+In **Applications**, search by application, stack, runtime handle or PID.
+Combine terms to distinguish deployments with the same name. For example,
+`research 4521` finds a process in the research stack. Choose a process
+status and **Needs attention** together to find running applications with
+failing checks. The count follows the current search and process status.
+Press Escape in the search field to clear the text and keep the filters.
+
+Focus the table and use the arrow keys, Home or End to select a row.
+Enter opens the application or its remote stack when you have access.
+On narrow screens, process readings appear under the name and actions
+appear under health. An imported application's public address can differ
+from its runtime handle. Check the displayed handle before restarting.
+Use **Retry** if a refresh fails. The last readings stay visible with
+commands disabled until a successful read. Loss of read access clears them.
+
 ### Inspect stacks
 
 Open **Stacks** with a project selected. Search by stack name, application,

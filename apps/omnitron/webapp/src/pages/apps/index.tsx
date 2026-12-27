@@ -1,87 +1,63 @@
-import { ApplicationHealthStatus } from 'src/components/stack-health-status';
-import { stackHref } from 'src/routes/workspace';
-import { Can, useAccess } from 'src/auth/access';
-import { useState, useEffect, useRef } from 'react';
-import { useNavigate, Link as RouterLink } from 'react-router-dom';
-import Typography from '@mui/material/Typography';
-import Stack from '@mui/material/Stack';
+import { useEffect, useRef, useState } from 'react';
+import { Link as RouterLink } from 'react-router-dom';
+import { Button, IconButton, Stack, Tooltip, Typography } from '@omnitron-dev/prism/ui';
 import { Alert } from '@omnitron-dev/prism/components/alert';
-import { Breadcrumbs } from 'src/components/page-breadcrumbs';
-import { ApplicationLink, applicationDestination } from 'src/components/application-link';
-import { FilterToolbar, type FilterValues } from '@omnitron-dev/prism/components/admin-filters';
-import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
-import Chip from '@mui/material/Chip';
-import IconButton from '@mui/material/IconButton';
-import Tooltip from '@mui/material/Tooltip';
-import Link from '@mui/material/Link';
-
+import { EmptyContent } from '@omnitron-dev/prism/components/empty-content';
+import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
+import { isLostRpcAcknowledgement } from '@omnitron-dev/omnitron/dto/services';
+import { useAccess } from 'src/auth/access';
 import { RestartIcon, StopIcon, PlayIcon, RefreshIcon } from 'src/assets/icons';
-
-import { daemon, project as projectRpc } from 'src/netron/client';
-import { formatUptime, formatMemoryMb } from 'src/utils/formatters';
-import { STATUS_COLORS } from 'src/utils/constants';
-import { useStackContext } from 'src/hooks/use-stack-context';
-import { useRealtimeStore } from 'src/stores/realtime.store';
+import { ApplicationInventory } from 'src/components/application-inventory';
+import { Breadcrumbs } from 'src/components/page-breadcrumbs';
+import { useAppEventRefresh } from 'src/hooks/use-app-event-refresh';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
-import { deploymentsIn, isLocal, qualifiedAppHandle } from 'src/utils/app-address';
+import { daemon, project as projectRpc } from 'src/netron/client';
+import { useWorkspace, workspaceHref } from 'src/routes/workspace';
+import { useRealtimeStore } from 'src/stores/realtime.store';
+import { qualifiedAppHandle, shownApps, type ShownApp } from 'src/utils/app-address';
 import { isRpcTimeout } from 'src/utils/rpc-error';
 
-import { isLostRpcAcknowledgement, type IProjectAppStatus } from '@omnitron-dev/omnitron/dto/services';
+const commands = {
+  start: { permission: 'OmnitronDaemon.startApp', label: 'Start', color: 'success', Icon: PlayIcon },
+  restart: { permission: 'OmnitronDaemon.restartApp', label: 'Restart', color: 'warning', Icon: RestartIcon },
+  stop: { permission: 'OmnitronDaemon.stopApp', label: 'Stop', color: 'error', Icon: StopIcon },
+} as const;
+type Action = keyof typeof commands;
 
-// ---------------------------------------------------------------------------
-// Apps List Page
-// ---------------------------------------------------------------------------
+function available(app: ShownApp): Action[] {
+  if (app.remote || !qualifiedAppHandle(app.key)) return [];
+  if (app.status === 'stopped' || app.status === 'crashed' || app.status === 'errored') return ['start'];
+  return app.status === 'online' || app.status === 'degraded' ? ['restart', 'stop'] : [];
+}
 
 export default function AppsListPage() {
-  const navigate = useNavigate();
+  const { project, stack } = useWorkspace();
+  const { can, snapshot } = useAccess();
+  if (!project || !can('OmnitronProject.getProjectApps')) {
+    return <Alert severity="info">Application inventory is unavailable with your current access.</Alert>;
+  }
+  return <ProjectApplications key={snapshot?.userId} project={project} stack={stack} />;
+}
+
+function ProjectApplications({ project, stack }: { project: string; stack: string | null }) {
   const { can } = useAccess();
   const [errors, setErrors] = useState(new Map<string, string>());
-  const [filters, setFilters] = useState<FilterValues>({ search: '', status: '' });
   const inFlight = useRef(new Set<string>());
   const [pending, setPending] = useState(new Set<string>());
-
-  // The route is behind ProjectRoute: there is always a project here.
-  const { activeProject, activeStack } = useStackContext();
-  const destinationFor = (app: IProjectAppStatus) =>
-    applicationDestination(app.name, app.handleKey, { project: activeProject!, stack: app.stack }, !isLocal(app), can);
-
-  const wsConnected = useRealtimeStore((s) => s.connected);
-  const { data: allApps, loading, error: readError, refresh: fetchApps } = usePolledResource(
-    () => projectRpc.getProjectApps({ project: activeProject! }),
-    { enabled: Boolean(activeProject), resourceKey: activeProject, intervalMs: wsConnected ? 15_000 : 5_000 },
+  const wsConnected = useRealtimeStore(state => state.connected);
+  const { data, loading, error, refresh } = usePolledResource(
+    () => projectRpc.getProjectApps({ project }),
+    { resourceKey: project, intervalMs: wsConnected ? 15_000 : 5_000 },
   );
+  const apps = shownApps(project, stack, data, []);
+  const failed = error !== null;
 
-  // One row per deployment. With a stack selected, that stack's; with all of
-  // them, the same app appears once per stack and the Stack column tells the
-  // rows apart.
-  const apps = deploymentsIn(allApps ?? [], activeStack);
-  const visibleApps = apps.filter(
-    (app) =>
-      `${app.name} ${app.stack}`.toLowerCase().includes(String(filters.search ?? '').toLowerCase()) &&
-      (!filters['status'] || app.status === filters['status'])
-  );
+  const initialize = useRealtimeStore(state => state.initialize);
+  useEffect(initialize, [initialize]);
+  useAppEventRefresh(refresh);
 
-  // Subscribe to the realtime WS — same pattern as Dashboard. The
-  // store's refcount keeps the shared socket alive across page
-  // changes; the Apps page no longer has to wait up to 5s for the
-  // next poll to surface a crashed/restarted app.
-  const lastEvent = useRealtimeStore((s) => s.lastEvent);
-  const initializeRealtime = useRealtimeStore((s) => s.initialize);
-
-  useEffect(() => {
-    const cleanup = initializeRealtime();
-    return cleanup;
-  }, [initializeRealtime]);
-
-  // Any app-lifecycle event → refetch immediately so the table
-  // reflects the new state without waiting for the next interval.
-  useEffect(() => {
-    if (lastEvent) fetchApps();
-  }, [lastEvent, fetchApps]);
-
-  // The public workspace can differ from the runtime namespace in the handle.
-  // Keep failures with their visible deployment, but lock commands by the real handle.
-  const errorKey = (app: IProjectAppStatus) => JSON.stringify([activeProject, app.stack, app.handleKey]);
+  // Notices follow the public deployment, locks follow the underlying runtime.
+  const noticeKey = (app: ShownApp) => JSON.stringify([project, app.stack, app.key]);
   const actionError = (key: string, message?: string) => {
     setErrors(previous => {
       const next = new Map(previous);
@@ -91,11 +67,10 @@ export default function AppsListPage() {
     });
   };
 
-  const handleAction = async (app: IProjectAppStatus, action: 'start' | 'stop' | 'restart') => {
-    const name = app.handleKey;
-    // Guard synchronously as well as disabling the row. Another handle can still proceed.
-    if (!qualifiedAppHandle(name) || inFlight.current.has(name)) return;
-    const key = errorKey(app);
+  const handleAction = async (app: ShownApp, action: Action) => {
+    const name = app.key;
+    if (failed || !available(app).includes(action) || !can(commands[action].permission) || inFlight.current.has(name)) return;
+    const key = noticeKey(app);
     inFlight.current.add(name);
     setPending(new Set(inFlight.current));
     actionError(key);
@@ -111,13 +86,13 @@ export default function AppsListPage() {
       } else {
         await daemon.restartApp({ name });
       }
-      await fetchApps();
-    } catch (error) {
-      if (isRpcTimeout(error) || isLostRpcAcknowledgement(error)) {
+      await refresh();
+    } catch (reason) {
+      if (isRpcTimeout(reason) || isLostRpcAcknowledgement(reason)) {
         actionError(key, `Could not confirm ${action} for ${name}. Check the process before retrying.`);
-        await fetchApps();
+        await refresh();
       } else {
-        actionError(key, `Failed to ${action} ${name}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        actionError(key, `Failed to ${action} ${name}: ${reason instanceof Error ? reason.message : 'Unknown error'}`);
       }
     } finally {
       inFlight.current.delete(name);
@@ -125,200 +100,55 @@ export default function AppsListPage() {
     }
   };
 
-  // Columns are data, so they live outside the JSX. `render` gets the whole
-  // row, which is what every cell here needs.
-  const columns: TableColumn<IProjectAppStatus>[] = [
-    {
-      id: 'name',
-      label: 'Name',
-      rowHeader: true,
-      render: (app) => <ApplicationLink name={app.name} destination={destinationFor(app)} />,
-    },
-    ...(activeStack
-      ? []
-      : [
-          {
-            id: 'stack',
-            label: 'Stack',
-            render: (app: IProjectAppStatus) => isLocal(app) && can('OmnitronProject.listStacks') ? (
-              <Link
-                component={RouterLink}
-                to={stackHref(activeProject!, app.stack)}
-                variant="body2"
-                underline="hover"
-                onClick={(e) => e.stopPropagation()}
-              >
-                {app.stack}
-              </Link>
-            ) : isLocal(app) ? app.stack : `${app.stack} · ${app.stackType}`,
-          },
-        ]),
-    {
-      id: 'status',
-      label: 'Process',
-      render: (app) => (
-        <Chip label={app.status} size="small" color={STATUS_COLORS[app.status] || 'default'} variant="outlined" />
-      ),
-    },
-    { id: 'health', label: 'Health', render: (app) => <ApplicationHealthStatus status={app.health} /> },
-    { id: 'instances', label: 'Instances', align: 'right' },
-    {
-      id: 'pid',
-      label: 'PID',
-      align: 'right',
-      render: (app) => (
-        <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-          {app.pid ?? '--'}
-        </Typography>
-      ),
-    },
-    { id: 'uptime', label: 'Uptime', render: (app) => formatUptime(app.uptime) },
-    {
-      id: 'cpu',
-      label: 'CPU %',
-      align: 'right',
-      render: (app) => (app.cpu > 0 ? app.cpu.toFixed(1) : '--'),
-    },
-    {
-      id: 'memory',
-      label: 'Memory MB',
-      align: 'right',
-      render: (app) => formatMemoryMb(app.memory),
-    },
-    {
-      id: 'actions',
-      label: 'Actions',
-      align: 'center',
-      render: (app) =>
-        !isLocal(app) ? (
-          <Tooltip title="Runs on a node — started and stopped with its stack">
-            <Typography variant="caption" sx={{ color: 'text.disabled' }}>
-              on node
-            </Typography>
-          </Tooltip>
-        ) : !qualifiedAppHandle(app.handleKey) ? 'Handle unavailable' : (
-          // The handle, not the bare name: two local stacks running `main`
-          // make `main` ambiguous, and the daemon refuses it.
-          <Stack direction="row" spacing={0.5} sx={{ justifyContent: 'center' }} onClick={(e) => e.stopPropagation()}>
-            {app.status === 'stopped' || app.status === 'crashed' || app.status === 'errored' ? (
-              <Can permission="OmnitronDaemon.startApp">
-                <Tooltip title="Start">
-                  <IconButton
-                    size="small"
-                    color="success"
-                    aria-label={`Start ${app.handleKey}`}
-                    disabled={pending.has(app.handleKey)}
-                    onClick={() => void handleAction(app, 'start')}
-                  >
-                    <PlayIcon sx={{ fontSize: 18 }} />
-                  </IconButton>
-                </Tooltip>
-              </Can>
-            ) : (
-              <>
-                <Can permission="OmnitronDaemon.restartApp">
-                  <Tooltip title="Restart">
-                    <IconButton
-                      size="small"
-                      color="warning"
-                      aria-label={`Restart ${app.handleKey}`}
-                      disabled={pending.has(app.handleKey)}
-                      onClick={() => void handleAction(app, 'restart')}
-                    >
-                      <RestartIcon sx={{ fontSize: 18 }} />
-                    </IconButton>
-                  </Tooltip>
-                </Can>
-                <Can permission="OmnitronDaemon.stopApp">
-                  <Tooltip title="Stop">
-                    <IconButton
-                      size="small"
-                      color="error"
-                      aria-label={`Stop ${app.handleKey}`}
-                      disabled={pending.has(app.handleKey)}
-                      onClick={() => void handleAction(app, 'stop')}
-                    >
-                      <StopIcon sx={{ fontSize: 18 }} />
-                    </IconButton>
-                  </Tooltip>
-                </Can>
-              </>
-            )}
-          </Stack>
-        ),
-    },
-  ];
-
-  return (
-    <Stack spacing={3}>
-      <Breadcrumbs
-        linkComponent={RouterLink}
-        links={[{ name: 'Applications' }]}
-        action={
-          <IconButton data-console-command="refresh" onClick={fetchApps} title="Refresh">
-            <RefreshIcon />
-          </IconButton>
-        }
-      />
-      {readError && <Alert severity="error" variant="outlined" sx={{ mb: 2 }}>Application inventory unavailable · {readError}</Alert>}
-      {errors.size > 0 && visibleApps.map(app => {
-        const key = errorKey(app);
-        const message = isLocal(app) && errors.get(key);
-        return message ? (
-          <Alert key={key} closable severity="error" variant="outlined" sx={{ mb: 2 }} onClose={() => actionError(key)}>
-            {message}
-          </Alert>
-        ) : null;
+  const controls = (app: ShownApp) => {
+    if (app.remote) return <Typography variant="caption" color="text.secondary">Managed by stack</Typography>;
+    if (!qualifiedAppHandle(app.key)) return <Typography variant="caption">Handle unavailable</Typography>;
+    const allowed = available(app).filter(action => can(commands[action].permission));
+    if (!allowed.length) return null;
+    const busy = pending.has(app.key);
+    return <Stack direction="row" aria-busy={busy} onClick={event => event.stopPropagation()}
+      sx={{ flexWrap: 'wrap', gap: 0.5 }}>
+      {allowed.map(action => {
+        const { label, Icon, color } = commands[action];
+        return <Tooltip key={action} title={label}>
+          <span>
+            <IconButton color={color} aria-label={`${label} ${app.key}`} disabled={busy || failed}
+              onClick={() => void handleAction(app, action)} sx={{ width: 40, height: 40 }}>
+              <Icon sx={{ fontSize: 19 }} />
+            </IconButton>
+          </span>
+        </Tooltip>;
       })}
-      {/*
-        prism's Table, not a hand-built one: the header, the hover/selected
-        row styling, the empty state and the loading placeholders are the
-        design system's, so this page describes its COLUMNS and nothing else.
-      */}
-      <FilterToolbar
-        filters={[
-          { key: 'search', type: 'search', label: 'Search applications', placeholder: 'Application or stack…' },
-          {
-            key: 'status',
-            type: 'select',
-            label: 'All statuses',
-            options: [...new Set(apps.map((app) => app.status))].map((status) => ({ value: status, label: status })),
-          },
-        ]}
-        values={filters}
-        onChange={setFilters}
-        total={visibleApps.length}
-      />
-      <Table<IProjectAppStatus>
-        scrollLabel="Applications"
-        sx={{ minWidth: 800 }}
-        columns={columns}
-        data={visibleApps}
-        rowKey={(app) => `${app.stack}/${app.name}`}
-        loading={loading}
-        loadingRows={3}
-        isRowClickable={app => Boolean(destinationFor(app))}
-        onRowClick={app => {
-          const destination = destinationFor(app);
-          if (destination) void navigate(destination.href);
-        }}
-        emptyContent={
-          <Stack spacing={1} sx={{ alignItems: 'center' }}>
-            <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-              {apps.length ? 'No applications match these filters.' : 'No applications deployed yet.'}
-            </Typography>
-            <Typography variant="caption" sx={{ color: 'text.disabled' }}>
-              {apps.length ? (
-                'Change or reset the filters to see more applications.'
-              ) : (
-                <>
-                  Use <code>omnitron deploy</code> to get started.
-                </>
-              )}
-            </Typography>
-          </Stack>
-        }
-      />
-    </Stack>
-  );
+    </Stack>;
+  };
+  const hasCommands = apps?.some(app => available(app).some(action => can(commands[action].permission)));
+
+  return <Stack spacing={2} sx={{ minWidth: 0 }}>
+    <Breadcrumbs links={[{ name: 'Applications' }]} action={
+      <IconButton data-console-command="refresh" onClick={() => void refresh()} aria-label="Refresh applications" title="Refresh">
+        <RefreshIcon />
+      </IconButton>
+    } />
+    {failed && <Alert severity={data ? 'warning' : 'error'} variant="outlined" sx={{ overflowWrap: 'anywhere' }}
+      action={<Button onClick={() => void refresh()}>Retry</Button>}>
+      {data ? 'Showing the last application inventory. Refresh before issuing commands.' : 'Application inventory unavailable.'}
+      {' '}{error}
+    </Alert>}
+    {loading && <Stack role="status" aria-busy spacing={1}>
+      <Typography variant="body2">Loading application inventory…</Typography>
+      {[1, 2, 3].map(row => <Skeleton key={row} variant="rounded" height={60} />)}
+    </Stack>}
+    {apps?.map(app => {
+      const key = noticeKey(app);
+      const message = !app.remote && errors.get(key);
+      return message ? <Alert key={key} closable severity="error" variant="outlined" sx={{ overflowWrap: 'anywhere' }}
+        onClose={() => actionError(key)}>{message}</Alert> : null;
+    })}
+    {apps && apps.length > 0 && <ApplicationInventory key={JSON.stringify([project, stack])} deployments
+      apps={apps} project={project} stack={stack} actions={hasCommands ? controls : undefined} />}
+    {!failed && apps?.length === 0 && <EmptyContent compact
+      title={stack ? 'No applications reported for this stack' : 'No applications reported'}
+      action={stack ? <Button component={RouterLink} to={workspaceHref({ project, stack: null }, '/apps')}>View all applications</Button>
+        : can('OmnitronProject.listStacks') && <Button component={RouterLink} to={workspaceHref({ project, stack }, '/stacks')}>Inspect stacks</Button>} />}
+  </Stack>;
 }

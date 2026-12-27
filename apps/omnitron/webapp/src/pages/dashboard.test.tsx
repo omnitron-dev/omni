@@ -1,12 +1,13 @@
 // @vitest-environment happy-dom
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { createTheme, ThemeProvider } from '@mui/material/styles';
 import { MemoryRouter } from 'react-router-dom';
 import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 import { useProjectStore } from 'src/stores/project.store';
+import { useRealtimeStore } from 'src/stores/realtime.store';
 import Dashboard from './dashboard';
 
 const { grants, list, getSnapshot } = vi.hoisted(() => ({
@@ -37,6 +38,7 @@ const stack: IStackInfo = {
 
 beforeEach(() => {
   grants.clear();
+  useRealtimeStore.setState({ appEvents: [] });
   list.mockReset().mockResolvedValue([]);
   getSnapshot.mockReset().mockResolvedValue({ apps: {} });
   useProjectStore.setState({ projects: [], stacksByProject: { sample: [] }, stackReadErrors: {} });
@@ -50,6 +52,17 @@ describe('Overview inventory and readings', () => {
     expect(screen.queryByRole('link', { name: 'Metrics' })).not.toBeInTheDocument();
     expect(list).not.toHaveBeenCalled();
     expect(getSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('reads once when arriving after a burst of lifecycle events and refreshes on a fresh event', async () => {
+    grants.add('OmnitronDaemon.list');
+    const event = { name: app.handleKey, pid: 1, status: 'online', timestamp: 1 };
+    useRealtimeStore.setState({ appEvents: [event] });
+    show();
+    await screen.findByText('No applications on this daemon.');
+    expect(list).toHaveBeenCalledTimes(1);
+    await act(async () => useRealtimeStore.setState({ appEvents: [{ ...event, timestamp: 2 }] }));
+    expect(list).toHaveBeenCalledTimes(2);
   });
 
   it('does not turn an empty read into zero CPU and memory measurements', async () => {

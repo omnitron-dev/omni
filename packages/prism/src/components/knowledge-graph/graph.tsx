@@ -1,7 +1,7 @@
 'use client';
 
 import { DocSidebar } from '../doc-layout/doc-sidebar.js';
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ReactFlow,
   BaseEdge,
@@ -36,10 +36,10 @@ import {
   type KnowledgeRelation,
   type KnowledgeBadge,
 } from './model.js';
-import '@xyflow/react/dist/style.css';
 import './graph.css';
-import { EdgeLabels, EdgeLabelsContext, useEdgeLabel } from './edge-labels.js';
+import { EdgeLabels, EdgeLabelsContext, useEdgeLabel, type CanvasCommands } from './edge-labels.js';
 import { EdgeLabelStore } from './label-store.js';
+import { useGraphViewport, type KnowledgeViewportOptions } from './viewport.js';
 
 export const defaultKnowledgeGraphLabels = {
   title: 'Knowledge map',
@@ -63,7 +63,7 @@ export const defaultKnowledgeGraphLabels = {
   zoomIn: 'Zoom in',
   zoomOut: 'Zoom out',
   lock: 'Toggle interaction',
-  hint: 'Select an object in the index or map. Dragging changes its position only.',
+  hint: 'Select an object in the index or map. Focus the map and use arrows to pan, + or − to zoom and 0 to fit.',
   clear: 'Clear selection',
   expand: 'Expand workspace',
   collapse: 'Close expanded workspace',
@@ -80,14 +80,16 @@ type GraphNode = Node<
     outputs?: number;
   },
   'knowledge'
->;
-export interface KnowledgeGraphProps {
+> & { layoutPosition: XYPosition };
+export interface KnowledgeGraphProps extends KnowledgeViewportOptions {
   data: KnowledgeGraphData;
   labels?: Partial<KnowledgeGraphLabels>;
   /** Bound visible DOM nodes, including relation nodes. Omitted relations are counted explicitly. */
   visibleBudget?: number;
   /** Optional independent persistence key for the graph index. */
   panelPersistKey?: string;
+  /** Controlled index and map selection. Use null to clear it. */
+  selection?: KnowledgeSelection | null;
   onSelect?: (selection: KnowledgeSelection | undefined) => void;
   /** Only visual coordinates. No semantic operation is implied by a drag. */
   onLayoutChange?: (positions: Readonly<Record<string, XYPosition>>) => void;
@@ -174,7 +176,6 @@ function KnowledgeEdge(props: EdgeProps) {
   );
 }
 const edgeTypes = { knowledge: KnowledgeEdge };
-const zoomLimits = { minZoom: 0.1, maxZoom: 2 };
 const nodeTypes = { knowledge: EntityNode };
 /** Deterministic initial grid, deliberately not a causal/topological ordering. Hosts may supply a layout algorithm. */
 function defaultLayout(p: KnowledgeProjection): Record<string, XYPosition> {
@@ -195,6 +196,13 @@ export function KnowledgeGraph({
   labels: overrides,
   visibleBudget = 300,
   panelPersistKey,
+  selection,
+  viewport,
+  defaultViewport,
+  onViewportChange,
+  viewportAnchor,
+  minZoom,
+  maxZoom,
   onSelect,
   onLayoutChange,
   layout = defaultLayout,
@@ -221,10 +229,22 @@ export function KnowledgeGraph({
   const expandRef = useRef<HTMLButtonElement>(null);
   useOverlayFocusReturn(expanded, { returnFocusRef: expandRef });
   const [query, setQuery] = useState(''),
-    [selected, setSelected] = useState<KnowledgeSelection>(),
-    [focus, setFocus] = useState<KnowledgeSelection>(),
+    [localSelection, setSelected] = useState<KnowledgeSelection>(),
     [view, setView] = useState<'map' | 'list'>('map');
-  const selectionRef = useRef<KnowledgeSelection | undefined>(undefined);
+  const desired = selection === undefined ? localSelection : selection;
+  const object = useMemo(() => {
+    if (!desired) return undefined;
+    const candidates = desired.type === 'entity' ? data.entities : data.relations;
+    return candidates.find((item) => item.id === desired.id);
+  }, [data, desired]);
+  const selected = desired && object ? desired : undefined;
+  useEffect(() => {
+    if (selection === undefined && localSelection && !selected) {
+      setSelected(undefined);
+      onSelect?.(undefined);
+    }
+  }, [selection, localSelection, selected, onSelect]);
+  const focus = data.entities.length + data.relations.length > visibleBudget ? selected : undefined;
   const valid = useMemo(() => {
     try {
       validateKnowledgeGraph(data);
@@ -242,21 +262,58 @@ export function KnowledgeGraph({
   );
   const graph = useMemo(() => incidenceGraph(projection), [projection]);
   const positions = useMemo(() => layout(projection), [layout, projection]);
-  const [nodes, setNodes] = useState<GraphNode[]>([]);
-  useEffect(() => {
-    setNodes((old) => {
-      const prior = new Map(old.map((n) => [n.id, n]));
-      return graph.nodes.map((n) => ({
-        ...prior.get(n.id),
+  const [previous, setNodes] = useState<GraphNode[]>([]);
+  const nodes = useMemo(() => {
+    const prior = new Map(previous.map((n) => [n.id, n]));
+    const next = graph.nodes.map<GraphNode>((n) => {
+      const existing = prior.get(n.id);
+      const layoutPosition = positions[n.id] ?? { x: 0, y: 0 };
+      if (!Number.isFinite(layoutPosition.x) || !Number.isFinite(layoutPosition.y))
+        throw Error('invalid_graph_position');
+      // Keep a drag through data refreshes, but honour a changed host layout.
+      const unchanged =
+        existing && existing.layoutPosition.x === layoutPosition.x && existing.layoutPosition.y === layoutPosition.y;
+      if (unchanged && existing.data === n) return existing;
+      return {
+        ...existing,
         id: n.id,
         type: 'knowledge',
-        position: prior.get(n.id)?.position ?? positions[n.id] ?? { x: 0, y: 0 },
+        layoutPosition,
+        position: unchanged ? existing.position : layoutPosition,
         data: n,
         ariaLabel: `${n.kind}: ${n.label}`,
         deletable: false,
-      }));
+      };
     });
-  }, [graph, positions]);
+    return previous.length === next.length && previous.every((node, i) => node === next[i]) ? previous : next;
+  }, [previous, graph, positions]);
+  useLayoutEffect(() => {
+    if (previous !== nodes) setNodes(nodes);
+  }, [previous, nodes]);
+  const camera = useGraphViewport(
+    {
+      viewport,
+      defaultViewport,
+      onViewportChange,
+      viewportAnchor: viewportAnchor === undefined ? selected : viewportAnchor,
+      minZoom,
+      maxZoom,
+    },
+    previous,
+    nodes
+  );
+  const commands = useRef<CanvasCommands>(null);
+  const canvas = useRef<HTMLDivElement>(null);
+  const lastFocused = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    // Flow reconciles its keyed node elements after the host projection commits.
+    // Only recover focus if that exact target was removed and nobody else has it.
+    queueMicrotask(() => {
+      const target = lastFocused.current;
+      if (target && !target.isConnected && target.ownerDocument.activeElement === target.ownerDocument.body)
+        canvas.current?.focus({ preventScroll: true });
+    });
+  }, [graph]);
   const displayedNodes = useMemo(
     () =>
       nodes.map((node) => ({
@@ -279,14 +336,11 @@ export function KnowledgeGraph({
   );
   const choose = useCallback(
     (s: KnowledgeSelection | undefined) => {
-      const previous = selectionRef.current;
-      if (previous?.id === s?.id && previous?.type === s?.type) return;
-      selectionRef.current = s;
-      setSelected(s);
+      if (selected?.id === s?.id && selected?.type === s?.type) return;
+      if (selection === undefined) setSelected(s);
       onSelect?.(s);
-      if (projection.total > visibleBudget) setFocus(s);
     },
-    [onSelect, projection.total, visibleBudget]
+    [onSelect, selection, selected]
   );
   const onNodesChange = useCallback(
     (batch: NodeChangeset<GraphNode>) => {
@@ -298,18 +352,17 @@ export function KnowledgeGraph({
         const node = graph.nodes.find((candidate) => candidate.id === selectedChange.id);
         if (node) choose(node.selection);
       } else {
-        const current = selectionRef.current;
-        const id = current && (current.type === 'entity' ? entityNodeId(current.id) : relationNodeId(current.id));
+        const id = selected && (selected.type === 'entity' ? entityNodeId(selected.id) : relationNodeId(selected.id));
         if (changes.some((change) => change.type === 'select' && !change.selected && change.id === id))
           choose(undefined);
       }
       const geometry = changes.filter((change) => change.type !== 'remove' && change.type !== 'select');
       if (geometry.length) {
         const updates = new NodeChangeset<GraphNode>(geometry);
-        setNodes((previous) => updates.applyTo(previous));
+        setNodes((current) => updates.applyTo(current));
       }
     },
-    [graph, choose]
+    [graph, choose, selected]
   );
   const index = useMemo(
     () =>
@@ -323,56 +376,43 @@ export function KnowledgeGraph({
       ),
     [data, query]
   );
-  const object =
-    selected?.type === 'entity'
-      ? data.entities.find((e) => e.id === selected.id)
-      : data.relations.find((r) => r.id === selected?.id);
-  useEffect(() => {
-    if (selected && !object) {
-      choose(undefined);
-      setFocus(undefined);
-    }
-  }, [selected, object, choose]);
-  const graphIndex = (
-    <Box className="prism-knowledge__index">
-      <TextField
-        fullWidth
-        size="small"
-        type="search"
-        label={labels.search}
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-        sx={{ mb: 2 }}
-      />
-      <ul className="prism-knowledge__results">
-        {index.slice(0, visibleBudget).map((item) => (
-          <li key={JSON.stringify(item.selection)}>
-            <Button
-              type="button"
-              variant="text"
-              aria-current={selected?.id === item.id && selected.type === item.selection.type}
-              onClick={() => choose(item.selection)}
-            >
-              <span>{item.kind}</span>
-              {item.label}
-              <Badges badges={item.badges} />
-            </Button>
-          </li>
-        ))}
-      </ul>
-      <small>
-        {Math.min(index.length, visibleBudget)} / {index.length}
-      </small>
-      <Button
-        type="button"
-        onClick={() => {
-          setFocus(undefined);
-          choose(undefined);
-        }}
-      >
-        {labels.clear}
-      </Button>
-    </Box>
+  const graphIndex = useMemo(
+    () => (
+      <Box className="prism-knowledge__index">
+        <TextField
+          fullWidth
+          size="small"
+          type="search"
+          label={labels.search}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          sx={{ mb: 2 }}
+        />
+        <ul className="prism-knowledge__results">
+          {index.slice(0, visibleBudget).map((item) => (
+            <li key={JSON.stringify(item.selection)}>
+              <Button
+                type="button"
+                variant="text"
+                aria-current={selected?.id === item.id && selected.type === item.selection.type}
+                onClick={() => choose(item.selection)}
+              >
+                <span>{item.kind}</span>
+                {item.label}
+                <Badges badges={item.badges} />
+              </Button>
+            </li>
+          ))}
+        </ul>
+        <small>
+          {Math.min(index.length, visibleBudget)} / {index.length}
+        </small>
+        <Button type="button" onClick={() => choose(undefined)}>
+          {labels.clear}
+        </Button>
+      </Box>
+    ),
+    [labels, query, index, visibleBudget, selected, choose]
   );
   const content = (
     <Box
@@ -419,7 +459,9 @@ export function KnowledgeGraph({
         <p role="alert">{labels.invalid}</p>
       ) : (
         <>
-          <p className="prism-knowledge__hint">{labels.hint}</p>
+          <p id={titleId + '-hint'} className="prism-knowledge__hint">
+            {labels.hint}
+          </p>
           {view === 'list' ? (
             graphIndex
           ) : (
@@ -453,6 +495,21 @@ export function KnowledgeGraph({
               sx={{ px: 1, pb: 1 }}
             >
               <div
+                ref={canvas}
+                role="region"
+                aria-label={labels.map}
+                aria-describedby={titleId + '-hint'}
+                tabIndex={0}
+                onFocusCapture={(event) => {
+                  lastFocused.current = event.target;
+                }}
+                onBlurCapture={(event) => {
+                  if (event.relatedTarget) lastFocused.current = null;
+                }}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget || event.ctrlKey || event.metaKey || event.altKey) return;
+                  if (commands.current?.key(event.key)) event.preventDefault();
+                }}
                 className="prism-knowledge__canvas"
                 style={{ height: view === 'map' ? (expanded ? '75dvh' : height) : undefined }}
               >
@@ -464,7 +521,6 @@ export function KnowledgeGraph({
                       nodeTypes={nodeTypes}
                       edgeTypes={edgeTypes}
                       onNodesChange={onNodesChange}
-                      onNodeClick={(_e, n) => choose(n.data.selection)}
                       onEdgeClick={(_event, edge) => {
                         const occurrence = graph.edges.find((item) => item.id === edge.id);
                         if (occurrence) choose({ type: 'relation', id: occurrence.relationId });
@@ -477,8 +533,10 @@ export function KnowledgeGraph({
                       nodesConnectable={false}
                       deleteKeyCode={null}
                       edgesReconnectable={false}
-                      fitView
-                      {...zoomLimits}
+                      {...camera}
+                      defaultViewport={camera.viewport}
+                      zoomOnScroll
+                      zoomOnPinch
                       forceColorMode={theme.palette.mode}
                       ariaLabelConfig={{
                         'controls.zoomIn.ariaLabel': labels.zoomIn,
@@ -489,7 +547,12 @@ export function KnowledgeGraph({
                     >
                       <Background gap={24} />
                       <EdgeLabels
-                        {...zoomLimits}
+                        minZoom={camera.minZoom}
+                        maxZoom={camera.maxZoom}
+                        autoFit={!camera.viewport}
+                        edgeCount={edges.length}
+                        commands={commands}
+                        onViewportChange={camera.onViewportChange}
                         store={labelStore}
                         gap={edgeLabelGap}
                         maxWidth={edgeLabelMaxWidth}

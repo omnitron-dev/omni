@@ -18,3 +18,4 @@ export {
   type KnowledgeSelection,
   type KnowledgeProjection,
 } from './model.js';
+export type { KnowledgeViewport, KnowledgeViewportOptions } from './viewport.js';

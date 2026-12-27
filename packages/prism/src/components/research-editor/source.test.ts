@@ -14,6 +14,18 @@ const edit = (source: string) => {
 };
 afterEach(() => editors.splice(0).forEach((e) => e.destroy()));
 describe('Research editor source invariants', () => {
+  it('keeps a bare BOM outside editable text without moving the last character to the tail', () => {
+    const source = '\uFEFFabc\r\n\r\n**Wave🌊**';
+    const e = edit(source);
+    expect(e.state.doc.firstChild!.textContent).toBe('abc');
+    expect(e.state.doc.lastChild!.textContent).toBe('Wave🌊');
+    expect(e.state.doc.attrs.tail).toBe('');
+    e.view.dispatch(e.state.tr.insertText('X', 2));
+    expect(editorSource(e.state.doc)).toBe('\uFEFFXabc\r\n\r\n**Wave🌊**');
+    e.commands.undo();
+    expect(editorSource(e.state.doc)).toBe(source);
+  });
+
   it('roundtrips exact source, including whitespace, references, unknown syntax and scientific blocks', () => {
     const samples = [
       '',

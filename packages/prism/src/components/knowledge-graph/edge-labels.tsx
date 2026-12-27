@@ -3,16 +3,19 @@ import {
   createContext,
   useCallback,
   useContext,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type Ref,
 } from 'react';
 import {
   Controls,
   ControlButton,
   EdgeLabelRenderer,
+  getViewportForBounds,
   useNodes,
   useNodesInitialized,
   useReactFlow,
@@ -21,6 +24,7 @@ import {
 import Box from '@mui/material/Box';
 import { FitViewIcon as FitScreenIcon } from '../../icons/controls.js';
 import { EdgeLabelStore } from './label-store.js';
+import type { KnowledgeViewport } from './viewport.js';
 import { enclosingRect, placeEdgeLabels, type LabelAnchor, type LabelRect } from './label-layout.js';
 
 export const EdgeLabelsContext = createContext<EdgeLabelStore | null>(null);
@@ -96,6 +100,10 @@ function MeasuredLabel({
   );
 }
 
+export interface CanvasCommands {
+  key: (key: string) => boolean;
+}
+
 /** One measured, collision-aware label plane for the entire incidence graph. */
 export function EdgeLabels({
   store,
@@ -106,6 +114,10 @@ export function EdgeLabels({
   zoomOutLabel,
   minZoom,
   maxZoom,
+  autoFit,
+  edgeCount,
+  commands,
+  onViewportChange,
 }: {
   store: EdgeLabelStore;
   gap: number;
@@ -115,12 +127,18 @@ export function EdgeLabels({
   zoomOutLabel: string;
   minZoom: number;
   maxZoom: number;
+  autoFit: boolean;
+  edgeCount: number;
+  commands: Ref<CanvasCommands>;
+  onViewportChange: (next: KnowledgeViewport) => void;
 }) {
   const anchors = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const [sizes, setSizes] = useState<ReadonlyMap<string, Size>>(new Map());
   const nodes = useNodes();
   const initialized = useNodesInitialized();
-  const { fitBounds, zoomIn, zoomOut } = useReactFlow();
+  const { getViewport, viewportInitialized } = useReactFlow();
+  const canvasWidth = useViewportStore((state) => state.width);
+  const canvasHeight = useViewportStore((state) => state.height);
   const atMinZoom = useViewportStore((state) => state.transform[2] <= minZoom);
   const atMaxZoom = useViewportStore((state) => state.transform[2] >= maxZoom);
   const initialFit = useRef(false);
@@ -159,17 +177,92 @@ export function EdgeLabels({
   );
   const boxes = useMemo(() => new Map(placements.map((l) => [l.id, l.box])), [placements]);
   const bounds = useMemo(() => enclosingRect([...obstacles, ...placements.map((l) => l.box)]), [obstacles, placements]);
+  // Send discrete commands through the same owner as gesture changes. An
+  // imperative Flow command during a wheel gesture can inherit the preceding
+  // viewport sync event and be silently filtered out by the gesture handler.
   const fit = useCallback(() => {
-    if (bounds) void fitBounds(bounds, { padding: 0.12, duration: 0 });
-  }, [bounds, fitBounds]);
+    if (bounds && canvasWidth > 0 && canvasHeight > 0)
+      onViewportChange(getViewportForBounds(bounds, canvasWidth, canvasHeight, minZoom, maxZoom, 0.12));
+  }, [bounds, canvasWidth, canvasHeight, minZoom, maxZoom, onViewportChange]);
+  const scale = useCallback(
+    (factor: number) => {
+      const { x, y, zoom } = getViewport();
+      const next = Math.max(minZoom, Math.min(maxZoom, zoom * factor));
+      if (next === zoom) return;
+      const ratio = next / zoom;
+      onViewportChange({
+        x: x * ratio + ((1 - ratio) * canvasWidth) / 2,
+        y: y * ratio + ((1 - ratio) * canvasHeight) / 2,
+        zoom: next,
+      });
+    },
+    [getViewport, canvasWidth, canvasHeight, minZoom, maxZoom, onViewportChange]
+  );
   useLayoutEffect(() => {
     // Wait for measured labels as well as nodes. Subsequent edits/drags preserve
     // the user's viewport; the explicit fit command always includes every label.
-    if (!initialFit.current && initialized && anchors.length && placements.length === anchors.length) {
+    if (
+      autoFit &&
+      !initialFit.current &&
+      viewportInitialized &&
+      canvasWidth > 0 &&
+      canvasHeight > 0 &&
+      initialized &&
+      bounds &&
+      anchors.length === edgeCount &&
+      placements.length === edgeCount
+    ) {
       initialFit.current = true;
       fit();
     }
-  }, [initialized, anchors.length, placements.length, fit]);
+  }, [
+    autoFit,
+    viewportInitialized,
+    canvasWidth,
+    canvasHeight,
+    initialized,
+    bounds,
+    anchors.length,
+    placements.length,
+    edgeCount,
+    fit,
+  ]);
+  useImperativeHandle(
+    commands,
+    () => ({
+      key(key) {
+        const { x, y, zoom } = getViewport();
+        switch (key) {
+          case 'ArrowLeft':
+            onViewportChange({ x: x + 48, y, zoom });
+            break;
+          case 'ArrowRight':
+            onViewportChange({ x: x - 48, y, zoom });
+            break;
+          case 'ArrowUp':
+            onViewportChange({ x, y: y + 48, zoom });
+            break;
+          case 'ArrowDown':
+            onViewportChange({ x, y: y - 48, zoom });
+            break;
+          case '+':
+          case '=':
+            scale(1.2);
+            break;
+          case '-':
+            scale(1 / 1.2);
+            break;
+          case '0':
+            fit();
+            break;
+          default:
+            return false;
+        }
+        return true;
+      },
+    }),
+    [fit, getViewport, onViewportChange, scale]
+  );
   return (
     <>
       <EdgeLabelRenderer>
@@ -202,17 +295,12 @@ export function EdgeLabels({
         ))}
       </EdgeLabelRenderer>
       <Controls showInteractive={false} showFitView={false} showZoom={false}>
-        <ControlButton
-          disabled={atMaxZoom}
-          onClick={() => void zoomIn({ duration: 200 })}
-          title={zoomInLabel}
-          aria-label={zoomInLabel}
-        >
+        <ControlButton disabled={atMaxZoom} onClick={() => scale(1.2)} title={zoomInLabel} aria-label={zoomInLabel}>
           <ZoomInIcon />
         </ControlButton>
         <ControlButton
           disabled={atMinZoom}
-          onClick={() => void zoomOut({ duration: 200 })}
+          onClick={() => scale(1 / 1.2)}
           title={zoomOutLabel}
           aria-label={zoomOutLabel}
         >

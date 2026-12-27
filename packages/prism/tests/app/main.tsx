@@ -102,6 +102,15 @@ function Root() {
     );
   }
   const params = new URLSearchParams(window.location.search);
+  if (['/test/research', '/test/knowledge-graph'].includes(window.location.pathname)) {
+    return (
+      <StrictMode>
+        <PrismProvider defaultSettings={{ mode: params.get('mode') === 'dark' ? 'dark' : 'light' }}>
+          <App />
+        </PrismProvider>
+      </StrictMode>
+    );
+  }
   const theme = createPrismTheme({
     mode: params.get('mode') === 'dark' ? 'dark' : 'light',
     direction: params.get('dir') === 'rtl' ? 'rtl' : 'ltr',

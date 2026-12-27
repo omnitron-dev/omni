@@ -21,6 +21,8 @@
 .prism-science__toolbar .MuiButton-root,
 .prism-science__block-tools .MuiButton-root {
   min-height: 36px;
+  /* A newly available command needs readable text from its first enabled frame. */
+  transition-property: box-shadow, border-color;
 }
 .prism-science__hint {
   font-size: var(--prism-type-caption, 0.8125rem);

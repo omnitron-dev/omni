@@ -1,22 +1,15 @@
 /** Lossless source envelope. Only edited blocks are serialised; unknown blocks stay inert source.
  * Session block IDs are not edition IDs or persisted citation anchors. */
-import { splitFrontmatter } from '../research/frontmatter.js';
-import { fromMarkdown } from 'mdast-util-from-markdown';
 import { toMarkdown } from 'mdast-util-to-markdown';
-import { gfm } from 'micromark-extension-gfm';
-import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
-import { math } from 'micromark-extension-math';
-import { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
-import { directive } from 'micromark-extension-directive';
-import { directiveFromMarkdown } from 'mdast-util-directive';
+import { gfmToMarkdown } from 'mdast-util-gfm';
+import { mathToMarkdown } from 'mdast-util-math';
 import type { JSONContent } from '@tiptap/core';
 import type { Node as ProseNode } from '@tiptap/pm/model';
-import { parseResearchMarkdown, researchLimits } from '../research/parse.js';
+import { prepareResearchSource } from '../research/parse.js';
 
 type Ast = {
   type: string;
   children?: Ast[];
-  position?: { start: { offset: number }; end: { offset: number } };
   [key: string]: unknown;
 };
 const opaque = new Set([
@@ -56,35 +49,36 @@ function semantic(n: JSONContent): unknown {
 }
 export const signature = (content: JSONContent[]) => JSON.stringify(content.map(semantic));
 export function sourceDocument(source: string, id: () => string = newBlockId): JSONContent {
-  if (source.length > researchLimits.source) throw new Error('document_limit');
-  // The reader's structural limits apply before constructing an editable projection.
-  parseResearchMarkdown(source);
-  const { body, metadata } = splitFrontmatter(source);
-  const ast = fromMarkdown(body, {
-    extensions: [gfm(), math(), directive()],
-    mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown(), directiveFromMarkdown()],
-  }) as unknown as Ast;
-  if (metadata) {
-    const stop = metadata.end - (metadata.raw.endsWith('\r\n') ? 2 : metadata.raw.endsWith('\n') ? 1 : 0);
-    ast.children!.unshift({ type: 'frontmatter', position: { start: { offset: 0 }, end: { offset: stop } } });
-  }
+  const { tree, metadata, convert } = prepareResearchSource(source);
+  const content: JSONContent[] = [];
   let end = 0;
-  const content = (ast.children ?? []).map((n) => {
-    const start = n.position!.start.offset,
-      stop = n.position!.end.offset;
+  const append = (start: number, stop: number, kind: string, nodes?: JSONContent[]) => {
     const raw = source.slice(start, stop),
       prefix = source.slice(end, start);
     end = stop;
-    const nodes: JSONContent[] = hasOpaque(n)
-      ? [{ type: 'researchSource', attrs: { raw, kind: n.type === 'code' ? String(n.lang) : n.type } }]
-      : (parseResearchMarkdown(raw).doc.content as JSONContent[]);
-    const cleaned = nodes.map(cleanNode);
-    return {
+    const cleaned = nodes?.map(cleanNode) ?? [{ type: 'researchSource', attrs: { raw, kind } }];
+    content.push({
       type: 'researchBlock',
       attrs: { id: id(), raw, prefix, baseline: signature(cleaned) },
       content: cleaned.length ? cleaned : [{ type: 'paragraph' }],
-    };
-  });
+    });
+  };
+  if (metadata) {
+    const stop = metadata.end - (metadata.raw.endsWith('\r\n') ? 2 : metadata.raw.endsWith('\n') ? 1 : 0);
+    append(0, stop, 'frontmatter');
+  }
+  for (const n of tree.children ?? []) {
+    const start = n.position?.start.offset,
+      stop = n.position?.end.offset;
+    if (start === undefined || stop === undefined || start < end || stop < start || stop > source.length)
+      throw new Error('invalid_block_position');
+    append(
+      start,
+      stop,
+      n.type === 'code' ? String(n.lang) : n.type,
+      hasOpaque(n) ? undefined : (convert(n) as JSONContent[])
+    );
+  }
   return {
     type: 'doc',
     attrs: { tail: source.slice(end) },

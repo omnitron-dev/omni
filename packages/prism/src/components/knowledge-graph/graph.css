@@ -1,3 +1,5 @@
+@import '@xyflow/react/dist/style.css';
+
 .prism-knowledge {
   border: var(--prism-border-width, 1px) solid var(--prism-graph-border);
   border-radius: var(--prism-graph-radius, 4px);
@@ -176,4 +178,9 @@
 
 .prism-knowledge.is-list .prism-knowledge__results {
   max-height: 560px;
+}
+
+.prism-knowledge__canvas:focus-visible {
+  outline: var(--prism-focus-width, 2px) solid var(--prism-graph-accent);
+  outline-offset: -2px;
 }

@@ -11,7 +11,8 @@ import { math } from 'micromark-extension-math';
 import { mathFromMarkdown } from 'mdast-util-math';
 import type { TipTapDoc, TipTapNode, TipTapMark } from '../tiptap-renderer/index.js';
 
-type Position = { start: { line: number; offset?: number }; end: { line: number; offset?: number } };
+type Point = { line: number; column: number; offset?: number };
+export type Position = { start: Point; end: Point };
 type Ast = { type: string; children?: Ast[]; position?: Position; [key: string]: unknown };
 export interface ResearchDiagnostic {
   code: string;
@@ -28,25 +29,160 @@ export const researchLimits = { source: 262144, nodes: 20000, depth: 64, block: 
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const plain = (n: Ast): string => str(n.value) || (n.children ?? []).map(plain).join('');
 
+const admonitions = new Set(['note', 'tip', 'warning', 'danger', 'info', 'caution']);
+
+function researchTree(input: string, profile: 'research' | 'docusaurus'): Ast {
+  const parse = (source: string) =>
+    fromMarkdown(source, {
+      extensions: [gfm(), directive(), math()],
+      mdastExtensions: [gfmFromMarkdown(), directiveFromMarkdown(), mathFromMarkdown()],
+    }) as unknown as Ast;
+  if (profile !== 'docusaurus' || !input.includes(':::')) return parse(input);
+
+  // Micromark consumes one leading BOM before it starts counting offsets.
+  const bom = input.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const body = input.slice(bom.length);
+  // Older Docusaurus sources put a plain title after a space. Preserve
+  // line breaks, tabs and UTF-16 coordinates. A title is inert text.
+  const titles = new Map<number, string>();
+  const mask = (allowed?: Set<number>) =>
+    body.replace(
+      /^( {0,3})(:{3,})([a-z]+)([ \t]+)([^ \t\r\n][^\r\n]*)/gm,
+      (line: string, indent: string, fence: string, kind: string, gap: string, rest: string, offset: number) => {
+        const start = offset + indent.length;
+        if (
+          !admonitions.has(kind) ||
+          (allowed && !allowed.has(start)) ||
+          (rest.startsWith('{') && rest.trimEnd().endsWith('}'))
+        )
+          return line;
+        titles.set(start, rest.trimEnd());
+        return indent + fence + kind + gap + rest.replace(/[^\t]/g, ' ');
+      }
+    );
+  const tree = parse(bom + mask());
+  if (!titles.size) return tree;
+
+  // Only a closed container recognized by the Markdown grammar is eligible.
+  // Reparse from unmodified source if examples in code, math, HTML or
+  // malformed blocks also resembled openers. No mutation of those literals.
+  const attach = (root: Ast, allowed?: Set<number>) => {
+    const accepted = new Set<number>();
+    const pending = [root];
+    let visited = 0;
+    while (pending.length) {
+      const n = pending.pop()!;
+      if (++visited > researchLimits.nodes) throw new Error('structure_limit');
+      const start = n.position?.start.offset,
+        end = n.position?.end.offset;
+      if (
+        n.type === 'containerDirective' &&
+        start !== undefined &&
+        end !== undefined &&
+        titles.has(start) &&
+        (!allowed || allowed.has(start))
+      ) {
+        let last = end;
+        while (last > start && body[last - 1] !== '\n' && body[last - 1] !== '\r') last--;
+        if (
+          last > start &&
+          /^ {0,3}:{3,}[ \t]*$/.test(body.slice(last, end)) &&
+          (n.children ?? []).every((child) => (child.position?.end.offset ?? end) <= last)
+        ) {
+          accepted.add(start);
+          n.attributes = { title: titles.get(start) };
+        }
+      }
+      for (const child of n.children ?? []) pending.push(child);
+    }
+    return accepted;
+  };
+  const accepted = attach(tree);
+  if (accepted.size === titles.size) return tree;
+  if (!accepted.size) return parse(input);
+  const restored = parse(bom + mask(accepted));
+  return attach(restored, accepted).size === accepted.size ? restored : parse(input);
+}
+
+function includeBom(point: Point): Point {
+  return {
+    line: point.line,
+    column: point.column + (point.line === 1 ? 1 : 0),
+    offset: point.offset === undefined ? undefined : point.offset + 1,
+  };
+}
+
+/** Only a literal, unescaped suffix of the final text leaf can name a heading. */
+function headingMarker(source: string, last?: Ast) {
+  if (last?.type !== 'text' || !last.position) return undefined;
+  const raw = str(last.value);
+  const match = /\{#([^\s{}]+)\}\s*$/.exec(raw);
+  const { start, end } = last.position;
+  if (!match || end.offset === undefined || start.offset === undefined) return undefined;
+  const marker = end.offset - match[0].length;
+  if (marker < start.offset || !source.startsWith(match[0], marker)) return undefined;
+  let slash = marker;
+  while (slash > start.offset && source[slash - 1] === '\\') slash--;
+  if ((marker - slash) % 2) return undefined;
+  const value = raw.slice(0, match.index).trimEnd();
+  const trimmed = raw.slice(value.length);
+  // Decoded whitespace cannot establish an exact source boundary.
+  const offset = end.offset - trimmed.length;
+  const position =
+    offset >= start.offset && !/[\r\n]/.test(trimmed) && source.startsWith(trimmed, offset)
+      ? { start, end: { ...end, column: end.column - trimmed.length, offset } }
+      : undefined;
+  return { id: match[1], text: { ...last, value, position } };
+}
+
 export function parseResearchMarkdown(
   source: string,
   prefix = 'research',
   sourceProfile: 'research' | 'docusaurus' = 'research'
 ): ResearchDocumentData {
+  return parseResearchDocument(source, prefix, sourceProfile);
+}
+
+/** Mounted readers can retain exact text positions separately from the public JSON. */
+export function parseResearchDocument(
+  source: string,
+  prefix: string,
+  sourceProfile: 'research' | 'docusaurus',
+  textPositions?: WeakMap<TipTapNode, Position>
+): ResearchDocumentData {
+  const { tree, metadata, convert, headings, diagnostics } = prepareResearchSource(
+    source,
+    prefix,
+    sourceProfile,
+    textPositions
+  );
+  return { format: 'prism-research/1', metadata, doc: { type: 'doc', content: convert(tree) }, headings, diagnostics };
+}
+
+/** Parse and validate once. The editor can project individual blocks of this same tree. */
+export function prepareResearchSource(
+  source: string,
+  prefix = 'research',
+  sourceProfile: 'research' | 'docusaurus' = 'research',
+  textPositions?: WeakMap<TipTapNode, Position>
+) {
   if (source.length > researchLimits.source) throw new Error('document_limit');
   if (!/^[a-zA-Z][\w-]{0,100}$/.test(prefix)) throw new Error('invalid_document_prefix');
   const { body, metadata } = splitFrontmatter(source);
-  const tree = fromMarkdown(body, {
-    extensions: [gfm(), directive(), math()],
-    mdastExtensions: [gfmFromMarkdown(), directiveFromMarkdown(), mathFromMarkdown()],
-  }) as unknown as Ast;
+  const tree = researchTree(body, sourceProfile);
+  // A frontmatter mask already accounts for every character, including a BOM.
+  const adjustBom = body.startsWith('\uFEFF');
   const headings: ResearchDocumentData['headings'] = [],
     diagnostics: ResearchDiagnostic[] = [];
   const ids = new Set<string>();
+  const suffixes = new Map<string, number>();
   let count = 0;
   const definitions = new Map<string, Ast>();
   const collect = (n: Ast, depth: number) => {
     if (++count > researchLimits.nodes || depth > researchLimits.depth) throw new Error('structure_limit');
+    if (adjustBom && n.position) {
+      n.position = { start: includeBom(n.position.start), end: includeBom(n.position.end) };
+    }
     if (n.type === 'definition') definitions.set(str(n.identifier), n);
     for (const c of n.children ?? []) collect(c, depth + 1);
   };
@@ -70,8 +206,11 @@ export function parseResearchMarkdown(
         return children();
       case 'definition':
         return [];
-      case 'text':
-        return [{ type: 'text', text: str(n.value), marks }];
+      case 'text': {
+        const text = { type: 'text', text: str(n.value), marks };
+        if (n.position && text.text) textPositions?.set(text, n.position);
+        return [text];
+      }
       case 'inlineCode':
         return [{ type: 'text', text: str(n.value), marks: [...marks, { type: 'code' }] }];
       case 'strong':
@@ -83,33 +222,27 @@ export function parseResearchMarkdown(
       case 'paragraph':
         return node('paragraph');
       case 'heading': {
-        const explicit = sourceProfile === 'docusaurus' ? /\s*\{#([^\s{}]+)\}\s*$/.exec(plain(n)) : null;
-        const title = explicit ? plain(n).slice(0, explicit.index) : plain(n);
+        let content = n.children ?? [];
+        const explicit = sourceProfile === 'docusaurus' && headingMarker(source, content.at(-1));
+        if (explicit) content = [...content.slice(0, -1), explicit.text];
+        const title = content.map(plain).join('');
         const base = `${prefix}-${
-          explicit?.[1] ??
-          (title
+          (explicit && explicit.id) ||
+          title
             .normalize('NFKC')
             .toLowerCase()
             .replace(/[^\p{L}\p{N}]+/gu, '-')
             .replace(/^-|-$/g, '') ||
-            'section')
+          'section'
         }`;
         let id = base,
-          suffix = 1;
+          suffix = suffixes.get(base) ?? 1;
         while (ids.has(id)) id = `${base}-${++suffix}`;
+        suffixes.set(base, suffix);
         if (explicit && id !== base)
           diagnostics.push({ code: 'duplicate_heading_id', line: n.position?.start.line ?? 1 });
         ids.add(id);
         headings.push({ id, title, level: Number(n.depth) });
-        let content = n.children ?? [];
-        if (explicit) {
-          const last = content.at(-1);
-          if (last?.type === 'text')
-            content = [
-              ...content.slice(0, -1),
-              { ...last, value: str(last.value).replace(/\s*\{#[^\s{}]+\}\s*$/, '') },
-            ];
-        }
         return node(
           'heading',
           { level: n.depth, id },
@@ -197,8 +330,7 @@ export function parseResearchMarkdown(
       case 'leafDirective': {
         const name = str(n.name),
           attrs = (n.attributes ?? {}) as Record<string, string>;
-        if (['note', 'tip', 'warning', 'danger', 'info', 'caution'].includes(name))
-          return node('admonition', { kind: name, title: attrs.title || name });
+        if (admonitions.has(name)) return node('admonition', { kind: name, title: attrs.title || name });
         if (name === 'tabs') {
           if ((n.children ?? []).some((c) => c.type !== 'containerDirective' || c.name !== 'tab'))
             return [fallback(n, 'invalid_tabs')];
@@ -235,5 +367,5 @@ export function parseResearchMarkdown(
         ];
     }
   };
-  return { format: 'prism-research/1', metadata, doc: { type: 'doc', content: convert(tree) }, headings, diagnostics };
+  return { tree, metadata, convert, headings, diagnostics };
 }

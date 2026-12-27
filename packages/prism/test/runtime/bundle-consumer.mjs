@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'vite';
 
 const packageRoot = path.resolve(process.argv[2] ?? fileURLToPath(new URL('../..', import.meta.url)));
@@ -71,6 +71,12 @@ try {
   assert.ok(!mathParser.imports.includes('katex'), 'Parsing must not load the equation renderer');
   const reader = await bundle(`export { ResearchDocument } from ${target('./components/research')};`);
   assert.ok(reader.imports.includes('katex'), 'The research reader must use the declared equation renderer');
+  // Check native SSR imports before a bundler can hide an accidental stylesheet import.
+  const loadEntry = (name) => import(pathToFileURL(path.resolve(packageRoot, manifest.exports[name].import)).href);
+  const { KnowledgeGraph } = await loadEntry('./components/knowledge-graph');
+  const { ResearchComparison } = await loadEntry('./components/research');
+  assert.equal(typeof KnowledgeGraph, 'function');
+  assert.equal(typeof ResearchComparison, 'function');
   const map = await bundle(`export { Map } from ${target('./components/map')};`);
   assert.ok(map.imports.includes('maplibre-gl'), 'Selected map engine was removed');
   assert.ok(map.imports.includes('pmtiles'), 'Selected map protocol was removed');
@@ -83,6 +89,10 @@ try {
   for (const entry of styles) {
     const styled = await bundle(`import ${target(entry)}; export const loaded = true;`);
     assert.ok(styled.css.some((asset) => asset.source.length > 0), `${entry} was removed`);
+    if (entry === './components/knowledge-graph/styles.css') {
+      assert.ok(styled.css.some((asset) => String(asset.source).includes('.react-flow__viewport')),
+        'KnowledgeGraph must ship the React Flow layout styles through its CSS entry');
+    }
     if (entry === './components/map/styles.css') {
       assert.ok(styled.css.some((asset) => String(asset.source).includes('.maplibregl-map')),
         'Map engine styles were removed');

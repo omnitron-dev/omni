@@ -1,12 +1,27 @@
 'use client';
 
 import { ChevronDownIcon } from '../../icons/controls.js';
-import { Component, useId, useMemo, type ReactNode, type ComponentType } from 'react';
+import {
+  Component,
+  useId,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  type Ref,
+  type ReactNode,
+  type ComponentType,
+} from 'react';
 import katex from 'katex';
 import { Accordion, AccordionSummary, AccordionDetails, Box, Typography } from '@mui/material';
 import type { SxProps, Theme } from '@mui/material/styles';
 import { TipTapRenderer, type TipTapNode } from '../tiptap-renderer/index.js';
-import { parseResearchMarkdown, researchLimits } from './parse.js';
+import { parseResearchDocument, researchLimits } from './parse.js';
+import {
+  createResearchSelection,
+  unavailableSelection,
+  type ResearchDocumentHandle,
+  type ResearchSelectionOptions,
+} from './selection.js';
 import { ResearchDiagram } from './diagram.js';
 import './research.css';
 
@@ -48,7 +63,10 @@ export const defaultResearchLabels: ResearchLabels = {
   diagnostics: 'Document diagnostics',
 };
 export interface ResearchDocumentProps {
-  /** Enables inert Docusaurus heading IDs and namespaced fragment links. */
+  /** Enable exact single-leaf selection and focus restoration through ref. */
+  selection?: ResearchSelectionOptions;
+  ref?: Ref<ResearchDocumentHandle>;
+  /** Enables Docusaurus heading IDs, namespaced fragment links and plain admonition titles. */
   sourceProfile?: 'research' | 'docusaurus';
   source: string;
   /** Stable namespace for deep links. A revision identifier belongs to the host's document metadata. */
@@ -121,6 +139,8 @@ function Widget({ node, widgets, labels }: { node: TipTapNode; widgets: Research
 }
 const emptyWidgets: ResearchWidgets = Object.freeze({});
 export function ResearchDocument({
+  selection,
+  ref,
   source,
   sourceProfile = 'research',
   documentId,
@@ -131,15 +151,24 @@ export function ResearchDocument({
   sx,
 }: ResearchDocumentProps) {
   const uid = useId();
+  const root = useRef<HTMLDivElement>(null);
   const prefix = documentId ?? `research-${uid.replace(/[^\w-]/g, '')}`;
   const labels = useMemo(() => ({ ...defaultResearchLabels, ...overrides }), [overrides]);
+  const revision = typeof selection?.label === 'string' && selection.label.trim() ? selection.revision : undefined;
+  const project = selection?.projectTextRange;
   const parsed = useMemo(() => {
     try {
-      return { data: parseResearchMarkdown(source, prefix, sourceProfile) };
+      const binding =
+        typeof revision === 'string' && revision.trim() && typeof project === 'function'
+          ? createResearchSelection(root, source, revision, project)
+          : undefined;
+      const data = parseResearchDocument(source, prefix, sourceProfile, binding?.positions);
+      return { data, binding };
     } catch {
       return { error: true };
     }
-  }, [source, prefix, sourceProfile]);
+  }, [source, prefix, sourceProfile, revision, project]);
+  useImperativeHandle(ref, () => parsed.binding?.handle ?? unavailableSelection, [parsed.binding]);
   const nodes = useMemo(() => {
     const failure = (raw: string) => (
       <details className="prism-research__failure" open>
@@ -158,6 +187,7 @@ export function ResearchDocument({
       );
     };
     return {
+      ...(parsed.binding && { text: parsed.binding.SelectableText }),
       mathInline: ({ node }: { node: TipTapNode }) => <Formula node={node} labels={labels} />,
       mathBlock: ({ node }: { node: TipTapNode }) => <Formula node={node} labels={labels} />,
       diagram: bounded((n) => (
@@ -165,10 +195,12 @@ export function ResearchDocument({
       )),
       researchWidget: bounded((n) => <Widget node={n} widgets={widgets} labels={labels} />),
     };
-  }, [widgets, labels]);
+  }, [widgets, labels, parsed.binding]);
   if (!parsed.data) return <p role="alert">{labels.invalid}</p>;
   return (
     <Box
+      ref={root}
+      {...(parsed.binding && { role: 'region', 'aria-label': selection?.label, tabIndex: -1 })}
       className={`prism-research ${className ?? ''}`}
       sx={(theme) => ({ '--prism-research-border': theme.palette.divider })}
     >

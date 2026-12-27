@@ -94,8 +94,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function hasNodeType(value: unknown): value is TipTapMark {
-  return isRecord(value) && typeof value.type === 'string' &&
-    (value.attrs == null || isRecord(value.attrs));
+  return isRecord(value) && typeof value.type === 'string' && (value.attrs == null || isRecord(value.attrs));
 }
 
 function stringAttribute(value: unknown): string | undefined {
@@ -164,7 +163,7 @@ const TipTapContext = createContext<TipTapRenderContext>({});
 // Mark rendering
 // ---------------------------------------------------------------------------
 
-function renderMarks(text: string, marks: TipTapMark[] = [], ctx?: TipTapRenderContext): ReactNode {
+function renderMarks(text: ReactNode, marks: TipTapMark[] = [], ctx?: TipTapRenderContext): ReactNode {
   return marks.reduce<ReactNode>((acc, mark) => {
     switch (mark.type) {
       case 'bold':
@@ -312,7 +311,8 @@ const ADMONITION_CLASS: Record<string, string> = {
 
 function Admonition({ node }: { node: TipTapNode }) {
   const kind = stringAttribute(node.attrs?.kind) ?? 'note';
-  const title = stringAttribute(node.attrs?.title) ?? (Object.hasOwn(ADMONITION_LABEL, kind) ? ADMONITION_LABEL[kind] : kind);
+  const title =
+    stringAttribute(node.attrs?.title) ?? (Object.hasOwn(ADMONITION_LABEL, kind) ? ADMONITION_LABEL[kind] : kind);
   const variantClass = Object.hasOwn(ADMONITION_CLASS, kind) ? ADMONITION_CLASS[kind] : contentClasses.admonitionNote;
   return (
     <aside className={`${contentClasses.admonition} ${variantClass}`} data-kind={kind}>
@@ -503,14 +503,22 @@ function ScopedNode({ node, index }: { node: TipTapNode; index: number }): React
 
     case 'tableCell':
       return (
-        <td key={index} colSpan={integerAttribute(node.attrs?.colspan, 1)} rowSpan={integerAttribute(node.attrs?.rowspan, 1)}>
+        <td
+          key={index}
+          colSpan={integerAttribute(node.attrs?.colspan, 1)}
+          rowSpan={integerAttribute(node.attrs?.rowspan, 1)}
+        >
           {node.content?.map(renderNode)}
         </td>
       );
 
     case 'tableHeader':
       return (
-        <th key={index} colSpan={integerAttribute(node.attrs?.colspan, 1)} rowSpan={integerAttribute(node.attrs?.rowspan, 1)}>
+        <th
+          key={index}
+          colSpan={integerAttribute(node.attrs?.colspan, 1)}
+          rowSpan={integerAttribute(node.attrs?.rowspan, 1)}
+        >
           {node.content?.map(renderNode)}
         </th>
       );
@@ -569,9 +577,9 @@ function ScopedNode({ node, index }: { node: TipTapNode; index: number }): React
   }
 }
 
-function TextNode({ node }: { node: TipTapNode }) {
+export function TextNode({ node, children }: { node: TipTapNode; children?: ReactNode }) {
   const ctx = useContext(TipTapContext);
-  return <Fragment>{renderMarks(node.text ?? '', node.marks, ctx)}</Fragment>;
+  return <Fragment>{renderMarks(children ?? node.text ?? '', node.marks, ctx)}</Fragment>;
 }
 
 // ---------------------------------------------------------------------------

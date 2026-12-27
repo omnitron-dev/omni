@@ -156,9 +156,99 @@ For server-rendered links, import `useDocSidebarScroll` from `@omnitron-dev/pris
 
 `KnowledgeGraph` in `@omnitron-dev/prism/components/knowledge-graph` shares the selection between the map and its searchable index. Import `@omnitron-dev/prism/components/knowledge-graph/styles.css` once. The expanded dialog uses the visible graph title as its accessible name. Escape and the close button return keyboard focus to the expand button. Translate these controls with `labels.title`, `labels.expand` and `labels.collapse`.
 
+A graph fits its first measured projection, including edge labels. Use
+`defaultViewport` to start at a saved position or control `viewport` and echo
+`onViewportChange` for every accepted change. Drag to pan, use the wheel or
+pinch to zoom, or focus the map and use arrows, +, − and 0 (fit). The zoom
+buttons and keys use the same limits as gestures (`minZoom` 0.1, `maxZoom` 2).
+Supply finite canvas offsets and a positive zoom. Each offset is in CSS
+pixels from the canvas origin, added after scaling the layout coordinates.
+
+For semantic zoom, let the host choose a projection and keep stable IDs
+across levels. This example gives keyboard and gesture users the same
+threshold for entering a more detailed graph.
+
+```tsx
+import { useState } from 'react';
+import {
+  KnowledgeGraph,
+  type KnowledgeGraphData,
+  type KnowledgeSelection,
+  type KnowledgeViewport,
+} from '@omnitron-dev/prism/components/knowledge-graph';
+
+function MapLevels({ overview, detail }: { overview: KnowledgeGraphData; detail: KnowledgeGraphData }) {
+  const [viewport, setViewport] = useState<KnowledgeViewport>({ x: 16, y: 16, zoom: 1 });
+  const [selection, setSelection] = useState<KnowledgeSelection | null>(null);
+  return (
+    <KnowledgeGraph
+      data={viewport.zoom >= 1.2 ? detail : overview}
+      viewport={viewport}
+      onViewportChange={setViewport}
+      selection={selection}
+      onSelect={(next) => setSelection(next ?? null)}
+    />
+  );
+}
+```
+
+Store the viewport and typed selection with each history entry. An object
+present in both layouts keeps its top-left point at the same canvas pixel
+when selected. A layout change during a gesture can therefore emit a second
+transform with adjusted offsets and the same zoom. Pass `viewportAnchor` to
+pin another `{ type, id }`, or `null` to turn off this correction. A different
+viewport restored by the host takes precedence. Missing anchors never
+redirect to another object. An absent controlled selection stays hidden
+until its ID returns, while an uncontrolled selection clears on removal.
+Changing the visible neighbourhood, index mode or dialog keeps the view.
+Use the fit button to reframe it explicitly.
+
 For private messages, import `Markdown` from `@omnitron-dev/prism/components/content-renderer` and select `embeddedMedia="text"`. Prism renders image descriptions and keeps ordinary links available for the reader to open. Markdown and HTML message bodies follow the same sanitized rendering path. The default `inline` mode displays images for authored content. Import `@omnitron-dev/prism/components/content-renderer/styles.css` once for syntax highlighting.
 
 `@omnitron-dev/prism/components/research` exports `ResearchDocument`, `parseResearchMarkdown` and validated widget definitions. Import `@omnitron-dev/prism/components/research/styles.css` once. The renderer supports GFM, heading anchors, admonitions, tabs, KaTeX and strict Mermaid diagrams.
+
+Use `sourceProfile="docusaurus"` for explicit heading IDs, namespaced links
+within a document and legacy callouts with a plain title after the directive
+name. A closed callout such as the following renders its title as text.
+
+```md
+:::tip Check the units
+Use **seconds** throughout the calculation.
+:::
+```
+
+The profile recognizes `note`, `tip`, `info`, `warning`, `caution` and `danger`.
+Code and formula examples keep the literal syntax. Only the body contributes
+selectable text inside a titled callout. The default research profile retains
+its original directive grammar.
+
+To map one rendered text node to Markdown, supply a trusted projector and a revision key unique to the document and edition. This example uses the optional Lumen AST adapter.
+
+```tsx
+import { useRef } from 'react';
+import { projectTextRange } from '@omnitron-dev/lumen-ast';
+import { ResearchDocument, type ResearchDocumentHandle, type ResearchSourceRange } from '@omnitron-dev/prism/components/research';
+
+export function Reader({ source, revision }: { source: string; revision: string }) {
+  const reader = useRef<ResearchDocumentHandle>(null);
+  const saved = useRef<ResearchSourceRange | undefined>(undefined);
+  function remember() {
+    const selection = window.getSelection();
+    saved.current = selection?.rangeCount === 1 ? reader.current?.toSourceRange(selection.getRangeAt(0)) : undefined;
+  }
+  return <>
+    <ResearchDocument source={source} ref={reader} selection={{ revision, label: 'Article', projectTextRange }} />
+    <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={remember}>
+      Save selection
+    </button>
+    <button type="button" onClick={() => { if (saved.current) reader.current?.focusSourceRange(saved.current); }}>
+      Return to selection
+    </button>
+  </>;
+}
+```
+
+Ranges use absolute half-open UTF-16 offsets in the original source, including frontmatter. `toDomRange(saved)` creates a DOM range without moving focus. `focusSourceRange(saved)` restores the selection and keyboard focus to the named reader. The default reader has no selection wrappers. Opting in adds spans for mounted text leaves and keeps their bindings in memory. Both conversion methods return `undefined` on refusal, and the focus method returns `false`. Cross-leaf selections, formulas, stale revisions and text the projector cannot match are unavailable. Update the revision key with every source change.
 
 Diagrams are centered at up to their natural width. On narrow screens they shrink to 75% of that width, then scroll horizontally within a keyboard-focusable container. Custom renderers can import `diagramMediaStyle(viewBox, fit)` from `@omnitron-dev/prism/components/doc-layout` for the same sizing. Pass `true` for a full overview that can shrink further. An invalid viewBox returns `undefined`. For inline diagrams measured with web fonts, include the value of `useDiagramFontRevision(fontFamily)` in the render effect dependencies to remeasure when a matching font loads.
 
@@ -167,6 +257,60 @@ Documents cannot import code or grant permissions. Host applications register wi
 `@omnitron-dev/prism/components/research-editor` accepts the original document through `initialSource`. Save the resulting snapshot's `getSource()` through the host's revision and authorization checks. An unchanged snapshot preserves the original source bytes. A projected or cleaned Markdown export is not a lossless replacement for that source.
 
 In the research editor, press the arrow key toward an adjacent inline equation to edit it from that side. Escape commits the latest formula edit and returns the caret to the text following the equation. Opening and closing a formula without an edit preserves its original TeX spelling. Editable previews use the rendered symbols in their accessible names and expose the original TeX as their accessible descriptions.
+
+### Reviewing changes to a research document
+
+Use `ResearchComparison` with the two source strings and the ordered edits
+reported by your editor. Pass only the revisions a reader may view. Offsets
+are half-open UTF-16 ranges in the original strings, including front matter
+and line endings. Use a new React key for a new pair of revisions.
+
+```tsx
+import { ResearchComparison } from '@omnitron-dev/prism/components/research';
+
+export function Review() {
+  return (
+    <ResearchComparison
+      before="Assume x > 0."
+      after="Assume x ≥ 1."
+      changes={[{ fromA: 9, toA: 10, fromB: 9, toB: 10 }, { fromA: 11, toA: 12, fromB: 11, toB: 12 }]}
+    />
+  );
+}
+```
+
+Previous and Next move between changes. Narrow panels stack the two
+versions. Toggle Side by side to read insertions and deletions inline.
+Large edits have separate paging controls. Source remains literal text,
+including Markdown, TeX and HTML. Overlapping edits, incomplete coverage
+and offsets inside CRLF or surrogate pairs produce an accessible alert.
+The host supplies the change list, revision identity and access checks.
+
+To carry saved quotes to the next revision, use the original committed
+operations from the editor. A visual diff can align a different occurrence
+of repeated text. Preserve replacements even when the new text looks
+identical. Build one mapper per consecutive pair of revisions.
+
+```ts
+import { createResearchQuoteMapper } from '@omnitron-dev/prism/components/research';
+
+const map = createResearchQuoteMapper(
+  { revision: 'paper:1', source: 'go go' },
+  { revision: 'paper:2', source: 'go [go]' },
+  [
+    { fromA: 3, toA: 3, fromB: 3, toB: 4 },
+    { fromA: 5, toA: 5, fromB: 6, toB: 7 },
+  ],
+);
+const moved = map?.({ revision: 'paper:1', from: 3, to: 5 });
+// { revision: 'paper:2', from: 4, to: 6 }
+```
+
+Invalid batches return `undefined`. The mapper accepts nonempty ranges from
+the base revision. Insertions at the boundaries stay outside the quote.
+Edits within it, deletions and stale ranges return `undefined` and require
+review. Pass the result to `focusSourceRange` only in the new revision.
+Discard the mapper when the document closes or access changes.
 
 ## Documentation
 

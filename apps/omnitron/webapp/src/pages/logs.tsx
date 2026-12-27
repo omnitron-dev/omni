@@ -1,37 +1,18 @@
-import { ArrowUpIcon } from '@omnitron-dev/prism/icons';
-import { readLogIngestion } from '../../../src/shared/log-ingestion-reading';
-import { readLogTail, type LogTail } from 'src/utils/log-tail';
-/**
- * Logs Page — Production-grade streaming log viewer.
- *
- * Terminal-style dark log viewer with rich filtering, live streaming,
- * expandable row detail, a bounded live buffer, and level-based stats.
- *
- * This is the most-used page in the Omnitron Console.
- */
-
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import Box from '@mui/material/Box';
-import Typography from '@mui/material/Typography';
-import Stack from '@mui/material/Stack';
-import TextField from '@mui/material/TextField';
-import MenuItem from '@mui/material/MenuItem';
-import Button from '@mui/material/Button';
-import ButtonGroup from '@mui/material/ButtonGroup';
-import Chip from '@mui/material/Chip';
-import IconButton from '@mui/material/IconButton';
-import Tooltip from '@mui/material/Tooltip';
-import Collapse from '@mui/material/Collapse';
-import InputAdornment from '@mui/material/InputAdornment';
-import { alpha, keyframes, useTheme } from '@mui/material/styles';
-
-import { SearchIcon, RefreshIcon, PlayIcon, StopIcon, CloseIcon, TerminalIcon } from 'src/assets/icons';
+import { Box, Button, Chip, IconButton, MenuItem, Stack, TextField, Tooltip, Typography } from '@omnitron-dev/prism/ui';
+import { useTheme } from '@mui/material/styles';
 import { Alert } from '@omnitron-dev/prism/components/alert';
-import { Breadcrumbs } from 'src/components/page-breadcrumbs';
-import { LogEntryRowView, logLevelColor } from 'src/components/log-entry-row';
-import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
+import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { useCopyToClipboard, useDebounce } from '@omnitron-dev/prism/core';
+import { readLogIngestion } from '../../../src/shared/log-ingestion-reading';
+import { isQueryLogLevel } from '../../../src/shared/log-levels';
+import { RefreshIcon, PlayIcon, StopIcon } from 'src/assets/icons';
+import { Breadcrumbs } from 'src/components/page-breadcrumbs';
+import { LogResults } from 'src/components/log-results';
+import { logLevelColor } from 'src/components/log-entry-row';
+import { readLogTail, type LogTail } from 'src/utils/log-tail';
+import { TIME_RANGES, aroundEvent, historyBounds, rangeError, logLabels, type TimeRangeKey, type LogWindow } from 'src/utils/log-filters';
 import { logs, daemon, nodes as nodesRpc } from 'src/netron/client';
 import { useStackContext } from 'src/hooks/use-stack-context';
 import { useActiveProjectStacks } from 'src/stores/project.store';
@@ -43,10 +24,6 @@ import { DEFAULT_LOG_LEVELS } from 'src/utils/log-levels';
 import { legacyLogTargets, logCommand } from 'src/utils/log-location';
 
 import type { LogQueryResult, LevelCount } from '@omnitron-dev/omnitron/dto/services';
-
-// =============================================================================
-// Constants
-// =============================================================================
 
 /**
  * The known levels in severity order, then any other a writer recorded, as
@@ -62,64 +39,20 @@ function inLevelOrder(counts: readonly LevelCount[]): LevelCount[] {
   return [...counts].sort((a, b) => rank(a.level) - rank(b.level));
 }
 
-const MONO = "'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'SF Mono', monospace";
-
-const TIME_RANGES = [
-  { key: 'live', label: 'Live', minutes: 0 },
-  { key: '15m', label: '15m', minutes: 15 },
-  { key: '1h', label: '1h', minutes: 60 },
-  { key: '6h', label: '6h', minutes: 360 },
-  { key: '24h', label: '24h', minutes: 1440 },
-  { key: 'custom', label: 'Custom', minutes: -1 },
-] as const;
-
-type TimeRangeKey = (typeof TIME_RANGES)[number]['key'];
-type HistoryPage = LogQueryResult & { bounds: { from?: string; to: string } };
-
-function historyBounds(range: TimeRangeKey, from: string, to: string): HistoryPage['bounds'] {
-  const now = Date.now();
-  if (range === 'custom') {
-    return {
-      ...(from && { from: new Date(from).toISOString() }),
-      to: new Date(to || now).toISOString(),
-    };
-  }
-  const { minutes } = TIME_RANGES.find(item => item.key === range)!;
-  return { from: new Date(now - minutes * 60_000).toISOString(), to: new Date(now).toISOString() };
-}
-
 const PAGE_SIZE = 100;
 const STREAM_INTERVAL = 2000;
 const SEARCH_DEBOUNCE = 300;
-const SCROLL_THRESHOLD = 80; // px from bottom to consider "at bottom"
+type HistoryPage = LogQueryResult & { bounds: LogWindow };
 
-// Animations
-const pulse = keyframes`
-  0%, 100% { opacity: 1; }
-  50%      { opacity: 0.5; }
-`;
-
-// =============================================================================
-// Helpers
-// =============================================================================
-
-function parseLabelInput(input: string): Record<string, string> | undefined {
-  if (!input.trim()) return undefined;
-  const labels: Record<string, string> = {};
-  for (const pair of input.split(',')) {
-    const [k, v] = pair.split('=').map((s) => s.trim());
-    if (k && v) labels[k] = v;
-  }
-  return Object.keys(labels).length > 0 ? labels : undefined;
+const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+function windowText(bounds: LogWindow) {
+  const end = localTime.format(new Date(bounds.to));
+  return bounds.from ? localTime.format(new Date(bounds.from)) + ' – ' + end : 'Until ' + end;
 }
 
 function shortAppName(name: string): string {
   return name.slice(name.lastIndexOf('/') + 1);
 }
-
-// =============================================================================
-// LogsPage — Main component
-// =============================================================================
 
 export default function LogsPage() {
   const { snapshot } = useAccess();
@@ -183,26 +116,24 @@ function LogsReader() {
   const debouncedSearch = useDebounce(searchInput.trim(), SEARCH_DEBOUNCE);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [labelInput, setLabelInput] = useState('');
+  const debouncedLabels = useDebounce(labelInput.trim(), SEARCH_DEBOUNCE);
+  const [trace, setTrace] = useState<{ id: string; bounds: LogWindow } | null>(null);
+  const filterToggle = useRef<HTMLButtonElement>(null);
+  const searchBox = useRef<HTMLInputElement>(null);
+  const traceExit = useRef<HTMLButtonElement>(null);
   const [selectedTimeRange, setTimeRangeKey] = useState<TimeRangeKey>('live');
   const timeRangeKey = selectedTimeRange === 'live' && !canStream ? '1h' : selectedTimeRange;
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
 
-  const isLive = timeRangeKey === 'live';
+  const isLive = !trace && timeRangeKey === 'live';
   const [paused, setPaused] = useState(false);
-  const [newCount, setNewCount] = useState(0);
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const [isAtBottom, setIsAtBottom] = useState(true);
-  const isAtTopRef = useRef(true);
-
   // Grouping the entire store is only needed at entry and on explicit refresh.
   const stats = usePolledResource(async () => (await logs.getLogStats()).byApp.map(item => item.app), {
     enabled: canStats, paused: true, intervalMs: 15_000, resourceKey: Number(canStats),
   });
   const loggedApps = stats.data;
 
-  // ---- App filter options ----
-  //
   const appOptions = useMemo(() => {
     // Project inventory includes remote applications before their first log reaches this controller.
     const known = daemonMode
@@ -229,17 +160,21 @@ function LogsReader() {
 
   // Rows, counts and the inclusive live cursor share one identity. A denied
   // read clears them together, including when loading the next history page.
-  const labels = parseLabelInput(labelInput);
+  const { labels, error: labelError } = logLabels(labelInput);
+  const timeError = timeRangeKey === 'custom' ? rangeError(customFrom, customTo) : null;
+  const validation = labelError || timeError;
+  const ready = !validation && searchInput.trim() === debouncedSearch && labelInput.trim() === debouncedLabels;
+  // Trace inspection temporarily removes message predicates, never the workspace,
+  // node or application boundary. queryLogs alone has a public traceId predicate.
   const filter = {
     ...(app && { app }),
     ...(activeProject && { appPrefixes: logNamespaces }),
-    ...(selectedLevels.length && { level: selectedLevels }),
-    ...(debouncedSearch && { search: debouncedSearch }),
     ...(nodeFilter && { nodeId: nodeFilter }),
-    ...(labels && { labels }),
+    ...(!trace && selectedLevels.length && { level: selectedLevels }),
+    ...(!trace && debouncedSearch && { search: debouncedSearch }),
+    ...(!trace && labels && { labels }),
   };
-  const ready = searchInput.trim() === debouncedSearch;
-  const key = ready ? JSON.stringify([filter, timeRangeKey, customFrom, customTo]) : null;
+  const key = ready ? JSON.stringify([filter, trace, timeRangeKey, customFrom, customTo]) : null;
   const live = usePolledResource<LogTail>(previous => readLogTail({ ...filter, tail: 100 }, previous), {
     intervalMs: STREAM_INTERVAL, enabled: ready && isLive, paused, resourceKey: isLive ? key : null,
   });
@@ -247,16 +182,16 @@ function LogsReader() {
   // Pagination is an explicit continuation of this exact page. A refresh or
   // a new scope starts at offset zero and cannot consume an old continuation.
   const append = useRef<HistoryPage | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [continuation, setContinuation] = useState<HistoryPage | null>(null);
   const history = usePolledResource<HistoryPage>(async previous => {
     const page = previous && append.current === previous ? previous : null;
     append.current = null;
     // Keep both ends of the original window. An offset alone cannot detect a
     // delayed insert or retention inside that window, so reread one boundary row.
-    const bounds = page?.bounds ?? historyBounds(timeRangeKey, customFrom, customTo);
+    const bounds = page?.bounds ?? trace?.bounds ?? historyBounds(timeRangeKey, customFrom, customTo);
     const boundary = page?.entries.at(-1);
     const result = await logs.queryLogs({
-      ...filter, ...bounds,
+      ...filter, ...bounds, ...(trace && { traceId: trace.id }),
       limit: boundary ? PAGE_SIZE + 1 : PAGE_SIZE,
       offset: page && boundary ? page.entries.length - 1 : 0,
     });
@@ -268,47 +203,17 @@ function LogsReader() {
   }, { intervalMs: STREAM_INTERVAL, paused: true, enabled: ready && !isLive, resourceKey: isLive ? null : key });
 
   const loadMore = async () => {
-    append.current = history.data;
-    setLoadingMore(true);
-    try { await history.refresh(); } finally { setLoadingMore(false); }
+    const page = history.data;
+    if (!page) return;
+    append.current = page;
+    setContinuation(page);
+    try { await history.refresh(); } finally { setContinuation(value => value === page ? null : value); }
   };
+  const loadingMore = !!continuation && history.data === continuation;
   const { loading, error, refresh } = isLive ? live : history;
   const logRows = useMemo(() => live.data?.rows ?? history.data?.entries ?? [], [live.data, history.data]);
   const { total = 0, hasMore = false, byLevel: levelCounts = [] } = history.data ?? {};
   const tailLimited = live.data?.limited;
-  useEffect(() => {
-    const fresh = live.data?.newIds.size;
-    if (!live.data) setNewCount(0);
-    else if (fresh && !isAtTopRef.current) setNewCount(value => value + fresh);
-  }, [live.data]);
-
-  // Auto-scroll to top when new entries arrive (newest first)
-  useEffect(() => {
-    if (isAtTopRef.current && scrollContainerRef.current) {
-      const el = scrollContainerRef.current;
-      requestAnimationFrame(() => {
-        el.scrollTop = 0;
-      });
-    }
-  }, [logRows]);
-
-  // ---- Scroll tracking ----
-  const handleScroll = useCallback(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const atTop = el.scrollTop < SCROLL_THRESHOLD;
-    isAtTopRef.current = atTop;
-    setIsAtBottom(atTop); // reuse state name for "at newest position"
-    if (atTop) setNewCount(0);
-  }, []);
-
-  const scrollToTop = useCallback(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    el.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-    setNewCount(0);
-  }, []);
-
   // ---- Level toggle ----
   const setLevels = (levels: string[]) => setParams(previous => {
     const next = new URLSearchParams(previous);
@@ -330,7 +235,7 @@ function LogsReader() {
     }, { replace: true });
     setSearchInput('');
     setLabelInput('');
-    setTimeRangeKey('1h');
+    setTimeRangeKey(canStream ? 'live' : '1h');
     setCustomFrom('');
     setCustomTo('');
   };
@@ -339,14 +244,11 @@ function LogsReader() {
     app !== '' ||
     nodeFilter !== '' ||
     selectedLevels.length > 0 ||
-    debouncedSearch !== '' ||
+    searchInput !== '' ||
+    timeRangeKey !== (canStream ? 'live' : '1h') ||
     labelInput !== '';
 
-  // ---- Level breakdown ----
-  //
-  // Of the rows the count beside it counts: the query's own breakdown, or,
-  // live, the entries on screen. It was the whole table's levels, refetched
-  // on every change of filter and narrowed by none of them.
+  // History counts the entire query window. The live tail counts only retained entries.
   const levelBreakdown = useMemo(() => {
     if (!isLive) return inLevelOrder(levelCounts);
     const onScreen = new Map<string, number>();
@@ -354,570 +256,184 @@ function LogsReader() {
     return inLevelOrder([...onScreen].map(([level, count]) => ({ level, count })));
   }, [isLive, levelCounts, logRows]);
 
-  // ==========================================================================
-  // Render
-  // ==========================================================================
+  const extraCount = Number(selectedLevels.length > 0) + Number(!!labelInput.trim()) + Number(timeRangeKey !== 'live');
+  const dismissFilters = () => {
+    setFiltersOpen(false);
+    filterToggle.current?.focus();
+  };
+  const refreshAll = () => {
+    void refresh();
+    if (canStats) void stats.refresh();
+    if (canListDaemonApps) void daemonApps.refresh();
+    if (canReadNodes) void registry.refresh();
+  };
+  const traceOpen = useRef(false);
+  useLayoutEffect(() => {
+    if (trace) traceExit.current?.focus();
+    else if (traceOpen.current) searchBox.current?.focus();
+    traceOpen.current = !!trace;
+  }, [trace]);
+  const bounds = history.data?.bounds;
+  const openTrace = useCallback((id: string, timestamp: Date) => {
+    setTrace({ id, bounds: bounds ?? aroundEvent(timestamp) });
+  }, [bounds]);
+  const settled = live.data || history.data;
+  const quickRange = isLive || (!canStream && timeRangeKey === '24h') ? '1h' : canStream ? 'live' : '24h';
+  const hasNodePicker = !!nodeFilter || !!nodeNames?.length;
+  const fieldStyle = { flex: '1 1 10rem', minWidth: 0, '& .MuiInputBase-root': { fontSize: 13 } };
+  const command = app && logCommand(app, nodeFilter);
 
-  return (
-    <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, minWidth: 0 }}>
-      {/* ================================================================== */}
-      {/* Filter Bar — glass-morphism header                                 */}
-      {/* ================================================================== */}
-      <Box
-        sx={{
-          position: 'relative',
-          flexShrink: 0,
-          zIndex: 10,
-          mb: 2,
-          p: { xs: 1.5, sm: 2 },
-          borderRadius: 2,
-          bgcolor: 'background.paper',
-          border: '1px solid',
-          borderColor: 'divider',
-        }}
-      >
-        {/* Row 1: Title + controls */}
-        <Breadcrumbs
-          links={[{ name: 'Logs' }]}
-          sx={{ mb: 1.5 }}
-          action={
-            <Stack direction="row" spacing={0.5} sx={{
-              alignItems: "center", flexWrap: 'wrap'
-            }}>
-              {canIngestion && <Tooltip title={`Current node: ${ingestionReading.detail}`}>
-                <Chip size="small" color={ingestionReading.severity} variant="outlined" label={ingestionReading.title} />
-              </Tooltip>}
-              {isLive && (
-                <Chip
-                  label={paused ? 'PAUSED' : 'LIVE TAIL'}
-                  size="small"
-                  sx={{
-                    height: 20,
-                    fontSize: 10,
-                    fontWeight: 700,
-                    fontFamily: MONO,
-                    letterSpacing: '0.08em',
-                    bgcolor: paused ? alpha('#f59e0b', 0.15) : alpha('#22c55e', 0.15),
-                    color: theme.palette[paused ? 'warning' : 'success'][theme.palette.mode === 'light' ? 'dark' : 'light'],
-                    animation: !paused ? `${pulse} 2s ease-in-out infinite` : undefined,
-                    border: '1px solid',
-                    borderColor: paused ? alpha('#f59e0b', 0.3) : alpha('#22c55e', 0.3),
-                  }}
-                />
-              )}
-              {isLive && (
-                <Tooltip title={paused ? 'Resume streaming' : 'Pause streaming'}>
-                  <IconButton size="small" onClick={() => setPaused((v) => !v)} sx={{ color: theme.palette[paused ? 'warning' : 'success'][theme.palette.mode === 'light' ? 'dark' : 'light'] }}>
-                    {paused ? <PlayIcon /> : <StopIcon />}
-                  </IconButton>
-                </Tooltip>
-              )}
-              <Tooltip title="Refresh (R)">
-                <IconButton data-console-command="refresh" aria-label="Refresh logs" disabled={!ready || loadingMore}
-                  size="small"
-                  onClick={() => {
-                    void refresh();
-                    if (canStats) void stats.refresh();
-                    if (canListDaemonApps) void daemonApps.refresh();
-                  }}
-                >
-                  <RefreshIcon />
-                </IconButton>
-              </Tooltip>
-              {hasActiveFilters && (
-                <Tooltip title="Clear all filters">
-                  <IconButton size="small" onClick={clearFilters} sx={{ color: 'error.main' }}>
-                    <CloseIcon />
-                  </IconButton>
-                </Tooltip>
-              )}
-            </Stack>
-          }
-        />
+  return <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, height: '100%', minHeight: 0, minWidth: 0 }}>
+    <Breadcrumbs links={[{ name: 'Logs' }]} sx={{ mb: 0 }}
+      action={<Stack direction="row" sx={{ alignItems: 'center', gap: 0.5 }}>
+        {canIngestion && !ingestion.loading && <Tooltip title={`Current node: ${ingestionReading.detail}`}>
+          <Chip size="small" tabIndex={0} color={ingestionReading.severity} variant="outlined"
+            label={ingestionReading.title} sx={{ maxWidth: '100%' }} />
+        </Tooltip>}
+        {isLive && <Button size="small" aria-label={paused ? 'Resume streaming' : 'Pause streaming'}
+          startIcon={paused ? <PlayIcon /> : <StopIcon />} onClick={() => setPaused(value => !value)}>
+          {paused ? 'Resume' : 'Pause'}
+        </Button>}
+        <Tooltip title="Refresh logs (R)">
+          <span><IconButton data-console-command="refresh" aria-label="Refresh logs" disabled={!ready || loadingMore}
+            onClick={refreshAll}><RefreshIcon /></IconButton></span>
+        </Tooltip>
+        {!trace && hasActiveFilters && <Button size="small" aria-label="Clear all filters" onClick={clearFilters}>Reset</Button>}
+      </Stack>}
+    />
 
-        {activeProject && app && !matchesNamespace(app) && !legacyApp && <Alert severity="info">
-          The selected application has no verified placement in this workspace.
-        </Alert>}
-        {legacy.observed && !legacyApp && <Alert severity="info" sx={{ mb: 1.5 }}>
-          {legacy.available.size ? 'Select an application to read this node’s older deployed records.'
-            : !canReadNodes ? 'Reading this stack’s older deployed records requires access to the node registry.'
-            : registry.error ? 'Node registry unavailable. Older deployed records cannot be attributed to this stack.'
-            : nodeFilter ? 'No legacy application handle is confirmed for this stack on the selected node.'
-            : 'Some applications report the older deployed namespace. Select their node and application to read those records.'}
-        </Alert>}
-        {/* Row 2: App + Search + Labels */}
-        <Stack
-          direction="row"
-          spacing={1.5}
-          useFlexGap
-          sx={{
-            flexWrap: "wrap",
-            mb: 1.5
-          }}>
-            <TextField
-              select
-              size="small"
-              label="Application"
-              value={app}
-              onChange={(e) => setApp(e.target.value)}
-              sx={{
-                minWidth: 0, flex: '1 1 160px',
-                '& .MuiInputBase-root': { fontFamily: MONO, fontSize: 12 },
-                '& .MuiInputLabel-root': { fontSize: 12 },
-              }}
-            >
-              <MenuItem value="">
-                <em>All Apps</em>
-              </MenuItem>
-              {appOptions.map(({ value, label }) => (
-                <MenuItem key={value} value={value} sx={{ fontFamily: MONO, fontSize: 12 }}>
-                  {label}
-                </MenuItem>
-              ))}
-            </TextField>
+    {activeProject && app && !matchesNamespace(app) && !legacyApp && <Alert severity="info">
+      The selected application has no verified placement in this workspace.
+    </Alert>}
+    {legacy.observed && !legacyApp && <Alert severity="info">
+      {legacy.available.size ? 'Select an application to read this node’s older deployed records.'
+        : !canReadNodes ? 'Reading this stack’s older deployed records requires access to the node registry.'
+        : registry.error ? 'Node registry unavailable. Older deployed records cannot be attributed to this stack.'
+        : nodeFilter ? 'No legacy application handle is confirmed for this stack on the selected node.'
+        : 'Some applications report the older deployed namespace. Select their node and application to read those records.'}
+    </Alert>}
 
-          {/* Node selector — only visible when cluster has multiple nodes */}
-          {nodeNames && nodeNames.length > 0 && (
-            <TextField
-              select
-              size="small"
-              label="Node"
-              value={nodeFilter}
-              onChange={(e) => setNodeFilter(e.target.value)}
-              sx={{
-                minWidth: 0, flex: '1 1 150px',
-                '& .MuiInputBase-root': { fontFamily: MONO, fontSize: 12 },
-                '& .MuiInputLabel-root': { fontSize: 12 },
-              }}
-            >
-              <MenuItem value="">
-                <em>All Nodes</em>
-              </MenuItem>
-              {nodeNames.map((node) => (
-                <MenuItem key={node.id} value={node.id} sx={{ fontFamily: MONO, fontSize: 12 }}>
-                  {node.name}
-                </MenuItem>
-              ))}
-            </TextField>
-          )}
-
-          <TextField data-console-command="search"
-            size="small"
-            placeholder="Search messages..."
-            label="Search messages"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            slotProps={{
-              input: {
-                startAdornment: (
-                  <InputAdornment position="start">
-                    <SearchIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
-                  </InputAdornment>
-                ),
-              },
-            }}
-            sx={{
-              flex: '2 1 220px',
-              minWidth: 0,
-              '& .MuiInputBase-root': { fontFamily: MONO, fontSize: 12 },
-            }}
-          />
-
-          <Button
-            size="small"
-            aria-expanded={filtersOpen}
-            aria-controls="log-filter-options"
-            variant={filtersOpen ? 'outlined' : 'text'}
-            onClick={() => setFiltersOpen((open) => !open)}
-          >
-            Filters{(selectedLevels.length > 0 || labelInput || timeRangeKey !== 'live') ? ` · ${Number(selectedLevels.length > 0) + Number(!!labelInput) + Number(timeRangeKey !== 'live')}` : ''}
+    {trace ? <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1, alignItems: 'center', borderRadius: 1.5,
+      p: 1.5, bgcolor: 'action.hover', overflowWrap: 'anywhere' }}>
+      <Box sx={{ flex: '1 1 16rem', minWidth: 0 }}>
+        <Typography variant="subtitle2">Trace {history.data && <code>{trace.id}</code>}</Typography>
+        <Typography variant="caption" color="text.secondary">
+          {app || 'All applications'} · {windowText(trace.bounds)} · Message, level and label filters suspended
+        </Typography>
+      </Box>
+      <Button size="small" variant="outlined" ref={traceExit} onClick={() => setTrace(null)}>Back to logs</Button>
+    </Stack> : <Box sx={{ minWidth: 0, flexShrink: 0, pt: 0.5 }}>
+      <Stack direction="row" sx={{ gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
+        <TextField select size="small" label="Application" title={app || undefined} value={app} onChange={event => setApp(event.target.value)}
+          slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }} sx={fieldStyle}>
+          <MenuItem value="">All Apps</MenuItem>
+          {app && !appOptions.some(item => item.value === app) && <MenuItem disabled value={app}>{app}</MenuItem>}
+          {appOptions.map(({ value, label }) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+        </TextField>
+        {hasNodePicker && <TextField select size="small" label="Node" value={nodeFilter}
+          slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }}
+          onChange={event => setNodeFilter(event.target.value)} sx={fieldStyle}>
+          <MenuItem value="">All Nodes</MenuItem>
+          {nodeFilter && !nodeNames?.some(node => node.id === nodeFilter) &&
+            <MenuItem disabled value={nodeFilter}>{nodeFilter}</MenuItem>}
+          {nodeNames?.map(node => <MenuItem key={node.id} value={node.id}>{node.name}</MenuItem>)}
+        </TextField>}
+        <Stack direction="row" sx={{ flex: '2 1 19rem', alignItems: 'center', minWidth: 0, gap: 0.5 }}>
+          <Box data-console-command="search" sx={{ flex: 1, minWidth: 0 }}>
+            <SearchInput ref={searchBox} aria-label="Search messages" placeholder="Search messages"
+              clearTooltip="Clear message search" value={searchInput} onChange={setSearchInput}
+              onKeyDown={event => {
+                if (event.key !== 'Escape' || event.nativeEvent.isComposing || !searchInput) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setSearchInput('');
+              }} sx={{ '&.Mui-focused': { outline: '2px solid', outlineColor: 'primary.main' } }} />
+          </Box>
+          <Button ref={filterToggle} size="small" aria-expanded={filtersOpen} aria-controls={filtersOpen ? 'log-filter-options' : undefined}
+            sx={{ flexShrink: 0, minHeight: 40 }} variant={filtersOpen ? 'outlined' : 'text'} onClick={() => setFiltersOpen(open => !open)}>
+            Filters{extraCount > 0 ? ` · ${extraCount}` : ''}
           </Button>
         </Stack>
+      </Stack>
 
-        {nodeFilter && (
-          <Typography variant="caption" sx={{ display: 'block', mb: 1, color: 'text.secondary' }}>
-            Replicated logs from {nodeNameById[nodeFilter] ?? nodeFilter}. An empty result does not prove that an operation was not attempted.
-          </Typography>
-        )}
-        <Collapse in={filtersOpen} id="log-filter-options">
-          <Box sx={{ pt: 1, pb: 1.5 }}>
-            <TextField
-              size="small"
-              placeholder="key=val, key2=val2"
-              label="Labels"
-              value={labelInput}
-              onChange={(e) => setLabelInput(e.target.value)}
-              sx={{
-                width: '100%', maxWidth: 480, minWidth: 0,
-                '& .MuiInputBase-root': { fontFamily: MONO, fontSize: 12 },
-              }}
-            />
-          </Box>
-        {app && (
-          <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap', mb: 1, minWidth: 0 }}>
-            <Typography component="code" variant="caption" sx={{ fontFamily: MONO, overflowWrap: 'anywhere' }}>
-              {logCommand(app, nodeFilter)}
-            </Typography>
-            <Button size="small" onClick={() => void clipboard.copy(logCommand(app, nodeFilter))}>
+      {filtersOpen ? <Stack id="log-filter-options" role="group" aria-label="Log filters" spacing={1.25}
+        onKeyDown={event => {
+          if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          event.stopPropagation();
+          dismissFilters();
+        }}
+        sx={{ mt: 1, p: 1.25, bgcolor: 'background.paper', border: 1, borderColor: 'divider', borderRadius: 1.5 }}>
+        <Stack role="group" aria-label="Time window" direction="row" sx={{ flexWrap: 'wrap', alignItems: 'center', gap: 0.5 }}>
+          {TIME_RANGES.filter(range => range.key !== 'live' || canStream).map(range => (
+            <Button key={range.key} size="small" aria-pressed={timeRangeKey === range.key}
+              onClick={() => setTimeRangeKey(range.key)} sx={{ minWidth: 44, minHeight: 36 }}
+              variant={timeRangeKey === range.key ? 'contained' : 'text'}>{range.label}</Button>
+          ))}
+        </Stack>
+        {timeRangeKey === 'custom' && <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}>
+          <TextField type="datetime-local" size="small" value={customFrom} label="From"
+            onChange={event => setCustomFrom(event.target.value)} slotProps={{ inputLabel: { shrink: true } }} sx={fieldStyle} />
+          <TextField type="datetime-local" size="small" value={customTo} label="To"
+            onChange={event => setCustomTo(event.target.value)} slotProps={{ inputLabel: { shrink: true } }} sx={fieldStyle} />
+        </Stack>}
+        <LogLevelFilter selected={selectedLevels} counts={new Map(levelBreakdown.map(row => [row.level, row.count]))} onChange={setLevels} />
+        <TextField size="small" placeholder="queue=mail, region=east" label="Labels" value={labelInput}
+          error={!!labelError} onChange={event => setLabelInput(event.target.value)} sx={{ maxWidth: 480 }} />
+        <Stack direction="row" sx={{ gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
+          {app && <>
+            <Typography component="code" variant="caption" sx={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }}>{command}</Typography>
+            <Button size="small" onClick={() => void clipboard.copy(command)}>
               {clipboard.state === 'success' ? 'Copied' : clipboard.state === 'error' ? 'Retry copy' : 'Copy app/node command'}
             </Button>
-          </Stack>
-        )}
-
-        {/* Row 3: Levels + Time range */}
-        <Stack
-          direction="row"
-          spacing={2}
-          useFlexGap
-          sx={{
-            alignItems: "center",
-            flexWrap: "wrap"
-          }}>
-          <LogLevelFilter selected={selectedLevels} counts={new Map(levelBreakdown.map(row => [row.level, row.count]))} onChange={setLevels} />
-
-          {/* Divider */}
-          <Box sx={{ width: '1px', height: 20, bgcolor: 'text.disabled', mx: 0.5 }} />
-
-          {/* Time range */}
-          <ButtonGroup size="small" variant="outlined" sx={{ flexWrap: 'wrap', maxWidth: '100%', rowGap: 0.5 }}>
-            {TIME_RANGES.filter(range => range.key !== 'live' || canStream).map((range) => {
-              const active = timeRangeKey === range.key;
-              return (
-                <Button
-                  key={range.key}
-                  aria-pressed={active}
-                  onClick={() => setTimeRangeKey(range.key)}
-                  variant={active ? 'contained' : 'outlined'}
-                  sx={{
-                    minWidth: range.key === 'live' ? 52 : 36,
-                    px: 1,
-                    fontSize: 11,
-                    fontFamily: MONO,
-                    fontWeight: active ? 700 : 400,
-                    ...(range.key === 'live' && active
-                      ? {
-                          bgcolor: alpha('#22c55e', 0.2),
-                          color: theme.palette.success[theme.palette.mode === 'light' ? 'dark' : 'light'],
-                          borderColor: alpha('#22c55e', 0.4),
-                          '&:hover': { bgcolor: alpha('#22c55e', 0.3) },
-                        }
-                      : {}),
-                  }}
-                >
-                  {range.label}
-                </Button>
-              );
-            })}
-          </ButtonGroup>
-
-          {/* Custom date pickers */}
-          {timeRangeKey === 'custom' && (
-            <Stack direction="row" spacing={1} sx={{
-              alignItems: "center", flexWrap: 'wrap'
-            }}>
-              <TextField
-                type="datetime-local"
-                size="small"
-                value={customFrom}
-                onChange={(e) => setCustomFrom(e.target.value)}
-                label="From"
-                sx={{
-                  width: 200, maxWidth: '100%', minWidth: 0,
-                  '& .MuiInputBase-root': { fontSize: 11, fontFamily: MONO },
-                  '& .MuiInputLabel-root': { fontSize: 11 },
-                }}
-                slotProps={{ inputLabel: { shrink: true } }}
-              />
-              <TextField
-                type="datetime-local"
-                size="small"
-                value={customTo}
-                onChange={(e) => setCustomTo(e.target.value)}
-                label="To"
-                sx={{
-                  width: 200, maxWidth: '100%', minWidth: 0,
-                  '& .MuiInputBase-root': { fontSize: 11, fontFamily: MONO },
-                  '& .MuiInputLabel-root': { fontSize: 11 },
-                }}
-                slotProps={{ inputLabel: { shrink: true } }}
-              />
-            </Stack>
-          )}
+          </>}
+          <Button size="small" onClick={dismissFilters} sx={{ ml: 'auto' }}>Done</Button>
         </Stack>
-        </Collapse>
-      </Box>
-      {/* ================================================================== */}
-      {/* Stats Bar                                                          */}
-      {/* ================================================================== */}
-      <Stack
-        direction="row"
-        sx={{
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: 'wrap', gap: 1,
-          mb: 1,
-          px: 0.5
-        }}>
-        <Stack direction="row" spacing={2} sx={{
-          alignItems: "center", flexWrap: 'wrap'
-        }}>
-          <Typography
-            variant="caption"
-            sx={{ fontFamily: MONO, fontSize: 11, color: 'text.secondary' }}
-          >
-            {loading
-              ? 'Loading...'
-              : isLive
-                ? `${logRows.length.toLocaleString()} entries`
-                : `Showing ${logRows.length.toLocaleString()} of ${total.toLocaleString()}`}
-          </Typography>
+      </Stack> : (selectedLevels.length > 0 || labelInput.trim()) &&
+        <Stack direction="row" sx={{ gap: 0.5, mt: 1, flexWrap: 'wrap' }}>
+          {selectedLevels.map(level => <Chip key={level} size="small" label={level} aria-label={`Remove level ${level}`}
+            onClick={() => setLevels(selectedLevels.filter(item => item !== level))}
+            onDelete={() => setLevels(selectedLevels.filter(item => item !== level))} />)}
+          {!!labelInput.trim() && <Chip size="small" label={labelInput} aria-label="Remove labels" onClick={() => setLabelInput('')} onDelete={() => setLabelInput('')} />}
+        </Stack>}
+    </Box>}
 
-          {!loading && levelBreakdown.length > 0 && (
-            <Stack direction="row" spacing={1.5} sx={{
-              alignItems: "center", flexWrap: 'wrap'
-            }}>
-              <Box sx={{ width: '1px', height: 12, bgcolor: 'divider' }} />
-              {levelBreakdown.map((entry) => (
-                <Stack key={entry.level} direction="row" spacing={0.5} sx={{
-                  alignItems: "center"
-                }}>
-                  <Box
-                    sx={{
-                      width: 5,
-                      height: 5,
-                      borderRadius: '50%',
-                      bgcolor: logLevelColor(entry.level, theme),
-                    }}
-                  />
-                  <Typography
-                    variant="caption"
-                    sx={{
-                      fontFamily: MONO,
-                      fontSize: 10,
-                      color: 'text.secondary',
-                    }}
-                  >
-                    {entry.level}: {entry.count.toLocaleString()}
-                  </Typography>
-                </Stack>
-              ))}
-            </Stack>
-          )}
-        </Stack>
-
-        {isLive && !paused && !error && (
-          <Typography
-            variant="caption"
-            sx={{
-              fontFamily: MONO,
-              fontSize: 10,
-              color: theme.palette[tailLimited ? 'warning' : 'success'][theme.palette.mode === 'light' ? 'dark' : 'light'],
-              animation: `${pulse} 2s ease-in-out infinite`,
-            }}
-          >
-            {tailLimited ? 'Tail window filled · use history for the full record' : 'Recent tail · every 2s · up to 50 events per poll'}
-          </Typography>
-        )}
+    {nodeFilter && <Typography variant="caption" sx={{ color: 'text.secondary', overflowWrap: 'anywhere' }}>
+      Replicated logs from {nodeNameById[nodeFilter] ?? nodeFilter}. An empty result does not prove that an operation was not attempted.
+    </Typography>}
+    {validation ? <Alert severity="warning" action={!filtersOpen &&
+      <Button size="small" onClick={() => setFiltersOpen(true)}>Edit filters</Button>}>{validation}</Alert> : <>
+      <Stack direction="row" sx={{ gap: 1, minWidth: 0, flexWrap: 'wrap', alignItems: 'center', minHeight: 32 }}>
+        <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
+          {isLive ? error ? 'Live read failed' : paused ? 'Paused' : 'Live · 2s' : trace ? 'Trace history'
+            : history.data ? windowText(history.data.bounds) : 'History'}
+        </Typography>
+        {settled && <Typography variant="caption" sx={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+          {isLive ? `${logRows.length.toLocaleString()} entries` : `Showing ${logRows.length.toLocaleString()} of ${total.toLocaleString()}`}
+        </Typography>}
+        {loading && <Typography variant="caption" role="status">{ready ? 'Reading logs…' : 'Updating filters…'}</Typography>}
+        {!trace && <Button size="small" sx={{ ml: 'auto' }}
+          onClick={() => setTimeRangeKey(quickRange)}>
+          {quickRange === '1h' ? 'Last hour' : quickRange === '24h' ? 'Last 24 hours' : paused ? 'Paused tail' : 'Live tail'}
+        </Button>}
       </Stack>
-      {/* ================================================================== */}
-      {/* Error banner                                                       */}
-      {/* ================================================================== */}
-      {error && (
-        <Alert
-          severity="error"
-          variant="outlined"
-          sx={{ mb: 1, fontFamily: MONO, fontSize: 12 }}
-        >
-          {error}{logRows.length > 0 && " Showing the last received entries."}
-        </Alert>
-      )}
-      {/* ================================================================== */}
-      {/* Log Viewer — Terminal-style container                               */}
-      {/* ================================================================== */}
-      <Box
-        sx={{
-          position: 'relative',
-          flex: 1,
-          minHeight: 320,
-          flexShrink: 0,
-          borderRadius: 2,
-          overflow: 'hidden',
-          border: '1px solid',
-          borderColor: 'divider',
-          bgcolor: 'background.paper',
-        }}
-      >
-        {/* Terminal title bar */}
-        <Box
-          sx={{
-            display: 'flex',
-            alignItems: 'center',
-            height: 32,
-            px: 1.5,
-            bgcolor: 'action.hover',
-            borderBottom: '1px solid',
-            borderColor: 'divider',
-          }}
-        >
-          <TerminalIcon sx={{ fontSize: 16, color: 'text.secondary', mr: 1 }} />
-          <Typography
-            variant="caption"
-            sx={{ fontFamily: MONO, fontSize: 10, color: 'text.secondary', letterSpacing: '0.04em', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-          >
-            {daemonMode ? 'omnitron-daemon' : 'omnitron-logs'}
-            {app ? ` — ${app}` : ''}
-          </Typography>
-        </Box>
-
-        {/* Scrollable log area */}
-        <Box
-          ref={scrollContainerRef}
-          onScroll={handleScroll}
-          sx={{
-            height: 'calc(100% - 32px)',
-            overflowY: 'auto',
-            overflowX: 'hidden',
-            py: 0.5,
-            // Custom scrollbar
-            '&::-webkit-scrollbar': { width: 6 },
-            '&::-webkit-scrollbar-track': { bgcolor: 'transparent' },
-            '&::-webkit-scrollbar-thumb': {
-              bgcolor: 'action.selected',
-              borderRadius: 3,
-              '&:hover': { bgcolor: 'text.disabled' },
-            },
-          }}
-        >
-          {loading ? (
-            <Stack spacing={0.25} sx={{ p: 1.5 }}>
-              {Array.from({ length: 20 }, (_, i) => (
-                <Skeleton
-                  key={i}
-                  height={18}
-                  sx={{
-                    bgcolor: 'action.hover',
-                    borderRadius: 0.5,
-                    animationDuration: `${1.5 + (i % 5) * 0.2}s`,
-                  }}
-                />
-              ))}
-            </Stack>
-          ) : error && !logRows.length ? null : logRows.length === 0 ? (
-            <Stack
-              sx={{
-                alignItems: "center",
-                justifyContent: "center",
-                height: '100%',
-                py: 8
-              }}>
-              <TerminalIcon sx={{ fontSize: 40, color: 'text.disabled', mb: 1.5 }} />
-              <Typography
-                sx={{
-                  fontFamily: MONO,
-                  fontSize: 12,
-                  color: 'text.secondary',
-                  textAlign: 'center',
-                }}
-              >
-                No log entries match the current filters.
-              </Typography>
-              <Typography
-                sx={{
-                  fontFamily: MONO,
-                  fontSize: 11,
-                  color: 'text.secondary',
-                  mt: 0.5,
-                }}
-              >
-                {hasActiveFilters ? 'Try adjusting your filters.' : 'Waiting for log data...'}
-              </Typography>
-            </Stack>
-          ) : (
-            <>
-              {/* Load more button at top (for paginated mode) */}
-              {hasMore && !isLive && (
-                <Stack
-                  sx={{
-                    alignItems: "center",
-                    py: 1
-                  }}>
-                  <Button
-                    size="small"
-                    variant="text"
-                    onClick={loadMore}
-                    disabled={loadingMore}
-                    sx={{
-                      fontFamily: MONO,
-                      fontSize: 10,
-                      color: theme.palette.info[theme.palette.mode === 'light' ? 'dark' : 'light'],
-                      textTransform: 'none',
-                      '&:hover': { bgcolor: alpha('#58a6ff', 0.08) },
-                    }}
-                  >
-                    {loadingMore ? 'Loading...' : `Load older entries (${(total - logRows.length).toLocaleString()} remaining)`}
-                  </Button>
-                </Stack>
-              )}
-
-              {/* Log rows — newest at bottom for live, newest at top for paginated */}
-              {logRows.map((log) => (
-                <LogEntryRowView key={log.id} log={log} selectedApp={app} isNew={live.data?.newIds.has(log.id) ?? false} nodeNames={nodeNameById} />
-              ))}
-            </>
-          )}
-        </Box>
-
-        {isLive && !isAtBottom && (
-          <Button
-            size="small"
-            variant="contained"
-            onClick={scrollToTop}
-            aria-label={newCount ? `Jump to latest logs, ${newCount} new entries` : 'Jump to latest logs'}
-            data-console-command="latest"
-            startIcon={<ArrowUpIcon />}
-            sx={{
-              position: 'absolute',
-              bottom: { xs: 12, sm: 16 },
-              right: { xs: 12, sm: 16 },
-              minHeight: { xs: 44, sm: 36 },
-              px: 1.5,
-              gap: 0.75,
-              bgcolor: 'background.paper',
-              color: 'primary.main',
-              border: 1,
-              borderColor: 'divider',
-              boxShadow: theme.shadows[3],
-              '&:hover': { bgcolor: 'action.hover' },
-              '& .MuiButton-startIcon': { mr: 0.25 },
-            }}
-          >
-            Latest
-            {newCount > 0 && (
-              <Box
-                component="span"
-                aria-hidden="true"
-                sx={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  minWidth: 22,
-                  height: 22,
-                  px: 0.75,
-                  borderRadius: 0.75,
-                  bgcolor: 'primary.main',
-                  color: 'primary.contrastText',
-                  fontSize: 11,
-                  fontWeight: 600,
-                  lineHeight: 1,
-                  fontVariantNumeric: 'tabular-nums',
-                }}
-              >
-                {newCount > 999 ? '999+' : newCount}
-              </Box>
-            )}
-          </Button>
-        )}
-      </Box>
-    </Box>
-  );
+      {tailLimited && <Alert severity="warning">The live window filled. Check history for entries the tail may have missed.</Alert>}
+      {levelBreakdown.length > 0 && <Stack direction="row" role="group" aria-label="Entries by level"
+        sx={{ gap: 0.5, overflowX: 'auto', alignItems: 'center', flexShrink: 0 }}>
+        {levelBreakdown.map(({ level, count }) => {
+          const only = selectedLevels.length === 1 && selectedLevels[0] === level;
+          const label = level + ': ' + count.toLocaleString();
+          const sx = { color: logLevelColor(level, theme), fontSize: 12, whiteSpace: 'nowrap', textTransform: 'none', px: 1 };
+          return trace || !isQueryLogLevel(level) ? <Typography key={level} sx={sx}>{label}</Typography>
+            : <Button key={level} size="small" variant={only ? 'outlined' : 'text'} sx={{ ...sx, flexShrink: 0 }} aria-pressed={only}
+                aria-label={'Only ' + level} title={only ? 'Show all levels' : 'Show only ' + level} aria-description={label}
+                onClick={() => setLevels(only ? [] : [level])}>{label}</Button>;
+        })}
+      </Stack>}
+      <LogResults key={key} rows={logRows} selectedApp={app} nodeNames={nodeNameById}
+        fresh={live.data?.newIds} busy={loading} error={error} retry={() => void refresh()}
+        filtered={hasActiveFilters || !!trace} paused={paused} remaining={hasMore ? total - logRows.length : 0}
+        loadingMore={loadingMore} loadMore={loadMore} onTrace={trace ? undefined : openTrace} />
+    </>}
+  </Box>;
 }

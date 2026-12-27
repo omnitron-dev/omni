@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from 'react';
+import { memo, useId, useRef, useState } from 'react';
 import { Box, Button, ButtonBase, Collapse, Tooltip, Typography } from '@mui/material';
 import { alpha, getContrastRatio, keyframes, useTheme, type Theme } from '@mui/material/styles';
 import { ChevronRightIcon, CopyIcon, CheckIcon } from '@omnitron-dev/prism/icons';
@@ -31,17 +31,20 @@ function timeOf(value: Date | string): string {
   );
 }
 
-/** One continuous disclosure: the event, its context, then optional raw evidence. */
-export function LogEntryRowView({
+// readLogTail keeps existing row objects between polls. Skip rebuilding up to
+// 2,000 unchanged disclosures when only the cursor or the latest rows change.
+export const LogEntryRowView = memo(function LogEntryDisclosure({
   log,
   isNew,
   nodeNames,
   selectedApp,
+  onTrace,
 }: {
   log: LogEntryRow;
   isNew?: boolean;
   nodeNames?: Record<string, string>;
   selectedApp?: string;
+  onTrace?: (traceId: string, timestamp: Date) => void;
 }) {
   const theme = useTheme();
   const [expanded, setExpanded] = useState(false);
@@ -50,6 +53,7 @@ export function LogEntryRowView({
   const toggle = useRef<HTMLButtonElement>(null);
   const clipboard = useCopyToClipboard();
   const tone = logLevelColor(log.level, theme);
+  const traceId = log.traceId;
   const showApp = log.app !== selectedApp;
   const highlighted = expanded
     ? alpha(theme.palette.primary.main, 0.045)
@@ -95,6 +99,7 @@ export function LogEntryRowView({
     >
       <ButtonBase
         ref={toggle}
+        data-log-entry
         disableRipple
         aria-expanded={expanded}
         aria-controls={expanded ? id : undefined}
@@ -213,6 +218,11 @@ export function LogEntryRowView({
             >
               {clipboard.state === 'success' ? 'Copied' : clipboard.state === 'error' ? 'Retry copy JSON' : 'Copy JSON'}
             </Button>
+            {onTrace && traceId && (
+              <Button size="small" onClick={() => onTrace(traceId, log.timestamp)} sx={{ minHeight: 36 }}>
+                View trace logs
+              </Button>
+            )}
             {clipboard.state === 'error' && (
               <Typography role="status" variant="caption" color="error">
                 Clipboard unavailable. Open Raw event to select the text.
@@ -248,4 +258,4 @@ export function LogEntryRowView({
       </Collapse>
     </Box>
   );
-}
+});

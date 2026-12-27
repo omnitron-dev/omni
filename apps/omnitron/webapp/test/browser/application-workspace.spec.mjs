@@ -158,6 +158,73 @@ test('application rows expose only available actions in a mixed local and remote
   await expect(page).toHaveURL(url + resource);
 });
 
+test('mobile log reader follows a trace from a paused tail and restores the exact filters by keyboard', async ({ page, context, url }) => {
+  const app = 'archive/local/api';
+  const event = { id: 'last', app, timestamp: '2026-01-11T09:12:34.000Z', level: 'error', traceId: 'trace-'.repeat(16),
+    message: 'Timeout in receiver', nodeId: 'west' };
+  const previous = { ...event, id: 'first', timestamp: '2026-01-11T09:11:34.000Z', level: 'info', message: 'Waiting for receiver' };
+  const calls = await setup(context, undefined, {
+    'OmnitronNodes.listNodes': [{ id: 'west', name: 'West', host: 'west', daemonPort: 9700, isLocal: false }],
+    'OmnitronLogs.streamLogs': [event],
+    'OmnitronLogs.queryLogs': { entries: [event, previous], total: 2, hasMore: false,
+      byLevel: [{ level: 'error', count: 1 }, { level: 'info', count: 1 }] },
+  });
+  await page.setViewportSize({ width: 320, height: 740 });
+  const path = '/projects/alpha/logs?stack=research&app=archive%2Flocal%2Fapi&level=error&node=west';
+  await page.goto(url + path);
+  const tools = page.getByRole('button', { name: /^Filters/ });
+  const entries = page.getByRole('region', { name: 'Log entries' });
+  const withinScreen = async () => {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    for (const item of [entries, page.getByRole('button', { name: 'Refresh logs' })]) {
+      expect(await item.evaluate(el => el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+    }
+  };
+  const row = entries.getByRole('button', { name: /Timeout in receiver/ });
+  await expect(row).toBeVisible();
+  await withinScreen();
+  await page.getByRole('button', { name: 'Pause streaming' }).click();
+  await tools.click();
+  const labels = page.getByRole('textbox', { name: 'Labels' });
+  await labels.fill('route=x=y');
+  await expect(row).toBeVisible();
+  await withinScreen();
+  await labels.press('Escape');
+  await expect(tools).toBeFocused();
+  await expect(labels).toHaveCount(0);
+  const search = page.getByRole('textbox', { name: 'Search messages' });
+  await search.fill('Timeout');
+  await expect(row).toBeVisible();
+  await row.press('Enter');
+  await entries.getByRole('button', { name: 'View trace logs' }).press('Enter');
+  const back = page.getByRole('button', { name: 'Back to logs' });
+  await expect(back).toBeFocused();
+  const earlier = entries.getByRole('button', { name: /Waiting for receiver/ });
+  await expect(earlier).toBeVisible();
+  await withinScreen();
+  await row.press('ArrowDown');
+  await expect(earlier).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(row).toBeFocused();
+  const query = calls.filter(c => c.method === 'OmnitronLogs.queryLogs').at(-1).arg;
+  expect(query).toMatchObject({ traceId: event.traceId, nodeId: 'west', app,
+    from: '2026-01-11T08:57:34.000Z', to: '2026-01-11T09:27:34.000Z' });
+  expect(query.appPrefixes).toContain('archive/local/');
+  for (const key of ['labels', 'search', 'level']) expect(query).not.toHaveProperty(key);
+  await expect(page).toHaveURL(url + path);
+  await back.press('Enter');
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('Timeout');
+  await expect(page.getByRole('button', { name: 'Resume streaming' })).toBeVisible();
+  await expect(row).toBeVisible();
+  const latest = () => calls.filter(c => c.method === 'OmnitronLogs.streamLogs').at(-1).arg;
+  expect(latest()).toMatchObject({ app, nodeId: 'west', labels: { route: 'x=y' }, level: ['error'], search: 'Timeout' });
+  await search.press('Escape');
+  await expect(search).toBeFocused();
+  await expect.poll(() => latest().search).toBeUndefined();
+  expect(latest()).toMatchObject({ app, nodeId: 'west', labels: { route: 'x=y' }, level: ['error'] });
+});
+
 test('application logs and scoped Logs share keyboard disclosure and retain the full event', async ({ page, context, url }) => {
   const event = {
     id: 'event-a', app: 'archive/local/api', timestamp: '2026-01-11T09:12:34.000Z', level: 'info',

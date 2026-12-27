@@ -108,4 +108,107 @@ describe('Log scope and history continuity', () => {
     expect(screen.queryByText('event 5')).not.toBeInTheDocument();
     expect(screen.getByText('Showing 3 of 4')).toBeVisible();
   });
+
+  it('treats unavailable history as an unknown count and distinguishes an empty retry', async () => {
+    let fail!: (reason: Error) => void;
+    query.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; })).mockResolvedValue({ entries: [], total: 0, byLevel: [], hasMore: false });
+    show();
+    const results = screen.getByRole('region', { name: 'Log entries' });
+    expect(results).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByText('Reading logs…')).toBeVisible();
+    expect(screen.queryByText('Showing 0 of 0')).not.toBeInTheDocument();
+    fail(new Error('Storage unavailable'));
+    await screen.findByText('Storage unavailable');
+    expect(results).toHaveAttribute('aria-busy', 'false');
+    expect(screen.queryByText('Showing 0 of 0')).not.toBeInTheDocument();
+    expect(screen.queryByText('No entries in this window')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('No entries in this window')).toBeVisible();
+    expect(screen.getByText('Showing 0 of 0')).toBeVisible();
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the full label value and rejects incomplete or conflicting predicates without a broader read', async () => {
+    history([]);
+    show();
+    await screen.findByText('Showing 0 of 0');
+    fireEvent.click(screen.getByRole('button', { name: /^Filters/ }));
+    const labels = screen.getByRole('textbox', { name: 'Labels' });
+    fireEvent.change(labels, { target: { value: 'region=east, queue' } });
+    expect(screen.getByText(/Enter labels as/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Refresh logs' })).toBeDisabled();
+    fireEvent.change(labels, { target: { value: 'region=west, region=east' } });
+    expect(screen.getByText('Use each label name once.')).toBeVisible();
+    expect(query).toHaveBeenCalledTimes(1);
+    fireEvent.change(labels, { target: { value: 'region=west, route=run=x' } });
+    await waitFor(() => expect(query).toHaveBeenLastCalledWith(expect.objectContaining({
+      appPrefixes: ['sample/dev/'], labels: { region: 'west', route: 'run=x' },
+    })));
+    expect(query).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(labels, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: /^Filters/ })).toHaveFocus();
+    expect(screen.getByLabelText('Log location')).not.toHaveTextContent('west');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove labels' }));
+    await waitFor(() => expect(query.mock.calls.at(-1)?.[0]).not.toHaveProperty('labels'));
+  });
+
+  it('requires a usable custom window before sending the first request', async () => {
+    history([]);
+    show();
+    await screen.findByText('Showing 0 of 0');
+    fireEvent.click(screen.getByRole('button', { name: /^Filters/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Custom' }));
+    expect(screen.getByText(/Choose a start or end/)).toBeVisible();
+    expect(query).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText('From'), { target: { value: '2022-01-10T19:10' } });
+    await waitFor(() => expect(query).toHaveBeenCalledTimes(2));
+    fireEvent.change(screen.getByLabelText('To'), { target: { value: '2022-01-10T19:09' } });
+    expect(screen.getByText(/end time precedes/)).toBeVisible();
+    expect(query).toHaveBeenCalledTimes(2);
+    fireEvent.change(screen.getByLabelText('To'), { target: { value: '2022-01-10T19:11' } });
+    await waitFor(() => expect(query).toHaveBeenLastCalledWith(expect.objectContaining({
+      from: new Date('2022-01-10T19:10').toISOString(), to: new Date('2022-01-10T19:11').toISOString(),
+    })));
+  });
+
+  it('uses exact levels and takes keyboard readers to the first newly loaded event', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    history([entry(4, now), entry(3, now), entry(2, now), entry(1, now)]);
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Only info' }));
+    await waitFor(() => expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ level: ['info'] })));
+    expect(screen.getByRole('button', { name: 'Only info' })).toHaveAttribute('aria-pressed', 'true');
+    const last = screen.getByRole('button', { name: /info: event 2/ });
+    const more = screen.getByRole('button', { name: /Load older/ });
+    expect(last.compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    more.focus();
+    fireEvent.click(more, { detail: 0 });
+    expect(await screen.findByRole('button', { name: /info: event 1/ })).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Only info' }));
+    await waitFor(() => expect(query.mock.calls.at(-1)?.[0]).not.toHaveProperty('level'));
+  });
+
+  it('reads a trace in the same frozen workspace window and withdraws its identity on denial', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    history([{ ...entry(1, now), traceId: 'test-trace' }]);
+    show('/projects/sample/logs?stack=dev&level=error&app=sample/dev/main&node=west');
+    fireEvent.click(await screen.findByRole('button', { name: /info: event 1/ }));
+    clock.mockReturnValue(now + 60000);
+    fireEvent.click(screen.getByRole('button', { name: 'View trace logs' }));
+    await screen.findByText('test-trace');
+    expect(query.mock.calls.at(-1)?.[0]).toEqual({
+      appPrefixes: ['sample/dev/'], app: 'sample/dev/main', nodeId: 'west', traceId: 'test-trace',
+      from: '2026-01-01T11:00:00.000Z', to: '2026-01-01T12:00:00.000Z', limit: 100, offset: 0,
+    });
+    expect(screen.getByLabelText('Log location')).not.toHaveTextContent('test-trace');
+    query.mockRejectedValueOnce(Object.assign(new Error('Read denied'), { status: 403 }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh logs' }));
+    await screen.findByText(/Read denied/);
+    expect(screen.queryByText('test-trace')).not.toBeInTheDocument();
+    expect(screen.queryByText('event 1')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Showing/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Back to logs' }));
+    await waitFor(() => expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ level: ['error'], nodeId: 'west' })));
+    expect(query.mock.calls.at(-1)?.[0]).not.toHaveProperty('traceId');
+  });
 });

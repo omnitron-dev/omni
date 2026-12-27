@@ -129,7 +129,13 @@ including forward references. Saving checks the revision you opened. To run the 
 
 A stack detail page uses `/projects/<project>/stacks/<stack>`. Selecting another stack opens its details. **All stacks** opens the inventory. Selecting a different stack from an application card opens the Applications list for the selection. A release detail uses `/projects/<project>/releases/<id>`. A link that only knows the release ID can use `/releases/<id>`. The controller's release record supplies the canonical project.
 
-Logs lists the selected stack's local and remote applications, including those awaiting their first log. For an older worker that reports `project/deployed/app`, select its registry node and application. Console includes those records when the observed placement identifies one stack on that node. The Topology log drawer and its **View logs** link use the same application handle and registry node. An ambiguous placement is shown as unconfirmed.
+### Investigate logs
+
+**Logs** lists the selected stack's local and remote applications, including those awaiting their first log. For an older worker that reports `project/deployed/app`, select its registry node and application. Console includes those records when the observed placement identifies one stack on that node. The Topology log drawer and its **View logs** link use the same application handle and registry node. An ambiguous placement is shown as unconfirmed.
+
+- Press **/** to search messages. Escape clears the search. Choose a level count to isolate that exact level and choose it again to show all levels. **Filters** combines several levels, custom times and labels such as `queue=mail, region=east`. Escape closes the panel and returns focus to **Filters**.
+- **Pause** suspends the live poll. **Refresh logs** reads once while paused. The live tail reads up to 100 entries initially and 50 more every two seconds. It retains up to 2,000. When it reports a possible gap, choose **Last hour** to read stored events. History keeps its original time bounds when you load older entries.
+- Focus an event and use the up and down arrows, Home or End. Enter opens the event and Escape closes it. **View trace logs** shows related events in the same project, stack, application and node selection. It uses the current history window or 15 minutes on each side of a live event. **Back to logs** restores your search, level and label filters and previous polling mode. Trace IDs, message searches and labels stay out of the URL.
 
 In **Deploy a release**, an administrator can update missing application declarations for the selected release and target. Console then asks the controller for a fresh admission decision. A running target that needs to stop stays available through **Inspect stack** for a separate reviewed operation.
 

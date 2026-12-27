@@ -99,31 +99,13 @@ export async function currentManifest(policy, projects, info, commit) {
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 
-// The old controller only retained the precise installation error until
-// restart. Preserve its classification under the branch lock, never the
-// connection details. The recipient and issuer are checked again on use.
-export async function installationEvidence({ profile, builder, destination }, services, state, incumbent, running, attemptId, recorded) {
-  const { issued, runId, pipelineId, revision, commit, pin } = state;
-  if (!uuid(attemptId) || !uuid(runId) || !uuid(pipelineId) || !digest(revision) || !sha(commit) || !digest(pin) ||
-      state.target !== undefined || !issued || issued.buildRun !== runId || issued.commit !== commit ||
-      issued.sdk !== builder.sdk || issued.role !== 'candidate' || !digest(issued.manifestSha256) ||
-      !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/.test(issued.release) || issued.release.includes('..') ||
-      !digest(incumbent.digest) || !running.confirmed)
-    throw Error('Expected the original issued candidate and serving generation');
-  const { project, stack, nodeId } = profile;
-  const { release, manifestSha256 } = issued;
-  const failed = await inspectRefusedDelivery(profile, issued, destination, services, attemptId);
-  const { fileTransferId, startedAt, finishedAt } = failed;
-  const manifest = await readFile(join(issued.storeRoot, release, 'manifest.json'));
-  if (createHash('sha256').update(manifest).digest('hex') !== manifestSha256) throw Error('Published manifest changed');
-  const doc = JSON.parse(manifest);
-  if (doc.id !== release || doc.project?.commit !== commit || doc.omni?.commit !== builder.sdk ||
-      !doc.artifacts?.length || doc.artifacts.length !== issued.apps ||
-      !doc.artifacts.every(a => a.launch?.file && a.requestOnlyLaunch?.file && a.launch.file !== a.requestOnlyLaunch.file &&
-        digest(a.sha256) && digest(a.closureSha256))) throw Error('Expected paired application origins');
+// The old controller only retained the archive origin error until restart.
+// Preserve its classification under the branch lock, never the connection details.
+async function archiveRefusal(projects, failed, artifacts, recorded) {
+  const { project, stack, attemptId, release, manifestSha256, startedAt, finishedAt } = failed;
   let refusal;
   if (recorded === undefined) {
-    const rows = (await services.projects.getDeployProgress({ project, stack })).filter(row => row.operationId === attemptId);
+    const rows = (await projects.getDeployProgress({ project, stack })).filter(row => row.operationId === attemptId);
     const [row] = rows;
     if (rows.length !== 1 || row.project !== project || row.stack !== stack || row.releaseId !== release ||
         row.manifestSha256 !== manifestSha256 || row.status !== 'failed' || row.progress !== 0 ||
@@ -136,8 +118,50 @@ export async function installationEvidence({ profile, builder, destination }, se
   }
   if (refusal?.category !== 'archive-origin-mismatch' || typeof refusal.at !== 'string' ||
       !Number.isFinite(Date.parse(refusal.at)) || new Date(refusal.at).toISOString() !== refusal.at ||
-      refusal.at < startedAt || refusal.at > finishedAt || doc.artifacts.filter(a => a.app === refusal.app).length !== 1)
+      refusal.at < startedAt || refusal.at > finishedAt || artifacts.filter(a => a.app === refusal.app).length !== 1)
     throw Error('The origin refusal is outside the recorded installation');
+  return refusal;
+}
+
+// Only the controller can verify the installed pairs and the failed gateway upload.
+// Apply must present the same review, even if the controller has since restarted.
+async function gatewayRefusal(projects, failed, request, issued, doc, recorded) {
+  const gates = Array.isArray(doc.gates) && doc.gates.map(({ name, status, durationMs }) =>
+    ({ name, status, ...(durationMs !== undefined && { durationMs }) }));
+  if (failed.gatewayReviewable !== true || failed.retryableInstallation !== undefined ||
+      failed.stageGatewayLua !== true || request.input.stageDirectGateway !== true || request.input.stageGatewayLua !== true ||
+      doc.statics?.stack !== request.stack || doc.statics.files !== issued.statics || issued.statics < 1 ||
+      !isDeepStrictEqual(gates, failed.producer.gates) || !doc.artifacts.every(a => typeof a.app === 'string' && a.app) ||
+      new Set(doc.artifacts.map(a => a.app)).size !== issued.apps ||
+      (recorded !== undefined && recorded.refusal?.category !== 'gateway-static'))
+    throw Error('Expected the original gateway staging refusal and published statics');
+  const proof = recorded === undefined ? await projects.reviewGatewayPreparation(request) : recorded.refusal;
+  if (!digest(proof?.gatewayReview)) throw Error('Expected a verified gateway preparation review');
+  return { category: 'gateway-static', gatewayReview: proof.gatewayReview };
+}
+
+export async function installationEvidence({ profile, builder, destination }, services, state, incumbent, running, attemptId, recorded) {
+  const { issued, runId, pipelineId, revision, commit, pin } = state;
+  if (!uuid(attemptId) || !uuid(runId) || !uuid(pipelineId) || !digest(revision) || !sha(commit) || !digest(pin) ||
+      state.target !== undefined || !issued || issued.buildRun !== runId || issued.commit !== commit ||
+      issued.sdk !== builder.sdk || issued.role !== 'candidate' || !digest(issued.manifestSha256) ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/.test(issued.release) || issued.release.includes('..') ||
+      !digest(incumbent.digest) || !running.confirmed)
+    throw Error('Expected the original issued candidate and serving generation');
+  const { project, stack, nodeId } = profile;
+  const { release, manifestSha256 } = issued;
+  const { attempt: failed, request } = await inspectRefusedDelivery(profile, issued, destination, services, attemptId);
+  const { fileTransferId, startedAt, finishedAt } = failed;
+  const manifest = await readFile(join(issued.storeRoot, release, 'manifest.json'));
+  if (createHash('sha256').update(manifest).digest('hex') !== manifestSha256) throw Error('Published manifest changed');
+  const doc = JSON.parse(manifest);
+  if (doc.id !== release || doc.project?.commit !== commit || doc.omni?.commit !== builder.sdk ||
+      !doc.artifacts?.length || doc.artifacts.length !== issued.apps ||
+      !doc.artifacts.every(a => a.launch?.file && a.requestOnlyLaunch?.file && a.launch.file !== a.requestOnlyLaunch.file &&
+        digest(a.sha256) && digest(a.closureSha256))) throw Error('Expected paired application origins');
+  const refusal = failed.gatewayReviewable !== undefined || recorded?.refusal?.category === 'gateway-static'
+    ? await gatewayRefusal(services.projects, failed, request, issued, doc, recorded)
+    : await archiveRefusal(services.projects, failed, doc.artifacts, recorded);
   const apps = running.apps.map(({ name, generation, pid }) => ({ name, generation, pid }))
     .sort((a, b) => a.name.localeCompare(b.name));
   return { protocol: 1, project, stack, nodeId, pin, commit, release, manifestSha256, runId, pipelineId, revision,
@@ -271,7 +295,8 @@ export async function updateBranch(policy, services, options = {}) {
           if (!prior) await saveEvidence(path, evidence);
           return { ...scope, nodeId, commit, release: evidence.release, attemptId, state: 'installation-reviewed', digest: hash(evidence) };
         }
-        retry = { retryInstallation: attemptId, installationReview: options.retryInstallation };
+        retry = { retryInstallation: attemptId, installationReview: options.retryInstallation,
+          ...(evidence.refusal.category === 'gateway-static' && { gatewayReview: evidence.refusal.gatewayReview }) };
       }
       if (recovering) {
         const [runId, proof, ...other] = (options.retryPreflight ?? options.retryCapacity).split('/');

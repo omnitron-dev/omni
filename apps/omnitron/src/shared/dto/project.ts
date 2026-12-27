@@ -446,6 +446,10 @@ export interface RemoteReleasePreparationAttempt extends RuntimeStackScope {
   predecessorAttemptId?: string;
   installationReview?: string;
   retryableInstallation?: true;
+  /** Eligible only for a read-only examination of the retained installations and gateway. */
+  gatewayReviewable?: true;
+  /** Proof of the exact paired trees, serving generation and gateway reviewed for a static-only successor. */
+  gatewayReview?: string;
   release: string;
   nodeId: string;
   manifestSha256: string;
@@ -462,13 +466,17 @@ export interface RemoteReleasePreparationAttempt extends RuntimeStackScope {
   };
 }
 
-export interface RetryPublishedApplicationsRequest extends RuntimeStackScope {
+export interface GatewayPreparationReviewRequest extends RuntimeStackScope {
   release: string;
   input: RemoteReleaseSourceInput;
   fileTransferId: string;
   predecessorAttemptId: string;
   commit: string;
+}
+
+export interface RetryPublishedApplicationsRequest extends GatewayPreparationReviewRequest {
   review: string;
+  gatewayReview?: string;
 }
 
 export type RemoteReleasePreparationResult = PreparedRemoteReleaseSource & { publication?: { attemptId: string; fileTransferId: string } };

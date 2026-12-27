@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -19,6 +19,7 @@ export interface InstallationRetry {
   review: string;
   storeRoot: string;
   files: FileLocation;
+  gateway?: { review: string; priorDigest: string };
 }
 const controller = randomUUID();
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -27,7 +28,9 @@ const timestamp = (value: unknown): value is string => typeof value === 'string'
   new Date(value).toISOString() === value;
 export const installationRefusal = 'The published applications could not be prepared on their registered recipient';
 type AttemptRecord = {
-  protocol?: 1;
+  protocol?: 1 | 2;
+  /** Only written on a terminal failure inside direct staging after both installations were sealed. */
+  gatewayFailure?: string;
   registration: string;
   recipient: string;
   controller: string;
@@ -46,7 +49,8 @@ const producerGates = (manifest: LoadedRelease['manifest']) => manifest.gates.ma
   ({ name, status, ...(durationMs !== undefined && { durationMs }) }));
 
 type PublishedAttempt = AttemptRecord & Required<Pick<AttemptRecord, 'source' | 'files'>>;
-function matchesPublication(record: AttemptRecord, retry?: InstallationRetry): record is PublishedAttempt {
+type Publication = Pick<InstallationRetry, 'storeRoot' | 'fileTransferId' | 'files' | 'commit'>;
+function matchesPublication(record: AttemptRecord, retry?: Publication): record is PublishedAttempt {
   const { view, files, source } = record;
   if (!source || !path.isAbsolute(source.storeRoot) || path.resolve(source.storeRoot) !== source.storeRoot ||
       !files || files.nodeId !== view.nodeId || typeof files.rootId !== 'string' || !/^[\w-]{1,64}$/.test(files.rootId) ||
@@ -58,18 +62,28 @@ function matchesPublication(record: AttemptRecord, retry?: InstallationRetry): r
   if (directoryIdentity(source.storeRoot, view.release) !== source.directory) return false;
   const { manifest, sha256 } = readReleaseManifestRecord(view.release, source.storeRoot);
   return !!manifest && manifest.id === view.release && sha256 === view.manifestSha256 &&
+    (!record.protocol || (manifest.statics?.stack === view.stack && manifest.statics.files > 0 &&
+      manifest.artifacts.every(app => app.launch && app.requestOnlyLaunch && app.requestOnlyLaunch.file !== app.launch.file))) &&
     /^[a-f0-9]{40}$/.test(manifest.project.commit) && (!retry || manifest.project.commit === retry.commit) &&
     manifest.artifacts.length > 0 && manifest.artifacts.every(app => isSha256(app.sha256) && app.bytes > 0) &&
     isDeepStrictEqual(producerGates(manifest), view.producer.gates) && view.producer.builtAt === manifest.builtAt &&
     directoryIdentity(source.storeRoot, view.release) === source.directory;
 }
 
-/** Only an immutable, terminal installation refusal from a pre-protocol controller is eligible. */
-function retryable(store: Store, record: AttemptRecord, retry?: InstallationRetry): record is PublishedAttempt {
+/** A pre-protocol installation retry and a static-only review are disjoint authorities.
+ * Protocol 1 did not retain the failure phase. Its candidate still needs the original
+ * rejected upload on the recipient. Protocol 2 requires the retained paired seals. */
+function eligible(store: Store, record: AttemptRecord, gateway: boolean, retry?: Publication): record is PublishedAttempt {
   const { view } = record;
-  if ('protocol' in record || typeof record.controller !== 'string' || !uuid.test(record.controller) || record.controller === controller ||
+  if (gateway) {
+    if (view.stageGatewayLua !== true || (record.protocol === 1
+      ? record.controller === controller || 'gatewayFailure' in record
+      : record.protocol !== 2 || !isSha256(record.gatewayFailure))) return false;
+  } else if ('protocol' in record || 'gatewayFailure' in record || record.controller === controller) return false;
+  if (typeof record.controller !== 'string' || !uuid.test(record.controller) ||
       !isSha256(record.registration) || !isSha256(record.recipient) || !isSha256(view.manifestSha256) ||
       view.state !== 'refused' || view.reason !== installationRefusal || 'preparedDigest' in view ||
+      'gatewayReviewable' in view || 'gatewayReview' in view ||
       'predecessorAttemptId' in view || 'installationReview' in view || 'retryableInstallation' in view ||
       !timestamp(view.startedAt) || !timestamp(view.finishedAt) || view.startedAt > view.finishedAt ||
       !isReleaseId(view.release) || typeof view.fileTransferId !== 'string' || !uuid.test(view.fileTransferId) ||
@@ -78,6 +92,14 @@ function retryable(store: Store, record: AttemptRecord, retry?: InstallationRetr
 
   // kvKeys is asynchronous. Read the other attempts on this same SQLite connection so
   // no competing publisher can enter between the uniqueness check and the durable claim.
+  // Old upload IDs were not journalled. A second publisher on the same recipient
+  // during this interval makes attribution of even identical bytes ambiguous.
+  if (gateway && record.protocol === 1 && store.initSync().prepare(`SELECT 1 FROM state_kv
+    WHERE key GLOB 'release:prepare-attempt:*' AND key <> ? AND json_extract(value, '$.view.nodeId') = ?
+      AND json_extract(value, '$.view.fileTransferId') IS NOT NULL
+      AND json_extract(value, '$.view.startedAt') <= ?
+      AND coalesce(json_extract(value, '$.view.finishedAt'), ?) >= ? LIMIT 1`)
+    .get(prefix(view) + view.attemptId, view.nodeId, view.finishedAt, view.startedAt, view.startedAt)) return false;
   return !store.initSync().prepare(`SELECT 1 FROM state_kv WHERE key GLOB 'release:prepare-attempt:*' AND key <> ?
     AND (json_extract(value, '$.view.fileTransferId') = ? OR
       (key GLOB ? AND json_extract(value, '$.view.nodeId') = ? AND json_extract(value, '$.view.manifestSha256') = ?
@@ -85,10 +107,25 @@ function retryable(store: Store, record: AttemptRecord, retry?: InstallationRetr
     .get(prefix(view) + view.attemptId, view.fileTransferId, prefix(view) + '*', view.nodeId, view.manifestSha256);
 }
 
+const priorDigest = (record: AttemptRecord) => createHash('sha256').update(JSON.stringify(record)).digest('hex');
+
+export function gatewayRefusal(store: Store, identity: Identity, registration: string, recipient: string,
+  attemptId: string, publication: Publication) {
+  const prior = readAttempt(store, identity, prefix(identity) + attemptId,
+    (reg, node, pin) => reg === registration && node === identity.nodeId && pin === recipient);
+  if (!prior || !uuid.test(attemptId) || prior.view.release !== identity.release ||
+      prior.view.manifestSha256 !== identity.manifestSha256 || identity.stageGatewayLua !== true ||
+      !eligible(store, prior, true, publication) ||
+      store.kvGetSync(successorKey(identity, publication.fileTransferId), { strict: true }) !== null)
+    throw Error('No matching gateway refusal for this publication');
+  return { priorDigest: priorDigest(prior), sealed: prior.gatewayFailure,
+    startedAt: prior.view.startedAt, finishedAt: prior.view.finishedAt! };
+}
+
 export function beginPreparation(store: Store, identity: Identity, registration: string, recipient: string,
   retry?: InstallationRetry, fileTransferId?: string) {
   const attemptId = randomUUID(), key = prefix(identity) + attemptId;
-  const attempt: AttemptRecord = { protocol: 1, registration, recipient, controller,
+  const attempt: AttemptRecord = { protocol: identity.stageGatewayLua ? 2 : 1, registration, recipient, controller,
     view: { ...identity, attemptId, startedAt: new Date().toISOString(), state: 'checking' } };
   if (retry === undefined) {
     store.kvUpdateSync<AttemptRecord>(key, previous => {
@@ -111,9 +148,12 @@ export function beginPreparation(store: Store, identity: Identity, registration:
         (reg, node, pin) => reg === registration && node === identity.nodeId && pin === recipient);
       if (!prior || prior.view.release !== identity.release || prior.view.manifestSha256 !== identity.manifestSha256 ||
           prior.view.stageGatewayLua !== identity.stageGatewayLua ||
-          !retryable(store, prior, retry)) throw Error('No matching legacy installation refusal for this publication');
+          !eligible(store, prior, retry.gateway !== undefined, retry) ||
+          (retry.gateway !== undefined && (!isSha256(retry.gateway?.review) || priorDigest(prior) !== retry.gateway.priorDigest)))
+        throw Error(retry.gateway ? 'Gateway refusal changed' : 'No matching legacy installation refusal for this publication');
       store.kvSetSync<AttemptRecord>(key, { ...attempt, files: prior.files, source: prior.source,
-        view: { ...attempt.view, fileTransferId: transfer, predecessorAttemptId, installationReview } });
+        view: { ...attempt.view, fileTransferId: transfer, predecessorAttemptId, installationReview,
+          ...(retry.gateway && { gatewayReview: retry.gateway.review }) } });
       return { predecessorAttemptId, attemptId };
     });
   }
@@ -146,8 +186,9 @@ export function beginPreparation(store: Store, identity: Identity, registration:
         return { ...record, files, view: { ...record.view, fileTransferId: id } };
       });
     },
-    refused(reason: string) {
-      update(record => ({ ...record, view: { ...record.view, finishedAt: new Date().toISOString(), state: 'refused', reason } }));
+    refused(reason: string, gatewayFailure?: string) {
+      update(record => ({ ...record, ...(gatewayFailure && { gatewayFailure }),
+        view: { ...record.view, finishedAt: new Date().toISOString(), state: 'refused', reason } }));
     },
     /** Called inside the FULL SQLite transaction which retains the grant. Both records commit together. */
     preparedInTransaction(digest: string) {
@@ -176,10 +217,13 @@ export async function listPreparations(store: Store, scope: RuntimeStackScope, r
     const view = { ...currentView(record) };
     // The annotation is derived on every read, never trusted from the retained view.
     delete view.retryableInstallation;
+    delete view.gatewayReviewable;
     try {
-      if (retryable(store, record) && view.fileTransferId &&
-          store.kvGetSync(successorKey(view, view.fileTransferId), { strict: true }) === null)
-        view.retryableInstallation = true;
+      if (view.state === 'refused' && view.fileTransferId && uuid.test(view.fileTransferId) &&
+          store.kvGetSync(successorKey(view, view.fileTransferId), { strict: true }) === null) {
+        if (eligible(store, record, false)) view.retryableInstallation = true;
+        if (eligible(store, record, true)) view.gatewayReviewable = true;
+      }
     } catch { /* Missing or changed evidence leaves the historical refusal readable. */ }
     rows.push(view);
   }

@@ -518,9 +518,18 @@ export class ProjectRpcService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
+  async reviewGatewayPreparation(data: import('../shared/dto/project.js').GatewayPreparationReviewRequest) {
+    checkRecoveryOptions(data);
+    if (Object.keys(data).some(key => !['project', 'stack', 'release', 'input', 'fileTransferId', 'predecessorAttemptId', 'commit'].includes(key)))
+      throw Error('Unexpected gateway review option');
+    const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });
+    return this.projectService.reviewGatewayPreparation({ ...data, ...scope });
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
   async retryPublishedApplications(data: import('../shared/dto/project.js').RetryPublishedApplicationsRequest) {
     checkRecoveryOptions(data);
-    if (Object.keys(data).some(key => !['project', 'stack', 'release', 'input', 'fileTransferId', 'predecessorAttemptId', 'commit', 'review'].includes(key)))
+    if (Object.keys(data).some(key => !['project', 'stack', 'release', 'input', 'fileTransferId', 'predecessorAttemptId', 'commit', 'review', 'gatewayReview'].includes(key)))
       throw Error('Unexpected installation retry option');
     const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });
     return this.projectService.retryPublishedApplications({ ...data, ...scope });

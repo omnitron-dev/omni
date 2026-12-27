@@ -327,10 +327,12 @@ async function refusedInstallation(t, staging = {}) {
 }
 
 test('a reviewed retry replays exactly the approved gateway request and rejects a mismatched successor', async t => {
-  const { failed, next, calls, recover, original, inspect } = await refusedInstallation(t, gatewayStaging);
+  const { failed, next, calls, recover, original, inspect, issued } = await refusedInstallation(t, gatewayStaging);
   assert.equal(original.input.stageDirectGateway, true);
   assert.equal(original.input.stageGatewayLua, true);
-  assert.equal((await inspect()).stageGatewayLua, true);
+  const { attempt, request } = await inspect();
+  assert.equal(attempt.stageGatewayLua, true);
+  assert.deepEqual(request, { ...original, predecessorAttemptId: failed.attemptId, commit: issued.commit });
   failed.retryableInstallation = true;
   delete next.stageGatewayLua;
   await assert.rejects(recover(), /Lua staging differs/);
@@ -343,6 +345,38 @@ test('a reviewed retry replays exactly the approved gateway request and rejects 
   assert.equal(calls.length, 1);
 });
 
+test('only the exact gateway review admits a linked successor after a lost acknowledgement', async t => {
+  const { failed, next, review, recover, calls, file } = await refusedInstallation(t, gatewayStaging);
+  failed.gatewayReviewable = true;
+  const gatewayReview = hash('gateway preparation');
+  const retry = { ...review, gatewayReview };
+  await assert.rejects(recover(), /not authorized/);
+  await assert.rejects(recover({ ...retry, gatewayReview: 'bad' }), /reviewed installation/);
+  failed.retryableInstallation = true;
+  await assert.rejects(recover(retry), /not authorized/);
+  delete failed.retryableInstallation;
+  assert.deepEqual(calls, []);
+  await assert.rejects(recover(retry), /retry in Deployments/);
+  const saved = JSON.parse(await readFile(file + '.prepared.retry', 'utf8'));
+  assert.equal(saved.gatewayReview, gatewayReview);
+  assert.equal(calls[0].gatewayReview, gatewayReview);
+  delete failed.gatewayReviewable;
+  next.gatewayReview = hash('another gateway preparation');
+  await assert.rejects(recover({}), /retry in Deployments/);
+  await assert.rejects(recover({ ...review, gatewayReview: next.gatewayReview }), /inputs changed/);
+  next.gatewayReview = gatewayReview;
+  assert.equal((await recover({})).attemptId, next.attemptId);
+  assert.equal((await recover(retry)).digest, next.preparedDigest);
+  assert.equal(calls.length, 1);
+});
+
+test('a gateway review cannot add staging to a previous request', async t => {
+  const { failed, calls, review, recover } = await refusedInstallation(t, { stageDirectGateway: true });
+  failed.gatewayReviewable = true;
+  await assert.rejects(recover({ ...review, gatewayReview: hash('gateway') }), /inputs changed/);
+  assert.deepEqual(calls, []);
+});
+
 test('inspection reads the original refusal from an older controller without creating or updating evidence', async t => {
   const { file, failed, calls, inspect, attempts, recover } = await refusedInstallation(t);
   const directory = dirname(file);
@@ -351,7 +385,7 @@ test('inspection reads the original refusal from an older controller without cre
     return [name, info.ino, info.size, info.mtimeNs];
   }));
   const before = await snapshot();
-  assert.deepEqual(await inspect(), failed);
+  assert.deepEqual((await inspect()).attempt, failed);
   await assert.rejects(inspect(randomUUID()), /not found/);
   await assert.rejects(inspect('bad'), /installation ID/);
   attempts[0] = { ...failed, producer: undefined };

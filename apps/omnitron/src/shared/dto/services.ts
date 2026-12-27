@@ -446,6 +446,7 @@ export interface IProjectRpcService {
   reviewRemotePlacement(data: import('./project.js').PlacementRequest): Promise<import('./project.js').PlacementReceipt>;
   selectRemotePlacement(data: import('./project.js').PlacementRequest & { review: string }): Promise<import('./project.js').PlacementReceipt>;
   prepareRemoteReleaseSource(data: { project: string; stack: string; release: string; input: import('./project.js').RemoteReleaseSourceInput; fileTransferId?: string }): Promise<import('./project.js').RemoteReleasePreparationResult>;
+  reviewGatewayPreparation(data: import('./project.js').GatewayPreparationReviewRequest): Promise<{ gatewayReview: string }>;
   retryPublishedApplications(data: import('./project.js').RetryPublishedApplicationsRequest): Promise<import('./project.js').RemoteReleasePreparationResult>;
   listRemoteReleasePreparations(scope: import('./project.js').RuntimeStackScope): Promise<import('./project.js').RemoteReleasePreparationAttempt[]>;
   readRemoteReleasePreparationLog(data: import('./project.js').RuntimeStackScope & { attemptId: string; name: string; lines?: number; page?: { beforeByte?: number; version?: string } }):

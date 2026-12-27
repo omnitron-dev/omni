@@ -21,7 +21,7 @@ import { assertFrozenLaunch, installFrozenApplicationCommand } from '../release/
 import { checkCanonicalArchivesCommand, stageCanonicalArchivesCommand } from '../release/canonical-archive.js';
 import type { ReleaseLaunch } from '../release/manifest.js';
 import { assertRequestOnlyLaunch } from '../release/origin.js';
-import { releaseOptionsForEnv } from '../release/target-runtime.js';
+import { assertReleaseTarget, releaseOptionsForEnv } from '../release/target-runtime.js';
 import { installedReleaseCheckCommand, validOrigin } from '../release/runtime-provenance.js';
 import type { StaticAssetPublication, StaticAssetReceipt } from '../shared/dto/static-assets.js';
 import { checkPublicGatewayTree, GATEWAY_STATIC_ROOT } from './static-carry-forward.js';
@@ -81,7 +81,14 @@ const requestOnlyFor = Symbol('paired application bootstrap');
 // against the very same pinned service account within this deployment.
 const batchProbe = Symbol('release installation probe');
 
-interface PreparedMember { app: string; directory: string; treeSha256: string; requestDirectory?: string }
+interface PreparedMember { app: string; directory: string; treeSha256: string; requestDirectory?: string; requestTreeSha256?: string }
+export interface VerifiedPair extends PreparedMember { requestDirectory: string; requestTreeSha256: string }
+type PublicationScope = TransferScope & { releaseId: string; manifestSha256: string };
+type PublishedApplication = { artifact: ArtifactInfo; nodeOptions: string; requestOnly?: ArtifactInfo };
+
+export function installationKey(origin: NonNullable<ArtifactInfo['release']>, owner: ApplicationRuntime, nodeOptions: string) {
+  return crypto.createHash('sha256').update(JSON.stringify({ origin, ownerPackage: owner.root, nodeOptions })).digest('hex');
+}
 
 export interface PreparedApplications {
   accountDigest: string;
@@ -499,9 +506,7 @@ export class RemoteDeployer {
       // not collide with the serving directory or lose its staged path on retry.
       const binding = probe?.owner ?? inspected?.applicationRuntime;
       const installation = target[serviceAccount] && artifact.release && binding
-        ? crypto.createHash('sha256').update(JSON.stringify({
-          origin: artifact.release, ownerPackage: binding.root, nodeOptions,
-        })).digest('hex')
+        ? installationKey(artifact.release, binding, nodeOptions)
         : artifact.tarballSha256 ?? crypto.randomUUID();
       let directory = `${artifact.version}-${installation}`;
       if (prepared && prepared.directory !== directory) {
@@ -820,13 +825,8 @@ export class RemoteDeployer {
     }
   }
 
-  /** Expand only a published, admitted release in the registered service account.
-   * The ordinary activation path rechecks the complete installation including its
-   * tree digest. An installation receipt never records a successful launch. */
-  async preparePublishedApplications(
-    admin: DeployTarget, bundle: InstalledBundle, scope: TransferScope & { releaseId: string; manifestSha256: string },
-    applications: readonly { artifact: ArtifactInfo; nodeOptions: string; requestOnly?: ArtifactInfo }[], checkRegistration: () => void,
-  ): Promise<readonly PreparedMember[]> {
+  private publicationBinding(admin: DeployTarget, bundle: InstalledBundle, scope: PublicationScope,
+    applications: readonly PublishedApplication[], requirePairs: boolean) {
     const owner = bundle.applicationRuntime;
     assertResidentApplicationRuntime(owner);
     if (!bundle.managed?.applicationAccount || !admin.expectedHostFingerprint || !applications.length ||
@@ -834,10 +834,11 @@ export class RemoteDeployer {
         new Set(applications.map(({ artifact }) => artifact.app)).size !== applications.length)
       throw Error('Passive installation requires a pinned service account and unique release applications');
     const target = applicationTarget(admin, bundle);
-    const paired = applications.some(item => item.requestOnly);
+    const paired = requirePairs || applications.some(item => item.requestOnly);
     for (const { artifact, nodeOptions, requestOnly } of applications) {
       const consumer = artifact.release?.runtimeOrigin?.consumer;
-      if (!consumer || consumer.releaseId !== scope.releaseId || consumer.manifestSha256 !== scope.manifestSha256 ||
+      if (!consumer || !validOrigin(artifact.release) || artifact.release.artifactSha256 !== artifact.tarballSha256 ||
+          artifact.release.artifactBytes !== artifact.size || consumer.releaseId !== scope.releaseId || consumer.manifestSha256 !== scope.manifestSha256 ||
           consumer.app !== artifact.app || (admin.apps && !admin.apps.includes(artifact.app)))
         throw Error('Application does not belong to the published release placement');
       assertFrozenLaunch(artifact.launch, artifact.release);
@@ -856,6 +857,62 @@ export class RemoteDeployer {
       }
       releaseOptionsForEnv({ NODE_OPTIONS: nodeOptions });
     }
+    return { owner, target };
+  }
+
+  /** A refused gateway upload has no retained installation paths. Only the
+   * canonical pair can be proved without guessing a private collision suffix.
+   * This path never enters deployToNode, even when a receipt is stale. */
+  async verifyPublishedApplications(
+    admin: DeployTarget, bundle: InstalledBundle, scope: PublicationScope,
+    applications: readonly PublishedApplication[], checkRegistration: () => void,
+  ): Promise<readonly VerifiedPair[]> {
+    const { owner, target } = this.publicationBinding(admin, bundle, scope, applications, true);
+    const checkOwner = async () => {
+      const current = await this.inspectInstalledBundle(target);
+      assertSameApplicationRuntime(owner, current.applicationRuntime);
+      assertReleaseTarget(owner.target, current.applicationRuntime?.target);
+      if (!isDeepStrictEqual(current.managed?.applicationAccount, target[serviceAccount]))
+        throw Error('The registered deployment account changed');
+      checkRegistration();
+    };
+    gatewayEndpoint(admin);
+    const request = { protocol: 1, project: scope.project, releaseId: scope.releaseId, manifestSha256: scope.manifestSha256,
+      ownerSha256: stackDefinitionFingerprint(owner), accountSha256: stackDefinitionFingerprint(target[serviceAccount]),
+      members: applications.map(({ artifact, nodeOptions }) => ({ app: artifact.app, nodeOptions })) };
+    const payload = Buffer.from(JSON.stringify(request)).toString('base64url');
+    if (payload.length > 65536) throw Error('Oversized publication verification request');
+    checkRegistration();
+    return this.underLease(admin, `verify ${scope.project}/${scope.stack}`, async () => {
+      await checkOwner();
+      const reply = JSON.parse(await this.sshExec(target, 'omnitron --json fleet verify-published ' + payload, 600_000));
+      const members = reply?.data?.members;
+      if (reply?.ok !== true || reply.data?.protocol !== 1 || reply.data.requestSha256 !== stackDefinitionFingerprint(request) ||
+          !Array.isArray(members) || members.length !== applications.length)
+        throw Error('Invalid installed application proof');
+      const hash = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+      const verified = applications.map(({ artifact, nodeOptions, requestOnly }, index): VerifiedPair => {
+        const directory = artifact.version + '-' + installationKey(artifact.release!, owner, nodeOptions);
+        const requestDirectory = artifact.version + '-' + installationKey(requestOnly!.release!, owner, nodeOptions);
+        const member = members[index];
+        if (member?.app !== artifact.app || member.directory !== directory || member.requestDirectory !== requestDirectory ||
+            requestDirectory === directory || !hash(member.treeSha256) || !hash(member.requestTreeSha256))
+          throw Error('Invalid installed application proof for ' + artifact.app);
+        return { app: artifact.app, directory, treeSha256: member.treeSha256, requestDirectory, requestTreeSha256: member.requestTreeSha256 };
+      });
+      await checkOwner();
+      return verified;
+    });
+  }
+
+  /** Expand only a published, admitted release in the registered service account.
+   * The ordinary activation path rechecks the complete installation including its
+   * tree digest. An installation receipt never records a successful launch. */
+  async preparePublishedApplications(
+    admin: DeployTarget, bundle: InstalledBundle, scope: PublicationScope,
+    applications: readonly PublishedApplication[], checkRegistration: () => void,
+  ): Promise<readonly PreparedMember[]> {
+    const { owner, target } = this.publicationBinding(admin, bundle, scope, applications, false);
     checkRegistration();
     const installed: PreparedMember[] = [];
     await withDeploymentProgress(scope, () => this.underLease(admin, `prepare ${scope.project}/${scope.stack}`, async () => {
@@ -874,9 +931,10 @@ export class RemoteDeployer {
       };
       for (const { artifact, nodeOptions, requestOnly } of applications) {
         const { directory, treeSha256 } = await install(artifact, nodeOptions);
-        const requestDirectory = requestOnly && (await install(requestOnly, nodeOptions, artifact.launch)).directory;
-        if (requestDirectory === directory) throw Error('A passive bootstrap requires a separate installation');
-        installed.push({ app: artifact.app, directory, treeSha256, ...(requestDirectory && { requestDirectory }) });
+        const listener = requestOnly && await install(requestOnly, nodeOptions, artifact.launch);
+        if (listener?.directory === directory) throw Error('A passive bootstrap requires a separate installation');
+        installed.push({ app: artifact.app, directory, treeSha256,
+          ...(listener && { requestDirectory: listener.directory, requestTreeSha256: listener.treeSha256 }) });
       }
       assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
       checkRegistration();
@@ -2278,10 +2336,11 @@ export class RemoteDeployer {
     target: DeployTarget,
     command: string,
     timeoutMs = 600_000,
+    stdin?: Buffer,
   ): Promise<{ stdout: string; stderr: string; code: number }> {
     await this.confirmLease(target, 'remote command');
     const guarded = this.guardedCommand(target, command, timeoutMs);
-    const request = sshCommandRequest(guarded.command);
+    const request = sshCommandRequest(guarded.command, stdin);
     const result = await this.execution.ssh(sshTargetOf(target), request.command, { timeout: guarded.timeout, ...(request.stdin && { stdin: request.stdin }) });
     return { stdout: result.stdout, stderr: result.stderr, code: result.exitCode ?? -1 };
   }
@@ -2412,40 +2471,87 @@ export class RemoteDeployer {
 
   /** Prepare the physical pair before stopping applications. Selection is a
    * separate reviewed operation. The receiving CLI only creates a new build. */
-  async stageDirectGateway(target: DeployTarget, absoluteDir: string): Promise<string> {
+  async stageDirectGateway(target: DeployTarget, absoluteDir: string, bundle: InstalledBundle, expectedArchive?: string): Promise<string> {
     const machine = { ...target };
     gatewayEndpoint(machine);
+    const account = bundle.managed?.applicationAccount;
+    if (!account || ![account.uid, account.gid].every(id => Number.isSafeInteger(id) && id > 0))
+      throw Error('Gateway staging requires the registered application account');
+    const { uid, gid } = account;
+    const receiver = applicationTarget(machine, bundle);
     const fs = await import('node:fs/promises');
     if (!path.isAbsolute(absoluteDir) || await fs.realpath(absoluteDir) !== absoluteDir || !(await fs.lstat(absoluteDir)).isDirectory())
       throw Error('Expected a physical directory for the admitted gateway build');
     const { releaseTreeDigest } = await import('../release/runtime-provenance.js');
     const { gatewayUploadPath } = await import('../infrastructure/gateway-static-selector.js');
+    const { GatewayPublicationRefused, MAX_GATEWAY_UPLOAD_BYTES } = await import('../infrastructure/gateway-upload.js');
     const expected = await releaseTreeDigest(absoluteDir, true);
-    return this.withStaticArchive(absoluteDir, true, async (archive, _bytes, sha256) =>
-      this.underLease(machine, 'prepare direct gateway build', async () => {
+    return this.withStaticArchive(absoluteDir, true, async (_archive, bytes, sha256, content) => {
+      if (expectedArchive !== undefined && expectedArchive !== sha256)
+        throw Error('Gateway archive differs from the reviewed upload');
+      if (bytes > MAX_GATEWAY_UPLOAD_BYTES) throw Error('Gateway upload exceeds the size limit');
+      return this.underLease(machine, 'prepare direct gateway build', async () => {
         await this.assertNoPendingHostOperations(machine);
         const digest = sha256.slice(0, 16);
         const receive = async (upload?: string) => {
-          const command = 'omnitron --json fleet stage-static ' + sha256 + ' --tree ' + expected +
-            (upload ? ' --upload ' + shellEscape(upload) : '');
-          const result = JSON.parse(await this.sshExec(machine, command, 300_000));
+          const command = 'omnitron --json fleet ' + (upload ? 'receive-static ' : 'probe-static ') +
+            sha256 + ' --tree ' + expected + ' --uid ' + uid + ' --gid ' + gid +
+            (upload ? ' --upload ' + shellEscape(upload) + ' --bytes ' + bytes : '');
+          const reply = await this.runOnNode(receiver, command, 300_000, upload ? content : undefined);
+          if (reply.code !== 0) {
+            if (upload && reply.code === 1 && !reply.stdout) {
+              let refusal;
+              try { refusal = JSON.parse(reply.stderr); }
+              catch { throw Error('The gateway did not confirm the staging command'); }
+              if (refusal?.ok === false && refusal.code === 'GATEWAY_UPLOAD_REFUSED' &&
+                  typeof refusal.error === 'string' && refusal.error.length > 0 &&
+                  isDeepStrictEqual(refusal.details, { archive: sha256, tree: expected, upload }))
+                throw new GatewayPublicationRefused(sha256, refusal.error);
+            }
+            throw Error('The gateway did not confirm the staging command');
+          }
+          const result = JSON.parse(reply.stdout);
           if (result?.ok !== true || result.data?.digest !== digest || result.data.archive !== sha256 ||
-              result.data.tree !== expected || (result.data.ready !== true && (upload || result.data.ready !== false)))
+              result.data.tree !== expected || result.data.uid !== uid || result.data.gid !== gid ||
+              (result.data.ready !== true && (upload || result.data.ready !== false)))
             throw Error('The gateway did not confirm the staged build');
           return result.data;
         };
         const probe = await receive();
         if (!probe.ready) {
-          const destination = gatewayUploadPath(GATEWAY_STATIC_ROOT, probe.upload);
-          await this.uploadToNode(machine, archive, destination);
+          // Validate the ticket before sending any bytes. Only the enrolled
+          // CLI may create the upload inside its private directory.
+          gatewayUploadPath(GATEWAY_STATIC_ROOT, probe.upload);
           await receive(probe.upload);
         }
         return digest;
-      }));
+      });
+    });
+  }
+
+  async reviewGatewayRefusal(target: DeployTarget, bundle: InstalledBundle, link: string, directory: string,
+    legacy?: { startedAt: string; finishedAt: string }) {
+    gatewayEndpoint(target);
+    if (!bundle.managed?.applicationAccount || (legacy && (target.username ?? 'root') !== 'root'))
+      throw Error('Gateway refusal requires the enrolled publisher');
+    const { uid, gid } = bundle.managed.applicationAccount;
+    await this.assertNoPendingHostOperations(target);
+    const receiver = applicationTarget(target, bundle);
+    await this.reviewStaticSelector(receiver, link);
+    return this.withStaticArchive(directory, true, async (_path, bytes, archive) => {
+      const command = ['omnitron', '--json', 'fleet', 'review-static', archive, '--link', shellEscape(link),
+        '--bytes', String(bytes), '--uid', shellEscape(String(uid)), '--gid', shellEscape(String(gid)),
+        ...(legacy ? ['--started', shellEscape(legacy.startedAt), '--finished', shellEscape(legacy.finishedAt)] : [])];
+      const result = JSON.parse(await this.sshExec(receiver, command.join(' '), 120_000));
+      const proof = result?.data?.proof;
+      if (result?.ok !== true || typeof proof !== 'string' || !/^[a-f0-9]{64}$/.test(proof))
+        throw Error('Invalid gateway refusal observation');
+      return { archive, proof };
+    });
   }
 
   private async withStaticArchive<T>(localDir: string, publicGateway: boolean,
-    consume: (archive: string, bytes: number, sha256: string) => Promise<T>): Promise<T> {
+    consume: (archive: string, bytes: number, sha256: string, content: Buffer) => Promise<T>): Promise<T> {
     const fsp = await import('node:fs/promises');
     const os = await import('node:os');
     const staging = await fsp.mkdtemp(path.join(os.tmpdir(), 'omnitron-static-'));
@@ -2511,7 +2617,7 @@ export class RemoteDeployer {
             ' — nothing was sent',
         );
       }
-      return await consume(archive, content!.length, crypto.createHash('sha256').update(content!).digest('hex'));
+      return await consume(archive, content!.length, crypto.createHash('sha256').update(content!).digest('hex'), content!);
     } finally {
       await fsp.rm(staging, { recursive: true, force: true }).catch(() => undefined);
     }

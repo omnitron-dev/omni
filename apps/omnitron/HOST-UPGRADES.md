@@ -151,10 +151,47 @@ the stop record, the receiver journal and both builds. Reconcile the same
 operation before any further action. Do not send a second signal or widen
 the stop to include infrastructure.
 
-For a terminal archive origin refusal from a controller that only understood
-the ordinary launch, retain the original publication. Capture the exact failed
-operation while that controller still has its progress record. After installing
-the controller that verifies both entries, submit its review digest once.
+#### Recover a refused preparation
+
+Keep the original publication and its private journals. Use the refused
+preparation's attempt ID for `ATTEMPT`. Check which recovery applies before
+running the review.
+
+* **Archive origin refusal.** If the old controller only understood the
+  ordinary launch, capture the failure with `--review-installation` while
+  that controller still has its progress record. Install the controller
+  that verifies both launch entries before submitting the retry.
+* **Direct gateway upload refusal.** First update both the managing
+  controller and the installed CLI on the recipient to versions supporting
+  gateway preparation review. The original request must have included
+  `--stage-direct-gateway --stage-gateway-lua`. The controller checks the
+  installed ordinary and request-only trees for every application. A
+  progress percentage or an error message cannot authorize recovery.
+
+For a gateway refusal, the preparation protocol determines the evidence
+required on the recipient.
+
+* **Protocol 1 (0.4.39).** The private gateway upload directory must contain
+  exactly one rejected upload from the attempt window. It must be a regular
+  file owned by `root:root`, with mode `0644` and one hard link. Its change
+  and modification times must both fall within that window. Its size and
+  SHA-256 must match the archive reconstructed from the original static
+  files. Leave this file untouched. The recipient reads it as evidence
+  and creates a fresh upload for the retry.
+* **Protocol 2.** The recipient must have returned a typed refusal before
+  publication. The controller records a digest of the static archive and
+  the measured seals of both installations for each application. Fresh
+  measurements must reproduce that digest.
+
+Both gateway protocols require the same direct selector and serving build
+through review and retry. The target directory and its `.delivered` marker
+must both be absent. An incomplete publication blocks recovery. A gateway
+retry stages only the static files. It never reinstalls applications,
+changes the selector or reloads the gateway.
+
+Run the review once and use its returned `digest` for `DIGEST`. Xec recovers
+the original staging options from the journal. Omit both staging flags on
+these commands.
 
 ```sh
 pnpm exec xec update stack-auto /private/operator/policy.json --until prepare --review-installation "$ATTEMPT"
@@ -164,11 +201,16 @@ pnpm exec xec update stack-auto /private/operator/policy.json --until prepare --
 Both commands require the same policy, issuer checkpoint, application
 generations, declarations and Files transfers. The first records evidence in
 the private policy directory and omits the connection endpoint. The second
-reserves a single successor in the controller journal. It never starts an
-application or repeats the build or copy. After a disconnect, use the ordinary
-`--until prepare` command to observe the linked attempt. A missing result,
-an interrupted attempt or conflicting evidence blocks recovery. A watcher
-cannot initiate this retry.
+rechecks the evidence and reserves a single successor in the controller
+journal before staging. It never starts an application or repeats the build
+or Files transfer. After a disconnect, use the ordinary `--until prepare`
+command to observe the linked attempt. Xec checks the successor against the
+recorded review, including the gateway digest when applicable. A missing
+result, an interrupted attempt or conflicting evidence blocks recovery.
+Retain the journals even if the successor is refused. A watcher cannot
+initiate this retry.
+
+#### Activate a prepared release
 
 Activation defaults to `--transition preserve`, including under `--watch`.
 The controller checks both releases against the same owner, containers,

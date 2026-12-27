@@ -16,7 +16,8 @@ import { readSavedDaemonConfig } from '../config/saved.js';
 import { observeStackHealth, type HealthAnswers } from '../project/stack-health.js';
 import { LocalReleaseSelection } from '../project/local-release-selection.js';
 import { StackMigrations, migrationReviewDigest, type PreparedStackMigrations } from '../project/stack-migrations.js';
-import { beginPreparation, installationRefusal, listPreparations, preparationLog } from '../project/release-preparation.js';
+import { beginPreparation, gatewayRefusal, installationRefusal, listPreparations, preparationLog } from '../project/release-preparation.js';
+import type { GatewayPreparationReviewRequest, RemoteReleasePreparationResult, RetryPublishedApplicationsRequest } from '../shared/dto/project.js';
 import type { PreparedRemoteReleaseSource, RemoteReleaseSourceInput, StackMigrationReview, StackMigrationRequest, ProjectStarterNeeds } from '../shared/dto/project.js';
 import { planLocalMigrations, executeMigrationPlan, inspectMigrationDependencies } from './migration-execution.js';
 import { inspectMigrationSdk } from '../../bin/sdk.js';
@@ -3585,16 +3586,36 @@ export class ProjectService extends EventEmitter {
     }
   }
 
-  /** Only a completed, rejected installation can receive a single successor.
-   * The review names the administrator's evidence. The controller establishes
-   * eligibility independently using its own Files and preparation journals. */
+  async reviewGatewayPreparation(request: GatewayPreparationReviewRequest) {
+    return this.withReviewedPublication(request, true, (check, serving) =>
+      this.resumeGatewayPreparation(request, check, serving, async review => ({ gatewayReview: review })));
+  }
+
   @RecoveryMutation()
-  async retryPublishedApplications(request: import('../shared/dto/project.js').RetryPublishedApplicationsRequest) {
-    const { project, stack, release, input, fileTransferId, predecessorAttemptId, commit, review } = request;
+  async retryPublishedApplications(request: RetryPublishedApplicationsRequest): Promise<RemoteReleasePreparationResult> {
+    const { project, stack, release, input, fileTransferId, predecessorAttemptId, commit, review, gatewayReview } = request;
+    const digest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+    if (!digest(review) || (gatewayReview !== undefined && !digest(gatewayReview)))
+      throw Error('Expected an exact reviewed installation refusal');
+    return this.withReviewedPublication(request, gatewayReview !== undefined, (check, serving) => {
+      if (gatewayReview !== undefined) {
+        return this.resumeGatewayPreparation(request, check, serving, async (observed, issue) => {
+          if (gatewayReview !== observed) throw Error('Gateway preparation review changed');
+          return issue(review);
+        });
+      }
+      return this.prepareRegisteredRelease(project, stack, release, input, fileTransferId,
+        { predecessorAttemptId, fileTransferId, commit, review, check });
+    });
+  }
+
+  private async withReviewedPublication<T>(request: GatewayPreparationReviewRequest, gateway: boolean,
+    work: (check: () => void, serving: string) => Promise<T>): Promise<T> {
+    const { project, stack, release, input, fileTransferId, predecessorAttemptId, commit } = request;
     const scope = { project, stack };
     const uuid = (value: string) => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
     if (!uuid(fileTransferId) || !uuid(predecessorAttemptId) || typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) ||
-        typeof review !== 'string' || !/^[a-f0-9]{64}$/.test(review) || !input ||
+        !input || (gateway && (input.stageGatewayLua !== true || input.stageDirectGateway !== true)) ||
         Object.keys(input).some(key => !['storeRoot', 'sourceRoot', 'nodeId', 'manifestSha256', 'declarationsSha256', 'stageDirectGateway', 'stageGatewayLua'].includes(key)))
       throw Error('Expected an exact reviewed installation refusal');
     if (this.activeReleasePreparationCount) throw Error('Release preparation is in progress');
@@ -3622,16 +3643,78 @@ export class ProjectService extends EventEmitter {
       const attempts = (await this.listRemoteReleasePreparations(scope)).filter(row =>
         row.fileTransferId === fileTransferId || row.attemptId === predecessorAttemptId || row.predecessorAttemptId === predecessorAttemptId);
       const [prior] = attempts;
-      if (attempts.length !== 1 || !prior?.retryableInstallation || prior.attemptId !== predecessorAttemptId ||
+      if (attempts.length !== 1 || !prior || !(gateway ? prior.gatewayReviewable : prior.retryableInstallation) ||
+          prior.attemptId !== predecessorAttemptId ||
           prior.fileTransferId !== fileTransferId || prior.release !== release || prior.nodeId !== input.nodeId ||
           prior.manifestSha256 !== input.manifestSha256 || prior.state !== 'refused' || prior.reason !== installationRefusal)
         throw Error('No unique refused installation for this publication');
-      return await this.prepareRegisteredRelease(project, stack, release, input, fileTransferId,
-        { predecessorAttemptId, fileTransferId, commit, review, check });
+      check();
+      return await work(check, stackDefinitionFingerprint([selected, placement.receipt.digest, confirmation.apps]));
     } finally {
       this.preparingReleases = 0;
       this.retryingInstallation = false;
     }
+  }
+
+  /** The only available write is a fresh private static publication. No installer,
+   * selector switch or application start is reachable from this branch. */
+  private async resumeGatewayPreparation<T>(request: GatewayPreparationReviewRequest, check: () => void, serving: string,
+    use: (proof: string, issue: (review: string) => Promise<RemoteReleasePreparationResult>) => Promise<T>) {
+    const { project, stack, release, input, fileTransferId, predecessorAttemptId, commit } = request;
+    const { stageGatewayLua, stageDirectGateway, ...sourceInput } = input;
+    const { verifiedReleasePublication } = await import('../files/files.rpc-service.js');
+    const source = await this.inspectRemoteReleaseSource(project, stack, release, sourceInput);
+    const { receipt, opened, admitted, record, target } = source;
+    if (receipt.commit !== commit || !admitted.staticsDir || !stageGatewayLua || !stageDirectGateway)
+      throw Error('Gateway recovery requires the original direct release');
+    const { nodeId, manifestSha256 } = receipt;
+    const identity = { project, stack, release, nodeId, manifestSha256, stageGatewayLua };
+    const publication = () => ({ fileTransferId, storeRoot: input.storeRoot, commit,
+      files: verifiedReleasePublication(this.daemonStateStore, fileTransferId, nodeId, target.registeredAt, release, manifestSha256) });
+    const prior = gatewayRefusal(this.daemonStateStore, identity, record.registration, target.pin, predecessorAttemptId, publication());
+    const context = await this.publicationContext(source, predecessorAttemptId, check, true);
+    if (!context?.statics) throw Error('Gateway recovery requires the original static declaration');
+    const { publisher, bundle, scope, applications, checkRegistration } = context;
+    const directory = admitted.staticsDir;
+    const verify = async () => {
+      checkRegistration();
+      const pairs = await this.deployer.verifyPublishedApplications(publisher, bundle, scope, applications, checkRegistration);
+      const installed = await this.publicationReceipt(receipt, context, pairs);
+      if (!installed.pair || pairs.some(item => !item.requestDirectory || !/^[a-f0-9]{64}$/.test(item.requestTreeSha256)))
+        throw Error('Incomplete installed gateway application pairs');
+      await opened.verifyTree();
+      checkRegistration();
+      return installed;
+    };
+    return this.deployer.underLease(publisher, 'review refused direct gateway', async () => {
+      const installation = await verify();
+      const observed = await this.deployer.reviewGatewayRefusal(publisher, bundle, gatewayStaticLinkName(project, stack),
+        directory, prior.sealed ? undefined : { startedAt: prior.startedAt, finishedAt: prior.finishedAt });
+      const seal = stackDefinitionFingerprint([installation.seal, observed.archive]);
+      if (prior.sealed && prior.sealed !== seal) throw Error('The originally sealed installations or gateway archive changed');
+      checkRegistration();
+      const current = publication();
+      if (gatewayRefusal(this.daemonStateStore, identity, record.registration, target.pin, predecessorAttemptId, current)
+        .priorDigest !== prior.priorDigest) throw Error('Gateway refusal changed during review');
+      const proof = stackDefinitionFingerprint(['omnitron/gateway-only/v1', prior.priorDigest, serving, seal, observed.proof]);
+      return use(proof, async review => {
+        checkRegistration();
+        const attempt = beginPreparation(this.daemonStateStore, identity, record.registration, target.pin,
+          { ...current, predecessorAttemptId, review, gateway: { review: proof, priorDigest: prior.priorDigest } }, fileTransferId);
+        try {
+          attempt.producer(opened.release, opened.storeRoot);
+          attempt.publication(fileTransferId, current.files);
+          const gateway = await this.deployer.stageDirectGateway(publisher, directory, bundle, observed.archive);
+          if (gateway !== observed.archive.slice(0, 16) || (await verify()).seal !== installation.seal ||
+              !isDeepStrictEqual(publication(), current)) throw Error('Gateway or paired installations changed before acceptance');
+          checkRegistration();
+          return this.retainPreparation(source, attempt, { ...installation, gateway }, fileTransferId, true);
+        } catch (error) {
+          attempt.refused('The reviewed gateway publication could not be confirmed');
+          throw error;
+        }
+      });
+    });
   }
 
   private async prepareRegisteredRelease(
@@ -3659,6 +3742,7 @@ export class ProjectService extends EventEmitter {
       files: verifiedReleasePublication(this.daemonStateStore, retry.fileTransferId, input.nodeId, target.registeredAt, release, input.manifestSha256) };
     const attempt = beginPreparation(this.daemonStateStore, identity, registration, target.pin, claim, fileTransferId);
     let reason = 'The producer source, declarations or manifest could not be verified';
+    let gatewayFailure: string | undefined;
     try {
       const inspected = await this.inspectRemoteReleaseSource(project, stack, release, sourceInput, undefined, opened => {
         if (!this.preparationCurrent(scope)(registration, input.nodeId, target.pin)) throw Error('Registered release preparation target changed');
@@ -3676,35 +3760,42 @@ export class ProjectService extends EventEmitter {
       if (fileTransferId !== undefined) {
         if (retry && inspected.receipt.commit !== retry.commit) throw Error('Installation source revision changed');
         reason = installationRefusal;
-        installation = await this.installPublishedApplications(inspected, attempt.attemptId, retry?.check, stageDirectGateway);
+        installation = await this.installPublishedApplications(inspected, attempt.attemptId, retry?.check, stageDirectGateway,
+          stageGatewayLua && !retry ? seal => { gatewayFailure = seal; } : undefined);
       }
       reason = 'The verified source could not be retained under its registration';
       if (!this.preparationCurrent(scope)(registration, input.nodeId, target.pin)) throw Error('Registered release preparation target changed');
-      this.rememberRemoteSource(inspected.receipt, inspected.record, () => {
-        const digest = inspected.receipt.digest;
-        if (installation) {
-          if (installation.pair) {
-            const key = 'release:installations:' + digest;
-            const previous = this.daemonStateStore.kvGetSync<string>(key, { strict: true });
-            if (previous !== null && previous !== installation.pair) throw Error('The published installations changed under the same receipt');
-            this.daemonStateStore.kvSetSync(key, installation.pair);
-          }
-          this.daemonStateStore.kvSetSync(preparedApplicationsKey(digest), installation.prepared);
-          if (installation.gateway) this.daemonStateStore.kvSetSync(preparedGatewayKey(digest), installation.gateway);
-          if (stageGatewayLua) {
-            if (!installation.gateway) throw Error('No immutable direct gateway publication');
-            this.daemonStateStore.kvSetSync(preparedModuleKey(digest), inspected.receipt.manifestSha256);
-          }
-        }
-        attempt.preparedInTransaction(digest);
-      });
-      return fileTransferId ? { ...inspected.receipt, publication: { attemptId: attempt.attemptId, fileTransferId } } : inspected.receipt;
+      return this.retainPreparation(inspected, attempt, installation, fileTransferId, stageGatewayLua);
     } catch (error) {
       if (reason === 'The registered recipient did not admit this release' && error instanceof Error && /\b(lease|fence)\b/i.test(error.message))
         reason = 'The recipient refused admission at the installation lease';
-      attempt.refused(reason);
+      attempt.refused(reason, gatewayFailure);
       throw error;
     }
+  }
+
+  private retainPreparation(inspected: Awaited<ReturnType<ProjectService['inspectRemoteReleaseSource']>>,
+    attempt: ReturnType<typeof beginPreparation>, installation: Awaited<ReturnType<ProjectService['installPublishedApplications']>>,
+    fileTransferId?: string, stageGatewayLua?: true) {
+    this.rememberRemoteSource(inspected.receipt, inspected.record, () => {
+      const digest = inspected.receipt.digest;
+      if (installation) {
+        if (installation.pair) {
+          const key = 'release:installations:' + digest;
+          const previous = this.daemonStateStore.kvGetSync<string>(key, { strict: true });
+          if (previous !== null && previous !== installation.pair) throw Error('The published installations changed under the same receipt');
+          this.daemonStateStore.kvSetSync(key, installation.pair);
+        }
+        this.daemonStateStore.kvSetSync(preparedApplicationsKey(digest), installation.prepared);
+        if (installation.gateway) this.daemonStateStore.kvSetSync(preparedGatewayKey(digest), installation.gateway);
+        if (stageGatewayLua) {
+          if (!installation.gateway) throw Error('No immutable direct gateway publication');
+          this.daemonStateStore.kvSetSync(preparedModuleKey(digest), inspected.receipt.manifestSha256);
+        }
+      }
+      attempt.preparedInTransaction(digest);
+    });
+    return fileTransferId ? { ...inspected.receipt, publication: { attemptId: attempt.attemptId, fileTransferId } } : inspected.receipt;
   }
 
   private async publicationTarget(node: import('../config/types.js').IStackNode, nodeId: string, target: ReleaseRecipient) {
@@ -3723,10 +3814,10 @@ export class ProjectService extends EventEmitter {
     return { ...admin, registrationId: nodeId };
   }
 
-  private async installPublishedApplications(
+  private async publicationContext(
     source: Awaited<ReturnType<ProjectService['inspectRemoteReleaseSource']>>, operationId: string,
     checkRetry?: () => void, stageDirectGateway?: true,
-  ): Promise<{ prepared: PreparedApplications; pair?: string; gateway?: string } | undefined> {
+  ) {
     const { receipt, opened, admitted, target, record } = source;
     const { project, stack, nodeId, release, manifestSha256 } = receipt;
     const checkRegistration = () => {
@@ -3772,30 +3863,62 @@ export class ProjectService extends EventEmitter {
         applications.some(item => !item.requestOnly)))
       throw Error('Installation retry requires paired origins for every published application');
     checkRegistration();
-    const sealed = await this.deployer.preparePublishedApplications(admin, bundle, { project, stack, operationId,
-      releaseId: release, manifestSha256 }, applications, checkRegistration);
+    const scope = { project, stack, operationId, releaseId: release, manifestSha256 };
+    const accountDigest = stackDefinitionFingerprint(bundle.managed.applicationAccount);
+    const runtime = stackDefinitionFingerprint(bundle.applicationRuntime);
+    const statics = stageDirectGateway && this.staticDirOf(mergeInfrastructure(opened.config, opened.stackConfig), opened.sourceRoot);
+    return { admin, publisher, bundle, scope, applications, checkRegistration, accountDigest, runtime, statics };
+  }
+
+  private async installPublishedApplications(
+    source: Awaited<ReturnType<ProjectService['inspectRemoteReleaseSource']>>, operationId: string,
+    checkRetry?: () => void, stageDirectGateway?: true, rejected?: (seal: string) => void,
+  ): Promise<{ prepared: PreparedApplications; pair?: string; gateway?: string } | undefined> {
+    const context = await this.publicationContext(source, operationId, checkRetry, stageDirectGateway);
+    if (!context) return undefined;
+    const { admin, publisher, bundle, scope, applications, checkRegistration, statics } = context;
+    const { opened, admitted } = source;
+    const sealed = await this.deployer.preparePublishedApplications(admin, bundle, scope, applications, checkRegistration);
+    const installation = await this.publicationReceipt(source.receipt, context, sealed);
     let gateway: string | undefined;
-    if (stageDirectGateway && this.staticDirOf(mergeInfrastructure(opened.config, opened.stackConfig), opened.sourceRoot)) {
+    if (statics) {
       checkRegistration();
       if (!admitted.staticsDir) throw Error('No immutable static build for this release');
-      gateway = await this.deployer.stageDirectGateway(publisher, admitted.staticsDir);
+      const { GatewayPublicationRefused } = await import('../infrastructure/gateway-upload.js');
+      try {
+        gateway = await this.deployer.stageDirectGateway(publisher, admitted.staticsDir, bundle);
+      } catch (error) {
+        if (rejected && error instanceof GatewayPublicationRefused && sealed.every(item => item.requestDirectory && item.requestTreeSha256))
+          rejected(stackDefinitionFingerprint([installation.seal, error.archive]));
+        throw error;
+      }
       if (!/^[0-9a-f]{16}$/.test(gateway)) throw Error('Invalid staged gateway build');
     }
     await opened.verifyTree();
     checkRegistration();
+    return { ...installation, ...(gateway && { gateway }) };
+  }
+
+  private async publicationReceipt(receipt: PreparedRemoteReleaseSource,
+    context: NonNullable<Awaited<ReturnType<ProjectService['publicationContext']>>>,
+    sealed: Awaited<ReturnType<RemoteDeployer['preparePublishedApplications']>>) {
+    const { applications, accountDigest, runtime, checkRegistration } = context;
+    const { release, manifestSha256 } = receipt;
     if (!sealed || sealed.length !== applications.length || !sealed.every((item, i) =>
       item.app === applications[i]?.artifact.app && item.directory && /^[0-9a-f]{64}$/.test(item.treeSha256)))
       throw Error('Incomplete installed application group');
-    const prepared = { accountDigest: stackDefinitionFingerprint(bundle.managed.applicationAccount),
+    const seal = stackDefinitionFingerprint(['omnitron/gateway-applications/v1', receipt.digest, accountDigest, runtime,
+      sealed.map(item => [item.app, item.directory, item.treeSha256, item.requestDirectory, item.requestTreeSha256])]);
+    const prepared = { accountDigest,
       members: sealed.map(({ app, directory, treeSha256 }) => ({ app, directory, treeSha256 })) };
     if (applications.some(item => item.requestOnly)) {
       const { installationDigest } = await import('../project/managed-handoff.js');
       const proof = installationDigest({ release, manifestSha256, prepared: receipt.digest },
         sealed.map(({ app, directory, requestDirectory }) => ({ app, directory, ...(requestDirectory && { requestDirectory }) })));
       checkRegistration();
-      return { prepared, pair: proof, ...(gateway && { gateway }) };
+      return { prepared, pair: proof, seal };
     }
-    return { prepared, ...(gateway && { gateway }) };
+    return { prepared, seal };
   }
 
   private preparationCurrent(scope: RuntimeStackScope) {

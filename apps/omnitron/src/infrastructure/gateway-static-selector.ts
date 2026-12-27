@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { access, chmod, constants, lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { access, chmod, constants, lstat, mkdir, mkdtemp, open, opendir, readFile, readlink, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { readPrivateRecord, writePrivateRecord } from '../daemon/execution-journal.js';
@@ -102,6 +102,62 @@ export function gatewayUploadPath(root: string, upload: string) {
   return join(root, '.gateway-locks', 'gateway-' + upload + '.tar.gz');
 }
 
+/** Read-only inspection on the managed recipient.
+ * The old receiver rejected a root-owned archive before entering its cleanup block.
+ * Never open it for writing or use it as the source of another publication. */
+export async function inspectGatewayRefusal(root: string, link: string, archive: string, bytes: number,
+  legacy?: { startedAt: string; finishedAt: string }) {
+  const uid = process.getuid?.(), gid = process.getgid?.();
+  if (!uid || !gid || uid !== process.geteuid?.() || gid !== process.getegid?.() ||
+      !current.test(link) || link.length > 230 || !tree.test(archive) || !Number.isSafeInteger(bytes) || bytes < 1)
+    throw Error('Invalid gateway refusal input');
+  const locks = root + '/.gateway-locks', selected = root + '/' + link;
+  const dest = root + '/' + archive.slice(0, 16);
+  const snapshot = async () => {
+    const base = await directory(root), parent = await lstat(locks);
+    if (base.uid !== uid || (base.mode & 0o005) !== 0o005 ||
+        !parent.isDirectory() || parent.uid !== uid || parent.gid !== gid || (parent.mode & 0o7777) !== 0o700)
+      throw Error('Unverified gateway publication root');
+    await reviewPublicationAccess(root, locks, join(locks, 'prepare-static.lock'));
+    if (await optional(() => lstat(dest)) || await optional(() => lstat(dest + '.delivered')))
+      throw Error('Gateway build already present or partially published');
+    const generation = await linkIdentity(selected), previous = await readlink(selected);
+    if (!build.test(previous) || previous === archive.slice(0, 16))
+      throw Error('Unverified direct gateway selector');
+    const active = await directory(join(root, previous));
+    return [base.dev, base.ino, parent.dev, parent.ino, previous, generation, active.dev, active.ino].join(':');
+  };
+  const initial = await snapshot();
+  let rejected: string | undefined;
+  if (legacy) {
+    const start = Date.parse(legacy.startedAt), end = Date.parse(legacy.finishedAt);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || new Date(start).toISOString() !== legacy.startedAt ||
+        new Date(end).toISOString() !== legacy.finishedAt) throw Error('Invalid gateway rejection interval');
+    const identity = (st: import('node:fs').BigIntStats) =>
+      [st.dev, st.ino, st.uid, st.gid, st.mode, st.nlink, st.size, st.ctimeNs, st.mtimeNs].join(':');
+    for await (const entry of await opendir(locks)) {
+      if (!/^gateway-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tar\.gz$/.test(entry.name)) continue;
+      const file = locks + '/' + entry.name, st = await lstat(file, { bigint: true });
+      if (st.ctimeMs < start || st.ctimeMs > end) continue;
+      if (rejected || !st.isFile() || st.uid !== 0n || st.gid !== 0n || st.nlink !== 1n ||
+          (st.mode & 0o7777n) !== 0o644n || st.size !== BigInt(bytes) || st.mtimeMs < start || st.mtimeMs > end ||
+          await realpath(file) !== file) throw Error('Ambiguous or unsafe gateway rejection');
+      const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (identity(await fd.stat({ bigint: true })) !== identity(st)) throw Error('Gateway upload changed');
+        const sum = createHash('sha256');
+        for await (const chunk of fd.createReadStream({ autoClose: false, end: bytes - 1 })) sum.update(chunk);
+        if (sum.digest('hex') !== archive || identity(await lstat(file, { bigint: true })) !== identity(st))
+          throw Error('Rejected gateway archive differs from the publication');
+        rejected = entry.name + ':' + identity(st);
+      } finally { await fd.close(); }
+    }
+    if (!rejected) throw Error('Missing original gateway rejection');
+  }
+  if (await snapshot() !== initial) throw Error('Direct gateway selection changed');
+  return createHash('sha256').update(JSON.stringify([initial, archive, bytes, rejected])).digest('hex');
+}
+
 /** The receiver has no target path argument. An existing ID is either
  * verified in place or refused, including any incomplete older publication. */
 export async function stageGatewayBuild(root: string, archive: string, expected: string, upload?: string) {
@@ -146,7 +202,9 @@ export async function stageGatewayBuild(root: string, archive: string, expected:
       return { ...result, ready: true };
     } finally {
       await rm(staged, { recursive: true, force: true });
-      await unlink(file);
+      const remaining = await optional(() => lstat(file));
+      if (remaining && remaining.dev === stat.dev && remaining.ino === stat.ino && remaining.nlink === 1)
+        await unlink(file);
     }
   });
 }

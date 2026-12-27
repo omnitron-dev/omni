@@ -227,11 +227,13 @@ test('a full-stop plan without preservation proof cannot widen the default admis
   assert.ok(!Object.hasOwn(starts[0], 'infrastructure'));
 });
 
-async function refusedPublication(t) {
+async function refusedPublication(t, { gateway = false } = {}) {
   const { policy, projects, first, second, starts } = await fixture(t);
   const { directory } = policy, { release, commit } = second;
   const storeRoot = join(directory, 'qualified-' + release);
-  const manifest = JSON.stringify({ id: release, project: { commit }, omni: { commit: sdk },
+  const gates = [{ name: 'typecheck', status: 'passed' }];
+  const manifest = JSON.stringify({ id: release, project: { commit }, omni: { commit: sdk }, gates,
+    ...(gateway && { statics: { stack: scope.stack, files: 7 } }),
     artifacts: [{ app, sha256: hash('app'), closureSha256: hash('closure'), launch: { file: 'dist/app.js' },
       requestOnlyLaunch: { file: 'dist/requests.js' } }] });
   const manifestPath = join(storeRoot, release, 'manifest.json');
@@ -244,7 +246,7 @@ async function refusedPublication(t) {
   const attempt = { ...scope, release, manifestSha256, attemptId, state: 'refused',
     startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:08.000Z',
     reason: 'The published applications could not be prepared on their registered recipient',
-    producer: { gates: [{ name: 'typecheck', status: 'passed' }] } };
+    ...(gateway && { stageGatewayLua: true, gatewayReviewable: true }), producer: { gates } };
   const progress = { project: scope.project, stack: scope.stack, releaseId: release, manifestSha256,
     app, operationId: attemptId, status: 'failed', progress: 0, at: '2026-01-01T00:00:04.000Z',
     message: 'ssh service@receiver.invalid: Requested archive differs from the admitted consumer and producer origin' };
@@ -262,31 +264,104 @@ async function refusedPublication(t) {
   const attempts = (await projects.listRemoteReleasePreparations()).filter(r => r.release === first.release);
   projects.listRemoteReleasePreparations = async () => attempts;
   projects.getDeployProgress = async () => [progress];
+  let original;
   projects.prepareRemoteReleaseSource = async request => {
+    original = request;
     calls.push('prepare');
     attempts.push(Object.assign(attempt, { fileTransferId: request.fileTransferId }));
     throw Error('refused');
   };
   projects.retryPublishedApplications = async request => {
     calls.push(request);
+    delete attempt.gatewayReviewable;
     attempts.push({ ...attempt, predecessorAttemptId: attemptId, attemptId: randomUUID(), installationReview: request.review,
+      ...(request.gatewayReview && { gatewayReview: request.gatewayReview }),
       state: 'prepared', preparedDigest: second.digest, startedAt: '2026-01-01T00:01:00.000Z',
       finishedAt: '2026-01-01T00:02:00.000Z', reason: undefined, retryableInstallation: undefined });
     throw Error('reply lost');
   };
   const services = { projects, files };
   const run = extra => updateBranch(policy, services, { until: 'prepare', ...extra });
-  await assert.rejects(run({ issue: async (_profile, _builder, _pipelines, _state, save) => {
+  const issue = async (_profile, _builder, _pipelines, _state, save) => {
     await save({ runId, pipelineId: randomUUID(), revision: hash('pipeline') });
     return { release, commit, manifestSha256, declarationsSha256: second.declarationsSha256, sourceRoot: policy.profile.repository,
-      role: 'candidate', sdk, buildRun: runId, storeRoot, gates: 1, apps: 1, statics: 0 };
-  } }), /refused/);
+      role: 'candidate', sdk, buildRun: runId, storeRoot, gates: 1, apps: 1, statics: gateway ? 7 : 0 };
+  };
+  await assert.rejects(run({ issue, ...(gateway && { stageDirectGateway: true, stageGatewayLua: true }) }), /refused/);
   const file = join(directory, (await readdir(directory)).find(name => name.endsWith('.issuer.json')));
   const state = JSON.parse(await readFile(file, 'utf8'));
   const info = await projects.getStack();
   const inspect = () => installationEvidence(policy, services, state, first, { confirmed: true, apps: info.apps }, attemptId);
-  return { run, inspect, projects, progress, info, file, attempt, second, calls, starts, transfers, manifestPath, state };
+  return { run, inspect, projects, progress, info, file, attempt, second, calls, starts, transfers, manifestPath, state, original };
 }
+
+test('gateway review admits only the reviewed static preparation without relying on deployment progress', async t => {
+  const { run, projects, file, attempt, second, starts, transfers, calls, original } = await refusedPublication(t, { gateway: true });
+  const gatewayReview = hash('verified installed pairs and gateway upload');
+  const request = { ...original, predecessorAttemptId: attempt.attemptId, commit: second.commit };
+  const reviews = [];
+  projects.getDeployProgress = async () => assert.fail('volatile progress cannot prove a gateway refusal');
+  projects.reviewGatewayPreparation = async data => {
+    reviews.push(data);
+    return { gatewayReview };
+  };
+  const review = { reviewInstallation: attempt.attemptId };
+  const result = await run(review);
+  assert.equal(result.state, 'installation-reviewed');
+  assert.deepEqual(reviews, [request]);
+  assert.equal(request.input.stageDirectGateway, true);
+  assert.equal(request.input.stageGatewayLua, true);
+  assert.deepEqual(calls, ['prepare']);
+  const contents = await readFile(file + '.installation-review', 'utf8');
+  const evidence = JSON.parse(contents);
+  assert.equal(evidence.stageGatewayLua, true);
+  assert.deepEqual(evidence.refusal, { category: 'gateway-static', gatewayReview });
+  assert.equal(hash(JSON.stringify(evidence)), result.digest);
+  projects.reviewGatewayPreparation = async () => ({ gatewayReview: hash('changed') });
+  await assert.rejects(run(review), /review changed/);
+  projects.reviewGatewayPreparation = async () => assert.fail('apply must use the original review');
+  const retry = { retryInstallation: result.digest };
+  delete attempt.gatewayReviewable;
+  attempt.retryableInstallation = true;
+  await assert.rejects(run(retry), /gateway staging refusal/);
+  delete attempt.retryableInstallation;
+  attempt.gatewayReviewable = true;
+  const response = await run(retry);
+  assert.equal(response.state, 'prepared');
+  assert.equal(response.prepared, second.digest);
+  const successor = (await projects.listRemoteReleasePreparations()).find(a => a.predecessorAttemptId === attempt.attemptId);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).target.luaPreparation,
+    { attemptId: successor.attemptId, fileTransferId: attempt.fileTransferId });
+  await assert.rejects(run(retry));
+  assert.deepEqual(await run({}), response);
+  assert.deepEqual(calls, ['prepare', { ...request, review: result.digest, gatewayReview }]);
+  assert.equal(transfers.length, 2);
+  assert.equal(await readFile(file + '.installation-review', 'utf8'), contents);
+  assert.deepEqual(starts, []);
+});
+
+test('gateway review refuses ambiguous authority, changed gates, missing proof and failed physical checks', async t => {
+  const { run, projects, file, attempt, calls, starts, state, inspect } = await refusedPublication(t, { gateway: true });
+  projects.getDeployProgress = async () => assert.fail('gateway review never falls back to progress');
+  projects.reviewGatewayPreparation = async () => assert.fail('invalid review inputs');
+  attempt.retryableInstallation = true;
+  await assert.rejects(inspect(), /gateway staging refusal/);
+  delete attempt.retryableInstallation;
+  attempt.producer.gates[0].name = 'changed';
+  await assert.rejects(inspect(), /gateway staging refusal/);
+  attempt.producer.gates[0].name = 'typecheck';
+  state.issued.statics++;
+  await assert.rejects(inspect(), /gateway staging refusal/);
+  state.issued.statics--;
+  const review = { reviewInstallation: attempt.attemptId };
+  projects.reviewGatewayPreparation = async () => ({ gatewayReview: 'invalid' });
+  await assert.rejects(run(review), /verified gateway preparation review/);
+  projects.reviewGatewayPreparation = async () => { throw Error('changed application tree'); };
+  await assert.rejects(run(review), /changed application tree/);
+  await assert.rejects(readFile(file + '.installation-review'), { code: 'ENOENT' });
+  assert.deepEqual(calls, ['prepare']);
+  assert.deepEqual(starts, []);
+});
 
 test('installation review binds a specific refusal without recording connection details or granting a second retry', async t => {
   const { run, projects, file, attempt, second, starts, transfers, calls } = await refusedPublication(t);

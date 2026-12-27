@@ -1368,23 +1368,50 @@ fleet
     await fleetMetricsCommand();
   });
 
-// Executed under the existing host deployment lease. The CLI never accepts an arbitrary root.
-fleet
-  .command('stage-static <archive>', { hidden: true })
-  .requiredOption('--tree <sha256>', 'Portable tree digest of the admitted gateway build')
-  .option('--upload <id>', 'Receive the requested private upload')
-  .structuredAction(async (archive: string, opts: { tree: string; upload?: string }) => {
-    const { stageGatewayBuild } = await import('../infrastructure/gateway-static-selector.js');
-    const { GATEWAY_STATIC_ROOT } = await import('../services/static-carry-forward.js');
-    const { emitJson, emitSuccess, emitError } = await import('../commands/output.js');
-    try {
-      const result = await stageGatewayBuild(GATEWAY_STATIC_ROOT, archive, opts.tree, opts.upload);
-      if (!emitJson(result)) emitSuccess(result.ready ? 'Verified gateway build ' + result.digest : 'Gateway upload required');
-    } catch (error) {
-      emitError((error as Error).message);
-      process.exitCode = 1;
-    }
-  });
+// The installed CLI owns the filesystem boundary. Only typed inputs cross the host lease.
+async function fleetPreparation(run: () => Promise<unknown>) {
+  const { emitJson, emitError, isJsonMode } = await import('../commands/output.js');
+  try {
+    if (!isJsonMode()) throw Error('Fleet preparation requires --json');
+    emitJson(await run());
+  } catch (error) {
+    emitError(error);
+    process.exitCode = 1;
+  }
+}
+
+fleet.command('verify-published <payload>', { hidden: true }).allowExcessArguments(false)
+  .structuredAction(async (payload: string) => fleetPreparation(async () =>
+    (await import('../release/published-installations.js')).verifyPublishedInstallations(payload)));
+
+const staticInput = (name: string) => fleet.command(name + ' <archive>', { hidden: true }).allowExcessArguments(false)
+  .requiredOption('--uid <uid>', 'Enrolled service user ID')
+  .requiredOption('--gid <gid>', 'Enrolled service group ID');
+type StaticAccount = { uid: string; gid: string };
+staticInput('probe-static').requiredOption('--tree <sha256>', 'Admitted portable tree digest')
+  .structuredAction(async (archive: string, opts: StaticAccount & { tree: string }) => fleetPreparation(async () =>
+    (await import('../infrastructure/gateway-upload.js')).probeGatewayUpload(archive, opts)));
+
+staticInput('receive-static').requiredOption('--tree <sha256>', 'Admitted portable tree digest')
+  .requiredOption('--upload <uuid>', 'Private upload ID')
+  .requiredOption('--bytes <length>', 'Exact archive size on stdin')
+  .structuredAction(async (archive: string, opts: StaticAccount & { tree: string; upload: string; bytes: string }) =>
+    fleetPreparation(async () => (await import('../infrastructure/gateway-upload.js')).receiveGatewayUpload(archive, opts)));
+
+staticInput('review-static').requiredOption('--link <name>', 'Direct selector')
+  .requiredOption('--bytes <length>', 'Exact archive size')
+  .option('--started <timestamp>', 'Start of a protocol 1 attempt')
+  .option('--finished <timestamp>', 'Terminal refusal of the same attempt')
+  .structuredAction(async (archive: string, opts: StaticAccount & { link: string; bytes: string; started?: string; finished?: string }) =>
+    fleetPreparation(async () => {
+      const { inspectGatewayRefusal } = await import('../infrastructure/gateway-static-selector.js');
+      const { GATEWAY_STATIC_ROOT } = await import('../services/static-carry-forward.js');
+      if (opts.uid !== String(process.getuid?.()) || opts.gid !== String(process.getgid?.()) ||
+          !/^[1-9][0-9]*$/.test(opts.bytes) || (opts.started === undefined) !== (opts.finished === undefined))
+        throw Error('Invalid gateway inspection request');
+      const legacy = opts.started === undefined ? undefined : { startedAt: opts.started, finishedAt: opts.finished! };
+      return { proof: await inspectGatewayRefusal(GATEWAY_STATIC_ROOT, opts.link, archive, Number(opts.bytes), legacy) };
+    }));
 
 fleet
   .command('select-static <link> [build]', { hidden: true })

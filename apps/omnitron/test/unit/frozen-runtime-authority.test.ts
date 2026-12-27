@@ -22,7 +22,7 @@ describe('verified application execution authority', () => {
     ...runtime, target: { platform: 'linux', arch: 'x64', node: 'v22.23.4', abi: '127', libc: '2.39', executableSha256: '1'.repeat(64) },
   } };
   const login = { host: 'example.invalid', username: 'root' };
-  const recipient = { ...login, expectedHostFingerprint: 'SHA256:' + 'A'.repeat(43) };
+  const recipient = { ...login, expectedHostFingerprint: 'SHA256:' + 'A'.repeat(43), registrationId: 'fixture-host' };
   const scope = { project: 'fixture', stack: 'test', releaseId: release.releaseId, manifestSha256: release.manifestSha256, operationId: 'prepare' };
   const installation = artifact.version + '-' + createHash('sha256').update(JSON.stringify({
     origin: release, ownerPackage: runtime.root, nodeOptions: '',
@@ -65,13 +65,81 @@ describe('verified application execution authority', () => {
     Object.assign(service, { deployToNode: install });
     const input = [{ artifact: app, requestOnly: listener, nodeOptions: '' }];
     expect(await service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn()))
-      .toEqual([{ app: 'worker', directory: 'normal', requestDirectory: 'passive', treeSha256 }]);
+      .toEqual([{ app: 'worker', directory: 'normal', requestDirectory: 'passive', treeSha256, requestTreeSha256: treeSha256 }]);
     expect(service.underLease).toHaveBeenCalledOnce();
     expect(install.mock.calls.map(call => call[1])).toEqual([app, listener]);
     expect(service.signalRemoteDaemon).not.toHaveBeenCalled();
     expect(service.scpTransfer).not.toHaveBeenCalled();
     install.mockResolvedValue({ status: 'success', directory: 'alias', migrationNode: runtime.executable, treeSha256 });
     await expect(service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn())).rejects.toThrow(/separate/);
+  });
+  function publishedPair() {
+    const app = dualBootstrap('dist/bootstrap.js'), listener = dualBootstrap('dist/request-only.js');
+    const nodeOptions = '--max-old-space-size=512';
+    const directory = (origin: typeof app.release) => app.version + '-' + createHash('sha256').update(
+      JSON.stringify({ origin, ownerPackage: runtime.root, nodeOptions })).digest('hex');
+    const input = [{ artifact: app, requestOnly: listener, nodeOptions }];
+    const request = { protocol: 1, project: scope.project, releaseId: scope.releaseId, manifestSha256: scope.manifestSha256,
+      ownerSha256: preservedOwner, accountSha256: accountDigest, members: [{ app: app.app, nodeOptions }] };
+    const command = 'omnitron --json fleet verify-published ' + Buffer.from(JSON.stringify(request)).toString('base64url');
+    const member = { app: app.app, directory: directory(app.release), requestDirectory: directory(listener.release),
+      treeSha256, requestTreeSha256: '4'.repeat(64) };
+    const data = { protocol: 1, requestSha256: createHash('sha256').update(JSON.stringify(request)).digest('hex'), members: [member] };
+    return { input, command, member, data };
+  }
+  it('remeasures both canonical installations under the registered account without entering delivery', async () => {
+    const service = splitAccountFixture(true);
+    const { input, command, member, data } = publishedPair();
+    const install = vi.spyOn(service, 'deployToNode');
+    service.sshExec.mockResolvedValueOnce(JSON.stringify({ ok: true, data }));
+    const check = vi.fn();
+    await expect(service.verifyPublishedApplications(recipient, bundle, scope, input, check)).resolves.toEqual([member]);
+    expect(service.underLease).toHaveBeenCalledOnce();
+    expect(service.inspectInstalledBundle).toHaveBeenCalledTimes(2);
+    expect(check).toHaveBeenCalled();
+    expect(service.sshExec).toHaveBeenCalledOnce();
+    const target = service.sshExec.mock.calls[0][0];
+    expect(service.sshExec).toHaveBeenCalledWith(expect.objectContaining(recipient), command, expect.any(Number));
+    const guarded = service.guardedCommand(target, command, 1000).command;
+    expect(guarded).toContain('enterManagedInstance');
+    expect(guarded).toContain(JSON.stringify(account));
+    for (const effect of [install, service.sshExecData, service.emitProgress, service.migrateNodeApps,
+      service.scpTransfer, service.registerNodeApps, service.signalRemoteDaemon]) expect(effect).not.toHaveBeenCalled();
+  });
+  it('never repairs an incomplete pair or accepts drift in the account, execution owner or registration', async () => {
+    const service = splitAccountFixture(true);
+    const { input, member, data } = publishedPair();
+    const app = input[0]!.artifact;
+    const install = vi.spyOn(service, 'deployToNode');
+    const verify = (check = () => {}) => service.verifyPublishedApplications(recipient, bundle, scope, input, check);
+    await expect(service.verifyPublishedApplications(recipient, bundle, scope, [{ artifact: app, nodeOptions: '' }], vi.fn()))
+      .rejects.toThrow(/request-only/);
+    await expect(service.verifyPublishedApplications({ ...recipient, registrationId: undefined }, bundle, scope, input, vi.fn()))
+      .rejects.toThrow(/registered administrative endpoint/);
+    expect(service.underLease).not.toHaveBeenCalled();
+    service.sshExec.mockRejectedValueOnce(Error('unknown command'));
+    await expect(verify()).rejects.toThrow(/unknown command/);
+    for (const wrong of [{ ...data, protocol: 2 }, { ...data, requestSha256: accountDigest }, { ...data, members: [] },
+      ...[{ requestDirectory: member.directory }, { treeSha256: 'stale' }, { requestTreeSha256: undefined },
+        { app: 'other' }, { directory: member.directory + '-foreign' }].map(fields => ({ ...data, members: [{ ...member, ...fields }] }))]) {
+      service.sshExec.mockResolvedValueOnce(JSON.stringify({ ok: true, data: wrong }));
+      await expect(verify()).rejects.toThrow(/proof/);
+    }
+    service.sshExec.mockResolvedValue(JSON.stringify({ ok: true, data }));
+    for (const changed of [
+      { ...bundle, managed: { applicationAccount: { ...account, uid: 1003 } } },
+      { ...bundle, applicationRuntime: { ...bundle.applicationRuntime, execution: { ...runtime.execution, epoch: 4 } } },
+      { ...bundle, applicationRuntime: { ...bundle.applicationRuntime, target: { ...bundle.applicationRuntime.target, abi: '128' } } },
+    ]) {
+      service.inspectInstalledBundle.mockResolvedValueOnce(bundle).mockResolvedValueOnce(changed);
+      await expect(verify()).rejects.toThrow(/account changed|owner|target/);
+    }
+    service.sshExec.mockClear();
+    await expect(verify(() => { if (service.sshExec.mock.calls.length) throw Error('superseded'); })).rejects.toThrow(/superseded/);
+    expect(service.sshExec).toHaveBeenCalledOnce();
+    expect(install).not.toHaveBeenCalled();
+    expect(service.sshExecData).not.toHaveBeenCalled();
+    expect(service.emitProgress).not.toHaveBeenCalled();
   });
   it('stages and seals each bootstrap with its own origin and sends the launch pair only for the listener', async () => {
     const service = splitAccountFixture(true);

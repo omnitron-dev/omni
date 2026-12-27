@@ -102,7 +102,8 @@ function predecessorProof(failed, issued, declaration, original) {
   if (!original || original.digest !== undefined || (original.attemptId !== undefined && original.attemptId !== attemptId) ||
       (original.fileTransferId !== undefined && original.fileTransferId !== fileTransferId) ||
       failed.state !== 'refused' || failed.reason !== installationRefusal || failed.preparedDigest !== undefined ||
-      failed.predecessorAttemptId !== undefined || failed.installationReview !== undefined || failed.manifestSha256 !== issued.manifestSha256 ||
+      failed.predecessorAttemptId !== undefined || failed.installationReview !== undefined || failed.gatewayReview !== undefined ||
+      failed.manifestSha256 !== issued.manifestSha256 ||
       !uuid(attemptId) || !uuid(fileTransferId) || !timestamp(startedAt) || !timestamp(finishedAt) || finishedAt < startedAt ||
       issued.role !== 'candidate' || !uuid(issued.buildRun) || !/^[a-f0-9]{40}$/.test(issued.commit) ||
       !/^[a-f0-9]{40}$/.test(issued.sdk) || !digest(issued.manifestSha256) || !digest(issued.declarationsSha256) ||
@@ -118,7 +119,7 @@ function predecessorProof(failed, issued, declaration, original) {
 }
 
 async function prepare(services, scope, issued, nodeId, fileTransferId, { journal, declaration, recheck, original, intent, inspect }) {
-  const { projects, onVerified, retryInstallation, installationReview } = services;
+  const { projects, onVerified, retryInstallation, installationReview, gatewayReview } = services;
   const { release, commit, storeRoot, sourceRoot, manifestSha256, declarationsSha256 } = issued;
   const base = { ...scope, release, fileTransferId, input: { storeRoot, sourceRoot, nodeId, manifestSha256, declarationsSha256 } };
   const staged = { ...base, input: { ...base.input, stageDirectGateway: true } };
@@ -132,10 +133,13 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
   const retryJournal = journal + '.retry';
   let retry = intent;
   if ((stageLua && (!Number.isSafeInteger(issued.statics) || issued.statics < 1)) ||
+      (gatewayReview !== undefined && !stageLua) ||
       (original !== undefined && original?.identity !== identity) ||
       (retry !== undefined && (!original || retry?.identity !== identity || !timestamp(retry.requestedAt) ||
         !uuid(retry.predecessor?.attemptId) || !digest(retry.review) ||
-        (retryInstallation !== undefined && (retryInstallation !== retry.predecessor.attemptId || installationReview !== retry.review)))))
+        (retry.gatewayReview !== undefined && (!stageLua || !digest(retry.gatewayReview))) ||
+        (retryInstallation !== undefined && (retryInstallation !== retry.predecessor.attemptId ||
+          installationReview !== retry.review || gatewayReview !== retry.gatewayReview)))))
     throw Error('Release preparation inputs changed');
   const find = async () => {
     const linked = retry?.predecessor.attemptId ?? retryInstallation ?? inspect;
@@ -147,7 +151,8 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
     if (attempts.some(a => a.stageGatewayLua !== input.input.stageGatewayLua))
       throw Error('Gateway Lua staging differs from the original preparation');
     if (!retry) {
-      if (attempts.length > 1 || attempts[0]?.predecessorAttemptId !== undefined || attempts[0]?.installationReview !== undefined)
+      if (attempts.length > 1 || attempts[0]?.predecessorAttemptId !== undefined || attempts[0]?.installationReview !== undefined ||
+          attempts[0]?.gatewayReview !== undefined)
         throw Error('Ambiguous release preparation');
       return attempts[0];
     }
@@ -155,7 +160,7 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
     const next = attempts.find(a => a.predecessorAttemptId === linked);
     if (!previous || !isDeepStrictEqual(predecessorProof(previous, issued, declaration, original), retry.predecessor) ||
         attempts.length !== 2 || !next || !uuid(next.attemptId) || next.attemptId === previous.attemptId ||
-        next.manifestSha256 !== manifestSha256 || next.installationReview !== retry.review ||
+        next.manifestSha256 !== manifestSha256 || next.installationReview !== retry.review || next.gatewayReview !== retry.gatewayReview ||
         !timestamp(next.startedAt) || next.startedAt < previous.finishedAt ||
         (retry.attemptId !== undefined && (retry.attemptId !== next.attemptId || retry.startedAt !== next.startedAt)) ||
         (retry.digest !== undefined && (next.state !== 'prepared' || retry.digest !== next.preparedDigest)) ||
@@ -180,7 +185,7 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
     await recheck();
     if (!isDeepStrictEqual(original, await read(journal)) || await read(retryJournal) !== undefined)
       throw Error('The installation journal changed during review');
-    return attempt;
+    return { attempt, request: { ...input, predecessorAttemptId: inspect, commit } };
   }
   if (!attempt && !original) {
     await saveEvidence(journal, { identity });
@@ -194,16 +199,19 @@ async function prepare(services, scope, issued, nodeId, fileTransferId, { journa
   // Keep the original journal intact. Once intent is durable, even a lost
   // acknowledgement or a restart can only observe this single successor.
   if (!retry && retryInstallation !== undefined) {
-    if (attempt?.attemptId !== retryInstallation || attempt.retryableInstallation !== true)
+    if (attempt?.attemptId !== retryInstallation || (gatewayReview !== undefined
+      ? attempt.gatewayReviewable !== true || attempt.retryableInstallation !== undefined
+      : attempt.retryableInstallation !== true || attempt.gatewayReviewable !== undefined))
       throw Error('The controller has not authorized this installation retry');
     const predecessor = predecessorProof(attempt, issued, declaration, original);
     await recheck();
     getExecutionSignal()?.throwIfAborted();
-    retry = { identity, predecessor, review: installationReview, requestedAt: new Date().toISOString() };
+    const review = { review: installationReview, ...(gatewayReview !== undefined && { gatewayReview }) };
+    retry = { identity, predecessor, ...review, requestedAt: new Date().toISOString() };
     await saveEvidence(retryJournal, retry);
     getExecutionSignal()?.throwIfAborted();
     try {
-      await projects.retryPublishedApplications({ ...input, predecessorAttemptId: predecessor.attemptId, commit, review: installationReview });
+      await projects.retryPublishedApplications({ ...input, predecessorAttemptId: predecessor.attemptId, commit, ...review });
     }
     catch {
       // The operation can outlive this connection. Only the linked pair is authoritative.
@@ -303,10 +311,11 @@ async function delivery(profile, issued, destination, services, notify, inspectA
   const journal = issued.storeRoot + '.delivery-' + key;
   const execute = async () => {
     const [original, intent] = await Promise.all([read(journal + '.prepared'), read(journal + '.prepared.retry')]);
-    const requested = services.retryInstallation !== undefined || services.installationReview !== undefined;
+    const requested = services.retryInstallation !== undefined || services.installationReview !== undefined || services.gatewayReview !== undefined;
     const observeOnly = inspectAttemptId !== undefined || requested || intent !== undefined;
     if (inspectAttemptId !== undefined && intent !== undefined) throw Error('Installation retry already recorded');
-    if (requested && (!uuid(services.retryInstallation) || !digest(services.installationReview)))
+    if (requested && (!uuid(services.retryInstallation) || !digest(services.installationReview) ||
+        (services.gatewayReview !== undefined && !digest(services.gatewayReview))))
       throw Error('Expected a reviewed installation refusal');
     if (observeOnly && !digest(original?.identity))
       throw Error('Installation retry requires the original preparation journal');

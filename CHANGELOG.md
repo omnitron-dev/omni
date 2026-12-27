@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.40] - 2026-12-27
+
 ### Added
 
 - Console groups controller and project tasks in the sidebar and command palette. The Backups page shows coverage and searchable archive records with their source and date.

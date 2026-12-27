@@ -32,7 +32,7 @@ async function setup(context, grants, readings = {}) {
       };
     },
     'OmnitronNodes.getNodeDaemonHealth': ({ nodeId }) => ({
-      nodeId, reachable: true, error: null, answer: { apps: { [handle]: { status: 'healthy', checks: [] } } },
+      nodeId, reachable: true, error: null, answer: { timestamp: Date.now(), overall: 'healthy', apps: { [handle]: { status: 'healthy', checks: [] } } },
     }),
     'OmnitronLogs.queryLogs': { entries: [], total: 0, byLevel: [] },
     ...readings,
@@ -77,6 +77,97 @@ test('node applications open by registry ID and retain the selected runtime thro
   const statusReads = reads.filter(([method]) => method === 'getNodeDaemonStatus');
   expect(statusReads.length).toBeGreaterThan(0);
   expect(statusReads.every(([, id]) => id === 'worker-west')).toBe(true);
+});
+
+test('phone node applications filter by check and PID, then expand failing checks without losing focus', async ({ page, context, url }) => {
+  const other = 'sample/deployed/logger';
+  const app = { generation: 'second', status: 'online', memory: 1024, cpu: 0, restarts: 0, uptime: 1200, instances: 1 };
+  const detail = 'Error from ' + 'queue-producer-'.repeat(9);
+  const reads = await setup(context, ['OmnitronNodes.getNodeDaemonStatus', 'OmnitronNodes.getNodeDaemonHealth', 'OmnitronLogs.queryLogs'], {
+    'OmnitronNodes.getNodeDaemonStatus': ({ nodeId }) => ({
+      nodeId, reachable: true, answer: { version: '1.2', pid: 98, uptime: 10000, totalCpu: 0, totalMemory: 2048,
+        build: { commit: backendCommit, dirty: false }, apps: [
+          { ...app, name: other, pid: 345, port: 4001 }, { ...app, name: handle, pid: 342, port: 4000 },
+        ] },
+    }),
+    'OmnitronNodes.getNodeDaemonHealth': ({ nodeId }) => ({
+      nodeId, reachable: true, answer: { timestamp: Date.now(), overall: 'unhealthy', apps: {
+        [other]: { generation: 'second', status: 'healthy', checks: [] },
+        [handle]: { generation: 'second', status: 'unhealthy', checks: [
+          { name: handle + '/cache', status: 'pass' },
+          { name: handle + '/queue', status: 'warn' },
+          { name: handle + '/database', status: 'fail', message: detail },
+        ] },
+      } },
+    }),
+  });
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto(url + path);
+  const checks = page.getByRole('button', { name: 'Checks for ' + handle });
+  await expect(checks).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByText(detail)).toHaveCount(0);
+  await page.keyboard.press('/');
+  const search = page.getByRole('textbox', { name: 'Search node applications' });
+  await expect(search).toBeFocused();
+  await search.fill('database 342');
+  await expect(page.getByText(other)).toHaveCount(0);
+  const attention = page.getByRole('button', { name: 'Needs attention (1)' });
+  await attention.press('Enter');
+  await search.press('Escape');
+  await expect(search).toHaveValue('');
+  await expect(search).toBeFocused();
+  await expect(attention).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText(other)).toHaveCount(0);
+  await checks.press('Enter');
+  await expect(checks).toBeFocused();
+  await expect(checks).toHaveAttribute('aria-expanded', 'true');
+  const region = page.getByRole('region', { name: 'Readiness of ' + handle });
+  await expect(region).toContainText(/fail.*database.*warn.*queue.*pass.*cache/);
+  await expect(region.getByText(detail)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'View logs for ' + handle })).toHaveAttribute('href', '/logs?app=sample%2Fdeployed%2Freader&node=worker-west');
+  for (const area of [page.getByRole('main'), page.getByRole('region', { name: 'Applications on this node' }),
+    page.getByRole('region', { name: 'Omnitron roles' })]) {
+    expect(await area.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await page.keyboard.press('Space');
+  await expect(checks).toBeFocused();
+  await expect(region).toHaveCount(0);
+  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await expect(search).toBeFocused();
+  await expect(page.getByText(other)).toBeVisible();
+  expect(reads.every(([, id]) => id === 'worker-west')).toBe(true);
+});
+
+test('a new PID on a legacy node retires pending health, even when the old response arrives last', async ({ page, context, url }) => {
+  let pid = 20;
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const reads = await setup(context, ['OmnitronNodes.getNodeDaemonStatus', 'OmnitronNodes.getNodeDaemonHealth'], {
+    'OmnitronNodes.getNodeDaemonStatus': ({ nodeId }) => ({
+      nodeId, reachable: true, answer: { version: '1.1', pid: 101, totalCpu: 0, totalMemory: 1024,
+        apps: [{ name: handle, status: 'online', memory: 1024, pid, cpu: 0, restarts: 0, uptime: 1000 }] },
+    }),
+    'OmnitronNodes.getNodeDaemonHealth': async ({ nodeId }) => {
+      const old = pid === 20;
+      if (old) await delayed;
+      const status = old ? 'healthy' : 'unhealthy';
+      return { nodeId, reachable: true, answer: { timestamp: Date.now(), overall: status, apps: { [handle]: { status, checks: [] } } } };
+    },
+  });
+  await page.goto(url + path);
+  await expect(page.getByText('Health: checking')).toBeVisible();
+  await expect.poll(() => reads.some(([method]) => method === 'getNodeDaemonHealth')).toBe(true);
+  pid = 21;
+  await page.getByRole('button', { name: 'Refresh node applications' }).click();
+  await expect(page.getByText('PID 21')).toBeVisible();
+  await expect(page.getByText('Health: unhealthy')).toBeVisible();
+  const response = page.waitForResponse(async reply => reply.url().endsWith('/netron/invoke') &&
+    (await reply.json()).data?.answer?.overall === 'healthy');
+  release();
+  await response;
+  await expect(page.getByText('Health: unhealthy')).toBeVisible();
+  await expect(page.getByText('Health: healthy')).toHaveCount(0);
+  await expect(page.getByRole('link', { name: /View logs/ })).toHaveCount(0);
 });
 
 test('a status-only node link reads just that runtime and exposes an unknown registry ID', async ({ page, context, url }) => {

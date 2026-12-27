@@ -29,8 +29,7 @@ import { alpha, useTheme, type Theme } from '@mui/material/styles';
 
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { EmptyContent } from '@omnitron-dev/prism/components/empty-content';
-import { TableViewport } from '@omnitron-dev/prism/components/table';
-import { Table, TableBody, TableCell, TableHead, TableRow } from '@mui/material';
+import { NodeApps } from 'src/components/node-applications';
 import { FormAlert } from '@omnitron-dev/prism/components/alert';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
 import { useSnackbar } from '@omnitron-dev/prism/components/snackbar';
@@ -47,10 +46,7 @@ import { isAccessDenied } from 'src/utils/rpc-error';
 import { directoryCheck, matchesNode, type DirectoryCheck, verdictOf, omnitronVerdict, firstReason, clusterDisagreement, clusterAuthorityProblems, clusterParticipation, type LayerVerdict } from 'src/utils/node-diagnosis';
 import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { RowActions, type RowAction } from 'src/components/row-actions';
-import { runtimeRoleVersions } from '@omnitron-dev/omnitron/dto/services';
 import { meshReading, syncFinding, syncSeverity, syncWords, syncProgressWords, historyWords } from '@omnitron-dev/omnitron/sync-reading';
-import { appsMemoryOf } from 'src/utils/daemon-memory';
-import { logHref } from 'src/utils/log-location';
 import { useRealtimeStore } from 'src/stores/realtime.store';
 import {
   PlusIcon,
@@ -534,141 +530,6 @@ function HistoryRow({ row, isLocal }: { row: HealthCheckRow; isLocal: boolean })
           {reason}
         </Typography>
       )}
-    </Box>
-  );
-}
-
-/**
- * What the node's own titan-health says.
- *
- * Every omnitron daemon runs `TitanHealthModule` and answers `Health@1.0.0`
- * with titan's built-in indicators — memory, event loop, disk, database,
- * redis — plus the two omnitron registers, docker and the apps it supervises.
- * Every remote node has had all of it since it was provisioned, and this
- * console never asked: its `health` client is bound to `daemonClient.daemon`,
- * so it only ever spoke to the daemon it was connected to.
- *
- * `reachable: false` is rendered as NOT ASKED, with the reason, and never as
- * a verdict. A node outside the mesh has reported nothing; saying "unhealthy"
- * about silence is how an operator ends up restarting a node that was fine.
- */
-/**
- * What the node is actually running.
- *
- * Every other reading on this page answers "can we reach it" or "is it
- * well". None of them said what was ON it — so a node with six applications
- * deployed, migrated and started looked exactly like a node with none, and
- * the only way to find out was to open an SSH session.
- *
- * Asked over the mesh, like the indicators beside it: the node answers
- * `OmnitronDaemon.status` about itself, and `reachable: false` carries the
- * reason rather than an empty list, because "we could not ask" and "it runs
- * nothing" are not the same sentence.
- */
-function NodeRuntimeRoles({ status }: { status: DaemonStatusDto }) {
-  const roles = runtimeRoleVersions(status);
-  return (
-    <TableViewport label="Omnitron roles">
-      <Table size="small" aria-label="Omnitron roles">
-        <TableHead><TableRow>
-          <TableCell>Role</TableCell><TableCell>Package version</TableCell><TableCell>PID</TableCell><TableCell>Git commit</TableCell>
-        </TableRow></TableHead>
-        <TableBody>{Object.entries(roles).map(([name, role]) => role && (
-          <TableRow key={name}>
-            <TableCell component="th" scope="row">{name}</TableCell>
-            <TableCell>{role.version ?? 'Not reported'}</TableCell>
-            <TableCell>{role.pid}</TableCell>
-            <TableCell sx={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }}>
-              {role.commit ?? (role.unstamped ? 'Unstamped' : 'Not reported')}
-              {role.dirty && <Typography component="span" variant="caption" color="warning.main"> · uncommitted changes</Typography>}
-            </TableCell>
-          </TableRow>
-        ))}</TableBody>
-      </Table>
-    </TableViewport>
-  );
-}
-
-function NodeApps({ data, health }: {
-  data: INodeDaemonAnswer<DaemonStatusDto> | null;
-  health: INodeDaemonAnswer<AggregatedHealthDto> | null;
-}) {
-  if (!data) {
-    return (
-      <Typography variant="body2" sx={{ py: 1, color: 'text.secondary' }}>
-        Not read.
-      </Typography>
-    );
-  }
-
-  if (!data.reachable || !data.answer) {
-    return (
-      <Stack direction="row" spacing={1} sx={{ py: 1, alignItems: 'baseline' }}>
-        <Chip size="small" label="not asked" variant="outlined" sx={{ height: 20, fontSize: 11 }} />
-        <Typography variant="caption" sx={{ color: 'text.secondary', fontFamily: 'monospace' }}>
-          {data.error ?? 'no reason given'}
-        </Typography>
-      </Stack>
-    );
-  }
-
-  const status = data.answer;
-  const tone = (st: string) =>
-    st === 'online' ? 'success' : st === 'starting' ? 'warning' : st === 'stopped' ? 'default' : 'error';
-
-  return (
-    <Box sx={{ py: 0.5 }}>
-      <NodeRuntimeRoles status={status} />
-      {status.apps.length === 0 ? <Typography variant="body2" sx={{ py: 1, color: 'text.secondary' }}>
-        The node answered and is running no applications.
-      </Typography> : <Typography variant="caption" sx={{ display: 'block', my: 1, color: 'text.secondary' }}>
-        {status.apps.filter(app => app.status === 'online').length} of {status.apps.length} online · {status.totalCpu.toFixed(1)}% CPU ·{' '}
-        {(appsMemoryOf(status) / 1024 / 1024).toFixed(0)} MB
-      </Typography>}
-      {status.apps.map((app) => (
-        <Box key={app.name}>
-        <Stack
-          direction="row"
-          spacing={1}
-          useFlexGap
-          sx={{ py: 0.5, alignItems: 'baseline', flexWrap: 'wrap' }}
-        >
-          <Chip
-            size="small"
-            label={app.status}
-            color={tone(app.status) as 'success' | 'warning' | 'error' | 'default'}
-            sx={{ height: 20, fontSize: 11 }}
-          />
-          <Typography variant="body2" sx={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }}>
-            {app.name}
-          </Typography>
-          <Can permission="OmnitronLogs.queryLogs"><Button component={RouterLink} to={logHref(app.name, data.nodeId === 'local' ? undefined : data.nodeId)} size="small"
-            aria-label={`View logs for ${app.name}`}>
-            Logs
-          </Button></Can>
-          <Typography variant="caption" sx={{ color: 'text.secondary', fontFamily: 'monospace' }}>
-            {[
-              app.pid ? `pid ${app.pid}` : null,
-              app.port ? `:${app.port}` : null,
-              app.uptime > 0 ? `up ${formatUptime(app.uptime)}` : null,
-              app.restarts > 0 ? `${app.restarts} restarts` : null,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </Typography>
-        </Stack>
-        <Can permission="OmnitronNodes.getNodeDaemonHealth"><Typography variant="caption" sx={{ display: 'block', color: 'text.secondary' }}>
-          Health: {health?.answer?.apps[app.name]?.status ?? 'not read'}
-          {health?.error ? ` — ${health.error}` : ''}
-        </Typography>
-        {health?.answer?.apps[app.name]?.checks.map((check) => (
-          <Typography key={check.name} variant="caption" sx={{ display: 'block', pl: 1,
-            color: check.status === 'fail' ? 'error.main' : check.status === 'warn' ? 'warning.main' : 'text.secondary' }}>
-            {check.status} · {check.name}{check.message ? ` — ${check.message}` : ''}
-          </Typography>
-        ))}</Can>
-        </Box>
-      ))}
     </Box>
   );
 }
@@ -1812,21 +1673,33 @@ function nodeReply<T extends { nodeId: string }>(nodeId: string, reply: T) {
 function NodeApplicationsPage({ nodeId }: { nodeId: string }) {
   const { can } = useAccess();
   const canReadNode = can('OmnitronNodes.getNode');
+  const canReadApps = can('OmnitronNodes.getNodeDaemonStatus');
   const canReadHealth = can('OmnitronNodes.getNodeDaemonHealth');
   const identity = usePolledResource(() => nodesRpc.getNode({ id: nodeId }), {
     enabled: Boolean(nodeId) && canReadNode, intervalMs: 30_000,
   });
   const status = usePolledResource(async () => nodeReply(nodeId, await nodesRpc.getNodeDaemonStatus({ nodeId })), {
-    enabled: Boolean(nodeId), intervalMs: 5_000,
+    enabled: Boolean(nodeId) && canReadApps, intervalMs: 5_000,
   });
-  const hasApps = status.data?.reachable && Boolean(status.data.answer?.apps.length);
+  const apps = !status.error && status.data?.reachable ? status.data.answer?.apps : null;
+  const canProbe = canReadHealth && canReadApps && Boolean(apps?.length);
+  // A late answer for the previous inventory must never describe a replacement,
+  // even on older daemons that report PIDs without launch generations.
+  const launches = canProbe ? JSON.stringify(apps?.map(app =>
+    JSON.stringify([app.name, app.generation, app.pid, app.status])).sort()) : null;
   const health = usePolledResource(async () => nodeReply(nodeId, await nodesRpc.getNodeDaemonHealth({ nodeId })), {
-    enabled: Boolean(hasApps) && canReadHealth, intervalMs: 5_000,
+    enabled: canProbe, intervalMs: 5_000, resourceKey: launches,
   });
-  const name = canReadNode && identity.data?.id === nodeId ? identity.data?.name : undefined;
+  const name = canReadNode && !identity.error && identity.data?.id === nodeId ? identity.data?.name : undefined;
   return (
     <Stack spacing={2} sx={{ minWidth: 0 }}>
       <Breadcrumbs heading={nodeId ? `Applications on ${name ?? nodeId}` : 'Node applications'}
+        action={nodeId && canReadApps && <Tooltip title="Refresh node applications">
+          <IconButton aria-label="Refresh node applications" data-console-command="refresh"
+            onClick={() => { void status.refresh(); if (canProbe) void health.refresh(); }}>
+            <RefreshIcon />
+          </IconButton>
+        </Tooltip>}
         links={[
           { name: 'Nodes', ...(can('OmnitronNodes.listNodes') && { href: '/nodes' }) },
           ...(nodeId ? [{ name: name ?? nodeId }] : []),
@@ -1838,8 +1711,9 @@ function NodeApplicationsPage({ nodeId }: { nodeId: string }) {
           {status.error && <FormAlert severity="warning">
             Application inventory unavailable. {status.error}{status.data && ' Showing the last response from this node.'}
           </FormAlert>}
-          {status.data && <NodeApps data={status.data} health={canReadHealth && !health.error ? health.data : null} />}
-          {hasApps && canReadHealth && health.error && <FormAlert severity="warning">Application health unavailable. {health.error}</FormAlert>}
+          {canReadApps && status.data && <NodeApps data={status.data} health={canProbe && !health.error ? health.data : null}
+            checking={canProbe && health.loading} />}
+          {canProbe && health.error && <FormAlert severity="warning">Application health unavailable. {health.error}</FormAlert>}
         </>}
     </Stack>
   );

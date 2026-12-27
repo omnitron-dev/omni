@@ -187,7 +187,23 @@ In **Nodes**, press `/` to search by name, registry ID, host, tag, runtime or ve
 
 Open **Diagnostics** to distinguish a stopped daemon from an unanswered probe. A remote check expires after five minutes. A skipped SSH check is normal when the controller probes over Netron. The dialog shows the recorded check plus the live readings and history your account can read. **Check now** refreshes the selected host. If it leaves the filtered view, closing the dialog returns focus to search.
 
-Open **Applications** on a node to see the processes reported by a particular node. The address is `/nodes?node=<registry-id>`. The inventory requires `OmnitronNodes.getNodeDaemonStatus`. Health and logs use their respective read permissions. A log link carries the application handle and node ID. Back returns to that node's inventory.
+Open **Applications** on a node to see its processes at `/nodes?node=<registry-id>`.
+Press `/` to search across all pages. Combine words from a handle, status,
+PID, port or check name. **Needs attention** narrows the results to process
+errors, failed or warning checks, degraded or unhealthy applications and
+running processes with unverified health. Escape in the search field clears
+the text and keeps this filter. **Clear filters** resets both.
+
+Select the count of passed checks with Enter or Space to see failures first.
+The same view is available in node diagnostics. A report expires after 30
+seconds. A different launch, node or missing report leaves health unverified.
+On older nodes without launch IDs, a new PID retires the previous reading.
+Use **Refresh node applications** to request fresh readings.
+
+Inventory requires `OmnitronNodes.getNodeDaemonStatus`. Without health read
+access, **Needs attention** uses process errors alone. **Logs** requires log
+read access and opens the exact process handle on the selected node. Back
+returns to that node’s inventory.
 
 **Pipelines** reads system automation definitions and run history independently.
 In Pipelines and Alerts, zero means a successful empty reading. A dash means

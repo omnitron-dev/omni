@@ -154,6 +154,8 @@ For server-rendered links, import `useDocSidebarScroll` from `@omnitron-dev/pris
 
 ## Research documents and authoring
 
+`KnowledgeGraph` in `@omnitron-dev/prism/components/knowledge-graph` shares the selection between the map and its searchable index. Import `@omnitron-dev/prism/components/knowledge-graph/styles.css` once. The expanded dialog uses the visible graph title as its accessible name. Escape and the close button return keyboard focus to the expand button. Translate these controls with `labels.title`, `labels.expand` and `labels.collapse`.
+
 For private messages, import `Markdown` from `@omnitron-dev/prism/components/content-renderer` and select `embeddedMedia="text"`. Prism renders image descriptions and keeps ordinary links available for the reader to open. Markdown and HTML message bodies follow the same sanitized rendering path. The default `inline` mode displays images for authored content. Import `@omnitron-dev/prism/components/content-renderer/styles.css` once for syntax highlighting.
 
 `@omnitron-dev/prism/components/research` exports `ResearchDocument`, `parseResearchMarkdown` and validated widget definitions. Import `@omnitron-dev/prism/components/research/styles.css` once. The renderer supports GFM, heading anchors, admonitions, tabs, KaTeX and strict Mermaid diagrams.

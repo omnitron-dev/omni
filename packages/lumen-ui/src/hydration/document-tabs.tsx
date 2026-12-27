@@ -10,10 +10,38 @@ interface DocumentPanel {
 interface TabPreference { key: string; value: string }
 const syncEvent = 'lumen:document-tab-change';
 
+function shareSelection(group: HTMLElement, value: string) {
+  const key = group.dataset.syncKey;
+  if (key) group.ownerDocument.dispatchEvent(new CustomEvent<TabPreference>(syncEvent, { detail: { key, value } }));
+}
+
 function fragmentTarget(doc: Document): HTMLElement | null {
   const hash = doc.defaultView?.location.hash;
   if (!hash) return null;
   try { return doc.getElementById(decodeURIComponent(hash.slice(1))); } catch { return null; }
+}
+
+function initialSelection(group: HTMLElement, panels: DocumentPanel[]): number {
+  const doc = group.ownerDocument;
+  const { syncKey } = group.dataset;
+  // The strip is a sibling of the static panels. Hiding the one the reader
+  // has already entered would lose focus before the first interactive paint.
+  for (const target of [doc.activeElement, fragmentTarget(doc)]) {
+    if (!target) continue;
+    const own = panels.findIndex(panel => panel.section.contains(target));
+    if (own >= 0) return own;
+    // A matching group may mount in the same commit, before either strip
+    // has published its active value.
+    if (!syncKey) continue;
+    const other = target.closest<HTMLElement>('.lumen-tabs > .lumen-tab-item');
+    if (other?.parentElement?.dataset.syncKey !== syncKey) continue;
+    const shared = panels.findIndex(panel => panel.value === other.dataset.value);
+    if (shared >= 0) return shared;
+  }
+  if (!syncKey) return 0;
+  const peer = Array.from(doc.querySelectorAll<HTMLElement>('.lumen-tabs[data-active-value]'))
+    .find(item => item !== group && item.dataset.syncKey === syncKey);
+  return Math.max(0, panels.findIndex(panel => panel.value === peer?.dataset.activeValue));
 }
 
 /** Enhance just the controls. Panel DOM belongs to the document, including its links and islands. */
@@ -35,17 +63,11 @@ export function DocumentTabs(): React.JSX.Element {
       if (!heading) return;
       items.push({ section, heading, value: section.dataset.value ?? heading.textContent ?? '' });
     }
-    const doc = container.ownerDocument;
-    const anchor = fragmentTarget(doc);
-    const peer = container.dataset.syncKey && Array.from(doc.querySelectorAll<HTMLElement>('.lumen-tabs[data-active-value]'))
-      .find(item => item !== container && item.dataset.syncKey === container.dataset.syncKey);
-    const anchored = items.findIndex(item => anchor && item.section.contains(anchor));
-    const anchorPanel = anchor?.closest<HTMLElement>('.lumen-tab-item');
-    const anchorGroup = anchorPanel?.parentElement;
-    const anchorValue = container.dataset.syncKey && anchorGroup?.dataset.syncKey === container.dataset.syncKey
-      ? anchorPanel?.dataset.value : undefined;
-    const synced = items.findIndex(item => item.value === (anchorValue ?? (peer && peer.dataset.activeValue)));
-    setSelected(anchored >= 0 ? anchored : Math.max(0, synced));
+    const index = initialSelection(container, items);
+    const active = items[index];
+    // Already interactive peers may have mounted before the user entered this panel.
+    if (active?.section.contains(container.ownerDocument.activeElement)) shareSelection(container, active.value);
+    setSelected(index);
     setPanels(items);
   }, []);
 
@@ -87,7 +109,7 @@ export function DocumentTabs(): React.JSX.Element {
       const index = panels.findIndex(item => anchor && item.section.contains(anchor));
       if (index >= 0) {
         setSelected(index);
-        if (syncKey) doc.dispatchEvent(new CustomEvent<TabPreference>(syncEvent, { detail: { key: syncKey, value: panels[index]!.value } }));
+        shareSelection(group, panels[index]!.value);
       }
     };
     if (syncKey) doc.addEventListener(syncEvent, onSync);
@@ -101,7 +123,7 @@ export function DocumentTabs(): React.JSX.Element {
   function select(value: string) {
     const index = Number(value);
     setSelected(index);
-    if (syncKey) group?.ownerDocument.dispatchEvent(new CustomEvent<TabPreference>(syncEvent, { detail: { key: syncKey, value: panels[index]!.value } }));
+    if (group) shareSelection(group, panels[index]!.value);
   }
 
   return <div ref={strip}>{panels.length > 0 && <Tabs

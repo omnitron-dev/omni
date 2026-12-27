@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Lumen keeps focused links visible when document tabs activate and avoids moving a pressed link before its click.
+- Prism names the expanded knowledge graph dialog from its title and returns keyboard focus to the opener when it closes.
+- `xec check-ui-versions` finishes writing the full inventory to a pipe before reporting an incomplete check.
+
 ## [0.4.39] - 2026-12-26
 
 ### Added

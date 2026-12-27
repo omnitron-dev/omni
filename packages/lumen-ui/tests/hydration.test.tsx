@@ -48,6 +48,44 @@ describe('Hydration Runtime & Triggers', () => {
     cleanup();
   });
 
+  it.each(['focus', 'late focus', 'fragment'])('keeps the reader’s %s in a later panel when document tabs activate', async source => {
+    container.innerHTML = toHtmlSsr({
+      frontmatter: {}, toc: [], diagnostics: [],
+      children: ['manager', 'other', 'manager'].map(syncKey => ({
+        type: 'tabs', syncKey, children: ['pnpm', 'npm'].map(label => ({
+          type: 'tabItem', label, children: [{ type: 'link', url: '#' + label, children: [{ type: 'text', value: label }] }],
+        })),
+      })),
+    });
+    const groups = [...container.querySelectorAll<HTMLElement>('.lumen-tabs')];
+    const strips = container.querySelectorAll<HTMLElement>('[data-widget="LumenDocumentTabs"]');
+    for (const strip of strips) strip.dataset.hydrate = 'onactivate';
+    const link = groups[2]!.querySelector<HTMLAnchorElement>('a[href="#npm"]')!;
+    link.id = 'install-npm';
+    const previous = location.href;
+    const root = createRoot(container.appendChild(document.createElement('div')));
+    try {
+      if (source === 'fragment') history.replaceState(null, '', '#install-npm');
+      await act(async () => root.render(<LumenShell />));
+      if (source === 'late focus') {
+        await act(async () => { strips[0]!.dispatchEvent(new Event('activate')); });
+        expect(groups[0]!.dataset.activeValue).toBe('pnpm');
+      }
+      if (source !== 'fragment') link.focus();
+      await act(async () => {
+        for (const strip of strips) strip.dispatchEvent(new Event('activate'));
+      });
+      expect(groups.map(group => group.querySelector('[role="tab"][aria-selected="true"]')?.textContent))
+        .toEqual(['npm', 'pnpm', 'npm']);
+      expect(link.isConnected).toBe(true);
+      expect(link.closest('[hidden]')).toBeNull();
+      if (source !== 'fragment') expect(document.activeElement).toBe(link);
+    } finally {
+      await act(async () => root.unmount());
+      history.replaceState(null, '', previous);
+    }
+  });
+
   it('triggers custom event handler', () => {
     const el = document.createElement('div');
     container.appendChild(el);

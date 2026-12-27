@@ -1,7 +1,7 @@
 'use client';
 
 import { DocSidebar } from '../doc-layout/doc-sidebar.js';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ReactFlow,
   BaseEdge,
@@ -18,6 +18,7 @@ import {
 } from '@xyflow/react';
 import Box from '@mui/material/Box';
 import Chip from '@mui/material/Chip';
+import { useOverlayFocusReturn } from '../../core/hooks/use-overlay-focus-return.js';
 import { PanelLayout } from '../../layouts/panel-layout.js';
 import Dialog from '@mui/material/Dialog';
 import Button from '@mui/material/Button';
@@ -215,6 +216,10 @@ export function KnowledgeGraph({
   const theme = useTheme(),
     labels = useMemo(() => ({ ...defaultKnowledgeGraphLabels, ...overrides }), [overrides]);
   const [expanded, setExpanded] = useState(false);
+  const titleId = useId();
+  // The inline graph unmounts while expanded. Restore to the new opener.
+  const expandRef = useRef<HTMLButtonElement>(null);
+  useOverlayFocusReturn(expanded, { returnFocusRef: expandRef });
   const [query, setQuery] = useState(''),
     [selected, setSelected] = useState<KnowledgeSelection>(),
     [focus, setFocus] = useState<KnowledgeSelection>(),
@@ -386,7 +391,7 @@ export function KnowledgeGraph({
       ]}
     >
       <header className="prism-knowledge__header">
-        <strong>{labels.title}</strong>
+        <strong id={titleId}>{labels.title}</strong>
         <span>
           {projection.entities.length + projection.relations.length} / {projection.total}
         </span>
@@ -406,7 +411,7 @@ export function KnowledgeGraph({
         >
           {labels.list}
         </Button>
-        <Button type="button" onClick={() => setExpanded((v) => !v)}>
+        <Button ref={expanded ? undefined : expandRef} type="button" onClick={() => setExpanded((v) => !v)}>
           {expanded ? labels.collapse : labels.expand}
         </Button>
       </header>
@@ -536,7 +541,7 @@ export function KnowledgeGraph({
     </Box>
   );
   return expanded ? (
-    <Dialog open fullScreen onClose={() => setExpanded(false)} aria-label={labels.title}>
+    <Dialog open fullScreen disableRestoreFocus onClose={() => setExpanded(false)} aria-labelledby={titleId}>
       {content}
     </Dialog>
   ) : (

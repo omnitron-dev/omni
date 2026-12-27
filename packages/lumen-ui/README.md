@@ -5,7 +5,7 @@ React components for Lumen documentation: navigation, document blocks, search an
 ## Capabilities
 
 - A shared document shell and selective island activation.
-- Document tabs preserve labelled sections in static HTML. The shell adds Prism tabs with keyboard selection, fragment navigation and optional same-page synchronization through `syncKey`.
+- Document tabs preserve labelled sections in static HTML. The shell adds Prism tabs with keyboard selection, fragment navigation and optional same-page synchronization through `syncKey`. When the controls activate, a panel that already contains keyboard focus takes priority over the URL fragment. The shell waits for a held press to finish before collapsing sections that could move its target.
 - Navigation, mathematical blocks, code examples and reference cards.
 - Pagefind and Netron search adapters. Search uses the shared Prism dialog for its portal, keyboard focus, Escape handling and focus restoration. Its viewport-bounded frame stays stable while queries change; results scroll independently through Prism's scrollbar. Arrow keys move between the query and results. Pending results are inert, and superseded responses cannot replace the current query.
 - Navbar menus, selectors, search fields and playground controls use Prism/MUI components and the host theme. Keep host CSS focused on layout and prose rather than overriding control states.

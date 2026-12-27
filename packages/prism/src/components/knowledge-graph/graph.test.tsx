@@ -3,6 +3,24 @@ import { describe, expect, it, vi } from 'vitest';
 import { createTheme, ThemeProvider } from '@mui/material/styles';
 import { KnowledgeGraph } from './graph.js';
 describe('knowledge workspace controls', () => {
+  it('restores the opener and preserves the index selection after closing a localized dialog', async () => {
+    render(
+      <KnowledgeGraph
+        labels={{ title: 'Карта знаний', expand: 'Развернуть' }}
+        data={{ entities: [{ id: 'a', label: 'Alpha', kind: 'claim' }], relations: [] }}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Index' }));
+    fireEvent.click(screen.getByRole('button', { name: 'claim Alpha' }));
+    const expand = () => screen.getByRole('button', { name: 'Развернуть' });
+    expand().focus();
+    fireEvent.click(expand());
+    const dialog = screen.getByRole('dialog', { name: 'Карта знаний' });
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(expand()));
+    expect(screen.getByRole('button', { name: 'claim Alpha' }).getAttribute('aria-current')).toBe('true');
+  });
+
   it('retains accessible theme controls, filtering and selection in index view', () => {
     render(
       <ThemeProvider theme={createTheme({ shape: { borderRadius: 3 } })}>

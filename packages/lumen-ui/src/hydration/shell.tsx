@@ -91,10 +91,15 @@ function discoverIsland(element: HTMLElement, previous?: DiscoveredIsland): Disc
 }
 
 /** Mount the portal only when the preview can yield its active interaction. */
-function IslandPortal({ host, gestures, children }: { host: HTMLElement; gestures: IslandGestures; children: ReactNode }) {
+function IslandPortal({ host, gestures, pressScope = host, children }: {
+  host: HTMLElement;
+  gestures: IslandGestures;
+  pressScope?: HTMLElement;
+  children: ReactNode;
+}) {
   const fallback = useRef<Node[] | null>(null);
   if (fallback.current === null) fallback.current = Array.from(host.childNodes);
-  const [waiting, setWaiting] = useState<'press' | 'focus' | null>(() => gestures.active(host) ? 'press' : null);
+  const [waiting, setWaiting] = useState<'press' | 'focus' | null>(() => gestures.active(pressScope) ? 'press' : null);
   useLayoutEffect(() => {
     const previous = (fallback.current ?? []).filter(node => node.parentNode === host);
     if (waiting) {
@@ -102,7 +107,7 @@ function IslandPortal({ host, gestures, children }: { host: HTMLElement; gesture
       // drawer), keep the original menu usable until focus leaves it.
       let disposed = false;
       const retry = () => {
-        if (disposed || gestures.active(host)) return;
+        if (disposed || gestures.active(pressScope)) return;
         if (waiting === 'focus' && previous.some(node => node.contains(host.ownerDocument.activeElement))) return;
         setWaiting(null);
       };
@@ -118,11 +123,11 @@ function IslandPortal({ host, gestures, children }: { host: HTMLElement; gesture
     }
     // Recheck at commit. A lazy render may have started before the press.
     // Abort the speculative mount before paint, leaving all SSR nodes intact.
-    if (previous.length && gestures.active(host)) setWaiting('press');
+    if ((previous.length || pressScope !== host) && gestures.active(pressScope)) setWaiting('press');
     else if (previous.length && !replacePreview(host, previous)) setWaiting('focus');
     else fallback.current = [];
     return undefined;
-  }, [host, gestures, waiting]);
+  }, [host, gestures, pressScope, waiting]);
   return waiting ? null : createPortal(children, host);
 }
 
@@ -139,7 +144,11 @@ const ActiveIsland = React.memo(function IslandContent({ item, Component, gestur
         <p className="lumen-island-error" role="alert">{item.componentName} could not render. {error.message}</p>
       </IslandPortal>}>
       <Suspense fallback={null}>
-        <IslandPortal host={item.element} gestures={gestures}>{React.createElement(Component, item.props)}</IslandPortal>
+        {/* Collapsing static tab panels can move a pressed link anywhere below them. */}
+        <IslandPortal host={item.element} gestures={gestures}
+          pressScope={Component === DocumentTabs ? item.element.ownerDocument.documentElement : undefined}>
+          {React.createElement(Component, item.props)}
+        </IslandPortal>
       </Suspense>
     </ErrorBoundary>
   );

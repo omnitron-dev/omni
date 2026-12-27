@@ -17,6 +17,20 @@ Choose **Omnitron** in the header for the controller, or choose a project and op
 
 Viewer, operator and administrator describe the usual progression from observation through application operations to account and host administration. Console uses the signed-in account's allowed methods from `OmnitronAccess.describe`. Netron checks each invocation. A detail link can work without list access. A refresh that cannot verify access withdraws the grants. An operation already submitted may still complete.
 
+### Inspect stacks
+
+Open **Stacks** with a project selected. Search by stack name, application,
+node label or host. **Needs attention** counts problems within the current
+search. A running process may still fail its application checks. Open the
+card for the complete findings. A partial inventory shows how many nodes
+reported, with findings from the nodes that responded. Imported stacks
+keep their public names when you open them.
+
+If an inventory refresh fails, use **Retry** before starting a change.
+The Console checks the latest known stack identity and stopped state again
+when you confirm deletion. Clear any selected local release first.
+If your rights change, a rejected read removes the retained result.
+
 ### Edit a node's SSH destination
 
 In **Nodes**, set the host, SSH port, account and sign-in method before choosing a key or entering a password. Changing any of these fields clears credentials entered in the form. A newly discovered key is never selected automatically. When you edit an existing destination, **Save** requires an explicit credential for the new destination.

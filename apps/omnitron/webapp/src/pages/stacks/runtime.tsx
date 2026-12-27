@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import { Box, Button, Card, CardContent, Chip, Link, Stack, Typography } from '@omnitron-dev/prism/ui';
 import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
-import { inSync, syncFinding, syncSeverity, syncWords } from '@omnitron-dev/omnitron/sync-reading';
+import { syncFinding, syncSeverity, syncWords } from '@omnitron-dev/omnitron/sync-reading';
 import type { IStackAppStatus, IStackInfo, IStackNodeStatus } from '@omnitron-dev/omnitron/dto/services';
 import { useAccess } from 'src/auth/access';
 import { ApplicationHealthStatus, StackHealthStatus } from 'src/components/stack-health-status';
@@ -11,47 +11,10 @@ import { appHref, useWorkspace } from 'src/routes/workspace';
 import { tally } from 'src/utils/app-address';
 import { statusColor } from 'src/utils/constants';
 import { formatUptime } from 'src/utils/formatters';
+import { incompleteAppInventory, infrastructureSummary, replicationSummary } from './readings';
 
 const stackTypes = { local: 'Local', remote: 'Remote (SSH)', cluster: 'Cluster' };
 const sectionGrid = { display: 'grid', gap: 2, gridTemplateColumns: { xs: 'minmax(0, 1fr)', lg: 'minmax(0, 1.2fr) minmax(0, 1fr)' }, alignItems: 'start' };
-
-function incompleteAppInventory(stack: IStackInfo) {
-  if (stack.type === 'local') return null;
-  const coverage = stack.placements?.length
-    ? stack.placements.map(node => node.appsObserved)
-    : stack.nodes.map(node => node.connected);
-  const observed = coverage.filter(Boolean).length;
-  return observed < coverage.length ? `${observed}/${coverage.length} nodes observed` : null;
-}
-
-/** A partial remote read retains the verdicts of the nodes that actually answered. */
-function infrastructureSummary(stack: IStackInfo) {
-  const nodes = stack.type === 'local' ? undefined : stack.placements;
-  const inventories = nodes?.length
-    ? nodes.flatMap(node => node.infrastructureObserved && node.infrastructure ? [{ node: node.nodeKey, inventory: node.infrastructure }] : [])
-    : stack.infrastructure ? [{ node: '', inventory: stack.infrastructure }] : [];
-  const rows = inventories.flatMap(({ node, inventory }) => Object.entries(inventory.services).map(([key, service]) => ({
-    key: JSON.stringify([node, key]), name: [node || service.nodeKey, service.app, service.service || key].filter(Boolean).join(' / '), service,
-  })));
-  const findings = rows.flatMap(({ key, name, service }) => {
-    const reason = service.error || (service.provisioning === 'failed' && 'Setup failed') ||
-      (service.health === 'unhealthy' && 'Unhealthy') || (service.status === 'error' && 'Service error');
-    return reason ? [{ key, message: `${name} · ${reason}` }] : [];
-  });
-  const coverage = nodes?.length && inventories.length < nodes.length ? `${inventories.length}/${nodes.length} node inventories` : '';
-  // Placement errors may be the only evidence that preserving a running service is unsafe.
-  const drift = inventories.flatMap(({ node, inventory }) => (inventory.preservationIssues ?? []).map(issue => {
-    const message = `${issue.resource}: ${issue.message}`;
-    return { key: JSON.stringify([node, issue.resource, issue.code, issue.message]), message: node ? `${node} / ${message}` : message };
-  }));
-  const notReady = drift.length > 0 || findings.length > 0 ||
-    inventories.some(({ inventory }) => !inventory.ready && Object.keys(inventory.services).length > 0);
-  findings.push(...drift.filter(issue => !stack.notUp?.includes(issue.message)));
-  const ready = rows.length > 0 && inventories.every(({ inventory }) => inventory.ready);
-  const state = notReady ? 'Not ready' : coverage ? 'Inventory incomplete' : ready ? 'Ready' : rows.length ? 'Not ready' : 'No services observed';
-  const count = rows.length ? `${rows.length} observed ${rows.length === 1 ? 'service' : 'services'}` : '';
-  return { state, detail: [count, coverage].filter(Boolean).join(' · '), findings };
-}
 
 export function RuntimeSummary({ stack }: { stack: IStackInfo }) {
   const { appsOnline, appsTotal } = tally(stack.apps);
@@ -134,21 +97,6 @@ function Applications({ stack }: { stack: IStackInfo }) {
   </Card>;
 }
 
-function replicationWords(nodes: IStackNodeStatus[]) {
-  if (nodes.length === 0) return 'No nodes configured';
-  const findings = nodes.map(node => node.syncStatus && syncFinding(node.syncStatus));
-  const behind = findings.filter(finding => finding?.state === 'behind' || finding?.state === 'backlogged').length;
-  const catchingUp = findings.filter(finding => finding?.state === 'catching-up').length;
-  const unknown = findings.filter(finding => finding?.state === 'unknown').length;
-  const silent = findings.filter(finding => !finding).length;
-  // Even a current queue may have rejected rows or missing reconciliation evidence.
-  const issues = findings.filter((finding, index) => finding && inSync(finding) &&
-    (syncSeverity(finding) !== 'success' || nodes[index]?.syncStatus?.lastError)).length;
-  return [behind > 0 && `${behind} of ${nodes.length} behind`, catchingUp > 0 && `${catchingUp} catching up`,
-    unknown > 0 && `${unknown} queue age unavailable`, silent > 0 && `${silent} not reporting`,
-    issues > 0 && `Check replication on ${issues} ${issues === 1 ? 'node' : 'nodes'}`].filter(Boolean).join(', ') || 'replication in sync';
-}
-
 function Nodes({ stack }: { stack: IStackInfo }) {
   const remote = stack.type !== 'local';
   // Older inventories lack placements. Only then use the node's compatibility field.
@@ -176,7 +124,7 @@ function Nodes({ stack }: { stack: IStackInfo }) {
     <CardContent>
       <Typography component="h2" variant="subtitle1">Nodes</Typography>
       {remote && stack.nodes.length > 0 && <Typography variant="body2" color="text.secondary" sx={{ my: 0.5 }}>
-        {stack.nodes.filter(appsObserved).length}/{stack.nodes.length} node inventories observed · {replicationWords(stack.nodes)}
+        {stack.nodes.filter(appsObserved).length}/{stack.nodes.length} node inventories observed · {replicationSummary(stack.nodes).issuesText || 'replication in sync'}
       </Typography>}
       <Table columns={columns} data={stack.nodes} dense rowKey={nodeKey}
         scrollLabel="Stack nodes" sx={{ minWidth: remote ? 620 : 380 }} containerSx={{ border: 'none', borderRadius: 0 }} emptyContent="No nodes configured" />

@@ -1,4 +1,4 @@
-import { Button, CircularProgress } from '@mui/material';
+import { Button, CircularProgress, Typography } from '@omnitron-dev/prism/ui';
 import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 import { DeployIcon, PlayIcon, StopIcon } from 'src/assets/icons';
 import { Can } from 'src/auth/access';
@@ -24,6 +24,12 @@ export function StackLifecycleActions({ stack, pending, onStart, onDeploy, onRes
 
   if (stack.status === 'stopped') {
     const needsRelease = stack.config?.release?.mode === 'required' && !stack.selectedRelease;
+    const owner = stack.config?.managedOrigin;
+    if (needsRelease && stack.type === 'local' && owner) return (
+      <Can permission="OmnitronProject.startStack"><Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
+        Deploy from {owner.project}/{owner.stack}
+      </Typography></Can>
+    );
     return <Can permission="OmnitronProject.startStack">
       <Button size="small" variant={detailed ? 'contained' : 'text'} color="success"
         startIcon={needsRelease ? <DeployIcon /> : <PlayIcon />} onClick={needsRelease ? onDeploy : onStart}>

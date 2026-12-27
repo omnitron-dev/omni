@@ -1,366 +1,233 @@
-import { stackHref, useWorkspace } from 'src/routes/workspace';
-import { StackHealthStatus } from 'src/components/stack-health-status';
-import { StackLifecycleActions } from 'src/components/stack-lifecycle-actions';
-import { statusColor } from 'src/utils/constants';
-import { StackStopDialog } from 'src/components/stack-stop-dialog';
-import { StackDiagnosisDialog } from 'src/components/stack-diagnosis-dialog';
-import { StackStartNotice } from 'src/components/stack-start-notice';
-import { Can } from 'src/auth/access';
-/**
- * StacksPage — Grid of stack cards per project
- *
- * Shows all configured stacks with status, type, node count,
- * app count, and start/stop actions.
- */
-
-import { useId, useState, useCallback } from 'react';
-import Box from '@mui/material/Box';
-import Stack from '@mui/material/Stack';
-import Grid from '@mui/material/Grid';
-import Card from '@mui/material/Card';
-import CardActionArea from '@mui/material/CardActionArea';
-import CardContent from '@mui/material/CardContent';
-import CardActions from '@mui/material/CardActions';
-import Typography from '@mui/material/Typography';
-import Chip from '@mui/material/Chip';
-import Button from '@mui/material/Button';
-import IconButton from '@mui/material/IconButton';
-import Dialog from '@mui/material/Dialog';
-import DialogTitle from '@mui/material/DialogTitle';
-import DialogContent from '@mui/material/DialogContent';
-import DialogContentText from '@mui/material/DialogContentText';
-import DialogActions from '@mui/material/DialogActions';
+import { useId, useRef, useState } from 'react';
+import { Link as RouterLink } from 'react-router-dom';
+import { Box, Button, Card, CardActions, CardActionArea, CardContent, Chip, IconButton, Stack, Typography } from '@omnitron-dev/prism/ui';
 import { SimpleAccordion } from '@omnitron-dev/prism/components';
 import { Alert } from '@omnitron-dev/prism/components/alert';
-import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { EmptyContent } from '@omnitron-dev/prism/components/empty-content';
+import { PageContent } from '@omnitron-dev/prism/components/page-content';
+import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
-import { Link as RouterLink } from 'react-router-dom';
-import { SyncIcon, RefreshIcon, PlusIcon, DeleteIcon } from '../../assets/icons';
-import { DeployReleaseDialog } from 'src/components/deploy-release-dialog';
-import CreateStackDialog from './create-stack-dialog';
-import {
-  useProjectStore,
-  useScopedStacks,
-} from '../../stores/project.store';
 import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
-import { inSync, syncFinding } from '@omnitron-dev/omnitron/sync-reading';
-import { formatUptime } from '../../utils/formatters';
+import { RefreshIcon, PlusIcon, DeleteIcon } from 'src/assets/icons';
+import { Can, useAccess } from 'src/auth/access';
+import { DeployReleaseDialog } from 'src/components/deploy-release-dialog';
+import { Breadcrumbs } from 'src/components/page-breadcrumbs';
+import { RowActions, type RowAction } from 'src/components/row-actions';
+import { StackDiagnosisDialog } from 'src/components/stack-diagnosis-dialog';
+import { ApplicationHealthStatus } from 'src/components/stack-health-status';
+import { StackLifecycleActions } from 'src/components/stack-lifecycle-actions';
+import { StackStopDialog } from 'src/components/stack-stop-dialog';
 import { usePollingEffect } from 'src/hooks/use-polled-resource';
+import { stackHref, useWorkspace, workspaceHref } from 'src/routes/workspace';
+import { useProjectStore, useScopedStacks, type PendingOp } from 'src/stores/project.store';
+import { tally } from 'src/utils/app-address';
+import { statusColor } from 'src/utils/constants';
+import { formatUptime } from 'src/utils/formatters';
+import CreateStackDialog from './create-stack-dialog';
+import { canRemoveStack, DeleteStackDialog } from './delete-stack-dialog';
+import { inventoryReading } from './readings';
 
-const TYPE_LABEL: Record<string, string> = {
-  local: 'Local',
-  remote: 'Remote (SSH)',
-  cluster: 'Cluster',
-};
+const types = { local: 'Local', remote: 'Remote (SSH)', cluster: 'Cluster' };
+const grid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 21rem), 1fr))', gap: 2 };
 
-// =============================================================================
-// Page
-// =============================================================================
+type StackDialog = { kind: 'delete' | 'deploy' | 'diagnose' | 'stop'; target: IStackInfo };
+
+function matches(stack: IStackInfo, filter: string) {
+  const includes = (value: string) => value.toLowerCase().includes(filter);
+  return !filter || includes(stack.name) || stack.apps.some(app => includes(app.name)) ||
+    stack.nodes.some(node => includes(`${node.host}:${node.port}`) || (node.label && includes(node.label)));
+}
 
 export default function StacksPage() {
-  const { project: activeProject, stack: activeStack } = useWorkspace();
-  return <StackInventory key={JSON.stringify([activeProject, activeStack])} activeProject={activeProject} activeStack={activeStack} />;
+  const { project, stack } = useWorkspace();
+  if (!project) return <Alert severity="info">No project selected. Register a project first.</Alert>;
+  return <StackInventory key={JSON.stringify([project, stack])} project={project} activeStack={stack} />;
 }
 
-function StackInventory({ activeProject, activeStack }: { activeProject: string | null; activeStack: string | null }) {
+function StackInventory({ project, activeStack }: { project: string; activeStack: string | null }) {
+  const { can } = useAccess();
   const stacks = useScopedStacks();
-  const loading = useProjectStore((s) => s.loading);
   const notices = useProjectStore(s => s.stackNotices);
   const clearNotice = useProjectStore(s => s.clearStackNotice);
-  const readError = useProjectStore(s => activeProject && s.stackReadErrors[activeProject]);
-  const known = useProjectStore(s => Boolean(activeProject && s.stacksByProject[activeProject]));
-  const pendingOps = useProjectStore((s) => s.pendingOps);
-  const fetchStacks = useProjectStore((s) => s.fetchStacks);
+  const readError = useProjectStore(s => s.stackReadErrors[project]);
+  const known = useProjectStore(s => Boolean(s.stacksByProject[project]));
+  const pendingOps = useProjectStore(s => s.pendingOps);
+  const fetchStacks = useProjectStore(s => s.fetchStacks);
   const resumeInstalled = useProjectStore(s => s.resumeInstalledStack);
-  const startStack = useProjectStore((s) => s.startStack);
-  const stopStack = useProjectStore((s) => s.stopStack);
-  const deleteStack = useProjectStore((s) => s.deleteStack);
+  const startStack = useProjectStore(s => s.startStack);
+  const stopStack = useProjectStore(s => s.stopStack);
   const [createOpen, setCreateOpen] = useState(false);
-  const [stopTarget, setStopTarget] = useState<{ project: string; stack: string } | null>(null);
-  const [diagnoseTarget, setDiagnoseTarget] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
-  const [deployTarget, setDeployTarget] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<StackDialog | null>(null);
+  const [query, setQuery] = useState('');
+  const [attentionOnly, setAttentionOnly] = useState(false);
+  const search = useRef<HTMLInputElement>(null);
+  const close = () => setDialog(null);
+  const refresh = () => void fetchStacks(project);
+  const inView = (key: string) => activeStack ? key === `${project}/${activeStack}` : key.startsWith(`${project}/`);
+  usePollingEffect(refresh, { intervalMs: Object.keys(pendingOps).some(inView) ? 3_000 : 10_000 });
 
-  // Auto-refresh: 3s when operations are in-flight, 10s otherwise
-  const inView = (key: string) => activeStack ? key === `${activeProject}/${activeStack}` : key.startsWith(`${activeProject}/`);
-  const hasPendingOps = Object.keys(pendingOps).some(inView);
-  usePollingEffect(() => void (activeProject && fetchStacks(activeProject)), {
-    intervalMs: hasPendingOps ? 3_000 : 10_000,
-    enabled: Boolean(activeProject),
-  });
-
-  // No try/catch here: `startStack` and `stopStack` catch everything, put the
-  // reason in `error`, and never reject — `fetchStacks` in their `finally`
-  // catches too. The handler that used to sit here could not run, and read to
-  // anyone opening this file as though failures were dealt with locally. The
-  // banner at the top of this page is where they actually appear.
-  const handleStart = useCallback(
-    async (stackName: string) => {
-      if (!activeProject) return;
-      await startStack(activeProject, stackName);
-    },
-    [activeProject, startStack]
-  );
-
-  const handleDelete = useCallback(
-    async () => {
-      if (!activeProject || !deleteTarget) return;
-      try {
-        await deleteStack(activeProject, deleteTarget);
-      } catch {
-        // Error is in store
-      }
-      setDeleteTarget(null);
-    },
-    [activeProject, deleteTarget, deleteStack]
-  );
-
-  if (!activeProject) {
-    return (
-      <Stack spacing={3}>
-        <Alert severity="info">No project selected. Register a project first.</Alert>
-      </Stack>
-    );
-  }
-
-  const imports = activeStack ? [] : stacks.filter(stack => stack.runtimeScope && stack.runtimeScope.project !== activeProject);
-  const primary = imports.length ? stacks.filter(stack => !stack.runtimeScope || stack.runtimeScope.project === activeProject) : stacks;
-  const cards = (items: IStackInfo[]) => (
-    <Grid container spacing={2}>
-      {items.map((stack) => {
-        const detailPath = stackHref(activeProject, stack.name);
-        return <Grid key={stack.name} size={{ xs: 12, sm: 6, md: 4 }}>
-          <StackCard
-            stack={stack}
-            pendingOp={pendingOps[`${activeProject}/${stack.name}`] ?? null}
-            onDiagnose={() => setDiagnoseTarget(stack.name)}
-            onResume={() => void resumeInstalled(activeProject, stack.name)}
-            onStart={() => handleStart(stack.name)}
-            onDeploy={() => setDeployTarget(stack.name)}
-            onStop={() => setStopTarget({ project: activeProject, stack: stack.name })}
-            onDelete={() => setDeleteTarget(stack.name)}
-            detailPath={detailPath}
-          />
-        </Grid>;
-      })}
-    </Grid>
-  );
-
-  return (
-    <Stack spacing={3} sx={{ flex: 1 }}>
-      <Breadcrumbs
-        linkComponent={RouterLink}
-        links={[{ name: 'Stacks' }]}
-        action={
-          <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
-            <IconButton data-console-command="refresh" size="small" onClick={() => fetchStacks(activeProject)} title="Refresh">
-              <RefreshIcon />
-            </IconButton>
-            <Can permission="OmnitronProject.createStack"><Button
-              variant="contained"
-              size="small"
-              startIcon={<PlusIcon />}
-              onClick={() => setCreateOpen(true)}
-            >
-              Create
-            </Button></Can>
-          </Box>
-        }
-      />
-
-      <Can permission="OmnitronProject.createStack"><CreateStackDialog
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
-        onCreated={() => {
-          setCreateOpen(false);
-          fetchStacks(activeProject!);
-        }}
-      /></Can>
-
-      {readError && <Alert severity="warning">{known ? 'Showing the last stack inventory' : 'Stack inventory unavailable'} · {readError}</Alert>}
-      {Object.entries(notices).filter(([key]) => inView(key)).map(([key,reason]) =>
-        <Alert key={key} closable severity="warning" onClose={() => clearNotice(key)}>{key} · {reason}</Alert>)}
-
-      {!known && readError ? null : (!known || loading) && stacks.length === 0 ? (
-        <Grid container spacing={2}>
-          {[1, 2, 3].map((i) => (
-            <Grid key={i} size={{ xs: 12, sm: 6, md: 4 }}>
-              <Skeleton variant="rounded" height={200} />
-            </Grid>
-          ))}
-        </Grid>
-      ) : stacks.length === 0 ? (
-        <Box sx={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <EmptyContent
-            title={activeStack ? 'Stack unavailable' : 'No stacks'}
-            description={activeStack ? `${activeStack} is absent from the last observed inventory.` : 'Create your first stack to deploy applications.'}
-          />
-        </Box>
-      ) : (
-        <>
-          {primary.length > 0 && cards(primary)}
-          {imports.length > 0 && (
-            <SimpleAccordion title={`Imported stacks (${imports.length})`}
-              defaultExpanded={imports.some(stack => stack.status !== 'stopped')}
-              disableGutters elevation={0}>
-              {cards(imports)}
-            </SimpleAccordion>
-          )}
-        </>
-      )}
-
-      <Can permission="OmnitronProject.startStack"><DeployReleaseDialog
-        open={deployTarget !== null}
-        onClose={() => setDeployTarget(null)}
-        project={activeProject ?? ''}
-        release={null}
-        {...(deployTarget ? { stack: deployTarget } : {})}
-      /></Can>
-
-      {stopTarget && stopTarget.project === activeProject && <StackStopDialog key={`${stopTarget.project}/${stopTarget.stack}`} {...stopTarget}
-        onClose={() => setStopTarget(null)} onConfirm={(digest, keepInfrastructure) => {
-          setStopTarget(null); void stopStack(stopTarget.project, stopTarget.stack, digest, keepInfrastructure);
-        }} />}
-      {diagnoseTarget && activeProject && <StackDiagnosisDialog key={`${activeProject}/${diagnoseTarget}`} project={activeProject} stack={diagnoseTarget} onClose={() => setDiagnoseTarget(null)} />}
-
-      <Dialog open={deleteTarget !== null} onClose={() => setDeleteTarget(null)}>
-        <DialogTitle>Delete Stack</DialogTitle>
-        <DialogContent>
-          <DialogContentText>
-            Are you sure you want to delete stack <strong>{deleteTarget}</strong>? This action cannot be undone.
-          </DialogContentText>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setDeleteTarget(null)}>Cancel</Button>
-          <Can permission="OmnitronProject.deleteStack"><Button onClick={handleDelete} color="error" variant="contained">Delete</Button></Can>
-        </DialogActions>
-      </Dialog>
-    </Stack>
-  );
-}
-
-// =============================================================================
-// StackCard
-// =============================================================================
-
-function StackCard({
-  stack,
-  pendingOp,
-  onStart,
-  onResume,
-  onDiagnose,
-  onStop,
-  onDeploy,
-  onDelete,
-  detailPath,
-}: {
-  stack: IStackInfo;
-  pendingOp: import('../../stores/project.store').PendingOp | null;
-  onStart: () => void;
-  onResume: () => void;
-  onDiagnose: () => void;
-  onStop: () => void;
-  onDeploy: () => void;
-  onDelete: () => void;
-  detailPath: string;
-}) {
-  // A stack whose config says so takes releases only: its Start is refused by
-  // the daemon on purpose, so the card offers the button that works.
-  const titleId = useId();
-  const takesReleasesOnly = stack.config?.release?.mode === 'required';
-  const isRunning = stack.status === 'running';
-  const isStopped = stack.status === 'stopped';
-  const busy = !!pendingOp;
-
-  return (
-    <Card component="article" aria-labelledby={titleId} variant="outlined"
-      sx={{ height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-      <CardActionArea component={RouterLink} to={detailPath} aria-labelledby={titleId}
-        sx={{ flex: 1, display: 'flex', alignItems: 'flex-start', textAlign: 'start' }}>
-      <CardContent sx={{ minWidth: 0, width: '100%' }}>
-        {/* Header */}
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, justifyContent: 'space-between', mb: 1.5 }}>
-          <Typography id={titleId} component="h2" variant="subtitle1" noWrap title={stack.name}>
-            {stack.name}
-          </Typography>
-          <Chip
-            label={stack.status[0]!.toUpperCase() + stack.status.slice(1)}
-            color={statusColor(stack.status)}
-            size="small"
-            sx={{ height: 22, fontSize: '0.7rem' }}
-          />
-        </Box>
-
-        {/* Type */}
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1.5 }}>
-          <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-            {TYPE_LABEL[stack.type] ?? stack.type}
-          </Typography>
-          {takesReleasesOnly && (
-            <Chip label="releases only" size="small" color="info" variant="outlined" sx={{ height: 18, fontSize: '0.6rem' }} />
-          )}
-        </Box>
-
-        {/* Stats grid */}
-        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1 }}>
-          <StatItem label="Apps" value={`${stack.apps.filter((a) => a.status === 'online').length}/${stack.apps.length}`} />
-          <StatItem label="Nodes" value={String(stack.nodes.length)} />
-          {isRunning && stack.uptime > 0 && (
-            <StatItem label="Uptime" value={formatUptime(stack.uptime)} />
-          )}
-          {stack.type !== 'local' && (
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-              <SyncIcon sx={{ fontSize: 14, color: 'text.secondary' }} />
-              <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                {/* Nodes whose replication keeps up — not those whose daemon answered, which this counted. */}
-                {stack.nodes.filter((n) => n.syncStatus && inSync(syncFinding(n.syncStatus))).length}/
-                {stack.nodes.length} in sync
-              </Typography>
-            </Box>
-          )}
-        </Box>
-
-        <StackStartNotice stack={stack} compact />
-        <StackHealthStatus stack={stack} compact />
-
-        {/* Port range */}
-        {stack.portRange && (
-          <Typography
-            variant="caption"
-            sx={{ color: 'text.disabled', mt: 1, display: 'block', fontFamily: 'monospace' }}
-          >
-            Ports: {stack.portRange.start}–{stack.portRange.end}
-          </Typography>
-        )}
-      </CardContent>
-      </CardActionArea>
-
-      <CardActions sx={{ px: 2, pb: 1.5, justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
-        {isStopped && !busy && (
-          <Can permission="OmnitronProject.deleteStack"><IconButton size="small" color="error" onClick={onDelete} title="Delete stack" aria-label={`Delete stack ${stack.name}`} sx={{ marginInlineEnd: 1 }}>
-            <DeleteIcon />
-          </IconButton></Can>
-        )}
-        <Box sx={{ marginInlineStart: 'auto', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1 }}>
-          <Can permission="OmnitronProject.diagnoseStack"><Button size="small" onClick={onDiagnose}>Diagnose</Button></Can>
-          <StackLifecycleActions stack={stack} pending={pendingOp} onStart={onStart} onDeploy={onDeploy}
-            onResume={onResume} onReviewStop={onStop} />
-        </Box>
-      </CardActions>
-    </Card>
-  );
-}
-
-function StatItem({ label, value }: { label: string; value: string }) {
-  return (
-    <Box>
-      <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: '0.6rem', textTransform: 'uppercase' }}>
-        {label}
-      </Typography>
-      <Typography variant="body2" sx={{ fontWeight: 600, fontFamily: 'monospace', fontSize: '0.85rem' }}>
-        {value}
-      </Typography>
+  const filter = query.trim().toLowerCase();
+  const filtering = !!filter || attentionOnly;
+  const matching = stacks.filter(stack => matches(stack, filter)).map(stack => ({ stack, reading: inventoryReading(stack) }));
+  const issues = matching.filter(item => item.reading.attention);
+  const visible = attentionOnly ? issues : matching;
+  const imported = (stack: IStackInfo) => !activeStack && stack.runtimeScope && stack.runtimeScope.project !== project;
+  const imports = visible.filter(item => imported(item.stack));
+  const primary = visible.filter(item => !imported(item.stack));
+  const cards = (items: typeof visible) => (
+    <Box sx={grid}>
+      {items.map(({ stack, reading }) => (
+        <StackCard key={stack.name} stack={stack} reading={reading} project={project}
+          stale={!!readError} pending={pendingOps[`${project}/${stack.name}`] ?? null}
+          onStart={() => void startStack(project, stack.name)}
+          onResume={() => void resumeInstalled(project, stack.name)}
+          onOpen={kind => setDialog({ kind, target: stack })} />
+      ))}
     </Box>
   );
+  const clearSearch = () => {
+    setQuery('');
+    search.current?.focus();
+  };
+  const allStacks = <Button component={RouterLink} to={workspaceHref({ project, stack: null }, '/stacks')}>View all stacks</Button>;
+  return <PageContent fill gap={2}>
+    <Breadcrumbs links={[{ name: 'Stacks' }]} action={
+      <Stack direction="row" useFlexGap sx={{ gap: 1, alignItems: 'center' }}>
+        <IconButton data-console-command="refresh" size="small" onClick={refresh} aria-label="Refresh stacks" title="Refresh stacks">
+          <RefreshIcon />
+        </IconButton>
+        <Can permission="OmnitronProject.createStack">
+          <Button variant="contained" size="small" startIcon={<PlusIcon />} onClick={() => setCreateOpen(true)}>Create stack</Button>
+        </Can>
+      </Stack>
+    } />
+
+    {readError && <Alert severity="warning" sx={{ overflowWrap: 'anywhere' }}>
+      {known ? 'Showing the last stack inventory' : 'Stack inventory unavailable'} · {readError}
+      <Button size="small" onClick={refresh}>Retry</Button>
+    </Alert>}
+    {Object.entries(notices).filter(([key]) => inView(key)).map(([key, reason]) =>
+      <Alert key={key} closable severity="warning" sx={{ overflowWrap: 'anywhere' }} onClose={() => clearNotice(key)}>{key} · {reason}</Alert>)}
+
+    {known && !activeStack && (stacks.length > 1 || filtering || !!query) &&
+      <Stack direction="row" useFlexGap sx={{ flexWrap: 'wrap', gap: 1, alignItems: 'center' }}>
+        <Box sx={{ minWidth: 0, width: { xs: '100%', sm: 280 } }}>
+          <SearchInput ref={search} value={query} aria-label="Search stacks" placeholder="Stack, application or node"
+            clearTooltip="Clear stack search" onChange={setQuery}
+            onKeyDown={event => {
+              if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              clearSearch();
+            }} sx={{ '&.Mui-focused': { outline: '2px solid', outlineColor: 'primary.main' } }} />
+        </Box>
+        {(issues.length > 0 || attentionOnly) &&
+          <Button size="small" variant={attentionOnly ? 'contained' : 'outlined'} aria-pressed={attentionOnly}
+            onClick={() => setAttentionOnly(value => !value)}>Needs attention ({issues.length})</Button>}
+        {filtering && <Typography role="status" variant="caption" color="text.secondary">
+          Showing {visible.length} of {stacks.length} stacks
+        </Typography>}
+      </Stack>}
+
+    {!known ? !readError && <Box sx={grid} aria-busy aria-label="Reading stacks">
+      {[1, 2, 3].map(key => <Skeleton key={key} variant="rounded" height={180} />)}
+    </Box> : stacks.length === 0 ? !readError && <EmptyContent
+      title={activeStack ? 'Stack unavailable' : 'No stacks'}
+      description={activeStack ? `${activeStack} is absent from the last observed inventory.` :
+        can('OmnitronProject.createStack') ? 'Create your first stack to deploy applications.' : 'This project has no configured stacks.'}
+      action={activeStack && allStacks} />
+      : visible.length === 0 ? <EmptyContent compact
+        title={matching.length ? 'No matching stacks need attention' : 'No stacks match this search'}
+        action={<Button onClick={() => { clearSearch(); setAttentionOnly(false); }}>Clear filters</Button>} />
+      : <>
+        {activeStack && <Box>{allStacks}</Box>}
+        {primary.length > 0 && cards(primary)}
+        {imports.length > 0 && <SimpleAccordion key={filtering ? 'filtered' : 'all'} title={`Imported stacks (${imports.length})`}
+          defaultExpanded={filtering || imports.some(({ stack, reading }) => stack.status !== 'stopped' || reading.attention)}
+          disableGutters elevation={0} sx={{ minWidth: 0, '& .MuiAccordionDetails-root': { px: { xs: 0, sm: 2 } } }}>
+          {cards(imports)}
+        </SimpleAccordion>}
+      </>}
+
+    {createOpen && can('OmnitronProject.createStack') && <CreateStackDialog open
+      onClose={() => setCreateOpen(false)} onCreated={() => { setCreateOpen(false); refresh(); }} />}
+    {dialog?.kind === 'deploy' && can('OmnitronProject.startStack') &&
+      <DeployReleaseDialog open project={project} stack={dialog.target.name} release={null} onClose={close} />}
+    {dialog?.kind === 'stop' && can('OmnitronProject.reviewStackStop') &&
+      <StackStopDialog project={project} stack={dialog.target.name} onClose={close} onConfirm={(digest, keepInfrastructure) => {
+        close();
+        void stopStack(project, dialog.target.name, digest, keepInfrastructure);
+      }} />}
+    {dialog?.kind === 'diagnose' && can('OmnitronProject.diagnoseStack') &&
+      <StackDiagnosisDialog project={project} stack={dialog.target.name} onClose={close} />}
+    {dialog?.kind === 'delete' && <DeleteStackDialog project={project} target={dialog.target} onClose={close} />}
+  </PageContent>;
+}
+
+function StackCard({ stack, project, reading, pending, stale, onStart, onResume, onOpen }: {
+  stack: IStackInfo;
+  project: string;
+  reading: ReturnType<typeof inventoryReading>;
+  pending: PendingOp | null;
+  stale: boolean;
+  onStart: () => void;
+  onResume: () => void;
+  onOpen: (kind: StackDialog['kind']) => void;
+}) {
+  const title = useId();
+  const summary = useId();
+  const status = useId();
+  const { can } = useAccess();
+  const { appsOnline, appsTotal } = tally(stack.apps);
+  const { health, missing, replication, issue } = reading;
+  const actions: RowAction[] = [];
+  if (can('OmnitronProject.diagnoseStack')) actions.push({
+    id: 'diagnose', label: 'Check start prerequisites', onClick: () => onOpen('diagnose'),
+  });
+  if (!stale && !pending && canRemoveStack(stack) && can('OmnitronProject.deleteStack')) actions.push({
+    id: 'delete', label: 'Delete stack…', color: 'error', icon: <DeleteIcon />, onClick: () => onOpen('delete'),
+  });
+
+  return <Card component="article" aria-labelledby={title} variant="outlined"
+    sx={{ minWidth: 0, display: 'flex', flexDirection: 'column', overflowWrap: 'anywhere' }}>
+    <CardActionArea component={RouterLink} to={stackHref(project, stack.name)} aria-labelledby={title} aria-describedby={`${status} ${summary}`}
+      sx={{ flex: 1, display: 'flex', alignItems: 'flex-start', textAlign: 'start' }}>
+      <CardContent sx={{ minWidth: 0, width: '100%', p: 2, '&:last-child': { pb: 2 } }}>
+        <Stack direction="row" useFlexGap sx={{ alignItems: 'center', gap: 1, justifyContent: 'space-between', mb: 0.5 }}>
+          <Typography id={title} component="h2" variant="subtitle1">{stack.name}</Typography>
+          <Chip id={status} size="small" label={stack.status.charAt(0).toUpperCase() + stack.status.slice(1)} color={statusColor(stack.status)} />
+        </Stack>
+        <Typography component="div" variant="caption" color="text.secondary">
+          {[types[stack.type], `${stack.nodes.length} ${stack.nodes.length === 1 ? 'node' : 'nodes'}`,
+            stack.status === 'running' && stack.uptime > 0 && `Up ${formatUptime(stack.uptime)}`,
+            stack.config?.release?.mode === 'required' && 'Releases only',
+            stack.portRange && `Ports ${stack.portRange.start}–${stack.portRange.end}`].filter(Boolean).join(' · ')}
+        </Typography>
+        <Box id={summary} sx={{ mt: 1.5 }}>
+          <Stack direction="row" useFlexGap sx={{ gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Typography variant="body2" sx={{ fontWeight: 600 }}>
+              {appsTotal ? `${appsOnline}/${appsTotal} apps online` : missing ? 'Apps unavailable' : 'No applications reported'}
+            </Typography>
+            {(stack.health || stack.status !== 'stopped') && <ApplicationHealthStatus status={health.status} />}
+          </Stack>
+          {health.findings.length > 0 && (stack.health?.apps.length ?? 0) > 1 &&
+            <Typography component="div" variant="caption" color="text.secondary">{health.detail}</Typography>}
+          {missing && <Typography component="div" variant="body2" color="warning.main">Inventory incomplete · {missing}</Typography>}
+          {replication && <Typography variant="caption" color="text.secondary">
+            {replication.synced}/{stack.nodes.length} in sync
+            {replication.issuesText && issue !== replication.issuesText && ` · ${replication.issuesText}`}
+          </Typography>}
+          {issue && <Typography variant="body2" color="text.primary" sx={{ mt: 1, paddingInlineStart: 1, borderInlineStart: '3px solid',
+            borderColor: 'warning.main', display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden' }}>
+            {stack.notUp && stack.notUp.length > 1 && issue === stack.notUp[0] && `${stack.notUp.length} not up · `}{issue}
+          </Typography>}
+        </Box>
+      </CardContent>
+    </CardActionArea>
+    <CardActions disableSpacing sx={{ px: 1.5, pb: 1, pt: 0, gap: 1, justifyContent: 'flex-end', flexWrap: 'wrap', '&:empty': { display: 'none' } }}>
+      {(!stale || pending) && <StackLifecycleActions stack={stack} pending={pending} onStart={onStart} onResume={onResume}
+        onDeploy={() => onOpen('deploy')} onReviewStop={() => onOpen('stop')} />}
+      {actions.length > 0 && <RowActions label={`More actions for ${stack.name}`} actions={actions} />}
+    </CardActions>
+  </Card>;
 }

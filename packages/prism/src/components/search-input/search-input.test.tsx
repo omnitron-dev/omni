@@ -7,6 +7,7 @@
  * fight each other.
  */
 
+import { createRef } from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -14,6 +15,22 @@ import userEvent from '@testing-library/user-event';
 import { SearchInput } from './search-input.js';
 
 describe('SearchInput', () => {
+  it('exposes the native input and restores focus after clearing with the keyboard', async () => {
+    const user = userEvent.setup();
+    const ref = createRef<HTMLInputElement>();
+    const { unmount } = render(<SearchInput ref={ref} aria-label="Find" />);
+    const field = screen.getByRole('textbox', { name: 'Find' });
+    expect(ref.current === field).toBe(true);
+    await user.type(field, 'query');
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Clear' })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue('');
+    unmount();
+    expect(ref.current).toBeNull();
+  });
+
   it('reports every keystroke when not debounced', async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();

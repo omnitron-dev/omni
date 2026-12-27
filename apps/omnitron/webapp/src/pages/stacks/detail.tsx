@@ -1,11 +1,12 @@
 import { useWorkspace, workspaceHref } from 'src/routes/workspace';
 import { useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import { Box, Button, Card, CardContent, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle,
   IconButton, Stack, Typography } from '@omnitron-dev/prism/ui';
 import { Alert, FormAlert } from '@omnitron-dev/prism/components/alert';
 import { PageContent } from '@omnitron-dev/prism/components/page-content';
 import { Tabs } from '@omnitron-dev/prism/components/tabs';
+import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 import { DeleteIcon, DeployIcon, RefreshIcon } from 'src/assets/icons';
 import { Can, useAccess } from 'src/auth/access';
 import { DeployReleaseDialog } from 'src/components/deploy-release-dialog';
@@ -20,9 +21,10 @@ import { StackStopDialog } from 'src/components/stack-stop-dialog';
 import { StackStopNotice } from 'src/components/stack-stop-notice';
 import { usePollingEffect } from 'src/hooks/use-polled-resource';
 import { useProjectStore, useActiveProjectStacks } from 'src/stores/project.store';
+import { canRemoveStack, DeleteStackDialog } from './delete-stack-dialog';
 import { RuntimeSummary, StackRuntime } from './runtime';
 
-type DialogName = 'delete' | 'stop' | 'diagnose' | 'deploy' | 'working-tree';
+type DialogName = 'stop' | 'diagnose' | 'deploy' | 'working-tree';
 
 export default function StackDetailPage() {
   const { name } = useParams<{ name: string }>();
@@ -39,13 +41,14 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
   const fetchStacks = useProjectStore(state => state.fetchStacks);
   const startStack = useProjectStore(state => state.startStack);
   const stopStack = useProjectStore(state => state.stopStack);
-  const deleteStack = useProjectStore(state => state.deleteStack);
   const resumeInstalled = useProjectStore(state => state.resumeInstalledStack);
   const key = `${project}/${name}`;
   const notice = useProjectStore(state => state.stackNotices[key]);
   const clearNotice = useProjectStore(state => state.clearStackNotice);
   const pending = useProjectStore(state => state.pendingOps[key] ?? null);
   const [dialog, setDialog] = useState<DialogName | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<IStackInfo | null>(null);
+  const [deleted, setDeleted] = useState(false);
   const [tab, setTab] = useState('runtime');
   const [historyOpened, setHistoryOpened] = useState(false);
 
@@ -62,6 +65,8 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
       {project && <IconButton data-console-command="refresh" size="small" aria-label="Refresh stack" title="Refresh stack" onClick={refresh}><RefreshIcon /></IconButton>}
     </Stack>} />;
 
+  // Scope the return to this page. A late reply must not take over another workspace.
+  if (deleted) return <Navigate replace to={workspaceHref({ project, stack: null }, '/stacks')} />;
   if (!project || !stack) return <PageContent>{tools}
     {!project ? <Alert severity="info">Select a project to view this stack.</Alert>
       : readError ? <Alert severity="error">Stack inventory unavailable · {readError} <Button onClick={refresh}>Retry</Button></Alert>
@@ -79,7 +84,7 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
   const primaryDeploy = isStopped && requiresRelease && !stack.selectedRelease && !hasInstalledRecovery(stack);
   const canSelectSource = !owner && !busy && can('OmnitronProject.startStack');
   const canUseTree = canSelectSource && Boolean(stack.selectedRelease) && isStopped && !requiresRelease;
-  const canDelete = can('OmnitronProject.deleteStack') && isStopped && !busy;
+  const canDelete = can('OmnitronProject.deleteStack') && !busy && !readError && canRemoveStack(stack);
   const activeStop = stack.stopOperation && !stack.stopOperation.supersededAt && stack.stopOperation.phase !== 'stopped';
   const activeResume = stack.resumeOperation && stack.resumeOperation.outcome !== 'running' &&
     !stack.stopOperation?.supersededAt && stack.stopOperation?.id === stack.resumeOperation.stopOperationId;
@@ -106,7 +111,7 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
           onResume={() => void resumeInstalled(project, stack.name)} onReviewStop={() => setDialog('stop')} />
         {canSelectSource && !primaryDeploy && <Button size="small" startIcon={<DeployIcon />} onClick={() => setDialog('deploy')}>Deploy release…</Button>}
         {canUseTree && <Button size="small" onClick={() => setDialog('working-tree')}>Use working tree…</Button>}
-        {canDelete && <Button size="small" color="error" sx={{ ml: 'auto' }} startIcon={<DeleteIcon />} onClick={() => setDialog('delete')}>Delete stack…</Button>}
+        {canDelete && <Button size="small" color="error" sx={{ ml: 'auto' }} startIcon={<DeleteIcon />} onClick={() => setDeleteTarget(stack)}>Delete stack…</Button>}
       </Stack>
     </CardContent>
   </Card>;
@@ -160,21 +165,7 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
         }}>Start from working tree</Button>
       </DialogActions>
     </Dialog>
-    <Dialog open={dialog === 'delete' && can('OmnitronProject.deleteStack')} onClose={close} aria-labelledby="delete-stack-title">
-      <DialogTitle id="delete-stack-title">Delete stack {stack.name}?</DialogTitle>
-      <DialogContent><DialogContentText>
-        This permanently removes the stack and its infrastructure configuration from {project}.
-      </DialogContentText></DialogContent>
-      <DialogActions>
-        <Button onClick={close}>Cancel</Button>
-        <Button variant="contained" color="error" disabled={!canDelete} onClick={async () => {
-          try {
-            await deleteStack(project, stack.name);
-            navigate(workspaceHref({ project, stack: null }, '/stacks'));
-          } catch { /* The store supplies the scoped failure notice. */ }
-          close();
-        }}>Delete stack</Button>
-      </DialogActions>
-    </Dialog>
+    {deleteTarget && <DeleteStackDialog project={project} target={deleteTarget} onClose={() => setDeleteTarget(null)}
+      onDeleted={() => setDeleted(true)} />}
   </PageContent>;
 }

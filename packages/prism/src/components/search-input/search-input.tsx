@@ -13,6 +13,7 @@ import { SearchIcon as SearchGlyph, CloseIcon } from '../../icons/controls.js';
 import { useState, useEffect, useRef, type ChangeEvent, type ReactNode } from 'react';
 import type { Ref } from 'react';
 import InputBase from '@mui/material/InputBase';
+import { useForkRef } from '@mui/material/utils';
 import InputAdornment from '@mui/material/InputAdornment';
 import Tooltip from '@mui/material/Tooltip';
 import Box from '@mui/material/Box';
@@ -90,6 +91,8 @@ export function SearchInput({
   ref,
 }: SearchInputProps & { ref?: Ref<HTMLInputElement> }) {
   const theme = useTheme();
+  const field = useRef<HTMLInputElement>(null);
+  const inputRef = useForkRef(field, ref);
 
   // Internal state for debounced mode or uncontrolled usage
   const [localValue, setLocalValue] = useState(controlledValue ?? '');
@@ -118,6 +121,7 @@ export function SearchInput({
   };
 
   const handleClear = () => {
+    field.current?.focus();
     setLocalValue('');
     clearTimeout(timerRef.current);
     onChange?.('');
@@ -133,7 +137,7 @@ export function SearchInput({
   return (
     <InputBase
       data-keyboard-search
-      ref={ref}
+      inputRef={inputRef}
       fullWidth={fullWidth}
       placeholder={placeholder}
       inputProps={{ 'aria-label': ariaLabel ?? placeholder }}

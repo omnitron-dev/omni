@@ -9,7 +9,7 @@ toolbar still means [suggest an edit to a passage](REVIEWS.md).
 | Who | What to do | What others see |
 | --- | --- | --- |
 | Author | Wait for **Saved**, open **Draft** and select **Submit for review**. Confirm the revision number. | The saved text is locked. Reviewers can discuss it and propose changes. |
-| Independent reviewer | Read the submitted version. Select **Request changes** with an explanation, or **Approve revision**. | A request reopens the draft. Approval advances to the next reviewer or clears the revision for publication at the last stage. |
+| Independent reviewer | Read the submitted version. Select **Request changes** with an explanation, or **Approve revision**. | A request reopens the draft. The stage advances once it has enough approvals. The final stage clears the revision for publication. |
 | Author | Open **Changes requested**, read the note and revise. Submit the saved revision again. | Previous decisions remain in the history. |
 | Author | Choose **Withdraw submission** while in review or approved. | Editing resumes. Publishing requires a new review. |
 | Publisher | Check the revision and approval, choose **Publish revision** and confirm. | The reader APIs now serve this snapshot, subject to document access. |
@@ -29,18 +29,47 @@ becomes available. A loss of access to the document ends the session.
 
 ## Assign reviewers
 
-If the host enables ordered review stages, **Submit for review** opens a
-picker for each stage. For example, choose one person for scientific
-review and a second for copy editing. Search uses the host's directory.
-Only eligible people appear. Use the arrow keys and Enter to select a
-result. Confirm after every stage has a different reviewer.
+Open **Submit for review**. If the host offers templates, choose a route
+before selecting people. Changing the template clears previous selections.
+Check each stage's vote requirement and deadline. Use the arrow keys and
+Enter in each search field to assign a different eligible reviewer.
 
-The first reviewer receives a **Your review** notification. After their
-approval, the next person can decide on the same revision. Check
-**Review stages** to see who has approved and who is next. **Reassign**
-changes one outstanding assignment and preserves completed decisions.
-If this happens while a decision is open, close it and review the
-updated route. The history retains the assignments at each decision.
+For example, a journal may use **Research article** for a full submission
+and **Correction** for a single editorial check. In the article route,
+three scientists review the same saved text in parallel and two approvals
+open copy editing.
+
+```mermaid
+flowchart LR
+    A[Submit] --> B[Peer review · 3 reviewers]
+    B -->|2 approvals| C[Copy editor]
+    C -->|1 approval| D[Ready to publish]
+    B -->|Request changes| E[Draft]
+    C -->|Request changes| E
+    A -->|Correction| C
+```
+
+**Review stages** shows the number of votes towards quorum. Everyone in
+the active group receives an assignment. Another reviewer's approval
+can arrive while your decision is open. When quorum is reached, remaining
+votes close automatically. A request for changes before quorum reopens
+the draft immediately. Publication still requires the publisher's action.
+
+**Reassign** replaces one person who has not voted. It preserves completed
+votes and the deadline. Review the updated route if an assignment changes
+while a decision is open. History retains a snapshot of every decision.
+
+### Deadlines and reminders
+
+The editor shows a relative time before a stage starts and a local date
+and time once it opens. For example, a seven-day review with a one-day
+lead sends one personal inbox reminder after six days to each eligible
+reviewer who still needs to vote. Another person's vote or a transfer in
+a future stage preserves your current task and its read status.
+A late stage stays open and displays
+**Overdue**. A deadline never supplies a missing vote. The server delivers
+reminders even when the editor is closed. After downtime, it can send a
+late reminder if the assignment is still active.
 
 At publication the service checks every approval against current
 permissions. If a completed reviewer is no longer eligible, withdraw
@@ -50,20 +79,37 @@ on resubmission. Earlier approvals remain in the history.
 ## Connect the editor
 
 Follow the [Netron setup](../../../README.md#collaborative-tiptap-editing-over-netron).
-Use the same role policy and migrations 001–009 on every writer. The host
+Use the same role policy and migrations 001–010 on every writer. The host
 controls the directory, document permissions and authenticated socket.
 Without a configured workflow the panel stays hidden.
 
-Configure `liveEdit.workflow.stages` and `resolveReviewers` together on
-the server. Leave both out for a single independent approval without
-assignments. A headless client can search with
-`await api.reviewers(stage.id, query)`. Pass the selected IDs in
-`reviewed.stages` order to
-`api.command(reviewed, 'submit', note, { reviewerIds })`. The command
-includes the server's `reviewPolicy` fingerprint. If a stage changes
-while the picker is open, confirm the new order and choose again. To change a
-pending reviewer, use
-`api.command(reviewed, 'reassign', note, { stageId, reviewerId })`.
+Use `liveEdit.workflow.stages` for one route or `liveEdit.workflow.templates`
+for a list of named routes. Both use `resolveReviewers`. Leave these
+settings out for an independent approval without assignments.
+The [journal configuration](../../../../titan-lumen/WORKFLOW.md) includes
+a complete two-template example. For `remindBeforeMs` register
+[Titan Scheduler](../../../../titan-lumen/INBOX.md#set-deadlines-and-deliver-a-reminder).
+A deadline with only `dueInMs` needs no scheduler.
+
+Headless clients with the journal configuration can search each stage
+using `await api.reviewers(stage.id, query, 20, template.id)`. Submit
+the chosen IDs in stage order, with all seats of each group together.
+
+```ts
+const template = reviewed.templates?.find(t => t.id === 'article');
+if (!template || !reviewed.capabilities.submit) throw Error('Review unavailable');
+const request = api.command(reviewed, 'submit', note, {
+  templateId: template.id,
+  reviewerIds: [firstScientist, secondScientist, thirdScientist, copyEditor],
+});
+const receipt = await api.write(request);
+```
+
+Omit the template ID for an unnamed route. The command carries the
+selected route's policy fingerprint. If the policy changes, reload the
+form and choose again. To transfer a group seat, supply
+`api.command(reviewed, 'reassign', note, { stageId, previousReviewerId, reviewerId })`.
+Omit `previousReviewerId` for a single reviewer.
 An intermediate approval still has status `submitted`. Use the returned
 capabilities to decide which actions to show.
 

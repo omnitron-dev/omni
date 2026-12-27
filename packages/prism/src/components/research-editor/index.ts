@@ -103,6 +103,8 @@ export type {
   ResearchWorkflowAction,
   ResearchWorkflowState,
   ResearchReviewStage,
+  ResearchReviewSlot,
+  ResearchReviewTemplate,
   ResearchReviewerAssignment,
   ResearchReviewers,
   ResearchWorkflowStatus,

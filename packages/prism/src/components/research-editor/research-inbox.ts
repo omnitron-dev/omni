@@ -21,6 +21,8 @@ export type ResearchInboxItem = {
       version: number;
       docId: string;
       stageLabel?: string;
+      dueAt?: number;
+      reminder?: true;
     }
 );
 export interface ResearchInboxPage {
@@ -192,7 +194,9 @@ export class ResearchInbox {
               ? workflowActions.includes(item.action) &&
                 Number.isSafeInteger(item.revision) &&
                 item.revision >= 0 &&
-                (item.stageLabel === undefined || text(item.stageLabel, 128))
+                (item.stageLabel === undefined || text(item.stageLabel, 128)) &&
+                (item.dueAt === undefined || (item.stageLabel !== undefined && time(item.dueAt))) &&
+                (item.reminder === undefined || item.reminder === true)
               : (item.kind === 'mention' || (item.kind === 'reply' && item.version > 1)) &&
                 positive(item.threadId) &&
                 text(item.body, 4000))

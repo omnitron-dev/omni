@@ -14,6 +14,9 @@ import { useReviewPage } from './use-review-page.js';
 
 export const inboxLabels = {
   notifications: 'Notifications',
+  reminderTitle: (label: string) => 'Review reminder · ' + label,
+  pastReminder: 'Past review reminder',
+  inboxDue: (value: string) => 'Due ' + value,
   closeInbox: 'Close notifications',
   newNotifications: (count: string) => (count === '1' ? '1 unread notification' : count + ' unread notifications'),
   allNotifications: 'All',
@@ -144,6 +147,8 @@ function Center({
   const count = first.page?.items.length ?? 0;
   const rows = page?.items ?? [];
   const title = (item: ResearchInboxItem) => {
+    if (item.kind === 'workflow' && item.reminder)
+      return item.stageLabel ? l.reminderTitle(item.stageLabel) : l.pastReminder;
     if (item.kind === 'workflow' && item.stageLabel) return l.yourReview(item.stageLabel);
     if (item.kind === 'workflow')
       return {
@@ -215,7 +220,12 @@ function Center({
         id: item.id,
         title: title(item),
         detail: item.kind === 'workflow' ? item.docId + ' · ' + l.inboxRevision(item.revision) : item.docId,
-        body: item.kind === 'workflow' ? undefined : item.body,
+        body:
+          item.kind === 'workflow'
+            ? item.dueAt === undefined
+              ? undefined
+              : l.inboxDue(new Date(item.dueAt).toLocaleString())
+            : item.body,
         read: item.read,
         createdAt: item.createdAt,
         openable: canOpen?.(linkFor(item)),

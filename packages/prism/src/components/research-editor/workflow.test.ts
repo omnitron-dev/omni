@@ -62,6 +62,126 @@ const science = { id: 'science', label: 'Peer review', reviewerId: null, status:
 const copy = { ...science, id: 'copy', label: 'Copy editing' };
 const reviewPolicy = 'a'.repeat(64);
 const staged = { ...draft, reviewPolicy, stages: [science, copy] };
+const panel = {
+  ...science,
+  reviewers: Array.from({ length: 3 }, () => ({ reviewerId: null, status: 'pending', version: null }) as const),
+  quorum: 2,
+  dueInMs: 7200000,
+  remindBeforeMs: 3600000,
+};
+const peerReview = {
+  ...locked,
+  reviewPolicy,
+  capabilities: { ...locked.capabilities, approve: true, requestChanges: true, withdraw: false },
+  stages: [
+    {
+      ...panel,
+      status: 'current',
+      dueAt: 8200000,
+      remindAt: 4600000,
+      reviewers: ['Lee', 'Jo', 'Nia'].map((reviewerId) => ({ reviewerId, status: 'current' as const, version: null })),
+    },
+  ],
+} as const;
+
+it('binds assignment order and directory reads to the selected template even if stage IDs overlap', async () => {
+  const templates = [
+    { id: 'report', label: 'Short report', reviewPolicy, stages: [science] },
+    { id: 'paper', label: 'Paper', reviewPolicy: 'b'.repeat(64), stages: [panel, copy] },
+  ];
+  const form = {
+    ...draft,
+    reviewPolicy,
+    templateId: 'report',
+    templateLabel: 'Short report',
+    stages: [science],
+    templates,
+  };
+  const { api, directory, session, load } = await setup(form);
+  const assignment = { templateId: 'paper', reviewerIds: ['Lee', 'Jo', 'Nia', 'Abe'] };
+  const result = {
+    docId,
+    headHash: hash,
+    headRevision: 1,
+    version: 0,
+    stageId: 'science',
+    targets: [{ userId: 'Lee' }],
+  };
+  directory
+    .mockResolvedValueOnce({ ...result, templateId: 'report', reviewPolicy })
+    .mockResolvedValueOnce({ ...result, templateId: 'paper', reviewPolicy: templates[1]!.reviewPolicy });
+  await expect(api.reviewers('science', 'Lee', 20, 'paper')).rejects.toThrow();
+  expect(await api.reviewers('science', 'Lee', 20, 'paper')).toEqual(['Lee']);
+  expect(directory).toHaveBeenCalledWith({ docId, stageId: 'science', templateId: 'paper', query: 'Lee', limit: 20 });
+  expect(() => api.command(form, 'submit', undefined, { reviewerIds: ['Lee'] })).toThrow();
+  expect(() =>
+    api.command(form, 'submit', undefined, { ...assignment, reviewerIds: ['Lee', 'Jo', 'Lee', 'Abe'] })
+  ).toThrow();
+  expect(api.command(form, 'submit', undefined, assignment)).toMatchObject({
+    ...assignment,
+    reviewPolicy: templates[1]!.reviewPolicy,
+  });
+  load.mockResolvedValue({ ...form, templates: [templates[0]!, { ...templates[1]!, reviewPolicy: 'c'.repeat(64) }] });
+  await session.refreshWorkflow();
+  expect(() => api.command(form, 'submit', undefined, assignment)).toThrow();
+});
+
+it('keeps a concurrent vote valid only within the same active group and checks the quorum receipt', async () => {
+  const { api, load, session, write } = await setup(peerReview);
+  const command = api.command(peerReview, 'approve');
+  write
+    .mockResolvedValueOnce({ success: true, version: 2, status: 'approved' })
+    .mockResolvedValueOnce({ success: true, version: 4, status: 'approved' })
+    .mockResolvedValueOnce({ success: true, version: 3, status: 'approved' });
+  await expect(api.write(command)).rejects.toThrow();
+  await expect(api.write(command)).rejects.toThrow();
+  await expect(api.write(command)).resolves.toMatchObject({ version: 3 });
+  const active = peerReview.stages[0];
+  const reviewers = active.reviewers.map((s, i) => (i === 2 ? { ...s, status: 'approved' as const, version: 2 } : s));
+  load.mockResolvedValue({ ...peerReview, version: 2, stages: [{ ...active, reviewers }] });
+  await session.refreshWorkflow();
+  expect(api.command(peerReview, 'approve')).toMatchObject({ version: 1 });
+  load.mockResolvedValue({ ...peerReview, version: 3, stages: [{ ...active, reviewers }] });
+  await session.refreshWorkflow();
+  expect(() => api.command(peerReview, 'approve')).toThrow();
+});
+
+it('lets an author replace one unvoted seat while keeping completed votes', async () => {
+  const active = peerReview.stages[0];
+  const reviewers = active.reviewers.map((s, i) => (i === 1 ? { ...s, status: 'approved' as const, version: 2 } : s));
+  const latest = {
+    ...peerReview,
+    version: 2,
+    stages: [{ ...active, reviewers }],
+    capabilities: { ...locked.capabilities, reassign: true },
+  };
+  const { api } = await setup(latest);
+  const input = { stageId: science.id, reviewerId: 'Rei' };
+  expect(() => api.command(latest, 'reassign', undefined, input)).toThrow();
+  expect(() => api.command(latest, 'reassign', undefined, { ...input, previousReviewerId: 'Jo' })).toThrow();
+  expect(api.command(latest, 'reassign', undefined, { ...input, previousReviewerId: 'Lee' })).toMatchObject({
+    ...input,
+    previousReviewerId: 'Lee',
+  });
+});
+
+it('rejects invalid quorum, deadline and duplicate voters before rendering controls', async () => {
+  const { api, load } = await setup(peerReview);
+  const stage = peerReview.stages[0];
+  for (const wrong of [
+    { quorum: 4 },
+    { quorum: 0 },
+    { quorum: undefined },
+    { quorum: 1, reviewers: [stage.reviewers[0]!] },
+    { reviewers: [{ ...stage.reviewers[0], activeSince: peerReview.version + 1 }, ...stage.reviewers.slice(1)] },
+    { remindAt: stage.dueAt },
+    { dueInMs: -1 },
+    { reviewers: [stage.reviewers[0]!, stage.reviewers[0]!] },
+  ]) {
+    load.mockResolvedValue({ ...peerReview, stages: [{ ...stage, ...wrong }] });
+    await expect(api.load()).rejects.toThrow();
+  }
+});
 const first = {
   ...locked,
   reviewPolicy,

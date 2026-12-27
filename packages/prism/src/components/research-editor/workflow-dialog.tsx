@@ -3,17 +3,16 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Box, Button, Chip, Stack, TextField, Typography } from '@mui/material';
 import { ReviewDialog } from '../confirm-dialog/review-dialog.js';
-import { ReviewStages, ReviewerPicker, stageLabels } from './review-stages.js';
+import { AssignmentForm, assignments, routeFor, type DecisionForm } from './assignment-form.js';
+import { sameDecision, approvals, threshold, templateOf } from './review-route.js';
+import { ReviewStages, stageLabels } from './review-stages.js';
 import {
   may,
   workflowActions,
   validNote,
-  type ResearchWorkflowAction,
   type ResearchWorkflowCommand,
   type ResearchWorkflow,
   type ResearchWorkflowState,
-  type ResearchReviewerAssignment,
-  type ResearchReviewStage,
 } from './workflow.js';
 import { useReviewPage } from './use-review-page.js';
 import { DeliveryError, type ReviewActionLabels } from './review-panel.js';
@@ -33,7 +32,7 @@ export const workflowLabels = {
   publicationHint: 'This approved revision is locked until publication or withdrawal.',
   newDraftHint: 'The first change starts a draft. Readers keep the published copy.',
   contributorHint: 'Use Review to suggest changes or Comments to discuss a passage.',
-  publicationOnlyHint: 'You can publish once an independent reviewer approves this revision.',
+  publicationOnlyHint: 'You can publish once this revision has all required approvals.',
   submitReview: 'Submit for review',
   approveReview: 'Approve revision',
   askForChanges: 'Request changes',
@@ -53,7 +52,7 @@ export const workflowLabels = {
   cancelEditWarning: 'The reviewed revision changed. Close this action and check the current version.',
   blockedPublication:
     'Publication is blocked. Ask the corpus owner to check document identifiers and size limits. The previous publication is unchanged.',
-  submissionNote: 'The submitted revision stays locked until a decision or withdrawal.',
+  submissionNote: 'Editing resumes after a request for changes, withdrawal or publication.',
   approveNote: 'Approval applies to this revision only. Publication is a separate step.',
   withdrawNote: 'This will cancel the review and unlock the draft.',
   changesNote: 'Explain what needs to change. The author will be able to revise and resubmit.',
@@ -86,21 +85,6 @@ function statusLabel(flow: ResearchWorkflowState, l: Labels) {
 }
 const history = (api: ResearchWorkflow, before?: number) => api.history(before);
 const publication = (api: ResearchWorkflow) => api.published();
-type Selected = { action: ResearchWorkflowAction; flow: ResearchWorkflowState; stage?: ResearchReviewStage };
-function assignments(
-  selection: Selected | undefined,
-  choices: ReadonlyMap<string, string>
-): ResearchReviewerAssignment | undefined {
-  if (selection?.action === 'submit' && selection.flow.stages) {
-    const reviewerIds = selection.flow.stages.map((stage) => choices.get(stage.id) ?? '');
-    if (reviewerIds.every(Boolean) && new Set(reviewerIds).size === reviewerIds.length) return { reviewerIds };
-  }
-  if (selection?.action === 'reassign' && selection.stage) {
-    const reviewerId = choices.get(selection.stage.id);
-    if (reviewerId) return { stageId: selection.stage.id, reviewerId };
-  }
-  return undefined;
-}
 type Request = { version?: number };
 export function WorkflowControl({
   suspended,
@@ -123,7 +107,7 @@ export function WorkflowControl({
 }) {
   const title = useId();
   const [open, setOpen] = useState(false);
-  const [selection, select] = useState<Selected>();
+  const [selection, select] = useState<DecisionForm>();
   const [choices, choose] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [note, change] = useState('');
   const [unconfirmed, setUnconfirmed] = useState<ResearchWorkflowCommand>();
@@ -143,31 +127,33 @@ export function WorkflowControl({
   const currentStage = flow.stages?.findIndex((stage) => stage.status === 'current') ?? -1;
   const step = flow.stages && currentStage >= 0 ? l.stageCount(currentStage + 1, flow.stages.length) : undefined;
   const anotherStage = flow.stages && currentStage >= 0 && currentStage + 1 < flow.stages.length;
+  const voting = flow.stages?.[currentStage];
+  const missing = voting ? threshold(voting) - approvals(voting) : 0;
   const actions = {
     submit: [l.submitReview, l.submissionNote, l.eventSubmitted],
-    approve: [l.approveReview, anotherStage ? l.stageHandoff : l.approveNote, l.eventApproved],
+    approve: [
+      l.approveReview,
+      missing > 1 ? l.votesRemaining(missing) : anotherStage ? l.stageHandoff : l.approveNote,
+      l.eventApproved,
+    ],
     reassign: [l.assignmentChange, l.assignmentNote, l.eventReassigned],
     requestChanges: [l.askForChanges, l.changesNote, l.eventChanges],
     withdraw: [l.withdrawReview, l.withdrawNote, l.eventWithdrawn],
     publish: [l.publishReview, l.publishNote, l.eventPublished],
   } as const;
   const active = selection?.action;
-  const picking =
-    active === 'submit'
-      ? selection?.flow.stages
-      : active === 'reassign' && selection?.stage
-        ? [selection.stage]
-        : undefined;
+  const picking = !!selection && ((active === 'submit' && !!selection.flow.stages) || active === 'reassign');
   const assigned = assignments(selection, choices);
-  const policyChanged = !!selection && selection.flow.reviewPolicy !== flow.reviewPolicy;
+  const policyChanged =
+    !!selection &&
+    (selection.flow.reviewPolicy !== flow.reviewPolicy ||
+      (active === 'submit' &&
+        selection.templateId &&
+        routeFor(selection).reviewPolicy !== templateOf(flow, selection.templateId)?.reviewPolicy));
   const staleMessage = policyChanged ? l.reviewPolicyChanged : l.cancelEditWarning;
   const stale =
     !!selection &&
-    (selection.flow.version !== flow.version ||
-      policyChanged ||
-      selection.flow.headHash !== flow.headHash ||
-      selection.flow.headRevision !== flow.headRevision ||
-      !may(state, selection.action));
+    (policyChanged || !sameDecision(selection.flow, flow, selection.action) || !may(state, selection.action));
   const blocked = !online || sending || state.syncing;
   const pending = !!note || !!unconfirmed || sending || choices.size > 0;
   useEffect(() => onUnsaved(pending), [pending, onUnsaved]);
@@ -367,41 +353,25 @@ export function WorkflowControl({
                     }
                   }}
                 >
-                  <Typography variant="subtitle1">
-                    {actions[active][0]} · {l.version(selection.flow.headRevision)}
+                  <Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600 }}>
+                    {actions[active][0]}
                   </Typography>
-                  <Typography variant="body2">{actions[active][1]}</Typography>
+                  {(!picking || active !== 'submit') && <Typography variant="body2">{actions[active][1]}</Typography>}
                   {stale && result !== 'conflict' && <Typography role="alert">{staleMessage}</Typography>}
                   {picking && !stale && (
-                    <>
-                      <Typography variant="body2" color="text.secondary">
-                        {selection.stage ? l.replacingReviewer(selection.stage.reviewerId!) : l.reviewerPlan}
-                      </Typography>
-                      {picking.map((stage, index) => (
-                        <ReviewerPicker
-                          key={stage.id}
-                          api={api}
-                          labels={l}
-                          stage={stage}
-                          disabled={sending}
-                          autoFocus={index === 0}
-                          value={choices.get(stage.id) ?? null}
-                          exclude={
-                            selection.stage
-                              ? selection.flow.stages!.map((s) => s.reviewerId!)
-                              : [...choices].flatMap(([stageId, user]) => (stageId === stage.id ? [] : [user]))
-                          }
-                          onPick={(user) =>
-                            choose((old) => {
-                              const next = new Map(old);
-                              if (user) next.set(stage.id, user);
-                              else next.delete(stage.id);
-                              return next;
-                            })
-                          }
-                        />
-                      ))}
-                    </>
+                    <AssignmentForm
+                      api={api}
+                      form={selection}
+                      labels={l}
+                      choices={choices}
+                      disabled={sending}
+                      choose={choose}
+                      changeTemplate={(templateId) => {
+                        choose(new Map());
+                        setResult(undefined);
+                        select({ ...selection, templateId });
+                      }}
+                    />
                   )}
                   <TextField
                     autoFocus={!picking}
@@ -427,7 +397,11 @@ export function WorkflowControl({
                         disabled={blocked || (!current && action !== 'withdraw')}
                         onClick={() => {
                           setResult(undefined);
-                          select({ flow, action });
+                          select({
+                            flow,
+                            action,
+                            ...(action === 'submit' && flow.templateId && { templateId: flow.templateId }),
+                          });
                         }}
                       >
                         {actions[action][0]}
@@ -435,15 +409,26 @@ export function WorkflowControl({
                     ))}
                 </Stack>
               )}
+              {flow.templateLabel && !picking && (
+                <Typography variant="subtitle2" sx={{ overflowWrap: 'anywhere' }} dir="auto">
+                  {flow.templateLabel}
+                </Typography>
+              )}
               {flow.stages && !picking && (
                 <ReviewStages
                   stages={flow.stages}
                   labels={l}
                   change={
                     !selection && may(state, 'reassign')
-                      ? (stage) => {
+                      ? (stage, replacing) => {
                           setResult(undefined);
-                          select({ flow, action: 'reassign', stage });
+                          select({
+                            flow,
+                            action: 'reassign',
+                            stage,
+                            replacing,
+                            ...(flow.templateId && { templateId: flow.templateId }),
+                          });
                         }
                       : undefined
                   }
@@ -498,7 +483,12 @@ export function WorkflowControl({
                         }}
                       >
                         <summary>{l.assignmentDetails}</summary>
-                        <ReviewStages stages={event.stages} labels={l} />
+                        {event.templateLabel && (
+                          <Typography variant="body2" dir="auto" sx={{ overflowWrap: 'anywhere' }}>
+                            {event.templateLabel}
+                          </Typography>
+                        )}
+                        <ReviewStages stages={event.stages} labels={l} history />
                       </Box>
                     )}
                     {event.note && (
